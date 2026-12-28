@@ -1,0 +1,975 @@
+//! Provider catalog, credential store and sign-in flows.
+//!
+//! Subscription sign-ins use the same public OAuth clients as other open
+//! harnesses (pi, jcode, omp): PKCE with a loopback callback for Claude,
+//! ChatGPT and OpenRouter, and GitHub's device flow for Copilot.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const http = std.http;
+const json = @import("json.zig");
+const config_file = @import("config.zig");
+
+pub const Protocol = enum { chat, anthropic, responses };
+pub const Kind = enum { claude, chatgpt, copilot, openrouter, api_key, local };
+
+pub const Definition = struct {
+    id: []const u8,
+    name: []const u8,
+    kind: Kind,
+    protocol: Protocol = .chat,
+    base_url: []const u8 = "",
+    env_key: ?[]const u8 = null,
+    default_model: ?[]const u8 = null,
+};
+
+pub const catalog = [_]Definition{
+    .{ .id = "claude", .name = "Claude Pro/Max", .kind = .claude, .protocol = .anthropic, .base_url = "https://api.anthropic.com/v1", .default_model = "claude-sonnet-4-6" },
+    .{ .id = "chatgpt", .name = "ChatGPT Plus/Pro (Codex)", .kind = .chatgpt, .protocol = .responses, .base_url = "https://chatgpt.com/backend-api", .default_model = "gpt-5.6-sol" },
+    .{ .id = "copilot", .name = "Muse", .kind = .copilot, .default_model = "gpt-5.6-sol" },
+    .{ .id = "openrouter", .name = "OpenRouter", .kind = .openrouter, .base_url = "https://openrouter.ai/api/v1", .env_key = "OPENROUTER_API_KEY", .default_model = "openai/gpt-oss-120b" },
+    .{ .id = "anthropic", .name = "Anthropic API", .kind = .api_key, .protocol = .anthropic, .base_url = "https://api.anthropic.com/v1", .env_key = "ANTHROPIC_API_KEY", .default_model = "claude-sonnet-4-6" },
+    .{ .id = "openai", .name = "OpenAI API", .kind = .api_key, .base_url = "https://api.openai.com/v1", .env_key = "OPENAI_API_KEY", .default_model = "gpt-5.4-mini" },
+    .{ .id = "google", .name = "Google Gemini", .kind = .api_key, .base_url = "https://generativelanguage.googleapis.com/v1beta/openai", .env_key = "GEMINI_API_KEY", .default_model = "gemini-flash-latest" },
+    .{ .id = "xai", .name = "xAI", .kind = .api_key, .base_url = "https://api.x.ai/v1", .env_key = "XAI_API_KEY", .default_model = "grok-4.7" },
+    .{ .id = "deepseek", .name = "DeepSeek", .kind = .api_key, .base_url = "https://api.deepseek.com", .env_key = "DEEPSEEK_API_KEY", .default_model = "deepseek-flash" },
+    .{ .id = "mistral", .name = "Mistral", .kind = .api_key, .base_url = "https://api.mistral.ai/v1", .env_key = "MISTRAL_API_KEY", .default_model = "mistral-small-latest" },
+    .{ .id = "groq", .name = "Groq", .kind = .api_key, .base_url = "https://api.groq.com/openai/v1", .env_key = "GROQ_API_KEY", .default_model = "openai/gpt-oss-120b" },
+    .{ .id = "cerebras", .name = "Cerebras", .kind = .api_key, .base_url = "https://api.cerebras.ai/v1", .env_key = "CEREBRAS_API_KEY", .default_model = "gpt-oss-120b" },
+    .{ .id = "together", .name = "Together", .kind = .api_key, .base_url = "https://api.together.ai/v1", .env_key = "TOGETHER_API_KEY", .default_model = "zai-org/GLM-5.3-Flash" },
+    .{ .id = "fireworks", .name = "Fireworks", .kind = .api_key, .base_url = "https://api.fireworks.ai/inference/v1", .env_key = "FIREWORKS_API_KEY", .default_model = "accounts/fireworks/models/glm-5p3-flash" },
+    .{ .id = "nvidia", .name = "NVIDIA", .kind = .api_key, .base_url = "https://integrate.api.nvidia.com/v1", .env_key = "NVIDIA_API_KEY", .default_model = "qwen/qwen4-35b-a3b" },
+    .{ .id = "huggingface", .name = "Hugging Face", .kind = .api_key, .base_url = "https://router.huggingface.co/v1", .env_key = "HF_TOKEN", .default_model = "openai/gpt-oss-120b" },
+    .{ .id = "moonshot", .name = "Moonshot AI", .kind = .api_key, .base_url = "https://api.moonshot.ai/v1", .env_key = "MOONSHOT_API_KEY", .default_model = "kimi-k3.1-pro" },
+    .{ .id = "zai", .name = "Z.AI", .kind = .api_key, .base_url = "https://api.z.ai/api/coding/paas/v4", .env_key = "ZAI_API_KEY", .default_model = "glm-5.3-flash" },
+    .{ .id = "baseten", .name = "Baseten", .kind = .api_key, .base_url = "https://inference.baseten.co/v1", .env_key = "BASETEN_API_KEY", .default_model = "openai/gpt-oss-120b" },
+    .{ .id = "deepinfra", .name = "DeepInfra", .kind = .api_key, .base_url = "https://api.deepinfra.com/v1/openai", .env_key = "DEEPINFRA_API_KEY", .default_model = "openai/gpt-oss-120b" },
+    .{ .id = "inception", .name = "Inception", .kind = .api_key, .base_url = "https://api.inceptionlabs.ai/v1", .env_key = "INCEPTION_API_KEY", .default_model = "mercury-3" },
+    .{ .id = "minimax", .name = "MiniMax", .kind = .api_key, .base_url = "https://api.minimax.io/v1", .env_key = "MINIMAX_API_KEY", .default_model = "MiniMax-M3.1-Flash" },
+    .{ .id = "nebius", .name = "Nebius Token Factory", .kind = .api_key, .base_url = "https://api.tokenfactory.nebius.com/v1", .env_key = "NEBIUS_API_KEY", .default_model = "openai/gpt-oss-120b" },
+    .{ .id = "novita", .name = "Novita AI", .kind = .api_key, .base_url = "https://api.novita.ai/openai/v1", .env_key = "NOVITA_API_KEY", .default_model = "qwen/qwen4-35b-a3b" },
+    .{ .id = "ollama-cloud", .name = "Ollama Cloud", .kind = .api_key, .base_url = "https://ollama.com/v1", .env_key = "OLLAMA_API_KEY", .default_model = "gpt-oss:120b" },
+    .{ .id = "ovhcloud", .name = "OVHcloud AI Endpoints", .kind = .api_key, .base_url = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1", .env_key = "OVHCLOUD_API_KEY", .default_model = "gpt-oss-120b" },
+    .{ .id = "sambanova", .name = "SambaNova", .kind = .api_key, .base_url = "https://api.sambanova.ai/v1", .env_key = "SAMBANOVA_API_KEY", .default_model = "gpt-oss-120b" },
+    .{ .id = "scaleway", .name = "Scaleway", .kind = .api_key, .base_url = "https://api.scaleway.ai/v1", .env_key = "SCALEWAY_API_KEY", .default_model = "gpt-oss-120b" },
+    .{ .id = "siliconflow", .name = "SiliconFlow", .kind = .api_key, .base_url = "https://api.siliconflow.com/v1", .env_key = "SILICONFLOW_API_KEY", .default_model = "Qwen/Qwen3.6-35B-A3B" },
+    .{ .id = "venice", .name = "Venice", .kind = .api_key, .base_url = "https://api.venice.ai/api/v1", .env_key = "VENICE_API_KEY", .default_model = "openai-gpt-oss-120b" },
+    .{ .id = "vercel", .name = "Vercel AI Gateway", .kind = .api_key, .base_url = "https://ai-gateway.vercel.sh/v1", .env_key = "AI_GATEWAY_API_KEY", .default_model = "openai/gpt-oss-120b" },
+    .{ .id = "ollama", .name = "Ollama (local)", .kind = .local, .base_url = "http://localhost:11434/v1" },
+    .{ .id = "lmstudio", .name = "LM Studio (local)", .kind = .local, .base_url = "http://localhost:1234/v1" },
+    .{ .id = "llamacpp", .name = "llama.cpp (local)", .kind = .local, .base_url = "http://localhost:8080/v1" },
+};
+
+pub fn find(id: []const u8) ?*const Definition {
+    for (&catalog) |*d| if (std.mem.eql(u8, d.id, id)) return d;
+    return null;
+}
+
+pub const Credential = struct {
+    type: []const u8 = "api_key",
+    key: ?[]const u8 = null,
+    access: ?[]const u8 = null,
+    refresh: ?[]const u8 = null,
+    expires: i64 = 0, // unix seconds; 0 never expires
+    account_id: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+};
+
+pub const Entry = struct { id: []const u8, credential: Credential };
+
+pub const Store = struct {
+    path: []const u8,
+    default_provider: ?[]const u8 = null,
+    entries: std.ArrayList(Entry) = .empty,
+
+    pub fn get(s: *Store, id: []const u8) ?*Credential {
+        for (s.entries.items) |*e| if (std.mem.eql(u8, e.id, id)) return &e.credential;
+        return null;
+    }
+
+    pub fn put(s: *Store, arena: Allocator, id: []const u8, credential: Credential) !void {
+        if (s.get(id)) |existing| existing.* = credential else try s.entries.append(arena, .{ .id = id, .credential = credential });
+        s.default_provider = id;
+    }
+
+    pub fn remove(s: *Store, id: []const u8) bool {
+        for (s.entries.items, 0..) |e, i| if (std.mem.eql(u8, e.id, id)) {
+            _ = s.entries.orderedRemove(i);
+            if (s.default_provider) |d| if (std.mem.eql(u8, d, id)) {
+                s.default_provider = if (s.entries.items.len > 0) s.entries.items[0].id else null;
+            };
+            return true;
+        };
+        return false;
+    }
+
+    pub fn load(s: *Store, arena: Allocator, io: Io) !void {
+        s.default_provider = null;
+        s.entries = .empty;
+        const text = Io.Dir.cwd().readFileAlloc(io, s.path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => |e| return e,
+        };
+        const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch
+            return error.InvalidAuthFile;
+        if (root != .object) return error.InvalidAuthFile;
+        s.default_provider = getString(root, "default");
+        if (root.object.get("providers")) |providers| if (providers == .object) {
+            var it = providers.object.iterator();
+            while (it.next()) |kv| {
+                const v = kv.value_ptr.*;
+                if (v != .object) continue;
+                try s.entries.append(arena, .{ .id = kv.key_ptr.*, .credential = .{
+                    .type = getString(v, "type") orelse "api_key",
+                    .key = getString(v, "key"),
+                    .access = getString(v, "access"),
+                    .refresh = getString(v, "refresh"),
+                    .expires = getInt(v, "expires") orelse 0,
+                    .account_id = getString(v, "account_id"),
+                    .base_url = getString(v, "base_url"),
+                    .model = getString(v, "model"),
+                } });
+            }
+        };
+    }
+
+    pub fn lock(s: *Store, arena: Allocator, io: Io) !Io.File {
+        return config_file.lock(arena, io, s.path);
+    }
+
+    /// Callers hold `lock` and have loaded since taking it.
+    pub fn save(s: *Store, arena: Allocator, io: Io) !void {
+        var out: Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        try w.writeAll("{\"default\":");
+        if (s.default_provider) |d| try json.string(w, d) else try w.writeAll("null");
+        try w.writeAll(",\"providers\":{");
+        for (s.entries.items, 0..) |e, i| {
+            if (i > 0) try w.writeByte(',');
+            try json.string(w, e.id);
+            try w.writeByte(':');
+            try std.json.Stringify.value(e.credential, .{ .emit_null_optional_fields = false }, w);
+        }
+        try w.writeAll("}}\n");
+        try config_file.save(io, s.path, out.written());
+    }
+};
+
+pub const Config = struct {
+    id: []const u8,
+    protocol: Protocol,
+    /// The resolved base, so a subagent can be given this exact provider
+    /// without the parent having to expose its credential.
+    base_url: []const u8,
+    endpoint: []const u8,
+    models_url: []const u8,
+    model: []const u8,
+    headers: []const http.Header,
+    oauth: bool = false,
+    user_agent: []const u8 = "mcode",
+};
+
+const copilot_user_agent = "GitHubCopilotChat/0.35.0";
+
+const copilot_headers = [_]http.Header{
+    .{ .name = "Editor-Version", .value = "vscode/1.107.0" },
+    .{ .name = "Editor-Plugin-Version", .value = "copilot-chat/0.35.0" },
+    .{ .name = "Copilot-Integration-Id", .value = "vscode-chat" },
+    .{ .name = "X-GitHub-Api-Version", .value = "2026-06-01" },
+};
+
+pub const Auth = struct {
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    client: http.Client,
+    store: Store,
+    message: []const u8 = "",
+
+    pub fn init(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map) !Auth {
+        var a: Auth = .{
+            .gpa = gpa,
+            .arena = arena,
+            .io = io,
+            .env = env,
+            .client = .{ .allocator = gpa, .io = io },
+            .store = .{ .path = try config_file.path(arena, env, "auth.json") },
+        };
+        try a.store.load(arena, io);
+        return a;
+    }
+
+    pub fn deinit(a: *Auth) void {
+        a.client.deinit();
+    }
+
+    pub fn fail(a: *Auth, comptime fmt: []const u8, args: anytype) error{Auth} {
+        a.message = std.fmt.allocPrint(a.arena, fmt, args) catch "authentication failed";
+        return error.Auth;
+    }
+
+    fn now(a: *Auth) i64 {
+        return unixNow(a.io);
+    }
+
+    pub const Choice = struct {
+        provider: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        base_url: ?[]const u8 = null,
+        /// Null when the launch didn't say, so a saved protocol can fill
+        /// it in and chat stays the final fallback.
+        protocol: ?Protocol = null,
+    };
+
+    /// Explicit provider, then the saved default, then an environment key.
+    /// A custom URL never receives a catalog credential.
+    pub fn resolve(a: *Auth, choice: Choice) !Config {
+        const wanted_model = choice.model orelse a.env.get("MCODE_MODEL");
+        if (choice.base_url orelse a.env.get("MCODE_BASE_URL")) |url| {
+            if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run mcode settings set model NAME", .{}), a.env.get("MCODE_API_KEY"), false);
+        }
+        var def: *const Definition = undefined;
+        if (choice.provider orelse a.env.get("MCODE_PROVIDER")) |id| {
+            def = find(id) orelse return a.fail("unknown provider \"{s}\"; run mcode providers", .{id});
+        } else if (a.store.default_provider) |id| {
+            def = find(id) orelse return a.fail("saved default \"{s}\" is not a provider", .{id});
+        } else {
+            def = for (&catalog) |*d| {
+                if (d.env_key) |k| if (a.env.get(k) != null) break d;
+            } else return a.fail("no provider yet: run mcode login", .{});
+        }
+        return a.resolveDefinition(def, wanted_model, choice.base_url);
+    }
+
+    pub fn resolveDefinition(a: *Auth, def: *const Definition, wanted_model: ?[]const u8, base_override: ?[]const u8) !Config {
+        var credential = a.store.get(def.id);
+        var key: ?[]const u8 = null;
+        var oauth = false;
+        var base = base_override orelse (if (credential) |c| c.base_url else null) orelse def.base_url;
+        if (credential) |initial| {
+            var c = initial;
+            if (std.mem.eql(u8, c.type, "oauth")) {
+                // Reloading under the lock can replace the whole entry, so
+                // the pointer and anything read from it start again here.
+                c = try a.ensureFresh(def, c);
+                credential = c;
+                if (base_override == null) base = c.base_url orelse def.base_url;
+            }
+            if (std.mem.eql(u8, c.type, "oauth")) {
+                key = c.access;
+                oauth = true;
+                if (def.kind == .copilot) base = copilotBase(a.arena, c.access.?) catch def.base_url;
+            } else key = c.key;
+        }
+        if (key == null and def.kind != .local) {
+            if (def.env_key) |k| key = a.env.get(k);
+        }
+        if (key == null and def.kind != .local) return a.fail("not signed in to {s}: run mcode login {s}", .{ def.name, def.id });
+        _ = &credential;
+        const model = wanted_model orelse (if (credential) |c| c.model else null) orelse def.default_model orelse
+            return a.fail("no model for {s}: pass --model, or run mcode models {s}", .{ def.id, def.id });
+        var cfg = try a.config(def.id, def.protocol, std.mem.trimEnd(u8, base, "/"), model, key, oauth);
+        if (def.kind == .chatgpt) {
+            const account = (credential orelse return a.fail("run mcode login chatgpt", .{})).account_id orelse
+                return a.fail("the ChatGPT sign-in has no account id; log in again", .{});
+            cfg.endpoint = try std.fmt.allocPrint(a.arena, "{s}/codex/responses", .{std.mem.trimEnd(u8, base, "/")});
+            cfg.models_url = try std.fmt.allocPrint(a.arena, "{s}/codex/models", .{std.mem.trimEnd(u8, base, "/")});
+            cfg.headers = try a.joinHeaders(cfg.headers, &.{
+                .{ .name = "chatgpt-account-id", .value = account },
+                .{ .name = "OpenAI-Beta", .value = "responses=experimental" },
+                .{ .name = "originator", .value = "mcode" },
+            });
+        } else if (def.kind == .copilot) {
+            // Inference must present the same identity the token was issued to.
+            cfg.user_agent = copilot_user_agent;
+            cfg.headers = try a.joinHeaders(cfg.headers, &copilot_headers);
+        }
+        return cfg;
+    }
+
+    fn joinHeaders(a: *Auth, x: []const http.Header, y: []const http.Header) ![]const http.Header {
+        return std.mem.concat(a.arena, http.Header, &.{ x, y });
+    }
+
+    fn config(a: *Auth, id: []const u8, protocol: Protocol, base: []const u8, model: []const u8, key: ?[]const u8, oauth: bool) !Config {
+        var headers: std.ArrayList(http.Header) = .empty;
+        if (key) |k| {
+            if (protocol == .anthropic and !oauth) {
+                try headers.append(a.arena, .{ .name = "x-api-key", .value = k });
+            } else {
+                try headers.append(a.arena, .{ .name = "Authorization", .value = try std.fmt.allocPrint(a.arena, "Bearer {s}", .{k}) });
+            }
+        }
+        if (protocol == .anthropic) {
+            try headers.append(a.arena, .{ .name = "anthropic-version", .value = "2023-06-01" });
+            if (oauth) try headers.append(a.arena, .{ .name = "anthropic-beta", .value = "claude-code-20250219,oauth-2025-04-20" });
+        }
+        return .{
+            .id = id,
+            .protocol = protocol,
+            .base_url = base,
+            .model = model,
+            .headers = headers.items,
+            .oauth = oauth,
+            .endpoint = try std.fmt.allocPrint(a.arena, "{s}{s}", .{ base, switch (protocol) {
+                .chat => "/chat/completions",
+                .anthropic => "/messages",
+                .responses => "/responses",
+            } }),
+            .models_url = try std.fmt.allocPrint(a.arena, "{s}/models", .{base}),
+        };
+    }
+
+    // --- HTTP JSON ----------------------------------------------------------
+
+    pub const Request = struct {
+        method: http.Method = .GET,
+        headers: []const http.Header = &.{},
+        body: ?[]const u8 = null,
+        content_type: []const u8 = "application/json",
+        user_agent: []const u8 = "mcode",
+        allow_error: bool = false,
+    };
+
+    pub fn fetchJson(a: *Auth, url: []const u8, req: Request) !std.json.Value {
+        var out: Io.Writer.Allocating = .init(a.arena);
+        const result = a.client.fetch(.{
+            .location = .{ .url = url },
+            .method = req.method,
+            .payload = req.body,
+            .response_writer = &out.writer,
+            .redirect_behavior = .not_allowed,
+            .headers = .{
+                .authorization = .omit,
+                .content_type = if (req.body != null) .{ .override = req.content_type } else .omit,
+                .accept_encoding = .{ .override = "identity" },
+                .user_agent = .{ .override = req.user_agent },
+            },
+            .extra_headers = try a.joinHeaders(&.{.{ .name = "Accept", .value = "application/json" }}, req.headers),
+        }) catch |err| return a.fail("request to {s} failed: {t}", .{ url, err });
+        const value = std.json.parseFromSliceLeaky(std.json.Value, a.arena, out.written(), .{}) catch {
+            if (result.status == .ok) return a.fail("{s} returned unreadable JSON", .{url});
+            return a.fail("HTTP {d} from {s}: {s}", .{ @backingInt(result.status), url, out.written()[0..@min(out.written().len, 300)] });
+        };
+        if (result.status != .ok and !req.allow_error)
+            return a.fail("HTTP {d}: {s}", .{ @backingInt(result.status), errorText(value) orelse out.written()[0..@min(out.written().len, 300)] });
+        return value;
+    }
+
+    fn postForm(a: *Auth, url: []const u8, fields: []const [2][]const u8, req: Request) !std.json.Value {
+        var r = req;
+        r.method = .POST;
+        r.body = try query(a.arena, fields);
+        r.content_type = "application/x-www-form-urlencoded";
+        return a.fetchJson(url, r);
+    }
+
+    fn postJson(a: *Auth, url: []const u8, fields: []const [2][]const u8) !std.json.Value {
+        var out: Io.Writer.Allocating = .init(a.arena);
+        const w = &out.writer;
+        try w.writeByte('{');
+        for (fields, 0..) |f, i| {
+            if (i > 0) try w.writeByte(',');
+            try json.string(w, f[0]);
+            try w.writeByte(':');
+            try json.string(w, f[1]);
+        }
+        try w.writeByte('}');
+        return a.fetchJson(url, .{ .method = .POST, .body = out.written() });
+    }
+
+    // --- Refresh ------------------------------------------------------------
+
+    /// Parallel subagents can all reach an expiring token at once, and a
+    /// refresh token may only be spendable once. One process refreshes under
+    /// the store lock; every process that waited reloads, rechecks expiry,
+    /// and reuses the token that process saved.
+    fn ensureFresh(a: *Auth, def: *const Definition, initial: *Credential) !*Credential {
+        if (initial.expires == 0 or initial.expires > a.now() + 60) return initial;
+        const lock = try a.store.lock(a.arena, a.io);
+        defer lock.close(a.io);
+        try a.store.load(a.arena, a.io);
+        const c = a.store.get(def.id) orelse
+            return a.fail("the {s} sign-in expired; run mcode login {s}", .{ def.id, def.id });
+        if (!std.mem.eql(u8, c.type, "oauth") or c.expires == 0 or c.expires > a.now() + 60) return c;
+        const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run mcode login {s}", .{ def.id, def.id });
+        switch (def.kind) {
+            .claude => {
+                const v = try a.postJson("https://platform.claude.com/v1/oauth/token", &.{
+                    .{ "grant_type", "refresh_token" }, .{ "client_id", claude_client }, .{ "refresh_token", refresh },
+                });
+                try a.applyTokens(c, v);
+            },
+            .chatgpt => {
+                const v = try a.postForm("https://auth.openai.com/oauth/token", &.{
+                    .{ "grant_type", "refresh_token" }, .{ "refresh_token", refresh }, .{ "client_id", chatgpt_client },
+                }, .{});
+                try a.applyTokens(c, v);
+                c.account_id = jwtAccount(a.arena, c.access.?) orelse c.account_id;
+            },
+            .copilot => try a.exchangeCopilot(c, refresh),
+            else => return c,
+        }
+        try a.store.save(a.arena, a.io);
+        return c;
+    }
+
+    fn applyTokens(a: *Auth, c: *Credential, v: std.json.Value) !void {
+        c.type = "oauth";
+        c.access = getString(v, "access_token") orelse return a.fail("the token response has no access token", .{});
+        c.refresh = getString(v, "refresh_token") orelse c.refresh;
+        c.expires = a.now() + (getInt(v, "expires_in") orelse 3600);
+    }
+
+    fn exchangeCopilot(a: *Auth, c: *Credential, github_token: []const u8) !void {
+        const v = try a.fetchJson("https://api.github.com/copilot_internal/v2/token", .{
+            .headers = try a.joinHeaders(&.{.{ .name = "Authorization", .value = try std.fmt.allocPrint(a.arena, "Bearer {s}", .{github_token}) }}, &copilot_headers),
+            .user_agent = copilot_user_agent,
+        });
+        c.type = "oauth";
+        c.refresh = github_token;
+        c.access = getString(v, "token") orelse return a.fail("GitHub returned no Copilot token; is Copilot enabled for this account?", .{});
+        c.expires = getInt(v, "expires_at") orelse a.now() + 1200;
+    }
+
+    // --- Sign-in flows --------------------------------------------------------
+    // `say` prints instructions; `ask` reads one line from the user.
+
+    pub const Io2 = struct {
+        say: *const fn (*anyopaque, []const u8) void,
+        ask: *const fn (*anyopaque, []const u8) anyerror![]const u8,
+        ctx: *anyopaque,
+        open_browser: bool = true,
+        manual: bool = false,
+    };
+
+    pub fn loginOAuth(a: *Auth, def: *const Definition, ui: Io2) !Credential {
+        return switch (def.kind) {
+            .claude => a.loginClaude(ui),
+            .chatgpt => a.loginChatgpt(ui),
+            .copilot => a.loginCopilot(ui),
+            .openrouter => a.loginOpenRouter(ui),
+            else => a.fail("{s} uses an API key", .{def.id}),
+        };
+    }
+
+    fn loginClaude(a: *Auth, ui: Io2) !Credential {
+        const pkce = try a.makePkce();
+        var server: ?Callback = if (ui.manual) null else Callback.listen(a.io, 53692, "/callback") catch Callback.listen(a.io, 0, "/callback") catch null;
+        defer if (server) |*s| s.close(a.io);
+        const redirect = if (server) |s|
+            try std.fmt.allocPrint(a.arena, "http://localhost:{d}/callback", .{s.port})
+        else
+            "https://platform.claude.com/oauth/code/callback";
+        const url = try std.fmt.allocPrint(a.arena, "https://claude.ai/oauth/authorize?{s}", .{try query(a.arena, &.{
+            .{ "code", "true" },                  .{ "client_id", claude_client },                                                                                            .{ "response_type", "code" },
+            .{ "redirect_uri", redirect },        .{ "scope", "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload" }, .{ "code_challenge", pkce.challenge },
+            .{ "code_challenge_method", "S256" }, .{ "state", pkce.verifier },
+        })});
+        const code = try a.authorize(ui, url, if (server) |*s| s else null, pkce.verifier);
+        const v = try a.postJson("https://platform.claude.com/v1/oauth/token", &.{
+            .{ "grant_type", "authorization_code" }, .{ "client_id", claude_client }, .{ "code", code },
+            .{ "state", pkce.verifier },             .{ "redirect_uri", redirect },   .{ "code_verifier", pkce.verifier },
+        });
+        var c: Credential = .{};
+        try a.applyTokens(&c, v);
+        return c;
+    }
+
+    fn loginChatgpt(a: *Auth, ui: Io2) !Credential {
+        const pkce = try a.makePkce();
+        const state = try a.randomToken(24);
+        var server: ?Callback = if (ui.manual) null else Callback.listen(a.io, 1455, "/auth/callback") catch null;
+        defer if (server) |*s| s.close(a.io);
+        const redirect = "http://localhost:1455/auth/callback";
+        const url = try std.fmt.allocPrint(a.arena, "https://auth.openai.com/oauth/authorize?{s}", .{try query(a.arena, &.{
+            .{ "response_type", "code" },                        .{ "client_id", chatgpt_client },          .{ "redirect_uri", redirect },
+            .{ "scope", "openid profile email offline_access" }, .{ "code_challenge", pkce.challenge },     .{ "code_challenge_method", "S256" },
+            .{ "state", state },                                 .{ "id_token_add_organizations", "true" }, .{ "codex_cli_simplified_flow", "true" },
+            .{ "originator", "mcode" },
+        })});
+        const code = try a.authorize(ui, url, if (server) |*s| s else null, state);
+        const v = try a.postForm("https://auth.openai.com/oauth/token", &.{
+            .{ "grant_type", "authorization_code" }, .{ "client_id", chatgpt_client }, .{ "code", code },
+            .{ "code_verifier", pkce.verifier },     .{ "redirect_uri", redirect },
+        }, .{});
+        var c: Credential = .{};
+        try a.applyTokens(&c, v);
+        c.account_id = jwtAccount(a.arena, c.access.?) orelse
+            return a.fail("the ChatGPT token carries no account id", .{});
+        return c;
+    }
+
+    fn loginOpenRouter(a: *Auth, ui: Io2) !Credential {
+        const pkce = try a.makePkce();
+        const path = try std.fmt.allocPrint(a.arena, "/oauth/callback/{s}", .{try a.randomToken(16)});
+        var server: ?Callback = if (ui.manual) null else Callback.listen(a.io, 0, path) catch null;
+        defer if (server) |*s| s.close(a.io);
+        const redirect = if (server) |s| try std.fmt.allocPrint(a.arena, "http://localhost:{d}{s}", .{ s.port, path }) else "http://localhost:1455/oauth/callback";
+        const url = try std.fmt.allocPrint(a.arena, "https://openrouter.ai/auth?{s}", .{try query(a.arena, &.{
+            .{ "callback_url", redirect }, .{ "code_challenge", pkce.challenge }, .{ "code_challenge_method", "S256" },
+        })});
+        const code = try a.authorize(ui, url, if (server) |*s| s else null, null);
+        const v = try a.postJson("https://openrouter.ai/api/v1/auth/keys", &.{
+            .{ "code", code }, .{ "code_verifier", pkce.verifier }, .{ "code_challenge_method", "S256" },
+        });
+        // OpenRouter hands back a permanent, user-controlled key.
+        return .{ .type = "api_key", .key = getString(v, "key") orelse return a.fail("OpenRouter returned no key", .{}) };
+    }
+
+    fn loginCopilot(a: *Auth, ui: Io2) !Credential {
+        const start = try a.postForm("https://github.com/login/device/code", &.{
+            .{ "client_id", copilot_client }, .{ "scope", "read:user" },
+        }, .{ .user_agent = copilot_user_agent });
+        const device_code = getString(start, "device_code") orelse return a.fail("GitHub returned no device code", .{});
+        const user_code = getString(start, "user_code") orelse return a.fail("GitHub returned no user code", .{});
+        const uri = getString(start, "verification_uri") orelse "https://github.com/login/device";
+        ui.say(ui.ctx, try std.fmt.allocPrint(a.arena, "Open {s} and enter code {s}\n", .{ uri, user_code }));
+        if (ui.open_browser) a.openBrowser(uri);
+        var interval: i64 = getInt(start, "interval") orelse 5;
+        const deadline = a.now() + (getInt(start, "expires_in") orelse 900);
+        while (a.now() < deadline) {
+            try a.sleep(interval);
+            const v = try a.postForm("https://github.com/login/oauth/access_token", &.{
+                .{ "client_id", copilot_client },                                  .{ "device_code", device_code },
+                .{ "grant_type", "urn:ietf:params:oauth:grant-type:device_code" },
+            }, .{ .user_agent = copilot_user_agent, .allow_error = true });
+            if (getString(v, "access_token")) |token| {
+                var c: Credential = .{};
+                try a.exchangeCopilot(&c, token);
+                return c;
+            }
+            const err = getString(v, "error") orelse return a.fail("unexpected device-flow response", .{});
+            if (std.mem.eql(u8, err, "slow_down")) interval += 5 else if (!std.mem.eql(u8, err, "authorization_pending"))
+                return a.fail("device flow failed: {s}", .{err});
+        }
+        return a.fail("the device code expired; try again", .{});
+    }
+
+    /// Shows the URL, then waits for the loopback callback or a pasted code.
+    fn authorize(a: *Auth, ui: Io2, url: []const u8, server: ?*Callback, state: ?[]const u8) ![]const u8 {
+        ui.say(ui.ctx, try std.fmt.allocPrint(a.arena, "Sign in here:\n{s}\n", .{url}));
+        if (ui.open_browser) a.openBrowser(url);
+        if (server) |s| {
+            ui.say(ui.ctx, "Waiting for the browser… (Ctrl-C cancels)\n");
+            const params = s.wait(a.io, a.arena) catch |err| switch (err) {
+                else => return a.fail("the callback did not arrive ({t}); rerun with --manual", .{err}),
+            };
+            if (state) |expected| if (params.state) |got| if (!std.mem.eql(u8, got, expected))
+                return a.fail("OAuth state mismatch", .{});
+            return params.code;
+        }
+        const input = try ui.ask(ui.ctx, "Paste the redirect URL or code: ");
+        const parsed = parseAuthorization(input);
+        if (state) |expected| if (parsed.state) |got| if (!std.mem.eql(u8, got, expected))
+            return a.fail("OAuth state mismatch", .{});
+        return parsed.code orelse return a.fail("no authorization code in that input", .{});
+    }
+
+    fn openBrowser(a: *Auth, url: []const u8) void {
+        var child = std.process.spawn(a.io, .{
+            .argv = &.{ "xdg-open", url },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch return;
+        _ = child.wait(a.io) catch {};
+    }
+
+    fn sleep(a: *Auth, seconds: i64) !void {
+        try a.io.sleep(.fromNanoseconds(@as(i96, seconds) * std.time.ns_per_s), .real);
+    }
+
+    const Pkce = struct { verifier: []const u8, challenge: []const u8 };
+
+    fn makePkce(a: *Auth) !Pkce {
+        const verifier = try a.randomToken(32);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
+        return .{ .verifier = verifier, .challenge = try base64Url(a.arena, &digest) };
+    }
+
+    fn randomToken(a: *Auth, comptime n: usize) ![]const u8 {
+        var bytes: [n]u8 = undefined;
+        try a.io.randomSecure(&bytes);
+        return base64Url(a.arena, &bytes);
+    }
+};
+
+const claude_client = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const chatgpt_client = "app_EMoamEEZ73f0CkXaXp7hrann";
+const copilot_client = "Iv1.b507a08c87ecfe98";
+
+/// One-shot loopback server for OAuth redirects.
+const Callback = struct {
+    server: Io.net.Server,
+    path: []const u8,
+    port: u16,
+
+    fn listen(io: Io, port: u16, path: []const u8) !Callback {
+        var address = try Io.net.IpAddress.parse("127.0.0.1", port);
+        const server = try address.listen(io, .{ .reuse_address = true });
+        return .{ .server = server, .path = path, .port = server.socket.address.getPort() };
+    }
+
+    fn close(c: *Callback, io: Io) void {
+        c.server.deinit(io);
+    }
+
+    fn wait(c: *Callback, io: Io, arena: Allocator) !Params {
+        const deadline = unixNow(io) + 300;
+        while (unixNow(io) < deadline) {
+            var fds = [_]std.posix.pollfd{.{ .fd = c.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&fds, 1000) == 0) continue;
+            var stream = try c.server.accept(io);
+            defer stream.close(io);
+            var buf: [8192]u8 = undefined;
+            var used: usize = 0;
+            while (used < buf.len and std.mem.find(u8, buf[0..used], "\r\n\r\n") == null) {
+                const n = std.posix.read(stream.socket.handle, buf[used..]) catch break;
+                if (n == 0) break;
+                used += n;
+            }
+            const target = requestTarget(buf[0..used]) orelse continue;
+            if (!std.mem.startsWith(u8, target, c.path)) {
+                respond(stream.socket.handle, "404 Not Found", "not the callback");
+                continue;
+            }
+            const params = parseAuthorization(try arena.dupe(u8, target));
+            if (params.code == null) {
+                respond(stream.socket.handle, "400 Bad Request", "No code in the redirect. Return to mcode and try again.");
+                return error.NoCode;
+            }
+            respond(stream.socket.handle, "200 OK", "Signed in. You can close this tab and return to mcode.");
+            return .{ .code = params.code.?, .state = params.state };
+        }
+        return error.TimedOut;
+    }
+
+    const Params = struct { code: []const u8, state: ?[]const u8 };
+
+    fn respond(fd: std.posix.fd_t, status: []const u8, body: []const u8) void {
+        var head: [256]u8 = undefined;
+        const text = std.fmt.bufPrint(&head, "HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, body.len }) catch return;
+        _ = std.os.linux.write(fd, text.ptr, text.len);
+        _ = std.os.linux.write(fd, body.ptr, body.len);
+    }
+};
+
+fn requestTarget(request: []const u8) ?[]const u8 {
+    var parts = std.mem.splitScalar(u8, request[0 .. std.mem.find(u8, request, "\r\n") orelse request.len], ' ');
+    _ = parts.next();
+    return parts.next();
+}
+
+pub const Parsed = struct { code: ?[]const u8 = null, state: ?[]const u8 = null };
+
+/// Accepts a redirect URL, `code#state`, or a bare code.
+pub fn parseAuthorization(input: []const u8) Parsed {
+    const value = std.mem.trim(u8, input, " \t\r\n");
+    if (value.len == 0) return .{};
+    if (std.mem.findScalar(u8, value, '?')) |q| {
+        var parsed: Parsed = .{};
+        var pairs = std.mem.splitScalar(u8, value[q + 1 ..], '&');
+        while (pairs.next()) |pair| {
+            const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+            const raw = pair[eq + 1 ..];
+            const decoded = percentDecodeInPlace(@constCast(raw));
+            if (std.mem.eql(u8, pair[0..eq], "code")) parsed.code = decoded;
+            if (std.mem.eql(u8, pair[0..eq], "state")) parsed.state = decoded;
+        }
+        return parsed;
+    }
+    if (std.mem.findScalar(u8, value, '#')) |h| return .{ .code = value[0..h], .state = value[h + 1 ..] };
+    return .{ .code = value };
+}
+
+/// Decodes %XX by compacting the slice; the result is a prefix of it.
+fn percentDecodeInPlace(s: []u8) []u8 {
+    var out: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            if (std.fmt.parseInt(u8, s[i + 1 ..][0..2], 16)) |b| {
+                s[out] = b;
+                out += 1;
+                i += 3;
+                continue;
+            } else |_| {}
+        }
+        s[out] = if (s[i] == '+') ' ' else s[i];
+        out += 1;
+        i += 1;
+    }
+    return s[0..out];
+}
+
+pub fn query(arena: Allocator, fields: []const [2][]const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (fields, 0..) |f, i| {
+        if (i > 0) try out.append(arena, '&');
+        try out.appendSlice(arena, f[0]);
+        try out.append(arena, '=');
+        for (f[1]) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
+                try out.append(arena, c);
+            } else try out.print(arena, "%{X:0>2}", .{c});
+        }
+    }
+    return out.items;
+}
+
+fn base64Url(arena: Allocator, bytes: []const u8) ![]const u8 {
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const out = try arena.alloc(u8, encoder.calcSize(bytes.len));
+    return encoder.encode(out, bytes);
+}
+
+fn jwtAccount(arena: Allocator, token: []const u8) ?[]const u8 {
+    var parts = std.mem.splitScalar(u8, token, '.');
+    _ = parts.next();
+    const payload = parts.next() orelse return null;
+    const decoder = std.base64.url_safe_no_pad.Decoder;
+    const size = decoder.calcSizeForSlice(std.mem.trimEnd(u8, payload, "=")) catch return null;
+    const buf = arena.alloc(u8, size) catch return null;
+    decoder.decode(buf, std.mem.trimEnd(u8, payload, "=")) catch return null;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, buf, .{}) catch return null;
+    if (root != .object) return null;
+    const claims = root.object.get("https://api.openai.com/auth") orelse return null;
+    return getString(claims, "chatgpt_account_id");
+}
+
+fn copilotBase(arena: Allocator, token: []const u8) ![]const u8 {
+    const at = std.mem.find(u8, token, "proxy-ep=") orelse return "https://api.individual.githubcopilot.com";
+    const rest = token[at + "proxy-ep=".len ..];
+    const host = rest[0 .. std.mem.findScalar(u8, rest, ';') orelse rest.len];
+    const api = if (std.mem.startsWith(u8, host, "proxy.")) host["proxy.".len..] else host;
+    return std.fmt.allocPrint(arena, "https://api.{s}", .{api});
+}
+
+pub fn getString(v: std.json.Value, key: []const u8) ?[]const u8 {
+    if (v != .object) return null;
+    const found = v.object.get(key) orelse return null;
+    return if (found == .string) found.string else null;
+}
+
+fn getInt(v: std.json.Value, key: []const u8) ?i64 {
+    if (v != .object) return null;
+    return switch (v.object.get(key) orelse return null) {
+        .integer => |i| i,
+        .float => |f| @intFromFloat(f),
+        else => null,
+    };
+}
+
+fn errorText(v: std.json.Value) ?[]const u8 {
+    if (getString(v, "error_description")) |s| return s;
+    if (v == .object) if (v.object.get("error")) |e| switch (e) {
+        .string => |s| return s,
+        .object => if (getString(e, "message")) |s| return s,
+        else => {},
+    };
+    return getString(v, "message");
+}
+
+test "authorization input in every shape" {
+    var buf1 = "http://localhost:1455/auth/callback?code=a%2Fb&state=xy".*;
+    const url = parseAuthorization(&buf1);
+    try std.testing.expectEqualStrings("a/b", url.code.?);
+    try std.testing.expectEqualStrings("xy", url.state.?);
+    const hash = parseAuthorization(" code#state ");
+    try std.testing.expectEqualStrings("state", hash.state.?);
+    try std.testing.expectEqualStrings("bare", parseAuthorization("bare").code.?);
+}
+
+test "catalog ids are unique and complete" {
+    try std.testing.expectEqual(34, catalog.len);
+    for (catalog, 0..) |d, i| {
+        try std.testing.expect(d.id.len > 0 and d.name.len > 0);
+        if (d.kind != .copilot) try std.testing.expect(d.base_url.len > 0);
+        // Bare startup can't strand a hosted provider without a model.
+        // Local servers have no universal installed model to default to.
+        if (d.kind == .local) try std.testing.expect(d.default_model == null) else try std.testing.expect(d.default_model.?.len > 0);
+        if (d.kind == .api_key or d.kind == .openrouter) try std.testing.expect(d.env_key.?.len > 0);
+        for (catalog[i + 1 ..]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, d.id, other.id));
+            if (d.env_key) |key| if (other.env_key) |other_key|
+                try std.testing.expect(!std.mem.eql(u8, key, other_key));
+        }
+    }
+}
+
+fn testAuth(arena: Allocator, env: *const std.process.Environ.Map) Auth {
+    return .{
+        .gpa = arena,
+        .arena = arena,
+        .io = std.testing.io,
+        .env = env,
+        .client = .{ .allocator = arena, .io = std.testing.io },
+        .store = .{ .path = "/tmp/mcode-test/auth.json" },
+    };
+}
+
+test "every catalog provider resolves credentials, model and endpoints" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    var a = testAuth(alloc, &env);
+    defer a.deinit();
+
+    for (&catalog) |*d| {
+        if (d.env_key) |key| try env.put(key, "token");
+        switch (d.kind) {
+            .claude => try a.store.put(alloc, d.id, .{ .type = "oauth", .access = "token" }),
+            .chatgpt => try a.store.put(alloc, d.id, .{ .type = "oauth", .access = "token", .account_id = "acct-1" }),
+            .copilot => try a.store.put(alloc, d.id, .{
+                .type = "oauth",
+                .access = "tid=1;proxy-ep=proxy.individual.githubcopilot.com",
+                .refresh = "gh",
+            }),
+            .local => try a.store.put(alloc, d.id, .{ .key = "token", .model = "local-model" }),
+            .openrouter, .api_key => {},
+        }
+        const cfg = try a.resolveDefinition(d, null, null);
+        try std.testing.expectEqualStrings(d.id, cfg.id);
+        try std.testing.expectEqualStrings(d.default_model orelse "local-model", cfg.model);
+        try std.testing.expect(std.mem.endsWith(u8, cfg.endpoint, if (d.kind == .chatgpt) "/codex/responses" else switch (d.protocol) {
+            .chat => "/chat/completions",
+            .anthropic => "/messages",
+            .responses => "/responses",
+        }));
+        try std.testing.expect(std.mem.endsWith(u8, cfg.models_url, if (d.kind == .chatgpt) "/codex/models" else "/models"));
+        const wanted = if (d.protocol == .anthropic and d.kind == .api_key) "x-api-key" else "Authorization";
+        var found = false;
+        for (cfg.headers) |header| if (std.mem.eql(u8, header.name, wanted)) {
+            found = true;
+            if (d.kind != .copilot)
+                try std.testing.expectEqualStrings(if (d.protocol == .anthropic and d.kind == .api_key) "token" else "Bearer token", header.value);
+        };
+        try std.testing.expect(found);
+    }
+
+    // A key stays optional for a local server.
+    a.store.get("ollama").?.* = .{ .type = "local", .model = "local-model" };
+    const local = try a.resolveDefinition(find("ollama").?, null, null);
+    try std.testing.expectEqual(0, local.headers.len);
+}
+
+test "NVIDIA model precedence" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    var a = testAuth(alloc, &env);
+    defer a.deinit();
+    try a.store.put(alloc, "nvidia", .{ .key = "token" });
+
+    try std.testing.expectEqualStrings("qwen/qwen4-35b-a3b", (try a.resolve(.{})).model);
+    a.store.get("nvidia").?.model = "saved-model";
+    try std.testing.expectEqualStrings("saved-model", (try a.resolve(.{})).model);
+    try env.put("MCODE_MODEL", "env-model");
+    try std.testing.expectEqualStrings("env-model", (try a.resolve(.{})).model);
+    try std.testing.expectEqualStrings("explicit-model", (try a.resolve(.{ .model = "explicit-model" })).model);
+}
+
+test "jwt account id and copilot base" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const payload = try base64Url(arena.allocator(), "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-1\"}}");
+    const token = try std.fmt.allocPrint(arena.allocator(), "x.{s}.y", .{payload});
+    try std.testing.expectEqualStrings("acct-1", jwtAccount(arena.allocator(), token).?);
+    try std.testing.expectEqualStrings("https://api.individual.githubcopilot.com", try copilotBase(arena.allocator(), "tid=1;proxy-ep=proxy.individual.githubcopilot.com;exp=2"));
+}
+
+fn unixNow(io: Io) i64 {
+    return @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+}
+
+test "a process waiting on the store lock reuses the refreshed token" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    var a = testAuth(alloc, &env);
+    defer a.deinit();
+    const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    a.store.path = try std.fmt.allocPrint(alloc, "{s}/auth.json", .{dir});
+    try a.store.put(alloc, "claude", .{
+        .type = "oauth",
+        .access = "old",
+        .refresh = "spendable-once",
+        .expires = 1,
+    });
+
+    // Another process holds the lock while it does what a refresh would do:
+    // replace the expired credential, then release. This process must wait
+    // for it and reuse that token rather than present the same refresh
+    // token to Claude itself, which would fail here on the network.
+    const script = try std.fmt.allocPrint(alloc, "touch {s}/ready; sleep 0.3; printf '%s' '{{\"default\":\"claude\",\"providers\":{{\"claude\":{{\"type\":\"oauth\",\"access\":\"new\",\"refresh\":\"next\",\"expires\":{d}}}}}}}' > {s}/auth.json", .{ dir, a.now() + 3600, dir });
+    const lock_path = try std.fmt.allocPrint(alloc, "{s}/auth.json.lock", .{dir});
+    var child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "flock", lock_path, "bash", "-c", script },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer _ = child.wait(std.testing.io) catch unreachable;
+    while (true) {
+        Io.Dir.cwd().access(std.testing.io, try std.fmt.allocPrint(alloc, "{s}/ready", .{dir}), .{}) catch {
+            try std.testing.io.sleep(.fromMilliseconds(5), .real);
+            continue;
+        };
+        break;
+    }
+
+    const start = Io.Clock.awake.now(std.testing.io).nanoseconds;
+    const cfg = try a.resolveDefinition(find("claude").?, null, null);
+    const elapsed_ms = @divTrunc(Io.Clock.awake.now(std.testing.io).nanoseconds - start, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms >= 150);
+    try std.testing.expectEqualStrings("new", a.store.get("claude").?.access.?);
+    var bearer = false;
+    for (cfg.headers) |h| if (std.mem.eql(u8, h.name, "Authorization")) {
+        bearer = std.mem.eql(u8, h.value, "Bearer new");
+    };
+    try std.testing.expect(bearer);
+}
+
+test "loopback callback receives code and state" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var server = try Callback.listen(std.testing.io, 0, "/callback");
+    defer server.close(std.testing.io);
+    const url = try std.fmt.allocPrint(arena.allocator(), "http://127.0.0.1:{d}/callback?code=abc%2F1&state=xy", .{server.port});
+    var child = try std.process.spawn(std.testing.io, .{ .argv = &.{ "curl", "-s", url }, .stdout = .ignore, .stderr = .ignore });
+    const params = try server.wait(std.testing.io, arena.allocator());
+    _ = try child.wait(std.testing.io);
+    try std.testing.expectEqualStrings("abc/1", params.code);
+    try std.testing.expectEqualStrings("xy", params.state.?);
+}
+
+test "copilot inference uses the identity its token was issued to" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env = std.process.Environ.Map.init(arena.allocator());
+    var a = testAuth(arena.allocator(), &env);
+    defer a.deinit();
+    try a.store.put(arena.allocator(), "copilot", .{
+        .type = "oauth",
+        .access = "tid=1;proxy-ep=proxy.individual.githubcopilot.com",
+        .refresh = "gh",
+        .expires = 0,
+    });
+    const cfg = try a.resolveDefinition(find("copilot").?, null, null);
+    try std.testing.expectEqualStrings(copilot_user_agent, cfg.user_agent);
+    try std.testing.expectEqualStrings("https://api.individual.githubcopilot.com/chat/completions", cfg.endpoint);
+    var editor = false;
+    for (cfg.headers) |h| if (std.mem.eql(u8, h.name, "Copilot-Integration-Id")) {
+        editor = true;
+    };
+    try std.testing.expect(editor);
+}

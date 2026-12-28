@@ -1,0 +1,1630 @@
+//! A terminal user interface library for Linux and Zig, with no
+//! dependencies beyond the standard library.
+//!
+//! `Session` owns raw terminal modes and turns stdin into events; `Canvas`
+//! composes a frame in cells, and the widgets draw into clipped views of
+//! it. Inline interfaces keep finished output in normal scrollback, while
+//! `Session.Options.alternate_screen` gives full-screen programs their own
+//! surface. `Editor` builds multiline input on those same pieces.
+//! `Markdown` draws complete documents or streamed lines, including
+//! fenced SVG and Mermaid flowchart diagrams. `Svg` and `Mermaid` also
+//! render on their own. stdin and the supplied writer (stdout) must be
+//! the same terminal.
+//!
+//! ```zig
+//! const tui = @import("tui");
+//! var session = try tui.Session.init(allocator, writer, .{ .alternate_screen = true, .mouse = true });
+//! defer session.deinit();
+//! var canvas = tui.Canvas.init(allocator);
+//! defer canvas.deinit();
+//! var list = tui.List{ .items = &.{ "one", "two" } };
+//! while (true) {
+//!     const view = try canvas.begin(tui.size());
+//!     var areas: [2]tui.Rect = undefined;
+//!     const rows = tui.split(.{ .cols = view.cols, .rows = view.rows }, .vertical, &.{ .{ .flex = 1 }, .{ .fixed = 1 } }, 0, &areas);
+//!     try list.draw(try (tui.Panel{ .title = "Files" }).draw(rows[0].view(view)));
+//!     try tui.statusBar(rows[1].view(view), "q quits", "", .{ .dim = true });
+//!     try session.present(&canvas, .{ .row = 0, .col = 0 });
+//!     switch (try session.next(-1)) {
+//!         .key => |key| if (key.code == .character and key.char == 'q') break else _ = list.handleKey(key),
+//!         .resize => try session.clear(),
+//!         .eof => break,
+//!         else => {},
+//!     }
+//! }
+//! ```
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+pub const terminal = @import("terminal.zig");
+pub const events = @import("events.zig");
+pub const session = @import("session.zig");
+pub const canvas = @import("canvas.zig");
+pub const widgets = @import("widgets.zig");
+pub const markdown = @import("markdown.zig");
+pub const mermaid = @import("mermaid.zig");
+pub const svg = @import("svg.zig");
+
+pub const Size = terminal.Size;
+pub const Position = terminal.Position;
+pub const Region = terminal.Region;
+pub const size = terminal.size;
+/// One sanitized line within a cell limit, with an ellipsis when clipped.
+pub const preview = terminal.preview;
+pub const textWidth = terminal.textWidth;
+pub const Session = session.Session;
+pub const Event = events.Event;
+pub const Key = events.Key;
+pub const Code = events.Code;
+pub const Mouse = events.Mouse;
+pub const Decoder = events.Decoder;
+pub const Canvas = canvas.Canvas;
+pub const View = canvas.View;
+pub const Style = canvas.Style;
+pub const Color = canvas.Color;
+pub const Rect = widgets.Rect;
+pub const Direction = widgets.Direction;
+pub const Constraint = widgets.Constraint;
+pub const split = widgets.split;
+pub const Alignment = widgets.Alignment;
+pub const Wrap = widgets.Wrap;
+pub const TextOptions = widgets.TextOptions;
+pub const drawText = widgets.drawText;
+pub const drawPreview = widgets.drawPreview;
+pub const Span = widgets.Span;
+pub const drawSpans = widgets.drawSpans;
+pub const measureSpans = widgets.measureSpans;
+pub const Markdown = markdown.Markdown;
+pub const Mermaid = mermaid.Chart;
+pub const Svg = svg.Svg;
+pub const Border = widgets.Border;
+pub const Panel = widgets.Panel;
+pub const Scroll = widgets.Scroll;
+pub const drawScrollbar = widgets.drawScrollbar;
+pub const List = widgets.List;
+pub const Table = widgets.Table;
+pub const Tabs = widgets.Tabs;
+pub const Focus = widgets.Focus;
+pub const progress = widgets.progress;
+pub const statusBar = widgets.statusBar;
+pub const checkbox = widgets.checkbox;
+
+/// Write trusted text in one style. Sanitize untrusted text first, or draw
+/// it into a Canvas, which never parses ANSI.
+pub fn styled(w: *Writer, style: Style, text: []const u8) !void {
+    try style.start(w);
+    try w.writeAll(text);
+    try style.end(w);
+}
+
+/// A whole-draft completion. It appears while it's a prefix match for a
+/// single token at the cursor; an exact match closes the menu, so Enter can
+/// submit it.
+pub const Choice = struct {
+    text: []const u8,
+    description: []const u8,
+};
+
+/// Plain text before the first line. Continuation lines indent by its width
+/// in cells; set `width` only when the terminal would measure it differently.
+pub const Prompt = struct {
+    text: []const u8,
+    style: Style = .{},
+    width: usize = 0,
+};
+
+/// Opt-in decorations for the editor's live draft: a frame around it, a
+/// placeholder while it's empty, and a footer under any completion menu.
+/// The strings are borrowed, so they must outlive the editing.
+///
+/// None of this reaches scrollback. Submitted or cancelled input still
+/// collapses to the plain prompt at full height, and a screen that can't
+/// spare eight cells to type in, a draft row, the frame and footer, and a
+/// menu row when choices match gets that same plain prompt live. A footer
+/// row appears only when either side has text, and the right side keeps
+/// its room on narrow terminals. `max_cols` caps the whole editor, plain
+/// scrollback included; zero means no cap.
+pub const Chrome = struct {
+    placeholder: []const u8 = "",
+    footer_left: []const u8 = "",
+    footer_right: []const u8 = "",
+    border: Border = .rounded,
+    border_style: Style = .{ .dim = true },
+    footer_style: Style = .{ .dim = true },
+    // Italic alone: dim on top of a theme's own muted text isn't legible.
+    placeholder_style: Style = .{ .italic = true },
+    max_cols: usize = 0,
+};
+
+/// Work in progress, borrowed for one compose. When the chrome has a
+/// footer the status takes its left side in cyan, `metrics` intact after
+/// it and the shortcuts still on the right while there's room for all
+/// three; a modal or the plain prompt can't show it, and `Draft` says so
+/// rather than letting the phase vanish quietly.
+pub const Status = struct {
+    text: []const u8,
+    metrics: []const u8 = "",
+};
+
+test {
+    std.testing.refAllDecls(@This());
+}
+
+/// A panel that temporarily replaces the composer inside the same live
+/// region. The editor routes input to it wherever input arrives — the
+/// blocking prompt or `pollInput` during output — so opening one never
+/// pauses the work behind it and nothing reaches scrollback. `submit`
+/// claims a submitted draft (a command, say) by returning true; the
+/// draft clears and no prompt ends. While `active`, `render` draws in
+/// place of the draft and `event` receives every key and paste.
+pub const Modal = struct {
+    ctx: *anyopaque,
+    submit: *const fn (*anyopaque, []const u8) anyerror!bool,
+    active: *const fn (*anyopaque) bool,
+    /// Background work needs timeout events; an idle modal costs none.
+    polling: *const fn (*anyopaque) bool,
+    event: *const fn (*anyopaque, Event) anyerror!void,
+    render: *const fn (*anyopaque, *Canvas, Size) anyerror!Position,
+};
+
+pub const Editor = struct {
+    gpa: Allocator,
+    w: *Writer,
+    prompt: Prompt,
+    term: Session,
+    frame: Canvas,
+    /// Null keeps the plain prompt. Set it before `readLine`.
+    chrome: ?Chrome = null,
+    text: std.ArrayList(u8) = .empty,
+    cursor: usize = 0,
+    screen_dirty: bool = false,
+    choices: []const Choice = &.{},
+    choice: usize = 0,
+    menu_dismissed: bool = false,
+    /// First wrapped row in the viewport. It only moves when it must, so
+    /// editing the middle of a long prompt doesn't make the screen jump.
+    view_start: usize = 0,
+    rows: std.ArrayList(Row) = .empty,
+    history: std.ArrayList([]const u8) = .empty,
+    /// Index into history; its length means the draft being typed.
+    at: usize = 0,
+    draft: std.ArrayList(u8) = .empty,
+    draft_cursor: usize = 0,
+    /// Milliseconds, not whole seconds: taps crossing a second boundary
+    /// must not look a second apart.
+    ctrl_c_at: ?i64 = null,
+    /// The line `readLine` last returned. It can't borrow `text`: the
+    /// caller runs a whole turn on it while typeahead drafts the next one.
+    submitted: std.ArrayList(u8) = .empty,
+    /// A submit, cancel, exit or EOF that typeahead already reached. The
+    /// bytes after it stay undecoded, for the prompt after that one.
+    queued: ?Action = null,
+    /// During output a caller can accept submissions immediately. Each
+    /// accepted line borrows its storage from history, not the live draft.
+    accept: ?*const fn ([]const u8) bool = null,
+    modal: ?Modal = null,
+    pending: std.ArrayList([]const u8) = .empty,
+    /// Set around `composeDraft` while work runs; never kept past it, so
+    /// the idle prompt can't inherit a finished turn's spinner.
+    status: ?Status = null,
+    status_shown: bool = false,
+    /// Terminal size the live region was last drawn for; zero where it
+    /// isn't known. A draft composed into someone else's layout knows
+    /// the width but not the screen height, which the anchor carries.
+    /// Reflowed rows aren't reachable by counting, whatever drew them.
+    drawn_cols: usize = 0,
+    drawn_rows: usize = 0,
+    /// Where `pollInput` looks for typeahead. The session owns stdin in
+    /// normal use; tests point this at a pipe.
+    input_fd: std.posix.fd_t = 0,
+
+    const Row = struct { start: usize, end: usize, indent: usize };
+
+    /// Captures the terminal settings that `deinit` and `restore` put back.
+    /// Nothing changes on screen until `readLine` or `beginOutput`.
+    pub fn init(gpa: Allocator, w: *Writer, prompt: Prompt) !Editor {
+        return .{
+            .gpa = gpa,
+            .w = w,
+            .prompt = prompt,
+            .term = try Session.capture(gpa, w, .{}),
+            .frame = Canvas.init(gpa),
+        };
+    }
+
+    pub fn deinit(e: *Editor) void {
+        e.term.stop();
+        e.term.restore();
+        e.freeAllocations();
+    }
+
+    fn freeAllocations(e: *Editor) void {
+        for (e.history.items) |h| e.gpa.free(h);
+        e.history.deinit(e.gpa);
+        e.pending.deinit(e.gpa);
+        e.draft.deinit(e.gpa);
+        e.rows.deinit(e.gpa);
+        e.text.deinit(e.gpa);
+        e.submitted.deinit(e.gpa);
+        e.frame.deinit();
+        e.term.decoder.deinit(e.gpa);
+        e.term.region.deinit();
+    }
+
+    /// Puts the captured settings back immediately. A signal handler can
+    /// call this before exiting; it doesn't allocate or touch the writer.
+    pub fn restore(e: *const Editor) void {
+        e.term.restore();
+    }
+
+    /// Switches to the mode used while the caller produces output. Echo
+    /// stays off, so keys typed ahead wait for the next prompt, but Ctrl-C
+    /// raises a signal again.
+    pub fn beginOutput(e: *Editor) !void {
+        try e.term.beginOutput();
+    }
+
+    pub fn clearScreen(e: *Editor) !void {
+        try e.clearScreenAt(terminal.size());
+    }
+
+    pub fn clearScreenAt(e: *Editor, screen: Size) !void {
+        try e.term.clearAt(screen);
+        e.screen_dirty = false;
+        e.drawn_cols = screen.cols;
+        e.drawn_rows = screen.rows;
+    }
+
+    /// The size to write permanent rows at, clearing first if the screen
+    /// changed under the anchor or a resize is still pending. Reflow can
+    /// move the insertion point even with nothing live, so a new width
+    /// clears too; a presenter that already drew at that width recorded
+    /// it, and this stays quiet.
+    pub fn syncedScreen(e: *Editor) !Size {
+        const current = terminal.size();
+        if (e.screen_dirty or e.anchorStale(current) or
+            (e.term.region.anchor != null and e.drawn_cols != 0 and e.drawn_cols != current.cols))
+            try e.clearScreenAt(current);
+        return current;
+    }
+
+    fn anchorStale(e: *const Editor, current: Size) bool {
+        const a = e.term.region.anchor orelse return false;
+        return a.screen != @max(1, current.rows);
+    }
+
+    /// Permanent rows just written outside the region, and the blank-row
+    /// case of the same bookkeeping. Everything that touches the writer
+    /// directly goes through one of these or the anchor drifts.
+    pub fn committed(e: *Editor, rows: usize) void {
+        e.term.region.advance(rows);
+    }
+
+    pub fn blankLine(e: *Editor) !void {
+        try e.w.writeByte('\n');
+        e.committed(1);
+    }
+
+    /// The array must outlive the editor.
+    pub fn setChoices(e: *Editor, choices: []const Choice) void {
+        e.choices = choices;
+        e.choice = 0;
+    }
+
+    pub fn remember(e: *Editor, line: []const u8) !void {
+        defer e.at = e.history.items.len; // the draft follows whatever history now holds
+        if (e.history.items.len > 0 and std.mem.eql(u8, e.history.items[e.history.items.len - 1], line)) return;
+        const copy = try e.gpa.dupe(u8, line);
+        errdefer e.gpa.free(copy);
+        try e.history.append(e.gpa, copy);
+    }
+
+    /// Record a Ctrl-C that arrived as a signal while the caller was
+    /// working, so the next prompt treats another tap as the second one
+    /// instead of losing the first at the boundary.
+    pub fn noteCtrlC(e: *Editor) void {
+        e.ctrl_c_at = session.milliseconds();
+    }
+
+    /// Reads one submitted input, which may contain newlines. The result is
+    /// valid until the next call; null means the terminal closed or
+    /// a second Ctrl-C arrived within the window. The first Ctrl-C abandons
+    /// the current draft and starts a fresh prompt.
+    ///
+    /// A draft `pollInput` typed during output isn't cleared here, and
+    /// neither is a region the caller presented it in: this picks both up
+    /// where they stand, so the composer under a turn becomes the prompt
+    /// after it without a redraw in between. Submitting clears the draft
+    /// instead, into storage of its own.
+    pub fn readLine(e: *Editor) !?[]const u8 {
+        try e.term.start();
+        defer e.term.stop();
+        while (true) {
+            var action: ?Action = e.queued;
+            e.queued = null;
+            if (action == null) {
+                // One draw per burst of input, not per pasted byte. Resize
+                // wakes the same wait; it doesn't need a key or a timer.
+                if (!e.term.buffered()) try e.draw(false);
+                const timeout: i32 = if (e.modal) |modal|
+                    if (modal.active(modal.ctx) and modal.polling(modal.ctx)) 50 else -1
+                else
+                    -1;
+                action = try e.applyEvent(try e.term.next(timeout));
+            }
+            switch (action orelse continue) {
+                .none => {},
+                .eof => {
+                    try e.term.region.erase(e.w);
+                    try e.w.flush();
+                    return null;
+                },
+                .submit => {
+                    e.ctrl_c_at = null;
+                    return try e.takeLine();
+                },
+                .cancel => {
+                    // Redraw in place: only submitted drafts belong in scrollback.
+                    e.resetDraft();
+                    if (e.secondCtrlC()) {
+                        try e.term.region.erase(e.w);
+                        return null;
+                    }
+                },
+            }
+        }
+    }
+
+    const Action = enum { none, submit, cancel, eof };
+
+    /// Leave the submitted input in scrollback and hand it over in storage
+    /// of its own, with the draft already clear for whatever comes next.
+    fn takeLine(e: *Editor) ![]const u8 {
+        try e.leave();
+        e.submitted.clearRetainingCapacity();
+        try e.submitted.appendSlice(e.gpa, e.text.items);
+        e.resetDraft();
+        return e.submitted.items;
+    }
+
+    fn resetDraft(e: *Editor) void {
+        e.text.clearRetainingCapacity();
+        e.draft.clearRetainingCapacity();
+        e.cursor = 0;
+        e.draft_cursor = 0;
+        e.choice = 0;
+        e.menu_dismissed = false;
+        e.view_start = 0;
+        e.at = e.history.items.len;
+    }
+
+    /// One decoded event against the draft, wherever it arrived. Completion
+    /// spends an Enter here, so a queued Enter means a submit and nothing
+    /// else. Returns the action that ends a prompt, if the event was one.
+    fn applyEvent(e: *Editor, event: Event) !?Action {
+        if (e.modal) |modal| if (modal.active(modal.ctx)) {
+            switch (event) {
+                .resize => e.screen_dirty = true,
+                .eof => return .eof,
+                else => try modal.event(modal.ctx, event),
+            }
+            return null;
+        };
+        switch (event) {
+            .resize => e.screen_dirty = true,
+            .eof => return .eof,
+            .paste => |text| try e.insert(text),
+            .key => |key| {
+                const action = try e.handleKey(key);
+                if (action == .submit and try e.completeChoice()) return null;
+                if (action == .submit) if (e.modal) |modal| {
+                    if (try modal.submit(modal.ctx, e.text.items)) {
+                        e.ctrl_c_at = null;
+                        e.resetDraft();
+                        return null;
+                    }
+                };
+                if (action != .none) return action;
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    /// True when the drain stops: a prompt-ending action is queued for
+    /// `readLine`, with every byte after it left undecoded.
+    fn polledAction(e: *Editor, action: Action) !bool {
+        if (action == .submit) if (e.accept) |accept| {
+            const text = std.mem.trim(u8, e.text.items, " \t\n");
+            if (text.len == 0 or accept(text)) {
+                if (text.len != 0) {
+                    try e.remember(e.text.items);
+                    try e.pending.append(e.gpa, e.history.items[e.history.items.len - 1]);
+                }
+                e.ctrl_c_at = null;
+                e.resetDraft();
+                return false;
+            }
+        };
+        e.queued = action;
+        return true;
+    }
+
+    /// Drain without blocking. An accepted Enter starts a fresh draft in
+    /// the same burst. Other prompt-ending actions stay with `readLine`,
+    /// along with all bytes after them. In output mode Ctrl-C signals.
+    pub fn pollInput(e: *Editor) !void {
+        if (e.queued != null) return;
+        if (e.modal) |modal| if (modal.active(modal.ctx) and modal.polling(modal.ctx))
+            try modal.event(modal.ctx, .timeout);
+        while (true) {
+            while (e.term.buffered()) {
+                const b = e.term.bytes[e.term.head];
+                e.term.head += 1;
+                if (try e.term.decoder.feed(e.gpa, b)) |event| {
+                    e.term.escape_at = null;
+                    if (try e.applyEvent(event)) |action|
+                        if (try e.polledAction(action)) return;
+                }
+            }
+            // A lone Esc expires here too, not only in the blocking
+            // prompt: during output the animation frames call back often
+            // enough, and Esc has to close a modal or menu while work runs.
+            if (e.term.decoder.pendingEscape()) {
+                const now = session.milliseconds();
+                if (e.term.escape_at == null) {
+                    e.term.escape_at = now;
+                } else if (now - e.term.escape_at.? >= 50) {
+                    e.term.escape_at = null;
+                    if (e.term.decoder.expire()) |event|
+                        if (try e.applyEvent(event)) |action|
+                            if (try e.polledAction(action)) return;
+                }
+            } else e.term.escape_at = null;
+            var fds = [_]std.posix.pollfd{.{ .fd = e.input_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&fds, 0) == 0) return;
+            if (fds[0].revents & std.posix.POLL.IN == 0) {
+                e.queued = .eof; // hung up or errored, with nothing left to read
+                return;
+            }
+            e.term.head = 0;
+            e.term.tail = std.posix.read(e.input_fd, &e.term.bytes) catch |err| switch (err) {
+                error.InputOutput => {
+                    e.queued = .eof;
+                    return;
+                },
+                else => |other| return other,
+            };
+            if (e.term.tail == 0) {
+                e.queued = .eof;
+                return;
+            }
+        }
+    }
+
+    /// A composed draft waiting in the editor's canvas.
+    pub const Draft = struct { rows: usize, cursor: Position, status_shown: bool = false };
+
+    /// Compose the draft for a terminal `screen.cols` wide, in at most
+    /// `screen.rows` rows, so a caller can stack its own live rows above
+    /// the composer and still keep the lot on screen. `writeDraft` emits
+    /// it; the cursor is relative to the draft's first row.
+    pub fn composeDraft(e: *Editor, screen: Size) !Draft {
+        e.drawn_cols = screen.cols;
+        e.drawn_rows = 0;
+        const cursor = try e.render(screen, false);
+        return .{ .rows = e.frame.rows, .cursor = cursor, .status_shown = e.status_shown };
+    }
+
+    pub fn writeDraft(e: *const Editor, w: *Writer) !void {
+        try e.frame.write(w);
+    }
+
+    /// The region the prompt draws in. A caller presenting the composer
+    /// under its own output presents in this one, or `readLine` couldn't
+    /// take the frame over where it stands.
+    pub fn region(e: *Editor) *Region {
+        return &e.term.region;
+    }
+
+    /// Every spelling the decoder knows lands here once, so legacy CSI,
+    /// kitty keys and raw controls can't drift apart.
+    fn handleKey(e: *Editor, key: Key) !Action {
+        const modified = key.ctrl or key.alt or key.shift;
+        switch (key.code) {
+            .enter => if (modified) try e.insert("\n") else return .submit,
+            .tab => if (key.shift) {
+                _ = e.moveChoice(true);
+            } else if (!try e.completeChoice()) try e.insert("\t"),
+            .backspace => e.remove(if (key.ctrl or key.alt) e.wordStart() else e.before(e.cursor), e.cursor),
+            .escape => e.menu_dismissed = true,
+            .up => try e.vertical(true, modified),
+            .down => try e.vertical(false, modified),
+            .left => e.cursor = if (modified) e.wordStart() else e.before(e.cursor),
+            .right => e.cursor = if (modified) e.wordEnd() else e.after(e.cursor),
+            .home => e.cursor = if (modified) 0 else e.lineStart(),
+            .end => e.cursor = if (modified) e.text.items.len else e.lineEnd(),
+            .delete => e.remove(e.cursor, if (modified) e.wordEnd() else e.after(e.cursor)),
+            .page_up => try e.recall(0),
+            .page_down => try e.recall(e.history.items.len),
+            .character => {
+                if (key.ctrl) switch (key.char) {
+                    'c' => return .cancel,
+                    'a' => e.cursor = e.lineStart(),
+                    'e' => e.cursor = e.lineEnd(),
+                    'u' => e.remove(e.lineStart(), e.cursor),
+                    'k' => e.remove(e.cursor, e.lineEnd()),
+                    'w' => e.remove(e.wordStart(), e.cursor),
+                    'p' => try e.vertical(true, false),
+                    'n' => try e.vertical(false, false),
+                    'l' => try e.clearScreen(),
+                    'j' => try e.insert("\n"),
+                    else => {},
+                } else if (key.alt) switch (key.char) {
+                    'b' => e.cursor = e.wordStart(),
+                    'f' => e.cursor = e.wordEnd(),
+                    'd' => e.remove(e.cursor, e.wordEnd()),
+                    '<' => try e.recall(0),
+                    '>' => try e.recall(e.history.items.len),
+                    else => {},
+                } else {
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(key.char, &buf) catch return .none;
+                    try e.insert(buf[0..n]);
+                }
+            },
+            else => {},
+        }
+        return .none;
+    }
+
+    fn secondCtrlC(e: *Editor) bool {
+        return e.secondCtrlCAt(session.milliseconds());
+    }
+    fn secondCtrlCAt(e: *Editor, now: i64) bool {
+        if (e.ctrl_c_at) |t| if (now - t < 2000) return true;
+        e.ctrl_c_at = now;
+        return false;
+    }
+
+    fn insert(e: *Editor, bytes: []const u8) !void {
+        try e.text.insertSlice(e.gpa, e.cursor, bytes);
+        e.cursor += bytes.len;
+        e.choice = 0;
+        e.menu_dismissed = false;
+    }
+
+    fn remove(e: *Editor, from: usize, to: usize) void {
+        e.text.replaceRangeAssumeCapacity(from, to - from, &.{});
+        e.cursor = from;
+        e.choice = 0;
+        e.menu_dismissed = false;
+    }
+
+    fn menuCount(e: *Editor) usize {
+        const text = e.text.items;
+        if (e.menu_dismissed or text.len == 0 or e.cursor != text.len) return 0;
+        if (std.mem.findAny(u8, text, " \t\n") != null) return 0;
+        var count: usize = 0;
+        for (e.choices) |choice| {
+            if (std.mem.eql(u8, choice.text, text)) return 0;
+            if (std.mem.startsWith(u8, choice.text, text)) count += 1;
+        }
+        return count;
+    }
+
+    fn choiceAt(e: *Editor, index: usize) Choice {
+        var seen: usize = 0;
+        for (e.choices) |choice| {
+            if (!std.mem.startsWith(u8, choice.text, e.text.items)) continue;
+            if (seen == index) return choice;
+            seen += 1;
+        }
+        unreachable;
+    }
+
+    fn moveChoice(e: *Editor, up: bool) bool {
+        const count = e.menuCount();
+        if (count == 0) return false;
+        e.choice = @min(e.choice, count - 1);
+        e.choice = if (up) (e.choice + count - 1) % count else (e.choice + 1) % count;
+        return true;
+    }
+
+    fn completeChoice(e: *Editor) !bool {
+        const count = e.menuCount();
+        if (count == 0) return false;
+        const choice = e.choiceAt(@min(e.choice, count - 1));
+        e.text.clearRetainingCapacity();
+        try e.text.appendSlice(e.gpa, choice.text);
+        e.cursor = e.text.items.len;
+        e.choice = 0;
+        return true;
+    }
+
+    /// Completion first, then the multiline draft, then history. A modified
+    /// arrow skips straight to history.
+    fn vertical(e: *Editor, up: bool, modified: bool) !void {
+        if (!modified and e.moveChoice(up)) return;
+        if (up) {
+            if (modified or !e.moveLine(true)) try e.recall(e.at -| 1);
+        } else if (modified or !e.moveLine(false)) {
+            try e.recall(@min(e.at + 1, e.history.items.len));
+        }
+    }
+
+    /// Keeps what's on screen before history replaces it: the draft with its
+    /// cursor, or edits made to a recalled entry.
+    fn stash(e: *Editor) !void {
+        if (e.at == e.history.items.len) {
+            e.draft.clearRetainingCapacity();
+            try e.draft.appendSlice(e.gpa, e.text.items);
+            e.draft_cursor = e.cursor;
+        } else if (!std.mem.eql(u8, e.history.items[e.at], e.text.items)) {
+            const copy = try e.gpa.dupe(u8, e.text.items);
+            e.gpa.free(e.history.items[e.at]);
+            e.history.items[e.at] = copy;
+        }
+    }
+
+    fn recall(e: *Editor, index: usize) !void {
+        if (index == e.at) return;
+        try e.stash();
+        e.at = index;
+        e.text.clearRetainingCapacity();
+        if (index < e.history.items.len) {
+            try e.text.appendSlice(e.gpa, e.history.items[index]);
+            e.cursor = e.text.items.len;
+        } else {
+            try e.text.appendSlice(e.gpa, e.draft.items);
+            e.cursor = @min(e.draft_cursor, e.text.items.len);
+        }
+        e.choice = 0;
+        e.menu_dismissed = false;
+    }
+
+    fn before(e: *Editor, i: usize) usize {
+        if (i == 0) return 0;
+        const start = if (std.mem.findScalarLast(u8, e.text.items[0..i], '\n')) |at| at + 1 else 0;
+        if (i == start) return i - 1;
+        var p = start;
+        var previous = start;
+        while (p < i) {
+            previous = p;
+            p += terminal.glyph(e.text.items[p..]).len;
+        }
+        return previous;
+    }
+
+    fn after(e: *Editor, i: usize) usize {
+        if (i >= e.text.items.len) return e.text.items.len;
+        return i + terminal.glyph(e.text.items[i..]).len;
+    }
+
+    fn lineStart(e: *Editor) usize {
+        return if (std.mem.findScalarLast(u8, e.text.items[0..e.cursor], '\n')) |i| i + 1 else 0;
+    }
+
+    fn lineEnd(e: *Editor) usize {
+        return std.mem.findScalarPos(u8, e.text.items, e.cursor, '\n') orelse e.text.items.len;
+    }
+
+    fn wordStart(e: *Editor) usize {
+        const s = e.text.items;
+        var p = e.cursor;
+        while (p > 0 and std.ascii.isWhitespace(s[p - 1])) p -= 1;
+        while (p > 0 and !std.ascii.isWhitespace(s[p - 1])) p -= 1;
+        return p;
+    }
+
+    fn wordEnd(e: *Editor) usize {
+        const s = e.text.items;
+        var p = e.cursor;
+        while (p < s.len and std.ascii.isWhitespace(s[p])) p += 1;
+        while (p < s.len and !std.ascii.isWhitespace(s[p])) p += 1;
+        return p;
+    }
+
+    /// Moves to the same column on the neighbouring line of the draft.
+    /// False when there isn't one, which is history's turn.
+    fn moveLine(e: *Editor, up: bool) bool {
+        const start = e.lineStart();
+        const end = e.lineEnd();
+        var target_start: usize = undefined;
+        var target_end: usize = undefined;
+        if (up) {
+            if (start == 0) return false;
+            target_end = start - 1;
+            target_start = if (std.mem.findScalarLast(u8, e.text.items[0..target_end], '\n')) |i| i + 1 else 0;
+        } else {
+            if (end == e.text.items.len) return false;
+            target_start = end + 1;
+            target_end = std.mem.findScalarPos(u8, e.text.items, target_start, '\n') orelse e.text.items.len;
+        }
+        const wanted = textWidth(e.text.items[start..e.cursor]);
+        var i = target_start;
+        var col: usize = 0;
+        while (i < target_end) {
+            const glyph = terminal.glyph(e.text.items[i..]);
+            if (col + glyph.width > wanted) break;
+            col += glyph.width;
+            i += glyph.len;
+        }
+        e.cursor = i;
+        return true;
+    }
+
+    /// Draws the finished input in full, then puts the cursor below it, so
+    /// a prompt taller than the screen still reaches scrollback intact.
+    /// The full draw carries no padding: the region collapses onto the
+    /// transcript and `present` erases the shrinkage, so the gap that held
+    /// the composer at the bottom never becomes scrollback's. Advancing
+    /// by the prompt after `present` grew the span for tall content lands
+    /// the same as counting from the span the prompt started with.
+    fn leave(e: *Editor) !void {
+        e.cursor = e.text.items.len;
+        try e.draw(true);
+        try e.w.writeByte('\n');
+        try e.w.flush();
+        e.committed(e.frame.rows);
+        e.term.region.reset();
+        e.view_start = 0;
+    }
+
+    /// Wraps the draft into rows of `usable` cells, a width the caller
+    /// keeps a cursor column short of the edge, so the cursor position
+    /// never depends on how the terminal handles its last column.
+    ///
+    /// A word that won't fit moves whole to the next row, like `drawText`:
+    /// only a word longer than a row of its own breaks by cells. Wrapped
+    /// rows keep `indent`, so the draft shares one gutter with its prompt
+    /// and explicit newlines; a row drops it only when the glyph starting
+    /// that row is too wide to fit beside it. Rows stay contiguous slices
+    /// of the draft, split only at newlines, and that's what keeps
+    /// `cursorAt` exact. Blanks before a moved word trail the row above.
+    /// One blank that lands exactly on the edge hides in that row too,
+    /// since the canvas clips it and the cursors on either side still land
+    /// on the edge and on the next row; further blanks start the next row,
+    /// where they stay countable. A cursor at a wrap point belongs to the
+    /// row below, and one on a newline to the end of its row.
+    fn layout(e: *Editor, usable: usize, indent: usize) !void {
+        e.rows.clearRetainingCapacity();
+        const s = e.text.items;
+        var start: usize = 0;
+        var row_indent = indent;
+        var col = indent;
+        var i: usize = 0;
+        // Where the word being scanned began, if blanks in this row came
+        // before it. Rescanning that word after a move is the only repeat.
+        var break_at: ?usize = null;
+        var after_blank = false;
+        while (i < s.len) {
+            if (s[i] == '\n') {
+                try e.rows.append(e.gpa, .{ .start = start, .end = i, .indent = row_indent });
+                i += 1;
+                start = i;
+                row_indent = indent;
+                col = indent;
+                break_at = null;
+                after_blank = false;
+                continue;
+            }
+            const glyph = terminal.glyph(s[i..]);
+            const blank = s[i] == ' ' or s[i] == '\t';
+            if (!blank and after_blank and i > start) break_at = i;
+            if (col + glyph.width > usable and col > 0) {
+                var end = i; // a long word, or a wide glyph, breaks by cells
+                if (blank and col == usable) {
+                    end = i + glyph.len; // hidden past the edge, see above
+                } else if (!blank) {
+                    if (break_at) |word| end = word;
+                }
+                if (end == start) {
+                    // Nothing fits beside the prompt, so this row alone
+                    // gives up the gutter instead of wrapping forever.
+                    row_indent = 0;
+                    col = 0;
+                    continue;
+                }
+                try e.rows.append(e.gpa, .{ .start = start, .end = end, .indent = row_indent });
+                start = end;
+                i = end;
+                row_indent = indent;
+                col = indent;
+                break_at = null;
+                after_blank = false;
+                continue;
+            }
+            col += glyph.width;
+            i += glyph.len;
+            after_blank = blank;
+        }
+        try e.rows.append(e.gpa, .{ .start = start, .end = s.len, .indent = row_indent });
+    }
+
+    fn cursorAt(e: *Editor) struct { row: usize, col: usize } {
+        for (e.rows.items, 0..) |row, i| {
+            const last = i + 1 == e.rows.items.len;
+            // A gap before the next row is the newline this row ends on.
+            // Without one the rows share the position, and a wrap point —
+            // a newline after a hidden blank included — belongs below.
+            if (e.cursor < row.end or (e.cursor == row.end and (last or e.rows.items[i + 1].start > e.cursor))) {
+                return .{ .row = i, .col = row.indent + textWidth(e.text.items[row.start..e.cursor]) };
+            }
+        }
+        unreachable; // every cursor position belongs to a row
+    }
+
+    fn draw(e: *Editor, full: bool) !void {
+        const screen = terminal.size();
+        // Terminal reflow makes the old rows unreachable by counting, so a
+        // resize starts cleanly instead of leaving fragments behind. The
+        // size checks cover a resize between output handing the composer
+        // over and the input loop starting to hear about them again,
+        // height included and even with nothing live: a span counted for
+        // the old screen would pad for rows that aren't there.
+        if (e.screen_dirty or e.anchorStale(screen) or
+            (e.term.region.height > 0 and ((e.drawn_cols != 0 and e.drawn_cols != screen.cols) or
+                (e.drawn_rows != 0 and e.drawn_rows != screen.rows))))
+            try e.clearScreenAt(screen);
+        e.drawn_cols = screen.cols;
+        e.drawn_rows = screen.rows;
+        const cursor = try e.render(screen, full);
+        // Padding above the composer, inside the region, holds its last
+        // row at the bottom. Differential presentation retransmits only
+        // rows that changed, so a draft growing into the gap costs the
+        // composer rows it was going to rewrite anyway. The full draw
+        // that leaves scrollback carries none.
+        const pad = if (full) 0 else e.term.region.padding(e.frame.rows);
+        const w = e.term.region.begin();
+        for (0..pad) |_| try w.writeByte('\n');
+        try e.frame.write(w);
+        try e.term.region.present(e.w, .{ .row = cursor.row + pad, .col = cursor.col });
+    }
+
+    /// Composes the rows that fit the screen, keeping the cursor among
+    /// them, and returns where the cursor goes. Drawing more rows than the
+    /// screen holds would leave the top of the prompt unreachable, since
+    /// the terminal clamps cursor-up at its edge, so the draft's viewport
+    /// gives way to the frame, menu and footer; `full` ignores the limit
+    /// and drops the chrome, because nothing needs to come back up.
+    fn render(e: *Editor, screen: Size, full: bool) !Position {
+        e.status_shown = false;
+        const screen_rows = @max(1, screen.rows);
+        var cols = screen.usable();
+        if (e.chrome) |c| if (c.max_cols > 0) {
+            cols = @min(cols, c.max_cols);
+        };
+        if (!full) if (e.modal) |modal| if (modal.active(modal.ctx))
+            return modal.render(modal.ctx, &e.frame, .{ .cols = cols, .rows = screen_rows });
+        const matches = if (full) 0 else e.menuCount();
+        if (matches > 0) e.choice = @min(e.choice, matches - 1);
+
+        // Chrome only when the screen can hold it alongside a menu row, if
+        // one is due. Typing `/` on a screen too short for both falls back
+        // to the plain prompt rather than hiding the choices it completes.
+        var chrome: ?Chrome = null;
+        var edge: usize = 0; // one cell of frame, none when plain or borderless
+        var footer_rows: usize = 0;
+        if (!full) if (e.chrome) |c| {
+            const border: usize = if (c.border == .none) 0 else 1;
+            const footer: usize = if (c.footer_left.len > 0 or c.footer_right.len > 0 or e.status != null) 1 else 0;
+            const menu_need: usize = @intFromBool(matches > 0);
+            if (cols -| border * 4 >= 8 and screen_rows >= border * 2 + footer + menu_need + 1) {
+                chrome = c;
+                edge = border;
+                footer_rows = footer;
+            }
+        };
+        // A framed row also pads a cell inside each border. The right one
+        // is the cursor's, so it never sits on the frame itself.
+        const draft_cols = cols - edge * 4;
+        const wanted = if (e.prompt.width > 0) e.prompt.width else textWidth(e.prompt.text);
+        // A prompt that leaves no room to type isn't worth drawing.
+        const indent = if (wanted < draft_cols) wanted else 0;
+        try e.layout(draft_cols, indent);
+        const at = e.cursorAt();
+        const menu_rows = if (matches == 0) 0 else @min(@min(matches, 5), screen_rows - edge * 2 - footer_rows - 1);
+        const draft_rows = screen_rows - edge * 2 - menu_rows - footer_rows;
+
+        var first: usize = 0;
+        var end = e.rows.items.len;
+        if (!full and end > draft_rows) {
+            if (at.row < e.view_start) e.view_start = at.row;
+            if (at.row >= e.view_start + draft_rows) e.view_start = at.row - draft_rows + 1;
+            e.view_start = @min(e.view_start, end - draft_rows);
+            first = e.view_start;
+            end = first + draft_rows;
+        } else e.view_start = 0;
+
+        const visible = end - first;
+        const view = try e.frame.begin(.{ .cols = cols, .rows = edge * 2 + visible + menu_rows + footer_rows });
+        const draft = if (chrome) |c| area: {
+            const interior = try (Panel{ .border = c.border, .style = c.border_style }).draw(view.sub(0, 0, cols, edge * 2 + visible));
+            break :area interior.sub(edge, 0, draft_cols, visible);
+        } else view.sub(0, 0, cols, visible);
+        for (e.rows.items[first..end], first..) |row, i| {
+            const y = i - first;
+            // The first row may have dropped the gutter for a wide glyph.
+            if (i == 0 and row.indent > 0) _ = try draft.text(0, y, e.prompt.text, e.prompt.style);
+            // The canvas makes a tab one cell, as the layout counted it.
+            _ = try draft.text(row.indent, y, e.text.items[row.start..row.end], .{});
+        }
+        if (chrome) |c| {
+            if (e.text.items.len == 0 and c.placeholder.len > 0) {
+                _ = try drawPreview(draft.sub(indent, 0, draft_cols - indent, 1), c.placeholder, c.placeholder_style);
+            }
+        }
+        // The chevron sits under the prompt, past the frame and its pad.
+        if (menu_rows > 0) try e.drawMenu(view.sub(edge * 2, edge * 2 + visible, cols - edge * 2, menu_rows), matches);
+        if (footer_rows > 0) {
+            const c = chrome.?;
+            const footer = view.sub(0, edge * 2 + visible + menu_rows, cols, 1);
+            if (e.status) |status| {
+                e.status_shown = true;
+                try drawStatus(footer, status, c.footer_right, c.footer_style);
+            } else {
+                // statusBar clips the left side first, so the summary survives.
+                try statusBar(footer, c.footer_left, c.footer_right, c.footer_style);
+            }
+        }
+        return .{ .row = edge + at.row - first, .col = edge * 2 + at.col };
+    }
+
+    fn drawMenu(e: *Editor, view: View, matches: usize) !void {
+        const first = @min(e.choice -| (view.rows - 1), matches - view.rows);
+        var name_width: usize = 0;
+        for (0..matches) |i| name_width = @max(name_width, textWidth(e.choiceAt(i).text));
+        for (0..view.rows) |y| {
+            const i = first + y;
+            const selected = i == e.choice;
+            const style: Style = if (selected) .{ .fg = .cyan, .bold = true } else .{};
+            if (view.cols == 1) {
+                _ = try view.text(0, y, if (selected) "›" else " ", style);
+                continue;
+            }
+            _ = try view.text(0, y, if (selected) "› " else "  ", style);
+            const choice = e.choiceAt(i);
+            const name_limit = @min(name_width, view.cols - 2);
+            _ = try drawPreview(view.sub(2, y, name_limit, 1), choice.text, style);
+            const used = 2 + name_limit + 2;
+            // Only an unselected description recedes; names stay legible.
+            if (view.cols > used) _ = try drawPreview(view.sub(used, y, view.cols - used, 1), choice.description, if (selected) .{} else .{ .dim = true });
+        }
+    }
+};
+
+/// The phase first, then its metrics whole, then the shortcuts. A long
+/// command clips with an ellipsis rather than eating the numbers after
+/// it, and on a narrow footer the shortcuts go before either does —
+/// they're the same every turn, and the status isn't.
+fn drawStatus(view: View, status: Status, right: []const u8, style: Style) !void {
+    const line = status.text[0 .. std.mem.findScalar(u8, status.text, '\n') orelse status.text.len];
+    const metrics = textWidth(status.metrics);
+    const shortcuts = textWidth(right);
+    // Room for a readable command beside the shortcuts, or no shortcuts.
+    const keep_right = shortcuts > 0 and view.cols >= shortcuts + metrics + 28;
+    const reserved = (if (metrics > 0) metrics + 2 else 0) + (if (keep_right) shortcuts + 2 else 0);
+    const used = try drawPreview(view.sub(0, 0, view.cols -| reserved, 1), line, .{ .fg = .cyan });
+    if (metrics > 0 and used + 2 + metrics <= view.cols)
+        _ = try view.text(used + 2, 0, status.metrics, style);
+    if (keep_right) _ = try drawPreview(view.sub(view.cols - shortcuts, 0, shortcuts, 1), right, style);
+}
+
+fn testEditor(w: *Writer) Editor {
+    return .{
+        .gpa = std.testing.allocator,
+        .w = w,
+        .prompt = .{ .text = "> " },
+        .term = .{ .gpa = std.testing.allocator, .w = w, .original = undefined, .options = .{}, .region = .init(std.testing.allocator) },
+        .frame = Canvas.init(std.testing.allocator),
+    };
+}
+
+/// Drive the real decoder and key handling, one byte at a time.
+fn feed(e: *Editor, bytes: []const u8) !Editor.Action {
+    var action: Editor.Action = .none;
+    for (bytes) |b| if (try e.term.decoder.feed(e.gpa, b)) |event| switch (event) {
+        .key => |key| action = try e.handleKey(key),
+        .paste => |text| try e.insert(text),
+        else => {},
+    };
+    return action;
+}
+
+fn setText(e: *Editor, text: []const u8) !void {
+    e.text.clearRetainingCapacity();
+    try e.text.appendSlice(e.gpa, text);
+    e.cursor = text.len;
+    e.view_start = 0;
+    e.choice = 0;
+    e.menu_dismissed = false;
+}
+
+fn expectCursor(e: *Editor, at: usize, row: usize, col: usize) !void {
+    e.cursor = at;
+    try std.testing.expectEqual(row, e.cursorAt().row);
+    try std.testing.expectEqual(col, e.cursorAt().col);
+}
+
+fn frameText(e: *Editor) ![]u8 {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try e.frame.write(&out.writer);
+    return std.testing.allocator.dupe(u8, out.written());
+}
+
+test "history keeps the draft, its cursor, and edits to recalled entries" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    try e.remember("old prompt");
+    try e.text.appendSlice(e.gpa, "half typed");
+    e.cursor = 4;
+    e.at = 1;
+
+    try e.recall(0);
+    try std.testing.expectEqualStrings("old prompt", e.text.items);
+    try e.insert("!");
+    try e.recall(1);
+    try std.testing.expectEqualStrings("half typed", e.text.items);
+    try std.testing.expectEqual(@as(usize, 4), e.cursor);
+    try e.recall(0);
+    try std.testing.expectEqualStrings("old prompt!", e.text.items);
+    // PageUp/PageDown and Alt-</> land on the same two ends.
+    try std.testing.expectEqual(Editor.Action.none, try feed(&e, "\x1b[6~"));
+    try std.testing.expectEqualStrings("half typed", e.text.items);
+}
+
+test "arrows move within a multiline draft before reaching history" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    try e.remember("earlier");
+    try e.text.appendSlice(e.gpa, "abcd\nx\nwxyz");
+    e.at = 1;
+    e.cursor = e.text.items.len; // end of the third line
+
+    _ = try feed(&e, "\x1b[A");
+    try std.testing.expectEqual(@as(usize, 6), e.cursor); // clamped to "x"
+    _ = try feed(&e, "\x1b[A");
+    try std.testing.expectEqual(@as(usize, 1), e.cursor); // same column above
+    _ = try feed(&e, "\x1b[A");
+    try std.testing.expectEqualStrings("earlier", e.text.items); // now history
+    _ = try feed(&e, "\x1b[B");
+    try std.testing.expectEqualStrings("abcd\nx\nwxyz", e.text.items);
+    try std.testing.expectEqual(@as(usize, 1), e.cursor);
+}
+
+test "modified arrows and Alt keys work by word" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    try e.text.appendSlice(e.gpa, "one two three");
+    e.cursor = e.text.items.len;
+
+    _ = try feed(&e, "\x1b[1;5D"); // Ctrl-Left; the ; used to discard the 1
+    try std.testing.expectEqual(@as(usize, 8), e.cursor);
+    _ = try feed(&e, "\x1bb"); // Alt-b
+    try std.testing.expectEqual(@as(usize, 4), e.cursor);
+    _ = try feed(&e, "\x1b[3;5~"); // Ctrl-Delete
+    try std.testing.expectEqualStrings("one  three", e.text.items);
+    _ = try feed(&e, "\x1bd"); // Alt-d
+    try std.testing.expectEqualStrings("one ", e.text.items);
+    _ = try feed(&e, "\x1b[Z"); // Shift-Tab does nothing, and eats nothing after it
+    try std.testing.expectEqualStrings("one ", e.text.items);
+}
+
+test "shift-enter inserts a newline while plain kitty enter submits" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    try e.text.appendSlice(e.gpa, "ab");
+    e.cursor = 1;
+    try std.testing.expectEqual(Editor.Action.none, try feed(&e, "\x1b[13;2u"));
+    try std.testing.expectEqualStrings("a\nb", e.text.items);
+    try std.testing.expectEqual(Editor.Action.submit, try feed(&e, "\x1b[13u"));
+}
+
+test "Ctrl-C taps across a second boundary exit; Ctrl-D does nothing" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    // 2ms apart, but a whole-second clock reads these as 1s apart.
+    try std.testing.expect(!e.secondCtrlCAt(999));
+    try std.testing.expect(e.secondCtrlCAt(1001));
+    e.ctrl_c_at = 0;
+    try std.testing.expect(!e.secondCtrlCAt(10_000));
+    try std.testing.expectEqual(Editor.Action.cancel, try feed(&e, "\x03"));
+
+    try std.testing.expectEqual(Editor.Action.none, try feed(&e, "\x04"));
+    try std.testing.expectEqualStrings("", e.text.items);
+    try e.insert("abc");
+    e.cursor = 1;
+    try std.testing.expectEqual(Editor.Action.none, try feed(&e, "\x04"));
+    try std.testing.expectEqualStrings("abc", e.text.items);
+    try std.testing.expectEqual(@as(usize, 1), e.cursor);
+    e.cursor = e.text.items.len;
+    // Bracketed paste reaches the draft sanitized, through the decoder.
+    _ = try feed(&e, "\x1b[200~\r\nx\x1b[31m\x1b[201~");
+    try std.testing.expectEqualStrings("abc\nx[31m", e.text.items);
+}
+
+test "layout wraps narrow screens and places the cursor on the right row" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    try e.text.appendSlice(e.gpa, "abcdef\n界x");
+
+    try e.layout(5, 2); // prompt plus three columns, then a wrap
+    try std.testing.expectEqual(@as(usize, 3), e.rows.items.len);
+    try std.testing.expectEqual(Editor.Row{ .start = 0, .end = 3, .indent = 2 }, e.rows.items[0]);
+    try std.testing.expectEqual(Editor.Row{ .start = 3, .end = 6, .indent = 2 }, e.rows.items[1]);
+    try std.testing.expectEqual(Editor.Row{ .start = 7, .end = 11, .indent = 2 }, e.rows.items[2]);
+
+    e.cursor = 3; // a wrap point belongs below, in the prompt's gutter
+    try std.testing.expectEqual(@as(usize, 1), e.cursorAt().row);
+    try std.testing.expectEqual(@as(usize, 2), e.cursorAt().col);
+    e.cursor = 6; // a newline ends its own row
+    try std.testing.expectEqual(@as(usize, 1), e.cursorAt().row);
+    try std.testing.expectEqual(@as(usize, 5), e.cursorAt().col);
+    e.cursor = e.text.items.len; // wide character counted twice
+    try std.testing.expectEqual(@as(usize, 2), e.cursorAt().row);
+    try std.testing.expectEqual(@as(usize, 5), e.cursorAt().col);
+
+    // Taller than any screen is fine at layout time; draw() windows it.
+    e.text.clearRetainingCapacity();
+    for (0..100) |_| try e.text.appendSlice(e.gpa, "line\n");
+    try e.layout(9, 2);
+    try std.testing.expectEqual(@as(usize, 101), e.rows.items.len);
+    e.cursor = 0;
+    try std.testing.expectEqual(@as(usize, 0), e.cursorAt().row);
+}
+
+test "layout moves whole words and keeps every cursor exact" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    const Row = Editor.Row;
+
+    // The second word had started on the first row, so it moves whole
+    // and leaves its space (and any leading blanks) trailing above.
+    try setText(&e, "aaa bbbbb");
+    try e.layout(7, 0);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 4, .indent = 0 }, .{ .start = 4, .end = 9, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 3, 0, 3); // on the trailing space
+    try expectCursor(&e, 4, 1, 0); // the wrap point belongs below
+    try setText(&e, "  aaa bbb");
+    try e.layout(6, 0);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 6, .indent = 0 }, .{ .start = 6, .end = 9, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 2, 0, 2);
+
+    // Wrapped rows share the prompt's gutter, whether a word moved, a
+    // long word breaks by cells, or a blank hid on the edge.
+    try setText(&e, "aaa bbb");
+    try e.layout(7, 2);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 4, .indent = 2 }, .{ .start = 4, .end = 7, .indent = 2 } }, e.rows.items);
+    try expectCursor(&e, 3, 0, 5);
+    try expectCursor(&e, 4, 1, 2);
+    try expectCursor(&e, 7, 1, 5);
+    try setText(&e, "aa bbbbbbbbb");
+    try e.layout(7, 2);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 3, .indent = 2 }, .{ .start = 3, .end = 8, .indent = 2 }, .{ .start = 8, .end = 12, .indent = 2 } }, e.rows.items);
+    try expectCursor(&e, 8, 2, 2);
+    try setText(&e, "abcde f");
+    try e.layout(7, 2);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 6, .indent = 2 }, .{ .start = 6, .end = 7, .indent = 2 } }, e.rows.items);
+    try expectCursor(&e, 5, 0, 7);
+    try expectCursor(&e, 6, 1, 2);
+
+    // A prompt leaving one cell can't hold a wide glyph beside it. That
+    // row gives up the gutter rather than wrapping forever.
+    try setText(&e, "a界b");
+    try e.layout(3, 2);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 1, .indent = 2 }, .{ .start = 1, .end = 5, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 1, 1, 0);
+    try expectCursor(&e, 4, 1, 2);
+    try expectCursor(&e, 5, 1, 3);
+
+    // A word longer than a row starts fresh, then breaks by cells.
+    try setText(&e, "aa bbbbbbbbb");
+    try e.layout(5, 0);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 3, .indent = 0 }, .{ .start = 3, .end = 8, .indent = 0 }, .{ .start = 8, .end = 12, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 8, 2, 0);
+
+    // One space on the exact edge hides there instead of indenting the
+    // next word; blanks beyond that one move down where they stay visible.
+    try setText(&e, "abcde fgh");
+    try e.layout(5, 0);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 6, .indent = 0 }, .{ .start = 6, .end = 9, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 5, 0, 5); // before the hidden space, on the edge
+    try expectCursor(&e, 6, 1, 0);
+    try setText(&e, "ab    cd");
+    try e.layout(4, 0);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 5, .indent = 0 }, .{ .start = 5, .end = 8, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 4, 0, 4); // the hidden third space
+    try expectCursor(&e, 5, 1, 0); // the fourth, moved below
+    try expectCursor(&e, 6, 1, 1);
+
+    // A tab is one blank cell, and it breaks a word just like a space.
+    try setText(&e, "aa\tbbbbb");
+    try e.layout(6, 0);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 3, .indent = 0 }, .{ .start = 3, .end = 8, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 2, 0, 2);
+    try expectCursor(&e, 3, 1, 0);
+
+    // Wide glyphs move with their word, or wrap whole when there's no
+    // word break; either way no cursor lands inside one.
+    try setText(&e, "abcd 界界");
+    try e.layout(7, 0);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 5, .indent = 0 }, .{ .start = 5, .end = 11, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 4, 0, 4);
+    try expectCursor(&e, 5, 1, 0);
+    try expectCursor(&e, 8, 1, 2);
+    try expectCursor(&e, 11, 1, 4);
+    try setText(&e, "abcde界x");
+    try e.layout(6, 0);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 5, .indent = 0 }, .{ .start = 5, .end = 9, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 5, 1, 0);
+    try expectCursor(&e, 8, 1, 2);
+
+    // A newline ends its own row, even the empty one a hidden blank left,
+    // and the next line takes the prompt's indent again.
+    try setText(&e, "abcde \nx");
+    try e.layout(5, 0);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 6, .indent = 0 }, .{ .start = 6, .end = 6, .indent = 0 }, .{ .start = 7, .end = 8, .indent = 0 } }, e.rows.items);
+    try expectCursor(&e, 5, 0, 5);
+    try expectCursor(&e, 6, 1, 0); // on the newline, not past the edge
+    try expectCursor(&e, 7, 2, 0);
+    try setText(&e, "aa bbb\ncc");
+    try e.layout(6, 2);
+    try std.testing.expectEqualSlices(Row, &.{ .{ .start = 0, .end = 3, .indent = 2 }, .{ .start = 3, .end = 6, .indent = 2 }, .{ .start = 7, .end = 9, .indent = 2 } }, e.rows.items);
+    try expectCursor(&e, 6, 1, 5);
+    try expectCursor(&e, 7, 2, 2);
+    try expectCursor(&e, 9, 2, 4);
+}
+
+test "chrome frames the draft, with the menu and footer below it" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    e.chrome = .{ .placeholder = "ask", .footer_left = "model", .footer_right = "help", .border_style = .{}, .footer_style = .{} };
+    const screen = Size{ .cols = 21, .rows = 10 }; // 20 usable, 16 to type in
+
+    // A border and a pad cell on each side put the prompt at column 2, and
+    // the empty draft's cursor sits on the italic placeholder.
+    try std.testing.expectEqual(Position{ .row = 1, .col = 4 }, try e.render(screen, false));
+    try std.testing.expectEqual(@as(usize, 20), e.frame.cols);
+    try std.testing.expectEqual(@as(usize, 4), e.frame.rows);
+    const empty = try frameText(&e);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqualStrings(
+        "╭──────────────────╮\n" ++
+            "│ > \x1b[3mask\x1b[0m            │\n" ++
+            "╰──────────────────╯\n" ++
+            "model           help",
+        empty,
+    );
+
+    // The frame grows with the draft, and typing takes the placeholder away.
+    try setText(&e, "one\ntwo\nthree");
+    try std.testing.expectEqual(Position{ .row = 3, .col = 9 }, try e.render(screen, false));
+    try std.testing.expectEqual(@as(usize, 6), e.frame.rows);
+    const grown = try frameText(&e);
+    defer std.testing.allocator.free(grown);
+    try std.testing.expect(std.mem.find(u8, grown, "ask") == null);
+
+    // A wrapped row keeps the prompt's gutter inside the frame.
+    try setText(&e, "aaaaaaaa bbbbbbbb cccc");
+    try std.testing.expectEqual(Position{ .row = 2, .col = 17 }, try e.render(screen, false));
+    try std.testing.expectEqual(@as(usize, 5), e.frame.rows);
+    const wrapped = try frameText(&e);
+    defer std.testing.allocator.free(wrapped);
+    try std.testing.expect(std.mem.find(u8, wrapped, "│   bbbbbbbb cccc") != null);
+
+    // A row filled to the edge keeps its cursor inside the frame: the
+    // trailing space hides, and the blank row below holds the end.
+    try setText(&e, "aaaaaaaaaaaaaa ");
+    try std.testing.expectEqual(Position{ .row = 2, .col = 4 }, try e.render(screen, false));
+    try std.testing.expectEqual(@as(usize, 5), e.frame.rows);
+    e.cursor = 14;
+    try std.testing.expectEqual(Position{ .row = 1, .col = 18 }, try e.render(screen, false));
+
+    // Choices go under the frame, and the footer stays last.
+    e.setChoices(&.{
+        .{ .text = "/new", .description = "Start fresh" },
+        .{ .text = "/help", .description = "List commands" },
+    });
+    try setText(&e, "/");
+    try std.testing.expectEqual(Position{ .row = 1, .col = 5 }, try e.render(screen, false));
+    try std.testing.expectEqual(@as(usize, 6), e.frame.rows);
+    const menu = try frameText(&e);
+    defer std.testing.allocator.free(menu);
+    try std.testing.expect(std.mem.find(u8, menu, "╰").? < std.mem.find(u8, menu, "/new").?);
+    try std.testing.expect(std.mem.find(u8, menu, "/new").? < std.mem.find(u8, menu, "model").?);
+    // The chevron aligns with the prompt. Only the unselected description
+    // is dim; both names, and the selected description, stay legible.
+    try std.testing.expect(std.mem.find(u8, menu, "\n  \x1b[1;36m› /new\x1b[0m   Start fr…") != null);
+    try std.testing.expect(std.mem.find(u8, menu, "\n    /help  \x1b[2mList com…\x1b[0m") != null);
+
+    // Borderless chrome still gets its placeholder, and an empty footer
+    // costs no row. No chrome at all is the plain prompt.
+    e.chrome = .{ .placeholder = "ask", .border = .none, .placeholder_style = .{ .fg = .red } };
+    try setText(&e, "");
+    try std.testing.expectEqual(Position{ .row = 0, .col = 2 }, try e.render(screen, false));
+    try std.testing.expectEqual(@as(usize, 1), e.frame.rows);
+    const borderless = try frameText(&e);
+    defer std.testing.allocator.free(borderless);
+    try std.testing.expect(std.mem.find(u8, borderless, "\x1b[31mask\x1b[0m") != null);
+    try std.testing.expect(std.mem.find(u8, borderless, "╭") == null);
+    e.chrome = null;
+    try std.testing.expectEqual(Position{ .row = 0, .col = 2 }, try e.render(screen, false));
+    const plain = try frameText(&e);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqualStrings(">", plain); // trailing blanks trim
+
+    // The bare menu keeps column 0, with the same styles as the framed one.
+    try setText(&e, "/");
+    try std.testing.expectEqual(Position{ .row = 0, .col = 3 }, try e.render(screen, false));
+    const bare_menu = try frameText(&e);
+    defer std.testing.allocator.free(bare_menu);
+    try std.testing.expect(std.mem.find(u8, bare_menu, "\n\x1b[1;36m› /new\x1b[0m   Start fresh") != null);
+    try std.testing.expect(std.mem.find(u8, bare_menu, "\n  /help  \x1b[2mList comma…\x1b[0m") != null);
+}
+
+test "chrome shrinks the draft to fit, falls back when tiny, and leaves scrollback plain" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    e.chrome = .{ .placeholder = "ask", .footer_left = "model", .footer_right = "help", .border_style = .{}, .footer_style = .{}, .max_cols = 20 };
+    const lines = "line\nline\nline\nline\nline\nline\nline\nline\nline\nline\nline\nlast";
+
+    // Twelve draft rows on an eight-row screen: five stay visible inside
+    // the frame, around the cursor at either end.
+    try setText(&e, lines);
+    try std.testing.expectEqual(Position{ .row = 5, .col = 8 }, try e.render(.{ .cols = 101, .rows = 8 }, false));
+    try std.testing.expectEqual(@as(usize, 20), e.frame.cols); // max_cols caps a wide terminal
+    try std.testing.expectEqual(@as(usize, 8), e.frame.rows);
+    e.cursor = 0;
+    try std.testing.expectEqual(Position{ .row = 1, .col = 4 }, try e.render(.{ .cols = 101, .rows = 8 }, false));
+    try std.testing.expectEqual(@as(usize, 8), e.frame.rows);
+
+    // A menu takes its rows from the draft too, never from the footer.
+    const long = "/" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaa";
+    e.setChoices(&.{
+        .{ .text = long ++ "1", .description = "one" },
+        .{ .text = long ++ "2", .description = "two" },
+        .{ .text = long ++ "3", .description = "three" },
+    });
+    try setText(&e, long); // five guttered rows, two of them visible
+    try std.testing.expectEqual(Position{ .row = 2, .col = 8 }, try e.render(.{ .cols = 21, .rows = 8 }, false));
+    try std.testing.expectEqual(@as(usize, 8), e.frame.rows);
+    const crowded = try frameText(&e);
+    defer std.testing.allocator.free(crowded);
+    try std.testing.expect(std.mem.find(u8, crowded, "›") != null);
+    try std.testing.expect(std.mem.find(u8, crowded, "help") != null);
+
+    // The footer's left side clips first, so its summary survives.
+    e.chrome.?.footer_left = "a very long provider and model name";
+    try setText(&e, "");
+    _ = try e.render(.{ .cols = 17, .rows = 10 }, false);
+    const narrow = try frameText(&e);
+    defer std.testing.allocator.free(narrow);
+    try std.testing.expect(std.mem.find(u8, narrow, "… help") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "model name") == null);
+    e.chrome.?.footer_left = "model";
+
+    // Too narrow to type eight cells in, or too short for the frame, is
+    // the plain prompt. Four rows can't frame a menu either, so typing
+    // `/` there keeps the choices visible instead of the chrome.
+    try std.testing.expectEqual(Position{ .row = 0, .col = 2 }, try e.render(.{ .cols = 10, .rows = 10 }, false));
+    try std.testing.expectEqual(@as(usize, 1), e.frame.rows);
+    try std.testing.expectEqual(Position{ .row = 0, .col = 2 }, try e.render(.{ .cols = 21, .rows = 3 }, false));
+    try std.testing.expectEqual(@as(usize, 1), e.frame.rows);
+    // A prompt that would consume the screen gives way entirely, and one
+    // leaving a single cell gives way to a wide glyph on its row.
+    try setText(&e, "abcd");
+    try std.testing.expectEqual(Position{ .row = 1, .col = 2 }, try e.render(.{ .cols = 3, .rows = 10 }, false));
+    try std.testing.expectEqual(@as(usize, 2), e.frame.rows);
+    try setText(&e, "界");
+    try std.testing.expectEqual(Position{ .row = 0, .col = 2 }, try e.render(.{ .cols = 4, .rows = 10 }, false));
+    const wide = try frameText(&e);
+    defer std.testing.allocator.free(wide);
+    try std.testing.expectEqualStrings("界", wide);
+    e.setChoices(&.{
+        .{ .text = "/new", .description = "Start fresh" },
+        .{ .text = "/help", .description = "List commands" },
+    });
+    try setText(&e, "/");
+    try std.testing.expectEqual(Position{ .row = 0, .col = 3 }, try e.render(.{ .cols = 21, .rows = 4 }, false));
+    try std.testing.expectEqual(@as(usize, 3), e.frame.rows);
+    // One more row frames it again, with the menu clipped to fit.
+    try std.testing.expectEqual(Position{ .row = 1, .col = 5 }, try e.render(.{ .cols = 21, .rows = 5 }, false));
+    try std.testing.expectEqual(@as(usize, 5), e.frame.rows);
+
+    // Scrollback gets every row of the plain prompt at the capped width,
+    // with no frame, menu, placeholder or footer left behind.
+    try setText(&e, lines);
+    try std.testing.expectEqual(Position{ .row = 11, .col = 6 }, try e.render(.{ .cols = 101, .rows = 8 }, true));
+    try std.testing.expectEqual(@as(usize, 20), e.frame.cols);
+    try std.testing.expectEqual(@as(usize, 12), e.frame.rows);
+    const left = try frameText(&e);
+    defer std.testing.allocator.free(left);
+    try std.testing.expect(std.mem.find(u8, left, "╭") == null);
+    try std.testing.expect(std.mem.find(u8, left, "model") == null);
+    try setText(&e, "/");
+    _ = try e.render(.{ .cols = 21, .rows = 10 }, true);
+    try std.testing.expectEqual(@as(usize, 1), e.frame.rows);
+    const submitted = try frameText(&e);
+    defer std.testing.allocator.free(submitted);
+    try std.testing.expectEqualStrings("> /", submitted);
+    try setText(&e, "aaaaaaaa bbbbbbbb cccc");
+    try std.testing.expectEqual(Position{ .row = 1, .col = 6 }, try e.render(.{ .cols = 21, .rows = 10 }, true));
+    const wrapped = try frameText(&e);
+    defer std.testing.allocator.free(wrapped);
+    try std.testing.expectEqualStrings("> aaaaaaaa bbbbbbbb\n  cccc", wrapped);
+}
+
+test "completion filters spellings and closes on an exact command" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    e.setChoices(&.{
+        .{ .text = "/new", .description = "Start fresh" },
+        .{ .text = "/help", .description = "List commands" },
+        .{ .text = "./new", .description = "Start fresh" },
+    });
+    try e.text.appendSlice(e.gpa, "/");
+    e.cursor = 1;
+    try std.testing.expectEqual(@as(usize, 2), e.menuCount());
+    try std.testing.expect(e.moveChoice(false));
+    try std.testing.expect(try e.completeChoice());
+    try std.testing.expectEqualStrings("/help", e.text.items);
+    try std.testing.expectEqual(@as(usize, 0), e.menuCount()); // Enter now submits
+    e.remove(0, e.text.items.len);
+    try e.insert("/tmp/file");
+    try std.testing.expectEqual(@as(usize, 0), e.menuCount());
+    try e.remember("same");
+    try e.remember("same");
+    try std.testing.expectEqual(@as(usize, 1), e.history.items.len);
+}
+
+test "clusters move and clip as terminal cells" {
+    var buf: [128]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    const family = "👨‍👩‍👧‍👦";
+    try e.text.appendSlice(e.gpa, "e\u{301}" ++ family ++ "🇫🇮1️⃣");
+    try std.testing.expectEqual(@as(usize, 7), textWidth(e.text.items));
+    e.cursor = e.text.items.len;
+    e.cursor = e.before(e.cursor);
+    e.cursor = e.before(e.cursor);
+    try std.testing.expectEqual(family.len + 3, e.cursor);
+    try std.testing.expectEqual(family.len + 3, e.after(3));
+
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try preview(&out.writer, "abc\x1b", 3);
+    try out.writer.writeByte('|');
+    try preview(&out.writer, "界界界", 5);
+    try out.writer.writeByte('|');
+    try preview(&out.writer, "abcdef", 4);
+    try out.writer.writeByte('|');
+    try preview(&out.writer, "a\tb\tc", 5); // tabs keep words apart, one cell each
+    try std.testing.expectEqualStrings("abc|界界…|abc…|a b c", out.written());
+}
+
+test "a region retransmits only changed rows and erases shrinkage" {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var region = Region.init(std.testing.allocator);
+    defer region.deinit();
+    try region.begin().writeAll("same\nold\nmenu");
+    try region.present(&out.writer, .{ .row = 1, .col = 3 });
+    out.writer.end = 0;
+    try region.begin().writeAll("same\nnew");
+    try region.present(&out.writer, .{ .row = 1, .col = 3 });
+    try std.testing.expect(std.mem.find(u8, out.written(), "same") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\x1b[Knew") != null);
+    // EL after a row would erase a full-width row's last pending-wrap cell.
+    try std.testing.expect(std.mem.find(u8, out.written(), "new\x1b[K") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\x1b[J") != null);
+    out.writer.end = 0;
+    try region.begin().writeAll("same\nnew");
+    try region.present(&out.writer, .{ .row = 1, .col = 3 });
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "typeahead drafts the next prompt and queues one submit at a time" {
+    const linux = std.os.linux;
+    var buf: [4096]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    e.input_fd = fds[0];
+
+    // The submitted line outlives the draft it came from: a turn runs on
+    // the one while typeahead fills the other.
+    try setText(&e, "first prompt");
+    const line = try e.takeLine();
+    try std.testing.expectEqualStrings("", e.text.items);
+    var bytes: []const u8 = "next one";
+    _ = linux.write(fds[1], bytes.ptr, bytes.len);
+    try e.pollInput();
+    try std.testing.expectEqualStrings("first prompt", line);
+    try std.testing.expectEqualStrings("next one", e.text.items);
+    try std.testing.expect(e.queued == null);
+
+    // The drain stops at the queued Enter. What followed it belongs to
+    // the prompt after, byte for byte.
+    bytes = "\rlater still\r";
+    _ = linux.write(fds[1], bytes.ptr, bytes.len);
+    try e.pollInput();
+    try std.testing.expectEqual(Editor.Action.submit, e.queued.?);
+    try std.testing.expectEqualStrings("next one", e.text.items);
+    e.queued = null; // what readLine does with it
+    try std.testing.expectEqualStrings("next one", try e.takeLine());
+    try e.pollInput();
+    try std.testing.expectEqualStrings("later still", e.text.items);
+    try std.testing.expectEqual(Editor.Action.submit, e.queued.?);
+    e.queued = null;
+    _ = try e.takeLine();
+
+    // An Enter that completes a command isn't a submit, queued or not.
+    e.setChoices(&.{.{ .text = "/help", .description = "List commands" }});
+    bytes = "/he\r";
+    _ = linux.write(fds[1], bytes.ptr, bytes.len);
+    try e.pollInput();
+    try std.testing.expectEqualStrings("/help", e.text.items);
+    try std.testing.expect(e.queued == null);
+    bytes = "\r";
+    _ = linux.write(fds[1], bytes.ptr, bytes.len);
+    try e.pollInput();
+    try std.testing.expectEqual(Editor.Action.submit, e.queued.?);
+}
+
+test "leaving collapses the padding out of the submitted prompt" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    const rows = terminal.size().rows;
+    e.term.region.anchorAt(rows, rows);
+    try e.text.appendSlice(testing.allocator, "hello");
+    e.cursor = 5;
+    try e.draw(false);
+    try testing.expectEqual(rows, e.term.region.height);
+    try testing.expect(std.mem.startsWith(u8, e.term.region.previous.written(), "\n"));
+
+    try e.leave();
+    // The region that settled was the prompt alone, the span lost only
+    // that row, and no leading blanks went to scrollback.
+    try testing.expectEqual(@as(usize, 1), e.frame.rows);
+    try testing.expectEqual(@max(1, rows -| 1), e.term.region.anchor.?.span);
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b[J") != null);
+
+    // A prompt taller than the screen still leaves whole, span floored.
+    e.resetDraft();
+    for (0..rows + 20) |_| try e.text.appendSlice(testing.allocator, "line\n");
+    e.cursor = e.text.items.len;
+    try e.leave();
+    try testing.expect(e.frame.rows > rows);
+    try testing.expectEqual(@as(usize, 1), e.term.region.anchor.?.span);
+}

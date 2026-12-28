@@ -1,0 +1,244 @@
+//! `mcode login`, `logout`, `providers` and `models`.
+
+const std = @import("std");
+const Io = std.Io;
+const auth = @import("auth.zig");
+const Auth = auth.Auth;
+const Settings = @import("settings.zig").Settings;
+
+pub const Ui = struct {
+    out: *Io.Writer,
+    err: *Io.Writer,
+    io: Io,
+    arena: std.mem.Allocator,
+
+    fn say(ctx: *anyopaque, text: []const u8) void {
+        const ui: *Ui = @ptrCast(@alignCast(ctx));
+        ui.out.writeAll(text) catch {};
+        ui.out.flush() catch {};
+    }
+
+    fn ask(ctx: *anyopaque, prompt: []const u8) anyerror![]const u8 {
+        const ui: *Ui = @ptrCast(@alignCast(ctx));
+        try ui.out.writeAll(prompt);
+        try ui.out.flush();
+        return ui.readLine(false);
+    }
+
+    fn readLine(ui: *Ui, hidden: bool) ![]const u8 {
+        const tty = Io.File.stdin().isTty(ui.io) catch false;
+        var original: ?std.posix.termios = null;
+        if (hidden and tty) {
+            original = std.posix.tcgetattr(0) catch null;
+            if (original) |o| {
+                var t = o;
+                t.lflag.ECHO = false;
+                std.posix.tcsetattr(0, .DRAIN, t) catch {};
+            }
+        }
+        defer if (original) |o| {
+            std.posix.tcsetattr(0, .DRAIN, o) catch {};
+            ui.out.writeByte('\n') catch {};
+            ui.out.flush() catch {};
+        };
+        var buf: [4096]u8 = undefined;
+        var reader = Io.File.stdin().readerStreaming(ui.io, &buf);
+        // takeDelimiter returns null at end of input with nothing read.
+        const line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+            error.StreamTooLong => return error.InputTooLong,
+            else => |e| return e,
+        };
+        return std.mem.trim(u8, try ui.arena.dupe(u8, line orelse ""), " \t\r");
+    }
+};
+
+pub const Options = struct {
+    id: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+    api_key_stdin: bool = false,
+    api_key_env: ?[]const u8 = null,
+    manual: bool = false,
+};
+
+pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Settings) !u8 {
+    if (std.mem.eql(u8, command, "providers")) return providers(a, ui, saved);
+    if (std.mem.eql(u8, command, "logout")) {
+        const id = options.id orelse return usage(ui, "logout needs a provider");
+        const lock = try a.store.lock(a.arena, a.io);
+        defer lock.close(a.io);
+        try a.store.load(a.arena, a.io);
+        if (!a.store.remove(id)) {
+            try ui.err.print("mcode: no saved sign-in for {s}\n", .{id});
+            try ui.err.flush();
+            return 1;
+        }
+        try a.store.save(a.arena, a.io);
+        saved.forgetProvider(id) catch {
+            try ui.err.print("mcode: signed out of {s}, but settings couldn't be updated: {s}\n", .{ id, saved.message });
+            try ui.err.flush();
+            return 1;
+        };
+        try ui.out.print("Signed out of {s}.\n", .{id});
+        try ui.out.flush();
+        return 0;
+    }
+    if (std.mem.eql(u8, command, "models")) return models(a, ui, options, saved);
+    return login(a, ui, options, saved);
+}
+
+fn usage(ui: *Ui, text: []const u8) !u8 {
+    try ui.err.print("mcode: {s}\nTry mcode --help.\n", .{text});
+    try ui.err.flush();
+    return 2;
+}
+
+pub fn status(store: *auth.Store, env: *const std.process.Environ.Map, d: *const auth.Definition) []const u8 {
+    if (store.get(d.id)) |c| {
+        if (std.mem.eql(u8, c.type, "oauth")) return "signed in";
+        if (c.key != null) return "key saved";
+    }
+    if (d.kind == .local) return "local";
+    if (d.env_key) |k| if (env.get(k) != null) return "env key";
+    return "-";
+}
+
+fn authMethod(kind: auth.Kind) []const u8 {
+    return switch (kind) {
+        .claude, .chatgpt, .copilot => "oauth",
+        .openrouter => "oauth/key",
+        .api_key => "api key",
+        .local => "local/key",
+    };
+}
+
+fn providers(a: *Auth, ui: *Ui, saved: *const Settings) !u8 {
+    const selected = saved.selectedProvider() orelse
+        if (saved.customEndpoint()) null else a.store.default_provider;
+    try ui.out.writeAll("     provider       auth      status     name                     key variable\n");
+    for (&auth.catalog) |*d| {
+        const mark = if (selected) |def| if (std.mem.eql(u8, def, d.id)) "*" else " " else " ";
+        try ui.out.print("  {s}  {s:<14} {s:<9} {s:<10} {s:<24} {s}\n", .{
+            mark, d.id, authMethod(d.kind), status(&a.store, a.env, d), d.name, d.env_key orelse "-",
+        });
+    }
+    try ui.out.print("\n* selected. Credentials: {s}\n", .{a.store.path});
+    if (saved.customEndpoint())
+        try ui.out.writeAll("A custom endpoint is selected; see mcode settings.\n");
+    try ui.out.writeAll("Sign in with mcode login <provider>.\n");
+    try ui.out.flush();
+    return 0;
+}
+
+fn pick(a: *Auth, ui: *Ui) !?*const auth.Definition {
+    for (&auth.catalog, 1..) |*d, i|
+        try ui.out.print("  {d:>2}  {s:<14} {s:<9} {s:<10} {s}\n", .{ i, d.id, authMethod(d.kind), status(&a.store, a.env, d), d.name });
+    const answer = try Ui.ask(ui, "Provider number or id: ");
+    if (auth.find(answer)) |d| return d;
+    const n = std.fmt.parseInt(usize, answer, 10) catch return null;
+    return if (n >= 1 and n <= auth.catalog.len) &auth.catalog[n - 1] else null;
+}
+
+fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
+    const def: *const auth.Definition = if (options.id) |id|
+        auth.find(id) orelse {
+            try ui.err.print("mcode: unknown provider \"{s}\"; run mcode providers\n", .{id});
+            try ui.err.flush();
+            return 2;
+        }
+    else
+        (try pick(a, ui)) orelse return usage(ui, "no provider chosen");
+
+    const wants_key = options.api_key_stdin or options.api_key_env != null;
+    var credential: auth.Credential = undefined;
+    switch (def.kind) {
+        .claude, .chatgpt, .copilot => {
+            if (wants_key) return usage(ui, "that provider signs in with your account, not a key");
+            credential = try a.loginOAuth(def, .{
+                .say = Ui.say,
+                .ask = Ui.ask,
+                .ctx = ui,
+                .open_browser = !options.manual,
+                .manual = options.manual,
+            });
+        },
+        .openrouter => credential = if (wants_key)
+            .{ .key = try readKey(a, ui, options) }
+        else
+            try a.loginOAuth(def, .{ .say = Ui.say, .ask = Ui.ask, .ctx = ui, .open_browser = !options.manual, .manual = options.manual }),
+        .api_key, .local => credential = if (def.kind == .local and !wants_key)
+            .{ .type = "local" }
+        else
+            .{ .key = try readKey(a, ui, options) },
+    }
+    credential.model = options.model orelse (if (a.store.get(def.id)) |c| c.model else null);
+    credential.base_url = if (options.base_url) |u| std.mem.trimEnd(u8, u, "/") else if (a.store.get(def.id)) |c| c.base_url else null;
+    if (credential.model == null and def.default_model == null and Io.File.stdin().isTty(a.io) catch false) {
+        const model = try Ui.ask(ui, "Model (blank to choose later with --model): ");
+        if (model.len > 0) credential.model = model;
+    }
+    // The sign-in itself can take minutes, so only the store change is
+    // locked, and it starts from what other processes saved meanwhile.
+    const lock = try a.store.lock(a.arena, a.io);
+    defer lock.close(a.io);
+    try a.store.load(a.arena, a.io);
+    try a.store.put(a.arena, def.id, credential);
+    try a.store.save(a.arena, a.io);
+    // The claim below has to be true on the next run, so settings move
+    // with the sign-in: a saved endpoint and its model don't outrank it.
+    saved.selectProvider(def.id) catch {
+        try ui.err.print("mcode: signed in to {s}, but settings couldn't select it: {s}\n", .{ def.name, saved.message });
+        try ui.err.flush();
+        return 1;
+    };
+    try ui.out.print("Signed in to {s}; it's now the default provider.\n", .{def.name});
+    if (credential.model orelse def.default_model) |m| try ui.out.print("Model: {s}\n", .{m});
+    try ui.out.flush();
+    return 0;
+}
+
+fn readKey(a: *Auth, ui: *Ui, options: Options) ![]const u8 {
+    const key = if (options.api_key_env) |name|
+        a.env.get(name) orelse return a.fail("{s} is not set", .{name})
+    else if (options.api_key_stdin or !(Io.File.stdin().isTty(a.io) catch false))
+        try ui.readLine(false)
+    else key: {
+        try ui.out.writeAll("API key (hidden): ");
+        try ui.out.flush();
+        break :key try ui.readLine(true);
+    };
+    if (key.len == 0) return a.fail("no API key given", .{});
+    return key;
+}
+
+fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
+    const cfg = if (options.id) |id| cfg: {
+        const def = auth.find(id) orelse {
+            try ui.err.print("mcode: unknown provider \"{s}\"\n", .{id});
+            try ui.err.flush();
+            return 2;
+        };
+        // A model isn't needed to list models, so supply a placeholder.
+        break :cfg try a.resolveDefinition(def, options.model orelse def.default_model orelse "placeholder", options.base_url);
+    } else try a.resolve(saved.choose(.{ .model = options.model orelse "placeholder", .base_url = options.base_url }));
+    const value = try a.fetchJson(cfg.models_url, .{ .headers = cfg.headers, .user_agent = cfg.user_agent });
+    var count: usize = 0;
+    if (value == .object) {
+        for ([_][]const u8{ "data", "models" }) |field| {
+            const list = value.object.get(field) orelse continue;
+            if (list != .array) continue;
+            for (list.array.items) |item| {
+                const id = auth.getString(item, "id") orelse auth.getString(item, "slug") orelse auth.getString(item, "name") orelse continue;
+                try ui.out.print("{s}\n", .{id});
+                count += 1;
+            }
+        }
+    }
+    try ui.out.flush();
+    if (count == 0) {
+        try ui.err.print("mcode: {s} listed no models\n", .{cfg.models_url});
+        try ui.err.flush();
+        return 1;
+    }
+    return 0;
+}

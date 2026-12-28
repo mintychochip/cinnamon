@@ -1,0 +1,876 @@
+//! A small terminal Mermaid flowchart renderer.
+//!
+//! The supported language is deliberately the useful acyclic core:
+//! `flowchart LR|TD|TB` (or `graph`), nodes with common shapes, chains,
+//! comments, and `-->` edges with either Mermaid label spelling. Anything
+//! else rejects the whole chart so Markdown can show the source instead of
+//! quietly drawing a graph that means something different. Nodes draw as
+//! cards joined by rounded wires when they fit, and as compact delimiters
+//! when they do not. Long edges get dummy lanes in the ranks they cross,
+//! and a chart that does not fit in its own direction tries the other one
+//! before giving up.
+
+const std = @import("std");
+const canvas = @import("canvas.zig");
+const terminal = @import("terminal.zig");
+
+pub const max_bytes = 16 * 1024;
+const max_nodes = 32;
+const max_edges = 64;
+const max_entities = 192;
+const max_segments = 256;
+const max_height = 256;
+
+const Orientation = enum { horizontal, vertical };
+
+const Label = struct {
+    text: []const u8 = "",
+    width: usize = 0,
+
+    fn init(raw: []const u8) ?Label {
+        var text = std.mem.trim(u8, raw, " \t");
+        if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') {
+            text = text[1 .. text.len - 1];
+        }
+        // HTML line breaks and stray quotes would need a second label
+        // language. Keep those charts as source.
+        if (std.mem.findScalar(u8, text, '"') != null or std.mem.find(u8, text, "<br") != null) return null;
+        const width = terminal.textWidth(text);
+        return if (width == 0) null else .{ .text = text, .width = width };
+    }
+};
+
+const Node = struct {
+    id: []const u8,
+    label: Label,
+    open: []const u8 = "[",
+    close: []const u8 = "]",
+    rank: usize = 0,
+};
+
+const Edge = struct { from: usize, to: usize, label: Label = .{} };
+
+const Entity = struct {
+    rank: usize,
+    slot: usize = 0,
+    node: ?usize = null,
+    edge: ?usize = null,
+    x: usize = 0,
+    y: usize = 0,
+    width: usize = 1,
+    arrow: bool = false,
+};
+
+const Segment = struct {
+    edge: usize,
+    from: usize,
+    to: usize,
+    first: bool,
+    route: enum { straight, source, target } = .straight,
+    trunk: usize = 0,
+    label_main: usize = 0,
+    label_cross: usize = 0,
+};
+
+const Text = struct { x: usize, y: usize, bytes: []const u8, style: canvas.Style };
+
+/// Reusable chart and grid buffers. A rendered chart borrows its source
+/// labels until the next render, so callers draw it before reusing either.
+pub const Chart = struct {
+    allocator: std.mem.Allocator,
+    nodes: [max_nodes]Node = undefined,
+    edges: [max_edges]Edge = undefined,
+    entities: [max_entities]Entity = undefined,
+    segments: [max_segments]Segment = undefined,
+    count: usize = 0,
+    links: usize = 0,
+    entity_count: usize = 0,
+    segment_count: usize = 0,
+    ranks: usize = 0,
+    requested: Orientation = .vertical,
+    orientation: Orientation = .vertical,
+    cards: bool = true,
+    width: usize = 0,
+    height: usize = 0,
+    grid: std.ArrayList(u8) = .empty,
+    texts: std.ArrayList(Text) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) Chart {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(c: *Chart) void {
+        c.grid.deinit(c.allocator);
+        c.texts.deinit(c.allocator);
+    }
+
+    /// Rows needed, or null when the source is outside the subset, cyclic,
+    /// ambiguous at this size, or wider than `cols` in both directions.
+    pub fn render(c: *Chart, source: []const u8, cols: usize) std.mem.Allocator.Error!?usize {
+        if (cols == 0 or !c.parse(source) or !c.prepare()) return null;
+        // Direction is the author's choice, so drop the cards before
+        // turning the chart; source stays the last resort.
+        const other: Orientation = if (c.requested == .horizontal) .vertical else .horizontal;
+        for ([_]Orientation{ c.requested, other }) |orientation| {
+            for ([_]bool{ true, false }) |cards| {
+                if (try c.layout(orientation, cards, cols)) return c.height;
+            }
+        }
+        return null;
+    }
+
+    pub fn draw(c: *const Chart, view: canvas.View) !void {
+        try c.drawStyled(view, false);
+    }
+
+    /// The same drawing without terminal styles, for headless stderr.
+    pub fn writeText(c: *const Chart, writer: *std.Io.Writer) !void {
+        var surface = canvas.Canvas.init(c.allocator);
+        defer surface.deinit();
+        try c.drawStyled(try surface.begin(.{ .cols = c.width, .rows = c.height }), true);
+        try surface.write(writer);
+    }
+
+    fn drawStyled(c: *const Chart, view: canvas.View, plain: bool) !void {
+        // Corners curve; junctions stay square, since Unicode has no
+        // rounded tee and a curve there would hide an arm.
+        const glyphs = [_][]const u8{ " ", "╵", "╶", "╰", "╷", "│", "╭", "├", "╴", "╯", "─", "┴", "╮", "┤", "┬", "┼" };
+        const wire: canvas.Style = if (plain) .{} else .{ .fg = .cyan };
+        for (0..@min(c.height, view.rows)) |y| {
+            for (0..@min(c.width, view.cols)) |x| {
+                const cell = c.grid.items[y * c.width + x];
+                if (cell & 0x80 == 0 and cell & 0x0f != 0) {
+                    _ = try view.text(x, y, glyphs[cell & 0x0f], wire);
+                }
+            }
+        }
+        for (c.texts.items) |text| {
+            _ = try view.text(text.x, text.y, text.bytes, if (plain) .{} else text.style);
+        }
+    }
+
+    fn parse(c: *Chart, source: []const u8) bool {
+        if (source.len > max_bytes) return false;
+        c.count = 0;
+        c.links = 0;
+        c.entity_count = 0;
+        c.segment_count = 0;
+        c.ranks = 0;
+        c.width = 0;
+        c.height = 0;
+        c.requested = .vertical;
+        var header = false;
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |line| {
+            var p: Parser = .{ .rest = std.mem.trim(u8, line, " \t\r") };
+            while (true) {
+                p.rest = std.mem.trimStart(u8, p.rest, " \t");
+                if (p.rest.len == 0 or p.take("%%")) break;
+                if (p.take(";")) continue;
+                if (!header) {
+                    if (!p.header(c)) return false;
+                    header = true;
+                } else if (!p.statement(c)) return false;
+                p.rest = std.mem.trimStart(u8, p.rest, " \t");
+                if (p.rest.len != 0 and p.rest[0] != ';' and !std.mem.startsWith(u8, p.rest, "%%")) return false;
+            }
+        }
+        return header and c.count != 0;
+    }
+
+    fn prepare(c: *Chart) bool {
+        var state: [max_nodes]u8 = @splat(0);
+        for (0..c.count) |i| if (!c.visit(i, &state)) return false;
+        for (c.nodes[0..c.count]) |*node| node.rank = 0;
+        for (0..c.count) |_| {
+            for (c.edges[0..c.links]) |edge| {
+                c.nodes[edge.to].rank = @max(c.nodes[edge.to].rank, c.nodes[edge.from].rank + 1);
+            }
+        }
+        c.ranks = 0;
+        for (c.nodes[0..c.count]) |node| c.ranks = @max(c.ranks, node.rank + 1);
+
+        for (0..c.count) |i| {
+            if (!c.addEntity(.{ .rank = c.nodes[i].rank, .node = i })) return false;
+        }
+        for (c.edges[0..c.links], 0..) |edge, e| {
+            var rank = c.nodes[edge.from].rank + 1;
+            while (rank < c.nodes[edge.to].rank) : (rank += 1) {
+                if (!c.addEntity(.{ .rank = rank, .edge = e })) return false;
+            }
+        }
+        for (0..c.ranks) |rank| {
+            var slot: usize = 0;
+            for (c.entities[0..c.entity_count]) |*entity| if (entity.rank == rank) {
+                entity.slot = slot;
+                slot += 1;
+            };
+        }
+        for (c.edges[0..c.links], 0..) |edge, e| {
+            var rank = c.nodes[edge.from].rank;
+            while (rank < c.nodes[edge.to].rank) : (rank += 1) {
+                if (c.segment_count == max_segments) return false;
+                c.segments[c.segment_count] = .{
+                    .edge = e,
+                    .from = c.entityAt(edge, e, rank),
+                    .to = c.entityAt(edge, e, rank + 1),
+                    .first = rank == c.nodes[edge.from].rank,
+                };
+                c.segment_count += 1;
+            }
+        }
+        // A few barycentre sweeps are enough at transcript scale, and stable
+        // sorting keeps the author's order whenever the graph has no opinion.
+        for (0..4) |_| {
+            for (1..c.ranks) |rank| c.sortRank(rank, true);
+            var rank = c.ranks;
+            while (rank > 1) {
+                rank -= 1;
+                c.sortRank(rank - 1, false);
+            }
+        }
+        return true;
+    }
+
+    fn visit(c: *const Chart, node: usize, state: *[max_nodes]u8) bool {
+        if (state[node] == 1) return false;
+        if (state[node] == 2) return true;
+        state[node] = 1;
+        for (c.edges[0..c.links]) |edge| {
+            if (edge.from == node and !c.visit(edge.to, state)) return false;
+        }
+        state[node] = 2;
+        return true;
+    }
+
+    fn addEntity(c: *Chart, entity: Entity) bool {
+        if (c.entity_count == max_entities) return false;
+        c.entities[c.entity_count] = entity;
+        c.entity_count += 1;
+        return true;
+    }
+
+    fn entityAt(c: *const Chart, edge: Edge, edge_index: usize, rank: usize) usize {
+        for (c.entities[0..c.entity_count], 0..) |entity, i| {
+            if (entity.rank != rank) continue;
+            if (entity.node) |node| {
+                if ((rank == c.nodes[edge.from].rank and node == edge.from) or
+                    (rank == c.nodes[edge.to].rank and node == edge.to)) return i;
+            } else if (entity.edge.? == edge_index) return i;
+        }
+        unreachable;
+    }
+
+    fn sortRank(c: *Chart, rank: usize, forward: bool) void {
+        var indices: [max_entities]usize = undefined;
+        var keys: [max_entities]f32 = undefined;
+        var n: usize = 0;
+        while (true) {
+            const found = for (c.entities[0..c.entity_count], 0..) |entity, i| {
+                if (entity.rank == rank and entity.slot == n) break i;
+            } else break;
+            indices[n] = found;
+            var sum: f32 = 0;
+            var neighbours: f32 = 0;
+            for (c.segments[0..c.segment_count]) |segment| {
+                const neighbour: ?usize = if (forward and segment.to == found)
+                    segment.from
+                else if (!forward and segment.from == found)
+                    segment.to
+                else
+                    null;
+                if (neighbour) |i| {
+                    sum += @floatFromInt(c.entities[i].slot);
+                    neighbours += 1;
+                }
+            }
+            keys[n] = if (neighbours == 0) @floatFromInt(n) else sum / neighbours;
+            n += 1;
+        }
+        var i: usize = 1;
+        while (i < n) : (i += 1) {
+            const index = indices[i];
+            const key = keys[i];
+            var j = i;
+            while (j > 0 and keys[j - 1] > key) : (j -= 1) {
+                indices[j] = indices[j - 1];
+                keys[j] = keys[j - 1];
+            }
+            indices[j] = index;
+            keys[j] = key;
+        }
+        for (indices[0..n], 0..) |index, slot| c.entities[index].slot = slot;
+    }
+
+    fn layout(c: *Chart, orientation: Orientation, cards: bool, cols: usize) std.mem.Allocator.Error!bool {
+        c.orientation = orientation;
+        c.cards = cards;
+        c.grid.clearRetainingCapacity();
+        c.texts.clearRetainingCapacity();
+        for (c.entities[0..c.entity_count]) |*entity| {
+            entity.arrow = false;
+            entity.width = if (entity.node) |i|
+                if (cards) c.nodes[i].label.width + 4 else c.nodes[i].open.len + c.nodes[i].label.width + c.nodes[i].close.len
+            else
+                1;
+        }
+
+        var extents: [max_nodes]usize = @splat(0);
+        if (orientation == .horizontal) {
+            var most: usize = 0;
+            for (0..c.ranks) |rank| most = @max(most, c.rankCount(rank));
+            const pitch: usize = if (cards) 4 else 2;
+            c.height = most * pitch - 1;
+            for (c.entities[0..c.entity_count]) |*entity| {
+                // A bypass lane is one wire, not a card: y is its wire row,
+                // while a card's y is its top border.
+                entity.y = (most - c.rankCount(entity.rank)) * pitch / 2 + entity.slot * pitch +
+                    @intFromBool(cards and entity.node == null);
+                extents[entity.rank] = @max(extents[entity.rank], entity.width);
+            }
+            if (cards) {
+                // Don't keep the blank rows a lane's slot reserved at
+                // either edge.
+                var top: usize = c.height;
+                var bottom: usize = 0;
+                for (c.entities[0..c.entity_count]) |entity| {
+                    top = @min(top, entity.y);
+                    bottom = @max(bottom, entity.y + if (entity.node == null) @as(usize, 1) else 3);
+                }
+                for (c.entities[0..c.entity_count]) |*entity| entity.y -= top;
+                c.height = bottom - top;
+            }
+        } else {
+            if (!c.layoutColumns(cols)) return false;
+            @memset(extents[0..c.ranks], if (cards) 3 else 1);
+        }
+
+        var cursor: usize = 0;
+        for (0..c.ranks) |rank| {
+            for (c.entities[0..c.entity_count]) |*entity| if (entity.rank == rank) {
+                if (orientation == .horizontal) entity.x = cursor else entity.y = cursor;
+                if (entity.node == null and orientation == .horizontal) entity.width = extents[rank];
+            };
+            cursor += extents[rank];
+            if (rank + 1 < c.ranks) cursor = c.layoutGap(rank, cursor);
+        }
+        if (orientation == .horizontal) c.width = cursor else c.height = cursor;
+        if (c.width > cols or c.height > max_height or c.width == 0 or c.height == 0) return false;
+
+        try c.grid.resize(c.allocator, c.width * c.height);
+        @memset(c.grid.items, 0);
+        for (c.segments[0..c.segment_count]) |segment| c.drawSegment(segment);
+        for (c.entities[0..c.entity_count], 0..) |entity, index| if (entity.node) |i| {
+            if (cards) {
+                if (!try c.addCard(entity, index, c.nodes[i])) return false;
+                continue;
+            }
+            const node = c.nodes[i];
+            const wire: canvas.Style = .{ .fg = .cyan };
+            if (!try c.addText(entity.x, entity.y, node.open, node.open.len, wire)) return false;
+            if (!try c.addText(entity.x + node.open.len, entity.y, node.label.text, node.label.width, .{ .bold = true })) return false;
+            if (!try c.addText(entity.x + node.open.len + node.label.width, entity.y, node.close, node.close.len, wire)) return false;
+        };
+        for (c.segments[0..c.segment_count]) |segment| {
+            const label = c.edges[segment.edge].label;
+            if (!segment.first or label.width == 0) continue;
+            const x = if (orientation == .horizontal) segment.label_main else segment.label_cross;
+            const y = if (orientation == .horizontal) segment.label_cross else segment.label_main;
+            if (!try c.addText(x, y, label.text, label.width, .{ .italic = true })) return false;
+        }
+        for (c.segments[0..c.segment_count]) |segment| {
+            const target = &c.entities[segment.to];
+            if (target.node == null or target.arrow) continue;
+            target.arrow = true;
+            const main = c.mainStart(target.*) - 1;
+            const across = c.cross(target.*);
+            const x = if (orientation == .horizontal) main else across;
+            const y = if (orientation == .horizontal) across else main;
+            if (!try c.addText(x, y, if (orientation == .horizontal) "▶" else "▼", 1, .{ .fg = .cyan })) return false;
+        }
+        return true;
+    }
+
+    /// A three-row card, with the Mermaid shape kept in its border and
+    /// ports where wires meet it. Borders sit back in dim cyan so bold
+    /// labels and the brighter wires carry the chart.
+    fn addCard(c: *Chart, entity: Entity, index: usize, node: Node) std.mem.Allocator.Error!bool {
+        const g: [7][]const u8 = if (std.mem.eql(u8, node.open, "{"))
+            .{ "╱", "╲", "╲", "╱", "<", ">", "─" }
+        else if (std.mem.eql(u8, node.open, "{{"))
+            .{ "╭", "╮", "╰", "╯", "<", ">", "─" }
+        else if (std.mem.eql(u8, node.open, "[["))
+            .{ "╒", "╕", "╘", "╙", "║", "║", "═" }
+        else if (std.mem.eql(u8, node.open, "((") or std.mem.eql(u8, node.open, "([") or std.mem.eql(u8, node.open, "("))
+            .{ "╭", "╮", "╰", "╯", "(", ")", "─" }
+        else if (std.mem.eql(u8, node.open, ">"))
+            .{ "╭", "╮", "╰", "╯", ">", "│", "─" }
+        else
+            .{ "╭", "╮", "╰", "╯", "│", "│", "─" };
+        var incoming = false;
+        var outgoing = false;
+        for (c.segments[0..c.segment_count]) |segment| {
+            incoming = incoming or segment.to == index;
+            outgoing = outgoing or segment.from == index;
+        }
+        const border: canvas.Style = .{ .fg = .cyan, .dim = true };
+        const right = entity.x + entity.width - 1;
+        const centre = c.cross(entity);
+        for (entity.x..right + 1) |x| {
+            var top = if (x == entity.x) g[0] else if (x == right) g[1] else g[6];
+            var bottom = if (x == entity.x) g[2] else if (x == right) g[3] else g[6];
+            if (c.orientation == .vertical and x == centre) {
+                if (incoming) top = "┴";
+                if (outgoing) bottom = "┬";
+            }
+            if (!try c.addText(x, entity.y, top, 1, border)) return false;
+            if (!try c.addText(x, entity.y + 2, bottom, 1, border)) return false;
+        }
+        const left_side = if (c.orientation == .horizontal and incoming) "┤" else g[4];
+        const right_side = if (c.orientation == .horizontal and outgoing) "├" else g[5];
+        if (!try c.addText(entity.x, entity.y + 1, left_side, 1, border)) return false;
+        if (!try c.addText(right, entity.y + 1, right_side, 1, border)) return false;
+        return c.addText(entity.x + 2, entity.y + 1, node.label.text, node.label.width, .{ .bold = true });
+    }
+
+    /// Pack the widest rank first, then work outwards so a shorter label
+    /// doesn't pull an otherwise straight branch out of its column.
+    fn layoutColumns(c: *Chart, cols: usize) bool {
+        const gutter = 2;
+        var totals: [max_nodes]usize = @splat(0);
+        for (c.entities[0..c.entity_count]) |entity| {
+            if (entity.slot != 0) totals[entity.rank] += gutter;
+            totals[entity.rank] += entity.width;
+        }
+        const anchor = std.mem.indexOfMax(usize, totals[0..c.ranks]);
+        if (totals[anchor] > cols) return false;
+
+        var left = cols;
+        var right: usize = 0;
+        for (0..c.ranks) |step| {
+            const rank = if (step <= anchor) anchor - step else step;
+            var remaining = totals[rank];
+            var centred = (cols - remaining) / 2;
+            var next: usize = 0;
+            for (0..c.rankCount(rank)) |slot| {
+                const index = c.slotted(rank, slot);
+                const entity = &c.entities[index];
+                const centre = if (rank == anchor) null else c.neighbourCentre(index, rank > anchor);
+                const preferred = if (centre) |x| x -| entity.width / 2 else centred;
+                // Leave enough room for every sibling still to come.
+                entity.x = std.math.clamp(preferred, next, cols - remaining);
+                left = @min(left, entity.x);
+                right = @max(right, entity.x + entity.width);
+                if (remaining == entity.width) break;
+                remaining -= entity.width + gutter;
+                centred += entity.width + gutter;
+                next = entity.x + entity.width + gutter;
+            }
+        }
+
+        // Trim the working margins, keeping room for a wide edge label.
+        c.width = right - left;
+        for (c.edges[0..c.links]) |edge| c.width = @max(c.width, edge.label.width);
+        if (c.width > cols) return false;
+        const pad = (c.width - (right - left)) / 2;
+        for (c.entities[0..c.entity_count]) |*entity| entity.x = entity.x - left + pad;
+        return true;
+    }
+
+    /// Aim forks and joins at the median attached node. A bypass lane
+    /// should not shift the main path sideways to make room for itself.
+    fn neighbourCentre(c: *const Chart, index: usize, above: bool) ?usize {
+        var centres: [max_edges]usize = undefined;
+        var n: usize = 0;
+        for ([_]bool{ true, false }) |nodes_only| {
+            for (c.segments[0..c.segment_count]) |segment| {
+                if ((if (above) segment.to else segment.from) != index) continue;
+                const other = c.entities[if (above) segment.from else segment.to];
+                if (nodes_only and other.node == null and c.entities[index].node != null) continue;
+                centres[n] = c.cross(other);
+                n += 1;
+            }
+            if (n != 0) break;
+        }
+        if (n == 0) return null;
+        std.mem.sort(usize, centres[0..n], {}, std.sort.asc(usize));
+        const a = centres[(n - 1) / 2];
+        const b = centres[n / 2];
+        return a + (b - a) / 2;
+    }
+
+    fn rankCount(c: *const Chart, rank: usize) usize {
+        var n: usize = 0;
+        for (c.entities[0..c.entity_count]) |entity| n += @intFromBool(entity.rank == rank);
+        return n;
+    }
+
+    fn slotted(c: *const Chart, rank: usize, slot: usize) usize {
+        for (c.entities[0..c.entity_count], 0..) |entity, i| {
+            if (entity.rank == rank and entity.slot == slot) return i;
+        }
+        unreachable;
+    }
+
+    fn cross(c: *const Chart, entity: Entity) usize {
+        return if (c.orientation == .horizontal) entity.y + @intFromBool(c.cards and entity.node != null) else entity.x + entity.width / 2;
+    }
+
+    fn mainStart(c: *const Chart, entity: Entity) usize {
+        return if (c.orientation == .horizontal) entity.x else entity.y;
+    }
+
+    fn mainEnd(c: *const Chart, entity: Entity) usize {
+        return if (c.orientation == .horizontal) entity.x + entity.width else entity.y + if (c.cards) @as(usize, 3) else 1;
+    }
+
+    /// Size one rank gap and assign its trunks and labels. Forks share an
+    /// early trunk, joins a late one; distinct forks and joins get distinct
+    /// columns or rows, so crossing wires never look like a shared bus.
+    fn layoutGap(c: *Chart, rank: usize, start: usize) usize {
+        for (c.segments[0..c.segment_count]) |*segment| {
+            if (c.entities[segment.from].rank != rank) continue;
+            var outgoing: usize = 0;
+            for (c.segments[0..c.segment_count]) |other| {
+                outgoing += @intFromBool(other.from == segment.from);
+            }
+            segment.route = if (c.cross(c.entities[segment.from]) == c.cross(c.entities[segment.to]))
+                .straight
+            else if (outgoing > 1)
+                .source
+            else
+                .target;
+        }
+
+        // A vertical bend can sit directly under a node: its top stroke
+        // already connects to the source. Only horizontal wires need a stub.
+        const stub: usize = @intFromBool(c.orientation == .horizontal);
+        var cursor = c.assignTrunks(rank, .source, start + stub);
+        if (c.orientation == .horizontal) {
+            var extent: usize = 2;
+            for (c.segments[0..c.segment_count]) |segment| {
+                if (c.entities[segment.from].rank == rank and segment.first) {
+                    extent = @max(extent, c.edges[segment.edge].label.width);
+                }
+            }
+            for (c.segments[0..c.segment_count]) |*segment| {
+                if (c.entities[segment.from].rank != rank) continue;
+                const width = c.edges[segment.edge].label.width;
+                segment.label_main = cursor + (extent -| width) / 2;
+                segment.label_cross = c.cross(c.entities[if (segment.route == .source) segment.to else segment.from]);
+            }
+            cursor += extent + 1;
+        } else {
+            // Parallel labels can share a row only when their cells do not.
+            const Placed = struct { row: usize, from: usize, to: usize };
+            var placed: [max_segments]Placed = undefined;
+            var placed_count: usize = 0;
+            var rows: usize = 0;
+            // A card's port is the stem, so labels need no blank wire row
+            // above them; a compact node still gets one.
+            const label_start = if (c.cards) cursor else @max(start + 1, cursor);
+            for (c.segments[0..c.segment_count]) |*segment| {
+                const label = c.edges[segment.edge].label;
+                if (c.entities[segment.from].rank != rank or !segment.first or label.width == 0) continue;
+                const centre = c.cross(c.entities[if (segment.route == .source) segment.to else segment.from]);
+                var x = centre -| label.width / 2;
+                x = @min(x, c.width - label.width);
+                var row: usize = 0;
+                outer: while (true) : (row += 1) {
+                    for (placed[0..placed_count]) |item| {
+                        if (item.row == row and x < item.to + 1 and item.from < x + label.width + 1) continue :outer;
+                    }
+                    break;
+                }
+                placed[placed_count] = .{ .row = row, .from = x, .to = x + label.width };
+                placed_count += 1;
+                rows = @max(rows, row + 1);
+                segment.label_main = label_start + row;
+                segment.label_cross = x;
+            }
+            if (rows != 0) cursor = label_start + rows;
+        }
+        cursor = c.assignTrunks(rank, .target, cursor);
+        // Cards carry their own port, so a straight edge is just its
+        // arrowhead; compact nodes keep one visible wire row first.
+        return if (c.cards) cursor + 1 else @max(start + 1, cursor) + 1;
+    }
+
+    fn assignTrunks(c: *Chart, rank: usize, route: @FieldType(Segment, "route"), start: usize) usize {
+        var owners: [max_entities]usize = undefined;
+        var count: usize = 0;
+        for (c.segments[0..c.segment_count]) |*segment| {
+            if (c.entities[segment.from].rank != rank or segment.route != route) continue;
+            const owner = if (route == .source) segment.from else segment.to;
+            const at = for (owners[0..count], 0..) |item, i| {
+                if (item == owner) break i;
+            } else blk: {
+                owners[count] = owner;
+                count += 1;
+                break :blk count - 1;
+            };
+            segment.trunk = start + at;
+        }
+        return start + count + @as(usize, @intFromBool(count != 0 and c.orientation == .horizontal));
+    }
+
+    fn drawSegment(c: *Chart, segment: Segment) void {
+        const from = c.entities[segment.from];
+        const to = c.entities[segment.to];
+        const first = if (from.node != null) c.mainEnd(from) else c.mainStart(from);
+        const last = if (to.node != null) c.mainStart(to) - 1 else c.mainEnd(to) - 1;
+        if (segment.route == .straight) {
+            c.lineMain(first, last, c.cross(from));
+        } else {
+            c.lineMain(first, segment.trunk, c.cross(from));
+            c.lineCross(segment.trunk, c.cross(from), c.cross(to));
+            c.lineMain(segment.trunk, last, c.cross(to));
+        }
+        // The node itself is the previous cell, so the stub should read as
+        // a through wire rather than a loose endpoint.
+        c.mark(first, c.cross(from), if (c.orientation == .horizontal) 8 else 1);
+    }
+
+    fn mark(c: *Chart, main: usize, cross_axis: usize, bits: u8) void {
+        const x = if (c.orientation == .horizontal) main else cross_axis;
+        const y = if (c.orientation == .horizontal) cross_axis else main;
+        c.grid.items[y * c.width + x] |= bits;
+    }
+
+    fn lineMain(c: *Chart, from: usize, to: usize, cross_axis: usize) void {
+        const forward: u8 = if (c.orientation == .horizontal) 2 else 4;
+        const backward: u8 = if (c.orientation == .horizontal) 8 else 1;
+        var main = from;
+        while (main <= to) : (main += 1) {
+            var bits: u8 = 0;
+            if (main > from) bits |= backward;
+            if (main < to) bits |= forward;
+            c.mark(main, cross_axis, bits);
+        }
+    }
+
+    fn lineCross(c: *Chart, main: usize, a: usize, b: usize) void {
+        const forward: u8 = if (c.orientation == .horizontal) 4 else 2;
+        const backward: u8 = if (c.orientation == .horizontal) 1 else 8;
+        var cross_axis = @min(a, b);
+        while (cross_axis <= @max(a, b)) : (cross_axis += 1) {
+            var bits: u8 = 0;
+            if (cross_axis > @min(a, b)) bits |= backward;
+            if (cross_axis < @max(a, b)) bits |= forward;
+            c.mark(main, cross_axis, bits);
+        }
+    }
+
+    fn addText(c: *Chart, x: usize, y: usize, bytes: []const u8, width: usize, style: canvas.Style) std.mem.Allocator.Error!bool {
+        if (y >= c.height or x + width > c.width) return false;
+        for (x..x + width) |cell| if (c.grid.items[y * c.width + cell] & 0x80 != 0) return false;
+        for (x..x + width) |cell| c.grid.items[y * c.width + cell] |= 0x80;
+        try c.texts.append(c.allocator, .{ .x = x, .y = y, .bytes = bytes, .style = style });
+        return true;
+    }
+};
+
+const Parser = struct {
+    rest: []const u8,
+
+    fn take(p: *Parser, token: []const u8) bool {
+        p.rest = std.mem.trimStart(u8, p.rest, " \t");
+        if (!std.mem.startsWith(u8, p.rest, token)) return false;
+        p.rest = p.rest[token.len..];
+        return true;
+    }
+
+    fn until(p: *Parser, delimiter: []const u8) ?Label {
+        const end = std.mem.find(u8, p.rest, delimiter) orelse return null;
+        const text = p.rest[0..end];
+        p.rest = p.rest[end + delimiter.len ..];
+        return Label.init(text);
+    }
+
+    fn header(p: *Parser, c: *Chart) bool {
+        if (!p.take("flowchart") and !p.take("graph")) return false;
+        if (p.rest.len != 0 and p.rest[0] != ' ' and p.rest[0] != '\t' and p.rest[0] != ';') return false;
+        p.rest = std.mem.trimStart(u8, p.rest, " \t");
+        if (p.rest.len == 0 or p.rest[0] == ';' or std.mem.startsWith(u8, p.rest, "%%")) return true;
+        for ([_]struct { []const u8, Orientation }{
+            .{ "LR", .horizontal },
+            .{ "TD", .vertical },
+            .{ "TB", .vertical },
+        }) |direction| {
+            if (!p.take(direction[0])) continue;
+            if (p.rest.len != 0 and p.rest[0] != ' ' and p.rest[0] != '\t' and p.rest[0] != ';') return false;
+            c.requested = direction[1];
+            return true;
+        }
+        return false;
+    }
+
+    fn statement(p: *Parser, c: *Chart) bool {
+        var from = p.node(c) orelse return false;
+        while (true) {
+            var label: Label = .{};
+            const present = p.arrow(&label) orelse return false;
+            if (!present) return true;
+            if (c.links == max_edges) return false;
+            const to = p.node(c) orelse return false;
+            c.edges[c.links] = .{ .from = from, .to = to, .label = label };
+            c.links += 1;
+            from = to;
+        }
+    }
+
+    /// Null means an edge spelling outside the subset; false means no edge.
+    fn arrow(p: *Parser, label: *Label) ?bool {
+        p.rest = std.mem.trimStart(u8, p.rest, " \t");
+        if (!std.mem.startsWith(u8, p.rest, "--")) return false;
+        p.rest = p.rest[2..];
+        if (p.rest.len != 0 and (p.rest[0] == '>' or p.rest[0] == '-')) {
+            while (p.rest.len != 0 and p.rest[0] == '-') p.rest = p.rest[1..];
+            if (p.rest.len == 0 or p.rest[0] != '>') return null;
+            p.rest = p.rest[1..];
+            if (p.take("|")) label.* = p.until("|") orelse return null;
+        } else {
+            label.* = p.until("-->") orelse return null;
+        }
+        return true;
+    }
+
+    fn node(p: *Parser, c: *Chart) ?usize {
+        p.rest = std.mem.trimStart(u8, p.rest, " \t");
+        var n: usize = 0;
+        while (n < p.rest.len) : (n += 1) {
+            const ch = p.rest[n];
+            if (std.ascii.isAlphanumeric(ch) or ch == '_') continue;
+            if (ch == '-' and n != 0 and !std.mem.startsWith(u8, p.rest[n..], "--")) continue;
+            break;
+        }
+        if (n == 0) return null;
+        const id = p.rest[0..n];
+        for ([_][]const u8{ "class", "classDef", "click", "direction", "end", "linkStyle", "style", "subgraph" }) |word| {
+            if (std.mem.eql(u8, id, word)) return null;
+        }
+        p.rest = p.rest[n..];
+        const index = for (c.nodes[0..c.count], 0..) |item, i| {
+            if (std.mem.eql(u8, item.id, id)) break i;
+        } else blk: {
+            if (c.count == max_nodes) return null;
+            const i = c.count;
+            c.nodes[i] = .{ .id = id, .label = .{ .text = id, .width = id.len } };
+            c.count += 1;
+            break :blk i;
+        };
+        const shapes = [_][2][]const u8{
+            .{ "[[", "]]" }, .{ "((", "))" }, .{ "{{", "}}" },
+            .{ "[(", ")]" }, .{ "([", "])" }, .{ "[", "]" },
+            .{ "(", ")" },   .{ "{", "}" },   .{ ">", "]" },
+        };
+        for (shapes) |shape| {
+            if (!p.take(shape[0])) continue;
+            const item = &c.nodes[index];
+            item.open = shape[0];
+            item.close = shape[1];
+            if (p.take("\"")) {
+                item.label = p.until("\"") orelse return null;
+                if (!p.take(shape[1])) return null;
+            } else item.label = p.until(shape[1]) orelse return null;
+            break;
+        }
+        return index;
+    }
+};
+
+fn rendered(source: []const u8, cols: usize) !?[]u8 {
+    var chart = Chart.init(std.testing.allocator);
+    defer chart.deinit();
+    if (try chart.render(source, cols) == null) return null;
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer out.deinit();
+    try chart.writeText(&out.writer);
+    return try out.toOwnedSlice();
+}
+
+test "Mermaid forks and joins share their endpoint nodes" {
+    const source =
+        \\flowchart LR
+        \\  driver -->|input| oracle[oracle (real Minestom, JVM)] -->|answer| compare
+        \\  driver -->|input| subject[subject (the Zig port)] -->|answer| compare
+    ;
+    const wide = (try rendered(source, 100)).?;
+    defer std.testing.allocator.free(wide);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wide, "│ driver ├"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wide, "compare │"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, wide, "input"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, wide, "answer"));
+    try std.testing.expect(std.mem.find(u8, wide, "▶┤ compare │") != null);
+    try std.testing.expect(std.mem.find(u8, wide, "╭─input─▶") != null);
+
+    // The same chart turns downward before it ever clips a connector.
+    const narrow = (try rendered(source, 60)).?;
+    defer std.testing.allocator.free(narrow);
+    try std.testing.expect(std.mem.find(u8, narrow, "▼") != null);
+    try std.testing.expect(try rendered(source, 30) == null);
+}
+
+test "Mermaid keeps unsupported and cyclic charts as source" {
+    for ([_][]const u8{
+        "flowchart LR\n A --> B\n B --> A",
+        "flowchart LR\n subgraph x\n A --> B\n end",
+        "sequenceDiagram\n A->>B: hi",
+        "flowchart RL\n A --> B",
+        "flowchart LR\n A --- B",
+    }) |source| try std.testing.expect(try rendered(source, 80) == null);
+
+    const chart = (try rendered("graph TD; A{\"ready?\"} -- yes --> B[ship it] %% note", 40)).?;
+    defer std.testing.allocator.free(chart);
+    try std.testing.expect(std.mem.find(u8, chart, "< ready? >") != null);
+    try std.testing.expect(std.mem.find(u8, chart, "yes") != null);
+}
+
+test "Mermaid routes an edge around the rank it skips" {
+    const chart = (try rendered("flowchart LR\n A[start] --> C[done]\n A --> B[middle] --> C", 60)).?;
+    defer std.testing.allocator.free(chart);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, chart, "done │"));
+    try std.testing.expect(std.mem.find(u8, chart, "middle ├") != null);
+
+    // A bypass sorted above every card owns the first row itself; trimming
+    // its reserved card slot must not shift it past the top of the grid.
+    const top = (try rendered("flowchart LR\n A --> C\n D --> B --> C\n D --> E --> C", 70)).?;
+    defer std.testing.allocator.free(top);
+    try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, top, "\n"));
+    try std.testing.expect(std.mem.startsWith(u8, top, "           ╭───────────╮\n"));
+}
+
+test "Mermaid keeps vertical branches compact and aligned" {
+    const source =
+        \\flowchart TD
+        \\ main[main.zig] --> interactive[interactive.zig] --> agent[agent.zig loop]
+        \\ main --> agent
+        \\ agent --> provider[provider.zig] --> apis[Model APIs]
+        \\ agent --> script[script.zig] --> tools[tools.zig]
+        \\ agent --> output[output.zig] --> library[tui library]
+    ;
+    const chart = (try rendered(source, 80)).?;
+    defer std.testing.allocator.free(chart);
+    try std.testing.expectEqual(@as(usize, 21), std.mem.count(u8, chart, "\n"));
+    try std.testing.expect(std.mem.find(u8, chart,
+        \\                ╭────────┴───────╮
+        \\                │ agent.zig loop │
+        \\                ╰────────┬───────╯
+        \\        ╭────────────────┼───────────────╮
+        \\        ▼                ▼               ▼
+        \\╭───────┴──────╮  ╭──────┴─────╮  ╭──────┴─────╮
+        \\│ provider.zig │  │ script.zig │  │ output.zig │
+        \\╰───────┬──────╯  ╰──────┬─────╯  ╰──────┬─────╯
+        \\        ▼                ▼               ▼
+        \\ ╭──────┴─────╮    ╭─────┴─────╮  ╭──────┴──────╮
+        \\ │ Model APIs │    │ tools.zig │  │ tui library │
+        \\ ╰────────────╯    ╰───────────╯  ╰─────────────╯
+    ) != null);
+
+    // Cards give way to compact nodes at the old minimum width, but the
+    // chart doesn't turn into source a column sooner.
+    const tight = (try rendered(source, 42)).?;
+    defer std.testing.allocator.free(tight);
+    try std.testing.expect(std.mem.find(u8, tight, "[provider.zig]") != null);
+    try std.testing.expect(try rendered(source, 41) == null);
+}

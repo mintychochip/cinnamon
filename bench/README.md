@@ -1,0 +1,117 @@
+# Harness experiments
+
+`ab_test.py` compares A, the default harness, with one candidate at a time.
+It reports paired latency only for runs that produced correct work. A faster
+partial solution doesn't win.
+
+| Candidate | What changes from A |
+|---|---|
+| `b` | The earlier bundle: operation contracts, decision-oriented prompt, and richer edit failures |
+| `explore` | A deterministic project snapshot of at most 6 KiB in the first request, with bounded listings, README checks, and source excerpts |
+| `edit` | `m.replace`, which takes exact multiline old and new text in one heredoc |
+| `verify` | `m.check`, which runs the conventional Zig, Rust, Go, or Python unittest suite from the original directory |
+
+The named candidates don't combine. Exploration runs no project commands and
+labels the snapshot as untrusted data; links, binaries, hidden paths, and
+secret-looking files stay out. Multiline edits still require one exact match,
+while `m.check` doesn't execute commands copied from a README.
+
+## Run it
+
+Build first and inspect the schedule without calling a model:
+
+```sh
+zig build --release=small
+python3 bench/ab_test.py --candidate explore --dry-run
+python3 bench/ab_test.py --candidate explore --provider PROVIDER --model MODEL --repeats 3
+```
+
+The default remains four short tasks, which are the right place to size a
+small latency effect with more repeats. `shipment-rules` is a medium,
+many-file task where discovery across three packages should matter more.
+`order-batch` is better used as a correctness and regression check than a
+latency estimator, because its validation, rollback, retries, reporting,
+persistence, and CLI work can drown out one saved discovery turn:
+
+```sh
+python3 bench/ab_test.py --candidate explore --tasks order-batch \
+  --provider PROVIDER --model MODEL --repeats 3 --timeout 900
+```
+
+Runs are unsandboxed. `--base-url` and `--protocol` cover custom endpoints;
+don't put credentials in the URL, because the runner records its arguments.
+
+## Latency
+
+`wall_seconds` is the comparative clock. It starts just before an mcode
+process launches and stops when that process exits, so it includes startup,
+exploration, provider waits, tools, and child agents. Artifact copying and
+grading happen afterward.
+
+`elapsed_seconds` is only descriptive runner time. When a provider returns
+429 or DNS fails, mcode has exited; the runner invents the sleep, discarded
+attempt, and retry fixture setup that elapsed time contains. A 75-second
+quota wait can easily swamp a harness effect in three repeats. The report
+therefore uses unretried attempts for paired medians and faster/slower
+counts, while `attempt_seconds` preserves each attempt for diagnosis.
+Model-request stats come from the last attempt, since a discarded attempt
+doesn't describe the workspace that was graded.
+
+The report gives median paired differences per task rather than pooling
+seconds across tasks of very different sizes. Adjacent pairs and randomized
+arm order reduce provider drift, but they can't remove it.
+
+## Token use
+
+Each run sums provider-reported input and output over the graded attempt,
+including child agents. Input already includes cache reads and writes;
+output includes reported reasoning. These counts measure context and
+generation, not a bill. Missing usage records, disabled tracing or a
+request-count mismatch leave totals unknown, not zero. A missing field
+excludes only that metric. The paired report gives coverage for each
+metric among correct, unretried pairs. Token availability doesn't change
+the correctness or timing gates.
+
+Reprint a completed schedule without running a model or changing the
+saved results. For older runs, keep the adjacent run directories so the
+report can recover counts from their usage logs:
+
+```sh
+python3 bench/ab_test.py --report bench/results/RUN/results.json
+```
+
+## Correctness gate
+
+Each run starts in an opaque temporary directory, so the prompt doesn't reveal
+the task or arm and the other solution isn't nearby. After the clock stops,
+the runner grades a copied workspace with checks held outside the fixture.
+Every named check has to finish normally, mcode has to exit successfully, and
+the project suite has to contain and pass tests. Grading uses isolated Python,
+ignores inherited `PYTHON*` settings, times out hung processes, and rejects
+checks that exit before their assertions finish.
+
+The long task gets separate checks for baseline behavior, validation, reports,
+idempotency, rollback, CLI persistence, and new regression tests. Those tests
+must catch targeted mutations, so superficial tests won't satisfy the prompt.
+
+Infrastructure failures don't erase correctness. The runner restarts HTTP
+429s and mcode's `request failed:` transport exits — DNS included — from a
+fresh fixture, with separate bounds; transport gets three restarts by
+default, while auth, protocol, timeout, and model failures don't get
+restarted. If transport failure persists past the bound, the run stays
+failed because there's no model result to grade.
+
+A pair counts toward the correctness gate when A and the candidate both pass
+with complete request stats, even if the runner restarted one of them. The
+pair is eligible for latency only when neither arm was retried, because a
+restart breaks the adjacent timing conditions.
+
+A speedup claim requires correct work for every scheduled pair and at least
+one unretried latency pair for every task. Otherwise the runner exits
+nonzero and labels timing as diagnostic. Excluding retried pairs is decided
+before looking at their times, not chosen from pairs that happened to look
+good. Small samples still describe only these runs.
+
+```sh
+python3 bench/ab_test.py --self-test  # stub agent; no model call
+```

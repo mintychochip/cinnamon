@@ -1,0 +1,933 @@
+//! Line-oriented Markdown for both complete documents and live streams.
+const std = @import("std");
+const canvas = @import("canvas.zig");
+const widgets = @import("widgets.zig");
+const terminal = @import("terminal.zig");
+const Svg = @import("svg.zig").Svg;
+const mermaid = @import("mermaid.zig");
+const dim_style: canvas.Style = .{ .dim = true };
+
+/// Reusable parser and layout buffers. A block borrows its input and the
+/// renderer until the next call. Draw it before advancing the stream.
+pub const Markdown = struct {
+    allocator: std.mem.Allocator,
+    spans: std.ArrayList(widgets.Span) = .empty,
+    scratch: std.ArrayList(u8) = .empty,
+    parse_len: usize = 0,
+    first: bool = true,
+    blank_pending: bool = false,
+    after_heading: bool = false,
+    fence: ?Fence = null,
+    code_prev: bool = false,
+    table_prev: bool = false,
+    list_cont: ?usize = null,
+    source: std.ArrayList(u8) = .empty,
+    image: Svg,
+    chart: mermaid.Chart,
+    /// Maximum height of a fenced SVG diagram; zero keeps SVG as code.
+    svg_rows: usize = 20,
+
+    pub fn init(allocator: std.mem.Allocator) Markdown {
+        return .{ .allocator = allocator, .image = Svg.init(allocator), .chart = mermaid.Chart.init(allocator) };
+    }
+
+    pub fn deinit(o: *Markdown) void {
+        o.spans.deinit(o.allocator);
+        o.scratch.deinit(o.allocator);
+        o.source.deinit(o.allocator);
+        o.image.deinit();
+        o.chart.deinit();
+    }
+
+    pub fn reset(o: *Markdown) void {
+        o.first = true;
+        o.blank_pending = false;
+        o.after_heading = false;
+        o.fence = null;
+        o.code_prev = false;
+        o.table_prev = false;
+        o.list_cont = null;
+        o.source.clearRetainingCapacity();
+    }
+
+    /// Start a new document, returning the number of rows used in this view.
+    pub fn draw(o: *Markdown, view: canvas.View, text: []const u8) !usize {
+        return o.layout(view.cols, view, text);
+    }
+
+    pub fn measure(o: *Markdown, cols: usize, text: []const u8) !usize {
+        return o.layout(cols, null, text);
+    }
+
+    fn layout(o: *Markdown, cols: usize, target: ?canvas.View, text: []const u8) !usize {
+        o.reset();
+        if (cols == 0) return 0;
+        const limit = if (target) |v| v.rows else std.math.maxInt(usize);
+        var y: usize = 0;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (y < limit) {
+            const raw = lines.next();
+            const block = if (raw) |s| try o.push(cols, s, false) else try o.finish(cols);
+            if (block) |b| {
+                y += @intFromBool(b.blank_before);
+                if (target) |v| try b.draw(v.sub(0, y, cols, b.rows));
+                y += @min(b.rows, limit - y);
+            }
+            if (raw == null) break;
+        }
+        return y;
+    }
+
+    /// One source line, without LF. A provisional line previews formatting
+    /// but never advances state. Only diagram fences wait for their last line.
+    pub fn push(o: *Markdown, cols: usize, raw: []const u8, provisional: bool) !?Block {
+        if (cols == 0) return null;
+        var parsed = try o.parseLine(cols, raw, provisional);
+        if (parsed.plan) |*p| {
+            p.spans = o.spans.items;
+            p.blank_before = o.blank_pending;
+        }
+        if (!provisional) {
+            if (parsed.plan != null) {
+                o.first = false;
+                o.blank_pending = false;
+            }
+            if (parsed.blank and !o.first and !o.after_heading) o.blank_pending = true;
+            if (parsed.plan != null) o.after_heading = parsed.heading;
+            o.fence = parsed.fence;
+            o.code_prev = parsed.code_prev;
+            o.table_prev = parsed.table_prev;
+            o.list_cont = parsed.list_cont;
+        }
+        return parsed.plan;
+    }
+
+    /// Flush an unfinished diagram as literal source at end of input.
+    pub fn finish(o: *Markdown, cols: usize) !?Block {
+        if (o.fence == null or o.fence.?.diagram == null or cols == 0) return null;
+        const kind = o.fence.?.diagram.?;
+        o.fence = null;
+        o.spans.clearRetainingCapacity();
+        try o.diagramCode(kind);
+        var block = o.finishPlan(cols, code_plan) orelse return null;
+        block.spans = o.spans.items;
+        block.blank_before = o.blank_pending;
+        o.blank_pending = false;
+        o.first = false;
+        return block;
+    }
+
+    fn diagramCode(o: *Markdown, kind: Diagram) !void {
+        try o.addSpan(switch (kind) {
+            .svg => "svg\n",
+            .mermaid => "mermaid\n",
+            .mmd => "mmd\n",
+        }, dim_style);
+        try o.addSpan(o.source.items, .{});
+    }
+
+    /// An out-of-band Mermaid chart, such as execute's `mmd` detail. The
+    /// returned block borrows `source`, so draw it before that dies.
+    pub fn mermaidBlock(o: *Markdown, cols: usize, source: []const u8) !?Block {
+        if (cols == 0 or std.mem.trim(u8, source, " \t\r\n").len == 0) return null;
+        o.spans.clearRetainingCapacity();
+        if (source.len <= mermaid.max_bytes) {
+            if (try o.chart.render(source, cols)) |rows| {
+                return .{ .x = 0, .rows = rows, .chart = &o.chart };
+            }
+        }
+        // Unsupported, cyclic, oversized or simply too wide: the source is
+        // still more useful than a clipped drawing.
+        try o.addSpan("mmd\n", dim_style);
+        try o.addSpan(source[0..@min(source.len, mermaid.max_bytes)], .{});
+        if (source.len > mermaid.max_bytes) try o.addSpan("\n…", dim_style);
+        var block = o.finishPlan(cols, code_plan) orelse return null;
+        block.spans = o.spans.items;
+        return block;
+    }
+
+    fn diagram(o: *Markdown, cols: usize, line: []const u8, fence: Fence) !Parsed {
+        const kind = fence.diagram.?;
+        if (closesFence(line, fence)) {
+            if (kind != .svg) {
+                if (try o.chart.render(o.source.items, cols)) |rows| {
+                    return .{ .plan = .{ .x = 0, .rows = rows, .chart = &o.chart } };
+                }
+                try o.diagramCode(kind);
+                return .{ .plan = o.finishPlan(cols, code_plan) };
+            }
+            const rows = o.image.render(o.source.items, .{ .cols = cols, .rows = o.svg_rows }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidSvg, error.UnsupportedSvg, error.SvgTooLarge => {
+                    try o.diagramCode(kind);
+                    return .{ .plan = o.finishPlan(cols, code_plan) };
+                },
+            };
+            return .{ .plan = .{ .x = 0, .rows = rows, .image = &o.image } };
+        }
+        const body = stripIndent(line, fence.indent);
+        // Bound buffering even when a stream never closes the fence. Switch
+        // to ordinary code for the remaining lines, without losing this one.
+        const limit: usize = if (kind == .svg) Svg.max_bytes else mermaid.max_bytes;
+        if (o.source.items.len + body.len + 1 > limit) {
+            try o.diagramCode(kind);
+            try o.addSpan(body, .{});
+            var code = fence;
+            code.diagram = null;
+            return .{ .plan = o.finishPlan(cols, code_plan), .fence = code, .code_prev = true };
+        }
+        try o.source.appendSlice(o.allocator, body);
+        try o.source.append(o.allocator, '\n');
+        return .{ .fence = fence };
+    }
+
+    fn finishPlan(o: *Markdown, cols: usize, given: Block) ?Block {
+        var plan = given;
+        plan.x = @min(plan.x, cols -| 1);
+        if (plan.rule) {
+            plan.rows = 1;
+            return plan;
+        }
+        // Spaces and hostile bytes alone say nothing worth a row.
+        const visible = blk: {
+            for (o.spans.items) |span| {
+                for (span.text) |c| if (c > ' ' and c != 0x7f) break :blk true;
+            }
+            break :blk false;
+        };
+        if (!visible) return null;
+        plan.rows = widgets.measureSpans(cols - plan.x, o.spans.items, .{ .wrap = plan.wrap, .hanging = plan.hanging });
+        return if (plan.rows == 0) null else plan;
+    }
+
+    /// Classify one source line into spans and a plan, without touching
+    /// block state: the live partial reruns this on every chunk, and
+    /// only committing applies the transitions in the result.
+    fn parseLine(o: *Markdown, cols: usize, raw: []const u8, provisional: bool) std.mem.Allocator.Error!Parsed {
+        o.spans.clearRetainingCapacity();
+        o.scratch.clearRetainingCapacity();
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        o.parse_len = line.len;
+        var parsed: Parsed = .{ .fence = o.fence };
+        if (o.fence) |fence| if (fence.diagram != null) {
+            if (provisional) return parsed;
+            return o.diagram(cols, line, fence);
+        };
+        if (std.mem.trim(u8, line, " \t\r").len == 0) {
+            parsed.blank = true;
+            parsed.code_prev = o.code_prev;
+            parsed.list_cont = o.list_cont;
+            return parsed;
+        }
+        if (o.fence) |fence| {
+            if (closesFence(line, fence)) {
+                parsed.fence = null;
+                return parsed;
+            }
+            try o.addSpan(stripIndent(line, fence.indent), .{});
+            parsed.plan = o.finishPlan(cols, code_plan);
+            parsed.code_prev = true;
+            return parsed;
+        }
+        var rest = line;
+        var depth: usize = 0;
+        var bars: [2]?Bar = .{ null, null };
+        while (depth < 2) {
+            rest = stripQuote(rest) orelse break;
+            // The bar this level adds sits where its content would have.
+            bars[depth] = .{ .x = depth * 2, .style = dim_style };
+            depth += 1;
+        }
+        if (depth > 0) {
+            if (std.mem.trim(u8, rest, " \t\r").len == 0) return parsed;
+            try o.classify(cols, rest, provisional, .{ .base_x = depth * 2, .bars = bars, .quoted = true }, &parsed);
+            parsed.list_cont = null;
+            parsed.code_prev = false;
+            parsed.table_prev = false;
+            parsed.heading = false;
+            return parsed;
+        }
+        try o.classify(cols, line, provisional, .{ .base_x = 0, .bars = bars, .quoted = false }, &parsed);
+        return parsed;
+    }
+
+    fn classify(o: *Markdown, cols: usize, line: []const u8, provisional: bool, ctx: Ctx, parsed: *Parsed) std.mem.Allocator.Error!void {
+        const ind = indentOf(line);
+        const rest = line[ind.bytes..];
+        const base: canvas.Style = if (ctx.quoted) .{ .italic = true } else .{};
+
+        if (!ctx.quoted and ind.cols <= 3) if (opensFence(rest)) |open| {
+            parsed.fence = .{ .marker = open.marker, .len = open.len, .indent = ind.cols };
+            parsed.code_prev = true;
+            parsed.fence.?.diagram = if (o.svg_rows != 0 and std.ascii.eqlIgnoreCase(open.info, "svg"))
+                .svg
+            else if (std.ascii.eqlIgnoreCase(open.info, "mermaid"))
+                .mermaid
+            else if (std.ascii.eqlIgnoreCase(open.info, "mmd"))
+                .mmd
+            else
+                null;
+            if (parsed.fence.?.diagram != null) {
+                if (!provisional) o.source.clearRetainingCapacity();
+                return;
+            }
+            if (open.info.len > 0) {
+                try o.addSpan(open.info, dim_style);
+                parsed.plan = o.finishPlan(cols, code_plan);
+            }
+            return;
+        };
+        if (ind.cols <= 3 and isRule(rest)) {
+            parsed.plan = o.finishPlan(cols, .{ .x = ctx.base_x, .bars = ctx.bars, .rule = true });
+            return;
+        }
+        if (ind.cols <= 3) if (parseHeading(rest)) |h| {
+            if (h.text.len == 0) return;
+            try o.parseInline(h.text, .{ .style = .{ .bold = true } }, provisional, 0);
+            parsed.plan = o.finishPlan(cols, .{ .x = ctx.base_x, .bars = ctx.bars });
+            parsed.heading = parsed.plan != null;
+            return;
+        };
+        const item = parseList(line);
+        // Indented code can't interrupt a paragraph, and a nested list
+        // inside a live one isn't code just for being deep.
+        if (!ctx.quoted and ind.cols >= 4 and
+            (o.blank_pending or o.first or o.code_prev or o.after_heading) and
+            !(item != null and o.list_cont != null))
+        {
+            try o.addSpan(std.mem.trimEnd(u8, stripIndent(line, 4), " \t"), .{});
+            parsed.plan = o.finishPlan(cols, code_plan);
+            parsed.code_prev = true;
+            return;
+        }
+        if (item) |it| {
+            const level = @min(ind.cols / 2, 4);
+            const bullets = [_][]const u8{ "•", "◦", "▪", "◦", "▪" };
+            const marker = if (it.checkbox) |done| (if (done) "✓" else "○") else if (it.ordered) it.marker else bullets[level];
+            const marker_style: canvas.Style = if (it.checkbox orelse false) .{ .fg = .green } else dim_style;
+            try o.addSpan(marker, marker_style);
+            if (it.content.len > 0) {
+                try o.addSpan(" ", base);
+                try o.parseInline(it.content, .{ .style = base }, provisional, 0);
+            }
+            const hanging = terminal.textWidth(marker) + 1;
+            const x = ctx.base_x + level * 2;
+            parsed.plan = o.finishPlan(cols, .{ .x = x, .bars = ctx.bars, .hanging = hanging });
+            // Continuation lines land under the item's text.
+            parsed.list_cont = x + hanging;
+            return;
+        }
+        if (ind.cols <= 3 and isTable(rest, o.table_prev and !ctx.quoted)) {
+            const trimmed = std.mem.trim(u8, rest, " \t");
+            try o.addSpan(trimmed, if (tableSeparator(trimmed)) dim_style else base);
+            parsed.plan = o.finishPlan(cols, .{ .x = ctx.base_x, .bars = ctx.bars, .wrap = .cells });
+            parsed.table_prev = !ctx.quoted;
+            return;
+        }
+        if (!ctx.quoted and ind.cols >= 2) if (o.list_cont) |x| {
+            try o.parseInline(std.mem.trimEnd(u8, rest, " \t"), .{ .style = base }, provisional, 0);
+            parsed.plan = o.finishPlan(cols, .{ .x = x, .bars = ctx.bars });
+            parsed.list_cont = x;
+            return;
+        };
+        try o.parseInline(std.mem.trimEnd(u8, rest, " \t"), .{ .style = base }, provisional, 0);
+        parsed.plan = o.finishPlan(cols, .{ .x = ctx.base_x, .bars = ctx.bars });
+    }
+
+    // -- Inline Markdown ------------------------------------------------
+
+    fn addSpan(o: *Markdown, text: []const u8, style: canvas.Style) std.mem.Allocator.Error!void {
+        if (text.len == 0) return;
+        try o.spans.append(o.allocator, .{ .text = text, .style = style });
+    }
+
+    fn addStyled(o: *Markdown, text: []const u8, st: InlineStyle) std.mem.Allocator.Error!void {
+        if (text.len == 0 or !st.strike) return o.addSpan(text, st.style);
+        // Style has no strikethrough, so the combining stroke carries
+        // it. Reserving for the whole line up front keeps the span
+        // slices into scratch valid however many struck runs follow.
+        const scratch = &o.scratch;
+        if (scratch.items.len == 0) try scratch.ensureTotalCapacity(o.allocator, o.parse_len * 3 + 16);
+        const start = scratch.items.len;
+        var i: usize = 0;
+        while (i < text.len) {
+            const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+            const n = @min(@as(usize, len), text.len - i);
+            try scratch.appendSlice(o.allocator, text[i..][0..n]);
+            if (text[i] >= ' ') try scratch.appendSlice(o.allocator, "\u{336}");
+            i += n;
+        }
+        try o.addSpan(scratch.items[start..], st.style);
+    }
+
+    /// Spans borrow the source line (or scratch, for strikethrough), so
+    /// a token costs no copies. `provisional` is the live partial line,
+    /// where unclosed markers style what follows instead of printing
+    /// themselves; a committed line keeps CommonMark's literal reading.
+    fn parseInline(o: *Markdown, s: []const u8, st: InlineStyle, provisional: bool, depth: usize) std.mem.Allocator.Error!void {
+        if (depth > 16) return o.addStyled(s, st);
+        var i: usize = 0;
+        var plain: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            switch (c) {
+                '\\' => {
+                    if (i + 1 < s.len and isPunct(s[i + 1])) {
+                        try o.addStyled(s[plain..i], st);
+                        try o.addStyled(s[i + 1 .. i + 2], st);
+                        i += 2;
+                        plain = i;
+                    } else if (i + 1 == s.len and provisional) {
+                        try o.addStyled(s[plain..i], st);
+                        i = s.len;
+                        plain = i;
+                    } else i += 1;
+                },
+                '`' => {
+                    const n = runLen(s, i, '`');
+                    const at = i + n;
+                    const close = findCodeClose(s, at, n);
+                    if (close == null and !provisional) {
+                        i = at;
+                        continue;
+                    }
+                    try o.addStyled(s[plain..i], st);
+                    var content = s[at .. close orelse s.len];
+                    if (close != null and content.len >= 2 and content[0] == ' ' and content[content.len - 1] == ' ' and
+                        std.mem.trim(u8, content, " ").len > 0) content = content[1 .. content.len - 1];
+                    var code = st;
+                    code.style.fg = .cyan;
+                    code.style.dim = false;
+                    try o.addStyled(content, code);
+                    i = if (close) |cl| cl + n else s.len;
+                    plain = i;
+                },
+                '!', '[' => {
+                    const image = c == '!';
+                    if (image and (i + 1 >= s.len or s[i + 1] != '[')) {
+                        i += 1;
+                        continue;
+                    }
+                    const link = parseLink(s, i + @intFromBool(image), provisional) orelse {
+                        i += 1;
+                        continue;
+                    };
+                    try o.addStyled(s[plain..i], st);
+                    var link_style = st;
+                    link_style.style.fg = .cyan;
+                    link_style.style.underline = true;
+                    link_style.style.dim = false;
+                    if (link.text.len > 0) {
+                        try o.parseInline(link.text, link_style, link.open, depth + 1);
+                    } else try o.addStyled(link.url, link_style);
+                    // The destination stays readable: a transcript
+                    // outlives whatever the link text promised.
+                    if (link.url.len > 0 and link.text.len > 0 and !std.mem.eql(u8, link.text, link.url)) {
+                        var dest = st;
+                        dest.style.dim = true;
+                        try o.addStyled(" (", dest);
+                        try o.addStyled(link.url, dest);
+                        try o.addStyled(")", dest);
+                    }
+                    i = link.end;
+                    plain = i;
+                },
+                '<' => {
+                    const close = std.mem.findScalarPos(u8, s, i, '>') orelse {
+                        i += 1;
+                        continue;
+                    };
+                    const inside = s[i + 1 .. close];
+                    if (std.mem.eql(u8, inside, "br") or std.mem.eql(u8, inside, "br/") or std.mem.eql(u8, inside, "br /")) {
+                        try o.addStyled(s[plain..i], st);
+                        try o.addStyled(" ", st);
+                        i = close + 1;
+                        plain = i;
+                    } else if (isAutolink(inside)) {
+                        try o.addStyled(s[plain..i], st);
+                        var link_style = st;
+                        link_style.style.fg = .cyan;
+                        link_style.style.underline = true;
+                        link_style.style.dim = false;
+                        try o.addStyled(if (std.mem.startsWith(u8, inside, "mailto:")) inside[7..] else inside, link_style);
+                        i = close + 1;
+                        plain = i;
+                    } else i += 1;
+                },
+                '&' => {
+                    const entity = parseEntity(s[i..]) orelse {
+                        i += 1;
+                        continue;
+                    };
+                    try o.addStyled(s[plain..i], st);
+                    try o.addStyled(entity.text, st);
+                    i += entity.len;
+                    plain = i;
+                },
+                '*', '_', '~' => {
+                    const run = runLen(s, i, c);
+                    const len: usize = if (c == '~') 2 else @min(run, 3);
+                    const after = i + len;
+                    // Intraword underscores are identifiers, and a marker
+                    // with a space after it is arithmetic, not emphasis.
+                    if ((c == '~' and run < 2) or (c == '_' and i > 0 and isAlnum(s[i - 1])) or
+                        (after < s.len and (s[after] == ' ' or s[after] == '\t')))
+                    {
+                        i += run;
+                        continue;
+                    }
+                    if (after >= s.len) {
+                        if (provisional) {
+                            try o.addStyled(s[plain..i], st);
+                            i = s.len;
+                            plain = i;
+                        } else i += run;
+                        continue;
+                    }
+                    const close = findClosing(s, after, c, len);
+                    if (close == null and !provisional) {
+                        i += run;
+                        continue;
+                    }
+                    try o.addStyled(s[plain..i], st);
+                    var inner = st;
+                    if (c == '~') inner.strike = true else if (len == 1) {
+                        inner.style.italic = true;
+                    } else if (len == 2) {
+                        inner.style.bold = true;
+                    } else {
+                        inner.style.bold = true;
+                        inner.style.italic = true;
+                    }
+                    if (close) |cl| {
+                        try o.parseInline(s[after..cl], inner, false, depth + 1);
+                        i = cl + len;
+                    } else {
+                        try o.parseInline(s[after..], inner, true, depth + 1);
+                        i = s.len;
+                    }
+                    plain = i;
+                },
+                'h' => {
+                    const url = bareUrl(s, i) orelse {
+                        i += 1;
+                        continue;
+                    };
+                    try o.addStyled(s[plain..i], st);
+                    var link_style = st;
+                    link_style.style.fg = .cyan;
+                    link_style.style.underline = true;
+                    link_style.style.dim = false;
+                    try o.addStyled(url, link_style);
+                    i += url.len;
+                    plain = i;
+                },
+                else => i += 1,
+            }
+        }
+        try o.addStyled(s[plain..], st);
+    }
+};
+
+const Bar = struct { x: usize, style: canvas.Style };
+const Diagram = enum { svg, mermaid, mmd };
+const Fence = struct { marker: u8, len: usize, indent: usize, diagram: ?Diagram = null };
+const code_plan: Block = .{ .x = 2, .wrap = .cells, .bars = .{ .{ .x = 0, .style = dim_style }, null } };
+
+/// Content rows exclude the optional paragraph break before the block.
+pub const Block = struct {
+    x: usize,
+    rows: usize = 0,
+    hanging: usize = 0,
+    wrap: widgets.Wrap = .words,
+    bars: [2]?Bar = .{ null, null },
+    rule: bool = false,
+    blank_before: bool = false,
+    spans: []const widgets.Span = &.{},
+    image: ?*const Svg = null,
+    chart: ?*const mermaid.Chart = null,
+
+    pub fn draw(b: Block, view: canvas.View) !void {
+        if (view.cols == 0 or view.rows == 0) return;
+        if (b.image) |image| return image.draw(view);
+        if (b.chart) |chart| return chart.draw(view);
+        const rows = @min(view.rows, b.rows);
+        for (b.bars) |maybe| if (maybe) |bar| {
+            for (0..rows) |r| _ = try view.text(@min(bar.x, view.cols - 1), r, "│", bar.style);
+        };
+        if (b.rule) {
+            for (@min(b.x, view.cols)..view.cols) |x| _ = try view.text(x, 0, "─", dim_style);
+        } else {
+            _ = try widgets.drawSpans(view.sub(b.x, 0, view.cols, rows), b.spans, .{ .wrap = b.wrap, .hanging = b.hanging });
+        }
+    }
+};
+
+/// The block transitions a committed line applies, kept apart from the
+/// plan so a partial line can be classified without side effects.
+const Parsed = struct {
+    plan: ?Block = null,
+    blank: bool = false,
+    fence: ?Fence = null,
+    code_prev: bool = false,
+    table_prev: bool = false,
+    list_cont: ?usize = null,
+    heading: bool = false,
+};
+
+const Ctx = struct { base_x: usize, bars: [2]?Bar, quoted: bool };
+const InlineStyle = struct { style: canvas.Style = .{}, strike: bool = false };
+
+const Indent = struct { cols: usize, bytes: usize };
+
+fn indentOf(line: []const u8) Indent {
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {
+        cols += if (line[i] == '\t') 4 else 1;
+    }
+    return .{ .cols = cols, .bytes = i };
+}
+
+fn stripIndent(line: []const u8, wanted: usize) []const u8 {
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < line.len and cols < wanted and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {
+        cols += if (line[i] == '\t') 4 else 1;
+    }
+    return line[i..];
+}
+
+fn stripQuote(line: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < line.len and line[i] == ' ') i += 1;
+    if (i > 3 or i >= line.len or line[i] != '>') return null;
+    i += 1;
+    if (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+    return line[i..];
+}
+
+fn runLen(s: []const u8, at: usize, c: u8) usize {
+    var i = at;
+    while (i < s.len and s[i] == c) i += 1;
+    return i - at;
+}
+
+const FenceOpen = struct { marker: u8, len: usize, info: []const u8 };
+
+fn opensFence(rest: []const u8) ?FenceOpen {
+    if (rest.len == 0 or (rest[0] != '`' and rest[0] != '~')) return null;
+    const n = runLen(rest, 0, rest[0]);
+    if (n < 3) return null;
+    const info = std.mem.trim(u8, rest[n..], " \t");
+    if (rest[0] == '`' and std.mem.findScalar(u8, info, '`') != null) return null;
+    const end = std.mem.findAny(u8, info, " \t") orelse info.len;
+    return .{ .marker = rest[0], .len = n, .info = info[0..end] };
+}
+
+fn closesFence(line: []const u8, fence: Fence) bool {
+    const ind = indentOf(line);
+    if (ind.cols > 3) return false;
+    const rest = line[ind.bytes..];
+    if (rest.len == 0 or rest[0] != fence.marker) return false;
+    const n = runLen(rest, 0, fence.marker);
+    return n >= fence.len and std.mem.trim(u8, rest[n..], " \t").len == 0;
+}
+
+fn isRule(rest: []const u8) bool {
+    const s = std.mem.trim(u8, rest, " \t");
+    if (s.len < 3) return false;
+    const c = s[0];
+    if (c == '=') return runLen(s, 0, '=') == s.len;
+    if (c != '-' and c != '*' and c != '_') return false;
+    var count: usize = 0;
+    for (s) |ch| {
+        if (ch == c) count += 1 else if (ch != ' ' and ch != '\t') return false;
+    }
+    return count >= 3;
+}
+
+const Heading = struct { level: usize, text: []const u8 };
+
+fn parseHeading(rest: []const u8) ?Heading {
+    const n = runLen(rest, 0, '#');
+    if (n == 0 or n > 6) return null;
+    if (n == rest.len) return .{ .level = n, .text = "" };
+    if (rest[n] != ' ' and rest[n] != '\t') return null;
+    var text = std.mem.trim(u8, rest[n..], " \t");
+    // A closing run only counts when a space sets it apart.
+    var end = text.len;
+    while (end > 0 and text[end - 1] == '#') end -= 1;
+    if (end < text.len and (end == 0 or text[end - 1] == ' ' or text[end - 1] == '\t')) {
+        text = std.mem.trimEnd(u8, text[0..end], " \t");
+    }
+    return .{ .level = n, .text = text };
+}
+
+const ListItem = struct { ordered: bool, marker: []const u8, content: []const u8, checkbox: ?bool };
+
+fn parseList(line: []const u8) ?ListItem {
+    const rest = line[indentOf(line).bytes..];
+    if (rest.len == 0) return null;
+    var marker_len: usize = 0;
+    var ordered = false;
+    if (rest[0] == '-' or rest[0] == '*' or rest[0] == '+') {
+        marker_len = 1;
+    } else if (rest[0] >= '0' and rest[0] <= '9') {
+        var i: usize = 0;
+        while (i < rest.len and rest[i] >= '0' and rest[i] <= '9') i += 1;
+        if (i > 9 or i >= rest.len or (rest[i] != '.' and rest[i] != ')')) return null;
+        marker_len = i + 1;
+        ordered = true;
+    } else return null;
+    if (marker_len < rest.len and rest[marker_len] != ' ' and rest[marker_len] != '\t') return null;
+    var content = std.mem.trim(u8, rest[marker_len..], " \t");
+    var checkbox: ?bool = null;
+    if (!ordered and content.len >= 3 and content[0] == '[' and content[2] == ']' and
+        (content[1] == ' ' or content[1] == 'x' or content[1] == 'X') and
+        (content.len == 3 or content[3] == ' ' or content[3] == '\t'))
+    {
+        checkbox = content[1] != ' ';
+        content = std.mem.trim(u8, content[3..], " \t");
+    }
+    return .{ .ordered = ordered, .marker = rest[0..marker_len], .content = content, .checkbox = checkbox };
+}
+
+fn tableSeparator(s: []const u8) bool {
+    if (std.mem.findScalar(u8, s, '-') == null or std.mem.findScalar(u8, s, '|') == null) return false;
+    for (s) |c| if (c != '|' and c != '-' and c != ':' and c != ' ' and c != '\t') return false;
+    return true;
+}
+
+/// Pipes in prose stay prose: a table line opens or closes with one, is
+/// a separator, or continues a table already under way.
+fn isTable(rest: []const u8, prev: bool) bool {
+    const s = std.mem.trim(u8, rest, " \t");
+    var pipes: usize = 0;
+    for (s) |c| pipes += @intFromBool(c == '|');
+    if (pipes == 0) return false;
+    if (prev or tableSeparator(s)) return true;
+    return pipes >= 2 and (s[0] == '|' or s[s.len - 1] == '|');
+}
+
+fn isAlnum(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c >= 0x80;
+}
+
+fn isPunct(c: u8) bool {
+    return (c >= '!' and c <= '/') or (c >= ':' and c <= '@') or (c >= '[' and c <= '`') or (c >= '{' and c <= '~');
+}
+
+fn findCodeClose(s: []const u8, start: usize, n: usize) ?usize {
+    var i = start;
+    while (i < s.len) {
+        if (s[i] != '`') {
+            i += 1;
+            continue;
+        }
+        const run = runLen(s, i, '`');
+        if (run == n) return i;
+        i += run;
+    }
+    return null;
+}
+
+/// The closer for an emphasis run, skipping escapes and code spans. A
+/// single marker won't close on a double run, which is what lets bold
+/// sit inside italic.
+fn findClosing(s: []const u8, start: usize, c: u8, len: usize) ?usize {
+    var i = start;
+    while (i < s.len) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 2;
+            continue;
+        }
+        if (s[i] == '`') {
+            const n = runLen(s, i, '`');
+            i = if (findCodeClose(s, i + n, n)) |close| close + n else i + n;
+            continue;
+        }
+        if (s[i] == c) {
+            const run = runLen(s, i, c);
+            const usable = if (len == 1) run == 1 else run >= len;
+            const boundary = c != '_' or i + len >= s.len or !isAlnum(s[i + len]);
+            if (usable and boundary and i > start and s[i - 1] != ' ' and s[i - 1] != '\t') return i;
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+const Link = struct { text: []const u8, url: []const u8, end: usize, open: bool };
+
+/// `at` points at the [. While the line is provisional, a link still
+/// streaming in shows its text and hides the half-typed destination.
+fn parseLink(s: []const u8, at: usize, provisional: bool) ?Link {
+    var i = at + 1;
+    var depth: usize = 0;
+    var close: ?usize = null;
+    while (i < s.len) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 2;
+            continue;
+        }
+        if (s[i] == '`') {
+            const n = runLen(s, i, '`');
+            i = if (findCodeClose(s, i + n, n)) |cl| cl + n else i + n;
+            continue;
+        }
+        if (s[i] == '[') depth += 1 else if (s[i] == ']') {
+            if (depth == 0) {
+                close = i;
+                break;
+            }
+            depth -= 1;
+        }
+        i += 1;
+    }
+    const bracket = close orelse return if (provisional)
+        .{ .text = s[at + 1 ..], .url = "", .end = s.len, .open = true }
+    else
+        null;
+    const text = s[at + 1 .. bracket];
+    if (bracket + 1 >= s.len) return if (provisional) .{ .text = text, .url = "", .end = s.len, .open = false } else null;
+    if (s[bracket + 1] != '(') return null;
+    var j = bracket + 2;
+    var parens: usize = 0;
+    var paren: ?usize = null;
+    while (j < s.len) {
+        if (s[j] == '\\' and j + 1 < s.len) {
+            j += 2;
+            continue;
+        }
+        if (s[j] == '(') parens += 1 else if (s[j] == ')') {
+            if (parens == 0) {
+                paren = j;
+                break;
+            }
+            parens -= 1;
+        }
+        j += 1;
+    }
+    const end = paren orelse return if (provisional) .{ .text = text, .url = "", .end = s.len, .open = false } else null;
+    const inside = std.mem.trim(u8, s[bracket + 2 .. end], " \t");
+    const url = if (inside.len > 0 and inside[0] == '<')
+        inside[1 .. std.mem.findScalar(u8, inside, '>') orelse inside.len]
+    else
+        inside[0 .. std.mem.findAny(u8, inside, " \t") orelse inside.len];
+    return .{ .text = text, .url = url, .end = end + 1, .open = false };
+}
+
+fn isAutolink(s: []const u8) bool {
+    if (s.len == 0 or std.mem.findAny(u8, s, " \t") != null) return false;
+    if (std.mem.find(u8, s, "://") != null or std.mem.startsWith(u8, s, "mailto:")) return true;
+    const at = std.mem.findScalar(u8, s, '@') orelse return false;
+    return at > 0 and std.mem.findScalarPos(u8, s, at, '.') != null;
+}
+
+fn parseEntity(s: []const u8) ?struct { text: []const u8, len: usize } {
+    const entities = [_]struct { []const u8, []const u8 }{
+        .{ "&amp;", "&" },
+        .{ "&lt;", "<" },
+        .{ "&gt;", ">" },
+        .{ "&quot;", "\"" },
+        .{ "&apos;", "'" },
+        .{ "&#39;", "'" },
+        .{ "&nbsp;", " " },
+    };
+    for (entities) |e| if (std.mem.startsWith(u8, s, e[0])) return .{ .text = e[1], .len = e[0].len };
+    return null;
+}
+
+fn bareUrl(s: []const u8, at: usize) ?[]const u8 {
+    if (at > 0 and (isAlnum(s[at - 1]) or s[at - 1] == '/')) return null;
+    if (!std.mem.startsWith(u8, s[at..], "http://") and !std.mem.startsWith(u8, s[at..], "https://")) return null;
+    var end = at;
+    while (end < s.len and s[end] > ' ' and s[end] != '<' and s[end] != '>' and s[end] != '"' and s[end] != '\'') end += 1;
+    while (end > at and std.mem.findScalar(u8, ".,;:!?", s[end - 1]) != null) end -= 1;
+    while (end > at and s[end - 1] == ')') {
+        var opens: usize = 0;
+        var closes: usize = 0;
+        for (s[at..end]) |c| {
+            opens += @intFromBool(c == '(');
+            closes += @intFromBool(c == ')');
+        }
+        if (closes <= opens) break;
+        end -= 1;
+    }
+    return if (end == at) null else s[at..end];
+}
+
+fn renderedMarkdown(allocator: std.mem.Allocator, cols: usize, rows: usize, text: []const u8) !struct { rows: usize, bytes: []u8 } {
+    var md = Markdown.init(allocator);
+    defer md.deinit();
+    var surface = canvas.Canvas.init(allocator);
+    defer surface.deinit();
+    const used = try md.draw(try surface.begin(.{ .cols = cols, .rows = rows }), text);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try surface.write(&out.writer);
+    return .{ .rows = used, .bytes = try out.toOwnedSlice() };
+}
+
+test "Markdown documents measure, wrap, and keep code literal" {
+    const allocator = std.testing.allocator;
+    const text = "# Title\n\nA **bold** [link](https://x.test) wraps here.\n\n- [x] done\n> quoted words\n\n```zig\nconst x = \"**not bold**\";\n```\n\x1b[31mhostile\x1b]8;;bad\x07";
+    var md = Markdown.init(allocator);
+    defer md.deinit();
+    const measured = try md.measure(40, text);
+    const result = try renderedMarkdown(allocator, 40, measured, text);
+    defer allocator.free(result.bytes);
+    try std.testing.expectEqual(measured, result.rows);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "Title") != null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "✓") != null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "done") != null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "**not bold**") != null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "\x1b]8") == null);
+    try std.testing.expect(std.mem.findScalar(u8, result.bytes, 0x07) == null);
+}
+
+test "streaming previews don't advance Markdown state" {
+    var md = Markdown.init(std.testing.allocator);
+    defer md.deinit();
+    _ = try md.push(20, "```zig", true);
+    const block = (try md.push(20, "plain **text**", false)).?;
+    try std.testing.expectEqual(@as(usize, 0), block.x);
+    _ = try md.push(20, "still **open", true);
+    try std.testing.expect(md.fence == null);
+}
+
+test "SVG fences draw diagrams and bad diagrams stay readable" {
+    const allocator = std.testing.allocator;
+    const good = "before\n\n```svg\n<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\"/></svg>\n```\n\nafter";
+    const result = try renderedMarkdown(allocator, 10, 20, good);
+    defer allocator.free(result.bytes);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "255;0;0") != null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "after") != null);
+
+    const bad = try renderedMarkdown(allocator, 30, 10, "```svg\n<svg><rect></svg>\n```");
+    defer allocator.free(bad.bytes);
+    try std.testing.expect(std.mem.find(u8, bad.bytes, "<svg><rect></svg>") != null);
+
+    const unfinished = try renderedMarkdown(allocator, 30, 10, "```svg\n<svg viewBox=\"0 0 1 1\">");
+    defer allocator.free(unfinished.bytes);
+    try std.testing.expect(std.mem.find(u8, unfinished.bytes, "<svg viewBox") != null);
+}
+
+test "Mermaid fences draw when they close and bad charts stay readable" {
+    const allocator = std.testing.allocator;
+    const good = "before\n\n```mermaid\nflowchart LR\n driver -->|input| oracle -->|answer| compare\n driver -->|input| subject -->|answer| compare\n```\n\nafter";
+    const result = try renderedMarkdown(allocator, 80, 12, good);
+    defer allocator.free(result.bytes);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "driver") != null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "compare") != null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "after") != null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "flowchart") == null);
+
+    const bad = try renderedMarkdown(allocator, 40, 12, "```mmd\nflowchart LR\n A --> B\n B --> A\n```");
+    defer allocator.free(bad.bytes);
+    try std.testing.expect(std.mem.find(u8, bad.bytes, "mmd") != null);
+    try std.testing.expect(std.mem.find(u8, bad.bytes, "B --> A") != null);
+}
