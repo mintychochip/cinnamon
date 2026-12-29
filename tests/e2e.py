@@ -943,6 +943,7 @@ project = tmp / "fast-grep"
 (project / "invalid.txt").write_bytes(b"hit\xff\n")
 (project / "large.txt").write_bytes(b"x\n" * 70000 + b"hit\n")
 (project / "many.txt").write_text("hit\n" * 20000)
+(project / "unicode.txt").write_text("hit — café\nſit\nıtem\nKelvin\n", encoding="utf-8")
 (project / "bin").mkdir()
 (project / "bin/grep").write_text("#!/bin/sh\nprintf 'wrapper grep\\n'\n")
 (project / "bin/grep").chmod(0o755)
@@ -983,6 +984,21 @@ same_grep list-missing -L absent other.txt
 same_grep list-last-wins -l -L hit other.txt
 same_grep quiet-beats-count -q -c hit other.txt
 same_grep regex '^-' other.txt
+same_grep ignore-case -in HIT other.txt
+same_grep ignore-case-unicode -in HIT unicode.txt
+same_grep ignore-case-long-s -in sit unicode.txt
+same_grep ignore-case-dotless-i -in item unicode.txt
+same_grep ignore-case-kelvin -in kelvin unicode.txt
+same_grep anchor-start -n '^hit' other.txt
+same_grep anchor-end -n 'hit$' other.txt
+same_grep anchor-both -n '^hit$' other.txt
+same_grep anchor-miss '^hitx$' other.txt
+same_grep anchored-context -n -B1 '^hit' other.txt
+same_grep invert -vn hit other.txt
+same_grep invert-context -v -B1 hit other.txt
+same_grep invert-count -vc hit other.txt
+same_grep invert-all-miss -v absent other.txt
+same_grep empty-anchor '^$' other.txt
 same_grep recursive -r hit sub
 same_grep multiple hit other.txt sub/nested.txt
 same_grep missing hit missing.txt

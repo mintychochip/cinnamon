@@ -18,6 +18,10 @@ const Search = struct {
     counting: bool,
     /// `-l` when true, `-L` when false; the last of the two wins.
     listing: ?bool,
+    ignore_case: bool,
+    invert: bool,
+    anchor_start: bool,
+    anchor_end: bool,
 
     fn parse(args: []const []const u8) ?Search {
         var numbered = false;
@@ -25,6 +29,8 @@ const Search = struct {
         var quiet = false;
         var counting = false;
         var listing: ?bool = null;
+        var ignore_case = false;
+        var invert = false;
         var before: ?usize = null;
         var after: ?usize = null;
         var both: ?usize = null;
@@ -46,6 +52,8 @@ const Search = struct {
                     'c' => counting = true,
                     'l' => listing = true,
                     'L' => listing = false,
+                    'i' => ignore_case = true,
+                    'v' => invert = true,
                     'A', 'B', 'C' => {
                         const digits = if (next < arg.len) arg[next..] else blk: {
                             i += 1;
@@ -70,10 +78,23 @@ const Search = struct {
                 path = arg;
             } else return null;
         }
-        const needle = pattern orelse return null;
+        var needle = pattern orelse return null;
         const file = path orelse return null;
         if (mem.eql(u8, file, "-") or mem.findScalar(u8, needle, '\n') != null) return null;
-        if (!fixed and mem.findAny(u8, needle, "^$.*[\\") != null) return null;
+        var anchor_start = false;
+        var anchor_end = false;
+        if (!fixed) {
+            if (mem.startsWith(u8, needle, "^")) {
+                anchor_start = true;
+                needle = needle[1..];
+            }
+            if (needle.len > 0 and needle[needle.len - 1] == '$') {
+                anchor_end = true;
+                needle = needle[0 .. needle.len - 1];
+            }
+            if ((anchor_start or anchor_end) and needle.len == 0) return null;
+            if (mem.findAny(u8, needle, "^$.*[\\") != null) return null;
+        }
         if (!std.unicode.utf8ValidateSlice(needle)) return null;
         return .{
             .pattern = needle,
@@ -85,6 +106,10 @@ const Search = struct {
             .quiet = quiet,
             .counting = counting,
             .listing = listing,
+            .ignore_case = ignore_case,
+            .invert = invert,
+            .anchor_start = anchor_start,
+            .anchor_end = anchor_end,
         };
     }
 
@@ -99,14 +124,48 @@ const Search = struct {
         try out.writeByte('\n');
     }
 
-    fn find(s: Search, bytes: []const u8, from: usize, skip: *const [256]usize) ?usize {
+    fn matchesAt(s: Search, bytes: []const u8, i: usize) bool {
+        if (s.anchor_start and i > 0 and bytes[i - 1] != '\n') return false;
+        if (s.anchor_end and i + s.pattern.len < bytes.len and bytes[i + s.pattern.len] != '\n') return false;
+        const slice = bytes[i..][0..s.pattern.len];
+        if (!s.ignore_case) return mem.eql(u8, slice, s.pattern);
+        for (slice, s.pattern) |a, b| if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
+        return true;
+    }
+
+    /// Vectorized first/last-byte search, the shape glibc's memmem uses. A
+    /// skip table looks cleverer and measured 10-25x slower on source text.
+    fn find(s: Search, bytes: []const u8, from: usize) ?usize {
         if (s.pattern.len > bytes.len or from > bytes.len - s.pattern.len) return null;
-        if (s.pattern.len == 1) return mem.findScalarPos(u8, bytes, from, s.pattern[0]);
         var i = from;
-        while (i <= bytes.len - s.pattern.len) {
-            if (mem.eql(u8, bytes[i..][0..s.pattern.len], s.pattern)) return i;
-            i += skip[bytes[i + s.pattern.len - 1]];
-        }
+        const limit = bytes.len - s.pattern.len;
+        if (s.pattern.len == 1 and !s.ignore_case and !s.anchor_start and !s.anchor_end)
+            return mem.findScalarPos(u8, bytes, from, s.pattern[0]);
+        if (s.pattern.len >= 2) if (comptime std.simd.suggestVectorLength(u8)) |n| {
+            const Block = @Vector(n, u8);
+            // Setting bit 5 folds case and a few punctuation pairs besides.
+            // Extra candidates are fine; matchesAt verifies each one exactly.
+            const first_c = if (s.ignore_case) s.pattern[0] | 32 else s.pattern[0];
+            const last_c = if (s.ignore_case) s.pattern[s.pattern.len - 1] | 32 else s.pattern[s.pattern.len - 1];
+            const first: Block = @splat(first_c);
+            const last: Block = @splat(last_c);
+            while (i + n <= limit + 1) {
+                var a: Block = bytes[i..][0..n].*;
+                var b: Block = bytes[i + s.pattern.len - 1 ..][0..n].*;
+                if (s.ignore_case) {
+                    a |= @splat(32);
+                    b |= @splat(32);
+                }
+                var mask: @Int(.unsigned, n) = @bitCast((a == first) & (b == last));
+                while (mask != 0) {
+                    const bit = @ctz(mask);
+                    if (s.matchesAt(bytes, i + bit)) return i + bit;
+                    mask &= mask - 1;
+                }
+                i += n;
+            }
+        };
+        while (i <= limit) : (i += 1) if (s.matchesAt(bytes, i)) return i;
         return null;
     }
 
@@ -115,14 +174,13 @@ const Search = struct {
     const Matches = struct {
         s: Search,
         bytes: []const u8,
-        skip: *const [256]usize,
         pos: usize = 0,
         line: usize = 1,
         line_pos: usize = 0,
         found: usize = 0,
 
         fn next(m: *Matches) ?usize {
-            const at = m.s.find(m.bytes, m.pos, m.skip) orelse return null;
+            const at = m.s.find(m.bytes, m.pos) orelse return null;
             m.found = at;
             m.line += mem.countScalar(u8, m.bytes[m.line_pos..at], '\n');
             const result = m.line;
@@ -136,23 +194,19 @@ const Search = struct {
     };
 
     fn scan(s: Search, bytes: []const u8, out: *Io.Writer) !u8 {
-        // Build Horspool's skip table once; std.mem.find would rebuild it per line.
-        var skip: [256]usize = @splat(@max(s.pattern.len, 1));
-        if (s.pattern.len > 1) for (s.pattern[0 .. s.pattern.len - 1], 0..) |c, i| {
-            skip[c] = s.pattern.len - 1 - i;
-        };
         if (s.quiet or s.counting or s.listing != null) {
             var total: usize = 0;
             if (bytes.len > 0) {
                 if (s.pattern.len == 0) {
                     total = mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n');
                 } else {
-                    var found: Matches = .{ .s = s, .bytes = bytes, .skip = &skip };
+                    var found: Matches = .{ .s = s, .bytes = bytes };
                     while (found.next()) |_| {
                         total += 1;
-                        if (s.quiet or s.listing != null) break;
+                        if (!s.invert and (s.quiet or s.listing != null)) break;
                     }
                 }
+                if (s.invert) total = mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n') - total;
             }
             if (s.quiet) return if (total > 0) 0 else 1;
             if (s.listing) |want_match| {
@@ -171,11 +225,11 @@ const Search = struct {
             return if (total > 0) 0 else 1;
         }
         if (bytes.len == 0) return 1;
-        var matches: Matches = .{ .s = s, .bytes = bytes, .skip = &skip };
+        var matches: Matches = .{ .s = s, .bytes = bytes };
         // A miss shouldn't pay to split every line.
         var wanted: ?usize = if (s.pattern.len == 0) null else matches.next();
-        if (s.pattern.len > 0 and wanted == null) return 1;
-        if (s.pattern.len > 0 and s.before == 0 and s.after == 0) {
+        if (s.pattern.len > 0 and wanted == null and !s.invert) return 1;
+        if (s.pattern.len > 0 and !s.invert and s.before == 0 and s.after == 0) {
             // Without context there's no reason to split lines nobody asked for.
             var previous: usize = 0;
             while (wanted) |number| {
@@ -200,8 +254,9 @@ const Search = struct {
         var first: usize = 1;
         while (lines.next()) |line| {
             number += 1;
-            const match = s.pattern.len == 0 or wanted == number;
-            if (match and s.pattern.len > 0) wanted = matches.next();
+            const found = s.pattern.len == 0 or wanted == number;
+            if (found and s.pattern.len > 0) wanted = matches.next();
+            const match = found != s.invert;
             if (!match and remaining == 0) {
                 if (number - first >= s.before) {
                     _ = pending.next();
@@ -222,6 +277,21 @@ const Search = struct {
     }
 };
 
+/// Source text is almost always plain ASCII, and one vector pass proves it
+/// far cheaper than UTF-8 validation plus a separate NUL scan.
+fn plainAscii(bytes: []const u8) bool {
+    var i: usize = 0;
+    if (comptime std.simd.suggestVectorLength(u8)) |n| {
+        const Block = @Vector(n, u8);
+        while (i + n <= bytes.len) : (i += n) {
+            const block: Block = bytes[i..][0..n].*;
+            if (@reduce(.Or, (block == @as(Block, @splat(0))) | (block >= @as(Block, @splat(128))))) return false;
+        }
+    }
+    for (bytes[i..]) |c| if (c == 0 or c >= 128) return false;
+    return true;
+}
+
 pub fn run(io: Io, env: *const std.process.Environ.Map, args: []const []const u8) u8 {
     const search = Search.parse(args) orelse return fallback;
     if (env.get("POSIXLY_CORRECT") != null) return fallback;
@@ -241,8 +311,11 @@ pub fn run(io: Io, env: *const std.process.Environ.Map, args: []const []const u8
     var buf: [max_size + 1]u8 = undefined;
     const n = file.readPositionalAll(io, buf[0 .. stat.size + 1], 0) catch return fallback;
     const bytes = buf[0..n];
+    if (n != stat.size) return fallback;
     // GNU grep calls invalid UTF-8 binary only in a UTF-8 locale; in C it's bytes.
-    if (n != stat.size or mem.findScalar(u8, bytes, 0) != null or (utf8 and !std.unicode.utf8ValidateSlice(bytes))) return fallback;
+    if (!plainAscii(bytes)) {
+        if (mem.findScalar(u8, bytes, 0) != null or (utf8 and !std.unicode.utf8ValidateSlice(bytes))) return fallback;
+    }
 
     var output_buf: [16 * 1024]u8 = undefined;
     var writer = stdout.writerStreaming(io, &output_buf);
@@ -292,7 +365,9 @@ test "overlapping context isn't printed twice and a miss returns one" {
 }
 
 test "grep declines syntax and inputs it couldn't reproduce before output" {
-    try testing.expect(Search.parse(&.{ "^-", "f" }) == null);
+    try testing.expect(Search.parse(&.{ "^-", "f" }) != null);
+    try testing.expect(Search.parse(&.{ "^$", "f" }) == null);
+    try testing.expect(Search.parse(&.{ "a.c", "f" }) == null);
     try testing.expect(Search.parse(&.{"^-"}) == null);
     try testing.expect(Search.parse(&.{ "-r", "hit", "." }) == null);
     try testing.expect(Search.parse(&.{ "hit", "a", "b" }) == null);

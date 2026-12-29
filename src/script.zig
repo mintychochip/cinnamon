@@ -1012,7 +1012,7 @@ const prelude_body =
     \\readonly __mcode_grep_path=${PATH-}
     \\if ! declare -F grep >/dev/null; then
     \\grep() {
-    \\  { local -; set +x; } 2>/dev/null
+    \\  case $- in *x*) { local -; set +x; } 2>/dev/null ;; esac
     \\  if (( $# < 2 )) || [[ ${PATH-} != "$__mcode_grep_path" ]]; then command grep "$@"; return; fi
     \\  local __mcode_grep_status=0 __mcode_grep_arg __mcode_grep_words=0 __mcode_grep_options=1 __mcode_grep_count=0
     \\  for __mcode_grep_arg in "$@"; do
@@ -1022,7 +1022,7 @@ const prelude_body =
     \\        --) __mcode_grep_options=0; continue ;;
     \\        -?*)
     \\          case $__mcode_grep_arg in
-    \\            -*[!nFqclLABC0-9-]*) command grep "$@"; return ;;
+    \\            -*[!nFqclLivABC0-9-]*) command grep "$@"; return ;;
     \\            -*[ABC]) __mcode_grep_count=1 ;;
     \\          esac
     \\          continue ;;
