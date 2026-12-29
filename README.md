@@ -296,6 +296,14 @@ that grows by a signature instead of a schema when a capability arrives,
 and a history that holds the output the script chose to print rather than
 every intermediate result.
 
+Familiar commands don't get new names. When a script runs an ordinary
+`grep` for literal text in one small file, mcode handles it itself, with
+the same output and exit status. Regexes, stdin, recursion, several files
+and anything else it can't reproduce exactly go unchanged to the system
+`grep`, as does a script that changed `PATH` or already had its own `grep`
+function. The model doesn't need to know any of this; it just writes
+`grep`.
+
 Scheduling sits in the script, because only the model knows which work is
 really independent. Jobs in an `m.parallel` block start together and their
 output comes back in the order written, however they finish. Statements

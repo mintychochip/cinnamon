@@ -1267,7 +1267,7 @@ def main() -> int:
                         help="fresh restarts allowed after DNS or other transport failures")
     parser.add_argument("--progress", action="store_true",
                         help="snapshot the workspace after each root tool call and grade percent of checks passing per turn")
-    parser.add_argument("--candidate", choices=("b", "explore", "edit", "verify", "sread", "scontext", "cache", "compact", "sread_tool", "sread_slim", "fast_grep"), default="b",
+    parser.add_argument("--candidate", choices=("b", "explore", "edit", "verify", "sread", "scontext", "cache", "compact", "sread_tool", "sread_slim"), default="b",
                         help="compare this variant against a (default: b)")
     parser.add_argument("--tasks", help="comma-separated names; default four short tasks; shipment-rules, ledger-service, big-ledger, and order-batch are opt-in")
     parser.add_argument("--output", type=Path)

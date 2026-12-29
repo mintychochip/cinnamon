@@ -19,6 +19,7 @@ const web_search = @import("web_search.zig");
 const change = @import("change.zig");
 const Output = @import("output.zig").Output;
 const ask = @import("ask.zig");
+const fast_grep = @import("fast_grep.zig");
 
 const definitions = [_]tools.Definition{
     .{ .name = "execute", .description = "Run one Bash script in the working directory, with the native functions and scheduling helpers from the system prompt inlined. Put independent jobs in m.parallel rather than spending a turn on each. Returns the script's output, last 50KB.", .parameters =
@@ -968,10 +969,47 @@ fn appendQuoted(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) !vo
 /// 141 exemption in the join alone couldn't do. The EXIT trap covers a job
 /// or script whose last statement is that pipeline, where 141 would
 /// otherwise remain the result even though execution rightly continued.
+///
+/// Familiar commands shouldn't need a new name or a prompt hint. `grep`
+/// handles the small literal file search the model already writes, while
+/// Bash keeps quoting, cd, pipes and redirections. The worker declines
+/// anything it can't reproduce before writing a byte, and the function then
+/// runs the original grep with the original arguments. A grep function the
+/// environment already supplied, or a PATH the script changed, wins too.
 const prelude_body =
     \\__mcode_fail_fast() { set -Euo pipefail; trap '__mcode_status=$?; (( __mcode_status == 141 )) || exit "$__mcode_status"' ERR; trap '__mcode_status=$?; if (( __mcode_status == 141 )); then exit 0; fi' EXIT; }
     \\__mcode_fail_fast
     \\shopt -s lastpipe
+    \\readonly __mcode_grep_path=${PATH-}
+    \\if ! declare -F grep >/dev/null; then
+    \\grep() {
+    \\  { local -; set +x; } 2>/dev/null
+    \\  if (( $# < 2 )) || [[ ${PATH-} != "$__mcode_grep_path" ]]; then command grep "$@"; return; fi
+    \\  local __mcode_grep_status=0 __mcode_grep_arg __mcode_grep_words=0 __mcode_grep_options=1 __mcode_grep_count=0
+    \\  for __mcode_grep_arg in "$@"; do
+    \\    if (( __mcode_grep_count )); then __mcode_grep_count=0; continue; fi
+    \\    if (( __mcode_grep_options )); then
+    \\      case $__mcode_grep_arg in
+    \\        --) __mcode_grep_options=0; continue ;;
+    \\        -?*)
+    \\          case $__mcode_grep_arg in
+    \\            -*[!nFqclLABC0-9-]*) command grep "$@"; return ;;
+    \\            -*[ABC]) __mcode_grep_count=1 ;;
+    \\          esac
+    \\          continue ;;
+    \\      esac
+    \\    fi
+    \\    (( __mcode_grep_words += 1 ))
+    \\  done
+    \\  if (( __mcode_grep_words != 2 )); then command grep "$@"; return; fi
+    \\  "$__mcode_exe" --mcode-tool shell-grep "$@" || __mcode_grep_status=$?
+    \\  if (( __mcode_grep_status == 125 )); then
+    \\    command grep "$@"
+    \\  else
+    \\    return "$__mcode_grep_status"
+    \\  fi
+    \\}
+    \\fi
     \\m.read() { "$__mcode_exe" --mcode-tool read "$@"; }
     \\m.write() { "$__mcode_exe" --mcode-tool write "$@"; }
     \\m.edit() { "$__mcode_exe" --mcode-tool edit "$@"; }
@@ -1154,6 +1192,7 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         try err.flush();
         return 1;
     }
+    if (std.mem.eql(u8, args[0], "shell-grep")) return fast_grep.run(io, env, args[1..]);
     if (std.mem.eql(u8, args[0], "waterfill")) {
         const result = try context_tools.runWaterfill(arena, io, args[1..]);
         const w = if (result.ok) out else err;

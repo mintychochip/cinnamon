@@ -929,6 +929,105 @@ check("verify returns a failing suite to the model",
       r.returncode == 0 and "FAILED" in mock.requests[1][0]["messages"][3]["content"],
       (r.returncode, r.stderr, mock.requests))
 
+project = tmp / "fast-grep"
+(project / "frontend/src/views/Adopt/start").mkdir(parents=True)
+(project / "sub").mkdir()
+(project / "frontend/src/views/Adopt/start/CommunityGlobe.tsx").write_text(
+    "\n".join([*(f"line {i}" for i in range(1, 20)), "scrollIntoView()",
+               *(f"line {i}" for i in range(21, 45)), "scrollIntoView()"]))
+(project / "other.txt").write_text("hit\n-n literal\n-removed\na.b\naxb\na\nb\nhit\n")
+(project / "empty.txt").write_text("")
+(project / "sub/nested.txt").write_text("hit\n")
+(project / "binary.bin").write_bytes(b"hit\0x\n")
+(project / "invalid.txt").write_bytes(b"hit\xff\n")
+(project / "large.txt").write_bytes(b"x\n" * 70000 + b"hit\n")
+(project / "many.txt").write_text("hit\n" * 20000)
+(project / "bin").mkdir()
+(project / "bin/grep").write_text("#!/bin/sh\nprintf 'wrapper grep\\n'\n")
+(project / "bin/grep").chmod(0o755)
+mock.reset([execute("c1", """cd fast-grep
+declare -F grep >/dev/null
+same_grep() {
+  local label=$1; shift
+  local expected=0 actual=0
+  command grep "$@" >expected.out 2>expected.err || expected=$?
+  grep "$@" >actual.out 2>actual.err || actual=$?
+  if (( actual != expected )) || ! cmp -s expected.out actual.out || ! cmp -s expected.err actual.err; then
+    printf 'grep mismatch: %s (status %s vs %s)\\n' "$label" "$actual" "$expected" >&2
+    diff -u expected.out actual.out >&2 || true
+    diff -u expected.err actual.err >&2 || true
+    return 1
+  fi
+}
+source=frontend/src/views/Adopt/start/CommunityGlobe.tsx
+pattern=scrollIntoView
+same_grep example -n "$pattern" -B12 -A5 "$source"
+same_grep context-zero -C0 hit other.txt
+same_grep context-A-then-C -A0 -C2 hit other.txt
+same_grep context-C-then-A -C2 -A0 hit other.txt
+same_grep context-B-then-C -B0 -C2 hit other.txt
+same_grep context-C-then-B -C2 -B0 hit other.txt
+same_grep miss absent other.txt
+same_grep empty-pattern '' other.txt
+same_grep empty-file hit empty.txt
+same_grep fixed -Fn a.b other.txt
+same_grep dash-pattern -- -n other.txt
+same_grep quiet -q hit other.txt
+same_grep quiet-miss -q absent other.txt
+same_grep count -c hit other.txt
+same_grep count-empty -c hit empty.txt
+same_grep count-context -c -B2 hit other.txt
+same_grep list -l hit other.txt
+same_grep list-missing -L absent other.txt
+same_grep list-last-wins -l -L hit other.txt
+same_grep quiet-beats-count -q -c hit other.txt
+same_grep regex '^-' other.txt
+same_grep recursive -r hit sub
+same_grep multiple hit other.txt sub/nested.txt
+same_grep missing hit missing.txt
+same_grep directory hit sub
+same_grep binary hit binary.bin
+same_grep invalid hit invalid.txt
+same_grep large hit large.txt
+same_grep unknown --definitely-not-an-option hit other.txt
+same_grep bad-context -A many hit other.txt
+printf 'diff\\n-removed\\n+added\\n' | command grep '^-' >expected.out 2>expected.err
+printf 'diff\\n-removed\\n+added\\n' | grep '^-' >actual.out 2>actual.err
+cmp expected.out actual.out && cmp expected.err actual.err
+printf 'x\\n' | grep absent || true
+status=0; grep absent other.txt >redirect.out || status=$?; (( status == 1 ))
+grep hit many.txt | head -1 >/dev/null
+mkfifo fifo; printf 'hit\\n' >fifo & grep hit fifo >/dev/null
+status=0; grep hit other.txt >/dev/full 2>actual.err || status=$?; (( status == 2 ))
+command grep hit other.txt >/dev/full 2>expected.err || true
+cmp expected.err actual.err
+"$(type -P grep)" -n hit other.txt >/dev/null
+[[ $(PATH="$PWD/bin:$PATH" grep hit other.txt) == 'wrapper grep' ]]
+(exec grep -n hit other.txt) >/dev/null
+(set -x; grep hit other.txt >/dev/null) 2>trace.out
+if command grep -q __mcode_grep trace.out; then exit 9; fi
+m.parallel <<'JOBS'
+grep -n hit other.txt
+---
+printf -- '-removed\\n' | grep '^-'
+JOBS
+printf 'fast grep parity\\n'
+"""), reply("Grepped.")])
+r = run("-p", "search it", environ={**env, "LC_ALL": "C.UTF-8"})
+check("plain grep matches system grep through execute without a prompt hint",
+      r.returncode == 0
+      and "fast grep parity" in mock.requests[1][0]["messages"][3]["content"]
+      and "-removed" in mock.requests[1][0]["messages"][3]["content"]
+      and "fast_grep" not in mock.requests[0][0]["messages"][0]["content"],
+      (r.returncode, r.stderr, mock.requests))
+
+(tmp / "bash-env").write_text("grep() { printf 'custom grep\\n'; }\n")
+mock.reset([execute("c1", "grep anything"), reply("Custom.")])
+r = run("-p", "search it", environ={**env, "BASH_ENV": str(tmp / "bash-env")})
+check("a grep function from the environment wins over the built-in one",
+      r.returncode == 0 and "custom grep" in mock.requests[1][0]["messages"][3]["content"],
+      (r.returncode, r.stderr, mock.requests))
+
 mock.reset([execute("c1", "if type m.check >/dev/null 2>&1 || type m.replace >/dev/null 2>&1; then exit 9; fi\nprintf isolated"), reply("A.")])
 r = run("-p", "go", environ={**env, "MCODE_HARNESS": "a"})
 check("arm A exposes neither candidate helper",
