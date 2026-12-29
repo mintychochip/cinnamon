@@ -298,6 +298,13 @@ pub fn run(io: Io, env: *const std.process.Environ.Map, args: []const []const u8
     const locale = env.get("LC_ALL") orelse env.get("LC_CTYPE") orelse env.get("LANG") orelse "C";
     const utf8 = mem.endsWith(u8, locale, ".UTF-8") or mem.endsWith(u8, locale, ".utf8");
     if (!mem.eql(u8, locale, "C") and !utf8) return fallback;
+    // Decline before touching the file when the pattern alone settles it.
+    // Turkish and Azerbaijani locales don't even fold ASCII i to I.
+    if (search.ignore_case and utf8) {
+        for (search.pattern) |c| if (c >= 128) return fallback;
+        if (mem.startsWith(u8, locale, "tr_") or mem.startsWith(u8, locale, "az_"))
+            if (mem.findAny(u8, search.pattern, "iI") != null) return fallback;
+    }
 
     const cwd = Io.Dir.cwd();
     // Don't open a FIFO, even briefly: the writer might have only one reader.
@@ -315,6 +322,14 @@ pub fn run(io: Io, env: *const std.process.Environ.Map, args: []const []const u8
     // GNU grep calls invalid UTF-8 binary only in a UTF-8 locale; in C it's bytes.
     if (!plainAscii(bytes)) {
         if (mem.findScalar(u8, bytes, 0) != null or (utf8 and !std.unicode.utf8ValidateSlice(bytes))) return fallback;
+        // Scanning every codepoint against GNU grep found exactly three that
+        // fold to ASCII: dotted and dotless i, and long s. An em dash or an
+        // accent can't match an ASCII pattern, so it shouldn't cost a fallback.
+        if (search.ignore_case and utf8) {
+            if (mem.findAny(u8, search.pattern, "iI") != null and
+                (mem.find(u8, bytes, "\xc4\xb0") != null or mem.find(u8, bytes, "\xc4\xb1") != null)) return fallback;
+            if (mem.findAny(u8, search.pattern, "sS") != null and mem.find(u8, bytes, "\xc5\xbf") != null) return fallback;
+        }
     }
 
     var output_buf: [16 * 1024]u8 = undefined;
