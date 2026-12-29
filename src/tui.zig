@@ -129,6 +129,10 @@ pub const Prompt = struct {
 /// scrollback included; zero means no cap.
 pub const Chrome = struct {
     placeholder: []const u8 = "",
+    /// Where the session is, set into the right of the frame's top edge.
+    /// Short of room the branch goes first, then the start of the path.
+    project: []const u8 = "",
+    branch: []const u8 = "",
     footer_left: []const u8 = "",
     /// Kept whole after the left side; the right side yields to it.
     footer_note: []const u8 = "",
@@ -1300,10 +1304,12 @@ pub const Editor = struct {
         const queue_draft = chrome != null and e.queueing() != null;
         const draft = if (chrome) |c| area: {
             const interior = try (Panel{ .border = c.border, .style = c.border_style }).draw(view.sub(0, 0, cols, edge * 2 + visible));
+            var titled: usize = 0;
             if (queue_draft and edge > 0) {
                 const running = e.accept != null or e.status != null;
-                _ = try drawPreview(view.sub(2, 0, cols - 4, 1), if (running) " Queue · runs after this turn " else " Queue · starts right away ", c.border_style);
+                titled = try drawPreview(view.sub(2, 0, cols - 4, 1), if (running) " Queue · runs after this turn " else " Queue · starts right away ", c.border_style);
             }
+            if (edge > 0 and cols > titled + 5) try drawProject(view.sub(titled + 3, 0, cols - titled - 5, 1), c);
             break :area interior.sub(edge, 0, draft_cols, visible);
         } else view.sub(0, 0, cols, visible);
         for (e.rows.items[first..end], first..) |row, i| {
@@ -1380,6 +1386,42 @@ pub const Editor = struct {
         }
     }
 };
+
+/// The project at the right end of `view`, a blank on each side. A path
+/// too long for it keeps its end, which is the part that names the project.
+fn drawProject(view: View, c: Chrome) !void {
+    if (c.project.len == 0 or view.cols < 8) return;
+    const room = view.cols - 2;
+    const separator = " · ";
+    var path = c.project;
+    var width = textWidth(path);
+    const branch = if (c.branch.len > 0) textWidth(separator) + textWidth(c.branch) else 0;
+    const with_branch = branch > 0 and width + branch <= room;
+    const clipped = width > room;
+    var i: usize = 0;
+    while (width + @intFromBool(clipped) > room) {
+        const g = terminal.nextVisible(path, &i) orelse return;
+        width -= g.width;
+    }
+    path = path[i..];
+    const total = width + @intFromBool(clipped) + (if (with_branch) branch else 0);
+    var x = view.cols - total - 2;
+    _ = try view.text(x, 0, " ", .{});
+    x += 1;
+    if (clipped) {
+        _ = try view.text(x, 0, "…", c.footer_style);
+        x += 1;
+    }
+    _ = try drawPreview(view.sub(x, 0, width, 1), path, c.footer_style);
+    x += width;
+    if (with_branch) {
+        _ = try view.text(x, 0, separator, c.footer_style);
+        x += textWidth(separator);
+        _ = try drawPreview(view.sub(x, 0, branch - textWidth(separator), 1), c.branch, c.footer_style);
+        x += branch - textWidth(separator);
+    }
+    _ = try view.text(x, 0, " ", .{});
+}
 
 /// The phase first, then its metrics whole, then the shortcuts. A long
 /// command clips with an ellipsis rather than eating the numbers after
@@ -1715,6 +1757,31 @@ test "layout moves whole words and keeps every cursor exact" {
     try expectCursor(&e, 6, 1, 5);
     try expectCursor(&e, 7, 2, 2);
     try expectCursor(&e, 9, 2, 4);
+}
+
+test "the frame names the project, dropping the branch then the path's start" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    e.chrome = .{ .project = "~/dev/mcode", .branch = "main", .border_style = .{}, .footer_style = .{} };
+    for ([_]struct { usize, []const u8 }{
+        .{ 31, "╭──────── ~/dev/mcode · main ─╮" },
+        .{ 21, "╭───── ~/dev/mcode ─╮" },
+        .{ 16, "" }, // clipped, checked by shape below
+    }) |case| {
+        _ = try e.render(.{ .cols = case[0] + 1, .rows = 10 }, false);
+        const text = try frameText(&e);
+        defer std.testing.allocator.free(text);
+        const top = text[0..std.mem.findScalar(u8, text, '\n').?];
+        try std.testing.expectEqual(case[0], textWidth(top));
+        if (case[0] > 16) {
+            try std.testing.expectEqualStrings(case[1], top);
+        } else {
+            try std.testing.expect(std.mem.find(u8, top, "…") != null);
+            try std.testing.expect(std.mem.find(u8, top, "/mcode ─╮") != null);
+        }
+    }
 }
 
 test "chrome frames the draft, with the menu and footer below it" {

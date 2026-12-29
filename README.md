@@ -59,7 +59,8 @@ what it held. The composer stays fixed at the bottom
 of the terminal, idle and during turns alike, and its footer carries the
 spinner: the current phase or command, elapsed time, and the provider's
 token rate when reported. Tools and subagents keep their own live rows above
-it, and the gap that holds the composer down never reaches scrollback. An unsent draft
+it, and the gap that holds the composer down never reaches scrollback. The top
+edge of the frame names the project directory and its git branch. An unsent draft
 stays in place when the run ends. Local commands wait until the run finishes,
 except `/login` and `/settings`, which open over the composer right away.
 

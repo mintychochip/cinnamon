@@ -561,6 +561,7 @@ fn eql(a: []const u8, b: []const u8) bool {
 test {
     _ = @import("json.zig");
     _ = @import("goal.zig");
+    _ = @import("project.zig");
     _ = @import("image.zig");
     _ = @import("sse.zig");
     _ = @import("tools.zig");

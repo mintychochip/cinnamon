@@ -7,6 +7,7 @@ const Writer = std.Io.Writer;
 const interrupt = @import("interrupt.zig");
 const tools = @import("tools.zig");
 const reload = @import("reload.zig");
+const Project = @import("project.zig").Project;
 const modes = @import("modes.zig");
 const goal_mod = @import("goal.zig");
 const Goal = goal_mod.Goal;
@@ -354,8 +355,13 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     var clipboard: image.Clipboard = .{ .gpa = gpa, .io = agent.io, .env = connection.auth.env, .dir = agent.images_dir };
     ed.images = clipboard.source();
     ed.setChoices(&choices);
+    var project_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer project_arena.deinit();
+    var project = try Project.init(project_arena.allocator(), agent.io, connection.auth.env.get("HOME"));
     ed.chrome = .{
         .placeholder = "Ask mcode…",
+        .project = project.path,
+        .branch = project.branch(),
         .border_style = .{ .fg = .{ .indexed = 141 } },
         .footer_left = connection.label,
         .footer_right = "/help · double Ctrl-C exits",
@@ -428,6 +434,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         if (!try turn(agent, &ed, &goal, first)) unsent = first;
     }
     while (true) {
+        // The last turn or a `!` command may have switched branches.
+        ed.chrome.?.branch = project.branch();
         // A Ctrl-C in a turn's tail may cancel nothing; it still counts.
         if (interrupt.requested()) {
             interrupt.reset();
