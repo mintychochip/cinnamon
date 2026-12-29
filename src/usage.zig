@@ -8,6 +8,58 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("json.zig");
+const tui = @import("tui");
+
+/// Transcript colours travel through the captured text as a shift-out byte
+/// and a palette letter. `spans` turns them into styles; the shell and JSON
+/// reports never write them. Names from disk can't, since `clean` drops
+/// control bytes.
+const ink_byte = 0x0e;
+const plain_ink = "\x0ez";
+const dim_ink = "\x0ey";
+const title_ink = "\x0ex";
+const bold_ink = "\x0ew";
+const input_ink = "\x0eh";
+const cache_ink = "\x0ei";
+const output_ink = "\x0ej";
+
+/// Fixed 256-colour entries: distinct hues whatever the theme does to the
+/// basic sixteen, and no need for truecolor.
+const part_colors = [_]u8{ 141, 212, 75, 78, 221, 209, 203 };
+const free_ink = "\x0ek";
+
+fn partInk(i: usize) [2]u8 {
+    return .{ ink_byte, 'a' + @as(u8, @intCast(i)) };
+}
+
+fn inkStyle(c: u8) tui.Style {
+    return switch (c) {
+        'a'...'g' => .{ .fg = .{ .indexed = part_colors[c - 'a'] } },
+        'h' => .{ .fg = .{ .indexed = 75 } },
+        'i' => .{ .fg = .{ .indexed = 79 } },
+        'j' => .{ .fg = .{ .indexed = 215 } },
+        'k' => .{ .fg = .{ .indexed = 240 } },
+        'w' => .{ .bold = true },
+        'x' => .{ .fg = .{ .indexed = 212 }, .bold = true },
+        'y' => .{ .dim = true },
+        else => .{},
+    };
+}
+
+/// Splits a captured transcript report into styled spans over its text.
+pub fn spans(arena: Allocator, text: []const u8) ![]const tui.Span {
+    var out: std.ArrayList(tui.Span) = .empty;
+    var style: tui.Style = .{};
+    var rest = text;
+    while (std.mem.findScalar(u8, rest, ink_byte)) |at| {
+        if (at > 0) try out.append(arena, .{ .text = rest[0..at], .style = style });
+        if (at + 1 >= rest.len) return out.items;
+        style = inkStyle(rest[at + 1]);
+        rest = rest[at + 2 ..];
+    }
+    if (rest.len > 0) try out.append(arena, .{ .text = rest, .style = style });
+    return out.items;
+}
 
 pub const Tokens = struct {
     input: ?u64 = null,
@@ -102,7 +154,17 @@ const Aggregate = struct {
 const Model = struct {
     provider: []const u8,
     model: []const u8,
+    /// Modes bill differently, so each gets its own row.
+    mode: []const u8,
+    served: []const u8,
     all: Aggregate = .{},
+
+    fn label(m: *const Model, arena: Allocator) ![]const u8 {
+        const name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.provider, m.model });
+        if (m.mode.len == 0) return clean(arena, name);
+        if (m.served.len == 0) return clean(arena, try std.fmt.allocPrint(arena, "{s} [{s}]", .{ name, m.mode }));
+        return clean(arena, try std.fmt.allocPrint(arena, "{s} [{s}, served {s}]", .{ name, m.mode, m.served }));
+    }
 };
 
 const Record = struct {
@@ -110,6 +172,8 @@ const Record = struct {
     timestamp_ms: i64 = 0,
     provider: []const u8 = "",
     model: []const u8 = "",
+    mode: []const u8 = "",
+    served: []const u8 = "",
     tokens: Tokens = .{},
 };
 
@@ -130,7 +194,9 @@ const Report = struct {
         if (record.timestamp_ms >= now - day_ms) r.last_day.add(record.tokens);
         if (dayIndex(now, record.timestamp_ms)) |i| r.days[i].add(record.tokens);
         for (r.models.items) |*m| {
-            if (std.mem.eql(u8, m.provider, record.provider) and std.mem.eql(u8, m.model, record.model)) {
+            if (std.mem.eql(u8, m.provider, record.provider) and std.mem.eql(u8, m.model, record.model) and
+                std.mem.eql(u8, m.mode, record.mode) and std.mem.eql(u8, m.served, record.served))
+            {
                 m.all.add(record.tokens);
                 return;
             }
@@ -138,6 +204,8 @@ const Report = struct {
         try r.models.append(arena, .{
             .provider = try arena.dupe(u8, record.provider),
             .model = try arena.dupe(u8, record.model),
+            .mode = try arena.dupe(u8, record.mode),
+            .served = try arena.dupe(u8, record.served),
         });
         r.models.items[r.models.items.len - 1].all.add(record.tokens);
     }
@@ -190,7 +258,9 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.W
 fn modelLess(_: void, a: Model, b: Model) bool {
     if (a.all.tokens[5] != b.all.tokens[5]) return a.all.tokens[5] > b.all.tokens[5];
     if (!std.mem.eql(u8, a.provider, b.provider)) return std.mem.lessThan(u8, a.provider, b.provider);
-    return std.mem.lessThan(u8, a.model, b.model);
+    if (!std.mem.eql(u8, a.model, b.model)) return std.mem.lessThan(u8, a.model, b.model);
+    if (!std.mem.eql(u8, a.mode, b.mode)) return std.mem.lessThan(u8, a.mode, b.mode);
+    return std.mem.lessThan(u8, a.served, b.served);
 }
 
 fn readDir(gpa: Allocator, arena: Allocator, io: Io, dir: Io.Dir, now: i64, report: *Report) !void {
@@ -279,7 +349,7 @@ fn writeText(arena: Allocator, w: *Io.Writer, path: []const u8, report: *const R
 
     const rows = try arena.alloc(Row, report.models.items.len);
     for (report.models.items, rows) |*m, *row| row.* = .{
-        .label = try clean(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.provider, m.model })),
+        .label = try m.label(arena),
         .all = &m.all,
     };
     try w.writeAll("\nBy provider and model, all time\n\n");
@@ -291,10 +361,9 @@ fn writeText(arena: Allocator, w: *Io.Writer, path: []const u8, report: *const R
 /// The transcript gets the shape of recent use first, then the exact model
 /// figures the shell table would spread past the conversation measure.
 fn writeTranscript(arena: Allocator, w: *Io.Writer, path: []const u8, report: *const Report, width: usize) !void {
-    // Plain cells only: the transcript canvas wraps this report and
+    // Ink marks only: the transcript canvas wraps this report and
     // deliberately doesn't parse ANSI.
-    try w.writeAll("  Token usage");
-    try w.writeByte('\n');
+    try w.writeAll(title_ink ++ "  Token usage" ++ plain_ink ++ "\n");
     if (report.all.requests == 0) {
         try w.writeAll(
             \\
@@ -304,33 +373,172 @@ fn writeTranscript(arena: Allocator, w: *Io.Writer, path: []const u8, report: *c
             \\
         );
     } else {
-        try w.print("\n  {s} last 24h · {s} last 7d · {s} all time · {s} request{s}\n\n", .{
+        try w.print("\n  " ++ bold_ink ++ "{s}" ++ plain_ink ++ " last 24h · " ++ bold_ink ++ "{s}" ++ plain_ink ++ " last 7d · " ++ bold_ink ++ "{s}" ++ plain_ink ++ " all time · {s} request{s}\n\n", .{
             try figure(arena, &report.last_day, 5),
             try figure(arena, &report.last_week, 5),
             try figure(arena, &report.all, 5),
             try commas(arena, report.all.requests),
             if (report.all.requests == 1) "" else "s",
         });
+        try w.writeAll("  " ++ input_ink ++ "▆▆" ++ plain_ink ++ " uncached input  " ++ cache_ink ++ "▆▆" ++ plain_ink ++ " cache read  " ++ output_ink ++ "▆▆" ++ plain_ink ++ " output\n\n");
         try chart(arena, w, report, width);
-        try w.writeAll("\n  By provider and model, all time\n\n");
+        try w.writeAll(title_ink ++ "\n  By provider and model, all time\n" ++ plain_ink);
+        try w.writeByte('\n');
         var max: u128 = 0;
         for (report.models.items) |m| max = @max(max, m.all.tokens[5]);
         for (report.models.items, 0..) |*m, i| {
             if (i > 0) try w.writeByte('\n');
-            const label = try clean(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.provider, m.model }));
+            const label = try m.label(arena);
             try transcriptModel(arena, w, label, &m.all, max, width);
         }
-        try w.writeAll("\n  Cache sits inside input; reasoning inside output.\n");
+        try w.writeAll(dim_ink ++ "\n  Cache sits inside input; reasoning inside output.\n");
         if (report.all.incomplete())
             try w.writeAll("  + means a count wasn't reported for every request.\n");
         if (report.all.unreported > 0)
             try w.print("  {d} of {d} requests reported no token counts.\n", .{ report.all.unreported, report.all.requests });
     }
+    try w.writeAll(dim_ink);
     if (report.skipped > 0)
         try w.print("  Skipped {d} incomplete or malformed record(s).\n", .{report.skipped});
     if (report.unreadable > 0)
         try w.print("  Couldn't read {d} usage file(s).\n", .{report.unreadable});
-    try w.print("  Local history, not remaining provider quota:\n  {s}\n", .{try clean(arena, path)});
+    try w.print("  Local history, not remaining provider quota:\n  {s}\n" ++ plain_ink, .{try clean(arena, path)});
+}
+
+/// What the next request would carry, in bytes of content by source.
+/// JSON framing is left out; the token total accounts for it by scale.
+pub const Context = struct {
+    pub const Part = enum { system, project, tools, user, assistant, calls, results };
+    const labels = [_][]const u8{ "System prompt", "AGENTS.md", "Tool definitions", "User messages", "Replies", "Tool calls", "Tool results" };
+
+    bytes: [labels.len]u64 = @splat(0),
+    /// Scaled from the last reported input count, or null before one.
+    tokens: ?u64 = null,
+    /// The model's limit, where the provider lists one.
+    window: ?u64 = null,
+
+    pub fn add(c: *Context, part: Part, n: usize) void {
+        c.bytes[@backingInt(part)] += n;
+    }
+};
+
+const grid_rows = 10;
+const legend_cols = 33;
+const tile = "▆▆";
+
+/// Whole squares for each part and, last, for free space. Everything
+/// present keeps at least one; the largest entry absorbs the rounding.
+fn squares(weights: [8]u64, cells: usize) [8]usize {
+    var sum: u128 = 0;
+    for (weights) |n| sum += n;
+    var out: [8]usize = @splat(0);
+    if (sum == 0) return out;
+    var used: usize = 0;
+    var largest: usize = 0;
+    for (weights, 0..) |n, i| {
+        if (n == 0) continue;
+        out[i] = @max(1, @as(usize, @intCast(@as(u128, n) * cells / sum)));
+        used += out[i];
+        if (n > weights[largest]) largest = i;
+    }
+    // Too few squares to give everything one: later parts lose theirs.
+    var i = weights.len;
+    while (used > cells) {
+        i -= 1;
+        const drop = @min(out[i] -| @intFromBool(i == largest), used - cells);
+        out[i] -= drop;
+        used -= drop;
+    }
+    out[largest] = out[largest] + cells - used;
+    return out;
+}
+
+/// The live conversation, for `/usage`: the context window as one grid of
+/// equal squares beside its legend. Providers count the whole request,
+/// never its parts, so the split is marked as an estimate.
+pub fn writeContext(arena: Allocator, w: *Io.Writer, c: Context, width: usize) !void {
+    var sum: u64 = 0;
+    for (c.bytes) |n| sum += n;
+    if (sum == 0) return;
+    const total = c.tokens orelse (sum + 3) / 4;
+    // An estimate can pass the limit; the grid is then simply full.
+    const whole = @max(total, c.window orelse 0);
+
+    var weights: [8]u64 = @splat(0);
+    for (c.bytes, weights[0..7]) |n, *weight|
+        weight.* = if (n == 0) 0 else @max(1, @as(u64, @intCast(@as(u128, total) * n / sum)));
+    weights[7] = whole - total;
+
+    // Three columns a tile, less the last gap, with margins around both.
+    const beside = width >= 7 + 3 * 10 + legend_cols;
+    const cols: usize = @min(20, @max(1, if (beside) (width - 4 - legend_cols) / 3 else (width -| 1) / 3));
+    const counts = squares(weights, cols * grid_rows);
+
+    try w.writeAll(title_ink ++ "  Context window" ++ plain_ink);
+    if (c.window) |window|
+        try w.print("  ~{s} of {s} tokens · {s} used\n\n", .{ try compact(arena, total), try compact(arena, window), try percent(arena, total, window) })
+    else
+        try w.print("  ~{s} tokens used · limit unknown\n\n", .{try compact(arena, total)});
+
+    var part: usize = 0;
+    var left_in_part = counts[0];
+    var legend: usize = 0;
+    for (0..grid_rows) |_| {
+        try w.writeByte(' ');
+        for (0..cols) |_| {
+            while (left_in_part == 0) {
+                part += 1;
+                left_in_part = counts[part];
+            }
+            left_in_part -= 1;
+            try w.writeByte(' ');
+            try square(w, part);
+        }
+        if (beside) {
+            while (legend < 8 and weights[legend] == 0) legend += 1;
+            if (legend < 8) {
+                try w.writeAll("   ");
+                try legendRow(arena, w, legend, weights[legend], whole);
+                legend += 1;
+            }
+        }
+        try w.writeByte('\n');
+    }
+    if (!beside) {
+        try w.writeByte('\n');
+        for (weights, 0..) |n, i| if (n > 0) {
+            try w.writeAll("  ");
+            try legendRow(arena, w, i, n, whole);
+            try w.writeByte('\n');
+        };
+    }
+
+    try w.print(dim_ink ++ "\n  Each square is about {s} tokens; anything present gets at least one.\n", .{try compact(arena, @max(1, whole / (cols * grid_rows)))});
+    try w.writeAll(if (c.tokens != null)
+        "  Estimated by size from the last reported input count.\n"
+    else
+        "  Estimated at 4 bytes per token until a count is reported.\n");
+    if (c.window == null)
+        try w.writeAll("  No limit found for this model, so the grid shows only what's used.\n");
+    try w.writeAll("\n" ++ plain_ink);
+}
+
+fn square(w: *Io.Writer, part: usize) !void {
+    if (part == 7) return w.writeAll(free_ink ++ tile ++ plain_ink);
+    try w.print("{s}{s}{s}", .{ partInk(part), tile, plain_ink });
+}
+
+fn legendRow(arena: Allocator, w: *Io.Writer, part: usize, tokens: u64, whole: u64) !void {
+    try square(w, part);
+    try w.writeByte(' ');
+    try left(w, if (part == 7) "Free space" else Context.labels[part], 17);
+    try right(w, try std.fmt.allocPrint(arena, "~{s}", .{try compact(arena, tokens)}), 7);
+    try right(w, try percent(arena, tokens, whole), 6);
+}
+
+fn percent(arena: Allocator, value: u64, whole: u64) ![]const u8 {
+    const n = (@as(u128, value) * 100 + whole / 2) / whole;
+    return if (n == 0 and value > 0) "<1%" else std.fmt.allocPrint(arena, "{d}%", .{n});
 }
 
 const chart_rows = 7;
@@ -346,7 +554,7 @@ fn chart(arena: Allocator, w: *Io.Writer, report: *const Report, width: usize) !
     while (row > 0) {
         row -= 1;
         const label = if (row == chart_rows - 1) try compact(arena, max) else "";
-        try w.writeAll("  ");
+        try w.writeAll(dim_ink ++ "  ");
         try right(w, label, 5);
         try w.writeByte(' ');
         try w.writeAll(if (row == chart_rows - 1) "┤" else "│");
@@ -357,6 +565,7 @@ fn chart(arena: Allocator, w: *Io.Writer, report: *const Report, width: usize) !
                 if (day.reported[5] == 0) "?" else "·"
             else
                 " ";
+            try w.writeAll(dayInk(&day, row, (units + 7) / 8));
             if (cell > 0) {
                 for (0..slot - 1) |_| try w.writeAll(glyph);
             } else {
@@ -365,10 +574,10 @@ fn chart(arena: Allocator, w: *Io.Writer, report: *const Report, width: usize) !
             }
             if (i + 1 < report.days.len) try w.writeByte(' ');
         }
-        try w.writeByte('\n');
+        try w.writeAll(plain_ink ++ "\n");
     }
 
-    try w.writeAll("      0 ┼");
+    try w.writeAll(dim_ink ++ "      0 ┼");
     for (0..chart_width) |_| try w.writeAll("─");
     try w.writeByte('\n');
 
@@ -384,6 +593,17 @@ fn chart(arena: Allocator, w: *Io.Writer, report: *const Report, width: usize) !
         try w.writeAll("  ? marks requests whose provider reported no total.\n");
         break;
     };
+    try w.writeAll(plain_ink);
+}
+
+/// Which kind of token a chart row stands for: uncached input at the
+/// bottom, then cache reads, then output.
+fn dayInk(day: *const Aggregate, row: usize, rows: usize) []const u8 {
+    if (day.reported[0] == 0 or day.reported[3] == 0) return dim_ink;
+    const output = share(day.tokens[3], day.tokens[5], rows);
+    const cached = @min(rows - output, share(day.tokens[1], day.tokens[5], rows));
+    if (row >= rows - output) return output_ink;
+    return if (row >= rows - output - cached) cache_ink else input_ink;
 }
 
 fn place(line: []u8, at: usize, text: []const u8) void {
@@ -398,7 +618,14 @@ fn scaled(value: u128, max: u128, units: usize) usize {
 }
 
 fn compact(arena: Allocator, value: u128) ![]const u8 {
-    if (value < 1000) return std.fmt.allocPrint(arena, "{d}", .{value});
+    var buf: [48]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    writeCompact(&w, value) catch unreachable;
+    return arena.dupe(u8, w.buffered());
+}
+
+pub fn writeCompact(w: *Io.Writer, value: u128) Io.Writer.Error!void {
+    if (value < 1000) return w.print("{d}", .{value});
     var divisor: u128 = 1000;
     var suffix: u8 = 'k';
     for ("kmbt") |c| {
@@ -408,12 +635,12 @@ fn compact(arena: Allocator, value: u128) ![]const u8 {
     }
     const tenths = (value * 10 + divisor / 2) / divisor;
     if (tenths % 10 == 0 or tenths >= 100)
-        return std.fmt.allocPrint(arena, "{d}{c}", .{ (tenths + 5) / 10, suffix });
-    return std.fmt.allocPrint(arena, "{d}.{d}{c}", .{ tenths / 10, tenths % 10, suffix });
+        return w.print("{d}{c}", .{ (tenths + 5) / 10, suffix });
+    return w.print("{d}.{d}{c}", .{ tenths / 10, tenths % 10, suffix });
 }
 
 fn transcriptModel(arena: Allocator, w: *Io.Writer, label: []const u8, a: *const Aggregate, max: u128, width: usize) !void {
-    try w.print("  {s} · {s} request{s}", .{
+    try w.print("  " ++ bold_ink ++ "{s}" ++ plain_ink ++ " · {s} request{s}", .{
         label,
         try commas(arena, a.requests),
         if (a.requests == 1) "" else "s",
@@ -422,12 +649,19 @@ fn transcriptModel(arena: Allocator, w: *Io.Writer, label: []const u8, a: *const
     try w.writeByte('\n');
     if (a.reported[5] > 0 and max > 0) {
         const cells: usize = @min(32, @max(8, width -| 8));
-        const units = scaled(a.tokens[5], max, cells * 8);
-        const partial = [_][]const u8{ "", "▏", "▎", "▍", "▌", "▋", "▊", "▉" };
+        const full = scaled(a.tokens[5], max, cells);
+        // Without both halves there's nothing honest to split.
+        const split = a.reported[0] > 0 and a.reported[3] > 0;
+        const output = if (split) @min(full, share(a.tokens[3], a.tokens[5], full)) else 0;
+        const cached = if (split) @min(full - output, share(a.tokens[1], a.tokens[5], full)) else 0;
         try w.writeAll("  ");
-        for (0..units / 8) |_| try w.writeAll("█");
-        if (units % 8 > 0) try w.writeAll(partial[units % 8]);
-        try w.writeByte('\n');
+        try w.writeAll(if (split) input_ink else dim_ink);
+        for (0..full - output - cached) |_| try w.writeAll("▆");
+        try w.writeAll(cache_ink);
+        for (0..cached) |_| try w.writeAll("▆");
+        try w.writeAll(output_ink);
+        for (0..output) |_| try w.writeAll("▆");
+        try w.writeAll(plain_ink ++ "\n");
     }
     if (a.unreported == a.requests) {
         try w.writeAll("      No token counts reported.\n");
@@ -437,13 +671,25 @@ fn transcriptModel(arena: Allocator, w: *Io.Writer, label: []const u8, a: *const
     try transcriptFields(arena, w, a, &.{ 3, 4 });
 }
 
+/// Rounded to nearest, but a reported use keeps a cell when there's room.
+fn share(value: u128, total: u128, cells: usize) usize {
+    if (value == 0 or total == 0) return 0;
+    const n: usize = @intCast((@min(value, total) * cells + total / 2) / total);
+    return if (cells >= 3) @max(1, n) else n;
+}
+
 fn transcriptFields(arena: Allocator, w: *Io.Writer, a: *const Aggregate, fields: []const usize) !void {
     var first_field = true;
     for (fields) |i| {
         if (a.reported[i] == 0) continue;
         try w.writeAll(if (first_field) "      " else " · ");
         first_field = false;
-        try w.print("{s} {s}", .{ try figure(arena, a, i), headers[i + 1] });
+        const ink = switch (i) {
+            0 => input_ink,
+            1, 2 => cache_ink,
+            else => output_ink,
+        };
+        try w.print("{s}{s}" ++ plain_ink ++ " {s}", .{ ink, try figure(arena, a, i), headers[i + 1] });
     }
     if (!first_field) try w.writeByte('\n');
 }
@@ -541,6 +787,8 @@ fn writeJson(w: *Io.Writer, now: i64, report: *const Report) !void {
         try w.writeAll("{\"provider\":");
         try json.string(w, m.provider);
         try json.field(w, "model", m.model);
+        if (m.mode.len > 0) try json.field(w, "mode", m.mode);
+        if (m.served.len > 0) try json.field(w, "served", m.served);
         try w.writeByte(',');
         try aggregateJson(w, &m.all);
         try w.writeByte('}');
@@ -627,4 +875,35 @@ test "missing counts stay missing in an aggregate" {
     try std.testing.expectEqual(@as(u64, 1), a.unreported);
     try std.testing.expectEqual(@as(u64, 1), a.reported[0]);
     try std.testing.expectEqual(@as(u64, 0), a.reported[1]);
+}
+
+test "context grid is always full, fits the width and keeps small parts" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]?u64{ null, 5_000, 10_000, 200_000, 1_000_000 }) |window| {
+        for ([_]usize{ 1, 10, 20, 40, 69, 70, 79, 104 }) |width| {
+            var c: Context = .{ .tokens = 10_000, .window = window };
+            c.add(.system, 1);
+            c.add(.results, 999);
+            var out: Io.Writer.Allocating = .init(arena);
+            try writeContext(arena, &out.writer, c, width);
+            var plain: std.ArrayList(u8) = .empty;
+            for (try spans(arena, out.written())) |span| try plain.appendSlice(arena, span.text);
+            const text = plain.items;
+            try std.testing.expect(std.mem.findScalar(u8, text, ink_byte) == null);
+            try std.testing.expect(std.mem.find(u8, text, "User messages") == null);
+            const free = window != null and window.? > 10_000;
+            try std.testing.expectEqual(free, std.mem.find(u8, text, "Free space") != null);
+            // The grid plus one legend square for each part present.
+            const cols: usize = @min(20, @max(1, if (width >= 70) (width - 37) / 3 else (width - 1) / 3));
+            try std.testing.expectEqual(cols * grid_rows + 2 + @intFromBool(free), std.mem.count(u8, text, tile));
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| if (std.mem.find(u8, line, tile) != null)
+                try std.testing.expect(try std.unicode.utf8CountCodepoints(line) <= @max(width, 35));
+        }
+    }
+    const counts = squares(.{ 1, 1, 1, 1, 1, 1, 1, 1_000_000 }, 100);
+    try std.testing.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 93 }, counts);
+    try std.testing.expectEqual([8]usize{ 1, 1, 0, 0, 0, 0, 0, 1 }, squares(.{ 1, 1, 1, 1, 1, 1, 1, 9 }, 3));
 }

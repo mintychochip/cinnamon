@@ -4,6 +4,7 @@ const Io = std.Io;
 const json = @import("json.zig");
 const usage = @import("usage.zig");
 const provider = @import("provider.zig");
+const modes = @import("modes.zig");
 const Result = @import("tools.zig").Result;
 const Trace = @This();
 
@@ -16,6 +17,9 @@ file: ?Io.File = null,
 failed: bool = false,
 usage_file: ?Io.File = null,
 usage_failed: bool = false,
+request_sequence: u64 = 1,
+request_file: ?Io.File = null,
+request_failed: bool = false,
 
 pub const Started = struct { awake: Io.Timestamp, wall_ms: i64 };
 
@@ -35,6 +39,7 @@ pub fn init(io: Io, env: *const std.process.Environ.Map, subagent: bool) ?Trace 
 pub fn deinit(t: *Trace, io: Io) void {
     if (t.file) |file| file.close(io);
     if (t.usage_file) |file| file.close(io);
+    if (t.request_file) |file| file.close(io);
 }
 
 pub fn runId(t: *const Trace) []const u8 {
@@ -76,7 +81,7 @@ fn open(t: *const Trace, arena: std.mem.Allocator, io: Io, comptime subdir: []co
 
 /// A reply may have zero or many tool calls. Keep its counts out of the
 /// tool log so reporting never needs to read arguments or tool output.
-pub fn recordUsage(t: *Trace, arena: std.mem.Allocator, io: Io, config: *const provider.Config, tokens: usage.Tokens) !void {
+pub fn recordUsage(t: *Trace, arena: std.mem.Allocator, io: Io, config: *const provider.Config, tokens: usage.Tokens, tier: ?[]const u8) !void {
     if (t.usage_failed) return;
     errdefer t.usage_failed = true;
     if (t.usage_file == null) t.usage_file = try t.open(arena, io, "usage");
@@ -86,11 +91,49 @@ pub fn recordUsage(t: *Trace, arena: std.mem.Allocator, io: Io, config: *const p
     try w.print("{{\"version\":1,\"timestamp_ms\":{d}", .{Io.Clock.real.now(io).toMilliseconds()});
     try json.field(w, "provider", config.id);
     try json.field(w, "model", config.model);
+    if (config.mode != .none) try json.field(w, "mode", @tagName(config.mode));
+    // Only a tier other than the one asked for: that's what gets billed.
+    if (config.mode_expect) |wanted| if (tier) |served| if (!modes.matches(wanted, served))
+        try json.field(w, "served", served);
     try w.writeAll(",\"tokens\":");
     try std.json.Stringify.value(tokens, .{ .emit_null_optional_fields = false }, w);
     try w.writeAll("}\n");
     try w.flush();
 }
+
+/// Request timing gets its own file: usage readers count every usage line,
+/// while this log also contains refused and interrupted HTTP attempts.
+pub fn recordRequest(t: *Trace, arena: std.mem.Allocator, io: Io, config: *const provider.Config, depth: u8, request: usize, attempt: usize, timing: provider.RequestTiming) !void {
+    if (t.request_failed) return;
+    errdefer t.request_failed = true;
+    if (t.request_file == null) t.request_file = try t.open(arena, io, "requests");
+    var buf: [1024]u8 = undefined;
+    var stream = t.request_file.?.writerStreaming(io, &buf);
+    const w = &stream.interface;
+    try w.print("{{\"version\":1,\"started_ms\":{d},\"elapsed_ms\":{d},\"depth\":{d},\"id\":\"{s}:r{d}\"", .{ timing.started_ms, timing.elapsed_ms, depth, t.agent_id, t.request_sequence });
+    try json.field(w, "run_id", t.runId());
+    if (t.parent) |id| try json.field(w, "parent_id", id);
+    try json.field(w, "provider", config.id);
+    try json.field(w, "model", config.model);
+    if (config.mode != .none) try json.field(w, "mode", @tagName(config.mode));
+    try w.print(",\"request\":{d},\"attempt\":{d}", .{ request, attempt });
+    inline for (.{
+        .{ "head_ms", timing.head_ms },
+        .{ "first_event_ms", timing.first_event_ms },
+        .{ "first_content_ms", timing.first_content_ms },
+        .{ "finished_ms", timing.finished_ms },
+    }) |field| if (field[1]) |value| try w.print(",\"{s}\":{d}", .{ field[0], value });
+    if (timing.status) |status| try w.print(",\"status\":{d}", .{status});
+    if (timing.retry_delay_ms) |delay| try w.print(",\"retry_delay_ms\":{d}", .{delay});
+    try w.print(",\"ok\":{},\"connection_reused\":{},\"stale_connection_retry\":{},\"request_bytes\":{d},\"tokens\":", .{
+        timing.ok, timing.connection_reused, timing.stale_connection_retry, timing.request_bytes,
+    });
+    try std.json.Stringify.value(timing.tokens, .{ .emit_null_optional_fields = false }, w);
+    try w.writeAll("}\n");
+    try w.flush();
+    t.request_sequence += 1;
+}
+
 
 pub fn record(t: *Trace, arena: std.mem.Allocator, io: Io, started: Started, config: *const provider.Config, depth: u8, call: *const provider.Call, result: Result) !void {
     if (t.failed) return;
@@ -112,6 +155,7 @@ fn write(t: *Trace, arena: std.mem.Allocator, io: Io, started: Started, config: 
     if (t.parent) |id| try json.field(w, "parent_id", id);
     try json.field(w, "provider", config.id);
     try json.field(w, "model", config.model);
+    if (config.mode != .none) try json.field(w, "mode", @tagName(config.mode));
     try json.field(w, "call_id", call.id.items);
     try json.field(w, "name", call.name.items);
     // Preserve malformed arguments too: these calls have useful error results.

@@ -21,14 +21,17 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 if __package__:
-    from . import order_batch, shipment_rules
+    from . import big_ledger, ledger_service, order_batch, shipment_rules
 else:
+    import big_ledger
+    import ledger_service
     import order_batch
     import shipment_rules
 
@@ -54,6 +57,7 @@ class Config:
     transport_wait: float = 5
     transport_retries: int = 3
     candidate: str = "b"
+    progress: bool = False
 
 
 TASKS = (
@@ -296,6 +300,8 @@ else:
 
 LONG_TASK = Task(order_batch.NAME, order_batch.PROMPT, order_batch.FILES, order_batch.CHECKS)
 MEDIUM_TASK = Task(shipment_rules.NAME, shipment_rules.PROMPT, shipment_rules.FILES, shipment_rules.CHECKS)
+LARGE_FILE_TASK = Task(ledger_service.NAME, ledger_service.PROMPT, ledger_service.FILES, ledger_service.CHECKS)
+BIG_LEDGER_TASK = Task(big_ledger.NAME, big_ledger.PROMPT, big_ledger.FILES, big_ledger.CHECKS)
 
 STATS_FIELDS = ("model_requests", "tool_calls", "execute_calls", "search_calls", "tool_failures")
 
@@ -324,6 +330,76 @@ def hashes(workspace: Path) -> dict[str, str]:
     }
 
 
+def _root_tool_calls(run_dir: Path) -> int | None:
+    """Root tool calls recorded so far; None when a trace line is mid-write."""
+    count = 0
+    for f in (run_dir / "state/mcode/traces").glob("*.jsonl"):
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+        except OSError:
+            return None
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                return None
+            if record.get("depth") == 0:
+                count += 1
+    return count
+
+
+def _snapshotter(workspace: Path, run_dir: Path):
+    """Copy the workspace at turn 0 and after each root tool call.
+
+    mcode flushes a trace line when a tool result lands, and the next
+    script can't start until the model answers, so polling the trace
+    catches the workspace between turns without touching the product.
+    Several calls landing inside one poll keep only the latest turn
+    rather than attributing its state to the earlier ones.
+    """
+    snapshots = run_dir / "snapshots"
+    snapshots.mkdir(parents=True, exist_ok=True)
+    ignore = shutil.ignore_patterns("__pycache__")
+
+    def take(turn: int):
+        shutil.copytree(workspace, snapshots / str(turn), symlinks=True, ignore=ignore)
+
+    take(0)
+    stop = threading.Event()
+
+    def poll():
+        seen = 0
+        while True:
+            done = stop.wait(0.05)
+            calls = _root_tool_calls(run_dir)
+            if calls is not None and calls > seen:
+                seen = calls
+                try:
+                    take(seen)
+                except OSError:
+                    pass  # a vanished temp file shouldn't kill the benchmark
+            if done:
+                return
+
+    thread = threading.Thread(target=poll, daemon=True)
+    thread.start()
+    return stop, thread
+
+
+def grade_progress(task: Task, run_dir: Path) -> list[dict]:
+    """Percent of independent checks passing at each snapshot turn."""
+    snapshots = run_dir / "snapshots"
+    if not snapshots.is_dir():
+        return []
+    progress = []
+    for d in sorted(snapshots.iterdir(), key=lambda p: int(p.name)):
+        results = grade(task, d)
+        checks = {name: r["passed"] for name, r in results.items()}
+        progress.append({"turn": int(d.name), "checks": checks,
+                         "percent": 100 * sum(checks.values()) / len(checks) if checks else 0})
+    return progress
+
+
 def run_agent(config: Config, task: Task, workspace: Path, run_dir: Path, arm: str):
     env = dict(os.environ)
     # An inherited child-agent identity would corrupt both depth and traces.
@@ -331,10 +407,13 @@ def run_agent(config: Config, task: Task, workspace: Path, run_dir: Path, arm: s
         env.pop(name, None)
     env.update(
         MCODE_HARNESS=arm,
+        MCODE_RETRIES="0",  # waits inside mcode would count as wall time
         MCODE_STATS_DIR=str(run_dir / "stats"),
         XDG_STATE_HOME=str(run_dir / "state"),
     )
     command = [str(config.mcode), *config.provider_args, "-p", task.prompt]
+    snapshotter = _snapshotter(workspace, run_dir) if config.progress else None
+    started_ms = time.time() * 1000
     started = time.perf_counter()
     process = subprocess.Popen(
         command, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
@@ -348,9 +427,14 @@ def run_agent(config: Config, task: Task, workspace: Path, run_dir: Path, arm: s
         os.killpg(process.pid, signal.SIGKILL)
         stdout, stderr = process.communicate()
     finished = time.perf_counter()
+    # The clock has stopped; a final poll catches the last tool call even
+    # when the model answered before the next scheduled look.
+    if snapshotter:
+        snapshotter[0].set()
+        snapshotter[1].join()
     (run_dir / "stdout.txt").write_bytes(stdout)
     (run_dir / "stderr.txt").write_bytes(stderr)
-    return started, finished, None if timed_out else process.returncode, timed_out
+    return started, finished, started_ms, None if timed_out else process.returncode, timed_out
 
 
 def read_stats(run_dir: Path, timed_out: bool):
@@ -371,11 +455,209 @@ def read_stats(run_dir: Path, timed_out: bool):
     return totals, processes, complete
 
 
+TIMING_FIELDS = (
+    "startup_seconds", "provider_to_head_seconds", "provider_head_to_event_seconds",
+    "provider_event_to_content_seconds", "provider_generation_seconds",
+    "provider_other_seconds", "retry_wait_seconds", "harness_gap_seconds",
+    "root_tool_seconds", "final_seconds", "provider_ttft_seconds",
+    "provider_ttft_median_seconds", "provider_generation_median_seconds",
+    "failed_provider_seconds", "failed_tool_seconds", "child_provider_seconds",
+    "child_ttft_seconds", "child_generation_seconds", "child_tool_seconds",
+    "sibling_provider_overlap_seconds", "sibling_active_overlap_seconds",
+    "sibling_tool_overlap_seconds", "outside_tool_seconds",
+    "root_provider_attempts", "provider_attempts", "root_reused_connections",
+)
+
+
+def _trace_records(path: Path) -> list[dict]:
+    records = []
+    for file in sorted(path.glob("*.jsonl")):
+        with file.open() as stream:
+            records.extend(json.loads(line) for line in stream if line.strip())
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("trace record isn't an object")
+        for field in ("depth", "started_ms", "elapsed_ms"):
+            if type(record[field]) is not int or record[field] < 0:
+                raise ValueError("bad trace interval")
+    return records
+
+
+def _interval(record: dict) -> tuple[int, int]:
+    return record["started_ms"], record["started_ms"] + record["elapsed_ms"]
+
+
+def _overlap_ms(groups) -> int:
+    """Time at least two owners were active; three-way overlap counts once."""
+    events = []
+    for intervals in groups:
+        merged = []
+        for start, end in sorted(intervals):
+            if end <= start:
+                continue
+            if merged and start <= merged[-1][1]:
+                merged[-1] = merged[-1][0], max(merged[-1][1], end)
+            else:
+                merged.append((start, end))
+        events.extend((stamp, change) for start, end in merged
+                      for stamp, change in ((start, 1), (end, -1)))
+    active = previous = overlap = 0
+    for stamp, change in sorted(events):
+        if active >= 2:
+            overlap += stamp - previous
+        previous = stamp
+        active += change
+    return overlap
+
+
+def _provider_ms(records: list[dict]) -> dict:
+    totals = dict(to_head=0, head_to_event=0, event_to_content=0,
+                  generation=0, other=0, failed=0)
+    ttfts, generations = [], []
+    for record in records:
+        elapsed = record["elapsed_ms"]
+        marks = [record.get(k) for k in
+                 ("head_ms", "first_event_ms", "first_content_ms", "finished_ms")]
+        if any(v is not None and (type(v) is not int or not 0 <= v <= elapsed) for v in marks):
+            raise ValueError("bad provider milestone")
+        head, event, content, finished = marks
+        present = [v for v in marks if v is not None]
+        if present != sorted(present) or (event is not None and head is None) \
+                or (content is not None and event is None) \
+                or (finished is not None and event is None):
+            raise ValueError("provider milestones out of order")
+        parts = dict(
+            to_head=head if head is not None else elapsed,
+            head_to_event=event - head if event is not None else 0,
+            event_to_content=content - event if content is not None else 0,
+            generation=(finished if finished is not None else elapsed) - content
+                       if content is not None else 0,
+        )
+        parts["other"] = elapsed - sum(parts.values())
+        for key, value in parts.items():
+            totals[key] += value
+        if not record["ok"]:
+            totals["failed"] += elapsed
+        if content is not None:
+            ttfts.append(content)
+            generations.append(parts["generation"])
+    return {**totals, "ttfts": ttfts, "generations": generations}
+
+
+def read_timing(run_dir: Path, run: dict) -> dict:
+    """Partition root wall time; keep child work nested inside root tools."""
+    if not run["stats_complete"]:
+        return {}
+    try:
+        tools = _trace_records(run_dir / "state/mcode/traces")
+        requests = _trace_records(run_dir / "state/mcode/requests")
+        if len(tools) != run["tool_calls"]:
+            return {}
+        root_tools = [r for r in tools if r["depth"] == 0]
+        root_tool_ms = sum(r["elapsed_ms"] for r in root_tools)
+        if root_tool_ms > run["wall_seconds"] * 1000 + 1:
+            return {}
+
+        def groups(records):
+            by_owner = {}
+            for record in records:
+                owner = record["id"].rsplit(":", 1)[0]
+                by_owner.setdefault(owner, []).append(_interval(record))
+            return by_owner.values()
+
+        basic = dict(
+            root_tool_seconds=root_tool_ms / 1000,
+            outside_tool_seconds=run["wall_seconds"] - root_tool_ms / 1000,
+            failed_tool_seconds=sum(r["elapsed_ms"] for r in root_tools if not r["ok"]) / 1000,
+            sibling_tool_overlap_seconds=_overlap_ms(groups(
+                [r for r in tools if r["depth"] == 1])) / 1000,
+        )
+        # Archived runs predate request traces and the process-start epoch.
+        # A new run with missing request traces isn't quietly downgraded.
+        if not isinstance(run.get("started_ms"), (int, float)):
+            return basic
+        if not requests:
+            return {}
+
+        tool_ids = {r["id"] for r in tools}
+        if len({r["run_id"] for r in (*tools, *requests)}) != 1:
+            return {}
+        logical = {}
+        for record in requests:
+            if type(record["request"]) is not int or type(record["attempt"]) is not int \
+                    or record["request"] < 1 or record["attempt"] < 1 \
+                    or (record["depth"] == 0 and "parent_id" in record) \
+                    or (record["depth"] > 0 and record.get("parent_id") not in tool_ids):
+                return {}
+            key = record["id"].rsplit(":", 1)[0], record["request"]
+            logical.setdefault(key, []).append(record["attempt"])
+        if len(logical) != run["model_requests"] or any(
+                sorted(attempts) != list(range(1, len(attempts) + 1))
+                for attempts in logical.values()):
+            return {}
+
+        root_requests = [r for r in requests if r["depth"] == 0]
+        provider = _provider_ms(root_requests)
+        child_records = [r for r in requests if r["depth"] > 0]
+        child = _provider_ms(child_records)
+        intervals = sorted(
+            [(*_interval(r), "provider", r) for r in root_requests]
+            + [(*_interval(r), "tool", r) for r in root_tools])
+        if not intervals or any(b[0] < a[1] for a, b in zip(intervals, intervals[1:])):
+            return {}
+        process_start = run["started_ms"]
+        process_end = process_start + run["wall_seconds"] * 1000
+        if intervals[0][0] < process_start - 1 or intervals[-1][1] > process_end + 1:
+            return {}
+        retry_ms = harness_ms = 0
+        for (_, end, kind, record), (start, *_) in zip(intervals, intervals[1:]):
+            gap = start - end
+            planned = record.get("retry_delay_ms", 0) if kind == "provider" else 0
+            if type(planned) is not int or planned < 0:
+                return {}
+            retry = min(gap, planned)
+            retry_ms += retry
+            harness_ms += gap - retry
+
+        direct_requests = [r for r in requests if r["depth"] == 1]
+        direct_tools = [r for r in tools if r["depth"] == 1]
+        result = {
+            **basic,
+            "startup_seconds": max(0, intervals[0][0] - process_start) / 1000,
+            "provider_to_head_seconds": provider["to_head"] / 1000,
+            "provider_head_to_event_seconds": provider["head_to_event"] / 1000,
+            "provider_event_to_content_seconds": provider["event_to_content"] / 1000,
+            "provider_generation_seconds": provider["generation"] / 1000,
+            "provider_other_seconds": provider["other"] / 1000,
+            "retry_wait_seconds": retry_ms / 1000,
+            "harness_gap_seconds": harness_ms / 1000,
+            "final_seconds": max(0, process_end - intervals[-1][1]) / 1000,
+            "provider_ttft_seconds": sum(provider["ttfts"]) / 1000,
+            "failed_provider_seconds": provider["failed"] / 1000,
+            "child_provider_seconds": sum(r["elapsed_ms"] for r in child_records) / 1000,
+            "child_ttft_seconds": sum(child["ttfts"]) / 1000,
+            "child_generation_seconds": child["generation"] / 1000,
+            "child_tool_seconds": sum(r["elapsed_ms"] for r in direct_tools) / 1000,
+            "sibling_provider_overlap_seconds": _overlap_ms(groups(direct_requests)) / 1000,
+            "sibling_active_overlap_seconds": _overlap_ms(groups(
+                direct_requests + direct_tools)) / 1000,
+            "root_provider_attempts": len(root_requests),
+            "provider_attempts": len(requests),
+            "root_reused_connections": sum(bool(r["connection_reused"]) for r in root_requests),
+        }
+        if provider["ttfts"]:
+            result["provider_ttft_median_seconds"] = median(provider["ttfts"]) / 1000
+            result["provider_generation_median_seconds"] = median(provider["generations"]) / 1000
+        return result
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
 def read_tokens(run_dir: Path, requests: int) -> dict:
     # Usage is per completed response, in separate files for parent and children.
     # Missing records cannot be distinguished from unreported usage by summing.
-    unknown = {"input_tokens": None, "output_tokens": None}
-    totals = {"input": 0, "output": 0}
+    unknown = {"input_tokens": None, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None}
+    totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     count = 0
     try:
         for path in (run_dir / "state/mcode/usage").glob("*.jsonl"):
@@ -398,7 +680,12 @@ def read_tokens(run_dir: Path, requests: int) -> dict:
         return unknown
     if not count or count != requests:
         return unknown
-    return {"input_tokens": totals["input"], "output_tokens": totals["output"]}
+    return {
+        "input_tokens": totals["input"],
+        "output_tokens": totals["output"],
+        "cache_read_tokens": totals["cache_read"],
+        "cache_write_tokens": totals["cache_write"],
+    }
 
 
 PROJECT_TESTS = """
@@ -457,7 +744,7 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
             work.mkdir()
             write_fixture(task, work)
             before = hashes(work)
-            started, finished, exit_code, timed_out = run_agent(config, task, work, scratch, arm)
+            started, finished, started_ms, exit_code, timed_out = run_agent(config, task, work, scratch, arm)
             if not attempts:
                 first_start = started
             attempts.append(finished - started)
@@ -482,7 +769,7 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
             run_dir.mkdir(parents=True)
             shutil.copytree(work, run_dir / "workspace", symlinks=True,
                             ignore=shutil.ignore_patterns("__pycache__"))
-            for name in ("stats", "state"):
+            for name in ("stats", "state", "snapshots"):
                 if (scratch / name).is_dir():
                     shutil.copytree(scratch / name, run_dir / name, symlinks=True)
             for name in ("stdout.txt", "stderr.txt"):
@@ -494,11 +781,12 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
     after = hashes(workspace)
     checks = grade(task, workspace)
     passed = exit_code == 0 and bool(checks) and all(c["passed"] for c in checks.values())
-    return {
+    run = {
         "task": task.name, "repeat": repeat + 1, "arm": arm,
         "passed": passed, "checks": checks,
         "elapsed_seconds": finished - first_start, "attempt_seconds": attempts,
-        "wall_seconds": attempts[-1], "exit_code": exit_code, "timed_out": timed_out,
+        "wall_seconds": attempts[-1], "started_ms": started_ms,
+        "exit_code": exit_code, "timed_out": timed_out,
         "stats_complete": stats_complete, "agent_processes": len(processes),
         "rate_limit_retries": rate_limit_retries,
         "transport_retries": transport_retries,
@@ -507,7 +795,11 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
         "changed_files": sorted(k for k in before.keys() | after.keys()
                                 if before.get(k) != after.get(k)),
         "run_dir": str(run_dir.relative_to(config.output)),
+        # Graded after the latency clock: snapshots never see the checks.
+        "progress": grade_progress(task, run_dir) if config.progress else [],
     }
+    run.update(read_timing(run_dir, run))
+    return run
 
 
 def summarize(runs: list[dict], candidate: str) -> dict:
@@ -522,9 +814,14 @@ def summarize(runs: list[dict], candidate: str) -> dict:
             "complete_stats": sum(r["stats_complete"] for r in own),
             "median_elapsed_seconds_passing": median(r["elapsed_seconds"] for r in passing),
             "median_wall_seconds_passing": median(r["wall_seconds"] for r in unretried),
+            "timed_runs": sum("root_tool_seconds" in r for r in unretried),
+            **{f"median_{field}": median(r[field] for r in unretried if field in r)
+               for field in TIMING_FIELDS},
             "median_model_requests_passing": median(r["model_requests"] for r in complete),
             "median_input_tokens_passing": median(r["input_tokens"] for r in complete if r["input_tokens"] is not None),
             "median_output_tokens_passing": median(r["output_tokens"] for r in complete if r["output_tokens"] is not None),
+            "median_cache_read_tokens_passing": median(r.get("cache_read_tokens") for r in complete if r.get("cache_read_tokens") is not None),
+            "median_cache_write_tokens_passing": median(r.get("cache_write_tokens") for r in complete if r.get("cache_write_tokens") is not None),
             "rate_limit_retries": sum(r["rate_limit_retries"] for r in own),
             "transport_retries": sum(r["transport_retries"] for r in own),
         }
@@ -556,9 +853,9 @@ def summarize(runs: list[dict], candidate: str) -> dict:
             "candidate_faster": sum(d < 0 for d in wall),
             "candidate_slower": sum(d > 0 for d in wall),
         }
-        for field in ("input_tokens", "output_tokens"):
+        for field in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", *TIMING_FIELDS):
             deltas = [b[field] - a[field] for a, b in group
-                      if a[field] is not None and b[field] is not None]
+                      if a.get(field) is not None and b.get(field) is not None]
             result[f"{field}_pairs"] = len(deltas)
             result[f"median_{field}"] = median(deltas)
         return result
@@ -640,6 +937,8 @@ def saved_summary(path: Path) -> dict:
     for run in runs:
         # Older schedules predate transport restarts and token summaries.
         run.setdefault("transport_retries", 0)
+        if "startup_seconds" not in run:
+            run.update(read_timing(path.parent / run["run_dir"], run))
         if "input_tokens" not in run:
             run.update(read_tokens(path.parent / run["run_dir"],
                                    run["model_requests"] if run["stats_complete"] else 0))
@@ -652,6 +951,36 @@ def show(summary: dict) -> None:
 
     def tokens(value):
         return "—" if value is None else f"{value:g}"
+    def timing(v, indent, label):
+        def t(field):
+            value = v.get(f"median_{field}")
+            return "—" if value is None else f"{value:.3f}s"
+        if v.get("median_startup_seconds") is None:
+            print(f"{indent}{label}: root tools {t('root_tool_seconds')}, "
+                  f"outside tools {t('outside_tool_seconds')}, "
+                  f"failed root calls {t('failed_tool_seconds')}, "
+                  f"sibling tool overlap {t('sibling_tool_overlap_seconds')}")
+            return
+        print(f"{indent}{label}: startup {t('startup_seconds')}, "
+              f"to head {t('provider_to_head_seconds')}, "
+              f"head→event {t('provider_head_to_event_seconds')}, "
+              f"event→content {t('provider_event_to_content_seconds')}, "
+              f"generation {t('provider_generation_seconds')}, "
+              f"other provider {t('provider_other_seconds')}, "
+              f"retry wait {t('retry_wait_seconds')}, harness gaps {t('harness_gap_seconds')}, "
+              f"tools {t('root_tool_seconds')}, final {t('final_seconds')}")
+        print(f"{indent}  TTFT {t('provider_ttft_seconds')} total "
+              f"({t('provider_ttft_median_seconds')}/request median), "
+              f"generation {t('provider_generation_median_seconds')}/request median, "
+              f"failed provider {t('failed_provider_seconds')}, "
+              f"root attempts {tokens(v.get('median_root_provider_attempts'))} "
+              f"({tokens(v.get('median_root_reused_connections'))} reused)")
+        print(f"{indent}  Children: provider work {t('child_provider_seconds')}, "
+              f"TTFT {t('child_ttft_seconds')}, generation {t('child_generation_seconds')}, "
+              f"tools {t('child_tool_seconds')}; sibling provider overlap "
+              f"{t('sibling_provider_overlap_seconds')}, active overlap "
+              f"{t('sibling_active_overlap_seconds')}")
+
 
     print("\nPassing medians: elapsed is descriptive runner time; last attempt uses unretried runs only.")
     for arm, s in summary["arms"].items():
@@ -659,8 +988,10 @@ def show(summary: dict) -> None:
               f"elapsed {seconds(s['median_elapsed_seconds_passing'])}, "
               f"last attempt {seconds(s['median_wall_seconds_passing'])}, "
               f"requests {s['median_model_requests_passing']}, "
-              f"tokens in/out {tokens(s['median_input_tokens_passing'])}/{tokens(s['median_output_tokens_passing'])}, "
+              f"tokens in/out {tokens(s['median_input_tokens_passing'])}/{tokens(s['median_output_tokens_passing'])} "
+              f"(cache r/w {tokens(s.get('median_cache_read_tokens_passing'))}/{tokens(s.get('median_cache_write_tokens_passing'))}), "
               f"retries 429={s['rate_limit_retries']} transport={s['transport_retries']}")
+        timing(s, "  ", f"Timing ({s['timed_runs']} runs)")
     paired = summary["paired_candidate_minus_a"]
     print(f"\nCorrectness + stats gate: {'PASS' if summary['correctness_gate_passed'] else 'BLOCKED'} "
           f"({paired['correct_pairs']}/{summary['total_pairs']} correct pairs, "
@@ -678,6 +1009,7 @@ def show(summary: dict) -> None:
               f"input {tokens(p['median_input_tokens'])} ({p['input_tokens_pairs']} pairs), "
               f"output {tokens(p['median_output_tokens'])} ({p['output_tokens_pairs']} pairs), "
               f"faster/slower {p['candidate_faster']}/{p['candidate_slower']}")
+        timing(p, "    ", f"Timing deltas ({p['root_tool_seconds_pairs']} pairs)")
     print("Small samples describe these runs; they don't prove a general improvement.")
 
 
@@ -686,7 +1018,7 @@ def self_test() -> None:
         root = Path(tmp)
         stub = root / "mcode"
         stub.write_text(f'''#!{sys.executable}
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 marker = Path({str(root / "throttled-once")!r})
 if not marker.exists():
@@ -695,6 +1027,23 @@ transport = Path({str(root / "transport-once")!r})
 if not transport.exists():
     transport.touch(); Path("partial.txt").write_text("discard me\\n"); print("mcode: request failed: NameServerFailure", file=sys.stderr); raise SystemExit(1)
 Path("result.txt").write_text("done\\n")
+state = Path(os.environ["XDG_STATE_HOME"]) / "mcode"
+traces = state / "traces"; traces.mkdir(parents=True)
+requests_dir = state / "requests"; requests_dir.mkdir()
+base = int(time.time() * 1000)
+def rec(depth, ident, start, elapsed, **extra):
+    return dict(depth=depth, id=ident, run_id="root", started_ms=base + start,
+                elapsed_ms=elapsed, ok=True, **extra)
+tools = [rec(0, "root:1", 3, 5), rec(1, "child:1", 6, 1, parent_id="root:1")]
+def req(depth, ident, start, number, **extra):
+    return rec(depth, ident, start, 2, request=number, attempt=1, head_ms=1,
+               first_event_ms=1, first_content_ms=1, finished_ms=2,
+               connection_reused=start > 0, **extra)
+calls = [req(0, "root:r1", 0, 1), req(1, "child:r1", 4, 1, parent_id="root:1"),
+         req(0, "root:r2", 9, 2)]
+(traces / "root.jsonl").write_text("".join(json.dumps(x) + "\\n" for x in tools))
+(requests_dir / "root.jsonl").write_text("".join(json.dumps(x) + "\\n" for x in calls))
+time.sleep(.02)
 stats = Path(os.environ["MCODE_STATS_DIR"]); stats.mkdir(parents=True)
 usage = Path(os.environ["XDG_STATE_HOME"]) / "mcode/usage"; usage.mkdir(parents=True)
 input_tokens = 100 if os.environ["MCODE_HARNESS"] == "explore" else 200
@@ -709,11 +1058,18 @@ print(Path.cwd())
         task = Task("synthetic", "write result", {"README.md": "x\n"},
                     {"result": "from pathlib import Path; assert Path('result.txt').read_text() == 'done\\n'"})
         result = experiment(Config(stub, root / "out", repeats=2, timeout=5,
-                                   rate_limit_wait=0.02, transport_wait=0.01, candidate="explore"),
+                                   rate_limit_wait=0.02, transport_wait=0.01, candidate="explore", progress=True),
                             tasks=(task,), announce=lambda *_: None)
         runs = result["runs"]
         assert len(runs) == 4 and all(r["passed"] for r in runs)
         assert all(r["model_requests"] == 3 and r["agent_processes"] == 2 for r in runs)
+        assert all(r["provider_attempts"] == 3 and r["child_provider_seconds"] == .002
+                   and abs(sum(r[k] for k in (
+                       "startup_seconds", "provider_to_head_seconds",
+                       "provider_head_to_event_seconds", "provider_event_to_content_seconds",
+                       "provider_generation_seconds", "provider_other_seconds",
+                       "retry_wait_seconds", "harness_gap_seconds", "root_tool_seconds",
+                       "final_seconds")) - r["wall_seconds"]) < .002 for r in runs)
         assert all(r["input_tokens"] == (300 if r["arm"] == "explore" else 600)
                    and r["output_tokens"] == 30 for r in runs)
         assert len({r["run_dir"] for r in runs}) == 4
@@ -724,6 +1080,9 @@ print(Path.cwd())
             assert (saved / "workspace/result.txt").is_file()
             assert not (saved / "workspace/partial.txt").exists()
             assert (saved / "stats").is_dir()
+            # Turn 0 is the fresh fixture; the root trace (not the child
+            # line beside it) snapshots the finished workspace.
+            assert [(p["turn"], p["percent"]) for p in r["progress"]] == [(0, 0), (1, 100)], r["progress"]
         assert result["summary"]["gate_passed"]
         assert result["summary"]["correctness_gate_passed"]
         assert result["summary"]["paired_candidate_minus_a"]["correct_pairs"] == 2
@@ -756,9 +1115,98 @@ print(Path.cwd())
         (usage_dir / "one.jsonl").write_text(
             json.dumps({"version": 1, "tokens": {"input": 10, "output": 2}}) + "\n" +
             json.dumps({"version": 1, "tokens": {"input": 15}}) + "\n")
-        assert read_tokens(root / "usage-case", 2) == {"input_tokens": 25, "output_tokens": None}
-        assert read_tokens(root / "usage-case", 3) == {"input_tokens": None, "output_tokens": None}
-        assert read_tokens(root / "usage-case", 0) == {"input_tokens": None, "output_tokens": None}
+        assert read_tokens(root / "usage-case", 2) == {
+            "input_tokens": 25, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None,
+        }
+        assert read_tokens(root / "usage-case", 3) == {
+            "input_tokens": None, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None,
+        }
+        assert read_tokens(root / "usage-case", 0) == {
+            "input_tokens": None, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None,
+        }
+        timing_dir = root / "timing-case/state/mcode"
+        (timing_dir / "traces").mkdir(parents=True)
+        (timing_dir / "requests").mkdir()
+        def trace(depth, ident, start, elapsed, **extra):
+            return {"depth": depth, "id": ident, "run_id": "root",
+                    "started_ms": start, "elapsed_ms": elapsed, "ok": True, **extra}
+        tools = [trace(0, "root:1", 2100, 1000, ok=False),
+                 trace(1, "c1:1", 2750, 100, parent_id="root:1")]
+        requests = [
+            trace(0, "root:r1", 1000, 100, ok=False, request=1, attempt=1, head_ms=80,
+                  status=429, retry_delay_ms=400, connection_reused=False),
+            trace(0, "root:r2", 1550, 500, request=1, attempt=2, head_ms=50,
+                  first_event_ms=70, first_content_ms=200, finished_ms=450,
+                  connection_reused=True),
+            trace(0, "root:r3", 3200, 400, request=2, attempt=1, head_ms=20,
+                  first_event_ms=20, first_content_ms=100, finished_ms=400,
+                  connection_reused=True),
+            trace(1, "c1:r1", 2150, 600, parent_id="root:1", request=1, attempt=1,
+                  head_ms=50, first_event_ms=60, first_content_ms=200, finished_ms=600,
+                  connection_reused=False),
+            trace(1, "c2:r1", 2200, 700, parent_id="root:1", request=1, attempt=1,
+                  head_ms=50, first_event_ms=60, first_content_ms=300, finished_ms=700,
+                  connection_reused=False),
+            trace(1, "c3:r1", 2300, 100, parent_id="root:1", request=1, attempt=1,
+                  head_ms=10, first_event_ms=10, first_content_ms=50, finished_ms=100,
+                  connection_reused=False),
+            trace(2, "g1:r1", 2770, 60, parent_id="c1:1", request=1, attempt=1,
+                  head_ms=5, first_event_ms=5, first_content_ms=20, finished_ms=60,
+                  connection_reused=False),
+        ]
+        (timing_dir / "traces/calls.jsonl").write_text(
+            "".join(json.dumps(call) + "\n" for call in tools))
+        (timing_dir / "requests/calls.jsonl").write_text(
+            "".join(json.dumps(call) + "\n" for call in requests))
+        timing_run = dict(stats_complete=True, tool_calls=2, model_requests=6,
+                          wall_seconds=3, started_ms=900)
+        timing = read_timing(root / "timing-case", timing_run)
+        # Root provider phases, planned retry wait, remaining gaps, tools and
+        # process boundaries partition wall time. Child inference overlaps
+        # count distinct direct children once; a grandchild stays nested.
+        assert timing == {
+            "root_tool_seconds": 1.0, "outside_tool_seconds": 2.0,
+            "failed_tool_seconds": 1.0, "sibling_tool_overlap_seconds": 0.0,
+            "startup_seconds": .1, "provider_to_head_seconds": .15,
+            "provider_head_to_event_seconds": .02,
+            "provider_event_to_content_seconds": .21,
+            "provider_generation_seconds": .55, "provider_other_seconds": .07,
+            "retry_wait_seconds": .4, "harness_gap_seconds": .2, "final_seconds": .3,
+            "provider_ttft_seconds": .3, "failed_provider_seconds": .1,
+            "child_provider_seconds": 1.46, "child_ttft_seconds": .57,
+            "child_generation_seconds": .89, "child_tool_seconds": .1,
+            "sibling_provider_overlap_seconds": .55,
+            "sibling_active_overlap_seconds": .65,
+            "root_provider_attempts": 3, "provider_attempts": 7,
+            "root_reused_connections": 2, "provider_ttft_median_seconds": .15,
+            "provider_generation_median_seconds": .275,
+        }, timing
+        partition = ("startup_seconds", "provider_to_head_seconds",
+                     "provider_head_to_event_seconds", "provider_event_to_content_seconds",
+                     "provider_generation_seconds", "provider_other_seconds",
+                     "retry_wait_seconds", "harness_gap_seconds", "root_tool_seconds",
+                     "final_seconds")
+        assert abs(sum(timing[k] for k in partition) - 3) < 1e-9
+        legacy = dict(timing_run); legacy.pop("started_ms")
+        assert "startup_seconds" not in read_timing(root / "timing-case", legacy)
+        assert read_timing(root / "timing-case", dict(timing_run, tool_calls=1)) == {}
+        assert read_timing(root / "timing-case", dict(timing_run, model_requests=5)) == {}
+        assert read_timing(root / "timing-case", dict(timing_run, stats_complete=False)) == {}
+        timed = summarize([
+            dict(a, rate_limit_retries=0, transport_retries=0, **timing),
+            dict(b, rate_limit_retries=0, transport_retries=0,
+                 **dict(timing, provider_generation_seconds=.35,
+                        sibling_provider_overlap_seconds=.75))], "explore")
+        assert timed["arms"]["a"]["timed_runs"] == 1
+        assert timed["paired_candidate_minus_a"]["provider_generation_seconds_pairs"] == 1
+        assert abs(timed["paired_candidate_minus_a"]["median_provider_generation_seconds"] + .2) < 1e-9
+        assert abs(timed["by_task"]["synthetic"]["median_sibling_provider_overlap_seconds"] - .2) < 1e-9
+        import contextlib, io
+        rendered = io.StringIO()
+        with contextlib.redirect_stdout(rendered):
+            show(timed)
+        assert "TTFT 0.300s total" in rendered.getvalue()
+        assert "sibling provider overlap 0.550s" in rendered.getvalue()
         for bad in (dict(b, passed=False, wall_seconds=0), dict(b, stats_complete=False)):
             summary = summarize([a, bad], "explore")
             assert not summary["gate_passed"] and not summary["correctness_gate_passed"]
@@ -785,6 +1233,7 @@ print(Path.cwd())
         assert saved["complete"] and saved["planned_runs"] == 4
         for run in saved["runs"]:
             run.pop("input_tokens"); run.pop("output_tokens"); run.pop("transport_retries")
+            for field in TIMING_FIELDS: run.pop(field, None)
         (root / "out/old.json").write_text(json.dumps(saved))
         old = saved_summary(root / "out/old.json")
         assert old["paired_candidate_minus_a"] == result["summary"]["paired_candidate_minus_a"]
@@ -816,9 +1265,11 @@ def main() -> int:
                         help="fresh restarts allowed after HTTP 429")
     parser.add_argument("--transport-retries", type=int, default=3,
                         help="fresh restarts allowed after DNS or other transport failures")
-    parser.add_argument("--candidate", choices=("b", "explore", "edit", "verify"), default="b",
+    parser.add_argument("--progress", action="store_true",
+                        help="snapshot the workspace after each root tool call and grade percent of checks passing per turn")
+    parser.add_argument("--candidate", choices=("b", "explore", "edit", "verify", "sread", "scontext", "cache", "compact", "sread_tool", "sread_slim", "fast_grep"), default="b",
                         help="compare this variant against a (default: b)")
-    parser.add_argument("--tasks", help="comma-separated names; default four short tasks; shipment-rules and order-batch are opt-in")
+    parser.add_argument("--tasks", help="comma-separated names; default four short tasks; shipment-rules, ledger-service, big-ledger, and order-batch are opt-in")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--report", type=Path, metavar="RESULTS_JSON",
                         help="report a completed schedule from disk without calling a model")
@@ -842,7 +1293,7 @@ def main() -> int:
     tasks = TASKS
     if args.tasks:
         wanted = args.tasks.split(",")
-        known = {t.name: t for t in (*TASKS, MEDIUM_TASK, LONG_TASK)}
+        known = {t.name: t for t in (*TASKS, MEDIUM_TASK, LARGE_FILE_TASK, BIG_LEDGER_TASK, LONG_TASK)}
         if len(set(wanted)) != len(wanted):
             parser.error("duplicate task; use --repeats instead")
         unknown = [name for name in wanted if name not in known]
@@ -862,7 +1313,8 @@ def main() -> int:
     config = Config(mcode, output, args.repeats, args.timeout, args.seed,
                     tuple(provider_args), rate_limit_wait=args.rate_limit_wait,
                     rate_limit_retries=args.rate_limit_retries,
-                    transport_retries=args.transport_retries, candidate=args.candidate)
+                    transport_retries=args.transport_retries, candidate=args.candidate,
+                    progress=args.progress)
 
     planned = schedule(tasks, args.repeats, args.seed, args.candidate)
     print(f"{len(planned)} unsandboxed model runs: {len(tasks)} tasks × "

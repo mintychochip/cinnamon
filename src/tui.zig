@@ -43,6 +43,7 @@ pub const session = @import("session.zig");
 pub const canvas = @import("canvas.zig");
 pub const widgets = @import("widgets.zig");
 pub const markdown = @import("markdown.zig");
+pub const highlight = @import("highlight.zig");
 pub const mermaid = @import("mermaid.zig");
 pub const svg = @import("svg.zig");
 
@@ -63,6 +64,7 @@ pub const Canvas = canvas.Canvas;
 pub const View = canvas.View;
 pub const Style = canvas.Style;
 pub const Color = canvas.Color;
+pub const Shade = canvas.Shade;
 pub const Rect = widgets.Rect;
 pub const Direction = widgets.Direction;
 pub const Constraint = widgets.Constraint;
@@ -128,6 +130,8 @@ pub const Prompt = struct {
 pub const Chrome = struct {
     placeholder: []const u8 = "",
     footer_left: []const u8 = "",
+    /// Kept whole after the left side; the right side yields to it.
+    footer_note: []const u8 = "",
     footer_right: []const u8 = "",
     border: Border = .rounded,
     border_style: Style = .{ .dim = true },
@@ -135,6 +139,14 @@ pub const Chrome = struct {
     // Italic alone: dim on top of a theme's own muted text isn't legible.
     placeholder_style: Style = .{ .italic = true },
     max_cols: usize = 0,
+    /// Set when a draft starting with `!` runs as a shell command: the
+    /// frame takes this style and the footer says so.
+    shell_style: ?Style = null,
+    /// Set to let `->` at the start of a draft turn on queue mode. The
+    /// frame, its title, the prompt and the waiting tasks take this style.
+    queue_style: ?Style = null,
+    /// Laid under a submitted prompt once it joins the transcript.
+    sent: ?Shade = null,
 };
 
 /// Work in progress, borrowed for one compose. When the chrome has a
@@ -166,6 +178,66 @@ pub const Modal = struct {
     polling: *const fn (*anyopaque) bool,
     event: *const fn (*anyopaque, Event) anyerror!void,
     render: *const fn (*anyopaque, *Canvas, Size) anyerror!Position,
+};
+
+/// Where Ctrl-V gets a picture. The draft is text, so an image goes in as
+/// a marker its owner recognizes later. Both strings are borrowed: the
+/// marker until the next paste, the problem for as long as it's shown.
+pub const ImageSource = struct {
+    ctx: *anyopaque,
+    paste: *const fn (*anyopaque) Result,
+
+    pub const Result = union(enum) { marker: []const u8, problem: []const u8 };
+};
+
+/// What an image marker looks like on screen: Font Awesome's image icon,
+/// from the Nerd Fonts range. It takes two cells, and the blank second one
+/// lets terminals draw the icon at full size.
+pub const image_icon = "\u{f03e} ";
+const image_open = "[Image ";
+
+/// Length of the image marker `text` starts with, or zero. Only the exact
+/// form a paste makes counts, so ordinary brackets stay text.
+fn imageMarker(text: []const u8) usize {
+    if (!std.mem.startsWith(u8, text, image_open)) return 0;
+    const id = image_open.len + 16;
+    if (text.len <= id) return 0;
+    for (text[image_open.len..id]) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return 0;
+    for ([_][]const u8{ ".png]", ".jpeg]", ".webp]", ".gif]" }) |end|
+        if (std.mem.startsWith(u8, text[id..], end)) return id + end.len;
+    return 0;
+}
+
+/// `text` with every image marker shown as its icon. The caller owns it.
+pub fn withImageIcons(gpa: Allocator, text: []const u8) ![]u8 {
+    var shown: std.ArrayList(u8) = .empty;
+    errdefer shown.deinit(gpa);
+    var i: usize = 0;
+    while (i < text.len) {
+        const marker = imageMarker(text[i..]);
+        if (marker > 0) {
+            try shown.appendSlice(gpa, image_icon);
+            i += marker;
+        } else {
+            try shown.append(gpa, text[i]);
+            i += 1;
+        }
+    }
+    return shown.toOwnedSlice(gpa);
+}
+
+/// Whoever keeps the permanent rows, so a resize can lay them out again.
+/// `compose` returns newline-terminated rows that leave room for the
+/// composer, valid until its next call.
+pub const Transcript = struct {
+    ctx: *anyopaque,
+    compose: *const fn (*anyopaque, Size) anyerror!Page,
+    prompt: *const fn (*anyopaque, []const u8) anyerror!void,
+    blank: *const fn (*anyopaque) anyerror!void,
+    forget: *const fn (*anyopaque) void,
+
+    /// `full` when older rows were left out for lack of room.
+    pub const Page = struct { bytes: []const u8, rows: usize, full: bool };
 };
 
 pub const Editor = struct {
@@ -200,11 +272,29 @@ pub const Editor = struct {
     /// A submit, cancel, exit or EOF that typeahead already reached. The
     /// bytes after it stay undecoded, for the prompt after that one.
     queued: ?Action = null,
+    /// Typeahead held back while a modal that arrived behind a queued
+    /// action has the keyboard, in the order it was typed. `fenced` says
+    /// the current modal already took its snapshot, so input the user
+    /// types at the modal itself is never swept into it.
+    deferred: std.ArrayList(u8) = .empty,
+    deferred_at: usize = 0,
+    fenced: bool = false,
     /// During output a caller can accept submissions immediately. Each
     /// accepted line borrows its storage from history, not the live draft.
     accept: ?*const fn ([]const u8) bool = null,
     modal: ?Modal = null,
+    images: ?ImageSource = null,
+    /// Why the last image paste failed, in the footer until the next key.
+    notice: ?[]const u8 = null,
+    transcript: ?Transcript = null,
     pending: std.ArrayList([]const u8) = .empty,
+    /// Prompts for after the current turn, one turn each, oldest first.
+    /// These own their storage: they can outlive edits to history.
+    later: std.ArrayList([]const u8) = .empty,
+    /// The draft is a task for after the current turn. Typing `->` at its
+    /// start sets this and leaves the text; Backspace there clears it and
+    /// puts back the `-`.
+    queue_mode: bool = false,
     /// Set around `composeDraft` while work runs; never kept past it, so
     /// the idle prompt can't inherit a finished turn's spinner.
     status: ?Status = null,
@@ -243,10 +333,13 @@ pub const Editor = struct {
         for (e.history.items) |h| e.gpa.free(h);
         e.history.deinit(e.gpa);
         e.pending.deinit(e.gpa);
+        for (e.later.items) |line| e.gpa.free(line);
+        e.later.deinit(e.gpa);
         e.draft.deinit(e.gpa);
         e.rows.deinit(e.gpa);
         e.text.deinit(e.gpa);
         e.submitted.deinit(e.gpa);
+        e.deferred.deinit(e.gpa);
         e.frame.deinit();
         e.term.decoder.deinit(e.gpa);
         e.term.region.deinit();
@@ -265,7 +358,9 @@ pub const Editor = struct {
         try e.term.beginOutput();
     }
 
+    /// A deliberate clear: a later resize doesn't bring the rows back.
     pub fn clearScreen(e: *Editor) !void {
+        if (e.transcript) |t| t.forget(t.ctx);
         try e.clearScreenAt(terminal.size());
     }
 
@@ -274,6 +369,31 @@ pub const Editor = struct {
         e.screen_dirty = false;
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
+    }
+
+    /// Start over at a new size, with the transcript laid out for it.
+    pub fn resized(e: *Editor, screen: Size) !void {
+        const t = e.transcript orelse return e.clearScreenAt(screen);
+        const page = try t.compose(t.ctx, screen);
+        const region_ = &e.term.region;
+        const grew = if (region_.anchor) |a| screen.rows > a.screen else false;
+        if (grew and !page.full) {
+            // A taller terminal may have pulled older shell history back
+            // on screen. `2J` lets terminals that save it do so.
+            try e.clearScreenAt(screen);
+        } else {
+            // Clearing from the home cell makes some terminals save the
+            // whole screen, one copy per step of a drag. Clear the first
+            // row alone, then everything below it.
+            try e.w.writeAll("\x1b[H\x1b[K\x1b[B\x1b[J\x1b[H");
+            region_.reset();
+            region_.anchorAt(screen.rows, screen.rows);
+            e.screen_dirty = false;
+            e.drawn_cols = screen.cols;
+            e.drawn_rows = screen.rows;
+        }
+        try e.w.writeAll(page.bytes);
+        e.committed(page.rows);
     }
 
     /// The size to write permanent rows at, clearing first if the screen
@@ -285,7 +405,7 @@ pub const Editor = struct {
         const current = terminal.size();
         if (e.screen_dirty or e.anchorStale(current) or
             (e.term.region.anchor != null and e.drawn_cols != 0 and e.drawn_cols != current.cols))
-            try e.clearScreenAt(current);
+            try e.resized(current);
         return current;
     }
 
@@ -304,6 +424,7 @@ pub const Editor = struct {
     pub fn blankLine(e: *Editor) !void {
         try e.w.writeByte('\n');
         e.committed(1);
+        if (e.transcript) |t| try t.blank(t.ctx);
     }
 
     /// The array must outlive the editor.
@@ -341,9 +462,14 @@ pub const Editor = struct {
         try e.term.start();
         defer e.term.stop();
         while (true) {
+            // Queued before any waiting command, so they go first. A modal
+            // keeps the keyboard and the screen until it closes.
+            if (e.later.items.len > 0 and e.queued != .eof and !e.modalActive()) return try e.takeLater();
             var action: ?Action = e.queued;
             e.queued = null;
             if (action == null) {
+                if (!e.modalActive()) try e.unfenceInput();
+                e.refillDeferred();
                 // One draw per burst of input, not per pasted byte. Resize
                 // wakes the same wait; it doesn't need a key or a timer.
                 if (!e.term.buffered()) try e.draw(false);
@@ -388,7 +514,60 @@ pub const Editor = struct {
         return e.submitted.items;
     }
 
+    /// The task being drafted in queue mode, null for other drafts.
+    pub fn queueing(e: *const Editor) ?[]const u8 {
+        return if (e.queue_mode) std.mem.trim(u8, e.text.items, " \t\n") else null;
+    }
+
+    /// Trade a leading `->` for queue mode, with the blanks after it.
+    fn enterQueue(e: *Editor) void {
+        const c = e.chrome orelse return;
+        if (c.queue_style == null) return;
+        var end: usize = 0;
+        if (std.mem.startsWith(u8, e.text.items, "->")) {
+            e.queue_mode = true;
+            end = 2;
+        } else if (!e.queue_mode or std.mem.trim(u8, e.text.items, " ").len > 0) return;
+        while (end < e.text.items.len and e.text.items[end] == ' ') end += 1;
+        e.text.replaceRangeAssumeCapacity(0, end, &.{});
+        e.cursor -|= end;
+    }
+
+    /// Deleting backwards from the start of the draft deletes the mode.
+    fn leaveQueue(e: *Editor) bool {
+        if (!e.queue_mode or e.cursor > 0) return false;
+        e.queue_mode = false;
+        return true;
+    }
+
+    /// `takeLine` for the oldest queued prompt. The draft being typed, or
+    /// a command waiting in it, stays as it was.
+    fn takeLater(e: *Editor) ![]const u8 {
+        e.submitted.clearRetainingCapacity();
+        try e.submitted.appendSlice(e.gpa, e.later.items[0]);
+        e.gpa.free(e.later.orderedRemove(0));
+        const cursor = e.cursor;
+        std.mem.swap(std.ArrayList(u8), &e.text, &e.submitted);
+        defer e.cursor = cursor;
+        defer std.mem.swap(std.ArrayList(u8), &e.text, &e.submitted);
+        try e.leave();
+        return e.text.items; // `submitted` again once the swap is undone
+    }
+
+    /// Forget guidance and queued prompts a stopped turn won't send,
+    /// keeping them in history for Up. False when there were none.
+    pub fn dropPending(e: *Editor) !bool {
+        if (e.pending.items.len == 0 and e.later.items.len == 0) return false;
+        e.pending.clearRetainingCapacity();
+        while (e.later.items.len > 0) {
+            try e.remember(e.later.items[0]);
+            e.gpa.free(e.later.orderedRemove(0));
+        }
+        return true;
+    }
+
     fn resetDraft(e: *Editor) void {
+        e.queue_mode = false;
         e.text.clearRetainingCapacity();
         e.draft.clearRetainingCapacity();
         e.cursor = 0;
@@ -414,11 +593,20 @@ pub const Editor = struct {
         switch (event) {
             .resize => e.screen_dirty = true,
             .eof => return .eof,
-            .paste => |text| try e.insert(text),
+            .paste => |text| {
+                e.notice = null;
+                // Some terminals send an empty paste when the clipboard
+                // holds only a picture.
+                if (text.len > 0) try e.insert(text) else try e.pasteImage();
+            },
             .key => |key| {
+                e.notice = null;
                 const action = try e.handleKey(key);
                 if (action == .submit and try e.completeChoice()) return null;
-                if (action == .submit) if (e.modal) |modal| {
+                // A command queued behind a turn waits, even one that could
+                // open over it.
+                const waits = e.queue_mode and e.accept != null;
+                if (action == .submit and !waits) if (e.modal) |modal| {
                     if (try modal.submit(modal.ctx, e.text.items)) {
                         e.ctrl_c_at = null;
                         e.resetDraft();
@@ -436,6 +624,20 @@ pub const Editor = struct {
     /// `readLine`, with every byte after it left undecoded.
     fn polledAction(e: *Editor, action: Action) !bool {
         if (action == .submit) if (e.accept) |accept| {
+            if (e.queueing()) |task| {
+                if (task.len == 0) return false; // still waiting for the task
+                // A command waits for the turn anyway, behind these.
+                if (accept(task)) {
+                    const copy = try e.gpa.dupe(u8, task);
+                    errdefer e.gpa.free(copy);
+                    try e.later.append(e.gpa, copy);
+                    e.ctrl_c_at = null;
+                    e.resetDraft();
+                    return false;
+                }
+                e.queued = action;
+                return true;
+            }
             const text = std.mem.trim(u8, e.text.items, " \t\n");
             if (text.len == 0 or accept(text)) {
                 if (text.len != 0) {
@@ -454,12 +656,79 @@ pub const Editor = struct {
     /// Drain without blocking. An accepted Enter starts a fresh draft in
     /// the same burst. Other prompt-ending actions stay with `readLine`,
     /// along with all bytes after them. In output mode Ctrl-C signals.
+    pub fn modalActive(e: *const Editor) bool {
+        return if (e.modal) |modal| modal.active(modal.ctx) else false;
+    }
+
+    /// Set aside everything typed before this modal could be seen: the
+    /// undecoded bytes after the queued action, then whatever the kernel
+    /// already holds. Without this, `/new\rnext task\r` typed during work
+    /// would answer a question that hadn't appeared yet.
+    fn fenceInput(e: *Editor) !void {
+        e.fenced = true;
+        // Buffered bytes precede any deferred remainder they were split
+        // from, so they go back in at the read offset, not the end.
+        try e.deferred.insertSlice(e.gpa, e.deferred_at, e.term.bytes[e.term.head..e.term.tail]);
+        e.term.head = 0;
+        e.term.tail = 0;
+        while (true) {
+            var fds = [_]std.posix.pollfd{.{ .fd = e.input_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&fds, 0) == 0 or fds[0].revents & std.posix.POLL.IN == 0) return;
+            var buf: [4096]u8 = undefined;
+            const n = std.posix.read(e.input_fd, &buf) catch return;
+            if (n == 0) return;
+            try e.deferred.appendSlice(e.gpa, buf[0..n]);
+        }
+    }
+
+    /// The modal is done. Bytes it didn't consume were typed after the
+    /// fenced ones, so they join the end of the same queue.
+    fn unfenceInput(e: *Editor) !void {
+        if (!e.fenced) return;
+        e.fenced = false;
+        try e.deferred.appendSlice(e.gpa, e.term.bytes[e.term.head..e.term.tail]);
+        e.term.head = 0;
+        e.term.tail = 0;
+    }
+
+    /// Move the next chunk of deferred typeahead into the session buffer.
+    /// Deferred bytes always precede the kernel, however much there is.
+    fn refillDeferred(e: *Editor) void {
+        if (e.fenced or e.term.buffered() or e.deferred_at >= e.deferred.items.len) return;
+        const n = @min(e.term.bytes.len, e.deferred.items.len - e.deferred_at);
+        @memcpy(e.term.bytes[0..n], e.deferred.items[e.deferred_at..][0..n]);
+        e.term.head = 0;
+        e.term.tail = n;
+        e.deferred_at += n;
+        if (e.deferred_at == e.deferred.items.len) {
+            e.deferred.clearRetainingCapacity();
+            e.deferred_at = 0;
+        }
+    }
+
+    /// True when input belongs to `readLine` again, with any fence lifted.
+    fn modalStopped(e: *Editor) !bool {
+        if (e.queued == null or e.modalActive()) return false;
+        try e.unfenceInput();
+        return true;
+    }
+
     pub fn pollInput(e: *Editor) !void {
-        if (e.queued != null) return;
+        // A queued command stops the draft, but a modal that arrived after
+        // it — a script's question — still needs the keyboard. The command
+        // stays queued for `readLine`, everything typed before the modal
+        // appeared is fenced off for the prompts after it, and input stops
+        // again the moment the modal closes.
+        if (e.queued != null and e.queued != .eof and e.modalActive() and !e.fenced)
+            try e.fenceInput();
+        if (!e.modalActive()) try e.unfenceInput();
+        if (try e.modalStopped()) return;
         if (e.modal) |modal| if (modal.active(modal.ctx) and modal.polling(modal.ctx))
             try modal.event(modal.ctx, .timeout);
         while (true) {
+            e.refillDeferred();
             while (e.term.buffered()) {
+                if (try e.modalStopped()) return;
                 const b = e.term.bytes[e.term.head];
                 e.term.head += 1;
                 if (try e.term.decoder.feed(e.gpa, b)) |event| {
@@ -482,6 +751,8 @@ pub const Editor = struct {
                             if (try e.polledAction(action)) return;
                 }
             } else e.term.escape_at = null;
+            if (try e.modalStopped()) return;
+            if (e.deferred_at < e.deferred.items.len and !e.fenced) continue;
             var fds = [_]std.posix.pollfd{.{ .fd = e.input_fd, .events = std.posix.POLL.IN, .revents = 0 }};
             if (try std.posix.poll(&fds, 0) == 0) return;
             if (fds[0].revents & std.posix.POLL.IN == 0) {
@@ -537,7 +808,15 @@ pub const Editor = struct {
             .tab => if (key.shift) {
                 _ = e.moveChoice(true);
             } else if (!try e.completeChoice()) try e.insert("\t"),
-            .backspace => e.remove(if (key.ctrl or key.alt) e.wordStart() else e.before(e.cursor), e.cursor),
+            .backspace => if (e.leaveQueue()) {
+                // The hidden arrow deletes like text: only a word delete
+                // takes both characters. Not `insert`, which could find a
+                // new arrow in what follows.
+                if (!key.ctrl and !key.alt) {
+                    try e.text.insert(e.gpa, 0, '-');
+                    e.cursor = 1;
+                }
+            } else e.remove(if (key.ctrl or key.alt) e.wordStart() else e.before(e.cursor), e.cursor),
             .escape => e.menu_dismissed = true,
             .up => try e.vertical(true, modified),
             .down => try e.vertical(false, modified),
@@ -553,12 +832,13 @@ pub const Editor = struct {
                     'c' => return .cancel,
                     'a' => e.cursor = e.lineStart(),
                     'e' => e.cursor = e.lineEnd(),
-                    'u' => e.remove(e.lineStart(), e.cursor),
+                    'u' => if (!e.leaveQueue()) e.remove(e.lineStart(), e.cursor),
                     'k' => e.remove(e.cursor, e.lineEnd()),
-                    'w' => e.remove(e.wordStart(), e.cursor),
+                    'w' => if (!e.leaveQueue()) e.remove(e.wordStart(), e.cursor),
                     'p' => try e.vertical(true, false),
                     'n' => try e.vertical(false, false),
                     'l' => try e.clearScreen(),
+                    'v' => try e.pasteImage(),
                     'j' => try e.insert("\n"),
                     else => {},
                 } else if (key.alt) switch (key.char) {
@@ -588,9 +868,67 @@ pub const Editor = struct {
         return false;
     }
 
+    fn pasteImage(e: *Editor) !void {
+        const images = e.images orelse return;
+        switch (images.paste(images.ctx)) {
+            .marker => |marker| try e.insert(marker),
+            .problem => |problem| e.notice = problem,
+        }
+    }
+
+    /// The draft moves, wraps and deletes by these: a glyph, or a whole
+    /// image marker, since part of one no longer names a picture.
+    fn unit(text: []const u8) struct { len: usize, width: usize } {
+        const marker = imageMarker(text);
+        if (marker > 0) return .{ .len = marker, .width = 2 };
+        const glyph = terminal.glyph(text);
+        return .{ .len = glyph.len, .width = glyph.width };
+    }
+
+    /// Draws one row of the draft, or only measures it without a view.
+    fn drawRow(view: ?View, x: usize, y: usize, text: []const u8) !usize {
+        var col = x;
+        var from: usize = 0;
+        while (from < text.len) {
+            var to = from;
+            var marker: usize = 0;
+            while (to < text.len) : (to += 1) {
+                marker = imageMarker(text[to..]);
+                if (marker > 0) break;
+            }
+            if (view) |v| {
+                _ = try v.text(col, y, text[from..to], .{});
+                if (marker > 0) _ = try v.text(col + textWidth(text[from..to]), y, image_icon, .{});
+            }
+            col += textWidth(text[from..to]) + if (marker > 0) @as(usize, 2) else 0;
+            from = to + marker;
+        }
+        return col - x;
+    }
+
+    fn draftWidth(text: []const u8) usize {
+        return drawRow(null, 0, 0, text) catch unreachable; // nothing drawn, nothing to fail
+    }
+
+    /// Start of an image marker ending at `end`.
+    fn markerBefore(e: *const Editor, end: usize) ?usize {
+        const start = std.mem.findLast(u8, e.text.items[0..end], image_open) orelse return null;
+        const len = imageMarker(e.text.items[start..]);
+        return if (len > 0 and start + len == end) start else null;
+    }
+
+    /// An edit can complete a marker around the cursor, which then belongs
+    /// after it.
+    fn leaveMarker(e: *Editor) void {
+        const start = std.mem.findLast(u8, e.text.items[0..e.cursor], image_open) orelse return;
+        e.cursor = @max(e.cursor, start + imageMarker(e.text.items[start..]));
+    }
+
     fn insert(e: *Editor, bytes: []const u8) !void {
         try e.text.insertSlice(e.gpa, e.cursor, bytes);
         e.cursor += bytes.len;
+        e.leaveMarker();
+        e.enterQueue();
         e.choice = 0;
         e.menu_dismissed = false;
     }
@@ -598,6 +936,7 @@ pub const Editor = struct {
     fn remove(e: *Editor, from: usize, to: usize) void {
         e.text.replaceRangeAssumeCapacity(from, to - from, &.{});
         e.cursor = from;
+        e.leaveMarker();
         e.choice = 0;
         e.menu_dismissed = false;
     }
@@ -692,14 +1031,14 @@ pub const Editor = struct {
         var previous = start;
         while (p < i) {
             previous = p;
-            p += terminal.glyph(e.text.items[p..]).len;
+            p += unit(e.text.items[p..]).len;
         }
         return previous;
     }
 
     fn after(e: *Editor, i: usize) usize {
         if (i >= e.text.items.len) return e.text.items.len;
-        return i + terminal.glyph(e.text.items[i..]).len;
+        return i + unit(e.text.items[i..]).len;
     }
 
     fn lineStart(e: *Editor) usize {
@@ -714,7 +1053,8 @@ pub const Editor = struct {
         const s = e.text.items;
         var p = e.cursor;
         while (p > 0 and std.ascii.isWhitespace(s[p - 1])) p -= 1;
-        while (p > 0 and !std.ascii.isWhitespace(s[p - 1])) p -= 1;
+        if (e.markerBefore(p)) |start| return start;
+        while (p > 0 and !std.ascii.isWhitespace(s[p - 1]) and e.markerBefore(p) == null) p -= 1;
         return p;
     }
 
@@ -722,7 +1062,9 @@ pub const Editor = struct {
         const s = e.text.items;
         var p = e.cursor;
         while (p < s.len and std.ascii.isWhitespace(s[p])) p += 1;
-        while (p < s.len and !std.ascii.isWhitespace(s[p])) p += 1;
+        const marker = imageMarker(s[p..]);
+        if (marker > 0) return p + marker;
+        while (p < s.len and !std.ascii.isWhitespace(s[p]) and imageMarker(s[p..]) == 0) p += 1;
         return p;
     }
 
@@ -742,11 +1084,11 @@ pub const Editor = struct {
             target_start = end + 1;
             target_end = std.mem.findScalarPos(u8, e.text.items, target_start, '\n') orelse e.text.items.len;
         }
-        const wanted = textWidth(e.text.items[start..e.cursor]);
+        const wanted = draftWidth(e.text.items[start..e.cursor]);
         var i = target_start;
         var col: usize = 0;
         while (i < target_end) {
-            const glyph = terminal.glyph(e.text.items[i..]);
+            const glyph = unit(e.text.items[i..]);
             if (col + glyph.width > wanted) break;
             col += glyph.width;
             i += glyph.len;
@@ -769,6 +1111,7 @@ pub const Editor = struct {
         try e.w.flush();
         e.committed(e.frame.rows);
         e.term.region.reset();
+        if (e.transcript) |t| try t.prompt(t.ctx, e.text.items);
         e.view_start = 0;
     }
 
@@ -810,7 +1153,7 @@ pub const Editor = struct {
                 after_blank = false;
                 continue;
             }
-            const glyph = terminal.glyph(s[i..]);
+            const glyph = unit(s[i..]);
             const blank = s[i] == ' ' or s[i] == '\t';
             if (!blank and after_blank and i > start) break_at = i;
             if (col + glyph.width > usable and col > 0) {
@@ -850,7 +1193,7 @@ pub const Editor = struct {
             // Without one the rows share the position, and a wrap point —
             // a newline after a hidden blank included — belongs below.
             if (e.cursor < row.end or (e.cursor == row.end and (last or e.rows.items[i + 1].start > e.cursor))) {
-                return .{ .row = i, .col = row.indent + textWidth(e.text.items[row.start..e.cursor]) };
+                return .{ .row = i, .col = row.indent + draftWidth(e.text.items[row.start..e.cursor]) };
             }
         }
         unreachable; // every cursor position belongs to a row
@@ -867,7 +1210,7 @@ pub const Editor = struct {
         if (e.screen_dirty or e.anchorStale(screen) or
             (e.term.region.height > 0 and ((e.drawn_cols != 0 and e.drawn_cols != screen.cols) or
                 (e.drawn_rows != 0 and e.drawn_rows != screen.rows))))
-            try e.clearScreenAt(screen);
+            try e.resized(screen);
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
         const cursor = try e.render(screen, full);
@@ -907,14 +1250,25 @@ pub const Editor = struct {
         var chrome: ?Chrome = null;
         var edge: usize = 0; // one cell of frame, none when plain or borderless
         var footer_rows: usize = 0;
+        var queue_rows: usize = 0;
         if (!full) if (e.chrome) |c| {
             const border: usize = if (c.border == .none) 0 else 1;
             const footer: usize = if (c.footer_left.len > 0 or c.footer_right.len > 0 or e.status != null) 1 else 0;
             const menu_need: usize = @intFromBool(matches > 0);
             if (cols -| border * 4 >= 8 and screen_rows >= border * 2 + footer + menu_need + 1) {
                 chrome = c;
+                if (c.shell_style) |style| if (std.mem.startsWith(u8, e.text.items, "!")) {
+                    chrome.?.border_style = style;
+                    chrome.?.footer_left = "Bash mode";
+                    chrome.?.footer_note = "";
+                };
+                if (e.queueing() != null) chrome.?.border_style = c.queue_style.?;
                 edge = border;
                 footer_rows = footer;
+                // Waiting tasks sit above the frame, in what the screen
+                // can spare after the draft and the output over it.
+                const spare = screen_rows - (border * 2 + footer + menu_need + 1);
+                if (c.queue_style != null) queue_rows = @min(@min(e.later.items.len, 3), @min(spare, screen_rows / 4));
             }
         };
         // A framed row also pads a cell inside each border. The right one
@@ -925,8 +1279,8 @@ pub const Editor = struct {
         const indent = if (wanted < draft_cols) wanted else 0;
         try e.layout(draft_cols, indent);
         const at = e.cursorAt();
-        const menu_rows = if (matches == 0) 0 else @min(@min(matches, 5), screen_rows - edge * 2 - footer_rows - 1);
-        const draft_rows = screen_rows - edge * 2 - menu_rows - footer_rows;
+        const menu_rows = if (matches == 0) 0 else @min(@min(matches, 5), screen_rows - queue_rows - edge * 2 - footer_rows - 1);
+        const draft_rows = screen_rows - queue_rows - edge * 2 - menu_rows - footer_rows;
 
         var first: usize = 0;
         var end = e.rows.items.len;
@@ -939,21 +1293,30 @@ pub const Editor = struct {
         } else e.view_start = 0;
 
         const visible = end - first;
-        const view = try e.frame.begin(.{ .cols = cols, .rows = edge * 2 + visible + menu_rows + footer_rows });
+        const composer_rows = edge * 2 + visible + menu_rows + footer_rows;
+        const whole = try e.frame.begin(.{ .cols = cols, .rows = queue_rows + composer_rows });
+        if (queue_rows > 0) try e.drawQueue(whole.sub(edge * 2, 0, cols - edge * 2, queue_rows), chrome.?.queue_style.?);
+        const view = whole.sub(0, queue_rows, cols, composer_rows);
+        const queue_draft = chrome != null and e.queueing() != null;
         const draft = if (chrome) |c| area: {
             const interior = try (Panel{ .border = c.border, .style = c.border_style }).draw(view.sub(0, 0, cols, edge * 2 + visible));
+            if (queue_draft and edge > 0) {
+                const running = e.accept != null or e.status != null;
+                _ = try drawPreview(view.sub(2, 0, cols - 4, 1), if (running) " Queue · runs after this turn " else " Queue · starts right away ", c.border_style);
+            }
             break :area interior.sub(edge, 0, draft_cols, visible);
         } else view.sub(0, 0, cols, visible);
         for (e.rows.items[first..end], first..) |row, i| {
             const y = i - first;
             // The first row may have dropped the gutter for a wide glyph.
-            if (i == 0 and row.indent > 0) _ = try draft.text(0, y, e.prompt.text, e.prompt.style);
+            if (i == 0 and row.indent > 0) _ = try draft.text(0, y, e.prompt.text, if (queue_draft) chrome.?.border_style else e.prompt.style);
             // The canvas makes a tab one cell, as the layout counted it.
-            _ = try draft.text(row.indent, y, e.text.items[row.start..row.end], .{});
+            _ = try drawRow(draft, row.indent, y, e.text.items[row.start..row.end]);
         }
+        if (full) if (e.chrome) |c| if (c.sent) |shade| view.tint(shade);
         if (chrome) |c| {
             if (e.text.items.len == 0 and c.placeholder.len > 0) {
-                _ = try drawPreview(draft.sub(indent, 0, draft_cols - indent, 1), c.placeholder, c.placeholder_style);
+                _ = try drawPreview(draft.sub(indent, 0, draft_cols - indent, 1), if (queue_draft) "Queue a task…" else c.placeholder, c.placeholder_style);
             }
         }
         // The chevron sits under the prompt, past the frame and its pad.
@@ -961,15 +1324,38 @@ pub const Editor = struct {
         if (footer_rows > 0) {
             const c = chrome.?;
             const footer = view.sub(0, edge * 2 + visible + menu_rows, cols, 1);
-            if (e.status) |status| {
+            if (e.notice) |notice| {
+                e.status_shown = e.status != null;
+                try drawStatus(footer, .{ .text = notice }, "", .{ .fg = .yellow }, c.footer_style);
+            } else if (e.status) |status| {
                 e.status_shown = true;
-                try drawStatus(footer, status, c.footer_right, c.footer_style);
+                try drawStatus(footer, status, c.footer_right, .{ .fg = .cyan }, c.footer_style);
+            } else if (c.footer_note.len > 0) {
+                try drawStatus(footer, .{ .text = c.footer_left, .metrics = c.footer_note }, c.footer_right, c.footer_style, c.footer_style);
             } else {
                 // statusBar clips the left side first, so the summary survives.
                 try statusBar(footer, c.footer_left, c.footer_right, c.footer_style);
             }
         }
-        return .{ .row = edge + at.row - first, .col = edge * 2 + at.col };
+        return .{ .row = queue_rows + edge + at.row - first, .col = edge * 2 + at.col };
+    }
+
+    /// The next tasks, one row each; the last row counts what's left over.
+    fn drawQueue(e: *const Editor, view: View, style: Style) !void {
+        for (0..view.rows) |y| {
+            const left = e.later.items.len - y;
+            var buf: [48]u8 = undefined;
+            if (y + 1 == view.rows and left > 1) {
+                _ = try drawPreview(view.sub(0, y, view.cols, 1), std.fmt.bufPrint(&buf, "+{d} {s}queued", .{ left, if (y > 0) "more " else "" }) catch unreachable, style);
+                return;
+            }
+            const used = try drawPreview(view.sub(0, y, view.cols, 1), std.fmt.bufPrint(&buf, "→ {d}  ", .{y + 1}) catch unreachable, style);
+            const task = e.later.items[y];
+            const line = task[0 .. std.mem.findScalar(u8, task, '\n') orelse task.len];
+            const shown = try withImageIcons(e.gpa, line);
+            defer e.gpa.free(shown);
+            if (view.cols > used) _ = try drawPreview(view.sub(used, y, view.cols - used, 1), shown, .{});
+        }
     }
 
     fn drawMenu(e: *Editor, view: View, matches: usize) !void {
@@ -999,14 +1385,14 @@ pub const Editor = struct {
 /// command clips with an ellipsis rather than eating the numbers after
 /// it, and on a narrow footer the shortcuts go before either does —
 /// they're the same every turn, and the status isn't.
-fn drawStatus(view: View, status: Status, right: []const u8, style: Style) !void {
+fn drawStatus(view: View, status: Status, right: []const u8, text_style: Style, style: Style) !void {
     const line = status.text[0 .. std.mem.findScalar(u8, status.text, '\n') orelse status.text.len];
     const metrics = textWidth(status.metrics);
     const shortcuts = textWidth(right);
     // Room for a readable command beside the shortcuts, or no shortcuts.
     const keep_right = shortcuts > 0 and view.cols >= shortcuts + metrics + 28;
     const reserved = (if (metrics > 0) metrics + 2 else 0) + (if (keep_right) shortcuts + 2 else 0);
-    const used = try drawPreview(view.sub(0, 0, view.cols -| reserved, 1), line, .{ .fg = .cyan });
+    const used = try drawPreview(view.sub(0, 0, view.cols -| reserved, 1), line, text_style);
     if (metrics > 0 and used + 2 + metrics <= view.cols)
         _ = try view.text(used + 2, 0, status.metrics, style);
     if (keep_right) _ = try drawPreview(view.sub(view.cols - shortcuts, 0, shortcuts, 1), right, style);
@@ -1020,6 +1406,45 @@ fn testEditor(w: *Writer) Editor {
         .term = .{ .gpa = std.testing.allocator, .w = w, .original = undefined, .options = .{}, .region = .init(std.testing.allocator) },
         .frame = Canvas.init(std.testing.allocator),
     };
+}
+
+test "Ctrl-V inserts an image marker that Backspace removes whole" {
+    const Fake = struct {
+        fn paste(ctx: *anyopaque) ImageSource.Result {
+            const ok: *bool = @ptrCast(@alignCast(ctx));
+            return if (ok.*) .{ .marker = "[Image 0123456789abcdef.png]" } else .{ .problem = "nothing there" };
+        }
+    };
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    var ok = true;
+    e.images = .{ .ctx = &ok, .paste = Fake.paste };
+    try setText(&e, "see ");
+    _ = try e.applyEvent(.{ .key = .{ .code = .character, .char = 'v', .ctrl = true } });
+    try std.testing.expectEqualStrings("see [Image 0123456789abcdef.png]", e.text.items);
+    // It shows as an icon, and the cursor crosses it in one step.
+    try std.testing.expectEqual(@as(usize, 8), (try e.render(.{ .cols = 20, .rows = 5 }, false)).col);
+    try std.testing.expectEqual(@as(usize, 1), e.frame.rows);
+    var shown: Writer.Allocating = .init(std.testing.allocator);
+    defer shown.deinit();
+    try e.frame.write(&shown.writer);
+    try std.testing.expectEqual(@as(usize, 2), textWidth(image_icon));
+    try std.testing.expect(std.mem.endsWith(u8, shown.written(), "see \u{f03e}")); // trailing blanks trim
+    for ([_]bool{ false, true }) |ctrl| {
+        _ = try e.applyEvent(.{ .key = .{ .code = .left, .ctrl = ctrl } });
+        try std.testing.expectEqual(@as(usize, 4), e.cursor);
+        _ = try e.applyEvent(.{ .key = .{ .code = .right, .ctrl = ctrl } });
+        try std.testing.expectEqual(e.text.items.len, e.cursor);
+    }
+    _ = try e.applyEvent(.{ .key = .{ .code = .backspace } });
+    try std.testing.expectEqualStrings("see ", e.text.items);
+    ok = false;
+    _ = try e.applyEvent(.{ .paste = "" });
+    try std.testing.expectEqualStrings("nothing there", e.notice.?);
+    _ = try e.applyEvent(.{ .key = .{ .code = .left } });
+    try std.testing.expect(e.notice == null);
 }
 
 /// Drive the real decoder and key handling, one byte at a time.
@@ -1597,6 +2022,186 @@ test "typeahead drafts the next prompt and queues one submit at a time" {
     _ = linux.write(fds[1], bytes.ptr, bytes.len);
     try e.pollInput();
     try std.testing.expectEqual(Editor.Action.submit, e.queued.?);
+}
+
+test "an arrow prefix queues a draft for after the turn and shows it" {
+    const testing = std.testing;
+    const linux = std.os.linux;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    e.chrome = .{ .placeholder = "ask", .footer_left = "model", .queue_style = .{ .bold = true } };
+    var fds: [2]std.posix.fd_t = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    e.input_fd = fds[0];
+    const helpers = struct {
+        fn accept(text: []const u8) bool {
+            return text[0] != '/';
+        }
+        fn send(ed: *Editor, fd: std.posix.fd_t, bytes: []const u8) !void {
+            _ = linux.write(fd, bytes.ptr, bytes.len);
+            try ed.pollInput();
+        }
+        fn shows(ed: *Editor, rows: usize, text: []const u8) !bool {
+            _ = try ed.render(.{ .cols = 60, .rows = rows }, false);
+            var frame: Writer.Allocating = .init(testing.allocator);
+            defer frame.deinit();
+            try ed.frame.write(&frame.writer);
+            return std.mem.find(u8, frame.written(), text) != null;
+        }
+    };
+
+    // With nothing running it's an ordinary prompt without the arrow.
+    try e.insert("-> now");
+    try testing.expectEqualStrings("now", e.text.items);
+    try testing.expect(try helpers.shows(&e, 24, "Queue · starts right away"));
+    // No arrow is left in the composer, typed or drawn.
+    try testing.expect(!try helpers.shows(&e, 24, "->"));
+    try testing.expect(!try helpers.shows(&e, 24, "→"));
+    try testing.expectEqualStrings("now", try e.takeLine());
+
+    e.accept = helpers.accept;
+    try helpers.send(&e, fds[1], "-> one");
+    try testing.expect(try helpers.shows(&e, 24, "Queue · runs after this turn"));
+    // An empty one waits for its task; Right only moves the cursor.
+    try helpers.send(&e, fds[1], "\x1b[C\r->\r");
+    try testing.expectEqual(@as(usize, 1), e.later.items.len);
+    try testing.expectEqualStrings("", e.text.items);
+    try testing.expect(e.queue_mode);
+    try testing.expect(try helpers.shows(&e, 24, "Queue a task…"));
+    // Backspace edits the task first, then leaves the mode.
+    try helpers.send(&e, fds[1], " x\x7f");
+    try testing.expect(e.queue_mode);
+    try helpers.send(&e, fds[1], "\x7f");
+    try testing.expect(!e.queue_mode);
+    try testing.expect(!try helpers.shows(&e, 24, "Queue ·"));
+    // The arrow comes apart a character at a time, and goes back together.
+    try testing.expectEqualStrings("-", e.text.items);
+    try testing.expect(try helpers.shows(&e, 24, "> -"));
+    try helpers.send(&e, fds[1], ">");
+    try testing.expect(e.queue_mode);
+    try testing.expectEqualStrings("", e.text.items);
+    try helpers.send(&e, fds[1], "\x7f\x7f");
+    try testing.expectEqualStrings("", e.text.items);
+    // Leaving keeps the text, which can go back in.
+    try helpers.send(&e, fds[1], "->keep\x1b[H\x7f");
+    try testing.expect(!e.queue_mode);
+    try testing.expectEqualStrings("-keep", e.text.items);
+    try testing.expectEqual(@as(usize, 1), e.cursor);
+    try helpers.send(&e, fds[1], "\x7f");
+    try testing.expectEqualStrings("keep", e.text.items);
+    try helpers.send(&e, fds[1], "->");
+    try testing.expect(e.queue_mode);
+    try testing.expectEqualStrings("keep", e.text.items);
+    try helpers.send(&e, fds[1], "\x1b[3~\x1b[3~\x1b[3~\x1b[3~");
+    try testing.expect(e.queue_mode);
+    try helpers.send(&e, fds[1], "two\nmore\r->three\r->four\r");
+    try testing.expectEqual(@as(usize, 0), e.pending.items.len);
+    try testing.expect(try helpers.shows(&e, 24, "→ 1"));
+    try testing.expect(try helpers.shows(&e, 24, "one"));
+    try testing.expect(try helpers.shows(&e, 24, "+2 more queued"));
+    try testing.expect(!try helpers.shows(&e, 4, "one"));
+    // The cursor sits in the draft below the list, inside the frame.
+    try testing.expectEqual(@as(usize, 4), (try e.render(.{ .cols = 60, .rows = 24 }, false)).row);
+
+    // A command waits as a command, behind the prompts already queued.
+    try helpers.send(&e, fds[1], "-> /new\r");
+    try testing.expectEqual(Editor.Action.submit, e.queued.?);
+    try testing.expectEqualStrings("one", try e.takeLater());
+    try testing.expectEqualStrings("/new", e.text.items);
+    try testing.expect(e.queue_mode);
+    try testing.expect(try e.dropPending());
+    try testing.expectEqualStrings("four", e.history.items[e.history.items.len - 1]);
+    try testing.expectEqualStrings("/new", try e.takeLine());
+}
+
+test "a modal behind a queued command can't consume earlier typeahead" {
+    const testing = std.testing;
+    const linux = std.os.linux;
+    const Fake = struct {
+        open: bool = false,
+        seen: [8]u8 = undefined,
+        len: usize = 0,
+        fn cast(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn submit(_: *anyopaque, _: []const u8) anyerror!bool {
+            return false;
+        }
+        fn active(ctx: *anyopaque) bool {
+            return cast(ctx).open;
+        }
+        fn polling(_: *anyopaque) bool {
+            return false;
+        }
+        fn event(ctx: *anyopaque, ev: Event) anyerror!void {
+            const self = cast(ctx);
+            if (ev != .key) return;
+            if (ev.key.code == .enter) {
+                self.seen[self.len] = '\r';
+                self.len += 1;
+                self.open = false;
+            } else if (ev.key.code == .character) {
+                self.seen[self.len] = @intCast(ev.key.char);
+                self.len += 1;
+            }
+        }
+        fn render(_: *anyopaque, _: *Canvas, _: Size) anyerror!Position {
+            return .{ .row = 0, .col = 0 };
+        }
+    };
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    var fds: [2]std.posix.fd_t = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    e.input_fd = fds[0];
+    var fake: Fake = .{};
+    e.modal = .{ .ctx = &fake, .submit = Fake.submit, .active = Fake.active, .polling = Fake.polling, .event = Fake.event, .render = Fake.render };
+
+    // More typeahead than one session buffer: some undecoded behind the
+    // queued command, the rest still in the kernel when the modal arrives.
+    const first = try testing.allocator.alloc(u8, 3005);
+    defer testing.allocator.free(first);
+    @memcpy(first[0..5], "/new\r");
+    @memset(first[5..], 'a');
+    _ = linux.write(fds[1], first.ptr, first.len);
+    try e.pollInput();
+    try testing.expectEqual(Editor.Action.submit, e.queued.?);
+    const second = try testing.allocator.alloc(u8, 3001);
+    defer testing.allocator.free(second);
+    @memset(second[0..3000], 'b');
+    second[3000] = '\r';
+    _ = linux.write(fds[1], second.ptr, second.len);
+
+    fake.open = true;
+    try e.pollInput();
+    try testing.expectEqual(@as(usize, 0), fake.len);
+    const answer = "y\rpost";
+    _ = linux.write(fds[1], answer.ptr, answer.len);
+    try e.pollInput();
+    try testing.expectEqualStrings("y\r", fake.seen[0..fake.len]);
+    try testing.expectEqualStrings("/new", e.text.items);
+
+    // The queued prompts come back in order, including what followed the
+    // modal's own Enter.
+    e.queued = null;
+    try testing.expectEqualStrings("/new", try e.takeLine());
+    try e.pollInput();
+    try testing.expectEqual(@as(usize, 6000), e.text.items.len);
+    try testing.expectEqual(@as(u8, 'a'), e.text.items[2999]);
+    try testing.expectEqual(@as(u8, 'b'), e.text.items[3000]);
+    try testing.expectEqual(Editor.Action.submit, e.queued.?);
+    e.queued = null;
+    _ = try e.takeLine();
+    try e.pollInput();
+    try testing.expectEqualStrings("post", e.text.items);
 }
 
 test "leaving collapses the padding out of the submitted prompt" {

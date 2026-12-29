@@ -220,7 +220,7 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
         };
         // A model isn't needed to list models, so supply a placeholder.
         break :cfg try a.resolveDefinition(def, options.model orelse def.default_model orelse "placeholder", options.base_url);
-    } else try a.resolve(saved.choose(.{ .model = options.model orelse "placeholder", .base_url = options.base_url }));
+    } else try a.resolve(saved.choose(.{ .model = options.model orelse "placeholder", .base_url = options.base_url, .mode = .none }));
     const value = try a.fetchJson(cfg.models_url, .{ .headers = cfg.headers, .user_agent = cfg.user_agent });
     var count: usize = 0;
     if (value == .object) {

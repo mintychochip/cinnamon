@@ -1,6 +1,7 @@
 //! `/settings` as a panel over the live composer. It does two things:
 //! sign in to a provider and choose a model from that provider's live
-//! catalog. Login and catalog requests run as child commands, so a
+//! catalog. `/login` opens the same panel at the sign-in step.
+//! Login and catalog requests run as child commands, so a
 //! browser callback or slow endpoint never blocks the agent behind it.
 //! Custom endpoints, protocols and tracing stay in `mcode settings`.
 
@@ -8,8 +9,10 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const tui = @import("tui");
 const auth = @import("auth.zig");
+const modes = @import("modes.zig");
 const config_file = @import("config.zig");
 const login_mod = @import("login.zig");
+const logos = @import("logos.zig");
 const settings_mod = @import("settings.zig");
 const Settings = settings_mod.Settings;
 const Job = @import("settings_job.zig").Job;
@@ -22,16 +25,31 @@ const good: tui.Style = .{ .fg = .green };
 
 const Mode = enum { browse, providers, key, login, models };
 
+/// Narrower panels keep their columns for text instead of a logo.
+const logo_min_cols = 50;
+
+const browse_rows = [_][]const u8{ "Provider login", "Model", "Mode", "Token stats" };
+
 pub const Overlay = struct {
     gpa: Allocator,
     saved: *Settings,
     open: bool = false,
+    /// The session opened without a provider and hasn't sent a prompt, so
+    /// a sign-in or model chosen here applies to it right away.
+    signed_out: bool = false,
+    /// A sign-in or model was saved; the session clears this once it has
+    /// looked at the change.
+    changed: bool = false,
+    /// Opened by /login: Enter signs in even where a credential is saved,
+    /// since that credential may be the one that stopped working.
+    signing_in: bool = false,
     broken: bool = false,
     mode: Mode = .browse,
     selected: usize = 0,
     provider: usize = 0,
     model_index: usize = 0,
     store: ?auth.Store = null,
+    logo: ?logos.Logo = null,
     target_provider: ?*const auth.Definition = null,
     target_base: ?[]const u8 = null,
     wanted_model: ?[]const u8 = null,
@@ -57,6 +75,7 @@ pub const Overlay = struct {
         o.clearInput();
         o.input.deinit(o.gpa);
         o.status.deinit(o.gpa);
+        if (o.logo) |*logo| logo.image.deinit();
     }
 
     pub fn modal(o: *Overlay) tui.Modal {
@@ -76,7 +95,7 @@ pub const Overlay = struct {
     }
 
     fn submit(ctx: *anyopaque, text: []const u8) anyerror!bool {
-        if (!isSettings(text)) return false;
+        if (panelCommand(text) == null) return false;
         try cast(ctx).openText(text);
         return true;
     }
@@ -92,6 +111,7 @@ pub const Overlay = struct {
     pub fn openText(o: *Overlay, text: []const u8) !void {
         o.cancelJob();
         o.open = true;
+        o.signing_in = false;
         o.mode = .browse;
         o.selected = 0;
         o.clearInput();
@@ -101,10 +121,32 @@ pub const Overlay = struct {
         if (o.broken) return;
         var words = std.mem.tokenizeAny(u8, std.mem.trim(u8, text, " \t\n"), " \t");
         _ = words.next();
-        if (words.next()) |word| {
-            const bare = (eql(word, "list") or eql(word, "help") or eql(word, "--help")) and words.next() == null;
+        const arg = words.next();
+        const extra = words.next() != null;
+        if (panelCommand(text) == .login) return o.openLogin(arg, extra);
+        if (arg) |word| {
+            const bare = (eql(word, "list") or eql(word, "help") or eql(word, "--help")) and !extra;
             if (!bare) try o.setStatus(true, "Choose a login or model here · other defaults stay in mcode settings");
         }
+    }
+
+    /// `/login` starts at the provider list. Naming a provider goes
+    /// straight to its sign-in, even when it already has a credential.
+    fn openLogin(o: *Overlay, id: ?[]const u8, extra: bool) !void {
+        o.beginProviders();
+        o.signing_in = true;
+        const wanted = id orelse return;
+        // The words aren't echoed: one of them may be a pasted key.
+        if (extra) return o.setStatus(true, "Usage: /login [provider] · the panel asks for any key");
+        const def = auth.find(wanted) orelse return o.setStatus(true, "Unknown provider · choose one here");
+        o.highlight(def);
+        try o.beginLogin(def);
+    }
+
+    /// Brings the panel back when the session couldn't use what was saved.
+    pub fn reopen(o: *Overlay, problem: []const u8) !void {
+        try o.openText("/settings");
+        if (!o.broken) try o.setStatus(true, problem);
     }
 
     fn reload(o: *Overlay) !void {
@@ -165,12 +207,15 @@ pub const Overlay = struct {
 
     fn beginProviders(o: *Overlay) void {
         o.mode = .providers;
+        o.signing_in = false;
         o.status.clearRetainingCapacity();
-        if (o.currentProvider()) |def| {
-            for (&auth.catalog, 0..) |*candidate, i| if (candidate == def) {
-                o.provider = i;
-            };
-        }
+        if (o.currentProvider()) |def| o.highlight(def);
+    }
+
+    fn highlight(o: *Overlay, def: *const auth.Definition) void {
+        for (&auth.catalog, 0..) |*candidate, i| if (candidate == def) {
+            o.provider = i;
+        };
     }
 
     fn setProviderTarget(o: *Overlay, def: *const auth.Definition) void {
@@ -254,7 +299,7 @@ pub const Overlay = struct {
 
     fn activateProvider(o: *Overlay) !void {
         const def = &auth.catalog[o.provider];
-        if (eql(o.providerStatus(def), "-")) return o.beginLogin(def);
+        if (o.signing_in or eql(o.providerStatus(def), "-")) return o.beginLogin(def);
         o.setProviderTarget(def);
         try o.fetchModels(.providers);
     }
@@ -291,6 +336,7 @@ pub const Overlay = struct {
             o.mode = .browse;
             return;
         }
+        o.changed = true;
         const def = o.login_provider.?;
         o.setProviderTarget(def);
         try o.fetchModels(.browse);
@@ -393,7 +439,11 @@ pub const Overlay = struct {
     fn back(o: *Overlay) void {
         switch (o.mode) {
             .browse => o.open = false,
-            .providers => o.mode = .browse,
+            .providers => if (o.signing_in) {
+                o.open = false;
+            } else {
+                o.mode = .browse;
+            },
             .key, .login => {
                 o.cancelJob();
                 o.clearInput();
@@ -401,20 +451,20 @@ pub const Overlay = struct {
             },
             .models => {
                 o.cancelJob();
-                o.mode = o.models_return;
+                if (o.signing_in) o.open = false else o.mode = o.models_return;
             },
         }
         o.status.clearRetainingCapacity();
     }
 
     fn browse(o: *Overlay, pressed: tui.Key) !void {
+        if (move(&o.selected, browse_rows.len, pressed)) return;
         switch (pressed.code) {
-            .up, .down, .tab => o.selected = 1 - o.selected,
-            .home => o.selected = 0,
-            .end => o.selected = 1,
+            .tab => o.selected = (o.selected + 1) % browse_rows.len,
             .enter => try o.activate(),
             .character => if (!pressed.ctrl and !pressed.alt) switch (pressed.char) {
-                'j', 'k' => o.selected = 1 - o.selected,
+                'j' => o.selected = (o.selected + 1) % browse_rows.len,
+                'k' => o.selected = (o.selected + browse_rows.len - 1) % browse_rows.len,
                 'q' => o.open = false,
                 ' ' => try o.activate(),
                 else => {},
@@ -424,7 +474,44 @@ pub const Overlay = struct {
     }
 
     fn activate(o: *Overlay) !void {
-        if (o.selected == 0) o.beginProviders() else try o.beginCurrentModels();
+        switch (o.selected) {
+            0 => o.beginProviders(),
+            1 => try o.beginCurrentModels(),
+            2 => try o.nextMode(),
+            else => try o.toggleStats(),
+        }
+    }
+
+    /// Steps through what the selected provider can run with this model.
+    fn nextMode(o: *Overlay) !void {
+        const def = o.currentProvider();
+        if (def == null and o.saved.base_url == null) return o.setStatus(true, "Sign in to a provider first");
+        const id = if (def) |d| d.id else "custom";
+        const anthropic = (if (def) |d| d.protocol else o.saved.protocol orelse .chat) == .anthropic;
+        const model = o.currentModel() orelse "";
+        const offers = modes.offered(id, anthropic);
+        if (offers.len == 0) return o.setStatus(false, "This provider has no inference modes");
+        const now = o.saved.mode orelse .none;
+        var at: usize = for (offers, 1..) |e, i| {
+            if (e.mode == now) break i;
+        } else 0;
+        const next: modes.Mode = while (true) {
+            at = (at + 1) % (offers.len + 1);
+            if (at == 0) break .none;
+            if (try modes.fits(o.saved.arena, id, anthropic, model, offers[at - 1].mode)) break offers[at - 1].mode;
+        };
+        _ = o.saved.setText(.mode, @tagName(next)) catch return o.setStatus(true, o.saved.message);
+        o.status.clearRetainingCapacity();
+        o.status_bad = false;
+        try o.status.print(o.gpa, "Mode {t} from the next start · /mode {t} for this session", .{ next, next });
+    }
+
+    fn toggleStats(o: *Overlay) !void {
+        const next = if (o.saved.statsEnabled()) "off" else "on";
+        _ = o.saved.setText(.stats, next) catch return o.setStatus(true, o.saved.message);
+        o.status.clearRetainingCapacity();
+        o.status_bad = false;
+        try o.status.print(o.gpa, "Token stats {s}", .{next});
     }
 
     fn pickingProvider(o: *Overlay, pressed: tui.Key) !void {
@@ -486,7 +573,10 @@ pub const Overlay = struct {
         const def = o.target_provider;
         o.saved.selectModel(if (def) |d| d.id else null, o.target_base, model) catch
             return o.setStatus(true, o.saved.message);
+        o.changed = true;
         o.mode = .browse;
+        o.signing_in = false;
+        if (o.signed_out) o.open = false;
         o.selected = 1;
         o.status_bad = false;
         o.status.clearRetainingCapacity();
@@ -570,8 +660,8 @@ pub const Overlay = struct {
 
     fn draw(o: *Overlay, canvas: *tui.Canvas, size: tui.Size) !tui.Position {
         const wanted_height: usize = switch (o.mode) {
-            .browse => 10,
-            .key => 11,
+            .browse => 12,
+            .key => if (size.cols >= logo_min_cols + 6) 18 else 11,
             else => 18,
         };
         const height = @min(size.rows, wanted_height);
@@ -594,7 +684,7 @@ pub const Overlay = struct {
             var buf: [256]u8 = undefined;
             const text: []const u8 = switch (o.mode) {
                 .browse => "Provider logins and model selection · this session keeps running",
-                .providers => "Choose a provider · Enter signs in when needed",
+                .providers => if (o.signing_in) "Choose a provider to sign in to" else "Choose a provider · Enter signs in when needed",
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
                 .models => if (o.target_provider) |def|
                     std.fmt.bufPrint(&buf, "Models from {s} · fetched from its catalog", .{def.name}) catch "Models"
@@ -625,7 +715,7 @@ pub const Overlay = struct {
         }
         _ = try tui.drawPreview(content.sub(0, y, content.cols, 1), switch (o.mode) {
             .browse => "↑↓ move · Enter open · Esc close",
-            .providers => "↑↓ move · Enter choose or sign in · L sign in again · Esc back",
+            .providers => if (o.signing_in) "↑↓ move · Enter sign in · Esc back" else "↑↓ move · Enter choose or sign in · L sign in again · Esc back",
             .key => "Enter sign in · Esc back",
             .login => if (o.awaiting_code) "Enter continue · Esc cancel" else "Waiting for sign-in · Esc cancels it",
             .models => if (o.job != null) "Fetching the catalog · Esc cancels it" else "↑↓ move · type to filter · Enter choose · Esc back",
@@ -635,16 +725,16 @@ pub const Overlay = struct {
 
     fn drawBrowse(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
         var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
-        const step: usize = if (body.rows >= 3) 2 else 1;
-        for (0..@min(2, body.rows)) |i| {
-            const row = i * step;
-            if (row >= body.rows) break;
+        const step: usize = if (body.rows >= browse_rows.len * 2 - 1) 2 else 1;
+        const first = firstRow(o.selected, browse_rows.len, body.rows);
+        for (first..@min(browse_rows.len, first + body.rows)) |i| {
+            const row = (i - first) * step;
             const selected = i == o.selected;
             if (selected) {
                 _ = try body.text(0, row, "›", accent);
                 cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
             }
-            _ = try body.text(2, row, if (i == 0) "Provider login" else "Model", if (selected) accent else .{});
+            _ = try body.text(2, row, browse_rows[i], if (selected) accent else .{});
             if (body.cols <= 18) continue;
             const detail_x: usize = 47;
             const value_room = if (body.cols > detail_x + 8) detail_x - 19 else body.cols - 18;
@@ -661,6 +751,12 @@ pub const Overlay = struct {
                 } else {
                     _ = try tui.drawPreview(body.sub(18, row, value_room, 1), "Not signed in", dim);
                 }
+            } else if (i == 2) {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.mode orelse .none), .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "cost and speed · Enter for next", dim);
+            } else if (i == 3) {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.statsEnabled()) "On" else "Off", .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "↑ in ↓ out · tok/s", dim);
             } else {
                 const model = o.currentModel();
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), model orelse "Choose a model", if (model == null) dim else .{});
@@ -670,7 +766,17 @@ pub const Overlay = struct {
         return cursor;
     }
 
-    fn drawProviders(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+    /// Puts the logo at the right edge and returns what is left of `body`,
+    /// or all of it when there is no room.
+    fn drawLogo(o: *Overlay, body: tui.View, def: *const auth.Definition) !tui.View {
+        if (body.cols < logo_min_cols or body.rows < logos.rows) return body;
+        if (o.logo == null) o.logo = .{ .image = tui.Svg.init(o.gpa) };
+        try o.logo.?.draw(body.sub(body.cols - logos.cols, 0, logos.cols, logos.rows), def);
+        return body.sub(0, 0, body.cols - logos.cols - 2, body.rows);
+    }
+
+    fn drawProviders(o: *Overlay, full: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        const body = try o.drawLogo(full, &auth.catalog[o.provider]);
         const first = firstRow(o.provider, auth.catalog.len, body.rows);
         var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
         const current = o.currentProvider();
@@ -683,11 +789,15 @@ pub const Overlay = struct {
                 cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
             }
             if (current == def) _ = try body.text(1, row, "●", good);
-            _ = try body.text(3, row, def.id, if (selected) accent else .{});
-            const status_x = body.cols -| 11;
-            if (body.cols > 32)
-                _ = try tui.drawPreview(body.sub(18, row, status_x -| 19, 1), def.name, dim);
-            if (body.cols > 24) _ = try body.text(status_x, row, o.providerStatus(def), dim);
+            const has_status = body.cols > 24;
+            const status_x = if (has_status) body.cols - 11 else body.cols;
+            // The id is what `/login ID` takes, shown where it fits whole.
+            const id_x = 29;
+            const has_id = has_status and status_x >= id_x + 13;
+            const name_end = if (has_id) id_x else status_x;
+            _ = try tui.drawPreview(body.sub(3, row, name_end -| 4, 1), def.name, if (selected) accent else .{});
+            if (has_id) _ = try body.text(id_x, row, def.id, dim);
+            if (has_status) _ = try body.text(status_x, row, o.providerStatus(def), dim);
         }
         return cursor;
     }
@@ -735,15 +845,19 @@ pub const Overlay = struct {
         return cursor;
     }
 
-    fn drawKey(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+    fn drawKey(o: *Overlay, full: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        const body = try o.drawLogo(full, o.login_provider.?);
         const used = try tui.drawText(body, "Paste or type the API key. It stays hidden here and goes only to the credential file.", .{ .style = dim });
         const row = @min(body.rows -| 1, used + 1);
         return o.drawSecret(body, row, panel_x, body_y);
     }
 
-    fn drawLogin(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+    fn drawLogin(o: *Overlay, full: tui.View, panel_x: usize, body_y: usize) !tui.Position {
         const output = if (o.job) |job| std.mem.trim(u8, job.output.items, " \t\r\n") else "";
-        const reserve: usize = if (o.awaiting_code and body.rows >= 4) 2 else 0;
+        const reserve: usize = if (o.awaiting_code and full.rows >= 4) 2 else 0;
+        // A long sign-in URL needs the space more than the logo does.
+        const needed = tui.measureSpans(full.cols -| (logos.cols + 2), &.{.{ .text = output }}, .{});
+        const body = if (needed <= full.rows - reserve) try o.drawLogo(full, o.login_provider.?) else full;
         _ = try tui.drawText(body.sub(0, 0, body.cols, body.rows - reserve), if (output.len > 0) output else "Signing in…", .{});
         if (reserve == 0) return .{ .row = 1 + body_y, .col = panel_x + 3 };
         return o.drawSecret(body, body.rows - 1, panel_x, body_y);
@@ -784,13 +898,15 @@ fn firstRow(selected: usize, total: usize, rows: usize) usize {
     return @min(selected -| (rows - 1), total -| rows);
 }
 
-/// The single-line `/settings` (or `./settings`) command. Pasting a
-/// block that mentions it stays a prompt.
-fn isSettings(text: []const u8) bool {
+/// The single-line `/settings` or `/login` command (or its `./` form).
+/// Pasting a block that mentions one stays a prompt.
+fn panelCommand(text: []const u8) ?enum { settings, login } {
     const trimmed = std.mem.trim(u8, text, " \t\n");
-    if (std.mem.findScalar(u8, trimmed, '\n') != null) return false;
+    if (std.mem.findScalar(u8, trimmed, '\n') != null) return null;
     const name = trimmed[0 .. std.mem.findAny(u8, trimmed, " \t") orelse trimmed.len];
-    return eql(name, "/settings") or eql(name, "./settings");
+    if (eql(name, "/settings") or eql(name, "./settings")) return .settings;
+    if (eql(name, "/login") or eql(name, "./login")) return .login;
+    return null;
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -813,9 +929,9 @@ test "Settings only logs in and chooses catalog models" {
     var overlay: Overlay = .{ .gpa = std.testing.allocator, .saved = &saved };
     defer overlay.deinit();
 
-    try std.testing.expect(isSettings("/settings"));
-    try std.testing.expect(isSettings(" ./settings "));
-    try std.testing.expect(!isSettings("/settings\nplease"));
+    try std.testing.expect(panelCommand("/settings") == .settings);
+    try std.testing.expect(panelCommand(" ./settings ") == .settings);
+    try std.testing.expect(panelCommand("/settings\nplease") == null);
     try overlay.openText("/settings");
     var canvas = tui.Canvas.init(std.testing.allocator);
     defer canvas.deinit();
@@ -834,6 +950,20 @@ test "Settings only logs in and chooses catalog models" {
             return .{ .key = .{ .code = code } };
         }
     }.press;
+    // Token stats toggle in place and wrap back round to the first row.
+    try overlay.handle(key(.up));
+    try overlay.handle(key(.enter));
+    try std.testing.expect(overlay.mode == .browse and !saved.statsEnabled());
+    try overlay.handle(key(.enter));
+    try std.testing.expect(saved.statsEnabled() and saved.trace == false);
+    // The mode row steps through what this endpoint accepts.
+    try overlay.handle(key(.up));
+    try overlay.handle(key(.enter));
+    try std.testing.expectEqual(modes.Mode.standard, saved.mode.?);
+    for (0..3) |_| try overlay.handle(key(.enter));
+    try std.testing.expectEqual(modes.Mode.none, saved.mode.?);
+    try overlay.handle(key(.down));
+    try overlay.handle(key(.down));
     // An unsigned API-key provider asks for a hidden key, not a model.
     try overlay.handle(key(.enter));
     for (auth.catalog, 0..) |def, i| if (eql(def.id, "groq")) {
@@ -847,6 +977,40 @@ test "Settings only logs in and chooses catalog models" {
     try canvas.write(&out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "secret-key") == null);
     try overlay.handle(key(.escape));
+    try overlay.handle(key(.escape));
+
+    // /login lands on the provider list, or on a named provider's sign-in.
+    try std.testing.expect(panelCommand(" ./login groq ") == .login);
+    try std.testing.expect(panelCommand("/login\nplease") == null);
+    try std.testing.expect(panelCommand("/logins") == null);
+    try overlay.openText("/login");
+    try std.testing.expect(overlay.open and overlay.mode == .providers and !overlay.status_bad);
+    _ = try overlay.draw(&canvas, .{ .cols = 80, .rows = 24 });
+    out.clearRetainingCapacity();
+    try canvas.write(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "█") != null);
+    // A 60-column split still has room for the logo beside the names.
+    _ = try overlay.draw(&canvas, .{ .cols = 60, .rows = 24 });
+    out.clearRetainingCapacity();
+    try canvas.write(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "█") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), auth.catalog[overlay.provider].name) != null);
+    _ = try overlay.draw(&canvas, .{ .cols = 50, .rows = 24 });
+    out.clearRetainingCapacity();
+    try canvas.write(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "█") == null);
+    try overlay.openText("/login groq");
+    try std.testing.expect(overlay.mode == .key);
+    try std.testing.expectEqualStrings("groq", overlay.login_provider.?.id);
+    try overlay.handle(key(.escape));
+    try std.testing.expect(overlay.mode == .providers);
+    try std.testing.expectEqualStrings("groq", auth.catalog[overlay.provider].id);
+    // Neither a typo nor a key typed after the provider is echoed or used.
+    for ([_][]const u8{ "/login sk-secret", "/login groq sk-secret" }) |text| {
+        try overlay.openText(text);
+        try std.testing.expect(overlay.mode == .providers and overlay.status_bad);
+        try std.testing.expect(std.mem.find(u8, overlay.status.items, "sk-secret") == null);
+    }
     try overlay.handle(key(.escape));
 
     // Catalog text drives the picker: duplicates collapse, the current

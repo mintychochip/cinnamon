@@ -1,0 +1,116 @@
+//! `/reload`: replace the running process with the binary now on disk and
+//! carry the conversation across. Same pid and terminal, new code.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const auth = @import("auth.zig");
+
+/// What a binary prints when it can take over a session. Bump the number
+/// whenever `State` or the serialized history changes meaning, so an older
+/// or newer build is refused while the conversation is still safe.
+pub const handshake = "mcode-reload 2\n";
+
+/// Travels in an anonymous file: conversations are private and can be far
+/// larger than argv allows. Credentials aren't here; the new process
+/// resolves them itself.
+pub const State = struct {
+    /// The exact provider and model the history belongs to, which saved
+    /// settings may have moved on from. Null when nothing was connected.
+    pinned: ?auth.Auth.Choice = null,
+    history: []const u8 = "",
+    next_id: usize = 0,
+    /// Prompts for Up, oldest first.
+    inputs: []const []const u8 = &.{},
+    unsent: ?[]const u8 = null,
+    /// Raw terminal bytes typed after `/reload`.
+    typed: []const u8 = "",
+};
+
+pub fn pin(config: *const auth.Config) auth.Auth.Choice {
+    return .{
+        .provider = if (std.mem.eql(u8, config.id, "custom")) null else config.id,
+        .model = config.chosenModel(),
+        .base_url = config.base_url,
+        .protocol = config.protocol,
+        .mode = config.mode,
+    };
+}
+
+/// Where this binary was installed. Linux marks the path once a rebuild
+/// has replaced the file, and the replacement is what a reload wants.
+pub fn installedPath(arena: Allocator, io: Io) ![]const u8 {
+    const path = try std.process.executablePathAlloc(io, arena);
+    const mark = " (deleted)";
+    return if (std.mem.endsWith(u8, path, mark)) path[0 .. path.len - mark.len] else path;
+}
+
+/// Null when the binary at `exe` can take over, otherwise why it can't.
+pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ exe, "--mcode-reload", "check" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try std.fmt.allocPrint(arena, "{s} doesn't start ({t})", .{ exe, err }),
+    };
+    if (result.term.success() and std.mem.eql(u8, result.stdout, handshake)) return null;
+    const why = std.mem.trim(u8, result.stderr, " \r\n");
+    return try std.fmt.allocPrint(arena, "{s} can't take over this session{s}{s}", .{ exe, if (why.len > 0) ": " else "", why });
+}
+
+/// The descriptor deliberately survives exec.
+pub fn store(arena: Allocator, io: Io, state: State) !i32 {
+    const fd = try std.posix.memfd_create("mcode-reload", 0);
+    errdefer _ = linux.close(fd);
+    const text = try std.json.Stringify.valueAlloc(arena, state, .{});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fdPath(arena, fd), .data = text });
+    return fd;
+}
+
+pub fn load(arena: Allocator, io: Io, fd: i32) !State {
+    const text = try Io.Dir.cwd().readFileAlloc(io, try fdPath(arena, fd), arena, .limited(1 << 30));
+    // Tools and subagents mustn't inherit the conversation.
+    _ = linux.close(fd);
+    return std.json.parseFromSliceLeaky(State, arena, text, .{});
+}
+
+fn fdPath(arena: Allocator, fd: i32) ![]const u8 {
+    return std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{fd});
+}
+
+/// Only returns if exec failed.
+pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Auth.Choice) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ exe, "--mcode-reload", try std.fmt.allocPrint(arena, "{d}", .{fd}) });
+    if (launch.provider) |v| try argv.appendSlice(arena, &.{ "--provider", v });
+    if (launch.model) |v| try argv.appendSlice(arena, &.{ "--model", v });
+    if (launch.base_url) |v| try argv.appendSlice(arena, &.{ "--base-url", v });
+    if (launch.protocol) |v| try argv.appendSlice(arena, &.{ "--protocol", @tagName(v) });
+    if (launch.mode) |v| try argv.appendSlice(arena, &.{ "--mode", @tagName(v) });
+    return std.process.replace(io, .{ .argv = argv.items });
+}
+
+test "reload state survives the trip, whatever bytes it holds" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fd = try store(arena, testing.io, .{
+        .pinned = .{ .model = "m", .base_url = "http://x", .protocol = .anthropic },
+        .history = ",{\"role\":\"user\"}",
+        .next_id = 7,
+        .inputs = &.{ "one\ntwo", "bad \xff byte" },
+        .typed = "\x1b[A\r",
+    });
+    const state = try load(arena, testing.io, fd);
+    try testing.expectEqual(auth.Protocol.anthropic, state.pinned.?.protocol.?);
+    try testing.expectEqualStrings(",{\"role\":\"user\"}", state.history);
+    try testing.expectEqual(@as(usize, 7), state.next_id);
+    try testing.expectEqualStrings("bad \xff byte", state.inputs[1]);
+    try testing.expectEqual(@as(?[]const u8, null), state.unsent);
+    try testing.expectEqualStrings("\x1b[A\r", state.typed);
+}

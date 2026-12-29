@@ -1,7 +1,10 @@
 const std = @import("std");
+const writeCompact = @import("usage.zig").writeCompact;
 const json = @import("json.zig");
 const linux = std.os.linux;
 const tui = @import("tui");
+const ask = @import("ask.zig");
+const change = @import("change.zig");
 const Writer = std.Io.Writer;
 
 pub const Event = union(enum) {
@@ -30,17 +33,79 @@ pub const Output = struct {
     /// The prompt editor, when a turn should keep its composer under the
     /// live rows. Interactive sets it; headless modes never see one.
     composer: ?*tui.Editor = null,
+    /// Questions a running script asked with `m.ask`, one on screen at a
+    /// time. Only an interactive parent ever fills this.
+    questions: ask.Queue = .{},
+    /// Asked while a subagent's context use is on screen. Must not block.
+    window: ?WindowSource = null,
     /// HTTP status of a provider error when known; emitted on JSON error events.
     provider_status: ?u16 = null,
+    /// When true in `.json` mode (`--serve`), buffers text/usage and emits a
+    /// single `{"type":"turn",...}` JSONL line on `.done` (one flush per turn).
+    buffer_json: bool = false,
+    buffered_model: []const u8 = "",
+    buffered_input: ?u64 = null,
+    buffered_output: ?u64 = null,
+    buffered_total: ?u64 = null,
     /// Lazily allocated transcript state; headless modes never touch it.
     tty: Tty = .{},
+    /// How transcript blocks get their backgrounds.
+    shading: Shading = .none,
 
+    pub const Shading = enum {
+        none,
+        indexed,
+        rgb,
+
+        pub fn detect(no_color: ?[]const u8, colorterm: ?[]const u8) Shading {
+            if (no_color) |v| if (v.len > 0) return .none;
+            const depth = colorterm orelse return .indexed;
+            return if (std.mem.eql(u8, depth, "truecolor") or std.mem.eql(u8, depth, "24bit")) .rgb else .indexed;
+        }
+    };
     pub const Mode = enum { text, json, tty, agent };
+    pub const WindowSource = struct { ctx: *anyopaque, get: *const fn (*anyopaque) ?u64 };
 
     pub fn emit(o: *Output, event: Event) Writer.Error!void {
         switch (o.mode) {
             .text => try o.emitText(event),
-            .json => try emitJson(o.out, event, o.provider_status),
+            .json => {
+                if (o.buffer_json) {
+                    switch (event) {
+                        .text => |t| {
+                            o.answer.appendSlice(o.allocator, t) catch return error.WriteFailed;
+                            return;
+                        },
+                        .reasoning => return,
+                        .usage => |u| {
+                            o.buffered_model = u.model;
+                            o.buffered_input = u.input;
+                            o.buffered_output = u.output;
+                            o.buffered_total = u.total;
+                            return;
+                        },
+                        .done => {
+                            try emitBufferedTurn(o);
+                            o.answer.clearRetainingCapacity();
+                            o.buffered_model = "";
+                            o.buffered_input = null;
+                            o.buffered_output = null;
+                            o.buffered_total = null;
+                            try o.out.flush();
+                            return;
+                        },
+                        .@"error" => {
+                            o.answer.clearRetainingCapacity();
+                            o.buffered_model = "";
+                            o.buffered_input = null;
+                            o.buffered_output = null;
+                            o.buffered_total = null;
+                            try emitJson(o.out, event, o.provider_status);
+                        },
+                        else => try emitJson(o.out, event, o.provider_status),
+                    }
+                } else try emitJson(o.out, event, o.provider_status);
+            },
             .tty => try o.emitTty(event),
             .agent => try o.emitAgent(event),
         }
@@ -66,6 +131,7 @@ pub const Output = struct {
 
     pub fn deinit(o: *Output) void {
         o.answer.deinit(o.allocator);
+        o.questions.deinit();
         o.tty.deinit(o.allocator);
     }
 
@@ -167,18 +233,45 @@ pub const Output = struct {
     // One write smaller than PIPE_BUF keeps parallel reports atomic. The
     // script owns fd 3; neither the answer nor its stderr carries progress.
     fn forward(comptime fmt: []const u8, args: anytype) void {
-        var buf: [1024]u8 = undefined;
+        var buf: [4096]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt, args) catch return;
         _ = linux.write(3, line.ptr, line.len);
     }
 
+    /// A subagent's context size after a reply, for its progress row.
+    pub fn contextUsed(o: *Output, tokens: u64) void {
+        if (o.mode == .agent) forward("context\t{d}\t{d}\n", .{ linux.getpid(), tokens });
+    }
+
     pub fn childProgress(ctx: *anyopaque, line: []const u8) Writer.Error!void {
         const o: *Output = @ptrCast(@alignCast(ctx));
-        if (o.mode == .agent) return forward("{s}\n", .{line});
+        if (o.mode == .agent) {
+            // A subagent has no user: its task list and its questions both
+            // stop here rather than reaching the parent's terminal.
+            if (std.mem.startsWith(u8, line, "todo\t") or std.mem.startsWith(u8, line, "ask\t")) return;
+            return forward("{s}\n", .{line});
+        }
         var fields = std.mem.splitScalar(u8, line, '\t');
         const kind = fields.first();
         const id = fields.next() orelse return;
         _ = std.fmt.parseInt(u32, id, 10) catch return;
+        if (std.meta.stringToEnum(change.Kind, kind) != null) return o.fileChange(line);
+        if (std.mem.eql(u8, "ask", kind)) {
+            if (o.mode != .tty or o.composer == null or o.findActivity(.agent, id) != null) return;
+            if (!o.questions.enqueue(o.allocator, fields.rest())) return;
+            try o.prepare();
+            try o.showLive();
+            try o.out.flush();
+            return;
+        }
+        if (std.mem.eql(u8, "todo", kind)) {
+            if (o.mode != .tty or o.findActivity(.agent, id) != null) return;
+            const action = fields.next() orelse return;
+            if (!o.applyTodo(action, fields.rest())) return;
+            try o.prepare();
+            try o.showLive();
+            return;
+        }
         if (std.mem.eql(u8, "start", kind)) {
             const depth = std.fmt.parseInt(u8, fields.next() orelse return, 10) catch return;
             // Scripts can write to this pipe too. Bound live state as well
@@ -189,6 +282,11 @@ pub const Output = struct {
         const entry = o.findActivity(.agent, id) orelse return;
         if (std.mem.eql(u8, "tool", kind)) {
             try o.setBuffer(&entry.step, fields.rest());
+            try o.prepare();
+            try o.renderActivities();
+            try o.showLive();
+        } else if (std.mem.eql(u8, "context", kind)) {
+            entry.context = std.fmt.parseInt(u64, fields.rest(), 10) catch return;
             try o.prepare();
             try o.renderActivities();
             try o.showLive();
@@ -238,7 +336,7 @@ pub const Output = struct {
                     if (o.markdownOf().mermaidBlock(contentCols(cols), t.diagram) catch return error.WriteFailed) |block| {
                         var placed = block;
                         placed.blank_before = o.tty.last == .text;
-                        try o.commitBlock(cols, placed);
+                        try o.commitBlock(cols, placed, t.diagram);
                     }
                 }
                 o.endTextBlock();
@@ -259,8 +357,8 @@ pub const Output = struct {
                 try o.renderActivities();
             },
             .agent_end => |t| try o.agentEnd(t.id, t.depth, t.ok, t.elapsed_ms, t.label),
-            .notice => |m| try o.message(m, .{ .glyph = "!", .style = .{ .fg = .yellow, .bold = true } }),
-            .@"error" => |m| try o.message(m, .{ .glyph = "✗", .style = .{ .fg = .red, .bold = true } }),
+            .notice => |m| try o.message(m, .{ .glyph = "!", .style = .{ .fg = .yellow, .bold = true } }, .notice),
+            .@"error" => |m| try o.message(m, .{ .glyph = "✗", .style = .{ .fg = .red, .bold = true } }, .failed),
             .done => unreachable,
         }
         try o.showLive();
@@ -278,6 +376,81 @@ pub const Output = struct {
         try o.out.flush();
     }
 
+    /// A `!` command the user typed: a live row while it runs, outside any
+    /// turn, so the task panel and turn clock stay out of it.
+    pub fn beginCommand(o: *Output, command: []const u8) Writer.Error!void {
+        o.tty.composer_shown = o.composer != null;
+        const first = command[0 .. std.mem.findScalar(u8, command, '\n') orelse command.len];
+        try o.emit(.{ .tool_start = .{ .id = "", .name = "bash", .arguments = "", .display = first, .diagram = "" } });
+    }
+
+    /// Unlike a tool's, this output is what the user asked to see, so all
+    /// of it reaches scrollback. One frame per line keeps the canvas small.
+    pub fn endCommand(o: *Output, output: []const u8) Writer.Error!void {
+        try o.prepare();
+        o.tty.active = 0;
+        const cols = o.transcriptCols();
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, output, "\r\n"), '\n');
+        while (lines.next()) |line| {
+            try o.record(.{ .message = .{ .text = line, .icon = null, .top = 0, .class = .shell } });
+            try o.drawMessage(cols, line, null, 0, .shell);
+            try o.commitFrame();
+        }
+        o.tty.last = .activity;
+        try o.finishTurn();
+        try o.out.flush();
+    }
+
+    pub fn toggleTodo(o: *Output) bool {
+        o.tty.todo.visible = !o.tty.todo.visible;
+        return o.tty.todo.visible;
+    }
+
+    pub fn clearTodo(o: *Output) void {
+        o.tty.todo.clear();
+    }
+
+    pub fn todoCount(o: *const Output) usize {
+        return o.tty.todo.count;
+    }
+
+    fn applyTodo(o: *Output, action: []const u8, rest: []const u8) bool {
+        const list = &o.tty.todo;
+        if (std.mem.eql(u8, "set", action)) {
+            var next: [max_todos]TodoItem = undefined;
+            var count: usize = 0;
+            var items = std.mem.splitScalar(u8, rest, '\t');
+            while (items.next()) |raw| {
+                if (count >= max_todos) break;
+                const len = sanitizeTodoLabel(&next[count].buf, raw);
+                if (len == 0) continue;
+                next[count].len = len;
+                count += 1;
+            }
+            if (count == 0) return false;
+            list.items = next;
+            list.count = count;
+            list.current = 0;
+            list.done = false;
+            return true;
+        }
+        if (std.mem.eql(u8, "at", action)) {
+            if (list.count == 0) return false;
+            const n = std.fmt.parseInt(usize, rest, 10) catch return false;
+            if (n < 1 or n > list.count) return false;
+            list.current = n - 1;
+            list.done = false;
+            return true;
+        }
+        if (std.mem.eql(u8, "done", action)) {
+            if (list.count == 0 or rest.len != 0) return false;
+            list.done = true;
+            list.current = list.count - 1;
+            return true;
+        }
+        return false;
+    }
+
     /// Also ends interrupted and failed interactive turns, which never emit
     /// `done`. A successful turn has already reset the state, so calling
     /// this again only picks up typeahead that arrived since, and an empty
@@ -288,6 +461,7 @@ pub const Output = struct {
         // A submission arriving after the last model boundary belongs
         // to readLine, not to the turn that just ended.
         if (o.composer) |ed| ed.accept = null;
+        const was_active = o.tty.started != null;
         o.tty.phase = null;
         o.tty.request = null;
         o.tty.started = null;
@@ -296,6 +470,7 @@ pub const Output = struct {
         o.dropLive();
         o.tty.active = 0;
         o.tty.activity_blank = false;
+        if (was_active) try o.commitTodo();
         if (o.tty.last != .none) {
             // The blank the region was lending the composer becomes
             // scrollback's, in the same flush that puts the composer back
@@ -304,11 +479,31 @@ pub const Output = struct {
             try o.regionOf().erase(o.out);
             try o.out.writeByte('\n');
             o.regionOf().advance(1);
+            try o.record(.blank);
             o.tty.presented = null;
         }
         o.tty.last = .none;
         o.endTextBlock();
         try o.showLive();
+    }
+
+    fn commitTodo(o: *Output) Writer.Error!void {
+        const list = &o.tty.todo;
+        if (list.count == 0) return;
+        if (list.visible) {
+            const top: usize = @intFromBool(o.tty.last != .none);
+            try o.record(.{ .todo = .{ .list = list, .top = top } });
+            try o.drawTodo(o.transcriptCols(), list, top);
+            try o.commitFrame();
+            o.tty.last = .activity;
+        }
+        if (list.done) list.clear();
+    }
+
+    fn drawTodo(o: *Output, cols: usize, list: *const TodoList, top: usize) Writer.Error!void {
+        const rows = if (list.done) 1 else 1 + list.count;
+        const view = try o.beginFrame(cols, top + rows);
+        try drawTodoPanel(view.sub(0, top, cols, rows), list, rows);
     }
 
     pub fn beginRequest(o: *Output) Writer.Error!void {
@@ -320,19 +515,77 @@ pub const Output = struct {
         try o.showLive();
     }
 
+    /// Show a wait before a refused request is resent. Subagents report on
+    /// their progress row: their stderr would end up in the parent's context.
+    pub fn beginRetry(o: *Output, status_code: u16, until: i64, delay_ms: u64, attempt: u8, limit: u8) Writer.Error!void {
+        const reason = if (status_code == 429) "Rate limited" else "Provider overloaded";
+        const seconds = (delay_ms + 999) / 1000;
+        switch (o.mode) {
+            .tty => {
+                o.tty.now = tui.session.milliseconds();
+                o.tty.retry = .{ .reason = reason, .until = until };
+                o.tty.phase = .retrying;
+                try o.showLive();
+                try o.out.flush();
+            },
+            .agent => forward("tool\t{d}\t{s}, retrying in {d}s\n", .{ linux.getpid(), reason, seconds }),
+            .text, .json => o.warn("{s} (HTTP {d}), retrying in {d}s ({d}/{d})", .{ reason, status_code, seconds, attempt, limit }),
+        }
+    }
+
+    pub fn endRetry(o: *Output) void {
+        if (o.mode == .agent) forward("tool\t{d}\t\n", .{linux.getpid()});
+    }
+
     /// Usage is cumulative, not a token per SSE event. Freeze the sample
     /// at receipt so a following shell wait doesn't depress the rate.
     pub fn modelProgress(o: *Output, preparing: bool, tokens: ?u64) Writer.Error!void {
         const request = &o.tty.request.?;
-        const changed = tokens != null and tokens.? != request.tokens;
+        const changed = tokens != null and tokens.? != request.stats.output;
         if (!changed and (!preparing or o.tty.phase == .preparing)) return;
         try o.prepare();
         if (preparing) o.tty.phase = .preparing;
         if (changed) {
-            request.tokens = tokens.?;
-            request.elapsed = o.tty.now - request.start;
+            request.stats.output = tokens.?;
+            request.stats.elapsed = o.tty.now - request.start;
         }
         try o.showLive();
+    }
+
+    /// Whether an interactive session is showing token stats. Headless
+    /// modes have no composer, so they never ask a provider for usage
+    /// on its account.
+    pub fn showsStats(o: *const Output) bool {
+        return o.composer != null and o.tty.stats;
+    }
+
+    /// Interactive only: turns the stats by the composer on or off.
+    pub fn setStats(o: *Output, on: bool) void {
+        std.debug.assert(o.mode == .tty);
+        o.tty.stats = on;
+        o.refreshNote();
+    }
+
+    pub fn clearStats(o: *Output) void {
+        o.tty.last_response = .{};
+        o.refreshNote();
+    }
+
+    /// The response is complete, so its input count is final too. The
+    /// numbers stay in the prompt's footer until the next response.
+    pub fn modelDone(o: *Output, input: ?u64) void {
+        const request = &o.tty.request.?;
+        request.stats.input = input;
+        o.tty.last_response = request.stats;
+        o.refreshNote();
+    }
+
+    fn refreshNote(o: *Output) void {
+        const ed = o.composer orelse return;
+        const chrome = if (ed.chrome) |*c| c else return;
+        var w = Writer.fixed(&o.tty.note_buf);
+        if (o.tty.stats) o.tty.last_response.write(&w, true) catch unreachable;
+        chrome.footer_note = w.buffered();
     }
 
     /// Reserve the last poll slot for the composer. A local command or
@@ -340,7 +593,7 @@ pub const Output = struct {
     pub fn poll(o: *Output, fds: []std.posix.pollfd, timeout_ms: i32) !void {
         const ed = o.composer.?;
         const input = &fds[fds.len - 1];
-        input.* = .{ .fd = if (ed.queued == null) ed.input_fd else -1, .events = std.posix.POLL.IN, .revents = 0 };
+        input.* = .{ .fd = if (ed.queued == null or ed.modalActive()) ed.input_fd else -1, .events = std.posix.POLL.IN, .revents = 0 };
         // Bound the existing wait, never the tool deadline. Check the
         // clock even on readable fds: a noisy child may never time out.
         const next = o.tty.nextFrame();
@@ -361,11 +614,24 @@ pub const Output = struct {
         try o.prepare();
         const lines = ed.pending.items;
         if (lines.len == 0) return &.{};
-        for (lines) |line| try o.message(line, .{ .glyph = "›", .style = ed.prompt.style });
+        for (lines) |line| {
+            const shown = tui.withImageIcons(o.allocator, line) catch return error.WriteFailed;
+            defer o.allocator.free(shown);
+            try o.message(shown, .{ .glyph = "›", .style = ed.prompt.style }, .user);
+        }
         ed.pending.items.len = 0;
         try o.showLive();
         try o.out.flush();
         return lines;
+    }
+
+    /// Discard queued steering without sending it, matching the interrupted
+    /// turn contract when a turn stops early on a truncated tool call.
+    pub fn dropSteering(o: *Output) Writer.Error!void {
+        const ed = o.composer orelse return;
+        try o.prepare();
+        if (!(ed.dropPending() catch return error.WriteFailed)) return;
+        try o.emit(.{ .notice = "Queued guidance not sent. Press Up to recall it." });
     }
 
     /// The size this event works at, whatever typeahead is waiting, and a
@@ -390,16 +656,30 @@ pub const Output = struct {
         // the lenient policy above: past the measure it reflows nothing.
         const stale = if (region.anchor) |a| a.screen != @max(1, o.tty.screen.rows) else false;
         const dirty = if (o.composer) |ed| ed.screen_dirty else false;
-        if (!moved and !dirty and !stale) return;
-        if (o.composer) |ed| {
-            ed.clearScreenAt(o.tty.screen) catch return error.WriteFailed;
-        } else {
-            try region.erase(o.out);
-            try o.out.writeAll("\x1b[H\x1b[2J");
-            region.reset();
-            region.anchorAt(o.tty.screen.rows, o.tty.screen.rows);
+        if (moved or dirty or stale) {
+            if (o.composer) |ed| {
+                ed.resized(o.tty.screen) catch return error.WriteFailed;
+            } else {
+                try region.erase(o.out);
+                try o.out.writeAll("\x1b[H\x1b[2J");
+                region.reset();
+                region.anchorAt(o.tty.screen.rows, o.tty.screen.rows);
+            }
+            o.tty.presented = null;
+            // Rows composed for the old width would wrap under the region.
+            if (o.tty.live == .activity) {
+                try o.renderActivities();
+            } else if (o.tty.live == .text) try o.renderPartial();
         }
-        o.tty.presented = null;
+        // A hung-up terminal can't answer anything; its workers hear that
+        // now instead of waiting on a question nobody can see.
+        if (o.composer) |ed| if (ed.queued == .eof and o.questions.active())
+            o.questions.dropAll("the terminal closed before the question was answered");
+        while (o.questions.settled.items.len > 0) {
+            const note = o.questions.settled.orderedRemove(0);
+            defer o.allocator.free(note);
+            try o.message(note, .{ .glyph = "?", .style = .{ .fg = .cyan, .bold = true } }, .question);
+        }
     }
 
     fn endTextBlock(o: *Output) void {
@@ -440,6 +720,22 @@ pub const Output = struct {
         return o.canvasOf().begin(.{ .cols = cols, .rows = rows }) catch error.WriteFailed;
     }
 
+    pub fn shadeOf(o: *const Output, class: Class) ?tui.Shade {
+        return switch (o.shading) {
+            .none => null,
+            .indexed => .{ .bg = .{ .indexed = class.indexed() }, .fg = .{ .indexed = 253 } },
+            .rgb => .{ .bg = .{ .rgb = class.rgb() }, .fg = .{ .rgb = .{ 222, 222, 228 } } },
+        };
+    }
+
+    /// Shade the composed frame from row `top` down.
+    fn shade(o: *Output, top: usize, class: Class) void {
+        const colors = o.shadeOf(class) orelse return;
+        const c = o.canvasOf();
+        const all: tui.View = .{ .canvas = c, .x = 0, .y = 0, .cols = c.cols, .rows = c.rows };
+        all.sub(0, top, c.cols, c.rows).tint(colors);
+    }
+
     /// Forget the live rows without touching the terminal. Whatever ends
     /// the event settles the region, so a commit and the composer coming
     /// back under it land in one flush.
@@ -476,9 +772,11 @@ pub const Output = struct {
         const ed = if (o.tty.composer_shown) o.composer else null;
         var text_buf: [512]u8 = undefined;
         var metrics_buf: [80]u8 = undefined;
+        var queue_buf: [64]u8 = undefined;
         // Without a composer the activity rows already are the indicator.
         const work = if (ed != null or o.tty.phase != null) o.status(&text_buf, &metrics_buf, o.transcriptCols()) else null;
-        if (ed == null and o.tty.live_rows == 0 and work == null) {
+        const has_todo = o.tty.todo.count > 0 and o.tty.todo.visible and o.tty.started != null;
+        if (ed == null and o.tty.live_rows == 0 and work == null and !has_todo) {
             try region.erase(o.out);
             o.tty.presented = null;
             return;
@@ -495,7 +793,14 @@ pub const Output = struct {
             e.status = work;
             defer e.status = null;
             if (e.accept != null) if (e.chrome) |*c| {
-                c.footer_right = if (e.pending.items.len > 0 or e.queued != null) "Queued · Ctrl-C cancels" else "Enter steers · Ctrl-C cancels";
+                c.footer_right = if (e.queueing() != null)
+                    "Enter queues · Ctrl-C cancels"
+                else if (e.later.items.len > 0)
+                    std.fmt.bufPrint(&queue_buf, "{d} queued · Ctrl-C cancels", .{e.later.items.len}) catch unreachable
+                else if (e.pending.items.len > 0 or e.queued != null)
+                    "Queued · Ctrl-C cancels"
+                else
+                    "Enter steers · -> queues · Ctrl-C cancels";
             };
             var d = e.composeDraft(.{ .cols = o.tty.screen.cols, .rows = @max(1, height - @min(o.tty.live_rows, 1)) }) catch return error.WriteFailed;
             if (work != null and !d.status_shown) {
@@ -506,16 +811,49 @@ pub const Output = struct {
             break :draft d;
         } else null;
         const live_rows = o.tty.live_rows + fallback;
-        var room = height - if (draft) |d| d.rows else 0;
+        const room = height - if (draft) |d| d.rows else 0;
+        // The composer and one live row get space first; when tasks are shown,
+        // keep at least the compact 1-line summary before letting extra live
+        // rows consume the whole screen.
+        const live_floor: usize = @min(live_rows, @min(room, 1));
+        const todo_floor: usize = if (has_todo and room > live_floor) 1 else 0;
         // One blank before the composer once the turn has said anything,
-        // live or committed, unless it would hide a live row. The frame
-        // separates well enough when the screen gets that tight.
-        const blank: usize = @intFromBool(draft != null and (live_rows > 0 or o.tty.last != .none) and room > live_rows);
-        room -= blank;
-        const shown = @min(live_rows, room);
-        const pad = if (draft) |d| region.padding(shown + blank + d.rows) else 0;
+        // live or committed, unless it would hide a live row or the compact
+        // task line. The frame separates well enough when the screen gets tight.
+        const blank: usize = @intFromBool(draft != null and (live_rows > 0 or has_todo or o.tty.last != .none) and
+            (if (has_todo) room > live_floor + todo_floor else room > live_rows));
+        const avail = room - blank;
+        const shown = @min(live_rows, avail - todo_floor);
+        var left = avail - shown;
+        var todo_rows: usize = 0;
+        var todo_gap: usize = 0;
+        if (has_todo and left > 0) {
+            const full = 1 + o.tty.todo.count;
+            if (shown > 0 and (left >= full + 1 or left >= 3)) {
+                todo_gap = 1;
+                left -= 1;
+            }
+            todo_rows = @min(full, left);
+            left -= todo_rows;
+        }
+        const above = shown + todo_rows;
+        const pad = if (draft) |d|
+            (if (todo_rows > 0) height -| (above + blank + d.rows) else region.padding(above + blank + d.rows))
+        else
+            0;
+        const todo_sep: usize = if (todo_rows > 0) (if (pad > 0) pad else todo_gap) else 0;
 
         const w = region.begin();
+        // When tasks are visible, span the full screen height so Tasks stays
+        // pinned to screen row 0 while live rows and composer stay at the bottom.
+        if (todo_rows > 0) {
+            const cols = o.transcriptCols();
+            const view = try o.beginFrame(cols, todo_rows);
+            try drawTodoPanel(view, &o.tty.todo, todo_rows);
+            try o.canvasOf().write(w);
+            if (shown > 0 or draft != null) try w.writeByte('\n');
+            for (0..todo_sep) |_| try w.writeByte('\n');
+        }
         if (shown > 0) {
             const status_row: usize = @min(fallback, shown);
             if (shown > status_row) {
@@ -525,7 +863,7 @@ pub const Output = struct {
             if (status_row > 0) {
                 const cols = o.transcriptCols();
                 const view = try o.beginFrame(cols, 1);
-                const x = @min(2, cols -| 1);
+                const x: usize = @min(2, cols -| 1);
                 const s = work.?;
                 const reserved = if (s.metrics.len > 0) tui.textWidth(s.metrics) + 2 else 0;
                 const used = tui.drawPreview(view.sub(x, 0, cols -| x -| reserved, 1), s.text, .{ .fg = .cyan }) catch return error.WriteFailed;
@@ -533,13 +871,14 @@ pub const Output = struct {
                 try o.canvasOf().write(w);
             }
         }
-        // Separators in one place: blank and padding rows, plus the break
-        // after the live rows when a draft follows them.
-        if (draft != null) for (0..blank + pad + @intFromBool(shown > 0)) |_| try w.writeByte('\n');
+        // Preserve the original no-todo layout: blank and padding sit between
+        // live rows and the composer.
+        const post_pad: usize = if (todo_rows > 0) 0 else pad;
+        if (draft != null) for (0..blank + post_pad + @intFromBool(shown > 0)) |_| try w.writeByte('\n');
         const cursor: tui.Position = if (draft) |d| cursor: {
             ed.?.writeDraft(w) catch return error.WriteFailed;
-            break :cursor .{ .row = shown + blank + pad + d.cursor.row, .col = d.cursor.col };
-        } else .{ .row = shown - 1, .col = lastRowCols(w.buffered()) };
+            break :cursor .{ .row = todo_rows + todo_sep + shown + blank + post_pad + d.cursor.row, .col = d.cursor.col };
+        } else .{ .row = above - 1, .col = lastRowCols(w.buffered()) };
         region.present(o.out, cursor) catch return error.WriteFailed;
         o.tty.presented = .{ .cols = o.transcriptCols(), .rows = o.tty.screen.rows };
     }
@@ -605,7 +944,7 @@ pub const Output = struct {
         if (!ending) return;
         if (o.tty.markdown) |*md| {
             const cols = o.transcriptCols();
-            if (md.finish(contentCols(cols)) catch return error.WriteFailed) |block| try o.commitBlock(cols, block);
+            if (md.finish(contentCols(cols)) catch return error.WriteFailed) |block| try o.commitBlock(cols, block, "");
         }
     }
 
@@ -613,11 +952,12 @@ pub const Output = struct {
         const cols = o.transcriptCols();
         const block = o.markdownOf().push(contentCols(cols), line, false) catch return error.WriteFailed;
         if (block) |b| {
-            try o.commitBlock(cols, b);
+            try o.commitBlock(cols, b, o.markdownOf().source.items);
         } else if (o.tty.live == .text) o.dropLive();
     }
 
-    fn commitBlock(o: *Output, cols: usize, block: tui.markdown.Block) Writer.Error!void {
+    fn commitBlock(o: *Output, cols: usize, block: tui.markdown.Block, source: []const u8) Writer.Error!void {
+        try o.record(.{ .block = .{ .block = block, .source = source, .top = o.blockTop(block), .gutter = o.tty.gutter } });
         _ = try o.drawBlock(cols, block);
         try o.commitFrame();
         o.tty.last = .text;
@@ -629,9 +969,16 @@ pub const Output = struct {
     }
 
     fn drawBlock(o: *Output, cols: usize, block: tui.markdown.Block) Writer.Error!usize {
-        const top: usize = @intFromBool(block.blank_before or (o.tty.gutter and o.tty.last == .activity));
+        return o.drawBlockAt(cols, block, o.blockTop(block), o.tty.gutter);
+    }
+
+    fn blockTop(o: *const Output, block: tui.markdown.Block) usize {
+        return @intFromBool(block.blank_before or (o.tty.gutter and o.tty.last == .activity));
+    }
+
+    fn drawBlockAt(o: *Output, cols: usize, block: tui.markdown.Block, top: usize, gutter: bool) Writer.Error!usize {
         const view = try o.beginFrame(cols, top + block.rows);
-        if (o.tty.gutter and cols > 2) _ = view.text(0, top, "●", .{ .fg = .cyan, .bold = true }) catch return error.WriteFailed;
+        if (gutter and cols > 2) _ = view.text(0, top, "●", .{ .fg = .{ .indexed = 141 }, .bold = true }) catch return error.WriteFailed;
         const width = contentCols(cols);
         block.draw(view.sub(cols - width, top, width, block.rows)) catch return error.WriteFailed;
         return view.rows;
@@ -639,27 +986,39 @@ pub const Output = struct {
 
     // -- Activity -------------------------------------------------------
 
+    const Show = enum { time, rate, all };
+
     /// Elapsed, and the provider's rate when a sample exists and the
     /// width can hold both without crowding out what they describe.
-    fn metrics(o: *Output, buf: []u8, cols: usize, start: i64, show_rate: bool) []const u8 {
+    fn metrics(o: *Output, buf: []u8, cols: usize, start: i64, show: Show) []const u8 {
         if (o.tty.started == null or cols < 32) return "";
         var w = Writer.fixed(buf);
         const seconds = @divTrunc(o.tty.now - start, 1000);
         if (seconds >= 60) w.print("{d}m {d:0>2}s", .{ @divTrunc(seconds, 60), @mod(seconds, 60) }) catch unreachable else w.print("{d}s", .{seconds}) catch unreachable;
-        if (show_rate and cols >= 54) if (o.tty.request) |r| {
-            if (r.tokens > 0 and r.elapsed > 0) {
-                const rate = @as(f64, @floatFromInt(r.tokens)) * 1000 / @as(f64, @floatFromInt(r.elapsed));
-                w.print(" · {d:.1} tok/s", .{rate}) catch unreachable;
+        if (o.tty.stats and show != .time and cols >= 54) if (o.tty.request) |r| {
+            // Counts wait for a width that still fits the shortcuts.
+            const counts = show == .all and cols >= 90;
+            if (r.stats.shown(counts)) {
+                w.writeAll(" · ") catch unreachable;
+                r.stats.write(&w, counts) catch unreachable;
             }
         };
         return w.buffered();
     }
 
     /// Leave the action readable before spending cells on timing.
-    fn drawMetrics(o: *Output, view: tui.View, row: usize, start: i64, show_rate: bool) Writer.Error!usize {
-        var buf: [80]u8 = undefined;
-        const text = o.metrics(&buf, view.cols, start, show_rate);
-        if (text.len == 0) return view.cols;
+    fn drawMetrics(o: *Output, view: tui.View, row: usize, entry: *const Activity, window: ?u64) Writer.Error!usize {
+        var time_buf: [80]u8 = undefined;
+        const timing = o.metrics(&time_buf, view.cols, entry.started, if (entry.kind == .tool) .rate else .time);
+        if (timing.len == 0) return view.cols;
+        var buf: [128]u8 = undefined;
+        var w = Writer.fixed(&buf);
+        if (entry.context > 0 and view.cols >= 54) {
+            writeContext(&w, entry.context, window) catch unreachable;
+            w.writeAll(" · ") catch unreachable;
+        }
+        w.writeAll(timing) catch unreachable;
+        const text = w.buffered();
         const x = view.cols -| tui.textWidth(text);
         if (x < 24) return view.cols;
         _ = view.text(x, row, text, dim_style) catch return error.WriteFailed;
@@ -673,7 +1032,11 @@ pub const Output = struct {
     /// command is byte-capped before the canvas clips it to cells.
     fn status(o: *Output, text_buf: []u8, metrics_buf: []u8, cols: usize) ?tui.Status {
         var start = o.tty.requestStart();
-        const text = if (o.tty.phase) |phase|
+        const text = if (o.tty.phase == .retrying)
+            std.fmt.bufPrint(text_buf, "{s} {s}, retrying in {d}s", .{
+                o.tty.frame(), o.tty.retry.reason, @divTrunc(@max(0, o.tty.retry.until - o.tty.now) + 999, 1000),
+            }) catch unreachable
+        else if (o.tty.phase) |phase|
             std.fmt.bufPrint(text_buf, "{s} {s}", .{ o.tty.frame(), phase.label() }) catch unreachable
         else if (o.tty.active > 0) running: {
             const entry = &o.tty.activities.items[o.tty.active - 1];
@@ -686,7 +1049,7 @@ pub const Output = struct {
             while (end > 0 and end < what.len and what[end] & 0xc0 == 0x80) end -= 1;
             break :running std.fmt.bufPrint(text_buf, "{s} Running {s}", .{ o.tty.frame(), what[0..end] }) catch unreachable;
         } else return null;
-        return .{ .text = text, .metrics = o.metrics(metrics_buf, cols, start, true) };
+        return .{ .text = text, .metrics = o.metrics(metrics_buf, cols, start, .all) };
     }
 
     fn addActivity(o: *Output) Writer.Error!*Activity {
@@ -702,6 +1065,7 @@ pub const Output = struct {
         entry.indent = x;
         entry.depth = depth;
         entry.started = o.tty.now;
+        entry.context = 0;
         entry.step.clearRetainingCapacity();
         // Event slices die with the call that produced them, and a tool
         // outlives that call, so its row owns copies in reused buffers.
@@ -738,26 +1102,142 @@ pub const Output = struct {
         if (o.tty.active == 0) return o.dropLive();
         const cols = o.transcriptCols();
         const top: usize = @intFromBool(o.tty.activity_blank);
+        const window = for (o.tty.activities.items[0..o.tty.active]) |*entry| {
+            if (entry.context > 0) break if (o.window) |source| source.get(source.ctx) else null;
+        } else null;
         const view = try o.beginFrame(cols, top + o.tty.active);
         for (o.tty.activities.items[0..o.tty.active], 0..) |*entry, row| {
-            const end = try o.drawMetrics(view, top + row, entry.started, entry.kind == .tool);
-            try drawActivity(view, end, top + row, entry, o.tty.frame(), .{ .fg = .cyan }, "", o.tty.started != null);
+            const end = try o.drawMetrics(view, top + row, entry, window);
+            try drawActivity(view, end, top + row, entry, o.tty.frame(), .{ .fg = .{ .indexed = 215 } }, "", o.tty.started != null);
         }
+        o.shade(top, .running);
         try o.setLive(top + o.tty.active, .activity);
     }
 
     /// Commit one finished row, spending any blank the group was owed.
     /// Whatever commits first carries it, including a subagent that
-    /// finishes before its parent tool.
+    /// finishes before its parent tool. Long details wrap with a hanging
+    /// indent so settled tool rows show the whole summarized command.
     fn commitActivity(o: *Output, cols: usize, entry: *const Activity, ok: bool, suffix: []const u8) Writer.Error!void {
         const top: usize = @intFromBool(o.tty.activity_blank);
         o.tty.activity_blank = false;
-        const view = try o.beginFrame(cols, top + 1);
-        try drawActivity(view, cols, top, entry, if (ok) "✓" else "✗", if (ok) .{ .fg = .green } else .{ .fg = .red }, suffix, false);
+        try o.record(.{ .activity = .{ .entry = entry.*, .ok = ok, .suffix = suffix, .top = top } });
+        try o.drawCommitted(cols, entry, ok, suffix, top);
         try o.commitFrame();
     }
 
+    fn drawCommitted(o: *Output, cols: usize, entry: *const Activity, ok: bool, suffix: []const u8, top: usize) Writer.Error!void {
+        defer o.shade(top, if (!ok) .failed else if (entry.kind == .agent) .agent else .ok);
+        const icon = if (ok) "✓" else "✗";
+        const style: tui.Style = if (ok) .{ .fg = .green } else .{ .fg = .red };
+        const x = @min(entry.indent, cols / 4);
+        const raw = std.mem.trim(u8, entry.name.items, " \t\r\n");
+        const name_width = @min(16, @min(tui.textWidth(raw), cols -| (x + 2)));
+        const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
+        const detail_x = x + 2 + name_width + 2;
+        const suffix_width = tui.textWidth(suffix);
+        const room = if (cols > detail_x) cols - detail_x else 0;
+        const fits_one = detail.len == 0 or room == 0 or
+            tui.textWidth(detail) + (if (suffix.len > 0) suffix_width else 0) <= room;
+        if (fits_one or room < 12) {
+            const view = try o.beginFrame(cols, top + 1);
+            return drawActivity(view, cols, top, entry, icon, style, suffix, false);
+        }
+        var lines: [16][]const u8 = undefined;
+        const count = wrapActivityDetail(detail, room, suffix_width, &lines);
+        const view = try o.beginFrame(cols, top + count);
+        _ = view.text(x, top, icon, style) catch return error.WriteFailed;
+        _ = tui.drawPreview(view.sub(x + 2, top, @min(16, cols -| (x + 2)), 1), raw, dim_style) catch return error.WriteFailed;
+        for (lines[0..count], 0..) |line, i| {
+            const is_last = i + 1 == count;
+            if (is_last and suffix.len > 0 and room > suffix_width + 4) {
+                const used = drawDetail(view.sub(detail_x, top + i, room - suffix_width, 1), entry, detail, line) catch return error.WriteFailed;
+                _ = view.text(detail_x + used, top + i, suffix, dim_style) catch return error.WriteFailed;
+            } else {
+                _ = drawDetail(view.sub(detail_x, top + i, room, 1), entry, detail, line) catch return error.WriteFailed;
+            }
+        }
+    }
+
+    /// A file a running script just read or changed, settled above its row.
+    fn fileChange(o: *Output, line: []const u8) Writer.Error!void {
+        if (o.mode != .tty or o.tty.active == 0) return;
+        const report = change.Report.parse(line) orelse return;
+        // A loop over the whole tree shouldn't bury the conversation.
+        if (o.tty.changes > max_changes) return;
+        o.tty.changes += 1;
+        const elided = o.tty.changes > max_changes;
+        try o.prepare();
+        try o.flushPending();
+        o.endTextBlock();
+        o.armActivityBlank();
+        const top: usize = @intFromBool(o.tty.activity_blank);
+        o.tty.activity_blank = false;
+        const text = if (elided) "" else line;
+        try o.record(.{ .change = .{ .text = text, .top = top } });
+        try o.drawChange(o.transcriptCols(), if (elided) null else report, top);
+        try o.commitFrame();
+        o.tty.last = .activity;
+        try o.renderActivities();
+        try o.showLive();
+        try o.out.flush();
+    }
+
+    /// A header, then removed and added lines with their numbers. Null
+    /// stands for the reports past the limit.
+    fn drawChange(o: *Output, cols: usize, wanted: ?change.Report, top: usize) Writer.Error!void {
+        const r = wanted orelse {
+            const view = try o.beginFrame(cols, top + 1);
+            _ = view.text(@min(4, cols -| 1), top, "… more files, not shown", dim_style) catch return error.WriteFailed;
+            return o.shade(top, .ok);
+        };
+        const x = @min(4 + @as(usize, r.depth) * 2, cols / 4);
+        const hidden = r.removed + r.added - r.count();
+        const view = try o.beginFrame(cols, top + 1 + r.count() + @intFromBool(hidden > 0));
+        defer o.shade(top, .ok);
+
+        var col = x;
+        if (r.depth > 0) col += view.text(col, top, "subagent ", dim_style) catch return error.WriteFailed;
+        col += view.text(col, top, @tagName(r.kind), dim_style) catch return error.WriteFailed;
+        col += 1;
+        var buf: [64]u8 = undefined;
+        const where = switch (r.kind) {
+            .read => if (r.end < r.line) " (empty)" else std.fmt.bufPrint(&buf, ":{d}-{d}", .{ r.line, r.end }) catch unreachable,
+            .write => std.fmt.bufPrint(&buf, "  {d} line{s}", .{ r.added, if (r.added == 1) "" else "s" }) catch unreachable,
+            .edit => std.fmt.bufPrint(&buf, ":{d}  -{d} +{d}", .{ r.line, r.removed, r.added }) catch unreachable,
+        };
+        col += try clipped(view, col, top, cols -| (col + tui.textWidth(where)), r.path, .{ .fg = .{ .indexed = 75 } });
+        _ = view.text(col, top, where, dim_style) catch return error.WriteFailed;
+
+        var it = r.iterator();
+        var row = top + 1;
+        var old = r.line;
+        var new = r.line;
+        while (it.next()) |text| : (row += 1) {
+            const number = if (text[0] == '-') &old else &new;
+            const label = std.fmt.bufPrint(&buf, "{d:>5} ", .{number.*}) catch unreachable;
+            number.* += 1;
+            const style: tui.Style = .{ .fg = if (text[0] == '-') .red else .green };
+            const at = x + (view.text(x, row, label, dim_style) catch return error.WriteFailed);
+            _ = view.text(at, row, text[0..1], style) catch return error.WriteFailed;
+            _ = try clipped(view, at + 2, row, cols -| (at + 2), text[1..], style);
+        }
+        if (hidden > 0) {
+            const more = std.fmt.bufPrint(&buf, "… {d} more changed line{s}", .{ hidden, if (hidden == 1) "" else "s" }) catch unreachable;
+            _ = view.text(@min(x + 6, cols -| 1), row, more, dim_style) catch return error.WriteFailed;
+        }
+    }
+
+    /// One row of source as written, indentation included.
+    fn clipped(view: tui.View, x: usize, y: usize, room: usize, text: []const u8, style: tui.Style) Writer.Error!usize {
+        if (room == 0) return 0;
+        if (tui.textWidth(text) <= room) return view.text(x, y, text, style) catch return error.WriteFailed;
+        const used = view.sub(x, y, room - 1, 1).text(0, 0, text, style) catch return error.WriteFailed;
+        return used + (view.text(x + used, y, "…", dim_style) catch return error.WriteFailed);
+    }
+
     fn toolEnd(o: *Output, id: []const u8, name: []const u8, ok: bool, output: []const u8) Writer.Error!void {
+        o.tty.changes = 0;
         try o.flushPending();
         o.endTextBlock();
         o.armActivityBlank();
@@ -835,6 +1315,22 @@ pub const Output = struct {
     /// the diagnostic matters, but each caps at three rows so one huge
     /// line can't flood the transcript.
     fn failureTail(o: *Output, cols: usize, wanted_indent: usize, trimmed: []const u8) Writer.Error!void {
+        if (!try o.drawFailure(cols, wanted_indent, trimmed)) return;
+        // One line past the three shown keeps the elision mark.
+        var start = trimmed.len;
+        var seen: usize = 0;
+        while (seen < 4 and start > 0) {
+            const at = std.mem.findScalarLast(u8, trimmed[0..start], '\n');
+            const line = trimmed[if (at) |a| a + 1 else 0..start];
+            seen += @intFromBool(std.mem.trim(u8, line, " \t\r").len > 0);
+            start = at orelse 0;
+        }
+        try o.record(.{ .failure = .{ .indent = wanted_indent, .text = trimmed[start..] } });
+        try o.commitFrame();
+    }
+
+    /// False when there is nothing to show.
+    fn drawFailure(o: *Output, cols: usize, wanted_indent: usize, trimmed: []const u8) Writer.Error!bool {
         var count: usize = 0;
         var tail: [3][]const u8 = undefined;
         var lines = std.mem.splitScalar(u8, trimmed, '\n');
@@ -847,7 +1343,7 @@ pub const Output = struct {
             } else tail[count] = line;
             count += 1;
         }
-        if (count == 0) return;
+        if (count == 0) return false;
         const shown = tail[0..@min(count, tail.len)];
         const rail = @min(wanted_indent, cols / 4) + 2;
         const x = @min(rail + 2, cols -| 1);
@@ -862,7 +1358,7 @@ pub const Output = struct {
             rows[i] = @min(full[i], 3);
             total += rows[i];
         }
-        if (total == 0) return;
+        if (total == 0) return false;
         const view = try o.beginFrame(cols, total);
         var row: usize = 0;
         for (shown, 0..) |line, i| {
@@ -874,13 +1370,14 @@ pub const Output = struct {
             if (full[i] > rows[i]) _ = view.text(cols - 1, row + rows[i] - 1, "…", dim_style) catch return error.WriteFailed;
             row += rows[i];
         }
-        try o.commitFrame();
+        o.shade(0, .failed);
+        return true;
     }
 
     /// Notices and errors wrap at the measure like prose, gutter-aligned
     /// under their marker, without Markdown: a provider's message is
     /// data, and its underscores aren't emphasis.
-    fn message(o: *Output, text: []const u8, icon: Icon) Writer.Error!void {
+    fn message(o: *Output, text: []const u8, icon: Icon, class: Class) Writer.Error!void {
         try o.flushPending();
         o.endTextBlock();
         o.tty.phase = null;
@@ -897,13 +1394,11 @@ pub const Output = struct {
                 blank = !first;
                 continue;
             }
-            const width = contentCols(cols);
-            const rows = tui.measureSpans(width, &.{.{ .text = line }}, .{});
-            if (rows == 0) continue;
+            if (tui.measureSpans(contentCols(cols), &.{.{ .text = line }}, .{}) == 0) continue;
             const top: usize = @intFromBool(if (first) o.tty.last != .none else blank);
-            const view = try o.beginFrame(cols, top + rows);
-            if (first and cols > 2) _ = view.text(0, top, icon.glyph, icon.style) catch return error.WriteFailed;
-            _ = tui.drawText(view.sub(cols - width, top, width, rows), line, .{}) catch return error.WriteFailed;
+            const shown: ?Icon = if (first) icon else null;
+            try o.record(.{ .message = .{ .text = line, .icon = shown, .top = top, .class = class } });
+            try o.drawMessage(cols, line, shown, top, class);
             try o.commitFrame();
             first = false;
             blank = false;
@@ -911,6 +1406,210 @@ pub const Output = struct {
         if (first) return;
         o.tty.last = .activity;
         try o.renderActivities();
+    }
+
+    fn drawMessage(o: *Output, cols: usize, line: []const u8, icon: ?Icon, top: usize, class: Class) Writer.Error!void {
+        const width = contentCols(cols);
+        const rows = @max(1, tui.measureSpans(width, &.{.{ .text = line }}, .{}));
+        const view = try o.beginFrame(cols, top + rows);
+        // A blank between two paragraphs belongs to the block.
+        defer o.shade(if (icon == null) 0 else top, class);
+        if (icon) |i| if (cols > 2) {
+            _ = view.text(0, top, i.glyph, i.style) catch return error.WriteFailed;
+        };
+        _ = tui.drawText(view.sub(cols - width, top, width, rows), line, .{}) catch return error.WriteFailed;
+    }
+
+    // -- Resize ---------------------------------------------------------
+    // Committed rows are hard-wrapped, so the terminal can't reflow them
+    // well. What they were drawn from is kept and drawn again instead.
+
+    pub fn transcript(o: *Output) tui.Transcript {
+        const hooks = struct {
+            fn of(ctx: *anyopaque) *Output {
+                return @ptrCast(@alignCast(ctx));
+            }
+            fn compose(ctx: *anyopaque, screen: tui.Size) anyerror!tui.Transcript.Page {
+                return of(ctx).composePage(screen);
+            }
+            fn prompt(ctx: *anyopaque, text: []const u8) anyerror!void {
+                const shown = try tui.withImageIcons(of(ctx).allocator, text);
+                defer of(ctx).allocator.free(shown);
+                try of(ctx).record(.{ .prompt = shown });
+            }
+            fn blank(ctx: *anyopaque) anyerror!void {
+                try of(ctx).record(.blank);
+            }
+            fn forget(ctx: *anyopaque) void {
+                of(ctx).tty.journal.clear(of(ctx).allocator);
+            }
+        };
+        return .{ .ctx = o, .compose = hooks.compose, .prompt = hooks.prompt, .blank = hooks.blank, .forget = hooks.forget };
+    }
+
+    pub fn recordSpans(o: *Output, spans: []const tui.Span, wrap: tui.Wrap) Writer.Error!void {
+        try o.record(.{ .spans = .{ .spans = spans, .wrap = wrap } });
+    }
+
+    fn record(o: *Output, item: Journal.Item) Writer.Error!void {
+        if (o.composer == null) return;
+        o.tty.journal.append(o.allocator, item) catch return error.WriteFailed;
+    }
+
+    /// The newest rows that fit above the composer and whatever is live.
+    fn composePage(o: *Output, screen: tui.Size) Writer.Error!tui.Transcript.Page {
+        o.tty.screen = screen;
+        var reserve = @max(1, o.composer.?.frame.rows);
+        if (o.tty.started != null) {
+            reserve += o.tty.live_rows + 1;
+            if (o.tty.todo.visible and o.tty.todo.count > 0) reserve += o.tty.todo.count + 2;
+        }
+        const budget = @max(1, screen.rows) -| reserve;
+        const cols = o.transcriptCols();
+        const items = o.tty.journal.entries.items;
+        var first = items.len;
+        var rows: usize = 0;
+        while (first > 0 and rows < budget) {
+            first -= 1;
+            try o.drawItem(cols, items[first].item);
+            rows += o.canvasOf().rows;
+        }
+        if (o.tty.page == null) o.tty.page = .init(o.allocator);
+        const page = &o.tty.page.?;
+        page.writer.end = 0;
+        for (items[first..]) |entry| {
+            try o.drawItem(cols, entry.item);
+            if (o.canvasOf().rows == 0) continue;
+            o.canvasOf().write(&page.writer) catch return error.WriteFailed;
+            try page.writer.writeByte('\n');
+        }
+        const shown = @min(rows, budget);
+        return .{
+            .bytes = if (shown == 0) "" else tailRows(page.written(), rows, shown),
+            .rows = shown,
+            .full = rows > budget or first > 0,
+        };
+    }
+
+    fn drawItem(o: *Output, cols: usize, item: Journal.Item) Writer.Error!void {
+        switch (item) {
+            .blank => _ = try o.beginFrame(cols, 1),
+            .prompt => |text| {
+                const p = o.composer.?.prompt;
+                const wanted = tui.textWidth(p.text);
+                const x = if (wanted < cols) wanted else 0;
+                const rows = @max(1, tui.measureSpans(cols - x, &.{.{ .text = text }}, .{}));
+                const view = try o.beginFrame(cols, rows);
+                if (x > 0) _ = view.text(0, 0, p.text, p.style) catch return error.WriteFailed;
+                _ = tui.drawText(view.sub(x, 0, cols - x, rows), text, .{}) catch return error.WriteFailed;
+                o.shade(0, .user);
+            },
+            .spans => |s| {
+                const view = try o.beginFrame(cols, tui.measureSpans(cols, s.spans, .{ .wrap = s.wrap }));
+                _ = tui.drawSpans(view, s.spans, .{ .wrap = s.wrap }) catch return error.WriteFailed;
+            },
+            .block => |b| {
+                // Its own parser: the stream's may be halfway through a fence.
+                if (o.tty.replay == null) o.tty.replay = tui.Markdown.init(o.allocator);
+                const md = &o.tty.replay.?;
+                const width = contentCols(cols);
+                var block = b.block;
+                if (block.image != null) {
+                    block.image = &md.image;
+                    block.rows = md.image.render(b.source, .{ .cols = width, .rows = md.svg_rows }) catch return error.WriteFailed;
+                } else if (block.chart != null) {
+                    block = (md.mermaidBlock(width, b.source) catch return error.WriteFailed) orelse return error.WriteFailed;
+                } else if (!block.rule) {
+                    block.x = @min(block.x, width - 1);
+                    block.rows = tui.measureSpans(width - block.x, block.spans, .{ .wrap = block.wrap, .hanging = block.hanging });
+                }
+                _ = try o.drawBlockAt(cols, block, b.top, b.gutter);
+            },
+            .activity => |a| try o.drawCommitted(cols, &a.entry, a.ok, a.suffix, a.top),
+            .change => |c| try o.drawChange(cols, change.Report.parse(c.text), c.top),
+            .failure => |f| if (!try o.drawFailure(cols, f.indent, f.text)) {
+                _ = try o.beginFrame(cols, 0);
+            },
+            .message => |m| try o.drawMessage(cols, m.text, m.icon, m.top, m.class),
+            .todo => |t| try o.drawTodo(cols, t.list, t.top),
+        }
+    }
+};
+
+/// What recent permanent rows were drawn from, newest last. Bounded to a
+/// few screens: older rows belong to the terminal's scrollback.
+const Journal = struct {
+    entries: std.ArrayList(Entry) = .empty,
+
+    const max_entries = 512;
+    const Entry = struct { arena: std.heap.ArenaAllocator, item: Item };
+    const Item = union(enum) {
+        blank,
+        prompt: []const u8,
+        spans: struct { spans: []const tui.Span, wrap: tui.Wrap },
+        /// `source` matters only to a drawn image or chart.
+        block: struct { block: tui.markdown.Block, source: []const u8, top: usize, gutter: bool },
+        activity: struct { entry: Activity, ok: bool, suffix: []const u8, top: usize },
+        /// The report as it arrived; empty for the elision mark.
+        change: struct { text: []const u8, top: usize },
+        failure: struct { indent: usize, text: []const u8 },
+        message: struct { text: []const u8, icon: ?Icon, top: usize, class: Class },
+        todo: struct { list: *const TodoList, top: usize },
+    };
+
+    fn append(j: *Journal, gpa: std.mem.Allocator, item: Item) !void {
+        if (j.entries.items.len == max_entries) {
+            const drop = max_entries / 4;
+            for (j.entries.items[0..drop]) |*entry| entry.arena.deinit();
+            try j.entries.replaceRange(gpa, 0, drop, &.{});
+        }
+        try j.entries.ensureUnusedCapacity(gpa, 1);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const owned = try own(arena.allocator(), item);
+        j.entries.appendAssumeCapacity(.{ .arena = arena, .item = owned });
+    }
+
+    fn own(a: std.mem.Allocator, item: Item) !Item {
+        var copy = item;
+        switch (copy) {
+            .blank => {},
+            .prompt => |*text| text.* = try a.dupe(u8, text.*),
+            .spans => |*s| s.spans = try ownSpans(a, s.spans),
+            .block => |*b| {
+                const drawn = b.block.image != null or b.block.chart != null;
+                b.source = if (drawn) try a.dupe(u8, b.source) else "";
+                b.block.spans = if (drawn) &.{} else try ownSpans(a, b.block.spans);
+            },
+            .activity => |*v| {
+                const name = try a.dupe(u8, v.entry.name.items);
+                const detail = try a.dupe(u8, v.entry.detail.items);
+                v.entry = .{ .kind = v.entry.kind, .indent = v.entry.indent, .depth = v.entry.depth };
+                v.entry.name = .fromOwnedSlice(name);
+                v.entry.detail = .fromOwnedSlice(detail);
+                v.suffix = try a.dupe(u8, v.suffix);
+            },
+            .change => |*c| c.text = try a.dupe(u8, c.text),
+            .failure => |*f| f.text = try a.dupe(u8, f.text),
+            .message => |*m| m.text = try a.dupe(u8, m.text),
+            .todo => |*t| {
+                const list = try a.create(TodoList);
+                list.* = t.list.*;
+                t.list = list;
+            },
+        }
+        return copy;
+    }
+
+    fn ownSpans(a: std.mem.Allocator, spans: []const tui.Span) ![]const tui.Span {
+        const copy = try a.dupe(tui.Span, spans);
+        for (copy) |*span| span.text = try a.dupe(u8, span.text);
+        return copy;
+    }
+
+    fn clear(j: *Journal, gpa: std.mem.Allocator) void {
+        for (j.entries.items) |*entry| entry.arena.deinit();
+        j.entries.clearAndFree(gpa);
     }
 };
 
@@ -923,6 +1622,7 @@ const Phase = enum {
     thinking,
     writing,
     preparing,
+    retrying,
 
     fn label(p: Phase) []const u8 {
         return switch (p) {
@@ -930,10 +1630,80 @@ const Phase = enum {
             .thinking => "thinking…",
             .writing => "Writing response",
             .preparing => "Preparing tool call",
+            .retrying => "Retrying",
         };
     }
 };
 const Icon = struct { glyph: []const u8, style: tui.Style };
+
+/// What a transcript block is, which picks its background. Replies have
+/// none, so prose sits on the terminal's own.
+const Class = enum {
+    user,
+    running,
+    ok,
+    agent,
+    failed,
+    notice,
+    question,
+    shell,
+
+    fn rgb(c: Class) [3]u8 {
+        return switch (c) {
+            .user => .{ 52, 50, 72 },
+            .running => .{ 40, 40, 50 },
+            .ok => .{ 32, 48, 38 },
+            .agent => .{ 30, 44, 64 },
+            .failed => .{ 66, 34, 40 },
+            .notice => .{ 60, 50, 26 },
+            .question => .{ 26, 52, 58 },
+            .shell => .{ 58, 36, 54 },
+        };
+    }
+
+    /// The 256-colour cube has few dark tints, so most kinds share greys
+    /// there and lean on their icons.
+    fn indexed(c: Class) u8 {
+        return switch (c) {
+            .user => 238,
+            .failed => 52,
+            .ok, .agent => 235,
+            .running, .notice, .question, .shell => 236,
+        };
+    }
+};
+
+/// File reports shown for one tool call.
+const max_changes = 100;
+const max_todos = 12;
+const max_todo_bytes = 120;
+
+const TodoItem = struct {
+    buf: [max_todo_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const TodoItem) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+const TodoList = struct {
+    items: [max_todos]TodoItem = undefined,
+    count: usize = 0,
+    current: usize = 0,
+    done: bool = false,
+    visible: bool = true,
+
+    fn doneCount(self: *const TodoList) usize {
+        return if (self.done) self.count else self.current;
+    }
+
+    fn clear(self: *TodoList) void {
+        self.count = 0;
+        self.current = 0;
+        self.done = false;
+    }
+};
 
 const Activity = struct {
     const Kind = enum { tool, agent };
@@ -941,17 +1711,84 @@ const Activity = struct {
     indent: usize = 2,
     depth: u8 = 0,
     started: i64 = 0,
+    /// Tokens in a subagent's context after its latest reply.
+    context: u64 = 0,
     step: std.ArrayList(u8) = .empty,
     id: std.ArrayList(u8) = .empty,
     name: std.ArrayList(u8) = .empty,
     detail: std.ArrayList(u8) = .empty,
 };
 
+/// Share of the model's context window, or plain tokens when the
+/// provider doesn't list a limit.
+fn writeContext(w: *Writer, tokens: u64, window: ?u64) Writer.Error!void {
+    if (window) |limit| if (limit > 0) {
+        const share = @as(f64, @floatFromInt(tokens)) * 100 / @as(f64, @floatFromInt(limit));
+        return if (share < 1) w.writeAll("ctx <1%") else w.print("ctx {d:.0}%", .{share});
+    };
+    try w.writeAll("ctx ");
+    try writeCompact(w, tokens);
+}
+
+test "subagent context shows a percent, or tokens without a limit" {
+    var buf: [64]u8 = undefined;
+    for ([_]struct { u64, ?u64, []const u8 }{
+        .{ 34_000, 200_000, "ctx 17%" },
+        .{ 500, 200_000, "ctx <1%" },
+        .{ 34_000, null, "ctx 34k" },
+    }) |case| {
+        var w = Writer.fixed(&buf);
+        try writeContext(&w, case[0], case[1]);
+        try std.testing.expectEqualStrings(case[2], w.buffered());
+    }
+}
+
+/// One response's provider-reported tokens. The rate covers the whole
+/// request, the wait for the first token included.
+const ResponseStats = struct {
+    input: ?u64 = null,
+    output: u64 = 0,
+    elapsed: i64 = 0,
+
+    fn hasRate(s: ResponseStats) bool {
+        return s.output > 0 and s.elapsed > 0;
+    }
+
+    fn shown(s: ResponseStats, counts: bool) bool {
+        return s.hasRate() or (counts and (s.input != null or s.output > 0));
+    }
+
+    fn write(s: ResponseStats, w: *Writer, counts: bool) Writer.Error!void {
+        if (counts) {
+            if (s.input) |n| {
+                try w.writeAll("↑");
+                try writeCompact(w, n);
+            }
+            if (s.output > 0) {
+                try w.writeAll(if (s.input != null) " ↓" else "↓");
+                try writeCompact(w, s.output);
+            }
+            if (s.hasRate()) try w.writeAll(" · ");
+        }
+        if (s.hasRate())
+            try w.print("{d:.1} tok/s", .{@as(f64, @floatFromInt(s.output)) * 1000 / @as(f64, @floatFromInt(s.elapsed))});
+    }
+};
+
 const Tty = struct {
+    /// File reports from the running tool so far.
+    changes: usize = 0,
     started: ?i64 = null,
     now: i64 = 0,
     phase: ?Phase = null,
-    request: ?struct { start: i64, tokens: u64 = 0, elapsed: i64 = 0 } = null,
+    /// Read only while the phase is `.retrying`.
+    retry: struct { reason: []const u8 = "", until: i64 = 0 } = .{},
+    request: ?struct { start: i64, stats: ResponseStats = .{} } = null,
+    /// Only the interactive session turns this on.
+    stats: bool = false,
+    last_response: ResponseStats = .{},
+    /// Backs the composer's `footer_note`.
+    note_buf: [80]u8 = undefined,
     canvas: ?tui.Canvas = null,
     region: ?tui.Region = null,
     live: Live = .none,
@@ -983,18 +1820,29 @@ const Tty = struct {
     /// Running tools and subagents first, spare buffers after them.
     activities: std.ArrayList(Activity) = .empty,
     active: usize = 0,
+    todo: TodoList = .{},
+    journal: Journal = .{},
+    /// Storage for the page and the parser a resize redraws with.
+    page: ?Writer.Allocating = null,
+    replay: ?tui.Markdown = null,
 
     const frame_ms = 120;
     // A three-dot braille arc circling the cell clockwise.
     const frames = [_][]const u8{ "⠋", "⠙", "⠸", "⢰", "⣠", "⣄", "⡆", "⠇" };
 
+    /// What the spinner counts from. A `!` command runs outside any turn,
+    /// so its own row's start stands in for the turn's.
+    fn frameStart(t: *const Tty) i64 {
+        return t.started orelse if (t.active > 0) t.activities.items[0].started else t.now;
+    }
+
     fn frame(t: *const Tty) []const u8 {
-        const elapsed = t.now - (t.started orelse t.now);
+        const elapsed = t.now - t.frameStart();
         return frames[@intCast(@mod(@divTrunc(elapsed, frame_ms), frames.len))];
     }
 
     fn nextFrame(t: *const Tty) i64 {
-        return t.now + frame_ms - @mod(t.now - t.started.?, frame_ms);
+        return t.now + frame_ms - @mod(t.now - t.frameStart(), frame_ms);
     }
 
     fn requestStart(t: *const Tty) i64 {
@@ -1005,6 +1853,9 @@ const Tty = struct {
         if (t.canvas) |*c| c.deinit();
         if (t.region) |*r| r.deinit();
         if (t.live_frame) |*f| f.deinit();
+        if (t.page) |*p| p.deinit();
+        if (t.replay) |*md| md.deinit();
+        t.journal.clear(allocator);
         t.pending.deinit(allocator);
         if (t.markdown) |*md| md.deinit();
         for (t.activities.items) |*entry| {
@@ -1057,6 +1908,74 @@ fn lastRowCols(frame: []const u8) usize {
     return cols + tui.textWidth(row[start..]);
 }
 
+/// Splits a settled tool detail into wrapped lines of at most `room` cells,
+/// preferring ` · ` job boundaries and falling back to spaces. Reserves
+/// `suffix_w` cells on the last line when possible so suffixes don't clip it.
+fn wrapActivityDetail(detail: []const u8, room: usize, suffix_w: usize, out: [][]const u8) usize {
+    if (detail.len == 0 or room == 0 or out.len == 0) return 0;
+    var count: usize = 0;
+    var rest = std.mem.trim(u8, detail, " \t\r\n");
+    while (rest.len > 0 and count < out.len) {
+        const last_room = if (suffix_w > 0 and room > suffix_w + 4) room - suffix_w else room;
+        if (count + 1 == out.len or tui.textWidth(rest) <= last_room) {
+            out[count] = rest;
+            count += 1;
+            break;
+        }
+        var cut: usize = 0;
+        var sep_cut: ?usize = null;
+        var space_cut: ?usize = null;
+        var width: usize = 0;
+        var i: usize = 0;
+        while (i < rest.len) {
+            if (i > 0 and std.mem.startsWith(u8, rest[i..], " · ")) {
+                const sep_w = tui.textWidth(" · ");
+                if (width <= room) sep_cut = i;
+                if (width + sep_w > room) break;
+            }
+            const cp_len = std.unicode.utf8ByteSequenceLength(rest[i]) catch 1;
+            const step = @min(cp_len, rest.len - i);
+            const ch_w = tui.textWidth(rest[i .. i + step]);
+            if (width + ch_w > room) break;
+            if (rest[i] == ' ') space_cut = i;
+            width += ch_w;
+            i += step;
+            cut = i;
+        }
+        const split = sep_cut orelse space_cut orelse @max(cut, 1);
+        out[count] = std.mem.trimEnd(u8, rest[0..split], " ");
+        count += 1;
+        if (sep_cut != null and split == sep_cut.? and std.mem.startsWith(u8, rest[split..], " · ")) {
+            rest = std.mem.trimStart(u8, rest[split + " · ".len ..], " ");
+        } else {
+            rest = std.mem.trimStart(u8, rest[split..], " ");
+        }
+    }
+    return count;
+}
+
+/// One line of an activity's detail. Tokens come from the whole detail, so
+/// a wrapped line doesn't take its first word for a command.
+fn drawDetail(view: tui.View, entry: *const Activity, detail: []const u8, line: []const u8) !usize {
+    const used = try tui.drawPreview(view, line, .{});
+    const shown = if (tui.textWidth(line) > view.cols) used -| 1 else used;
+    // Task labels and search queries are writing, not commands.
+    const prose = entry.kind == .agent or std.mem.eql(u8, std.mem.trim(u8, entry.name.items, " \t\r\n"), "search");
+    const from = @intFromPtr(line.ptr) - @intFromPtr(detail.ptr);
+    var tokens: tui.highlight.Tokens = .{ .text = detail, .lang = if (prose) .prose else .shell };
+    var x: usize = 0;
+    while (tokens.next()) |token| {
+        const start = @max(tokens.i - token.text.len, from);
+        const end = @min(tokens.i, from + line.len);
+        if (start >= end) continue;
+        if (x >= shown) break;
+        const width = tui.textWidth(detail[start..end]);
+        view.paint(x, 0, @min(width, shown - x), token.style);
+        x += width;
+    }
+    return used;
+}
+
 /// One activity row that fits in cells however long or hostile the
 /// model's tool name and summary are, with the suffix kept when there's
 /// room for it to mean anything.
@@ -1077,13 +1996,13 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
         const suffix_width = tui.textWidth(suffix);
         if (running and entry.step.items.len > 0 and room >= 24) {
             const width = @min(tui.textWidth(detail), room / 2);
-            _ = tui.drawPreview(view.sub(cursor, row, width, 1), detail, .{}) catch return error.WriteFailed;
+            _ = drawDetail(view.sub(cursor, row, width, 1), entry, detail, detail) catch return error.WriteFailed;
             _ = view.text(cursor + width, row, " · ", dim_style) catch return error.WriteFailed;
             _ = tui.drawPreview(view.sub(cursor + width + 3, row, room - width - 3, 1), entry.step.items, dim_style) catch return error.WriteFailed;
         } else if (suffix.len > 0 and room > suffix_width + 4) {
-            cursor += tui.drawPreview(view.sub(cursor, row, room - suffix_width, 1), detail, .{}) catch return error.WriteFailed;
+            cursor += drawDetail(view.sub(cursor, row, room - suffix_width, 1), entry, detail, detail) catch return error.WriteFailed;
             _ = view.text(cursor, row, suffix, dim_style) catch return error.WriteFailed;
-        } else _ = tui.drawPreview(view.sub(cursor, row, room, 1), detail, .{}) catch return error.WriteFailed;
+        } else _ = drawDetail(view.sub(cursor, row, room, 1), entry, detail, detail) catch return error.WriteFailed;
     } else if (suffix.len > 0 and cursor < cols) {
         _ = view.text(cursor, row, suffix, dim_style) catch return error.WriteFailed;
     }
@@ -1105,6 +2024,17 @@ const FailureSpans = struct {
 fn failureSpans(line: []const u8, elided: bool) FailureSpans {
     if (!elided) return .{ .buf = .{ .{ .text = line }, .{ .text = "" } }, .len = 1, .hanging = 0 };
     return .{ .buf = .{ .{ .text = "… ", .style = dim_style }, .{ .text = line } }, .len = 2, .hanging = 2 };
+}
+
+fn emitBufferedTurn(o: *Output) Writer.Error!void {
+    const w = o.out;
+    try w.writeAll("{\"type\":\"turn\"");
+    try json.field(w, "text", o.answer.items);
+    if (o.buffered_model.len > 0) try json.field(w, "model", o.buffered_model);
+    if (o.buffered_input) |v| try w.print(",\"input\":{d}", .{v});
+    if (o.buffered_output) |v| try w.print(",\"output\":{d}", .{v});
+    if (o.buffered_total) |v| try w.print(",\"total\":{d}", .{v});
+    try w.writeAll("}\n");
 }
 
 fn emitJson(w: *Writer, event: Event, provider_status: ?u16) Writer.Error!void {
@@ -1218,11 +2148,349 @@ fn plainText(rendered: []const u8, buf: []u8) []const u8 {
     return buf[0..n];
 }
 
+fn drawTodoPanel(view: tui.View, list: *const TodoList, rows: usize) Writer.Error!void {
+    if (rows == 0 or list.count == 0) return;
+    const cols = view.cols;
+    const x: usize = @min(2, cols -| 1);
+    const width = cols -| x;
+    if (width == 0) return;
+    var hdr_buf: [64]u8 = undefined;
+    if (rows == 1) {
+        if (list.done) {
+            const label = std.fmt.bufPrint(&hdr_buf, "{d} {s}", .{ list.count, if (list.count == 1) "task" else "tasks" }) catch unreachable;
+            _ = view.text(x, 0, "✓", .{ .fg = .green }) catch return error.WriteFailed;
+            if (width > 2) _ = tui.drawPreview(view.sub(x + 2, 0, width - 2, 1), label, dim_style) catch return error.WriteFailed;
+            return;
+        }
+        const hdr = std.fmt.bufPrint(&hdr_buf, "Tasks {d}/{d}", .{ list.doneCount(), list.count }) catch unreachable;
+        const used = tui.drawPreview(view.sub(x, 0, width, 1), hdr, dim_style) catch return error.WriteFailed;
+        if (width > used + 3) {
+            _ = view.text(x + used, 0, " · ", dim_style) catch return error.WriteFailed;
+            _ = tui.drawPreview(view.sub(x + used + 3, 0, width - used - 3, 1), list.items[list.current].slice(), .{}) catch return error.WriteFailed;
+        }
+        return;
+    }
+    const hdr = std.fmt.bufPrint(&hdr_buf, "Tasks {d}/{d}", .{ list.doneCount(), list.count }) catch unreachable;
+    _ = tui.drawPreview(view.sub(x, 0, width, 1), hdr, dim_style) catch return error.WriteFailed;
+    const body = @min(rows - 1, list.count);
+    var start: usize = 0;
+    if (body < list.count) {
+        const half = body / 2;
+        start = if (list.current > half) list.current - half else 0;
+        if (start + body > list.count) start = list.count - body;
+    }
+    for (0..body) |i| {
+        const idx = start + i;
+        const row = 1 + i;
+        const is_done = list.done or idx < list.current;
+        const is_curr = !list.done and idx == list.current;
+        const glyph = if (is_done) "✓" else if (is_curr) "▸" else "·";
+        const gstyle: tui.Style = if (is_done) .{ .fg = .green } else if (is_curr) .{ .fg = .cyan, .bold = true } else dim_style;
+        const tstyle: tui.Style = if (is_curr) .{} else dim_style;
+        _ = view.text(x, row, glyph, gstyle) catch return error.WriteFailed;
+        if (width > 2) _ = tui.drawPreview(view.sub(x + 2, row, width - 2, 1), list.items[idx].slice(), tstyle) catch return error.WriteFailed;
+    }
+}
+
+/// Strip ANSI escapes, control bytes, invalid UTF-8, and common leading
+/// list markers (`- `, `* `, `• `, `1. `, `[ ] `) from script-supplied task
+/// labels so fd 3 updates stay readable and can never steer the terminal.
+fn sanitizeTodoLabel(dst: []u8, raw: []const u8) usize {
+    const trimmed = stripTodoPrefix(std.mem.trim(u8, raw, " \t\r\n"));
+    var i: usize = 0;
+    var out: usize = 0;
+    var pending_space = false;
+    while (i < trimmed.len) {
+        const c = trimmed[i];
+        if (c == 0x1b) {
+            i += 1;
+            if (i < trimmed.len and trimmed[i] == '[') {
+                i += 1;
+                while (i < trimmed.len and (trimmed[i] < 0x40 or trimmed[i] > 0x7e)) i += 1;
+                if (i < trimmed.len) i += 1;
+            } else if (i < trimmed.len and trimmed[i] == ']') {
+                i += 1;
+                while (i < trimmed.len) : (i += 1) {
+                    if (trimmed[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (trimmed[i] == 0x1b and i + 1 < trimmed.len and trimmed[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+            if (out > 0) pending_space = true;
+            i += 1;
+            continue;
+        }
+        if (c < 0x20 or c == 0x7f) {
+            i += 1;
+            continue;
+        }
+        if (c == 0xC2 and i + 1 < trimmed.len and trimmed[i + 1] >= 0x80 and trimmed[i + 1] <= 0x9F) {
+            i += 2;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > trimmed.len) break;
+        _ = std.unicode.utf8Decode(trimmed[i .. i + seq_len]) catch {
+            i += 1;
+            continue;
+        };
+        const need = seq_len + @intFromBool(pending_space);
+        if (out + need > dst.len) break;
+        if (pending_space) {
+            dst[out] = ' ';
+            out += 1;
+            pending_space = false;
+        }
+        @memcpy(dst[out .. out + seq_len], trimmed[i .. i + seq_len]);
+        out += seq_len;
+        i += seq_len;
+    }
+    return out;
+}
+
+fn stripTodoPrefix(input: []const u8) []const u8 {
+    var s = input;
+    while (s.len > 0) {
+        s = std.mem.trimStart(u8, s, " \t");
+        if (s.len >= 2 and (s[0] == '-' or s[0] == '*' or s[0] == '+') and (s[1] == ' ' or s[1] == '\t')) {
+            s = s[2..];
+            continue;
+        }
+        if (std.mem.startsWith(u8, s, "• ")) {
+            s = s["• ".len..];
+            continue;
+        }
+        if (s.len >= 4 and s[0] == '[' and (s[1] == ' ' or s[1] == 'x' or s[1] == 'X') and s[2] == ']' and (s[3] == ' ' or s[3] == '\t')) {
+            s = s[4..];
+            continue;
+        }
+        var d: usize = 0;
+        while (d < s.len and d < 3 and std.ascii.isDigit(s[d])) : (d += 1) {}
+        if (d > 0 and d + 1 < s.len and (s[d] == '.' or s[d] == ')') and (s[d + 1] == ' ' or s[d + 1] == '\t')) {
+            s = s[d + 2 ..];
+            continue;
+        }
+        break;
+    }
+    return std.mem.trim(u8, s, " \t");
+}
+
 fn expectPlain(rendered: []const u8, wanted: []const u8) !void {
     if (std.mem.find(u8, rendered, wanted) == null) {
         std.debug.print("missing \"{s}\" in:\n{s}\n", .{ wanted, rendered });
         return error.TestUnexpectedResult;
     }
+}
+
+test "todo updates validate untrusted input, ignore subagents, and settle cleanly" {
+    const testing = std.testing;
+    var out_buf: [32768]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    var plain_buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var err = Writer.fixed(&err_buf);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+
+    try o.beginTurn();
+    // Valid list, ANSI/C1/control bytes and markdown bullets stripped, UTF-8 kept intact.
+    try Output.childProgress(&o, "todo\t100\tset\t- [ ] Read \x1b[31mauth\x1b[0m\x07\t2. Add token café\t* Run tests");
+    try testing.expectEqual(@as(usize, 3), o.tty.todo.count);
+    try testing.expectEqualStrings("Read auth", o.tty.todo.items[0].slice());
+    try testing.expectEqualStrings("Add token café", o.tty.todo.items[1].slice());
+    try testing.expectEqualStrings("Run tests", o.tty.todo.items[2].slice());
+    try testing.expect(std.mem.find(u8, plainText(out.buffered(), &plain_buf), "Tasks 0/3") != null);
+
+    // Malformed / empty / out-of-range / subagent updates cannot corrupt state.
+    try Output.childProgress(&o, "todo\t100\tset\t\x1b[31m\x07");
+    try Output.childProgress(&o, "todo\t100\tat\t0");
+    try Output.childProgress(&o, "todo\t100\tat\t4");
+    try Output.childProgress(&o, "todo\t100\tdone\textra");
+    try Output.childProgress(&o, "todo\t100\tbogus\tfoo");
+    try Output.childProgress(&o, "start\t200\t1\tchild task");
+    try Output.childProgress(&o, "todo\t200\tset\tHijacked");
+    try testing.expectEqual(@as(usize, 3), o.tty.todo.count);
+    try testing.expectEqual(@as(usize, 0), o.tty.todo.current);
+    try testing.expectEqualStrings("Read auth", o.tty.todo.items[0].slice());
+
+    // Cap >12 items at 12 and truncate long UTF-8 labels cleanly.
+    var over: [200]u8 = undefined;
+    @memset(&over, 'a');
+    var line_buf: [2048]u8 = undefined;
+    var lw = Writer.fixed(&line_buf);
+    try lw.writeAll("todo\t100\tset\t");
+    try lw.writeAll(&over);
+    for (1..15) |i| try lw.print("\titem{d}", .{i});
+    try Output.childProgress(&o, lw.buffered());
+    try testing.expectEqual(@as(usize, max_todos), o.tty.todo.count);
+    try testing.expectEqual(@as(usize, max_todo_bytes), o.tty.todo.items[0].len);
+
+    // Advance, leave unfinished at turn end -> printed in full exactly once
+    // even when finishTurn runs a second time (emit(.done) + defer finishTurn),
+    // and retained for the next turn.
+    try Output.childProgress(&o, "todo\t100\tset\tOne\tTwo\tThree");
+    try Output.childProgress(&o, "todo\t100\tat\t3");
+    out.end = 0;
+    try o.emit(.done);
+    try o.finishTurn();
+    const unfinished = plainText(out.buffered(), &plain_buf);
+    try expectPlain(unfinished, "Tasks 2/3");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, unfinished, "Tasks 2/3"));
+    try expectPlain(unfinished, "✓ One");
+    try expectPlain(unfinished, "✓ Two");
+    try expectPlain(unfinished, "▸ Three");
+    try testing.expectEqual(@as(usize, 3), o.tty.todo.count);
+
+    // Next turn brings it back; finishing settles to a single line and clears.
+    out.end = 0;
+    try o.beginTurn();
+    try expectPlain(plainText(out.buffered(), &plain_buf), "Tasks 2/3");
+    try Output.childProgress(&o, "todo\t100\tdone");
+    out.end = 0;
+    try o.finishTurn();
+    const settled = plainText(out.buffered(), &plain_buf);
+    try expectPlain(settled, "✓ 3 tasks");
+    try testing.expect(std.mem.find(u8, settled, "One") == null);
+    try testing.expectEqual(@as(usize, 0), o.tty.todo.count);
+
+    // Agent mode drops todo frames instead of forwarding them to the parent.
+    var agent_out_buf: [256]u8 = undefined;
+    var agent_err_buf: [64]u8 = undefined;
+    var ao_out = Writer.fixed(&agent_out_buf);
+    var ao_err = Writer.fixed(&agent_err_buf);
+    var ao: Output = .{ .mode = .agent, .out = &ao_out, .err = &ao_err, .allocator = testing.allocator };
+    defer ao.deinit();
+    try Output.childProgress(&ao, "todo\t999\tset\tSneaky");
+    try testing.expectEqual(@as(usize, 0), ao.tty.todo.count);
+}
+
+test "activity details highlight commands and files, wrapped or clipped" {
+    const testing = std.testing;
+    var surface = tui.Canvas.init(testing.allocator);
+    defer surface.deinit();
+    const entry: Activity = .{};
+    const detail = "cat src/a.zig src/b.zig";
+    const view = try surface.begin(.{ .cols = 14, .rows = 2 });
+    _ = try drawDetail(view.sub(0, 0, 14, 1), &entry, detail, detail[0..13]);
+    _ = try drawDetail(view.sub(0, 1, 7, 1), &entry, detail, detail[14..]);
+    var buf: [256]u8 = undefined;
+    var out: Writer = .fixed(&buf);
+    try surface.write(&out);
+    for ([_][]const u8{ "\x1b[32mcat", "\x1b[38;5;75msrc/a.zig", "\x1b[38;5;75msrc/b.\x1b[0m…" }) |wanted| {
+        try testing.expect(std.mem.find(u8, out.buffered(), wanted) != null);
+    }
+}
+
+test "wrapActivityDetail shows more than 3 jobs and reserves suffix room" {
+    const testing = std.testing;
+    var lines: [16][]const u8 = undefined;
+    const detail = "git ls-files | head -100 · cat README.md | head -50 · grep -rn foo src/ · zig build test";
+    const count = wrapActivityDetail(detail, 32, 0, &lines);
+    try testing.expect(count >= 4);
+    try testing.expectEqualStrings("git ls-files | head -100", lines[0]);
+    try testing.expectEqualStrings("cat README.md | head -50", lines[1]);
+    try testing.expectEqualStrings("grep -rn foo src/", lines[2]);
+    try testing.expectEqualStrings("zig build test", lines[3]);
+
+    // When the final job plus suffix exceeds room, wrapping splits it before
+    // the suffix would clip it.
+    var s_lines: [16][]const u8 = undefined;
+    const s_count = wrapActivityDetail("agent task alpha beta", 24, 8, &s_lines);
+    try testing.expect(s_count == 2);
+}
+
+test "todo panel respects row budgets across normal, short, tiny, resized, and hidden states" {
+    const testing = std.testing;
+    var out_buf: [65536]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    var plain_buf: [65536]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var err = Writer.fixed(&err_buf);
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+
+    try o.beginTurn();
+    try o.emit(.{ .tool_start = .{ .id = "t1", .name = "execute", .arguments = "{}", .display = "zig build test" } });
+    try Output.childProgress(&o, "todo\t10\tset\tFirst\tSecond\tThird");
+    try Output.childProgress(&o, "todo\t10\tat\t3");
+    const normal = plainText(liveFrame(&ed), &plain_buf);
+    try expectPlain(normal, "zig build test");
+    try expectPlain(normal, "Tasks 2/3");
+    try expectPlain(normal, "▸ Third");
+    try expectPlain(normal, "Ask…");
+
+    // Short screen (draft=4 with chrome, live=1, left=1 -> height=6): compacts to one Tasks X/Y · label line.
+    o.tty.screen_override = .{ .cols = 80, .rows = 6 };
+    try o.prepare();
+    try o.showLive();
+    const compact = plainText(liveFrame(&ed), &plain_buf);
+    try expectPlain(compact, "zig build test");
+    try expectPlain(compact, "Tasks 2/3 · Third");
+    try expectPlain(compact, "Ask…");
+
+    // Tiny screen (draft=4 with chrome, live=1 -> height=5): live row and composer win, todo drops out.
+    o.tty.screen_override = .{ .cols = 80, .rows = 5 };
+    try o.prepare();
+    try o.showLive();
+    const tiny = plainText(liveFrame(&ed), &plain_buf);
+    try expectPlain(tiny, "zig build test");
+    try expectPlain(tiny, "Ask…");
+    try testing.expect(std.mem.find(u8, tiny, "Tasks 2/3") == null);
+
+    // Hidden via /todo toggle suppresses live panel without clearing state.
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    try testing.expect(!o.toggleTodo());
+    try o.prepare();
+    try o.showLive();
+    const hidden = plainText(liveFrame(&ed), &plain_buf);
+    try testing.expect(std.mem.find(u8, hidden, "Tasks 2/3") == null);
+    try testing.expectEqual(@as(usize, 3), o.todoCount());
+
+    // Long list windows around the current item.
+    try testing.expect(o.toggleTodo());
+    try Output.childProgress(&o, "todo\t10\tset\tT1\tT2\tT3\tT4\tT5\tT6\tT7\tT8\tT9\tT10\tT11\tT12");
+    try Output.childProgress(&o, "todo\t10\tat\t8");
+    o.tty.screen_override = .{ .cols = 80, .rows = 10 };
+    try o.prepare();
+    try o.showLive();
+    const windowed = plainText(liveFrame(&ed), &plain_buf);
+    try expectPlain(windowed, "Tasks 7/12");
+    try expectPlain(windowed, "▸ T8");
+    try expectPlain(windowed, "Ask…");
+
+    // Many live rows on a 24-row screen still keep the compact task line.
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    var idx_buf: [16]u8 = undefined;
+    for (0..24) |i| {
+        const id = std.fmt.bufPrint(&idx_buf, "m{d}", .{i}) catch unreachable;
+        try o.emit(.{ .tool_start = .{ .id = id, .name = "execute", .arguments = "{}", .display = "work" } });
+    }
+    try o.showLive();
+    const crowded = plainText(liveFrame(&ed), &plain_buf);
+    try testing.expect(ed.region().height <= 24);
+    try expectPlain(crowded, "work");
+    try expectPlain(crowded, "Tasks 7/12 · T8");
+    try expectPlain(crowded, "Ask…");
+
+    // clearTodo resets state for /new.
+    o.clearTodo();
+    try testing.expectEqual(@as(usize, 0), o.todoCount());
 }
 
 test "the terminal keeps the conversation and failure tails, not machinery" {
@@ -1562,6 +2830,30 @@ fn liveFrame(ed: *tui.Editor) []const u8 {
     return ed.region().previous.written();
 }
 
+test "a ! command polls and animates outside a turn" {
+    const testing = std.testing;
+    var out_buf: [32768]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var err = Writer.fixed(&err_buf);
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+
+    try o.beginCommand("sleep 30");
+    try testing.expectEqual(@as(?i64, null), o.tty.started);
+    const next = o.tty.nextFrame();
+    var poll_fds: [1]std.posix.pollfd = undefined;
+    try o.poll(&poll_fds, -1);
+    try testing.expect(o.tty.now >= next);
+    // The row's own clock moves the spinner on, with no turn to time it.
+    o.tty.activities.items[0].started = o.tty.now - Tty.frame_ms;
+    try testing.expectEqualStrings("⠙", o.tty.frame());
+}
+
 test "silent work names its phase, tasks and current child command" {
     const testing = std.testing;
     var out_buf: [32768]u8 = undefined;
@@ -1574,6 +2866,7 @@ test "silent work names its phase, tasks and current child command" {
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
     defer o.deinit();
     o.tty.screen_override = .{ .cols = 81, .rows = 12 };
+    o.setStats(true);
 
     try o.beginTurn();
     try o.beginRequest();
@@ -1670,7 +2963,7 @@ test "the composer stays under the whole turn and catches typeahead" {
     // The finished line committed to scrollback, out of the region.
     try testing.expect(std.mem.find(u8, out.buffered(), "Working on") != null);
     try testing.expect(std.mem.startsWith(u8, liveFrame(&ed), "\n"));
-    try testing.expect(std.mem.find(u8, liveFrame(&ed), "zig build").? < std.mem.find(u8, liveFrame(&ed), "\n\n╭").?);
+    try testing.expect(std.mem.find(u8, liveFrame(&ed), " build").? < std.mem.find(u8, liveFrame(&ed), "\n\n╭").?);
     try expectPlain(liveFrame(&ed), "queued draft");
 
     // Nothing live at all is a blank and the composer, not a bare screen.
@@ -1889,6 +3182,46 @@ test "storage warnings stay on stderr outside the terminal" {
     }
 }
 
+test "stats stay by the composer after a turn, only while turned on" {
+    const testing = std.testing;
+    var out_buf: [32768]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var err = Writer.fixed(&err_buf);
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 81, .rows = 12 };
+    try testing.expect(!o.showsStats());
+    o.setStats(true);
+    try testing.expect(o.showsStats());
+
+    try o.beginTurn();
+    try o.beginRequest();
+    o.tty.request.?.start = o.tty.now - 1000;
+    try o.modelProgress(false, 80);
+    o.tty.request.?.stats.elapsed = 1000;
+    o.modelDone(12_300);
+    try o.emit(.{ .text = "Done." });
+    try o.finishTurn();
+    try expectPlain(liveFrame(&ed), "model  ↑12k ↓80 · 80.0 tok/s");
+    try expectPlain(liveFrame(&ed), "help");
+
+    o.setStats(false);
+    try testing.expectEqualStrings("", ed.chrome.?.footer_note);
+    o.setStats(true);
+    try testing.expect(ed.chrome.?.footer_note.len > 0);
+    o.clearStats();
+    try testing.expectEqualStrings("", ed.chrome.?.footer_note);
+
+    // No composer, as in every headless mode, means no stats at all.
+    o.composer = null;
+    try testing.expect(!o.showsStats());
+    o.composer = &ed;
+}
+
 test "a narrow footer keeps the whole metrics and drops shortcuts" {
     const testing = std.testing;
     var out_buf: [32768]u8 = undefined;
@@ -1916,4 +3249,64 @@ test "a narrow footer keeps the whole metrics and drops shortcuts" {
     try testing.expect(std.mem.find(u8, footer, "…") != null);
     try testing.expect(std.mem.find(u8, footer, "3s") != null);
     try testing.expectEqual(@as(?usize, null), std.mem.find(u8, footer, "Ctrl-C"));
+}
+
+test "transcript blocks are shaded by kind and replies are not" {
+    const testing = std.testing;
+    try testing.expectEqual(Output.Shading.none, Output.Shading.detect("1", "truecolor"));
+    try testing.expectEqual(Output.Shading.rgb, Output.Shading.detect("", "truecolor"));
+    try testing.expectEqual(Output.Shading.indexed, Output.Shading.detect(null, null));
+    for ([_]Output.Shading{ .rgb, .none }) |shading| {
+        var out: Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator, .shading = shading };
+        defer o.deinit();
+        const step = struct {
+            fn run(output: *Output, w: *Writer.Allocating, event: Event, class: ?Class) !void {
+                const from = w.written().len;
+                try output.emit(event);
+                const bytes = w.written()[from..];
+                const wanted = if (output.shading == .none) null else class;
+                const c = wanted orelse return testing.expect(std.mem.find(u8, bytes, "48;2;") == null);
+                var buf: [32]u8 = undefined;
+                const rgb = c.rgb();
+                const code = try std.fmt.bufPrint(&buf, "48;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
+                try testing.expect(std.mem.find(u8, bytes, code) != null);
+            }
+        }.run;
+        try step(&o, &out, .{ .text = "Plain reply.\n\n" }, null);
+        try step(&o, &out, .{ .tool_start = .{ .id = "a", .name = "execute", .arguments = "", .display = "ls" } }, .running);
+        try step(&o, &out, .{ .tool_end = .{ .id = "a", .name = "execute", .ok = true, .output = "" } }, .ok);
+        try step(&o, &out, .{ .tool_start = .{ .id = "b", .name = "execute", .arguments = "", .display = "no" } }, .running);
+        try step(&o, &out, .{ .tool_end = .{ .id = "b", .name = "execute", .ok = false, .output = "bad" } }, .failed);
+        try step(&o, &out, .{ .notice = "careful" }, .notice);
+    }
+}
+
+test "file changes settle inline, bounded, and redraw at another width" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var plain: [16384]u8 = undefined;
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    const edit = "edit\t7\t0\t12\t0\tsrc/a.zig\t1\t5\t-    old\t+    new\x1b[2J";
+    // Nothing is running, so nobody legitimate sent it.
+    try Output.childProgress(&o, edit);
+    try testing.expectEqual(0, out.written().len);
+
+    try o.emit(.{ .tool_start = .{ .id = "a", .name = "execute", .arguments = "", .display = "edit" } });
+    out.clearRetainingCapacity();
+    try Output.childProgress(&o, edit);
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b[2J") == null);
+    const seen = plainText(out.written(), &plain);
+    for ([_][]const u8{ "edit src/a.zig:12  -1 +5", "12 -     old", "12 +     new", "… 4 more changed lines" }) |wanted|
+        try expectPlain(seen, wanted);
+    for ([_]usize{ 1, 2, 8, 20 }) |cols| try o.drawChange(cols, change.Report.parse(edit), 1);
+
+    for (0..max_changes + 20) |_| try Output.childProgress(&o, "read\t7\t0\t1\t9\tb.txt\t0\t0");
+    try testing.expectEqual(max_changes + 1, o.tty.changes);
+    try o.emit(.{ .tool_end = .{ .id = "a", .name = "execute", .ok = true, .output = "" } });
+    try testing.expectEqual(0, o.tty.changes);
 }

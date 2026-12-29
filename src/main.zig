@@ -12,6 +12,8 @@ const Settings = settings_mod.Settings;
 const Agent = @import("agent.zig").Agent;
 const Output = @import("output.zig").Output;
 const session = @import("interactive.zig");
+const reload = @import("reload.zig");
+const modes = @import("modes.zig");
 
 const usage =
     \\usage: mcode [options] [prompt...]
@@ -19,7 +21,9 @@ const usage =
     \\       mcode login <provider> --api-key - | --api-key-env VAR
     \\       mcode logout <provider> | providers | models [provider]
     \\       mcode usage [--json]
+    \\       mcode modes [provider]
     \\       mcode settings [list] | get <key> | set <key> <value> | unset <key>
+    \\       mcode settings role [list] | set <name> <model> [options] | unset <name>
     \\
     \\Opens an interactive session, or answers one prompt and exits when -p or
     \\--json is given or when stdin or stdout is not a terminal.
@@ -29,9 +33,13 @@ const usage =
     \\      --no-tools         disable all tools and AGENTS.md context (single turn)
     \\      --system-file PATH replace the system prompt from PATH (implies --no-tools)
     \\      --json-object      request JSON object output where supported
+    \\      --max-tokens N     cap output tokens (e.g. 4096)
+    \\      --no-thinking      disable thinking on chat endpoints that support it
     \\      --serve            persistent headless JSONL mode on stdin/stdout (implies --no-tools --json)
     \\      --provider ID      claude, chatgpt, copilot, groq, … (mcode providers)
     \\  -m, --model NAME       model to use (MCODE_MODEL)
+    \\      --mode MODE        none, standard, auto, flex, spot, priority, fast or
+    \\                         ultrafast, where offered (mcode modes, MCODE_MODE)
     \\      --base-url URL     custom endpoint (MCODE_BASE_URL, key in MCODE_API_KEY)
     \\      --protocol P       chat, anthropic or responses, for a custom endpoint
     \\  -V, --version          show version and exit
@@ -60,14 +68,20 @@ const Options = struct {
     json: bool = false,
     /// Spawned by m.agent: one task in, the final answer out.
     agent: bool = false,
+    /// The settings role m.agent was asked for.
+    role: ?[]const u8 = null,
     no_tools: bool = false,
     json_object: bool = false,
+    max_tokens: ?u32 = null,
+    disable_thinking: bool = false,
     serve: bool = false,
     system_file: ?[]const u8 = null,
     version: bool = false,
     help: bool = false,
     choice: auth.Auth.Choice = .{},
     prompt: []const u8 = "",
+    /// Set by `/reload`: a descriptor holding the session, or `check`.
+    reload: ?[]const u8 = null,
 };
 
 const commands = [_][]const u8{ "login", "logout", "providers", "models" };
@@ -86,7 +100,7 @@ pub fn main(init: std.process.Init) !u8 {
     // child agents can't drift into the other arm halfway through a run.
     const harness_name = init.environ_map.get("MCODE_HARNESS") orelse "a";
     const harness = std.meta.stringToEnum(script.Harness, harness_name) orelse
-        return usageError(err, "MCODE_HARNESS must be a, b, explore, edit, or verify, not {s}", .{harness_name});
+        return usageError(err, "MCODE_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_tool, sread_slim), not {s}", .{harness_name});
 
     var args = init.minimal.args.iterate();
     _ = args.skip();
@@ -95,7 +109,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (first) |word| if (eql(word, "--mcode-tool")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
-        return script.worker(arena, io, out, err, rest.items, harness);
+        return script.worker(init.gpa, arena, io, init.environ_map, out, err, rest.items, harness);
     };
 
     // Usage is a local report. It shouldn't load credentials or read stdin.
@@ -113,6 +127,14 @@ pub fn main(init: std.process.Init) !u8 {
             else => return e,
         };
         return usage_mod.run(init.gpa, arena, io, out, err, path, if (as_json) .json else .text);
+    };
+
+    if (first) |word| if (eql(word, "modes")) {
+        const id: ?[]const u8 = args.next();
+        if (args.next()) |arg| return usageError(err, "unexpected argument {s}", .{arg});
+        if (id) |wanted| if (auth.find(wanted) == null) return usageError(err, "unknown provider {s}", .{wanted});
+        try modes.report(arena, out, id);
+        return 0;
     };
 
     // Settings are local too, and they have to stay reachable when the
@@ -134,6 +156,18 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer a.deinit();
 
+    // `/usage` asks for the model's context limit in a child it can abandon.
+    if (first) |word| if (eql(word, "--mcode-window")) {
+        var in_buf: [4096]u8 = undefined;
+        var in = Io.File.stdin().readerStreaming(io, &in_buf);
+        const text = try in.interface.allocRemaining(arena, .limited(64 * 1024));
+        const query = try std.json.parseFromSliceLeaky(auth.WindowQuery, arena, text, .{});
+        const models = a.fetchJson(query.url, .{ .headers = query.headers, .user_agent = query.user_agent }) catch return 1;
+        if (auth.contextWindow(models, query.model) orelse auth.contextWindow(models, query.base_model)) |n| try out.print("{d}\n", .{n});
+        try out.flush();
+        return 0;
+    };
+
     if (first) |word| for (commands) |command| if (eql(word, command)) {
         var ui: login.Ui = .{ .out = out, .err = err, .io = io, .arena = arena };
         const options = parseLogin(&args, err) catch |e| switch (e) {
@@ -153,7 +187,7 @@ pub fn main(init: std.process.Init) !u8 {
         };
     };
 
-    const options = parseArgs(arena, first, &args, err) catch |e| switch (e) {
+    var options = parseArgs(arena, first, &args, err) catch |e| switch (e) {
         error.Usage => return 2,
         else => return e,
     };
@@ -168,6 +202,33 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (!try loadSettings(&saved, err)) return 1;
+    // The flags carry the parent's selection; the role goes over it.
+    var moved = false;
+    if (options.role) |name| {
+        if (!options.agent) return usageError(err, "--mcode-role is internal; use m.agent --role", .{});
+        const role = saved.findRole(name) catch |e| switch (e) {
+            error.Settings => {
+                try err.print("mcode: {s}\n", .{saved.message});
+                try err.flush();
+                return 1;
+            },
+            else => return e,
+        };
+        moved = settings_mod.movesEndpoint(role, options.choice);
+        options.choice = settings_mod.roleChoice(role, options.choice);
+    }
+    // Asked after the credential and settings files have loaded, so a
+    // broken one is reported while the old process still has the session.
+    var carried: ?reload.State = null;
+    if (options.reload) |arg| {
+        if (eql(arg, "check")) {
+            try out.writeAll(reload.handshake);
+            try out.flush();
+            return 0;
+        }
+        const fd = std.fmt.parseInt(i32, arg, 10) catch return usageError(err, "--mcode-reload is internal; use /reload", .{});
+        carried = reload.load(arena, io, fd) catch return usageError(err, "--mcode-reload is internal; use /reload", .{});
+    }
 
     const stdin_tty = try Io.File.stdin().isTty(io);
     const interactive = !options.print and !options.json and !options.agent and !options.no_tools and !options.serve and stdin_tty and try Io.File.stdout().isTty(io);
@@ -191,9 +252,17 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return usageError(err, "no prompt given", .{});
     }
 
-    const config = a.resolve(saved.choose(options.choice)) catch |e| switch (e) {
-        error.Auth => {
+    // An expired sign-in is something /login fixes, so an interactive
+    // session opens anyway and connects once there's a working provider.
+    var problem: ?[]const u8 = null;
+    const config = a.resolve(if (carried != null and carried.?.pinned != null) carried.?.pinned.? else saved.choose(options.choice)) catch |e| switch (e) {
+        error.Auth => if (interactive and !a.mode_rejected and (carried != null or fixableInside(options.choice, init.environ_map))) signed_out: {
+            problem = a.message;
+            break :signed_out auth.Config.signed_out;
+        } else {
             try err.print("mcode: {s}\n", .{a.message});
+            if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("MCODE_MODE") == null)
+                try err.writeAll("The mode is saved; clear it with mcode settings unset mode.\n");
             try err.flush();
             return 1;
         },
@@ -204,11 +273,16 @@ pub fn main(init: std.process.Init) !u8 {
     defer provider.deinit();
     var output: Output = .{
         .mode = if (interactive) .tty else if (options.agent) .agent else if (options.json or options.serve) .json else .text,
+        .buffer_json = options.serve,
         .out = out,
         .err = err,
         .allocator = arena,
     };
     defer output.deinit();
+    output.shading = .detect(init.environ_map.get("NO_COLOR"), init.environ_map.get("COLORTERM"));
+    if (init.environ_map.get("MCODE_RETRIES")) |text|
+        provider.retries = std.fmt.parseInt(u8, text, 10) catch
+            return usageError(err, "MCODE_RETRIES must be a number from 0 to 255, not {s}", .{text});
     const depth = if (init.environ_map.get("MCODE_AGENT_DEPTH")) |text|
         std.fmt.parseInt(u8, text, 10) catch 0
     else
@@ -220,22 +294,35 @@ pub fn main(init: std.process.Init) !u8 {
         .stats_dir = init.environ_map.get("MCODE_STATS_DIR"),
         .trace = if (trace) |*t| t else null,
         // Internal child state, like trace correlation: a root invocation
-        // must probe the endpoint it actually resolved.
-        .stream_options_rejected = options.agent and eql(init.environ_map.get("MCODE_STREAM_OPTIONS_REJECTED") orelse "", "1"),
+        // must probe the endpoint it actually resolved, and so must a role
+        // that left its parent's.
+        .stream_options_rejected = options.agent and !moved and eql(init.environ_map.get("MCODE_STREAM_OPTIONS_REJECTED") orelse "", "1"),
         .no_tools = options.no_tools or options.serve or system_prompt != null,
         .json_object = options.json_object,
+        .max_tokens = options.max_tokens,
+        .disable_thinking = options.disable_thinking,
         .system_prompt = system_prompt,
+        .roles = try saved.rolesPrompt(),
+        .images_dir = Trace.statePath(arena, init.environ_map, "images") catch |e| switch (e) {
+            error.NoStateDirectory => null,
+            else => return e,
+        },
     });
     defer agent.deinit();
 
     interrupt.install();
     if (interactive) {
-        const label = try std.fmt.allocPrint(arena, "{s}/{s}", .{ config.id, config.model });
+        var connection: session.Connection = .{
+            .auth = &a,
+            .choice = options.choice,
+            .problem = problem,
+            .label = if (problem != null) "not signed in" else try session.label(arena, &config),
+        };
         const usage_path: ?[]const u8 = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
             error.NoStateDirectory => null,
             else => return e,
         };
-        try session.run(init.gpa, &agent, out, label, prompt, &saved, usage_path);
+        try session.run(init.gpa, &agent, out, &connection, prompt, &saved, usage_path, carried);
         return 0;
     }
     if (options.serve) {
@@ -254,6 +341,13 @@ pub fn main(init: std.process.Init) !u8 {
         else => return e,
     };
     return 0;
+}
+
+/// Signing in can't repair a launch that names an unknown provider or a
+/// custom endpoint without a model; those are still errors in the shell.
+fn fixableInside(launch: auth.Auth.Choice, env: *const std.process.Environ.Map) bool {
+    if (launch.provider orelse env.get("MCODE_PROVIDER")) |id| return auth.find(id) != null;
+    return launch.base_url == null and env.get("MCODE_BASE_URL") == null;
 }
 
 const ServeRequest = struct {
@@ -361,6 +455,14 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
             options.no_tools = true;
         } else if (eql(arg, "--json-object")) {
             options.json_object = true;
+        } else if (eql(arg, "--max-tokens")) {
+            const raw = it.next() orelse return missing(err, arg);
+            options.max_tokens = std.fmt.parseInt(u32, raw, 10) catch {
+                _ = try usageError(err, "invalid --max-tokens value {s}", .{raw});
+                return error.Usage;
+            };
+        } else if (eql(arg, "--no-thinking")) {
+            options.disable_thinking = true;
         } else if (eql(arg, "--serve")) {
             options.serve = true;
             options.json = true;
@@ -368,8 +470,12 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
         } else if (eql(arg, "--system-file")) {
             options.system_file = it.next() orelse return missing(err, arg);
             options.no_tools = true;
+        } else if (eql(arg, "--mcode-reload")) {
+            options.reload = it.next() orelse return missing(err, arg);
         } else if (eql(arg, "--mcode-agent")) {
             options.agent = true;
+        } else if (eql(arg, "--mcode-role")) {
+            options.role = it.next() orelse return missing(err, arg);
         } else if (eql(arg, "-V") or eql(arg, "--version")) {
             options.version = true;
         } else if (eql(arg, "-h") or eql(arg, "--help")) {
@@ -380,6 +486,12 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
             options.choice.provider = it.next() orelse return missing(err, arg);
         } else if (eql(arg, "--base-url")) {
             options.choice.base_url = it.next() orelse return missing(err, arg);
+        } else if (eql(arg, "--mode")) {
+            const value = it.next() orelse return missing(err, arg);
+            options.choice.mode = modes.Mode.parse(value) orelse {
+                _ = try usageError(err, "unknown mode {s}; use " ++ modes.names, .{value});
+                return error.Usage;
+            };
         } else if (eql(arg, "--protocol")) {
             const value = it.next() orelse return missing(err, arg);
             options.choice.protocol = std.meta.stringToEnum(auth.Protocol, value) orelse {
@@ -448,12 +560,20 @@ fn eql(a: []const u8, b: []const u8) bool {
 
 test {
     _ = @import("json.zig");
+    _ = @import("goal.zig");
+    _ = @import("image.zig");
     _ = @import("sse.zig");
     _ = @import("tools.zig");
+    _ = @import("change.zig");
     _ = script;
     _ = provider_mod;
     _ = auth;
     _ = session;
+    _ = reload;
+    _ = modes;
     _ = usage_mod;
     _ = settings_mod;
+    _ = @import("web_search.zig");
+    _ = @import("context_tools.zig");
+    _ = @import("agent.zig");
 }

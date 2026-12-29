@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const http = std.http;
 const auth = @import("auth.zig");
+const tui = @import("tui");
 const interrupt = @import("interrupt.zig");
 const sse = @import("sse.zig");
 const Tokens = @import("usage.zig").Tokens;
@@ -23,19 +24,47 @@ pub const Reply = struct {
     calls: std.ArrayList(Call) = .empty,
     finished: bool = false,
     truncated: bool = false,
+    /// Text, reasoning, or a tool call arrived. Protocol bookkeeping
+    /// events such as message_start don't count as a first token.
+    content: bool = false,
     failure: ?[]const u8 = null,
     tokens: Tokens = .{},
+    /// The service tier or speed the provider says it used.
+    tier: ?[]const u8 = null,
+
+    fn served(r: *Reply, arena: Allocator, value: ?[]const u8) !void {
+        const text = value orelse return;
+        if (r.tier) |old| if (std.mem.eql(u8, old, text)) return;
+        r.tier = try arena.dupe(u8, text);
+    }
+
+    /// Anthropic reports speed inside usage, beside a tier that says
+    /// nothing about fast mode.
+    fn servedSpeed(r: *Reply, arena: Allocator, usage: ?std.json.Value) !void {
+        const v = usage orelse return;
+        if (v != .object) return;
+        const speed = v.object.get("speed") orelse return;
+        if (speed == .string) try r.served(arena, speed.string);
+    }
 
     fn addText(r: *Reply, arena: Allocator, t: []const u8, out: *Output) !void {
         if (t.len == 0) return;
+        r.content = true;
         try r.text.appendSlice(arena, t);
         try out.emit(.{ .text = t });
+    }
+
+    fn addReasoning(r: *Reply, t: []const u8, out: *Output) !void {
+        if (t.len == 0) return;
+        r.content = true;
+        try out.emit(.{ .reasoning = t });
     }
 
     fn newCall(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), block: usize, id: ?[]const u8, name: ?[]const u8) !*Call {
         if (block > 1023) return error.BadToolIndex;
         while (blocks.items.len <= block) try blocks.append(arena, null);
         if (blocks.items[block]) |i| return &r.calls.items[i];
+        r.content = true;
         blocks.items[block] = r.calls.items.len;
         try r.calls.append(arena, .{});
         const call = &r.calls.items[r.calls.items.len - 1];
@@ -51,7 +80,10 @@ pub const Reply = struct {
 
     fn applyAnthropic(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), e: AnthropicEvent, out: *Output) !void {
         if (std.mem.eql(u8, e.type, "message_start")) {
-            if (e.message) |m| r.tokens.update(m.usage);
+            if (e.message) |m| {
+                r.tokens.update(m.usage);
+                try r.servedSpeed(arena, m.usage);
+            }
         } else if (std.mem.eql(u8, e.type, "content_block_start")) {
             if (e.content_block) |b| {
                 if (std.mem.eql(u8, b.type, "tool_use")) _ = try r.newCall(arena, blocks, e.index orelse 0, b.id, b.name);
@@ -59,10 +91,11 @@ pub const Reply = struct {
         } else if (std.mem.eql(u8, e.type, "content_block_delta")) {
             const d = e.delta orelse return;
             if (d.text) |t| try r.addText(arena, t, out);
-            if (d.thinking) |t| try out.emit(.{ .reasoning = t });
+            if (d.thinking) |t| try r.addReasoning(t, out);
             if (d.partial_json) |t| if (r.callAt(blocks, e.index orelse 0)) |c| try c.arguments.appendSlice(arena, t);
         } else if (std.mem.eql(u8, e.type, "message_delta")) {
             r.tokens.update(e.usage);
+            try r.servedSpeed(arena, e.usage);
             if (e.delta) |d| {
                 if (d.stop_reason) |reason| r.truncated = std.mem.eql(u8, reason, "max_tokens");
             }
@@ -76,7 +109,7 @@ pub const Reply = struct {
         if (std.mem.eql(u8, e.type, "response.output_text.delta")) {
             try r.addText(arena, e.delta orelse "", out);
         } else if (std.mem.endsWith(u8, e.type, "reasoning_summary_text.delta") or std.mem.endsWith(u8, e.type, "reasoning_text.delta")) {
-            if (e.delta) |t| try out.emit(.{ .reasoning = t });
+            if (e.delta) |t| try r.addReasoning(t, out);
         } else if (std.mem.eql(u8, e.type, "response.output_item.added")) {
             if (e.item) |item| if (std.mem.eql(u8, item.type, "function_call")) {
                 const c = try r.newCall(arena, blocks, block, item.call_id orelse item.id, item.name);
@@ -90,7 +123,10 @@ pub const Reply = struct {
                 if (item.arguments) |args| if (c.arguments.items.len == 0) try c.arguments.appendSlice(arena, args);
             };
         } else if (std.mem.eql(u8, e.type, "response.completed") or std.mem.eql(u8, e.type, "response.incomplete")) {
-            if (e.response) |resp| r.tokens.update(resp.usage);
+            if (e.response) |resp| {
+                r.tokens.update(resp.usage);
+                try r.served(arena, resp.service_tier);
+            }
             r.finished = true;
             r.truncated = std.mem.eql(u8, e.type, "response.incomplete");
         } else if (std.mem.eql(u8, e.type, "response.failed") or std.mem.eql(u8, e.type, "error")) {
@@ -102,6 +138,7 @@ pub const Reply = struct {
     fn applyChunk(r: *Reply, arena: Allocator, chunk: Chunk, out: *Output) !void {
         // The final usage chunk often has no choices.
         r.tokens.update(chunk.usage orelse if (chunk.x_groq) |g| g.usage else null);
+        try r.served(arena, chunk.service_tier);
         for (chunk.choices) |choice| try r.apply(arena, choice, out);
     }
 
@@ -110,17 +147,15 @@ pub const Reply = struct {
         const index = delta.index orelse
             if (delta.id != null or r.calls.items.len == 0) r.calls.items.len else r.calls.items.len - 1;
         if (index > 255) return error.BadToolIndex;
+        r.content = true;
         while (r.calls.items.len <= index) try r.calls.append(arena, .{});
         return &r.calls.items[index];
     }
 
     fn apply(r: *Reply, arena: Allocator, choice: Choice, out: *Output) !void {
         const d = choice.delta;
-        if (d.reasoning orelse d.reasoning_content) |t| try out.emit(.{ .reasoning = t });
-        if (d.content) |t| if (t.len > 0) {
-            try r.text.appendSlice(arena, t);
-            try out.emit(.{ .text = t });
-        };
+        if (d.reasoning orelse d.reasoning_content) |t| try r.addReasoning(t, out);
+        if (d.content) |t| try r.addText(arena, t, out);
         for (d.tool_calls orelse &.{}) |delta| {
             const call = try r.callFor(arena, delta);
             // Ids and names arrive whole, and some servers repeat them.
@@ -139,6 +174,7 @@ pub const Reply = struct {
 const Chunk = struct {
     choices: []const Choice = &.{},
     usage: ?std.json.Value = null,
+    service_tier: ?[]const u8 = null,
     x_groq: ?struct { usage: ?std.json.Value = null } = null,
     @"error": ?std.json.Value = null,
 };
@@ -186,6 +222,7 @@ const ResponsesEvent = struct {
     response: ?struct {
         @"error": ?struct { message: ?[]const u8 = null } = null,
         usage: ?std.json.Value = null,
+        service_tier: ?[]const u8 = null,
     } = null,
 };
 
@@ -215,6 +252,52 @@ const InteractiveRead = struct {
     }
 };
 
+/// One HTTP attempt, including a refused or interrupted one. Offsets are
+/// monotonic milliseconds from just before connection setup; started_ms
+/// places that attempt beside tool and child records from other processes.
+pub const RequestTiming = struct {
+    started_ms: i64,
+    elapsed_ms: i64 = 0,
+    head_ms: ?i64 = null,
+    first_event_ms: ?i64 = null,
+    first_content_ms: ?i64 = null,
+    finished_ms: ?i64 = null,
+    status: ?u16 = null,
+    ok: bool = false,
+    connection_reused: bool = false,
+    stale_connection_retry: bool = false,
+    request_bytes: usize,
+    retry_delay_ms: ?u64 = null,
+    tokens: Tokens = .{},
+};
+
+pub const TimingSink = struct {
+    context: *anyopaque,
+    record: *const fn (*anyopaque, RequestTiming) void,
+};
+
+const TimingState = struct {
+    io: std.Io,
+    started: std.Io.Timestamp,
+    timing: RequestTiming,
+
+    fn init(io: std.Io, request_bytes: usize) TimingState {
+        return .{
+            .io = io,
+            .started = std.Io.Clock.awake.now(io),
+            .timing = .{
+                .started_ms = std.Io.Clock.real.now(io).toMilliseconds(),
+                .request_bytes = request_bytes,
+            },
+        };
+    }
+
+    fn elapsed(s: *const TimingState) i64 {
+        return s.started.durationTo(std.Io.Clock.awake.now(s.io)).toMilliseconds();
+    }
+};
+
+
 pub const Provider = struct {
     gpa: Allocator,
     client: http.Client,
@@ -223,11 +306,22 @@ pub const Provider = struct {
     user_agent: []const u8,
     protocol: auth.Protocol,
     parser: sse.Parser,
+    mode: @import("modes.zig").Mode = .none,
+    /// The model ID the mode swapped in, if it did.
+    variant: ?[]const u8 = null,
     /// Explains the last `error.Provider`.
     message_buf: [1024]u8 = undefined,
     message: []const u8 = "",
     /// HTTP status from the latest response, when one arrived.
     status: ?u16 = null,
+    /// How often one request may be resent after a rate limit or overload.
+    retries: u8 = default_retries,
+    retryable: bool = false,
+    retry_after_ms: ?u64 = null,
+
+    pub const default_retries = 5;
+    /// Past this much waiting on one request, the error is more useful.
+    const max_wait_ms = 120_000;
 
     /// `arena` must outlive the provider.
     pub fn init(gpa: Allocator, arena: Allocator, io: std.Io, config: Config) !Provider {
@@ -239,8 +333,39 @@ pub const Provider = struct {
             .headers = config.headers,
             .user_agent = config.user_agent,
             .protocol = config.protocol,
+            .mode = config.mode,
+            .variant = variantOf(config),
             .parser = .{ .gpa = gpa },
         };
+    }
+
+    /// Points later requests at another resolved provider.
+    pub fn configure(p: *Provider, config: Config) !void {
+        p.uri = try std.Uri.parse(config.endpoint);
+        p.headers = config.headers;
+        p.user_agent = config.user_agent;
+        p.protocol = config.protocol;
+        p.mode = config.mode;
+        p.variant = variantOf(config);
+    }
+
+    fn variantOf(config: Config) ?[]const u8 {
+        return if (std.mem.eql(u8, config.model, config.chosenModel())) null else config.model;
+    }
+
+    /// The mode is a likely reason for a refusal, and it may have picked a
+    /// model ID the user never typed, so an error names both. They come
+    /// before the provider's text, which can be long enough to be cut.
+    fn refused(p: *Provider, text: []const u8, wait_ms: ?u64) error{Provider} {
+        var buf: [400]u8 = undefined;
+        const context: []const u8 = if (p.mode == .none)
+            ""
+        else if (p.variant) |model|
+            std.fmt.bufPrint(&buf, " in {t} mode as {s}", .{ p.mode, model }) catch ""
+        else
+            std.fmt.bufPrint(&buf, " in {t} mode", .{p.mode}) catch "";
+        if (wait_ms) |ms| return p.fail("HTTP {d}{s}: {s} (retry after {d}s)", .{ p.status.?, context, text, ms / 1000 });
+        return p.fail("HTTP {d}{s}: {s}", .{ p.status.?, context, text });
     }
 
     pub fn deinit(p: *Provider) void {
@@ -249,26 +374,94 @@ pub const Provider = struct {
     }
 
     /// Sends `body` and fills `reply`, which keeps partial text on failure.
-    pub fn stream(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output) !void {
-        p.status = null;
-        if (out.composer != null) try out.beginRequest();
-        p.streamInner(arena, body, reply, out) catch |err| {
-            if (interrupt.requested()) return error.Interrupted;
-            switch (err) {
-                error.Provider, error.OutOfMemory => |e| return e,
-                else => return p.fail("request failed: {t}", .{err}),
+    pub fn stream(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, sink: ?TimingSink) !void {
+        var attempt: u8 = 0;
+        var waited: u64 = 0;
+        while (true) : (attempt += 1) {
+            p.status = null;
+            p.retryable = false;
+            p.retry_after_ms = null;
+            if (out.composer != null) try out.beginRequest();
+            var state: ?TimingState = if (sink != null) TimingState.init(p.client.io, body.len) else null;
+            const timing: ?*TimingState = if (state) |*s| s else null;
+            p.streamInner(arena, body, reply, out, timing) catch |err| {
+                if (interrupt.requested()) {
+                    p.recordTiming(sink, timing, reply, false);
+                    return error.Interrupted;
+                }
+                switch (err) {
+                    error.Provider => {
+                        // Only a refused request is retryable. Once a 200
+                        // starts streaming, a resend could repeat output.
+                        if (p.retryable and attempt < p.retries) {
+                            var random: [2]u8 = undefined;
+                            p.client.io.random(&random);
+                            const delay = retryDelay(attempt, p.retry_after_ms, std.mem.readInt(u16, &random, .little));
+                            if (waited +| delay <= max_wait_ms) {
+                                waited += delay;
+                                if (timing) |s| s.timing.retry_delay_ms = delay;
+                                p.recordTiming(sink, timing, reply, false);
+                                try p.waitToRetry(delay, attempt + 1, out);
+                                continue;
+                            }
+                        }
+                        p.recordTiming(sink, timing, reply, false);
+                        return error.Provider;
+                    },
+                    error.OutOfMemory => |e| {
+                        p.recordTiming(sink, timing, reply, false);
+                        return e;
+                    },
+                    else => {
+                        p.recordTiming(sink, timing, reply, false);
+                        return p.fail("request failed: {t}", .{err});
+                    },
+                }
+            };
+            // A shut-down socket can also look like a clean end of stream.
+            const interrupted = interrupt.requested();
+            p.recordTiming(sink, timing, reply, !interrupted);
+            if (interrupted) return error.Interrupted;
+            return;
+        }
+    }
+
+    fn recordTiming(p: *Provider, sink: ?TimingSink, timing: ?*TimingState, reply: *Reply, ok: bool) void {
+        const state = timing orelse return;
+        state.timing.elapsed_ms = state.elapsed();
+        state.timing.status = p.status;
+        state.timing.ok = ok;
+        if (ok) state.timing.tokens = reply.tokens;
+        sink.?.record(sink.?.context, state.timing);
+    }
+
+    fn waitToRetry(p: *Provider, delay: u64, attempt: u8, out: *Output) !void {
+        const until = tui.session.milliseconds() + @as(i64, @intCast(delay));
+        try out.beginRetry(p.status.?, until, delay, attempt, p.retries);
+        // std's poll resumes after EINTR, so short slices keep Ctrl-C prompt.
+        while (!interrupt.requested()) {
+            const left = until - tui.session.milliseconds();
+            if (left <= 0) break;
+            const slice: i32 = @intCast(@min(left, 50));
+            if (out.composer != null) {
+                var fds: [1]std.posix.pollfd = undefined;
+                try out.poll(&fds, slice);
+            } else {
+                var none: [0]std.posix.pollfd = .{};
+                _ = try std.posix.poll(&none, slice);
             }
-        };
-        // A shut-down socket can also look like a clean end of stream.
+        }
+        out.endRetry();
         if (interrupt.requested()) return error.Interrupted;
     }
 
-    fn streamInner(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output) !void {
+    fn streamInner(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, timing: ?*TimingState) !void {
         var req: http.Client.Request = undefined;
         var response: http.Client.Response = undefined;
         var input: InteractiveRead = .{ .io = p.client.io, .out = out };
         while (true) {
             const reused = p.client.connection_pool.free.first != null;
+            if (timing) |s| s.timing.connection_reused = reused;
             req = try p.client.request(.POST, p.uri, .{
                 .redirect_behavior = .not_allowed,
                 .headers = .{
@@ -288,7 +481,10 @@ pub const Provider = struct {
                 req.connection.?.closing = true;
                 req.deinit();
                 // The server may have dropped an idle pooled connection.
-                if (reused and !interrupt.requested()) continue;
+                if (reused and !interrupt.requested()) {
+                    if (timing) |s| s.timing.stale_connection_retry = true;
+                    continue;
+                }
                 return err;
             };
             break;
@@ -298,13 +494,25 @@ pub const Provider = struct {
         // A pooled connection outlives this request's input adapter.
         defer req.connection.?.stream_reader.io = input.io;
 
+        if (timing) |s| s.timing.head_ms = s.elapsed();
         const status = response.head.status;
         p.status = @backingInt(status);
+        // Reading the body invalidates the header bytes.
+        if (status != .ok) p.retry_after_ms = retryAfter(response.head.iterateHeaders());
         var transfer_buf: [8192]u8 = undefined;
         const reader = response.reader(&transfer_buf);
         if (status != .ok) {
             const text = reader.allocRemaining(arena, .limited(64 * 1024)) catch "";
-            return p.fail("HTTP {d}: {s}", .{ @backingInt(status), errorMessage(arena, text) });
+            // An exhausted balance is also a 429, but waiting won't refill it.
+            p.retryable = switch (p.status.?) {
+                // 498 is Groq out of flex capacity; 408 is OpenAI timing
+                // out a queued flex request.
+                408, 429, 498, 503, 529 => std.mem.find(u8, text, "insufficient_quota") == null,
+                else => false,
+            };
+            if (p.retryable) if (p.retry_after_ms) |ms| if (ms > max_wait_ms)
+                return p.refused(errorMessage(arena, text), ms);
+            return p.refused(errorMessage(arena, text), null);
         }
 
         var event_arena: std.heap.ArenaAllocator = .init(p.gpa);
@@ -314,6 +522,9 @@ pub const Provider = struct {
         var blocks: std.ArrayList(?usize) = .empty;
         var call_bytes: usize = 0;
         while (try p.parser.next(reader)) |data| {
+            if (timing) |s| if (data.len > 0 and s.timing.first_event_ms == null) {
+                s.timing.first_event_ms = s.elapsed();
+            };
             if (data.len == 0 or std.mem.eql(u8, data, "[DONE]")) continue;
             _ = event_arena.reset(.retain_capacity);
             const scratch = event_arena.allocator();
@@ -337,6 +548,12 @@ pub const Provider = struct {
                     if (reply.failure) |message| return p.fail("{s}", .{message});
                 },
             }
+            if (timing) |s| {
+                if (reply.content and s.timing.first_content_ms == null)
+                    s.timing.first_content_ms = s.elapsed();
+                if (reply.finished and s.timing.finished_ms == null)
+                    s.timing.finished_ms = s.elapsed();
+            }
             if (out.composer != null) {
                 var current = reply.calls.items.len;
                 for (reply.calls.items) |*call| current += call.id.items.len + call.name.items.len + call.arguments.items.len;
@@ -346,6 +563,7 @@ pub const Provider = struct {
         }
         if (!reply.finished) return p.fail("the stream ended before the reply was complete", .{});
         reply.tokens.finish(p.protocol == .anthropic);
+        if (out.composer != null) out.modelDone(reply.tokens.input);
     }
 
     fn exchange(req: *http.Client.Request, body: []const u8) !http.Client.Response {
@@ -368,6 +586,49 @@ pub const Provider = struct {
         return error.Provider;
     }
 };
+
+fn retryAfter(headers: http.HeaderIterator) ?u64 {
+    var it = headers;
+    var result: ?u64 = null;
+    while (it.next()) |h| {
+        // The millisecond form is more precise, so it wins in either order.
+        if (std.ascii.eqlIgnoreCase(h.name, "retry-after-ms")) {
+            if (wholeNumber(h.value)) |ms| return ms;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) {
+            if (wholeNumber(h.value)) |s| result = s *| 1000;
+        }
+    }
+    return result;
+}
+
+/// Rounds a decimal up. An HTTP date gives null, leaving plain backoff.
+fn wholeNumber(value: []const u8) ?u64 {
+    const text = std.mem.trim(u8, value, " \t");
+    const dot = std.mem.findScalar(u8, text, '.') orelse return std.fmt.parseInt(u64, text, 10) catch null;
+    const whole = std.fmt.parseInt(u64, text[0..dot], 10) catch return null;
+    const fraction = std.mem.trimEnd(u8, text[dot + 1 ..], "0");
+    return whole +| @intFromBool(fraction.len > 0);
+}
+
+/// The server's wait, or 1s doubling. Jitter only adds to it, so parallel
+/// subagents spread out without resending before the server allows it.
+fn retryDelay(attempt: u8, retry_after_ms: ?u64, random: u16) u64 {
+    const backoff = @as(u64, 1000) << @intCast(@min(attempt, 6));
+    const asked = retry_after_ms orelse 0;
+    const wait = if (asked > 0) asked else backoff;
+    const spread: u64 = @min(wait / 4, 2000);
+    return wait +| spread * random / std.math.maxInt(u16);
+}
+
+test "retry waits honor the server and otherwise back off" {
+    try std.testing.expectEqual(1000, retryDelay(0, null, 0));
+    try std.testing.expectEqual(10_000, retryDelay(3, 0, std.math.maxInt(u16)));
+    try std.testing.expectEqual(7000, retryDelay(4, 7000, 0));
+    try std.testing.expectEqual(62_000, retryDelay(0, 60_000, std.math.maxInt(u16)));
+    try std.testing.expectEqual(3000, retryAfter(.init("HTTP/1.1 429 x\r\nRetry-After: 2.5\r\n\r\n")).?);
+    try std.testing.expectEqual(40, retryAfter(.init("HTTP/1.1 429 x\r\nretry-after-ms: 40\r\nretry-after: 1\r\n\r\n")).?);
+    try std.testing.expectEqual(null, retryAfter(.init("HTTP/1.1 429 x\r\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\n\r\n")));
+}
 
 /// Digs `error.message` out of an error body, or returns the body itself.
 fn errorMessage(arena: Allocator, text: []const u8) []const u8 {

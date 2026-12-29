@@ -17,8 +17,15 @@ Without arguments on a terminal it opens an interactive session. With
 
 At the interactive prompt, type `/help` to list commands. Both `/new` and
 `./new` start a fresh conversation with the same model and project
-instructions, clearing the screen back to the banner. Prompts are still
-available with Up, but the model no longer sees the previous turns.
+instructions, clearing the screen back to the banner and clearing any active
+task list. `/todo` hides or shows the live task panel, even while a turn is
+running. Prompts are still available with Up, but the model no longer sees
+the previous turns.
+
+Transcript blocks are shaded by kind: your prompts, running tools, finished
+tools, subagents, failures, notices, questions and `!` output each have their
+own background, and replies have none. Without `COLORTERM=truecolor` most kinds
+share greys, and `NO_COLOR` turns the shading off.
 
 The transcript keeps the conversation in front. Replies render as Markdown
 in a gutter at a readable measure, wrapped by words as they stream, while
@@ -27,7 +34,12 @@ reasoning appears only as `thinking…` in the composer footer. A `mermaid` or
 carry the same source in its optional `mmd` detail when the branches belong
 with that call. A tool call runs
 as one live line and settles in place with its outcome; successful output
-doesn't enter scrollback, and failures keep their diagnostic tail.
+doesn't enter scrollback, and failures keep their diagnostic tail. While a
+script runs, each `m.read` shows its file and line range, and each `m.edit`
+and `m.write` shows the lines it changed, up to 24 added and 16 removed.
+Subagents show their edits and writes but not their reads. This is only for
+you: the model gets the same results as before, and headless output doesn't
+change.
 `--json` still carries every full event.
 
 The prompt is a small inline editor. Alt- or Shift-Enter adds a line, the
@@ -37,23 +49,71 @@ move by word, pasted text keeps its line breaks, and a draft taller than the
 screen scrolls within the prompt instead of losing its top. The composer
 stays editable even while the model or a tool is silent. Press Enter to
 steer the current run: your messages go to the model in order with the
-next request, after any tool results. The composer stays fixed at the bottom
+next request, after any tool results. Start a prompt with `->` to
+queue it instead: the arrow leaves the text, the frame changes color and says
+so, and Backspace at the start of the draft turns it off again, leaving the `-` for
+the next Backspace. Waiting tasks
+are listed above the frame, and each queued task starts its own turn, in order, once the
+current run finishes. Ctrl-C or a failed run drops the queue, and Up recalls
+what it held. The composer stays fixed at the bottom
 of the terminal, idle and during turns alike, and its footer carries the
 spinner: the current phase or command, elapsed time, and the provider's
 token rate when reported. Tools and subagents keep their own live rows above
 it, and the gap that holds the composer down never reaches scrollback. An unsent draft
 stays in place when the run ends. Local commands wait until the run finishes,
-except `/settings`, which opens over the composer right away.
+except `/login` and `/settings`, which open over the composer right away.
+
+Ctrl-V pastes an image from the clipboard, using `wl-paste` on Wayland or
+`xclip` on X11. It shows as a small picture icon in your text, and
+the model gets the picture along with it. The icon needs a Nerd Font, which
+Ghostty has built in. You can paste several, and Backspace
+removes one whole. PNG, JPEG, WebP and GIF up to 3.75 MB work, and the
+model has to accept images. Copies stay in `~/.local/state/mcode/images`
+(under `$XDG_STATE_HOME` if set) until you delete them. Your terminal's own
+paste shortcut still pastes text.
 
 - `/clear` clears the screen without resetting the conversation (Ctrl-L).
+- `/goal TEXT` works toward a goal across as many turns as it takes. When
+  the model stops without saying the goal is done or blocked, mcode starts
+  the next turn. Steer it as usual by typing. Ctrl-C pauses it right away;
+  `/goal pause` waits for the current turn. `/goal resume` or `.` continues,
+  `/goal` shows the goal, and `/goal clear` drops it. If the model is blocked
+  on you, your next prompt continues the goal. It also pauses after a
+  provider error, two turns without a tool call, or 50 turns. The model
+  judges completion itself, so check work that matters. `/new` and `/reload`
+  drop the goal; after a reload, Up recalls it.
 - `/model` shows the active provider and model.
-- `/usage` shows recorded token use, including responses from the current
-  session.
+- `/usage` shows what fills the current context, then recorded token use,
+  including responses from the current session.
+- `/login` picks a provider to sign in to, and `/login claude` goes straight
+  to that provider's sign-in. Both use the `/settings` panel. If a saved
+  sign-in has expired or been revoked, mcode still opens and says so; sign
+  in with `/login` and the session connects right away. The highlighted
+  provider's logo shows beside the list and its sign-in when the panel is
+  wide enough.
 - `/settings` opens a panel over the composer, even while mcode is
-  working. It contains provider logins and model selection from the
-  provider's live catalog. The conversation you're in keeps its current
+  working. It contains provider logins, model selection from the
+  provider's live catalog, and the token stats switch. The conversation you're in keeps its current
   model; changes apply the next time mcode starts.
+- `/reload` restarts into the mcode binary now on disk, in the same terminal
+  and with the conversation, its model, and your prompt history intact. When
+  working on mcode itself, run `!zig build --release=small`, then `/reload`.
+  The system prompt, tools and `AGENTS.md` are read fresh, so the next
+  request misses the provider's prompt cache once. If the new build doesn't
+  start, the running session stays as it was. The task panel isn't carried.
 - `/exit` or `/quit` closes mcode. Double Ctrl-C also exits.
+
+Two shortcuts work without a slash:
+
+- `.` on its own continues the conversation. If the last prompt failed
+  before any reply, it sends that prompt again.
+- `!command` runs in Bash without a model turn. Its output appears in the
+  transcript and joins the conversation, so your next prompt can refer to
+  it. There's no timeout; Ctrl-C cancels it. Each command starts in mcode's
+  directory with no stdin, so `cd` doesn't persist and full-screen programs
+  won't work.
+
+Typed during a turn, both wait until it finishes.
 
 All commands accept either `/` or `./` and run locally. A mistyped name
 such as `/comamnd` gets a local error instead of costing a model turn.
@@ -99,15 +159,64 @@ travel in argv. A custom `--base-url` never receives a catalog
 credential, though `login <provider> --base-url` can point a saved key at
 your own gateway on purpose.
 
+### Inference modes
+
+    mcode modes                       # what each provider offers
+    mcode --mode flex -p "..."        # one run; MCODE_MODE does the same
+    mcode settings set mode flex      # saved for the current provider
+    /mode priority                    # this session, keeping the conversation
+
+`flex` and `spot` trade speed or availability for price or higher limits.
+`priority`, `fast` and `ultrafast` usually cost more. `standard` asks for
+ordinary capacity where a provider has a name for it, `auto` lets the
+provider choose, and `none`, the default, sends nothing. mcode translates
+these to each provider's request: a `service_tier` value, Anthropic's
+`speed`, Vercel's gateway option, or a separate model ID on Fireworks,
+Together, Moonshot, Baseten, MiniMax, Nebius, Novita and Hugging Face.
+
+A mode the provider doesn't offer is an error before any request. Whether
+your model and plan include it is the provider's call, and mcode doesn't
+keep a list of models; a refusal names the mode and any swapped model ID.
+Flex requests can queue for minutes, so give scripts with subagents a longer
+timeout. If the reply names a different tier, mcode says so
+once. Exhausted capacity is retried in the same mode and never moved to a
+dearer one. Subagents and `/reload` keep the mode; switching provider clears
+a saved one. A mode that changes the model ID starts a new prompt cache.
+Batch APIs aren't modes here, since an agent needs each reply to continue.
+
+### Rate limits
+
+A request refused with HTTP 408, 429, 498, 503 or 529 is sent again, up to five times.
+mcode waits as long as `Retry-After` asks, or backs off from one second,
+doubling each time; a little jitter keeps parallel subagents from returning
+together. The composer footer counts down, headless runs say so on stderr, and
+Ctrl-C cancels the wait. It gives up at once when the total wait would pass two
+minutes or OpenAI reports an exhausted quota. A reply that has started
+streaming is never resent. A subagent's waits still count against its script's
+timeout. `MCODE_RETRIES` changes the limit, and `0` turns retries off.
+
 ## Settings
 
-At the chat prompt, `/settings` has two rows: provider login and model.
+At the chat prompt, `/settings` has four rows: provider login, model,
+inference mode, and token stats.
 Enter on a provider signs in when needed — account sign-in, a hidden API
 key, or a local server — then fetches that provider's model catalog.
 Arrows choose from the catalog and typing filters it; you never have to
 know or enter a model ID. `L` signs in to a provider again, and Esc steps
 back without changing the model. Login and catalog requests don't block
 a running turn, whose output keeps landing above the panel.
+
+Token stats sit in the footer under the composer: `↑` input tokens, `↓`
+output tokens and tok/s for the latest response, as the provider reports
+them. The rate covers the whole request, including the wait for the first
+token. Enter on the row turns them on or off right away, and
+`mcode settings set stats off` does the same from the shell. They're on
+by default and exist only in the interactive session.
+
+While subagents run, each row shows how full its context is, such as
+`ctx 17%`, as of its latest reply. If the provider doesn't list the model's
+limit, the row shows tokens instead (`ctx 34k`). Chat endpoints report this
+only while tracing is on, and terminals under 54 columns leave it out.
 
 In the shell, `mcode settings` shows the effective defaults and where
 each one came from:
@@ -120,8 +229,8 @@ each one came from:
     mcode settings set trace off
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
-`anthropic`, or `responses`, for a custom endpoint), and `trace` (`on`
-or `off`). A catalog provider and a custom endpoint are one choice, and
+`anthropic`, or `responses`, for a custom endpoint), `mode`, `trace` (`on`
+or `off`), and `stats` (`on` or `off`). A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and
@@ -132,10 +241,30 @@ needs one, comes from `MCODE_API_KEY`.
 Flags win over settings, and so do `MCODE_PROVIDER`, `MCODE_MODEL`,
 `MCODE_BASE_URL`, and `MCODE_TRACE`, each for a single run. Choosing a
 provider or endpoint for one run inherits nothing saved, model
-included, which is also why subagents always keep their parent's exact
-provider and model.
+included, which is also why subagents keep their parent's exact
+provider and model unless a role says otherwise.
 `mcode models` without a provider and the marker in `mcode providers`
 follow the same selection as a normal run.
+
+### Model roles
+
+A role names a model for one kind of delegated work, so a subagent can run
+on something cheaper or stronger than its parent:
+
+    mcode settings role set fast MODEL --description "simple lookups"
+    mcode settings role set review MODEL --provider claude --description "reviewing diffs"
+    mcode settings role                  # list them
+    mcode settings role unset fast
+
+The system prompt lists your roles with their descriptions, and the model
+picks one with `m.agent --role review`. Without `--role` a subagent keeps
+its parent's provider, model and mode. A role without `--provider` runs on
+its parent's endpoint, so its model has to exist there; one with a provider
+uses that provider's own sign-in. A role uses its own `--mode` or none, never
+its parent's. Subagents started by a role's subagent stay on that role's
+model unless they name another. An unknown role fails before any request.
+New roles reach the prompt the next time mcode starts. With no roles, the
+prompt doesn't change.
 
 Settings live in `settings.json` beside the credential file, at 0600.
 Keys never go in that file or in argv: the panel sends a hidden key
@@ -175,7 +304,8 @@ and hands that evidence back for a turn:
 
 `m.agent` is the same idea taken one level up: it runs this binary again on
 a complete task, rather than maintaining a second agent loop in-process.
-The child uses the same provider and model and resolves its own credential,
+The child uses the same provider and model, or those of a
+[role](#model-roles), and resolves its own credential,
 so the script never carries a key. It starts with the system prompt and
 `AGENTS.md` instead of the parent's conversation, can use every script
 function itself, and returns only its final answer. Several children in an
@@ -183,6 +313,49 @@ function itself, and returns only its final answer. Several children in an
 stay in the parent script. Delegation stops two levels deep, and a child
 shares the script's timeout and process group, so cancelling the parent
 doesn't leave its work running.
+
+`m.todo` updates a read-only task panel shown between live tool rows and the
+composer during multi-step work (up to 12 short items). Pass one task per
+line on stdin to set or replace the list, a 1-based number to mark earlier
+items done and make that item current, or `done` when finished. Completed
+lists settle to a single summary line at turn end; unfinished lists print in
+full and persist until finished or cleared with `/new`. Subagents' `m.todo`
+calls are ignored so they cannot overwrite the parent list.
+
+    m.todo <<'LIST'
+    Read the auth code
+    Add token refresh
+    Run the tests
+    LIST
+    m.todo 2
+    zig build test
+    m.todo done
+
+`m.ask` pauses an interactive script for one decision only you can make, and
+the same script carries on with your answer, so a question doesn't cost a
+model turn. Give it a question and up to six short choices, or no choices for
+a typed answer. Arrows or digits pick a choice, typing writes another answer
+instead, and Esc fails the command rather than answering it emptily. Time
+spent answering doesn't count against the script's timeout, and any chat
+draft or queued guidance waits untouched underneath. Headless runs and
+subagents have no user, so they don't see `m.ask` and can't call it; it also
+stays outside `m.parallel`, where several questions would fight for the
+keyboard.
+
+    target=$(m.ask 'Which release should I prepare?' stable preview)
+    printf 'Selected: %s\n' "$target"
+
+`m.web_search` searches the web using the first available configured
+provider (`PERPLEXITY_API_KEY`, `ANTHROPIC_SEARCH_API_KEY` or stored
+`claude`/`anthropic`, stored `chatgpt` Codex, stored `xai` or `XAI_API_KEY`,
+`EXA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`, `SEARXNG_ENDPOINT`, or a
+credential-free DuckDuckGo HTML fallback). Pass `--provider P` (including
+keyless `exa` MCP when explicitly requested), `--limit N` (1–20), and
+`--recency day|week|month|year` before the query; `MCODE_WEB_SEARCH_PROVIDER`
+sets a default provider. Google-style directives (`site:`, `-site:`, `inurl:`,
+`intitle:`, `filetype:`, `after:`, `before:`) are mapped natively where
+supported and leniently post-filtered otherwise, relaxing any constraint that
+would empty the results.
 
 An `AGENTS.md` in the working directory is read at startup and placed in
 the same system context as mcode's own prompt, in every protocol. This
@@ -203,7 +376,8 @@ a sandbox.
 mcode records the token counts a provider reports for each completed model
 response, including plain answers, tool turns and subagents. The report
 groups the last 24 hours, the last seven days and all recorded history, then
-breaks all of it down by provider and model. Cache reads and writes sit inside
+breaks all of it down by provider, model and inference mode, with a separate
+row when the provider reported serving a different tier. Cache reads and writes sit inside
 input, and reasoning sits inside output, so those subsets aren't counted
 twice. When a response doesn't report a count, the report marks the affected
 figure with `+` instead of treating the request as free; `--json` also gives
@@ -214,13 +388,27 @@ backfill work from before recording existed, failed or interrupted responses
 don't get invented counts, and a provider that reports nothing still shows
 up as an unreported request. Records live in private JSONL files under the
 state directory described below, in `mcode/usage/` rather than with tool
-traces, and carry only the time, provider, model and token counts.
-Neither form reads credentials or makes a network request. `/usage`
+traces, and carry only the time, provider, model, mode, any different tier served,
+and token counts.
+Inside a session, `/usage` starts with the context window as one block of
+equal squares, coloured by the system prompt, `AGENTS.md`, tool definitions,
+user messages, replies, tool calls and tool results, with free space grey
+and a legend alongside or below. Providers count only whole requests, so the split is
+an estimate by size, scaled from the last reported input count or from four
+bytes per token before there is one. The limit comes from the provider's
+model list; if it doesn't give one, the grid shows only what's used. The
+shell form has no live conversation to show.
+
+The shell form reads no credentials and makes no network request. `/usage`
+never calls the model, but fetches that model list once for each connection,
+waiting at most 1.5 seconds. `/usage`
+graphs`/usage`
 graphs fourteen rolling 24-hour periods and scales each model against
-the largest; the shell form keeps the wider table.
+the largest, split into uncached input, cache reads and output; the shell form keeps the wider table.
 `MCODE_TRACE=0`, or `trace` set to `off` in settings, turns usage
-recording off along with tool traces, and chat requests then don't ask
-the provider to include usage either. Some strict chat endpoints reject
+recording off along with tool traces, and headless chat requests then
+don't ask the provider to include usage either. An interactive session
+still asks while token stats are on. Some strict chat endpoints reject
 that optional request field; when one returns 400 or 422, mcode retries
 the request once without it and remembers the rejection for that process
 and its subagents if the retry works.
@@ -248,6 +436,16 @@ records; the script and what it returned are the record. mcode doesn't add
 prompts, reasoning or credentials, although a script or its output may
 contain sensitive text of its own — a spawning script, for instance,
 contains its subagent's task.
+
+Request timing lives beside it under `requests/`, one record per HTTP
+attempt rather than per logical model request. It records when connection
+setup began and the monotonic offsets for response head, first SSE event,
+first text, reasoning or tool content, protocol finish, and attempt end.
+Refused, interrupted and transport-failed attempts stay in the log, with
+status when one arrived, planned retry delay, connection reuse, request
+size, token counts on success, and the same depth, run and parent IDs as
+tool traces. It doesn't contain prompts, reasoning, response text or
+credentials.
 
 Subagents write separate files, so parallel work can't interleave lines.
 Their records share the root `run_id` and name the spawning call in
@@ -333,7 +531,7 @@ threads, no allocation per frame once the largest frame has been drawn.
 
 Session resume, compaction (a full context window comes back as a
 provider error), Google and Bedrock sign-ins, MCP, extensions, permission
-prompts, retries on rate limits, and anything but Linux.
+prompts, and anything but Linux.
 
 ## Checks
 

@@ -4,6 +4,7 @@ const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
 const interrupt = @import("interrupt.zig");
+const change_mod = @import("change.zig");
 
 pub const Definition = struct {
     name: []const u8,
@@ -58,12 +59,20 @@ pub const natives = [_]struct {
 
 /// The request's `tools` field, in each protocol's shape.
 pub fn renderSchemas(comptime protocol: @import("auth.zig").Protocol, comptime definitions: []const Definition) []const u8 {
+    return renderSchemasOpts(protocol, definitions, false);
+}
+
+pub fn renderSchemasOpts(comptime protocol: @import("auth.zig").Protocol, comptime definitions: []const Definition, comptime cache_last: bool) []const u8 {
     comptime var out: []const u8 = "[";
     inline for (definitions, 0..) |d, i| {
         if (i > 0) out = out ++ ",";
+        const cc = if (cache_last and protocol == .anthropic and i + 1 == definitions.len)
+            ",\"cache_control\":{\"type\":\"ephemeral\"}"
+        else
+            "";
         out = out ++ switch (protocol) {
             .chat => "{\"type\":\"function\",\"function\":{\"name\":\"" ++ d.name ++ "\",\"description\":\"" ++ d.description ++ "\",\"parameters\":" ++ d.parameters ++ "}}",
-            .anthropic => "{\"name\":\"" ++ d.name ++ "\",\"description\":\"" ++ d.description ++ "\",\"input_schema\":" ++ d.parameters ++ "}",
+            .anthropic => "{\"name\":\"" ++ d.name ++ "\",\"description\":\"" ++ d.description ++ "\",\"input_schema\":" ++ d.parameters ++ cc ++ "}",
             .responses => "{\"type\":\"function\",\"name\":\"" ++ d.name ++ "\",\"description\":\"" ++ d.description ++ "\",\"parameters\":" ++ d.parameters ++ ",\"strict\":false}",
         };
     }
@@ -74,7 +83,12 @@ pub const max_bytes = 50 * 1024;
 const max_lines = 2000;
 const max_edit_file = 16 * 1024 * 1024;
 
-pub const Result = struct { ok: bool, text: []const u8 };
+pub const Result = struct {
+    ok: bool,
+    text: []const u8,
+    /// What a file operation did, for the terminal; the model never sees it.
+    change: ?change_mod.Change = null,
+};
 
 /// A native tool called from inside a script, with shell arguments and, for
 /// `write`, the script's stdin as the content. Bash needs no entry here: the
@@ -89,17 +103,26 @@ pub fn runNative(arena: Allocator, io: Io, name: []const u8, args: []const []con
         var numbers: [2]?usize = .{ null, null };
         for (args[1..], 0..) |arg, i| numbers[i] = std.fmt.parseInt(usize, arg, 10) catch
             return failure(arena, "offset and limit must be non-negative integers, not \"{s}\"", .{arg});
-        return asResult(arena, read(arena, io, .{ .path = args[0], .offset = numbers[0], .limit = numbers[1] }));
+        var result = try asResult(arena, read(arena, io, .{ .path = args[0], .offset = numbers[0], .limit = numbers[1] }));
+        if (result.ok) {
+            const first = @max(numbers[0] orelse 1, 1);
+            const last = if (std.mem.findScalarLast(u8, result.text, '\n')) |i| result.text[i + 1 ..] else result.text;
+            const partial = last.len > 0 and !std.mem.startsWith(u8, last, "[more follows; ");
+            result.change = .{ .kind = .read, .path = args[0], .line = first, .end = first - 1 + std.mem.countScalar(u8, result.text, '\n') + @intFromBool(partial) };
+        }
+        return result;
     }
     if (std.mem.eql(u8, name, "write")) {
         if (args.len != 1) return failure(arena, "usage: {s}", .{natives[1].usage});
-        return asResult(arena, write(arena, io, .{ .path = args[0], .content = content }));
+        var result = try asResult(arena, write(arena, io, .{ .path = args[0], .content = content }));
+        if (result.ok) result.change = .{ .kind = .write, .path = args[0], .new = content };
+        return result;
     }
     if (std.mem.eql(u8, name, "edit")) {
         if (args.len != 3) return failure(arena, "usage: {s}", .{natives[2].usage});
         return asResult(arena, edit(arena, io, .{ .path = args[0], .old = args[1], .new = args[2], .evidence = evidence }));
     }
-    return failure(arena, "no script function \"{s}\"; use m.read, m.write, m.edit, m.agent, m.parallel or m.guide", .{name});
+    return failure(arena, "no script function \"{s}\"; use search to find available functions", .{name});
 }
 
 pub fn asResult(arena: Allocator, result: anytype) error{OutOfMemory}!Result {
@@ -111,6 +134,12 @@ pub fn asResult(arena: Allocator, result: anytype) error{OutOfMemory}!Result {
 
 fn success(arena: Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!Result {
     return .{ .ok = true, .text = try std.fmt.allocPrint(arena, fmt, args) };
+}
+
+fn withChange(result: Result, change: change_mod.Change) Result {
+    var out = result;
+    out.change = change;
+    return out;
 }
 
 pub fn failure(arena: Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!Result {
@@ -193,7 +222,64 @@ fn context(out: *std.ArrayList(u8), arena: Allocator, text: []const u8, at: usiz
     });
 }
 
+/// Where an anchor would match if its escapes meant what the model
+/// thought they meant. Each \n, \t or \r may match either itself or
+/// its decoded byte, because exact source lines often contain a
+/// string literal like "\n" and get joined by the same two characters;
+/// decoding the whole anchor would ruin the first kind while fixing
+/// the second. At least one escape has to decode, or this is just the
+/// literal search that already missed.
+fn escapedMatch(text: []const u8, old: []const u8) ?usize {
+    const decoded = struct {
+        fn of(bytes: []const u8) ?u8 {
+            if (bytes.len < 2 or bytes[0] != '\\') return null;
+            return switch (bytes[1]) {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                else => null,
+            };
+        }
+        fn match(rest_in: []const u8, old_in: []const u8, changed_in: bool) bool {
+            var rest = rest_in;
+            var want = old_in;
+            while (true) {
+                if (want.len == 0) return changed_in;
+                if (of(want)) |c| {
+                    if (rest.len > 0 and rest[0] == c and match(rest[1..], want[2..], true)) return true;
+                    if (rest.len < 2 or !std.mem.eql(u8, rest[0..2], want[0..2])) return false;
+                    rest = rest[2..];
+                    want = want[2..];
+                    continue;
+                }
+                if (rest.len == 0 or rest[0] != want[0]) return false;
+                rest = rest[1..];
+                want = want[1..];
+            }
+        }
+    };
+    if (old.len == 0) return null;
+    var has_escape = false;
+    for (0..old.len -| 1) |i| if (decoded.of(old[i..]) != null) {
+        has_escape = true;
+    };
+    if (!has_escape) return null;
+    for (text, 0..) |c, i| {
+        if (c != old[0] and c != (decoded.of(old) orelse old[0])) continue;
+        if (decoded.match(text[i..], old, false)) return i;
+    }
+    return null;
+}
+
 fn missingEdit(arena: Allocator, text: []const u8, args: EditArgs) !Result {
+    // m.edit receives literal Bash strings, so a model that joins exact
+    // source lines with \n inside single quotes misses every time and
+    // the generic message sends it back to reread text it already had
+    // right. Name that case whenever the decoded anchor would match,
+    // with or without the evidence experiment.
+    if (escapedMatch(text, args.old)) |at| {
+        return failure(arena, "old was not found in {s}, but it matches at line {d} once literal \\n escapes become real newlines: m.edit takes literal Bash strings, so use a real multiline quoted string or heredoc variables, not \\n inside single quotes. The file is unchanged", .{ args.path, 1 + std.mem.countScalar(u8, text[0..at], '\n') });
+    }
     const message = try failure(arena, "old was not found in {s}; read the file and copy the text exactly", .{args.path});
     if (!args.evidence) return message;
     // A literal anchor is a lead, never permission to perform a fuzzy edit.
@@ -225,7 +311,15 @@ fn edit(arena: Allocator, io: Io, args: EditArgs) !Result {
     }
     const result = try std.mem.concat(arena, u8, &.{ text[0..at], args.new, text[at + args.old.len ..] });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = args.path, .data = result });
-    return success(arena, "edited {s} at line {d}", .{ args.path, 1 + std.mem.countScalar(u8, text[0..at], '\n') });
+    const change = change_mod.ofEdit(args.path, text, result, at, args.old.len, args.new.len);
+    const line = 1 + std.mem.countScalar(u8, text[0..at], '\n');
+    // A single-line anchor can match while the replacement still joins
+    // lines with a literal escape, which lands in the source as two
+    // characters. Say so now; it's cheap to ignore when a string
+    // literal meant it, and it saves a repair turn when it didn't.
+    if (std.mem.find(u8, args.new, "\\n") != null and std.mem.find(u8, args.old, "\\n") == null)
+        return withChange(try success(arena, "edited {s} at line {d} (note: the replacement contains literal \\n, two characters, not a newline; ignore this if a string literal meant it)", .{ args.path, line }), change);
+    return withChange(try success(arena, "edited {s} at line {d}", .{ args.path, line }), change);
 }
 
 const BashArgs = struct { command: []const u8, timeout: ?u31 = null };
@@ -243,9 +337,10 @@ pub const Progress = struct {
     line: *const fn (*anyopaque, []const u8) Io.Writer.Error!void,
 };
 
-const ShellUi = struct {
+pub const ShellUi = struct {
     progress: ?Progress = null,
     output: ?*@import("output.zig").Output = null,
+    compact: bool = false,
 };
 
 /// A root script leads its own process group, so Ctrl-C or a timeout can
@@ -253,9 +348,12 @@ const ShellUi = struct {
 /// the same reason; its own timeout sweeps only its descendants.
 pub fn shell(arena: Allocator, io: Io, prelude: []const u8, command: []const u8, timeout: ?u31, own_group: bool, ui: ?ShellUi) !Result {
     if (std.mem.findScalar(u8, command, 0) != null) return failure(arena, "Bash scripts cannot contain NUL bytes", .{});
+    const hooks = ui orelse ShellUi{};
     // Fd 3 keeps the stderr pipe for progress before stderr joins the result.
     // On its own line so that a syntax error in the command is captured too.
-    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", prelude, command });
+    // A composer means a user is there, which is the whole licence `m.ask`
+    // needs; headless and subagent scripts never get the flag.
+    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null) "__mcode_interactive=1\n" else "", prelude, command });
     var child = try std.process.spawn(io, .{
         .argv = &.{ "bash", "-c", script },
         .stdin = .ignore,
@@ -285,14 +383,25 @@ pub fn shell(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
         undefined, // composer, only while waiting for the process
     };
     const seconds: i64 = timeout orelse 120;
-    const deadline = nowMs() + seconds * 1000;
+    var deadline = nowMs() + seconds * 1000;
     var tail: Tail = .{ .arena = arena };
-    const hooks = ui orelse ShellUi{};
+    var compact_out: CompactOutput = .{ .arena = arena, .limit = max_bytes, .preserve_head = false };
     var lines: Lines = .{ .arena = arena, .progress = hooks.progress };
     var timed_out = false;
+    var paused_at: ?i64 = null;
     while (true) {
-        const left = deadline - nowMs();
-        if (left <= 0 and !timed_out) {
+        // Time the user spends answering `m.ask` isn't run time, so the
+        // deadline moves by however long a question was up.
+        if (hooks.output) |out| {
+            if (out.questions.active()) {
+                if (paused_at == null) paused_at = nowMs();
+            } else if (paused_at) |at| {
+                deadline += nowMs() - at;
+                paused_at = null;
+            }
+        }
+        const left = if (paused_at != null) 1000 else deadline - nowMs();
+        if (paused_at == null and left <= 0 and !timed_out) {
             timed_out = true;
             stop(arena, io, pid, own_group);
         }
@@ -303,7 +412,10 @@ pub fn shell(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
             _ = try posix.poll(fds[0..3], wait_ms);
         }
         if (fds[2].revents != 0 and !try lines.readFrom(progress_pipe)) fds[2].fd = -1;
-        if (fds[1].revents != 0 and !try tail.readFrom(pipe)) fds[1].fd = -1;
+        if (fds[1].revents != 0) {
+            const alive = if (hooks.compact) try compact_out.readFrom(pipe) else try tail.readFrom(pipe);
+            if (!alive) fds[1].fd = -1;
+        }
         if (fds[0].revents != 0) break;
     }
     // Take what is already in the pipes, bounded in case a survivor keeps writing.
@@ -312,12 +424,18 @@ pub fn shell(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
     while ((fds[1].fd >= 0 or fds[2].fd >= 0) and rounds < 256) : (rounds += 1) {
         if (try posix.poll(fds[0..3], 0) == 0) break;
         if (fds[2].revents != 0 and !try lines.readFrom(progress_pipe)) fds[2].fd = -1;
-        if (fds[1].revents != 0 and !try tail.readFrom(pipe)) fds[1].fd = -1;
+        if (fds[1].revents != 0) {
+            const alive = if (hooks.compact) try compact_out.readFrom(pipe) else try tail.readFrom(pipe);
+            if (!alive) fds[1].fd = -1;
+        }
     }
 
+    // Ctrl-C, a timeout or an early exit can leave a question up for a
+    // script that's gone; it doesn't outlive its script.
+    if (hooks.output) |out| out.questions.dropAll("the script ended before the question was answered");
     interrupt.clearChild();
     const term = try child.wait(io);
-    var out = try tail.finish();
+    var out = if (hooks.compact) try compact_out.finish() else try tail.finish();
     if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
     if (interrupt.requested()) {
         try out.appendSlice(arena, "[interrupted by the user]");
@@ -455,6 +573,153 @@ const Tail = struct {
     }
 };
 
+/// Strips ANSI CSI escapes and resolves `\r` progress overwrites while
+/// keeping either head+tail (for `fold`/`waterfill`) or a full-budget tail
+/// (for top-level `execute` so linear multi-file reads don't shrink tail space).
+pub const CompactOutput = struct {
+    arena: Allocator,
+    limit: usize = max_bytes,
+    preserve_head: bool = true,
+    head: std.ArrayList(u8) = .empty,
+    tail: std.ArrayList(u8) = .empty,
+    line_buf: std.ArrayList(u8) = .empty,
+    total: usize = 0,
+    ansi_state: enum { normal, esc, csi } = .normal,
+    ansi_len: usize = 0,
+    pending_cr: bool = false,
+
+    pub fn readFrom(c: *CompactOutput, fd: posix.fd_t) !bool {
+        var buf: [16 * 1024]u8 = undefined;
+        const n = try posix.read(fd, &buf);
+        if (n == 0) return false;
+        try c.feed(buf[0..n]);
+        return true;
+    }
+
+    pub fn feed(c: *CompactOutput, data: []const u8) !void {
+        for (data) |b| {
+            switch (c.ansi_state) {
+                .normal => {
+                    if (b == 0x1b) {
+                        c.ansi_state = .esc;
+                        c.ansi_len = 0;
+                    } else if (b == '\r') {
+                        c.pending_cr = true;
+                    } else if (b == '\n') {
+                        c.pending_cr = false;
+                        try c.line_buf.append(c.arena, '\n');
+                        try c.emit(c.line_buf.items);
+                        c.line_buf.shrinkRetainingCapacity(0);
+                    } else {
+                        if (c.pending_cr) {
+                            // Overwrite the current line (progress bar / spinner).
+                            c.line_buf.shrinkRetainingCapacity(0);
+                            c.pending_cr = false;
+                        }
+                        try c.line_buf.append(c.arena, b);
+                        if (c.line_buf.items.len >= 4096) {
+                            try c.emit(c.line_buf.items);
+                            c.line_buf.shrinkRetainingCapacity(0);
+                        }
+                    }
+                },
+                .esc => {
+                    if (b == '[') {
+                        c.ansi_state = .csi;
+                        c.ansi_len = 0;
+                    } else {
+                        // Drop two-byte escape or return to normal cleanly.
+                        c.ansi_state = .normal;
+                    }
+                },
+                .csi => {
+                    c.ansi_len += 1;
+                    if ((b >= 0x40 and b <= 0x7e) or c.ansi_len > 64) {
+                        c.ansi_state = .normal;
+                    }
+                },
+            }
+        }
+    }
+
+    fn emit(c: *CompactOutput, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        const head_cap = if (c.preserve_head) @max(@as(usize, 512), (c.limit * 35) / 100) else 0;
+        const tail_cap = c.limit -| head_cap;
+        c.total += chunk.len;
+        if (c.head.items.len < c.limit) {
+            const room = c.limit - c.head.items.len;
+            const take = @min(room, chunk.len);
+            try c.head.appendSlice(c.arena, chunk[0..take]);
+        }
+        if (tail_cap > 0) {
+            if (c.tail.items.len + chunk.len > 2 * tail_cap) {
+                const keep = @min(c.tail.items.len, tail_cap);
+                const drop = c.tail.items.len - keep;
+                std.mem.copyForwards(u8, c.tail.items[0..keep], c.tail.items[drop..]);
+                c.tail.shrinkRetainingCapacity(keep);
+            }
+            if (chunk.len >= tail_cap) {
+                c.tail.shrinkRetainingCapacity(0);
+                try c.tail.appendSlice(c.arena, chunk[chunk.len - tail_cap ..]);
+            } else {
+                try c.tail.appendSlice(c.arena, chunk);
+            }
+        }
+    }
+
+    pub fn finish(c: *CompactOutput) !std.ArrayList(u8) {
+        if (c.line_buf.items.len > 0) {
+            try c.emit(c.line_buf.items);
+            c.line_buf.shrinkRetainingCapacity(0);
+        }
+        if (c.total <= c.limit) return c.head;
+
+        if (!c.preserve_head) {
+            const tail_start = c.tail.items.len -| c.limit;
+            var tail_slice = c.tail.items[tail_start..];
+            if (std.mem.findScalar(u8, tail_slice[0 .. tail_slice.len / 2], '\n')) |nl| {
+                tail_slice = tail_slice[nl + 1 ..];
+            }
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(c.arena, "[showing the last {d} of {d} bytes]\n", .{ tail_slice.len, c.total });
+            try out.appendSlice(c.arena, tail_slice);
+            return out;
+        }
+
+        const marker_reserve: usize = 64;
+        const usable = c.limit -| marker_reserve;
+        const head_cap = @max(@as(usize, 128), (usable * 35) / 100);
+        const tail_cap = usable -| head_cap;
+        var head_slice = c.head.items[0..@min(c.head.items.len, head_cap)];
+        if (std.mem.findScalarLast(u8, head_slice, '\n')) |nl| {
+            if (nl >= head_slice.len / 3) head_slice = head_slice[0 .. nl + 1];
+        } else {
+            var end = head_slice.len;
+            while (end > 0 and head_slice[end - 1] & 0xC0 == 0x80) end -= 1;
+            head_slice = head_slice[0..end];
+        }
+
+        const tail_start = c.tail.items.len -| tail_cap;
+        var tail_slice = c.tail.items[tail_start..];
+        if (std.mem.findScalar(u8, tail_slice[0 .. tail_slice.len / 2], '\n')) |nl| {
+            tail_slice = tail_slice[nl + 1 ..];
+        } else {
+            var start: usize = 0;
+            while (start < tail_slice.len and tail_slice[start] & 0xC0 == 0x80) start += 1;
+            tail_slice = tail_slice[start..];
+        }
+
+        const omitted = c.total -| (head_slice.len + tail_slice.len);
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(c.arena, head_slice);
+        if (head_slice.len > 0 and head_slice[head_slice.len - 1] != '\n') try out.append(c.arena, '\n');
+        try out.print(c.arena, "[... omitted {d} of {d} bytes ...]\n", .{ omitted, c.total });
+        try out.appendSlice(c.arena, tail_slice);
+        return out;
+    }
+};
+
 fn nowMs() i64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
@@ -520,6 +785,36 @@ test "edit evidence shows bounded context without changing the file" {
     try testing.expect(bounded.text.len < 1200);
 }
 
+test "edit names literal escapes instead of sending the model back to read" {
+    var t: TestDir = .init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const path = try t.path("f");
+    const content = "    /// HTTP status when known.\n    provider_status: ?u16 = null,\n";
+    _ = try write(a, testing.io, .{ .path = path, .content = content });
+    // The exact failure from the ChatGPT traces: right text, wrong quoting.
+    const missed = try edit(a, testing.io, .{ .path = path, .old = "    /// HTTP status when known.\\n    provider_status: ?u16 = null,\\n", .new = "x" });
+    try testing.expect(!missed.ok);
+    try testing.expect(std.mem.find(u8, missed.text, "matches at line 1") != null);
+    try testing.expect(std.mem.find(u8, missed.text, "real multiline") != null);
+    try testing.expectEqualStrings(content, (try read(a, testing.io, .{ .path = path })).text);
+    // An unrelated miss keeps the generic message.
+    const other = try edit(a, testing.io, .{ .path = path, .old = "nope\\nmore", .new = "x" });
+    try testing.expect(std.mem.find(u8, other.text, "copy the text exactly") != null);
+    // Source that legitimately contains "\n", joined by the same two
+    // characters: each escape has to be free to match either way.
+    _ = try write(a, testing.io, .{ .path = path, .content = "const s = \"a\\n\";\nconst t = 2;\n" });
+    const mixed = try edit(a, testing.io, .{ .path = path, .old = "const s = \"a\\n\";\\nconst t = 2;", .new = "x" });
+    try testing.expect(!mixed.ok);
+    try testing.expect(std.mem.find(u8, mixed.text, "matches at line 1") != null);
+    _ = try write(a, testing.io, .{ .path = path, .content = content });
+    // A matching anchor whose replacement smuggles in a literal escape
+    // still lands, with a note.
+    const landed = try edit(a, testing.io, .{ .path = path, .old = "provider_status: ?u16 = null,", .new = "provider_status: ?u16 = null,\\n    request_id: ?[]const u8 = null," });
+    try testing.expect(landed.ok);
+    try testing.expect(std.mem.find(u8, landed.text, "literal \\n, two characters") != null);
+}
+
 test "read pages through a file without losing or repeating lines" {
     var t: TestDir = .init();
     defer t.deinit();
@@ -563,6 +858,28 @@ test "bash keeps the end of long output" {
     try testing.expect(r.ok);
     try testing.expect(r.text.len <= max_bytes + 100);
     try testing.expect(std.mem.endsWith(u8, r.text, "\n199999\n200000\n"));
+}
+
+test "compact output strips ANSI and CR progress bars and preserves head+tail" {
+    var t: TestDir = .init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+
+    var c: CompactOutput = .{ .arena = a, .limit = 2000 };
+    try c.feed("\x1b[32mSTART\x1b[0m\nloading 10%\rloading 50%\rloading 100%\n");
+    for (0..200) |i| {
+        const line = try std.fmt.allocPrint(a, "middle line {d:04} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", .{i});
+        try c.feed(line);
+    }
+    try c.feed("\x1b[31mEND_MARKER\x1b[0m\n");
+    const out = try c.finish();
+    try testing.expect(std.mem.find(u8, out.items, "START\n") != null);
+    try testing.expect(std.mem.find(u8, out.items, "loading 100%\n") != null);
+    try testing.expect(std.mem.find(u8, out.items, "loading 10%") == null);
+    try testing.expect(std.mem.find(u8, out.items, "\x1b[") == null);
+    try testing.expect(std.mem.find(u8, out.items, "[... omitted ") != null);
+    try testing.expect(std.mem.endsWith(u8, out.items, "END_MARKER\n"));
+    try testing.expect(out.items.len <= 2000);
 }
 
 test "bash returns when the shell exits though a background process holds the pipe" {

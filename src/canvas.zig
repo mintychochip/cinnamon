@@ -94,6 +94,10 @@ pub const Style = struct {
     }
 };
 
+/// A block background, with a text colour that stays readable on it
+/// whatever the terminal's own theme is.
+pub const Shade = struct { bg: Color, fg: Color };
+
 const Cell = struct {
     style: Style = .{},
     // This cell's cluster in Canvas.bytes. A blank has no bytes, whether it
@@ -262,6 +266,28 @@ pub const View = struct {
             col += width;
         }
         return col - (self.x + x);
+    }
+
+    /// Lay a shade under what's already drawn. Colours a cell chose for
+    /// itself stay.
+    pub fn tint(self: View, shade: Shade) void {
+        for (0..self.rows) |y| {
+            const row = (self.y + y) * self.canvas.cols;
+            for (self.canvas.cells.items[row + self.x ..][0..self.cols]) |*cell| {
+                if (cell.style.bg == .default) cell.style.bg = shade.bg;
+                if (cell.style.fg == .default) cell.style.fg = shade.fg;
+            }
+        }
+    }
+
+    /// Recolour cells already drawn, keeping their text and layout.
+    pub fn paint(self: View, x: usize, y: usize, cols: usize, style: Style) void {
+        if (x >= self.cols or y >= self.rows) return;
+        const row = (self.y + y) * self.canvas.cols + self.x + x;
+        for (self.canvas.cells.items[row..][0..@min(cols, self.cols - x)]) |*cell| {
+            if (style.fg != .default) cell.style.fg = style.fg;
+            if (style.dim) cell.style.dim = true;
+        }
     }
 
     /// Fill the view with blanks in `style`. The default style erases it;

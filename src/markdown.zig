@@ -3,6 +3,7 @@ const std = @import("std");
 const canvas = @import("canvas.zig");
 const widgets = @import("widgets.zig");
 const terminal = @import("terminal.zig");
+const highlight = @import("highlight.zig");
 const Svg = @import("svg.zig").Svg;
 const mermaid = @import("mermaid.zig");
 const dim_style: canvas.Style = .{ .dim = true };
@@ -224,7 +225,7 @@ pub const Markdown = struct {
                 parsed.fence = null;
                 return parsed;
             }
-            try o.addSpan(stripIndent(line, fence.indent), .{});
+            try o.addTokens(stripIndent(line, fence.indent), fence.lang, .{});
             parsed.plan = o.finishPlan(cols, code_plan);
             parsed.code_prev = true;
             return parsed;
@@ -257,7 +258,7 @@ pub const Markdown = struct {
         const base: canvas.Style = if (ctx.quoted) .{ .italic = true } else .{};
 
         if (!ctx.quoted and ind.cols <= 3) if (opensFence(rest)) |open| {
-            parsed.fence = .{ .marker = open.marker, .len = open.len, .indent = ind.cols };
+            parsed.fence = .{ .marker = open.marker, .len = open.len, .indent = ind.cols, .lang = .fromName(open.info) };
             parsed.code_prev = true;
             parsed.fence.?.diagram = if (o.svg_rows != 0 and std.ascii.eqlIgnoreCase(open.info, "svg"))
                 .svg
@@ -341,6 +342,27 @@ pub const Markdown = struct {
         try o.spans.append(o.allocator, .{ .text = text, .style = style });
     }
 
+    /// Highlight over a base style. A link keeps its one colour.
+    fn addTokens(o: *Markdown, text: []const u8, lang: highlight.Lang, st: InlineStyle) std.mem.Allocator.Error!void {
+        if (lang == .prose and st.style.fg != .default) return o.addStyled(text, st);
+        var tokens: highlight.Tokens = .{ .text = text, .lang = lang };
+        // Runs of one style stay one span.
+        var start: usize = 0;
+        var run = st;
+        while (tokens.next()) |token| {
+            var styled = st;
+            if (token.style.fg != .default) styled.style.fg = token.style.fg;
+            if (token.style.dim) styled.style.dim = true;
+            if (!std.meta.eql(styled, run)) {
+                const at = tokens.i - token.text.len;
+                try o.addStyled(text[start..at], run);
+                start = at;
+                run = styled;
+            }
+        }
+        try o.addStyled(text[start..], run);
+    }
+
     fn addStyled(o: *Markdown, text: []const u8, st: InlineStyle) std.mem.Allocator.Error!void {
         if (text.len == 0 or !st.strike) return o.addSpan(text, st.style);
         // Style has no strikethrough, so the combining stroke carries
@@ -373,12 +395,12 @@ pub const Markdown = struct {
             switch (c) {
                 '\\' => {
                     if (i + 1 < s.len and isPunct(s[i + 1])) {
-                        try o.addStyled(s[plain..i], st);
+                        try o.addTokens(s[plain..i], .prose, st);
                         try o.addStyled(s[i + 1 .. i + 2], st);
                         i += 2;
                         plain = i;
                     } else if (i + 1 == s.len and provisional) {
-                        try o.addStyled(s[plain..i], st);
+                        try o.addTokens(s[plain..i], .prose, st);
                         i = s.len;
                         plain = i;
                     } else i += 1;
@@ -391,14 +413,15 @@ pub const Markdown = struct {
                         i = at;
                         continue;
                     }
-                    try o.addStyled(s[plain..i], st);
+                    try o.addTokens(s[plain..i], .prose, st);
                     var content = s[at .. close orelse s.len];
                     if (close != null and content.len >= 2 and content[0] == ' ' and content[content.len - 1] == ' ' and
                         std.mem.trim(u8, content, " ").len > 0) content = content[1 .. content.len - 1];
                     var code = st;
                     code.style.fg = .cyan;
                     code.style.dim = false;
-                    try o.addStyled(content, code);
+                    if (highlight.isPath(content, .code)) code.style.fg = highlight.path_style.fg;
+                    try o.addTokens(content, if (highlight.isCommand(content)) .shell else .plain, code);
                     i = if (close) |cl| cl + n else s.len;
                     plain = i;
                 },
@@ -412,7 +435,7 @@ pub const Markdown = struct {
                         i += 1;
                         continue;
                     };
-                    try o.addStyled(s[plain..i], st);
+                    try o.addTokens(s[plain..i], .prose, st);
                     var link_style = st;
                     link_style.style.fg = .cyan;
                     link_style.style.underline = true;
@@ -439,12 +462,12 @@ pub const Markdown = struct {
                     };
                     const inside = s[i + 1 .. close];
                     if (std.mem.eql(u8, inside, "br") or std.mem.eql(u8, inside, "br/") or std.mem.eql(u8, inside, "br /")) {
-                        try o.addStyled(s[plain..i], st);
+                        try o.addTokens(s[plain..i], .prose, st);
                         try o.addStyled(" ", st);
                         i = close + 1;
                         plain = i;
                     } else if (isAutolink(inside)) {
-                        try o.addStyled(s[plain..i], st);
+                        try o.addTokens(s[plain..i], .prose, st);
                         var link_style = st;
                         link_style.style.fg = .cyan;
                         link_style.style.underline = true;
@@ -459,7 +482,7 @@ pub const Markdown = struct {
                         i += 1;
                         continue;
                     };
-                    try o.addStyled(s[plain..i], st);
+                    try o.addTokens(s[plain..i], .prose, st);
                     try o.addStyled(entity.text, st);
                     i += entity.len;
                     plain = i;
@@ -478,7 +501,7 @@ pub const Markdown = struct {
                     }
                     if (after >= s.len) {
                         if (provisional) {
-                            try o.addStyled(s[plain..i], st);
+                            try o.addTokens(s[plain..i], .prose, st);
                             i = s.len;
                             plain = i;
                         } else i += run;
@@ -489,7 +512,7 @@ pub const Markdown = struct {
                         i += run;
                         continue;
                     }
-                    try o.addStyled(s[plain..i], st);
+                    try o.addTokens(s[plain..i], .prose, st);
                     var inner = st;
                     if (c == '~') inner.strike = true else if (len == 1) {
                         inner.style.italic = true;
@@ -513,7 +536,7 @@ pub const Markdown = struct {
                         i += 1;
                         continue;
                     };
-                    try o.addStyled(s[plain..i], st);
+                    try o.addTokens(s[plain..i], .prose, st);
                     var link_style = st;
                     link_style.style.fg = .cyan;
                     link_style.style.underline = true;
@@ -525,13 +548,13 @@ pub const Markdown = struct {
                 else => i += 1,
             }
         }
-        try o.addStyled(s[plain..], st);
+        try o.addTokens(s[plain..], .prose, st);
     }
 };
 
 const Bar = struct { x: usize, style: canvas.Style };
 const Diagram = enum { svg, mermaid, mmd };
-const Fence = struct { marker: u8, len: usize, indent: usize, diagram: ?Diagram = null };
+const Fence = struct { marker: u8, len: usize, indent: usize, diagram: ?Diagram = null, lang: highlight.Lang = .plain };
 const code_plan: Block = .{ .x = 2, .wrap = .cells, .bars = .{ .{ .x = 0, .style = dim_style }, null } };
 
 /// Content rows exclude the optional paragraph break before the block.
@@ -887,6 +910,15 @@ test "Markdown documents measure, wrap, and keep code literal" {
     try std.testing.expect(std.mem.find(u8, result.bytes, "**not bold**") != null);
     try std.testing.expect(std.mem.find(u8, result.bytes, "\x1b]8") == null);
     try std.testing.expect(std.mem.findScalar(u8, result.bytes, 0x07) == null);
+}
+
+test "replies highlight fences, inline commands and file names" {
+    const allocator = std.testing.allocator;
+    const result = try renderedMarkdown(allocator, 60, 12, "See src/a.zig and `b.zig`, run `git log -3`.\n```bash\nzig build --release\n```\n```zig\nconst x = 1;\n```");
+    defer allocator.free(result.bytes);
+    for ([_][]const u8{ "\x1b[38;5;75msrc/a.zig", "\x1b[38;5;75mb.zig", "\x1b[32mgit", "\x1b[35m-3", "\x1b[32mzig", "\x1b[35m--release", "\x1b[35mconst" }) |wanted| {
+        try std.testing.expect(std.mem.find(u8, result.bytes, wanted) != null);
+    }
 }
 
 test "streaming previews don't advance Markdown state" {

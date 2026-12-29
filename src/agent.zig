@@ -3,15 +3,18 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const interrupt = @import("interrupt.zig");
 const json = @import("json.zig");
+const image = @import("image.zig");
 const script = @import("script.zig");
 const explore = @import("explore.zig");
 const tools = @import("tools.zig");
 const Trace = @import("trace.zig");
 const Output = @import("output.zig").Output;
 const provider_mod = @import("provider.zig");
+const Context = @import("usage.zig").Context;
 const Provider = provider_mod.Provider;
 const Reply = provider_mod.Reply;
 const Config = @import("auth.zig").Config;
+const modes = @import("modes.zig");
 
 const preamble =
     \\You are mcode, a coding agent working in the user's terminal.
@@ -22,6 +25,10 @@ const system_prompt = preamble ++ script.prompt ++ tail;
 const decision_system_prompt = preamble ++ script.decision_prompt ++ tail;
 const edit_system_prompt = preamble ++ script.edit_prompt ++ tail;
 const verify_system_prompt = preamble ++ script.verify_prompt ++ tail;
+const sread_system_prompt = preamble ++ script.sread_prompt ++ tail;
+const scontext_system_prompt = preamble ++ script.scontext_prompt ++ tail;
+const sread_tool_system_prompt = preamble ++ script.sread_tool_prompt ++ tail;
+const sread_slim_system_prompt = preamble ++ script.sread_slim_prompt ++ tail;
 
 pub const Agent = struct {
     gpa: Allocator,
@@ -32,6 +39,10 @@ pub const Agent = struct {
     /// appends to the same system and tool prefix.
     body: Io.Writer.Allocating,
     prefix_len: usize,
+    /// Bytes of AGENTS.md inside the system prompt.
+    project_len: usize = 0,
+    /// The last reported input count and the body size it covered.
+    measured: ?struct { tokens: u64, bytes: usize } = null,
     /// Holds one model reply and its tool results.
     scratch: std.heap.ArenaAllocator,
     config: Config,
@@ -41,12 +52,20 @@ pub const Agent = struct {
     /// Set only when a chat endpoint rejects the optional usage field and
     /// the same request then succeeds without it.
     stream_options_rejected: bool = false,
+    /// One notice per mode when the provider serves another tier.
+    tier_noticed: bool = false,
     /// Tool-free constrained mode: sends no tool schemas, never executes any
     /// tool calls, and skips AGENTS.md / cwd context when used with a caller
     /// system prompt.
     no_tools: bool = false,
     /// Request JSON-object output on protocols that support it (chat).
     json_object: bool = false,
+    /// Optional output token cap (used for structured-JSON parity).
+    max_tokens: ?u32 = null,
+    /// Disable reasoning/thinking on chat models that accept the toggle.
+    disable_thinking: bool = false,
+    /// Replaces mcode's built-in system prompt, cwd, and AGENTS.md.
+    custom_system: ?[]const u8 = null,
     harness: script.Harness = .a,
     explored: bool = false,
     next_id: usize = 0,
@@ -58,6 +77,13 @@ pub const Agent = struct {
     search_calls: usize = 0,
     tool_failures: usize = 0,
 
+    images_dir: ?[]const u8 = null,
+    /// The settings roles, as system prompt text; empty without any.
+    roles: []const u8 = "",
+    /// The reply that ended the last run normally, valid until the next
+    /// request; null when the run was interrupted, refused or cut off.
+    answer: ?[]const u8 = null,
+
     pub const Options = struct {
         harness: script.Harness = .a,
         stats_dir: ?[]const u8 = null,
@@ -65,8 +91,13 @@ pub const Agent = struct {
         stream_options_rejected: bool = false,
         no_tools: bool = false,
         json_object: bool = false,
+        max_tokens: ?u32 = null,
+        disable_thinking: bool = false,
         /// Replaces mcode's built-in system prompt, cwd, and AGENTS.md.
         system_prompt: ?[]const u8 = null,
+        /// Where pasted images live; null leaves their markers as text.
+        images_dir: ?[]const u8 = null,
+        roles: []const u8 = "",
     };
 
     const suffix = "]}";
@@ -89,32 +120,88 @@ pub const Agent = struct {
             .stream_options_rejected = options.stream_options_rejected,
             .no_tools = options.no_tools,
             .json_object = options.json_object,
+            .max_tokens = options.max_tokens,
+            .disable_thinking = options.disable_thinking,
+            .custom_system = options.system_prompt,
+            .images_dir = options.images_dir,
+            .roles = options.roles,
             .harness = options.harness,
             .stats_id = std.fmt.bytesToHex(id, .lower),
         };
         errdefer a.deinit();
+        try a.writeSystem();
+        return a;
+    }
+
+    /// Switches to another provider and starts an empty conversation, since
+    /// the serialized history is specific to one protocol and model.
+    pub fn connect(a: *Agent, config: Config) !void {
+        try a.provider.configure(config);
+        a.config = config;
+        a.tier_noticed = false;
+        a.measured = null;
+        a.body.writer.end = 0;
+        a.next_id = 0;
+        a.explored = false;
+        try a.writeSystem();
+    }
+
+    /// Same provider and conversation in another inference mode. The body
+    /// opens with the model, which a mode may swap for a variant.
+    pub fn setMode(a: *Agent, config: Config) !void {
+        const w = &a.body.writer;
+        if (!std.mem.eql(u8, a.config.model, config.model)) {
+            var old: Io.Writer.Allocating = .init(a.gpa);
+            defer old.deinit();
+            try json.string(&old.writer, a.config.model);
+            const from = "{\"model\":".len + old.written().len;
+            const rest = try a.gpa.dupe(u8, w.buffered()[from..]);
+            defer a.gpa.free(rest);
+            const rest_prefix = a.prefix_len - from;
+            w.end = "{\"model\":".len;
+            try json.string(w, config.model);
+            a.prefix_len = w.end + rest_prefix;
+            try w.writeAll(rest);
+        }
+        try a.provider.configure(config);
+        a.config = config;
+        a.tier_noticed = false;
+    }
+
+    fn writeSystem(a: *Agent) !void {
+        defer _ = a.scratch.reset(.free_all);
         const arena = a.scratch.allocator();
-        const system = if (options.system_prompt) |custom| custom else if (options.no_tools) "You are a concise assistant. No tools are available." else sys: {
-            const cwd = try std.process.currentPathAlloc(io, arena);
-            const project: []const u8 = Io.Dir.cwd().readFileAlloc(io, "AGENTS.md", arena, .limited(256 * 1024)) catch |err| switch (err) {
+        a.project_len = 0;
+        const system = if (a.custom_system) |custom| custom else if (a.no_tools) "You are a concise assistant. No tools are available." else sys: {
+            const cwd = try std.process.currentPathAlloc(a.io, arena);
+            const project: []const u8 = Io.Dir.cwd().readFileAlloc(a.io, "AGENTS.md", arena, .limited(256 * 1024)) catch |err| switch (err) {
                 error.FileNotFound => "",
                 else => |e| return e,
             };
-            const role = if (depth == 0) "" else try std.fmt.allocPrint(arena, "\nYou are a subagent at depth {d} of {d}. The prompt is your complete task and there is no user to ask, so finish it with the tools and return a self-contained answer for your parent: what you found or changed, the files involved, and anything that failed.", .{ depth, script.max_depth });
-            const selected = switch (options.harness) {
+            a.project_len = project.len;
+            const role = if (a.depth == 0) "" else try std.fmt.allocPrint(arena, "\nYou are a subagent at depth {d} of {d}. The prompt is your complete task and there is no user to ask, so finish it with the tools and return a self-contained answer for your parent: what you found or changed, the files involved, and anything that failed.", .{ a.depth, script.max_depth });
+            const selected = switch (a.harness) {
                 .b => decision_system_prompt,
                 .edit => edit_system_prompt,
                 .verify => verify_system_prompt,
-                .a, .explore => system_prompt,
+                .sread => sread_system_prompt,
+                .scontext => scontext_system_prompt,
+                .sread_tool => sread_tool_system_prompt,
+                .sread_slim => sread_slim_system_prompt,
+                .a, .explore, .cache, .compact => system_prompt,
             };
             break :sys try std.mem.concat(arena, u8, &.{
-                selected,                                                               role,    "\nWorking directory: ", cwd,
-                if (project.len > 0) "\n\nProject instructions (AGENTS.md):\n" else "", project,
+                selected,
+                if (a.depth == 0 and a.out.mode == .tty) script.ask_prompt else "",
+                if (a.depth < script.max_depth) a.roles else "",
+                role,
+                "\nWorking directory: ",
+                cwd,
+                if (project.len > 0) "\n\nProject instructions (AGENTS.md):\n" else "",
+                project,
             });
         };
         try a.writePrefix(system);
-        _ = a.scratch.reset(.free_all);
-        return a;
     }
 
     /// Rewrites the request prefix with a new system prompt while keeping the
@@ -123,6 +210,7 @@ pub const Agent = struct {
         a.body.writer.end = 0;
         a.next_id = 0;
         a.explored = false;
+        a.project_len = 0;
         try a.writePrefix(system);
     }
 
@@ -133,34 +221,37 @@ pub const Agent = struct {
         switch (a.config.protocol) {
             .chat => {
                 try w.writeAll(",\"stream\":true");
+                if (a.max_tokens) |mt| try w.print(",\"max_completion_tokens\":{d}", .{mt});
+                if (a.disable_thinking) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
                 if (a.json_object) try w.writeAll(",\"response_format\":{\"type\":\"json_object\"}");
                 if (!a.no_tools) {
                     try w.writeAll(",\"tools\":");
-                    try w.writeAll(script.schemas(.chat));
+                    try w.writeAll(script.schemasFor(.chat, a.harness));
                 }
                 try w.writeAll(",\"messages\":[{\"role\":\"system\",\"content\":");
                 try json.string(w, system);
                 try w.writeByte('}');
             },
             .anthropic => {
-                try w.writeAll(",\"max_tokens\":16384,\"stream\":true,\"system\":");
+                try w.print(",\"max_tokens\":{d},\"stream\":true,\"system\":", .{a.max_tokens orelse 16384});
                 if (a.config.oauth) {
                     // Claude subscription tokens expect the Claude Code identity first.
                     try w.writeAll("[{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":");
                     try json.string(w, system);
-                    try w.writeAll("}]");
+                    try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]");
                 } else try json.string(w, system);
                 if (!a.no_tools) {
                     try w.writeAll(",\"tools\":");
-                    try w.writeAll(script.schemas(.anthropic));
+                    try w.writeAll(script.schemasFor(.anthropic, a.harness));
                 }
                 try w.writeAll(",\"messages\":[");
             },
             .responses => {
                 try w.writeAll(",\"store\":false,\"stream\":true");
+                if (a.max_tokens) |mt| try w.print(",\"max_output_tokens\":{d}", .{mt});
                 if (!a.no_tools) {
                     try w.writeAll(",\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"tools\":");
-                    try w.writeAll(script.schemas(.responses));
+                    try w.writeAll(script.schemasFor(.responses, a.harness));
                 }
                 try w.writeAll(",\"input\":[{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":");
                 try json.string(w, system);
@@ -181,19 +272,53 @@ pub const Agent = struct {
         a.explored = false;
     }
 
+    /// Serialized conversation items after the system and tool prefix.
+    pub fn history(a: *Agent) []const u8 {
+        return a.body.writer.buffered()[a.prefix_len..];
+    }
+
+    /// Puts saved history from the same protocol behind this prefix.
+    pub fn restore(a: *Agent, saved: []const u8, next_id: usize) !void {
+        a.newConversation();
+        if (saved.len == 0) return;
+        const w = &a.body.writer;
+        // Same rule as `separator`: only an empty array takes a bare item.
+        if ((w.buffered()[w.end - 1] == '[') == (saved[0] == ',')) return error.HistoryMismatch;
+        try w.writeAll(saved);
+        a.next_id = next_id;
+        a.explored = true;
+    }
+
+    pub fn empty(a: *const Agent) bool {
+        return a.body.writer.end == a.prefix_len;
+    }
+
+    /// Adds to the conversation without a request; the next prompt carries it.
+    pub fn addContext(a: *Agent, text: []const u8) !void {
+        try a.message("user", text);
+    }
+
     /// Runs until an answer has neither tool calls nor pending guidance.
     /// History is left in a state the next prompt can follow.
     pub fn run(a: *Agent, prompt: []const u8) !void {
+        return a.runTyped(prompt, prompt);
+    }
+
+    /// `run`, with images attached only for the markers in `typed`.
+    pub fn runTyped(a: *Agent, prompt: []const u8, typed: []const u8) !void {
+        a.answer = null;
         const before_prompt = a.body.writer.end;
         const add_snapshot = a.harness == .explore and !a.explored;
         if (add_snapshot) {
             _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const arena = a.scratch.allocator();
             const snapshot = try explore.snapshot(arena, a.io, Io.Dir.cwd());
-            try a.message("user", try std.mem.concat(arena, u8, &.{ prompt, "\n\n", snapshot }));
+            _ = try a.userMessage(try std.mem.concat(arena, u8, &.{ prompt, "\n\n", snapshot }), typed);
             a.explored = true;
-        } else try a.message("user", prompt);
+        } else _ = try a.userMessage(prompt, typed);
         const after_prompt = a.body.writer.end;
+        // Steering that brought images, until a request carrying it works.
+        var steered: ?struct { from: usize, to: usize } = null;
         defer a.writeStats();
         // The child process itself owns this lifecycle, so provider
         // failures and nested children report through the same fd 3.
@@ -220,9 +345,16 @@ pub const Agent = struct {
                     // Nothing was done yet, so the prompt can simply be resent.
                     a.body.writer.end = before_prompt;
                     if (add_snapshot) a.explored = false;
+                } else if (steered) |s| {
+                    // A model that can't take images would refuse every
+                    // later request too, so a rejected one can't stay.
+                    const status = a.provider.status orelse 0;
+                    if (err == error.Provider and status >= 400 and status < 500 and a.body.writer.end == s.to)
+                        a.body.writer.end = s.from;
                 }
                 return err;
             };
+            steered = null;
             a.tool_calls += reply.calls.items.len;
             for (reply.calls.items) |*c| {
                 if (std.mem.eql(u8, c.name.items, "execute")) a.execute_calls += 1;
@@ -247,20 +379,24 @@ pub const Agent = struct {
             }
             // Every recorded call needs a result, or the next request is invalid.
             // Results are gathered first: Anthropic wants them in one message.
+            const truncated_calls = reply.truncated and reply.calls.items.len > 0;
             var results: std.ArrayList(tools.Result) = .empty;
             for (reply.calls.items) |*c| {
                 const started: ?Trace.Started = if (a.trace != null) Trace.begin(a.io) else null;
                 const span_id = if (a.trace) |t| t.spanId(arena) catch null else null;
                 const result: tools.Result = if (interrupt.requested())
                     .{ .ok = false, .text = "[interrupted by the user before it ran]" }
+                else if (truncated_calls)
+                    .{ .ok = false, .text = "[not run: the reply was cut off at the model's output limit; use smaller output or split large changes across separate calls]" }
                 else result: {
-                    const call = try script.parse(arena, c.name.items, c.arguments.items);
+                    const call = try script.parseFor(arena, c.name.items, c.arguments.items, a.harness);
                     try a.out.emit(.{ .tool_start = .{ .id = c.id.items, .name = c.name.items, .arguments = c.arguments.items, .display = try call.display(arena), .diagram = call.diagram() } });
                     break :result try call.run(.{
                         .id = a.config.id,
                         .protocol = a.config.protocol,
                         .base_url = a.config.base_url,
-                        .model = a.config.model,
+                        .model = a.config.chosenModel(),
+                        .mode = a.config.mode,
                         .depth = a.depth,
                         .output = a.out,
                         .trace_run = if (span_id != null) a.trace.?.runId() else null,
@@ -280,42 +416,96 @@ pub const Agent = struct {
             }
             if (results.items.len != 0) try a.toolResults(&reply, results.items);
             if (interrupt.requested()) return error.Interrupted;
+            // Don't retry truncated tool calls in a blind loop; keep history
+            // valid and return control to the user.
+            if (truncated_calls) {
+                try a.out.dropSteering();
+                try a.out.emit(.done);
+                return;
+            }
 
             // Keep every tool result adjacent to its call. Multiple
             // submissions share the next request, even after a final answer.
             const guidance = try a.out.takeSteering();
             if (results.items.len == 0 and guidance.len == 0) {
+                a.answer = reply.text.items;
                 try a.out.emit(.done);
                 child_ok = true;
                 return;
             }
-            for (guidance) |line| try a.message("user", line);
+            const from = a.body.writer.end;
+            var images = false;
+            for (guidance) |line| {
+                if (try a.userMessage(line, line)) images = true;
+            }
+            if (images) steered = .{ .from = from, .to = a.body.writer.end };
         }
     }
+
+    const RequestTrace = struct {
+        agent: *Agent,
+        arena: Allocator,
+        request: usize,
+        attempt: usize = 0,
+
+        fn record(context: *anyopaque, timing: provider_mod.RequestTiming) void {
+            const self: *RequestTrace = @ptrCast(@alignCast(context));
+            self.attempt += 1;
+            const a = self.agent;
+            a.trace.?.recordRequest(self.arena, a.io, &a.config, a.depth, self.request, self.attempt, timing) catch |err|
+                a.out.warn("request trace not saved ({t})", .{err});
+        }
+    };
 
     fn request(a: *Agent, arena: Allocator, reply: *Reply) !void {
         const w = &a.body.writer;
         const end = w.end;
-        defer w.end = end;
+        const inject_cache = a.config.protocol == .anthropic and
+            std.mem.endsWith(u8, w.buffered(), "}]}");
+        defer {
+            w.end = end;
+            if (inject_cache) @memcpy(w.buffer[end - 3 .. end], "}]}");
+        }
         a.model_requests += 1;
+        var request_trace: RequestTrace = .{ .agent = a, .arena = arena, .request = a.model_requests };
+        const sink: ?provider_mod.TimingSink = if (a.trace != null)
+            .{ .context = &request_trace, .record = RequestTrace.record }
+        else
+            null;
         // Usage is optional, so it stays out of the cached conversation
         // prefix. Strict chat endpoints can reject unknown fields with a
         // generic 400 or 422; retry that validation failure once without
         // it, rather than maintaining a provider allowlist that custom and
         // local endpoints wouldn't fit anyway.
-        const ask_usage = a.config.protocol == .chat and (a.trace != null or (a.no_tools and a.out.mode == .json)) and !a.stream_options_rejected;
-        try w.writeAll(if (ask_usage) "],\"stream_options\":{\"include_usage\":true}}" else suffix);
-        a.provider.stream(arena, w.buffered(), reply, a.out) catch |err| {
+        const ask_usage = a.config.protocol == .chat and (a.trace != null or a.out.showsStats() or (a.no_tools and a.out.mode == .json)) and !a.stream_options_rejected;
+        if (inject_cache) {
+            w.end = end - 3;
+            try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]}]");
+        } else try w.writeByte(']');
+        // Mode fields follow the conversation, so changing mode leaves the
+        // cached prefix alone.
+        if (ask_usage) try w.writeAll(",\"stream_options\":{\"include_usage\":true}");
+        try w.writeAll(a.config.mode_fields);
+        try w.writeByte('}');
+        a.provider.stream(arena, w.buffered(), reply, a.out, sink) catch |err| {
             const status = a.provider.status orelse 0;
             if (!ask_usage or err != error.Provider or (status != 400 and status != 422)) return err;
             w.end = end;
-            try w.writeAll(suffix);
-            try a.provider.stream(arena, w.buffered(), reply, a.out);
+            try w.print("]{s}}}", .{a.config.mode_fields});
+            try a.provider.stream(arena, w.buffered(), reply, a.out, sink);
             // A context-length 400 fails both ways and shouldn't disable
             // usage for the rest of an interactive session.
             a.stream_options_rejected = true;
         };
-        if (a.trace) |t| t.recordUsage(arena, a.io, &a.config, reply.tokens) catch |err|
+        if (a.config.mode_expect) |wanted| if (reply.tier) |served| if (!a.tier_noticed and !modes.matches(wanted, served)) {
+            a.tier_noticed = true;
+            a.out.warn("asked for {t} mode, but the provider reported {s}", .{ a.config.mode, served });
+        };
+        if (reply.tokens.input) |n| if (n > 0) {
+            a.measured = .{ .tokens = n, .bytes = end };
+            a.out.contextUsed(n +| (reply.tokens.output orelse 0));
+        };
+        if (a.trace) |t| t.recordUsage(arena, a.io, &a.config, reply.tokens, reply.tier) catch |err|
             a.out.warn("usage not saved ({t})", .{err});
     }
 
@@ -333,6 +523,64 @@ pub const Agent = struct {
         Io.Dir.cwd().writeFile(a.io, .{ .sub_path = path, .data = body }) catch {};
     }
 
+    /// Sizes the conversation by source. It reads the serialized request
+    /// back only when asked, so turns carry no bookkeeping for it.
+    pub fn contextUse(a: *Agent, arena: Allocator) !Context {
+        var c: Context = .{};
+        const body = try std.mem.concat(arena, u8, &.{ a.body.writer.buffered(), suffix });
+        const root = (try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{ .duplicate_field_behavior = .use_last })).object;
+        if (root.get("tools")) |v| c.add(.tools, try jsonLen(arena, v));
+        if (root.get("system")) |v| try addContent(arena, &c, .system, v);
+        const items = root.get("messages") orelse root.get("input").?;
+        for (items.array.items) |item| {
+            const o = item.object;
+            if (o.get("role")) |role| {
+                const part: Context.Part = switch (role.string[0]) {
+                    's', 'd' => .system,
+                    't' => .results,
+                    'a' => .assistant,
+                    else => .user,
+                };
+                if (o.get("content")) |v| try addContent(arena, &c, part, v);
+                if (o.get("tool_calls")) |calls| for (calls.array.items) |call| {
+                    const f = call.object.get("function").?.object;
+                    c.add(.calls, f.get("name").?.string.len + f.get("arguments").?.string.len);
+                };
+            } else if (o.get("output")) |v| {
+                c.add(.results, v.string.len);
+            } else c.add(.calls, o.get("name").?.string.len + o.get("arguments").?.string.len);
+        }
+        // AGENTS.md travels inside the system prompt; show it apart.
+        const system = &c.bytes[@backingInt(Context.Part.system)];
+        const project = @min(a.project_len, system.*);
+        system.* -= project;
+        c.add(.project, project);
+        if (a.measured) |m| {
+            const scale = @as(f64, @floatFromInt(m.tokens)) / @as(f64, @floatFromInt(m.bytes));
+            c.tokens = @intFromFloat(@round(scale * @as(f64, @floatFromInt(a.body.writer.end))));
+        }
+        return c;
+    }
+
+    fn addContent(arena: Allocator, c: *Context, part: Context.Part, value: std.json.Value) !void {
+        switch (value) {
+            .string => |s| c.add(part, s.len),
+            .array => |blocks| for (blocks.items) |block| {
+                const o = block.object;
+                if (o.get("text")) |v| c.add(part, v.string.len);
+                if (o.get("content")) |v| c.add(.results, v.string.len);
+                if (o.get("input")) |v| c.add(.calls, o.get("name").?.string.len + try jsonLen(arena, v));
+            },
+            else => {}, // A chat turn with only tool calls has null content.
+        }
+    }
+
+    fn jsonLen(arena: Allocator, value: std.json.Value) !usize {
+        var out: Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(value, .{}, &out.writer);
+        return out.written().len;
+    }
+
     /// Comma between history items, based on what the buffer ends with, so
     /// rolling the buffer back never desynchronizes a counter.
     fn separator(a: *Agent) !void {
@@ -345,7 +593,18 @@ pub const Agent = struct {
         const text = if (content.len > 0) content else "[no response]";
         try a.separator();
         switch (a.config.protocol) {
-            .chat, .anthropic => {
+            .chat => {
+                try w.writeAll("{\"role\":\"" ++ role ++ "\",\"content\":");
+                try json.string(w, text);
+                try w.writeByte('}');
+            },
+            .anthropic => {
+                if (comptime std.mem.eql(u8, role, "user")) {
+                    try w.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
+                    try json.string(w, text);
+                    try w.writeAll("}]}");
+                    return;
+                }
                 try w.writeAll("{\"role\":\"" ++ role ++ "\",\"content\":");
                 try json.string(w, text);
                 try w.writeByte('}');
@@ -357,6 +616,51 @@ pub const Agent = struct {
                 try w.writeAll("}]}");
             },
         }
+    }
+
+    /// A user message with the images `typed` marks, ahead of the text so
+    /// the item still ends in a text block for the cache breakpoint. Only
+    /// what the user typed is searched, not context added around it. True
+    /// when an image went in.
+    fn userMessage(a: *Agent, content: []const u8, typed: []const u8) !bool {
+        const w = &a.body.writer;
+        const start = w.end;
+        errdefer w.end = start;
+        var attached = false;
+        if (a.images_dir) |dir| {
+            var markers: image.Markers = .{ .text = typed };
+            while (markers.next()) |name| {
+                const bytes = image.load(a.gpa, a.io, dir, name) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    a.out.warn("image {s} not sent ({t})", .{ name, err });
+                    continue;
+                };
+                defer a.gpa.free(bytes);
+                const kind = image.sniff(bytes) orelse continue;
+                if (attached) {
+                    try w.writeByte(',');
+                } else {
+                    try a.separator();
+                    try w.writeAll(if (a.config.protocol == .responses) "{\"type\":\"message\",\"role\":\"user\",\"content\":[" else "{\"role\":\"user\",\"content\":[");
+                }
+                attached = true;
+                switch (a.config.protocol) {
+                    .chat => try w.print("{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:{s};base64,", .{kind.mime()}),
+                    .anthropic => try w.print("{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"{s}\",\"data\":\"", .{kind.mime()}),
+                    .responses => try w.print("{{\"type\":\"input_image\",\"image_url\":\"data:{s};base64,", .{kind.mime()}),
+                }
+                try std.base64.standard.Encoder.encodeWriter(w, bytes);
+                try w.writeAll(if (a.config.protocol == .responses) "\"}" else "\"}}");
+            }
+        }
+        if (!attached) {
+            try a.message("user", content);
+            return false;
+        }
+        try w.writeAll(if (a.config.protocol == .responses) ",{\"type\":\"input_text\",\"text\":" else ",{\"type\":\"text\",\"text\":");
+        try json.string(w, content);
+        try w.writeAll("}]}");
+        return true;
     }
 
     fn assistant(a: *Agent, arena: Allocator, reply: *Reply) !void {
@@ -464,4 +768,149 @@ fn safeArguments(arena: Allocator, arguments: []const u8) ![]const u8 {
     const trimmed = std.mem.trim(u8, arguments, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') return "{}";
     return if (try std.json.validate(arena, trimmed)) trimmed else "{}";
+}
+
+test "default Anthropic arm emits valid JSON with bounded cache_control breakpoints" {
+    const testing = std.testing;
+    var sink_buf: [64]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
+    var dummy_provider: Provider = undefined;
+
+    const oauth_cfg: Config = .{
+        .id = "claude",
+        .model = "claude-sonnet-5-6",
+        .endpoint = "https://api.anthropic.com/v1/messages",
+        .models_url = "https://api.anthropic.com/v1/models",
+        .base_url = "https://api.anthropic.com",
+        .protocol = .anthropic,
+        .oauth = true,
+        .headers = &.{},
+        .user_agent = "mcode-test",
+    };
+
+    var a_agent = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, oauth_cfg, 0, .{ .harness = .a });
+    defer a_agent.deinit();
+    try a_agent.message("user", "hello");
+    const w = &a_agent.body.writer;
+    const end = w.end;
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "}]}"));
+    w.end = end - 3;
+    try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}");
+    try testing.expect(try std.json.validate(testing.allocator, w.buffered()));
+    // Count cache_control occurrences: system + last tool + rolling user block = 3 (<= 4 Anthropic limit).
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, w.buffered(), pos, "\"cache_control\"")) |at| {
+        count += 1;
+        pos = at + 1;
+    }
+    try testing.expectEqual(@as(usize, 3), count);
+    // Restoring buffer leaves exact original suffix.
+    w.end = end;
+    @memcpy(w.buffer[end - 3 .. end], "}]}");
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "}]}"));
+
+    // Non-OAuth API key keeps system as a plain string while still caching tools + rolling turn.
+    var api_cfg = oauth_cfg;
+    api_cfg.oauth = false;
+    var api_agent = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, api_cfg, 0, .{ .harness = .a });
+    defer api_agent.deinit();
+    try api_agent.message("user", "hello");
+    const aw = &api_agent.body.writer;
+    const aend = aw.end;
+    aw.end = aend - 3;
+    try aw.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}");
+    try testing.expect(try std.json.validate(testing.allocator, aw.buffered()));
+    try testing.expect(std.mem.find(u8, aw.buffered(), "\"system\":\"") != null);
+}
+
+test "context attributes content to its source in every protocol" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sink_buf: [64]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
+    var dummy_provider: Provider = undefined;
+    for ([_]@FieldType(Config, "protocol"){ .chat, .anthropic, .responses }) |protocol| {
+        for ([_]bool{ false, true }) |oauth| {
+            var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
+                .id = "test",
+                .model = "mock",
+                .endpoint = "",
+                .models_url = "",
+                .base_url = "",
+                .protocol = protocol,
+                .oauth = oauth,
+                .headers = &.{},
+                .user_agent = "test",
+            }, 0, .{});
+            defer a.deinit();
+            const fresh = try a.contextUse(arena);
+            try testing.expectEqual(@as(?u64, null), fresh.tokens);
+            for (fresh.bytes[3..]) |n| try testing.expectEqual(@as(u64, 0), n);
+            try testing.expectEqual(@as(u64, a.project_len), fresh.bytes[1]);
+
+            try a.message("user", "hello\n");
+            for ([_][]const u8{ "", "ok" }) |text| {
+                var reply: Reply = .{};
+                try reply.text.appendSlice(arena, text);
+                try reply.calls.append(arena, .{});
+                try reply.calls.items[0].name.appendSlice(arena, "execute");
+                try reply.calls.items[0].arguments.appendSlice(arena, "{\"script\":\"ls\"}");
+                try a.assistant(arena, &reply);
+                try a.toolResults(&reply, &.{.{ .ok = true, .text = "a\nb" }});
+            }
+            try a.message("assistant", "done");
+            a.measured = .{ .tokens = 500, .bytes = a.body.writer.end };
+            const c = try a.contextUse(arena);
+            try testing.expectEqualSlices(u64, fresh.bytes[0..3], c.bytes[0..3]);
+            try testing.expectEqualSlices(u64, &.{ 6, 6, 44, 6 }, c.bytes[3..]);
+            try testing.expectEqual(@as(?u64, 500), c.tokens);
+        }
+    }
+}
+
+test "pasted images go out ahead of the text in every protocol" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "0123456789abcdef.png";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "\x89PNG\r\n\x1a\n" });
+    const dir = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var sink_buf: [64]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
+    var dummy_provider: Provider = undefined;
+    for ([_]@FieldType(Config, "protocol"){ .chat, .anthropic, .responses }, [_][]const u8{
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}},{\"type\":\"text\",",
+        "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}},{\"type\":\"text\",",
+        "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"},{\"type\":\"input_text\",",
+    }) |protocol, wanted| {
+        var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
+            .id = "test",
+            .model = "mock",
+            .endpoint = "",
+            .models_url = "",
+            .base_url = "",
+            .protocol = protocol,
+            .oauth = false,
+            .headers = &.{},
+            .user_agent = "test",
+        }, 0, .{ .images_dir = dir });
+        defer a.deinit();
+        const text = "look [Image " ++ name ++ "]";
+        try testing.expect(try a.userMessage(text, text));
+        try testing.expect(std.mem.find(u8, a.history(), wanted) != null);
+        try testing.expect(std.mem.endsWith(u8, a.history(), "}]}"));
+        const c = try a.contextUse(arena);
+        try testing.expectEqual(@as(u64, text.len), c.bytes[3]);
+        // Context around the prompt can't pull an image in.
+        try testing.expect(!try a.userMessage(text, "look"));
+    }
 }

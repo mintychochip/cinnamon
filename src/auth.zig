@@ -10,6 +10,7 @@ const Io = std.Io;
 const http = std.http;
 const json = @import("json.zig");
 const config_file = @import("config.zig");
+const modes = @import("modes.zig");
 
 pub const Protocol = enum { chat, anthropic, responses };
 pub const Kind = enum { claude, chatgpt, copilot, openrouter, api_key, local };
@@ -169,6 +170,32 @@ pub const Config = struct {
     headers: []const http.Header,
     oauth: bool = false,
     user_agent: []const u8 = "mcode",
+    mode: modes.Mode = .none,
+    /// The chosen model, before a mode swapped in a faster or cheaper
+    /// variant. Empty until a mode has been applied.
+    base_model: []const u8 = "",
+    /// Headers before any the mode added.
+    base_headers: []const http.Header = &.{},
+    /// Request fields the mode adds after the conversation.
+    mode_fields: []const u8 = "",
+    /// The tier a reply should report, if it reports one.
+    mode_expect: ?[]const u8 = null,
+
+    pub fn chosenModel(c: *const Config) []const u8 {
+        return if (c.base_model.len > 0) c.base_model else c.model;
+    }
+
+    /// Stands in while an interactive session has no working provider.
+    /// The session never sends a request with it.
+    pub const signed_out: Config = .{
+        .id = "",
+        .protocol = .chat,
+        .base_url = "",
+        .endpoint = "http://signed-out.invalid",
+        .models_url = "",
+        .model = "",
+        .headers = &.{},
+    };
 };
 
 const copilot_user_agent = "GitHubCopilotChat/0.35.0";
@@ -188,6 +215,8 @@ pub const Auth = struct {
     client: http.Client,
     store: Store,
     message: []const u8 = "",
+    /// The last failure was the mode, which signing in can't fix.
+    mode_rejected: bool = false,
 
     pub fn init(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map) !Auth {
         var a: Auth = .{
@@ -222,11 +251,61 @@ pub const Auth = struct {
         /// Null when the launch didn't say, so a saved protocol can fill
         /// it in and chat stays the final fallback.
         protocol: ?Protocol = null,
+        /// Null falls through to MCODE_MODE; `none` is a decision.
+        mode: ?modes.Mode = null,
     };
 
     /// Explicit provider, then the saved default, then an environment key.
     /// A custom URL never receives a catalog credential.
     pub fn resolve(a: *Auth, choice: Choice) !Config {
+        a.mode_rejected = false;
+        const mode = choice.mode orelse if (a.env.get("MCODE_MODE")) |text|
+            modes.Mode.parse(text) orelse {
+                a.mode_rejected = true;
+                return a.fail("MCODE_MODE must be " ++ modes.names, .{});
+            }
+        else
+            .none;
+        return a.withMode(try a.resolveBase(choice), mode);
+    }
+
+    /// Applies a mode to a resolved provider, replacing any earlier one.
+    pub fn withMode(a: *Auth, resolved: Config, mode: modes.Mode) !Config {
+        var cfg = resolved;
+        const model = cfg.chosenModel();
+        const anthropic = cfg.protocol == .anthropic;
+        const plan = modes.plan(a.arena, cfg.id, anthropic, model, mode) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.UnsupportedMode => {
+                a.mode_rejected = true;
+                return a.fail("{s} has no {t} mode; it offers: {s}", .{ cfg.id, mode, try modes.list(a.arena, cfg.id, anthropic) });
+            },
+            error.NoVariant => {
+                a.mode_rejected = true;
+                return a.fail("{s} can't run {s} in {t} mode; choose another model or mode", .{ cfg.id, model, mode });
+            },
+        };
+        if (cfg.base_model.len == 0) cfg.base_headers = cfg.headers;
+        cfg.base_model = model;
+        cfg.model = plan.model;
+        cfg.mode = mode;
+        cfg.mode_fields = plan.fields;
+        cfg.mode_expect = plan.expect;
+        cfg.headers = cfg.base_headers;
+        if (plan.beta) |beta| {
+            const headers = try a.arena.dupe(http.Header, cfg.base_headers);
+            const existing: ?*http.Header = for (headers) |*h| {
+                if (std.mem.eql(u8, h.name, "anthropic-beta")) break h;
+            } else null;
+            if (existing) |h| {
+                h.value = try std.fmt.allocPrint(a.arena, "{s},{s}", .{ h.value, beta });
+                cfg.headers = headers;
+            } else cfg.headers = try a.joinHeaders(headers, &.{.{ .name = "anthropic-beta", .value = beta }});
+        }
+        return cfg;
+    }
+
+    fn resolveBase(a: *Auth, choice: Choice) !Config {
         const wanted_model = choice.model orelse a.env.get("MCODE_MODEL");
         if (choice.base_url orelse a.env.get("MCODE_BASE_URL")) |url| {
             if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run mcode settings set model NAME", .{}), a.env.get("MCODE_API_KEY"), false);
@@ -396,6 +475,15 @@ pub const Auth = struct {
             return a.fail("the {s} sign-in expired; run mcode login {s}", .{ def.id, def.id });
         if (!std.mem.eql(u8, c.type, "oauth") or c.expires == 0 or c.expires > a.now() + 60) return c;
         const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run mcode login {s}", .{ def.id, def.id });
+        a.refreshTokens(def, c, refresh) catch |err| switch (err) {
+            error.Auth => return a.fail("couldn't refresh the {s} sign-in ({s}); run mcode login {s}", .{ def.id, a.message, def.id }),
+            else => |e| return e,
+        };
+        try a.store.save(a.arena, a.io);
+        return c;
+    }
+
+    fn refreshTokens(a: *Auth, def: *const Definition, c: *Credential, refresh: []const u8) !void {
         switch (def.kind) {
             .claude => {
                 const v = try a.postJson("https://platform.claude.com/v1/oauth/token", &.{
@@ -411,10 +499,8 @@ pub const Auth = struct {
                 c.account_id = jwtAccount(a.arena, c.access.?) orelse c.account_id;
             },
             .copilot => try a.exchangeCopilot(c, refresh),
-            else => return c,
+            else => {},
         }
-        try a.store.save(a.arena, a.io);
-        return c;
     }
 
     fn applyTokens(a: *Auth, c: *Credential, v: std.json.Value) !void {
@@ -750,6 +836,67 @@ fn copilotBase(arena: Allocator, token: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "https://api.{s}", .{api});
 }
 
+/// What the `--mcode-window` child needs to ask for one model's limit.
+pub const WindowQuery = struct {
+    url: []const u8,
+    model: []const u8,
+    /// The model a mode's variant came from. Catalogs often leave variants
+    /// out, and both have the same limit.
+    base_model: []const u8 = "",
+    user_agent: []const u8,
+    headers: []const http.Header,
+
+    pub fn from(c: Config) WindowQuery {
+        return .{ .url = c.models_url, .model = c.model, .base_model = c.chosenModel(), .user_agent = c.user_agent, .headers = c.headers };
+    }
+};
+
+/// A model's context limit from a `/models` reply. There's no standard
+/// field, and plenty of providers list none, which stays null.
+pub fn contextWindow(value: std.json.Value, model: []const u8) ?u64 {
+    if (value != .object) return null;
+    for ([_][]const u8{ "data", "models" }) |field| {
+        const list = value.object.get(field) orelse continue;
+        if (list != .array) continue;
+        for (list.array.items) |item| {
+            const id = getString(item, "id") orelse getString(item, "slug") orelse getString(item, "name") orelse continue;
+            const bare = if (std.mem.startsWith(u8, id, "models/")) id["models/".len..] else id;
+            if (!std.mem.eql(u8, id, model) and !std.mem.eql(u8, bare, model)) continue;
+            if (windowField(item)) |n| return n;
+            // Copilot and llama.cpp nest it.
+            if (item.object.get("capabilities")) |caps| if (caps == .object) if (caps.object.get("limits")) |limits|
+                if (windowField(limits)) |n| return n;
+            if (item.object.get("meta")) |meta| if (windowField(meta)) |n| return n;
+        }
+    }
+    return null;
+}
+
+fn windowField(v: std.json.Value) ?u64 {
+    for ([_][]const u8{
+        "loaded_context_length", "context_length",            "context_window", "max_context_length",
+        "max_model_len",         "max_context_window_tokens", "n_ctx",          "max_input_tokens",
+    }) |name| if (getInt(v, name)) |n| if (n > 0) return @intCast(n);
+    return null;
+}
+
+test "context limits come from whichever field a provider lists" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_]struct { []const u8, ?u64 }{
+        .{ "{\"data\":[{\"id\":\"other\",\"context_window\":5},{\"id\":\"m\",\"context_window\":131072}]}", 131072 },
+        .{ "{\"models\":[{\"slug\":\"m\",\"context_window\":400000}]}", 400000 },
+        .{ "{\"data\":[{\"id\":\"m\",\"capabilities\":{\"limits\":{\"max_context_window_tokens\":128000}}}]}", 128000 },
+        .{ "{\"data\":[{\"id\":\"models/m\",\"max_input_tokens\":200000}]}", 200000 },
+        .{ "{\"data\":[{\"id\":\"m\",\"context_length\":null}]}", null },
+        .{ "{\"data\":[\"m\",{\"id\":\"m\"}]}", null },
+        .{ "[]", null },
+    }) |case| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), case[0], .{});
+        try std.testing.expectEqual(case[1], contextWindow(value, "m"));
+    }
+}
+
 pub fn getString(v: std.json.Value, key: []const u8) ?[]const u8 {
     if (v != .object) return null;
     const found = v.object.get(key) orelse return null;
@@ -857,6 +1004,37 @@ test "every catalog provider resolves credentials, model and endpoints" {
     a.store.get("ollama").?.* = .{ .type = "local", .model = "local-model" };
     const local = try a.resolveDefinition(find("ollama").?, null, null);
     try std.testing.expectEqual(0, local.headers.len);
+}
+
+test "every provider answers for its modes, and switching leaves nothing behind" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    var a = testAuth(alloc, &env);
+    defer a.deinit();
+    try std.testing.expectEqual(catalog.len, modes.table.len);
+    for (&catalog) |*d| try std.testing.expect(modes.row(d.id) != null);
+
+    try a.store.put(alloc, "claude", .{ .type = "oauth", .access = "token" });
+    const base = try a.resolve(.{ .provider = "claude", .model = "claude-opus-5" });
+    const fast = try a.withMode(base, .fast);
+    for (fast.headers) |h| {
+        if (std.mem.eql(u8, h.name, "anthropic-beta"))
+            try std.testing.expectEqualStrings("claude-code-20250219,oauth-2025-04-20,fast-mode-2026-02-01", h.value);
+    }
+    const back = try a.withMode(fast, .none);
+    try std.testing.expectEqualStrings("", back.mode_fields);
+    try std.testing.expectEqual(base.headers.ptr, back.headers.ptr);
+
+    try env.put("MOONSHOT_API_KEY", "token");
+    try env.put("MCODE_MODE", "fast");
+    const variant = try a.resolve(.{ .provider = "moonshot" });
+    try std.testing.expectEqualStrings("kimi-k3.1-pro-highspeed", variant.model);
+    try std.testing.expectEqualStrings("kimi-k3.1-pro", variant.chosenModel());
+    try std.testing.expectEqualStrings("kimi-k3.1-pro", (try a.withMode(variant, .none)).model);
+    try std.testing.expectError(error.Auth, a.resolve(.{ .provider = "moonshot", .mode = .spot }));
+    try std.testing.expect(a.mode_rejected);
 }
 
 test "NVIDIA model precedence" {

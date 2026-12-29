@@ -37,6 +37,7 @@ const max_text_bytes = 256 << 10;
 const max_work: u64 = 64 << 20;
 const samples = 4; // vertical samples per half-block pixel
 const visible_alpha: f32 = 0.15;
+const mono_alpha: f32 = 0.45; // no shades to soften an edge, so round it
 
 const Rect = struct {
     x0: f64,
@@ -295,6 +296,18 @@ pub const Svg = struct {
             }
         };
         for (self.labels.items) |label| try self.drawLabel(view, label);
+    }
+
+    /// Draw the last render as a silhouette in `style`, ignoring its colours
+    /// and labels, so a black mark stays visible on any terminal background.
+    pub fn drawMono(self: *const Svg, view: canvas.View, style: canvas.Style) !void {
+        if (!self.ready) return;
+        for (0..@min(self.rows, view.rows)) |y| for (0..@min(self.cols, view.cols)) |x| {
+            const top = self.pixel(x, 2 * y)[3] >= mono_alpha;
+            const bottom = self.pixel(x, 2 * y + 1)[3] >= mono_alpha;
+            if (!top and !bottom) continue;
+            _ = try view.text(x, y, if (top and bottom) "█" else if (top) "▀" else "▄", style);
+        };
     }
 
     fn pixel(self: *const Svg, x: usize, y: usize) []const f32 {

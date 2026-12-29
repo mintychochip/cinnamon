@@ -6,13 +6,18 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const auth = @import("auth.zig");
 const config_file = @import("config.zig");
+const modes = @import("modes.zig");
 
 pub const Key = enum {
     provider,
     model,
     base_url,
     protocol,
+    /// Inference mode, saved for the current provider or endpoint.
+    mode,
     trace,
+    /// Token counts and tok/s by the chat composer. Interactive only.
+    stats,
 
     pub fn parse(text: []const u8) ?Key {
         if (std.mem.eql(u8, text, "base-url")) return .base_url;
@@ -24,20 +29,34 @@ pub const Key = enum {
     }
 };
 
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .trace };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .trace, .stats };
 
 const Value = union(enum) {
     text: []const u8,
     protocol: auth.Protocol,
+    mode: modes.Mode,
     trace: bool,
+    stats: bool,
 
     fn display(value: Value) []const u8 {
         return switch (value) {
             .text => |text| text,
             .protocol => |protocol| @tagName(protocol),
-            .trace => |on| if (on) "on" else "off",
+            .mode => |mode| @tagName(mode),
+            .trace, .stats => |on| if (on) "on" else "off",
         };
     }
+};
+
+/// A named model for one kind of delegated work, picked with
+/// `m.agent --role`. Without a provider it runs on the parent's endpoint.
+pub const Role = struct {
+    name: []const u8,
+    model: []const u8,
+    provider: ?[]const u8 = null,
+    mode: ?modes.Mode = null,
+    /// Tells the parent model when to pick this role.
+    description: ?[]const u8 = null,
 };
 
 pub const Effective = struct {
@@ -54,10 +73,15 @@ pub const Settings = struct {
     model: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
     protocol: ?auth.Protocol = null,
+    mode: ?modes.Mode = null,
     trace: ?bool = null,
+    stats: ?bool = null,
     /// Keys this version doesn't know, kept intact across writes so a
     /// newer mcode's settings survive an older binary editing one value.
     extra: std.json.ObjectMap = .empty,
+    /// Parsed from the `roles` object, whose raw form stays in `extra` so
+    /// fields from another version survive a write.
+    roles: std.ArrayList(Role) = .empty,
     message: []const u8 = "",
 
     pub fn init(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !Settings {
@@ -84,8 +108,11 @@ pub const Settings = struct {
         s.model = null;
         s.base_url = null;
         s.protocol = null;
+        s.mode = null;
         s.trace = null;
+        s.stats = null;
         s.extra = .empty;
+        s.roles = .empty;
 
         const text = Io.Dir.cwd().readFileAlloc(s.io, s.path, s.arena, .limited(1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -100,6 +127,7 @@ pub const Settings = struct {
         while (it.next()) |entry| {
             const key = Key.parse(entry.key_ptr.*) orelse {
                 try s.extra.put(s.arena, entry.key_ptr.*, entry.value_ptr.*);
+                if (eql(entry.key_ptr.*, "roles")) try s.loadRoles(entry.value_ptr.*);
                 continue;
             };
             if (seen[@backingInt(key)])
@@ -107,9 +135,9 @@ pub const Settings = struct {
             seen[@backingInt(key)] = true;
             const value = entry.value_ptr.*;
             if (value == .null) continue;
-            if (key == .trace) {
-                if (value != .bool) return s.invalid("trace must be true or false", .{});
-                s.trace = value.bool;
+            if (key == .trace or key == .stats) {
+                if (value != .bool) return s.invalid("{s} must be true or false", .{key.name()});
+                s.assign(key, if (key == .trace) .{ .trace = value.bool } else .{ .stats = value.bool });
                 continue;
             }
             if (value != .string)
@@ -122,13 +150,129 @@ pub const Settings = struct {
             return s.invalid("provider and base_url can't both be set; remove one", .{});
     }
 
+    fn loadRoles(s: *Settings, value: std.json.Value) !void {
+        if (value == .null) return;
+        if (value != .object) return s.invalid("roles must be an object", .{});
+        var it = value.object.iterator();
+        while (it.next()) |entry| {
+            const role = s.parseRole(entry.key_ptr.*, entry.value_ptr.*) catch
+                return s.invalid("role \"{s}\": {s}", .{ shown(entry.key_ptr.*), s.message });
+            try s.roles.append(s.arena, role);
+        }
+    }
+
+    fn parseRole(s: *Settings, name: []const u8, value: std.json.Value) !Role {
+        try s.checkRoleName(name);
+        if (value != .object) return s.fail("must be an object with a model", .{});
+        const object = value.object;
+        var role: Role = .{
+            .name = name,
+            .model = (try s.parseValue(.model, try s.roleText(object, "model") orelse
+                return s.fail("needs a model", .{}))).text,
+        };
+        if (try s.roleText(object, "provider")) |text| role.provider = (try s.parseValue(.provider, text)).text;
+        if (try s.roleText(object, "mode")) |text| role.mode = (try s.parseValue(.mode, text)).mode;
+        if (try s.roleText(object, "description")) |text| {
+            // It goes into the system prompt, so it stays one short line.
+            if (!displayable(text) or text.len > 200)
+                return s.fail("the description must be one line of at most 200 bytes", .{});
+            role.description = text;
+        }
+        return role;
+    }
+
+    fn roleText(s: *Settings, object: std.json.ObjectMap, field: []const u8) !?[]const u8 {
+        const value = object.get(field) orelse return null;
+        return switch (value) {
+            .null => null,
+            .string => |text| text,
+            else => s.fail("{s} must be a string", .{field}),
+        };
+    }
+
+    fn checkRoleName(s: *Settings, name: []const u8) !void {
+        const ok = name.len > 0 and name.len <= 32 and name[0] != '-' and for (name) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') break false;
+        } else true;
+        if (!ok) return s.fail("a role name is 1 to 32 letters, digits, - or _", .{});
+    }
+
+    pub fn findRole(s: *Settings, name: []const u8) !Role {
+        for (s.roles.items) |role| if (eql(role.name, name)) return role;
+        if (s.roles.items.len == 0)
+            return s.fail("no role \"{s}\": none are set up, so leave --role out", .{shown(name)});
+        var names: std.ArrayList(u8) = .empty;
+        for (s.roles.items, 0..) |role, i| {
+            if (i > 0) try names.appendSlice(s.arena, ", ");
+            try names.appendSlice(s.arena, role.name);
+        }
+        return s.fail("no role \"{s}\"; choose from: {s}", .{ shown(name), names.items });
+    }
+
+    fn setRole(s: *Settings, role: Role) !void {
+        const lock = try s.locked();
+        defer lock.close(s.io);
+        try s.load();
+        var object: std.json.ObjectMap = .empty;
+        if (role.provider) |id| try object.put(s.arena, "provider", .{ .string = id });
+        try object.put(s.arena, "model", .{ .string = role.model });
+        if (role.mode) |mode| try object.put(s.arena, "mode", .{ .string = @tagName(mode) });
+        if (role.description) |text| try object.put(s.arena, "description", .{ .string = text });
+        // Refuse what a launch would refuse, before it's on disk.
+        const checked = try s.parseRole(role.name, .{ .object = object });
+        if (checked.provider) |id| if (checked.mode) |mode| {
+            const anthropic = auth.find(id).?.protocol == .anthropic;
+            if (!modes.supports(id, anthropic, mode))
+                return s.fail("{s} has no {t} mode; it offers: {s}", .{ id, mode, try modes.list(s.arena, id, anthropic) });
+            if (!try modes.fits(s.arena, id, anthropic, checked.model, mode))
+                return s.fail("{s} can't run {s} in {t} mode", .{ id, checked.model, mode });
+        };
+        var roles = s.rawRoles();
+        try roles.put(s.arena, role.name, .{ .object = object });
+        try s.extra.put(s.arena, "roles", .{ .object = roles });
+        try s.save();
+    }
+
+    fn unsetRole(s: *Settings, name: []const u8) !bool {
+        const lock = try s.locked();
+        defer lock.close(s.io);
+        try s.load();
+        var roles = s.rawRoles();
+        if (!roles.orderedRemove(name)) return false;
+        try s.extra.put(s.arena, "roles", .{ .object = roles });
+        try s.save();
+        return true;
+    }
+
+    fn rawRoles(s: *const Settings) std.json.ObjectMap {
+        const value = s.extra.get("roles") orelse return .empty;
+        return if (value == .object) value.object else .empty;
+    }
+
+    /// What the system prompt says about roles; empty when there are none,
+    /// so nobody pays tokens for a feature they haven't set up.
+    pub fn rolesPrompt(s: *const Settings) ![]const u8 {
+        if (s.roles.items.len == 0) return "";
+        var out: Io.Writer.Allocating = .init(s.arena);
+        const w = &out.writer;
+        try w.writeAll("\nm.agent --role NAME <<'TASK' … TASK runs that subagent on the model the user chose for a kind of work; without --role it keeps your model. Use a role when the task fits it:\n");
+        for (s.roles.items) |role| {
+            try w.print("  {s} — {s}", .{ role.name, role.model });
+            if (role.description) |text| try w.print(": {s}", .{text});
+            try w.writeByte('\n');
+        }
+        return std.mem.trimEnd(u8, out.written(), "\n");
+    }
+
     fn save(s: *Settings) !void {
         var object: std.json.ObjectMap = .empty;
         if (s.provider) |value| try object.put(s.arena, "provider", .{ .string = value });
         if (s.model) |value| try object.put(s.arena, "model", .{ .string = value });
         if (s.base_url) |value| try object.put(s.arena, "base_url", .{ .string = value });
         if (s.protocol) |value| try object.put(s.arena, "protocol", .{ .string = @tagName(value) });
+        if (s.mode) |value| try object.put(s.arena, "mode", .{ .string = @tagName(value) });
         if (s.trace) |value| try object.put(s.arena, "trace", .{ .bool = value });
+        if (s.stats) |value| try object.put(s.arena, "stats", .{ .bool = value });
         var it = s.extra.iterator();
         while (it.next()) |entry| try object.put(s.arena, entry.key_ptr.*, entry.value_ptr.*);
 
@@ -145,7 +289,9 @@ pub const Settings = struct {
             .model => s.model = value.text,
             .base_url => s.base_url = value.text,
             .protocol => s.protocol = value.protocol,
+            .mode => s.mode = value.mode,
             .trace => s.trace = value.trace,
+            .stats => s.stats = value.stats,
         }
     }
 
@@ -155,14 +301,18 @@ pub const Settings = struct {
             .model => s.model != null,
             .base_url => s.base_url != null,
             .protocol => s.protocol != null,
+            .mode => s.mode != null,
             .trace => s.trace != null,
+            .stats => s.stats != null,
         };
         switch (key) {
             .provider => s.provider = null,
             .model => s.model = null,
             .base_url => s.base_url = null,
             .protocol => s.protocol = null,
+            .mode => s.mode = null,
             .trace => s.trace = null,
+            .stats => s.stats = null,
         }
         return existed;
     }
@@ -186,12 +336,11 @@ pub const Settings = struct {
             },
             .protocol => return .{ .protocol = std.meta.stringToEnum(auth.Protocol, text) orelse
                 return s.fail("protocol must be chat, anthropic, or responses", .{}) },
-            .trace => {
-                inline for (.{ "on", "true", "1", "yes" }) |word|
-                    if (std.mem.eql(u8, text, word)) return .{ .trace = true };
-                inline for (.{ "off", "false", "0", "no" }) |word|
-                    if (std.mem.eql(u8, text, word)) return .{ .trace = false };
-                return s.fail("trace must be on or off", .{});
+            .mode => return .{ .mode = modes.Mode.parse(text) orelse
+                return s.fail("mode must be " ++ modes.names, .{}) },
+            .trace, .stats => {
+                const on = parseSwitch(text) orelse return s.fail("{s} must be on or off", .{key.name()});
+                return if (key == .trace) .{ .trace = on } else .{ .stats = on };
             },
         }
     }
@@ -207,6 +356,7 @@ pub const Settings = struct {
         var result = launch;
         if (result.model == null and s.env.get("MCODE_MODEL") == null)
             result.model = s.model;
+        if (result.mode == null and s.env.get("MCODE_MODE") == null) result.mode = s.mode;
         result.provider = s.provider;
         result.base_url = s.base_url;
         if (s.base_url != null and result.protocol == null) result.protocol = s.protocol;
@@ -219,8 +369,15 @@ pub const Settings = struct {
             .model => s.model,
             .base_url => s.base_url,
             .protocol => if (s.protocol) |value| @tagName(value) else null,
+            .mode => if (s.mode) |value| @tagName(value) else null,
             .trace => if (s.trace) |on| if (on) "on" else "off" else null,
+            .stats => if (s.stats) |on| if (on) "on" else "off" else null,
         };
+    }
+
+    /// Only the interactive session asks; headless modes draw nothing.
+    pub fn statsEnabled(s: *const Settings) bool {
+        return s.stats orelse true;
     }
 
     pub fn traceEnabled(s: *const Settings) bool {
@@ -261,12 +418,24 @@ pub const Settings = struct {
                 .{ .value = @tagName(s.protocol.?), .source = "saved · custom only" }
             else
                 .{ .value = "chat", .source = "default · custom only" },
+            .mode => if (s.env.get("MCODE_MODE")) |value|
+                .{ .value = shown(value), .source = "MCODE_MODE" }
+            else if (s.mode != null and (env_base != null or env_provider != null))
+                .{ .source = "saved value ignored for this selection" }
+            else if (s.mode) |value|
+                .{ .value = @tagName(value), .source = "saved" }
+            else
+                .{ .value = "none", .source = "provider default" },
             .trace => if (s.env.get("MCODE_TRACE")) |value|
                 .{ .value = if (std.mem.eql(u8, value, "0")) "off" else "on", .source = "MCODE_TRACE" }
             else if (s.trace) |on|
                 .{ .value = if (on) "on" else "off", .source = "saved" }
             else
                 .{ .value = "on", .source = "default" },
+            .stats => .{
+                .value = if (s.statsEnabled()) "on" else "off",
+                .source = if (s.stats != null) "saved · chat only" else "default · chat only",
+            },
         };
     }
 
@@ -294,7 +463,9 @@ pub const Settings = struct {
         return switch (key) {
             .provider, .base_url, .protocol => selection,
             .model => if (s.env.get("MCODE_MODEL") != null) "MCODE_MODEL" else selection,
+            .mode => if (s.env.get("MCODE_MODE") != null) "MCODE_MODE" else selection,
             .trace => if (s.env.get("MCODE_TRACE") != null) "MCODE_TRACE" else null,
+            .stats => null,
         };
     }
 
@@ -311,6 +482,7 @@ pub const Settings = struct {
         defer lock.close(s.io);
         try s.load();
         var note: ?[]const u8 = null;
+        const old_mode = s.mode;
         // A catalog provider and a custom endpoint are one choice, and
         // the model belongs to that choice. Changing the selection
         // clears a model saved for the old one instead of sending a
@@ -325,6 +497,7 @@ pub const Settings = struct {
             s.base_url = null;
             s.protocol = null;
             s.model = null;
+            s.mode = null;
         } else if (key == .base_url and (s.base_url == null or !eql(s.base_url.?, value.text))) {
             if (s.provider != null and s.model != null)
                 note = "the saved provider and model were cleared"
@@ -334,10 +507,34 @@ pub const Settings = struct {
                 note = "the saved model was cleared";
             s.provider = null;
             s.model = null;
+            s.mode = null;
         }
+        if (old_mode != null and s.mode == null) note = if (note) |text|
+            try std.fmt.allocPrint(s.arena, "{s}, and so was the mode", .{text})
+        else
+            "the saved mode was cleared";
+        // Refuse a mode the saved provider can't run now, rather than at
+        // every launch after this one.
+        if (key == .mode) if (s.provider) |id| {
+            const anthropic = auth.find(id).?.protocol == .anthropic;
+            if (!modes.supports(id, anthropic, value.mode))
+                return s.fail("{s} has no {t} mode; it offers: {s}", .{ id, value.mode, try modes.list(s.arena, id, anthropic) });
+            if (s.model) |model| if (!try modes.fits(s.arena, id, anthropic, model, value.mode))
+                return s.fail("{s} can't run {s} in {t} mode", .{ id, model, value.mode });
+        };
         s.assign(key, value);
+        if (key == .model and try s.dropUnfitMode()) note = "the saved mode was cleared; it can't run this model";
         try s.save();
         return note;
+    }
+
+    /// A mode that swaps in a model variant may not have one for a new model.
+    fn dropUnfitMode(s: *Settings) !bool {
+        const mode = s.mode orelse return false;
+        const id = s.provider orelse return false;
+        if (try modes.fits(s.arena, id, auth.find(id).?.protocol == .anthropic, s.model orelse return false, mode)) return false;
+        s.mode = null;
+        return true;
     }
 
     pub fn setText(s: *Settings, key: Key, text: []const u8) !?[]const u8 {
@@ -350,9 +547,11 @@ pub const Settings = struct {
         try s.load();
         if (!s.clear(key)) return .{ .existed = false };
         var change: Change = .{ .existed = true };
-        if ((key == .provider or key == .base_url) and s.model != null) {
+        if (key == .provider or key == .base_url) {
+            if (s.model != null) change.note = "the saved model was cleared";
+            if (s.mode != null) change.note = if (s.model != null) "the saved model and mode were cleared" else "the saved mode was cleared";
             s.model = null;
-            change.note = "the saved model was cleared";
+            s.mode = null;
         }
         try s.save();
         return change;
@@ -368,6 +567,7 @@ pub const Settings = struct {
         defer lock.close(s.io);
         try s.load();
         if (chosen) |id| {
+            if (s.provider == null or !eql(s.provider.?, id)) s.mode = null;
             s.provider = id;
             s.base_url = null;
             s.protocol = null;
@@ -375,6 +575,7 @@ pub const Settings = struct {
             return s.fail("the saved endpoint changed while its models were loading; open Settings again", .{});
         }
         s.model = model;
+        _ = try s.dropUnfitMode();
         try s.save();
     }
 
@@ -391,9 +592,16 @@ pub const Settings = struct {
         if (s.provider == null or !eql(s.provider.?, id)) return;
         s.provider = null;
         s.model = null;
+        s.mode = null;
         try s.save();
     }
 };
+
+fn parseSwitch(text: []const u8) ?bool {
+    inline for (.{ "on", "true", "1", "yes" }) |word| if (eql(text, word)) return true;
+    inline for (.{ "off", "false", "0", "no" }) |word| if (eql(text, word)) return false;
+    return null;
+}
 
 fn displayable(text: []const u8) bool {
     if (!std.unicode.utf8ValidateSlice(text)) return false;
@@ -440,6 +648,7 @@ pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Wri
         s.load() catch return ui.problem(s.message, 1, false);
         return list(s, ui);
     }
+    if (eql(args[0], "role") or eql(args[0], "roles")) return roleCommand(s, ui, args[1..]);
     if (args.len == 2 and eql(args[0], "get")) {
         const key = Key.parse(args[1]) orelse
             return ui.problem(try unknownKey(s, args[1]), 2, true);
@@ -479,8 +688,73 @@ pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Wri
     return ui.problem("usage: mcode settings [list] | get <key> | set <key> <value> | unset <key>", 2, true);
 }
 
+/// The choice a subagent launches with once a role is laid over its
+/// parent's. The parent's base URL survives only on the same provider, and
+/// its mode never does: a mode is chosen for one model, and may cost more.
+pub fn roleChoice(role: Role, parent: auth.Auth.Choice) auth.Auth.Choice {
+    var choice = if (movesEndpoint(role, parent)) auth.Auth.Choice{ .provider = role.provider } else parent;
+    choice.model = role.model;
+    choice.mode = role.mode orelse .none;
+    return choice;
+}
+
+/// Whether the role leaves the endpoint its parent runs on.
+pub fn movesEndpoint(role: Role, parent: auth.Auth.Choice) bool {
+    const id = role.provider orelse return false;
+    return parent.provider == null or !eql(parent.provider.?, id);
+}
+
+const role_usage = "usage: mcode settings role | role set <name> <model> [--provider ID] [--mode MODE] [--description TEXT] | role unset <name>";
+
+fn roleCommand(s: *Settings, ui: Ui, args: []const []const u8) !u8 {
+    if (args.len == 0 or (args.len == 1 and eql(args[0], "list"))) {
+        s.load() catch return ui.problem(s.message, 1, false);
+        if (s.roles.items.len == 0)
+            try ui.out.writeAll("No roles; subagents use their parent's model. Add one with mcode settings role set <name> <model>.\n");
+        try listRoles(s, ui);
+        try ui.out.flush();
+        return 0;
+    }
+    if (args.len >= 3 and eql(args[0], "set")) {
+        var role: Role = .{ .name = args[1], .model = args[2] };
+        var i: usize = 3;
+        while (i < args.len) : (i += 2) {
+            if (i + 1 == args.len) return ui.problem(role_usage, 2, false);
+            const value = args[i + 1];
+            if (eql(args[i], "--provider")) {
+                role.provider = value;
+            } else if (eql(args[i], "--mode")) {
+                role.mode = (s.parseValue(.mode, value) catch return ui.problem(s.message, 2, false)).mode;
+            } else if (eql(args[i], "--description")) {
+                role.description = value;
+            } else return ui.problem(role_usage, 2, false);
+        }
+        s.setRole(role) catch return ui.problem(s.message, 1, false);
+        try ui.out.print("role {s} = {s} (saved)\n", .{ role.name, role.model });
+        try ui.out.flush();
+        return 0;
+    }
+    if (args.len == 2 and eql(args[0], "unset")) {
+        const existed = s.unsetRole(args[1]) catch return ui.problem(s.message, 1, false);
+        try ui.out.print("role {s} {s}\n", .{ shown(args[1]), if (existed) "cleared" else "was not set" });
+        try ui.out.flush();
+        return 0;
+    }
+    return ui.problem(role_usage, 2, false);
+}
+
+fn listRoles(s: *Settings, ui: Ui) !void {
+    for (s.roles.items) |role| {
+        try ui.out.print("role {s}: {s} ({s}", .{ role.name, role.model, role.provider orelse "parent's provider" });
+        if (role.mode) |mode| try ui.out.print(", {t} mode", .{mode});
+        try ui.out.writeByte(')');
+        if (role.description) |text| try ui.out.print(" — {s}", .{text});
+        try ui.out.writeByte('\n');
+    }
+}
+
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, or trace", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, trace, or stats", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -490,6 +764,7 @@ fn list(s: *Settings, ui: Ui) !u8 {
             key.name(), effective.value orelse "-", effective.source,
         });
     }
+    try listRoles(s, ui);
     try ui.out.print("\nFile: {s}\nChange one with mcode settings set <key> <value>, or clear it with unset <key>.\n", .{s.path});
     try ui.out.flush();
     return 0;
@@ -501,16 +776,25 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\       mcode settings get <key>
         \\       mcode settings set <key> <value>
         \\       mcode settings unset <key>
+        \\       mcode settings role [list]
+        \\       mcode settings role set <name> <model> [--provider ID]
+        \\                               [--mode MODE] [--description TEXT]
+        \\       mcode settings role unset <name>
         \\
         \\  provider   catalog provider id (mcode providers)
         \\  model      model name, saved for the current provider or endpoint
         \\  base-url   custom http(s) endpoint, replacing the provider
         \\  protocol   chat, anthropic, or responses, for a custom endpoint
+        \\  mode       inference mode for the current provider (mcode modes)
         \\  trace      on or off
+        \\  stats      on or off: token counts and tok/s by the chat composer
+        \\
+        \\A role names a model that subagents can be given for one kind of work.
+        \\Without --provider it runs on the endpoint of the agent that starts it.
         \\
         \\Changing the provider or endpoint clears a model saved for the old
-        \\one. Flags and MCODE_PROVIDER, MCODE_MODEL, MCODE_BASE_URL, and
-        \\MCODE_TRACE win over saved values for one run. Keys and other
+        \\one. Flags and MCODE_PROVIDER, MCODE_MODEL, MCODE_BASE_URL,
+        \\MCODE_MODE, and MCODE_TRACE win over saved values for one run. Keys and other
         \\credentials aren't settings; they stay in the environment or the
         \\credential file.
         \\
@@ -561,6 +845,15 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     _ = try again.set(.model, try again.parseValue(.model, "custom-model"));
     _ = try again.set(.provider, try again.parseValue(.provider, "nvidia"));
     try std.testing.expect(again.base_url == null and again.protocol == null and again.model == null);
+    // So does the mode, and one the provider lacks is refused.
+    try std.testing.expectError(error.Settings, again.setText(.mode, "flex"));
+    _ = try again.setText(.provider, "openai");
+    _ = try again.setText(.mode, "flex");
+    try again.load();
+    try std.testing.expectEqual(modes.Mode.flex, again.choose(.{}).mode.?);
+    try std.testing.expect(again.choose(.{ .provider = "groq" }).mode == null);
+    try std.testing.expectEqualStrings("the saved mode was cleared", (try again.setText(.provider, "nvidia")).?);
+    try std.testing.expect(again.mode == null);
     // The model belongs to the selection: a new provider clears one
     // saved before it, and the same provider keeps its own.
     _ = try again.setText(.model, "claude-sonnet-4-6");
@@ -575,6 +868,12 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     try std.testing.expectError(error.Settings, again.parseValue(.base_url, "file:///etc/passwd"));
     try std.testing.expectError(error.Settings, again.parseValue(.protocol, "grpc"));
     try std.testing.expectError(error.Settings, again.parseValue(.trace, "maybe"));
+    try std.testing.expectError(error.Settings, again.parseValue(.stats, "maybe"));
+    try std.testing.expect(again.statsEnabled());
+    _ = try again.setText(.stats, "off");
+    try again.load();
+    try std.testing.expect(!again.statsEnabled() and again.trace == false);
+    try std.testing.expect((try again.unset(.stats)).existed and again.statsEnabled());
 
     const broken = "{\"provider\":\"groq\",\"base_url\":\"https://example.com/v1\"}\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config/settings.json", .data = broken });
@@ -617,4 +916,43 @@ test "flags and environment beat saved settings as a whole selection" {
     choice = s.choose(.{});
     try std.testing.expect(choice.provider == null and choice.base_url == null and choice.model == null);
     try std.testing.expect(s.traceEnabled());
+}
+
+test "roles round-trip, and replace the parent's choice without mixing endpoints" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    try env.put("MCODE_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    var s = try Settings.init(alloc, std.testing.io, &env);
+    try s.load();
+    try std.testing.expectEqualStrings("", try s.rolesPrompt());
+
+    try s.setRole(.{ .name = "fast", .model = "small" });
+    try s.setRole(.{ .name = "deep", .model = "big", .provider = "groq", .mode = .flex, .description = "hard reviews" });
+    try std.testing.expectError(error.Settings, s.setRole(.{ .name = "a b", .model = "m" }));
+    try std.testing.expectError(error.Settings, s.setRole(.{ .name = "x", .model = "m", .provider = "nope" }));
+    // An unrelated write keeps them.
+    _ = try s.setText(.trace, "off");
+    try s.load();
+    try std.testing.expectEqual(2, s.roles.items.len);
+    try std.testing.expect(std.mem.find(u8, try s.rolesPrompt(), "  deep — big: hard reviews") != null);
+
+    const custom: auth.Auth.Choice = .{ .base_url = "http://x/v1", .protocol = .responses, .model = "m", .mode = .none };
+    const fast = roleChoice(try s.findRole("fast"), custom);
+    try std.testing.expectEqualStrings("http://x/v1", fast.base_url.?);
+    try std.testing.expectEqualStrings("small", fast.model.?);
+    const deep = roleChoice(try s.findRole("deep"), custom);
+    try std.testing.expect(deep.base_url == null and deep.protocol == null and deep.mode.? == .flex);
+    const same: auth.Auth.Choice = .{ .provider = "groq", .base_url = "http://gateway/v1", .model = "m", .mode = .flex };
+    try std.testing.expectEqualStrings("http://gateway/v1", roleChoice(try s.findRole("deep"), same).base_url.?);
+    try std.testing.expect(roleChoice(try s.findRole("fast"), same).mode.? == .none);
+
+    try std.testing.expect(try s.unsetRole("fast"));
+    try std.testing.expect(!try s.unsetRole("fast"));
+    try s.load();
+    try std.testing.expectError(error.Settings, s.findRole("fast"));
+    try std.testing.expect(std.mem.find(u8, s.message, "choose from: deep") != null);
 }

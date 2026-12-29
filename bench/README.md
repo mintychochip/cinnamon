@@ -49,7 +49,7 @@ exploration, provider waits, tools, and child agents. Artifact copying and
 grading happen afterward.
 
 `elapsed_seconds` is only descriptive runner time. When a provider returns
-429 or DNS fails, mcode has exited; the runner invents the sleep, discarded
+429 or DNS fails, mcode has exited (its own retries are off here); the runner invents the sleep, discarded
 attempt, and retry fixture setup that elapsed time contains. A 75-second
 quota wait can easily swamp a harness effect in three repeats. The report
 therefore uses unretried attempts for paired medians and faster/slower
@@ -60,6 +60,31 @@ doesn't describe the workspace that was graded.
 The report gives median paired differences per task rather than pooling
 seconds across tasks of very different sizes. Adjacent pairs and randomized
 arm order reduce provider drift, but they can't remove it.
+
+The timing breakdown uses request and tool traces from the graded attempt,
+read after the clock stops. For each run it partitions wall time into
+startup, root provider phases, planned retry wait, remaining harness gaps,
+root tools, and final output and exit. Provider phases separate connection
+setup, sending and response head; head to first SSE event; protocol
+bookkeeping before first text, reasoning or tool content; generation
+through the protocol finish event; and other attempt time such as error
+bodies and draining the stream. Time to first content is also reported
+across root requests and as a per-request median, because provider header
+timing alone doesn't reliably identify prefill.
+
+Child work stays nested inside root tools, so it isn't added to the
+partition. The report separately gives total child provider work, time to
+first content and generation, plus milliseconds when at least two direct
+children were in provider requests and when at least two were active in a
+request or tool. Three-way overlap counts once, and grandchildren don't
+extend direct-sibling overlap. Failed provider and tool time are subsets,
+not automatically wasted work. Parallel commands inside one script still
+don't get separate intervals.
+
+New runs need complete, consistent traces for a breakdown. Archived runs
+without request traces keep the older root-tool and outside-tool split.
+Medians are computed independently and need not add up, even though each
+run's critical-path partition does.
 
 ## Token use
 

@@ -3,12 +3,15 @@
 
 Usage: python3 tests/e2e.py [path-to-mcode]
 """
+import base64
 import fcntl
 import json
 import os
 import pty
+import re
 import select
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -74,7 +77,7 @@ def delayed(s, seconds):
 
 class Mock:
     """Serves queued steps. A step is a list of SSE events, a
-    (status, body) tuple, or a callable(handler) for slow streams."""
+    (status, body[, headers]) tuple, or a callable(handler) for slow streams."""
 
     def __init__(self):
         self.steps, self.requests, self.gets, self.connections = [], [], [], 0
@@ -111,7 +114,7 @@ class Mock:
 
             def do_GET(self):
                 mock.gets.append((self.path, dict(self.headers)))
-                body = json.dumps({"data": [{"id": "mock-1"}, {"id": "mock-2"}]}).encode()
+                body = json.dumps({"data": [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -134,11 +137,13 @@ class Mock:
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-            def error(self, status, message):
+            def error(self, status, message, headers=None):
                 body = json.dumps({"error": {"message": message}}).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -308,11 +313,12 @@ serve_input = "\n".join([
 ]) + "\n"
 r_sv = run("--serve", "--json-object", stdin=serve_input, environ={**env, "MCODE_TRACE": "0"})
 sv_events = [json.loads(line) for line in r_sv.stdout.splitlines() if line.strip()]
-sv_done_count = sum(1 for e in sv_events if e.get("type") == "done")
+sv_done_count = sum(1 for e in sv_events if e.get("type") in ("done", "turn"))
 check("--serve handles multiple turns in one process without tools or AGENTS.md",
       r_sv.returncode == 0
       and len(mock.requests) == 2
       and sv_done_count == 2
+      and all(e.get("type") == "turn" for e in sv_events)
       and all("tools" not in b and b["messages"][0]["content"] == "Policy A." for b, _ in mock.requests)
       and [b["messages"][1]["content"] for b, _ in mock.requests] == ["first", "second"],
       (r_sv.returncode, r_sv.stderr, mock.requests, sv_events))
@@ -380,6 +386,65 @@ check("a failed subagent stops dependent work with its error",
       and "HTTP 401: child key bad" in mock.requests[2][0]["messages"][3]["content"]
       and not (tmp / "downstream-agent").exists(),
       (r.returncode, r.stderr, mock.requests))
+
+# A role puts a subagent on another model, or another provider with its own
+# key. What the parent learned about its endpoint must not follow it there.
+role_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "role-config"), "MCODE_API_KEY": "parent-key"}
+
+
+def roles(*args, stdin=None):
+    return subprocess.run([MCODE, *args], cwd=tmp, env=role_env, input=stdin,
+                          capture_output=True, text=True, timeout=10)
+
+
+elsewhere = Mock()
+try:
+    for args, stdin in ((("login", "groq", "--base-url", elsewhere.url, "--api-key", "-"), "groq-key\n"),
+                        (("settings", "role", "set", "fast", "mock-2", "--description", "simple lookups"), None),
+                        (("settings", "role", "set", "deep", "big-1", "--provider", "groq"), None)):
+        r = roles(*args, stdin=stdin)
+        assert r.returncode == 0, (args, r.stdout, r.stderr)
+    r = roles("settings", "role")
+    check("settings lists roles", "role fast: mock-2 (parent's provider) — simple lookups" in r.stdout
+          and "role deep: big-1 (groq)" in r.stdout, (r.stdout, r.stderr))
+    r = roles("settings", "role", "set", "bad", "m", "--provider", "nope")
+    check("a role with an unknown provider isn't saved",
+          r.returncode == 1 and "unknown provider" in r.stderr
+          and "bad" not in roles("settings", "role").stdout, (r.stdout, r.stderr))
+
+    mock.reset([
+        (400, "unknown field stream_options"),
+        execute("c1", "m.agent --role fast 'look'\nm.agent --role deep <<'TASK'\nreview\nTASK\nm.agent 'plain'\n"),
+        reply("fast answer"), reply("plain answer"), reply("Done."),
+    ])
+    elsewhere.reset([reply("deep answer")])
+    r = run("-p", "delegate", environ=role_env)
+    check("roles pick the subagent's model, provider and key",
+          r.returncode == 0
+          and [b["model"] for b, _ in mock.requests] == ["mock-1", "mock-1", "mock-2", "mock-1", "mock-1"]
+          and mock.requests[4][0]["messages"][3]["content"] == "fast answer\ndeep answer\nplain answer\n"
+          and mock.requests[2][0]["messages"][1]["content"].strip() == "look"
+          and "fast — mock-2: simple lookups" in mock.requests[1][0]["messages"][0]["content"]
+          and [b["model"] for b, _ in elsewhere.requests] == ["big-1"]
+          and elsewhere.requests[0][1].get("Authorization") == "Bearer groq-key",
+          (r.returncode, r.stderr, mock.requests, elsewhere.requests))
+    check("only a role on another endpoint probes for usage again",
+          "stream_options" not in mock.requests[2][0]
+          and "stream_options" in elsewhere.requests[0][0],
+          (mock.requests[2], elsewhere.requests))
+
+    mock.reset([execute("c1", "m.agent --role nope 'look'\ntouch after-role\n"), reply("Seen.")])
+    r = run("-p", "delegate", environ=role_env)
+    check("an unknown role names the real ones and sends nothing",
+          r.returncode == 0 and len(mock.requests) == 2
+          and 'no role "nope"; choose from: fast, deep' in mock.requests[1][0]["messages"][3]["content"]
+          and not (tmp / "after-role").exists(), (r.stderr, mock.requests))
+finally:
+    elsewhere.server.shutdown()
+mock.reset([reply("Plain.")])
+run("-p", "go")
+check("without roles the prompt doesn't mention them",
+      "--role" not in mock.requests[0][0]["messages"][0]["content"], mock.requests)
 
 # --- AGENTS.md, piped stdin, malformed arguments ---------------------------
 (tmp / "AGENTS.md").write_text("Always frob the widget.")
@@ -455,6 +520,67 @@ check("a subagent trace shares the run and names its parent call",
           == {roots[0]["run_id"], child["id"].rsplit(":", 1)[0]},
       records)
 
+request_dir = trace_state / "mcode/requests"
+request_files = sorted(request_dir.glob("*.jsonl"))
+request_records = [json.loads(line) for f in request_files
+                   for line in f.read_text().splitlines()]
+request_roots = sorted((x for x in request_records if x["depth"] == 0),
+                       key=lambda x: x["request"])
+request_children = sorted((x for x in request_records if x["depth"] == 1),
+                          key=lambda x: x["request"])
+check("request traces identify child inference without prompts or reasoning",
+      len(request_files) == 2 and len(request_records) == 5
+      and request_dir.stat().st_mode & 0o777 == 0o700
+      and all(f.stat().st_mode & 0o777 == 0o600 for f in request_files)
+      and [x["request"] for x in request_roots] == [1, 2, 3]
+      and [x["request"] for x in request_children] == [1, 2]
+      and len({x["run_id"] for x in request_records}) == 1
+      and all(x["parent_id"] == roots[1]["id"] for x in request_children)
+      and all("parent_id" not in x and x["attempt"] == 1 and x["ok"]
+              and x["head_ms"] <= x["first_event_ms"] <= x["first_content_ms"]
+              <= x["finished_ms"] <= x["elapsed_ms"] and x["request_bytes"] > 0
+              for x in request_roots)
+      and not any(s in "".join(f.read_text() for f in request_files)
+                  for s in ("trace-prompt-secret", "trace-reasoning-secret")),
+      request_records)
+
+timing_state = tmp / "request-timing-state"
+def delayed_tool(handler):
+    handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    time.sleep(.04)
+    handler.sse_head()
+    handler.send_chunk(f"data: {json.dumps(chunk({}))}\n\n".encode())
+    time.sleep(.04)
+    for event in execute("c1", "printf 'ran\\n'")[:-1]:
+        handler.send_chunk(f"data: {json.dumps(event)}\n\n".encode())
+    time.sleep(.04)
+    handler.send_chunk(f"data: {json.dumps(finish('tool_calls'))}\n\n".encode())
+    usage = {"choices": [], "usage": {"prompt_tokens": 20,
+             "completion_tokens": 5, "total_tokens": 25}}
+    handler.send_chunk(f"data: {json.dumps(usage)}\n\n".encode())
+    handler.send_chunk(b"data: [DONE]\n\n")
+    handler.send_chunk(b"")
+mock.reset([(400, "invalid request"), delayed_tool,
+            (429, "slow down", {"retry-after-ms": "40"}), reply("Done.")])
+r = run("-p", "go", environ={**env, "XDG_STATE_HOME": str(timing_state)})
+timed = [json.loads(line) for f in (timing_state / "mcode/requests").glob("*.jsonl")
+         for line in f.read_text().splitlines()]
+timed.sort(key=lambda x: (x["request"], x["attempt"]))
+check("request timing separates head, first content, generation and retries",
+      r.returncode == 0 and len(timed) == 4
+      and [(x["request"], x["attempt"], x.get("status"), x["ok"]) for x in timed]
+          == [(1, 1, 400, False), (1, 2, 200, True),
+              (2, 1, 429, False), (2, 2, 200, True)]
+      and timed[1]["head_ms"] >= 30
+      and timed[1]["first_event_ms"] < timed[1]["first_content_ms"]
+      and timed[1]["first_content_ms"] - timed[1]["head_ms"] >= 30
+      and timed[1]["finished_ms"] - timed[1]["first_content_ms"] >= 30
+      and timed[1]["tokens"]["input"] == 20
+      and timed[2]["retry_delay_ms"] >= 40
+      and timed[3]["started_ms"] - timed[2]["started_ms"] - timed[2]["elapsed_ms"] >= 35
+      and any(x["connection_reused"] for x in timed[1:]),
+      (r.returncode, r.stderr, timed))
+
 untraced = tmp / "trace-off"
 mock.reset([execute("c1", "printf 'ran\\n'"), reply("Done.")])
 r = run("-p", "go", environ={**traced, "MCODE_TRACE": "0",
@@ -472,6 +598,7 @@ r = run("--json", "go", environ={**traced, "XDG_STATE_HOME": str(blocked)})
 events = [json.loads(line) for line in r.stdout.splitlines()]
 check("trace and usage storage failures warn once each and leave the run alone",
       r.returncode == 0 and r.stderr.count("tool trace not saved") == 1
+      and r.stderr.count("request trace not saved") == 1
       and r.stderr.count("usage not saved") == 1
       and [m["content"] for m in mock.requests[2][0]["messages"]
            if m["role"] == "tool"] == ["one\n", "two\n"]
@@ -673,6 +800,42 @@ mock.reset([(401, "bad key")])
 r = run("-p", "go", environ=strict_env)
 check("authentication failures aren't retried as usage problems",
       r.returncode == 1 and len(mock.requests) == 1, (r.stderr, mock.requests))
+
+# --- rate limits ------------------------------------------------------------
+mock.reset([(429, "slow down", {"Retry-After": "1"}), (529, "busy", {"retry-after-ms": "50"}), reply("Made it.")])
+start = time.time()
+r = run("-p", "go")
+check("rate limits and overloads are retried after the requested wait",
+      r.returncode == 0 and r.stdout.strip() == "Made it." and time.time() - start >= 1
+      and len(mock.requests) == 3 and mock.requests[0][0] == mock.requests[2][0]
+      and "Rate limited (HTTP 429), retrying in" in r.stderr
+      and "Provider overloaded (HTTP 529)" in r.stderr, (r, mock.requests))
+for name, step, extra in [
+    ("a wait past the budget fails at once", (429, "daily limit", {"Retry-After": "3600"}), {}),
+    ("an exhausted quota isn't retried", (429, "insufficient_quota"), {}),
+    ("MCODE_RETRIES=0 turns retries off", (429, "slow down", {"Retry-After": "1"}), {"MCODE_RETRIES": "0"}),
+]:
+    mock.reset([step, reply("too late")])
+    r = run("-p", "go", environ=dict(env, **extra))
+    check(name, r.returncode == 1 and len(mock.requests) == 1 and "HTTP 429: " + step[1] in r.stderr, r)
+mock.reset([(429, "slow down", {"retry-after-ms": "20"})] * 3)
+r = run("--json", "go", environ=dict(env, MCODE_RETRIES="2"))
+check("exhausted retries report the last error with its status",
+      r.returncode == 1 and len(mock.requests) == 3 and json.loads(r.stdout)["status"] == 429, r)
+mock.reset([execute("c1", "m.agent 'child'"), (429, "slow down", {"retry-after-ms": "50"}),
+            reply("child answer"), reply("Done.")])
+r = run("-p", "delegate")
+check("a subagent's retry stays out of the parent's context",
+      r.returncode == 0 and mock.requests[3][0]["messages"][3]["content"] == "child answer\n", (r, mock.requests))
+mock.reset([(429, "slow down", {"Retry-After": "30"})])
+proc = subprocess.Popen(base + ["-p", "go"], cwd=tmp, env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+line = proc.stderr.readline()
+start = time.time()
+proc.send_signal(signal.SIGINT)
+proc.communicate(timeout=5)
+check("SIGINT cancels a retry wait promptly",
+      proc.returncode == 130 and time.time() - start < 2 and "retrying in" in line, (proc.returncode, line))
 
 # --- harness arms -----------------------------------------------------------
 # A keeps the sparse error. B reaches a child and its tool worker through
@@ -929,7 +1092,7 @@ read_until("Unknown command: ./wat")
 check("/help, ./model, bad usage and unknown commands stay local",
       len(mock.requests) == 6
       and all(s in seen for s in (b"Start a fresh conversation", b"Clear screen",
-                                  b"Show provider and model", b"Show recorded token usage",
+                                  b"Show provider and model", b"Show context and tokens",
                                   b"List commands",
                                   b"Exit mcode (also /quit)")), seen)
 
@@ -978,6 +1141,151 @@ send(b"\x03")                        # clear the line
 send("./quit\r")
 check("./quit exits 0", proc.wait(timeout=5) == 0)
 
+# Ctrl-V attaches the clipboard's image; the tools are stand-ins.
+clip = tmp / "clip"
+clip.mkdir()
+png = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
+(clip / "image.png").write_bytes(png)
+(clip / "wl-paste").write_text(f"""#!/bin/sh
+case "$*" in
+  *--list-types*) cat {clip}/types ;;
+  *image/png*) cat {clip}/image.png ;;
+  *) exit 1 ;;
+esac
+""")
+(clip / "wl-paste").chmod(0o755)
+(clip / "types").write_text("text/plain\n")
+mock.reset([reply("Saw it.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave, environ={**env, "PATH": f"{clip}:{env['PATH']}", "WAYLAND_DISPLAY": "wayland-test", "DISPLAY": ""})
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send(b"\x16")
+read_until("No supported image in the clipboard")
+(clip / "types").write_text("text/html\nimage/png\n")
+send(b"what is \x16")
+read_until("\uf03e")
+send("?\r")
+read_until("Saw it.")
+content = mock.requests[0][0]["messages"][-1]["content"]
+check("Ctrl-V sends the clipboard image with the prompt",
+      content[0] == {"type": "image_url", "image_url": {
+          "url": "data:image/png;base64," + base64.b64encode(png).decode()}}
+      and re.fullmatch(r"what is \[Image [0-9a-f]{16}\.png\]\?", content[1]["text"]), content)
+send("/exit\r")
+check("image session exits 0", proc.wait(timeout=5) == 0)
+
+# `.` continues and `!` runs Bash; only `.` costs a request.
+mock.reset([(404, "boom"), reply("Resent fine."), reply("Continued fine."),
+            delayed("Slow done.", 0.5)])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send(".\r")
+read_until("Nothing to continue yet.")
+send("!\r")
+read_until("Usage: !command")
+send("!")
+read_until("Bash mode")
+send("echo out-$((40+2)); echo err-$((40+3)) >&2; exit 3\r")
+read_until("out-42")
+read_until("err-43")
+read_until("[exited with code 3]")
+check("! runs Bash without a request", len(mock.requests) == 0, mock.requests)
+start = time.time()
+send("!echo up-$((1+1)); sleep 30\r")
+read_until("Running")
+time.sleep(0.3)
+send(b"\x03")
+read_until("[interrupted by the user]")
+check("Ctrl-C cancels a ! command", time.time() - start < 5)
+time.sleep(2.1)                      # leave the double Ctrl-C window
+send("look at that\r")
+read_until("boom", timeout=30)
+collect(.3)
+failed_count = len(mock.requests)
+send(".\r")
+read_until("Resent fine.")
+sent = mock.requests[-1][0]["messages"]
+check(". resends a prompt that failed, and ! output is in context",
+      sent[-1] == {"role": "user", "content": "look at that"}
+      and "out-42\nerr-43\n[exited with code 3]" in sent[1]["content"]
+      and "up-2" in sent[2]["content"] and len(sent) == 4, sent)
+send(".\r")
+read_until("Continued fine.")
+check(". continues the conversation",
+      mock.requests[-1][0]["messages"][-1] == {"role": "user", "content": "continue"}
+      and len(mock.requests) == failed_count + 2, mock.requests[-1][0]["messages"])
+send("slow\r")
+wait_requests(failed_count + 3)
+send("!echo queued-$((3+4))\r")
+read_until("Slow done.")
+read_until("queued-7")
+check("! waits for the running turn", len(mock.requests) == failed_count + 3)
+send("/quit\r")
+check("quit after shortcuts", proc.wait(timeout=5) == 0)
+
+# /reload execs the binary on disk, in place, with the conversation.
+reload_bin = tmp / "reload-mcode"
+
+
+def install_reload(data):
+    # Like a build: a new file renamed over the running one.
+    staged = tmp / "reload-staged"
+    staged.write_bytes(data)
+    staged.chmod(0o755)
+    os.replace(staged, reload_bin)
+
+
+good_build = Path(MCODE).read_bytes()
+install_reload(good_build)
+(tmp / "reload-note.txt").write_text("helper-still-works\n")
+mock.reset([reply("Before reload."), execute("r1", "m.read reload-note.txt"), reply("Helper ran."),
+            reply("After reload."), reply("Again reloaded.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+cooked = termios.tcgetattr(slave)
+proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
+buf = b""
+read_until("double Ctrl-C exits")
+send("remember me\r")
+read_until("Before reload.")
+install_reload(b"#!/bin/sh\necho broken build >&2\nexit 1\n")
+send("use a helper\r")
+read_until("Helper ran.")
+check("m.* helpers survive a rebuild that replaces the binary",
+      "helper-still-works" in mock.requests[2][0]["messages"][-1]["content"],
+      mock.requests[2][0]["messages"][-1])
+send("/reload\r")
+read_until("Not reloaded:")
+read_until("broken build")
+install_reload(good_build)
+send("/reload\rtyped ahead\r")        # the second prompt crosses the exec
+read_until("Reloaded. The conversation continues.")
+read_until("After reload.")
+before, after = mock.requests[2][0], mock.requests[3][0]
+check("/reload refuses a broken build, then keeps the conversation and typeahead",
+      after["messages"][:len(before["messages"])] == before["messages"]
+      and after["messages"][-1] == {"role": "user", "content": "typed ahead"}
+      and after["model"] == before["model"], after["messages"])
+send("/reload\r")
+read_until("Reloaded. The conversation continues.")
+send("\x1b[A")
+read_until("typed ahead")
+send("\r")
+read_until("Again reloaded.")
+check("/reload repeats and keeps prompt history",
+      len(mock.requests[4][0]["messages"]) == len(after["messages"]) + 2)
+send("/quit\r")
+check("a reloaded session exits 0 with the terminal restored",
+      proc.wait(timeout=5) == 0 and termios.tcgetattr(slave) == cooked)
+os.close(slave)
+
 # /usage reads the same local records after each response, so the current
 # session is already in the transcript report and neither form costs a turn.
 usage_tty_state = tmp / "usage-tty-state"
@@ -990,7 +1298,7 @@ os.close(slave)
 buf = b""
 read_until("double Ctrl-C exits")
 send("/us")
-completion = read_until("Show recorded token usage")
+completion = read_until("Show context and tokens")
 send(b"\x03")
 read_until("Ask mcode…")
 send("/usage\r")
@@ -1010,6 +1318,8 @@ chart_records = [
     "".join(json.dumps(x) + "\n" for x in chart_records))
 send("./usage\r")
 report = read_until("Local history, not remaining provider quota:")
+usage_raw = report
+report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", report)
 send("/usage --json\r")
 read_until("Usage: /usage")
 send("/exit\r")
@@ -1017,6 +1327,14 @@ check("/usage completes, stays local and includes the current session",
       proc.wait(timeout=5) == 0 and len(mock.requests) == 1
       and b"/usage" in completion
       and b"No usage recorded yet." in empty_usage
+      and b"Estimated at 4 bytes per token" in empty_usage
+      and b"User messages" not in empty_usage
+      and b"of 200k tokens" in report and b"Free space" in report
+      and len(mock.gets) == 1 and mock.gets[0][0] == "/v1/models"
+      and all(x in report for x in (b"System prompt", b"Tool definitions", b"User messages", b"Replies"))
+      and all(b"\x1b[38;5;%dm" % c in usage_raw for c in (141, 75, 78, 221, 240, 79, 215))
+      and all(x.encode() in report for x in ("▆▆ ▆▆ ▆▆", "▆▆ cache read", "▆▆ output"))
+      and b"Estimated by size from the last reported input count." in report
       and "13,023 last 24h · 19,523+ last 7d · 19,523+ all time · 3 requests".encode() in report
       and b"13k" in report and "█".encode() in report and b"?" in report
       and b"-13d" in report and b"-7d" in report and b"now" in report
@@ -1102,6 +1420,36 @@ check("cancel doesn't send queued guidance later",
 send("/quit\r")
 check("steering session exits 0", proc.wait(timeout=5) == 0)
 
+# File work shows inline through fd 3, while the model's result stays as it was.
+(tmp / "inline.txt").write_text("first\nold line\nlast\n")
+mock.reset([
+    execute("i1", "m.read inline.txt\nm.edit inline.txt 'old line' 'new line'\nm.write made.txt <<'EOF'\nhello\nEOF\n"
+                  "exec 3>own.txt\nm.edit inline.txt last end\n"),
+    execute("i2", "m.agent 'child edit'"),
+    execute("i3", "m.read inline.txt\nm.edit inline.txt first 1st"),
+    reply("child done."),
+    reply("Inline done."),
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send("show the work\r")
+seen = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", read_until("Inline done."))
+check("reads and edits show inline, a subagent's edits included",
+      all(x in seen for x in (b"read inline.txt:1-3", b"edit inline.txt:2  -1 +1",
+                              b"2 - old line", b"2 + new line", b"write made.txt  1 line",
+                              b"1 + hello", b"subagent edit inline.txt:1", b"1 + 1st"))
+      and b"subagent read" not in seen, seen)
+check("inline rendering leaves results and the script's own fd 3 alone",
+      mock.requests[1][0]["messages"][-1]["content"]
+      == "first\nold line\nlast\nedited inline.txt at line 2\nwrote 6 bytes to made.txt\nedited inline.txt at line 3\n"
+      and (tmp / "own.txt").read_text() == "", mock.requests[1][0]["messages"][-1])
+send("/quit\r")
+check("inline session exits 0", proc.wait(timeout=5) == 0)
+
 # Live work: a silent request, then parallel children blocked in their own
 # scripts. Their tasks and commands come back through fd 3; the terminal
 # keeps ticking without taking the composer away.
@@ -1119,7 +1467,8 @@ JOBS
 """) + [{"choices": [], "usage": {"completion_tokens": 80}}])
 mock.reset([
     paced_agents,
-    execute("b1", "until [ -e agents-go ]; do sleep .02; done"),
+    execute("b1", "until [ -e agents-go ]; do sleep .02; done")
+        + [{"choices": [], "usage": {"prompt_tokens": 33900, "completion_tokens": 100}}],
     execute("b2", "until [ -e agents-go ]; do sleep .02; done"),
     reply("child done."),
     reply("child done."),
@@ -1137,6 +1486,9 @@ read_until("inspect tools")
 read_until("agents-go")
 send("still typing")
 seen += collect(.55)
+if b"17%" not in seen:
+    seen += read_until("17%")
+check("a subagent row shows its share of the context window", b"17%" in seen, seen)
 check("silent tools and subagents keep showing their work",
       b"Waiting for model" in seen and b"Running" in seen
       and b"tok/s" in seen and b"inspect auth" in seen
@@ -1154,6 +1506,53 @@ check("live subagents still return only their answers",
       and mock.requests[5][0]["messages"][3]["content"] ==
           "child done.\nchild done.\n",
       mock.requests)
+
+# Queueing: a draft starting with -> is held until the turn is over,
+# then every task gets a turn of its own. A cancelled turn drops the queue.
+queue_gate = threading.Event()
+def queue_first(handler):
+    queue_gate.wait(15)
+    handler.sse(reply("First done."))
+mock.reset([queue_first, reply("Second done."), reply("Third done."),
+            delayed("Never arrives.", 5), reply("Must not run.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send("start\r")
+read_until("-> queues")
+send("-> second task")
+read_until("runs after this turn")
+send("\r")
+read_until("1 queued")
+send("-> third task")
+read_until("runs after this turn")
+send("\r")
+read_until("2 queued")
+queue_gate.set()
+read_until("Second done.")
+read_until("Third done.")
+read_until("double Ctrl-C exits")
+bodies = [json.dumps(r[0]) for r in mock.requests]
+check("queued tasks run after the turn, one turn each, in order",
+      len(bodies) == 3 and "second task" not in bodies[0]
+      and "second task" in bodies[1] and "third task" not in bodies[1]
+      and "third task" in bodies[2], bodies)
+send("slow\r")
+read_until("-> queues")
+send("-> dropped task")
+read_until("runs after this turn")
+send("\r")
+read_until("1 queued")
+send(b"\x03")
+read_until("not sent")
+time.sleep(0.3)
+send("/exit\r")
+check("a cancelled turn drops its queue",
+      proc.wait(timeout=5) == 0 and len(mock.requests) <= 4
+      and "dropped task" not in json.dumps([r[0] for r in mock.requests]), mock.requests)
 
 # Double Ctrl-C at a prompt exits, keeping the slave open so its termios
 # can be compared afterwards.
@@ -1367,6 +1766,94 @@ try:
 finally:
     other.server.shutdown()
 
+# --- inference modes ------------------------------------------------------------
+def run_usage(environ, *args):
+    return subprocess.run([MCODE, "usage", *args], cwd=tmp, env=environ,
+                          capture_output=True, text=True, timeout=10)
+
+r = bare("modes")
+check("modes covers every provider",
+      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:35]] == expected_providers,
+      r.stdout)
+sent = {}
+for ident, mode, model in (
+        ("openai", "flex", "m"), ("groq", "priority", "m"), ("fireworks", "spot", "m"),
+        ("fireworks", "ultrafast", "accounts/fireworks/models/x"),
+        ("google", "standard", "m"), ("vercel", "priority", "m"),
+        ("huggingface", "fast", "a/b")):
+    mock.reset([reply("Mode ran.")])
+    r = bare("--provider", ident, "--base-url", mock.url, "--model", model, "--mode", mode, "-p", "go")
+    body = mock.requests[0][0] if mock.requests else {}
+    sent[ident, mode] = (r.returncode, body.get("model"), body.get("service_tier"), body.get("providerOptions"))
+check("each provider gets its own form of a mode", sent == {
+    ("openai", "flex"): (0, "m", "flex", None),
+    ("groq", "priority"): (0, "m", "performance", None),
+    ("fireworks", "spot"): (0, "m", "spot", None),
+    ("fireworks", "ultrafast"): (0, "accounts/fireworks/routers/x-ultrafast", None, None),
+    ("google", "standard"): (0, "m", "standard", None),
+    ("vercel", "priority"): (0, "m", None, {"gateway": {"serviceTier": "priority"}}),
+    ("huggingface", "fast"): (0, "a/b:fastest", None, None)}, sent)
+mock.reset([(400, "unknown field stream_options"), execute("c1", "m.agent 'child task'"),
+            reply("child"), reply("Parent done.")])
+r = run("--mode", "flex", "-p", "go", environ={**env, "MCODE_MODE": "spot"})
+check("the flag beats MCODE_MODE, survives the usage retry, and reaches subagents",
+      r.returncode == 0 and len(mock.requests) == 4
+      and all(b.get("service_tier") == "flex" for b, _ in mock.requests), (r.stderr, mock.requests))
+mock.reset([])
+r = bare("--provider", "deepseek", "--base-url", mock.url, "--mode", "flex", "-p", "go")
+check("an unsupported mode fails before any request",
+      r.returncode == 1 and "no flex mode" in r.stderr and not mock.requests, r.stderr)
+mock.reset([[{**chunk({"content": "Downgraded."}), "service_tier": "default"}, finish()]])
+r = run("--mode", "flex", "-p", "go")
+check("a downgrade is reported", r.returncode == 0 and "provider reported default" in r.stderr, r.stderr)
+mock.reset([(403, "not enabled")])
+r = bare("--provider", "groq", "--base-url", mock.url, "--model", "m", "--mode", "flex", "-p", "go")
+mock.reset([(404, "no such model")])
+v = bare("--provider", "novita", "--base-url", mock.url, "--model", "m", "--mode", "fast", "-p", "go")
+check("a refusal names the mode and any swapped model",
+      "HTTP 403 in flex mode: not enabled" in r.stderr
+      and "HTTP 404 in fast mode as m-highspeed: no such model" in v.stderr, (r.stderr, v.stderr))
+mode_env = {**env, "XDG_STATE_HOME": str(tmp / "mode-state")}
+flexed = {**chunk({"content": "Cheap."}), "service_tier": "flex"}
+downgraded = {**chunk({"content": "Full price."}), "service_tier": "default"}
+mock.reset([[flexed, finish()], [downgraded, finish()], reply("Plain.")])
+run("--mode", "flex", "-p", "go", environ=mode_env)
+run("--mode", "flex", "-p", "go", environ=mode_env)
+run("-p", "go", environ=mode_env)
+split = json.loads(run_usage(mode_env, "--json").stdout)["models"]
+check("usage separates modes and downgrades",
+      sorted((m.get("mode", ""), m.get("served", ""), m["requests"]) for m in split)
+      == [("", "", 1), ("flex", "", 1), ("flex", "default", 1)]
+      and "[flex, served default]" in run_usage(mode_env).stdout, split)
+r = subprocess.run([MCODE, "--mcode-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
+                   input=json.dumps({"url": mock.url + "/models", "model": "mock-1-fast",
+                                     "base_model": "mock-1", "user_agent": "t", "headers": []}))
+check("an unlisted variant uses its base model's context limit", r.stdout == "200000\n", (r.stdout, r.stderr))
+mock.reset([(498, "capacity_exceeded", {"Retry-After": "0.01"}), reply("Capacity came back.")])
+r = run("--mode", "flex", "-p", "go")
+check("exhausted flex capacity is retried in the same mode",
+      r.returncode == 0 and [b.get("service_tier") for b, _ in mock.requests] == ["flex"] * 2, r.stderr)
+
+mock.reset([reply("First answer."), reply("Second answer.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send("one\r")
+read_until("First answer.")
+send("/mode flex\r")
+read_until("flex")
+time.sleep(0.2)
+send("two\r")
+read_until("Second answer.")
+send("/exit\r")
+one, two = (b for b, _ in mock.requests)
+check("/mode switches mid-conversation without touching the history",
+      proc.wait(timeout=5) == 0 and "service_tier" not in one and two.get("service_tier") == "flex"
+      and two["messages"][:len(one["messages"])] == one["messages"], (one, two))
+
 # --- settings -----------------------------------------------------------------
 # An isolated config and state directory, so saved defaults can't borrow
 # the credential store above or leave traces in its state.
@@ -1550,7 +2037,8 @@ settings_gate = threading.Event()
 def gated_settings(handler):
     settings_gate.wait(15)
     handler.sse(reply("Work finished."))
-mock.reset([gated_settings, reply("After overlay.")])
+mock.reset([gated_settings, reply("After overlay.")
+            + [{"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 80}}]])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, [MCODE], environ=settings_env)
@@ -1566,6 +2054,7 @@ read_until("Ask mcode…")
 # neither the running turn nor the composer waits for the other.
 send("work please\r")
 read_until("Enter steers")
+wait_requests(1)
 send("/settings\r")
 panel = read_until("Esc close")
 in_flight = len(mock.requests) == 1
@@ -1595,6 +2084,14 @@ send(b"\x1b")
 read_until("Ask mcode…")
 send("which model?\r")
 read_until("After overlay.")
+read_until("↑1.2k ↓80")
+send("/settings\r")
+read_until("Token stats")
+send("\x1b[A\r")                       # wraps up to the stats row
+read_until("Token stats off")
+send(b"\x1b")
+stats_hidden = "↑1.2k" not in read_until("Ask mcode…").decode(errors="replace")
+interactive_asked = all("stream_options" in body for body, _ in mock.requests)
 send("/exit\r")
 saved = json.loads(settings_file.read_text())
 credentials = json.loads((tmp / "settings-config" / "auth.json").read_text())
@@ -1606,12 +2103,23 @@ check("/settings only logs in and chooses live catalog models",
       and b"mock-1" in catalog and b"mock-2" in catalog
       and b"new-secret" not in login_output
       and [body["model"] for body, _ in mock.requests] == ["mock-1", "mock-1"]
-      and saved == {"provider": "groq", "model": "mock-2", "trace": False}
+      and saved == {"provider": "groq", "model": "mock-2", "trace": False, "stats": False}
       and credentials["providers"]["groq"]["key"] == "new-secret"
       and credentials["providers"]["groq"]["base_url"] == mock.url
       and len(mock.gets) == 2
       and mock.gets[1][1].get("Authorization") == "Bearer new-secret",
       (seen, panel, catalog, login_output, mock.requests, mock.gets, saved))
+
+check("token stats show by the composer and turn off in place",
+      stats_hidden and interactive_asked, (stats_hidden, mock.requests))
+configured("settings", "set", "stats", "on")
+mock.reset([reply("Plain."), reply("JSON.")])
+headless = [configured("-p", "go"), configured("--json", "go")]
+check("headless runs ignore token stats even when they're on",
+      len(mock.requests) == 2
+      and all("stream_options" not in body for body, _ in mock.requests)
+      and all(r.returncode == 0 and "tok/s" not in r.stdout + r.stderr for r in headless),
+      (mock.requests, [(r.stdout, r.stderr) for r in headless]))
 
 # A tiny terminal, so bottom anchoring is asserted on screen rows rather
 # than on the arithmetic believed to imply them: line feeds scroll real
@@ -1723,6 +2231,8 @@ proc.send_signal(signal.SIGWINCH)
 lines = pump("double Ctrl-C exits")
 check("a height-only resize re-anchors the composer",
       lines[6].startswith("╭") and "double Ctrl-C exits" in lines[9], lines)
+check("a resize keeps the end of the transcript above the composer",
+      "tall line 29" in lines[4] and "tall line 25" in lines[0], lines)
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 3, 80, 0, 0))
 screen.resize(3)
 proc.send_signal(signal.SIGWINCH)
@@ -1735,6 +2245,537 @@ tiny_gate.set()
 pump("Tiny answer.")
 send("/exit\r")
 check("the anchored session exits cleanly", proc.wait(timeout=5) == 0)
+
+# Truncated Anthropic tool_use must not retry in a blind loop.
+def anthropic_truncated_tool(handler):
+    handler.sse_head()
+    events = [
+        ("message_start", {"type": "message_start", "message": {"usage": {"input_tokens": 10}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_trunc", "name": "execute", "input": {}}}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 16384}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    for name, data in events:
+        handler.send_chunk(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
+    handler.send_chunk(b"")
+
+mock.reset([anthropic_truncated_tool])
+r_trunc = subprocess.run(
+    [MCODE, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock", "--json", "-p", "go"],
+    cwd=tmp, env=env, capture_output=True, text=True, timeout=15,
+)
+trunc_events = [json.loads(line) for line in r_trunc.stdout.splitlines() if line.strip()]
+check("truncated Anthropic tool_use stops after one request without UnexpectedEndOfInput",
+      r_trunc.returncode == 0
+      and len(mock.requests) == 1
+      and any(e.get("type") == "notice" and "output limit" in e.get("message", "") for e in trunc_events)
+      and any(e.get("type") == "tool_end" and not e.get("ok") and "output limit" in e.get("output", "") for e in trunc_events)
+      and "UnexpectedEndOfInput" not in r_trunc.stdout,
+      (r_trunc.returncode, r_trunc.stdout, r_trunc.stderr, len(mock.requests)))
+
+# Steering queued during a truncated Anthropic tool_use is discarded (with
+# notice) rather than leaking into the next unrelated turn.
+trunc_gate = threading.Event()
+def gated_anthropic_truncated_tool(handler):
+    trunc_gate.wait(15)
+    anthropic_truncated_tool(handler)
+def anthropic_text(message):
+    def step(handler):
+        handler.sse_head()
+        events = [
+            ("message_start", {"type": "message_start", "message": {"usage": {"input_tokens": 5}}}),
+            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": message}}),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}}),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        for name, data in events:
+            handler.send_chunk(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
+        handler.send_chunk(b"")
+    return step
+mock.reset([gated_anthropic_truncated_tool, anthropic_text("Second answer.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
+proc = spawn_tty(slave, [MCODE, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
+os.close(slave)
+screen = Screen(16, 80)
+pump("double Ctrl-C exits")
+send("first turn\r")
+pump("Waiting for model")
+send("stale guidance\r")
+pump("Queued")
+trunc_gate.set()
+lines = pump("Queued guidance not sent")
+first_reqs = len(mock.requests)
+send("second turn\r")
+lines2 = pump("Second answer.")
+check("steering queued during a truncated tool call is discarded and does not leak",
+      first_reqs == 1
+      and len(mock.requests) == 2
+      and any("output limit" in x for x in screen.scrollback + lines)
+      and any("Queued guidance not sent" in x for x in screen.scrollback + lines)
+      and all("stale guidance" not in json.dumps(b) for b, _ in mock.requests),
+      (first_reqs, len(mock.requests), lines, lines2, screen.scrollback, mock.requests))
+send("/exit\r")
+check("the truncated-steering session exits cleanly", proc.wait(timeout=5) == 0)
+
+# Live m.todo panel, /todo toggle mid-turn, resize compaction, persistence,
+# settling to a single line, and /new reset.
+(tmp / "todo-go").unlink(missing_ok=True)
+todo_script = "\n".join([
+    "m.todo <<'LIST'",
+    "Read auth code",
+    "Add refresh",
+    "Run tests",
+    "LIST",
+    "m.todo 2",
+    "until [ -e todo-go ]; do sleep .02; done",
+])
+mock.reset([
+    execute("td1", todo_script),
+    reply("Still working."),
+    execute("td2", "m.todo done"),
+    reply("All finished."),
+    execute("td3", "m.todo <<'LIST'\nStale task\nLIST"),
+    reply("Left unfinished."),
+    reply("Fresh turn."),
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+screen = Screen(16, 80)
+pump("double Ctrl-C exits")
+send("start tasks\r")
+lines = pump("Add refresh")
+check("m.todo renders live panel above the composer",
+      any("Tasks 1/3" in x for x in lines[:12])
+      and any("✓ Read auth code" in x for x in lines[:12])
+      and any("▸ Add refresh" in x for x in lines[:12])
+      and lines[12].startswith("╭"),
+      lines)
+# /todo hides and restores the panel while the turn is running without steering.
+send("/todo\r")
+lines = pump(settle=.3)
+todo_hidden_ok = not any("Tasks 1/3" in x for x in lines) and lines[12].startswith("╭")
+send("/todo\r")
+lines = pump("Tasks 1/3")
+todo_shown_ok = any("▸ Add refresh" in x for x in lines[:12])
+check("/todo hides and shows the panel while a turn is running",
+      todo_hidden_ok and todo_shown_ok, lines)
+# Short resize compacts the panel to a single line while keeping the composer anchored.
+fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 80, 0, 0))
+screen.resize(6)
+proc.send_signal(signal.SIGWINCH)
+lines = pump("Tasks 1/3")
+check("short screen compacts the task panel cleanly",
+      any("Tasks 1/3 · Add refresh" in x for x in lines[:2])
+      and any("Ask mcode…" in x for x in lines[2:]),
+      lines)
+fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
+screen.resize(16)
+proc.send_signal(signal.SIGWINCH)
+pump(settle=.25)
+(tmp / "todo-go").touch()
+lines = pump("Still working.")
+check("unfinished task list settles into scrollback and does not send /todo as steering",
+      sum("Tasks 1/3" in x for x in screen.scrollback + lines) == 1
+      and all("/todo" not in json.dumps(b) for b, _ in mock.requests),
+      (lines, screen.scrollback, mock.requests))
+send("finish tasks\r")
+lines = pump("All finished.")
+check("completed task list settles to one summary line",
+      any("✓ 3 tasks" in x for x in screen.scrollback + lines),
+      (lines, screen.scrollback))
+send("leave stale\r")
+pump("Left unfinished.")
+send("/new\r")
+pump("◆ mcode")
+send("after new\r")
+lines = pump("Fresh turn.")
+check("/new clears unfinished tasks",
+      not any("Stale task" in x for x in lines),
+      lines)
+send("/exit\r")
+check("the todo session exits cleanly", proc.wait(timeout=5) == 0)
+
+# Interrupted turn retains unfinished tasks, and a subagent calling m.todo
+# cannot overwrite the parent's list.
+(tmp / "todo-int").unlink(missing_ok=True)
+parent_script = "\n".join([
+    "m.todo <<'LIST'",
+    "Parent first",
+    "Parent second",
+    "LIST",
+    "m.agent <<'TASK'",
+    "set child task",
+    "TASK",
+    "touch todo-int",
+    "sleep 30",
+])
+child_script = "m.todo <<'LIST'\nChild hijacked\nLIST"
+resume_gate = threading.Event()
+def gated_resume(handler):
+    resume_gate.wait(15)
+    handler.sse(reply("After interrupt."))
+mock.reset([
+    execute("ti1", parent_script),
+    execute("tc1", child_script),
+    reply("Child finished."),
+    gated_resume,
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+screen = Screen(16, 80)
+pump("double Ctrl-C exits")
+send("run parent\r")
+deadline = time.time() + 10
+while not (tmp / "todo-int").exists() and time.time() < deadline:
+    ready, _, _ = select.select([master], [], [], .05)
+    if ready: screen.feed(os.read(master, 65536))
+lines = pump("Parent first")
+subagent_isolated = not any("Child hijacked" in x for x in screen.scrollback + lines)
+send(b"\x03")
+# The settled tasks can push the notice into scrollback, so look there too.
+deadline = time.time() + 8
+while not any("interrupted" in x for x in screen.scrollback + screen.lines()):
+    if time.time() > deadline:
+        raise AssertionError(f"no 'interrupted' in transcript: {screen.scrollback + screen.lines()}")
+    pump(settle=.05)
+lines = pump()
+settled_count = sum("Tasks 0/2" in x for x in screen.scrollback + lines)
+check("subagent m.todo cannot overwrite parent and interrupt retains unfinished tasks",
+      subagent_isolated
+      and settled_count == 1
+      and any("▸ Parent first" in x for x in screen.scrollback + lines)
+      and not any("Child hijacked" in x for x in screen.scrollback + lines),
+      (settled_count, lines, screen.scrollback))
+send("resume\r")
+lines = pump("Waiting for model")
+resumed_count = sum("Tasks 0/2" in x for x in screen.scrollback + lines)
+check("unfinished tasks return live on the turn after an interrupt",
+      resumed_count == settled_count + 1
+      and any("Tasks 0/2" in x for x in lines[:12])
+      and any("▸ Parent first" in x for x in lines[:12]),
+      (settled_count, resumed_count, lines, screen.scrollback))
+resume_gate.set()
+pump("After interrupt.")
+send("/exit\r")
+check("the interrupted-todo session exits cleanly", proc.wait(timeout=5) == 0)
+
+# --- m.ask -----------------------------------------------------------------
+# Headless runs neither advertise the question nor wait for one.
+mock.reset([execute("hask", "m.ask 'Which release?' stable preview"), reply("No user.")])
+r = subprocess.run(base + ["-p", "ask please"], cwd=tmp, env=env,
+                   capture_output=True, text=True, timeout=10)
+check("headless m.ask fails promptly and stays out of the prompt",
+      r.returncode == 0
+      and "m.ask QUESTION" not in mock.requests[0][0]["messages"][0]["content"]
+      and "m.ask requires an interactive parent session" in mock.requests[1][0]["messages"][-1]["content"],
+      (r.returncode, r.stdout, mock.requests))
+
+def ask_tools(index=-1):
+    return [m["content"] for m in mock.requests[index][0]["messages"] if m["role"] == "tool"]
+
+for gate in ("ask-go", "ask-settings", "ask-typed", "ask-exit"):
+    (tmp / gate).unlink(missing_ok=True)
+choice_script = "choice=$(m.ask 'Which release should I prepare?' stable preview)\nprintf 'selected=%s\\n' \"$choice\""
+draft_script = ("until [ -e ask-go ]; do sleep .02; done\n"
+                "name=$(m.ask 'Name the branch?')\nprintf 'name=%s\\n' \"$name\"")
+settings_script = ("until [ -e ask-settings ]; do sleep .02; done\n"
+                   "when=$(m.ask 'Question behind settings?' now later)\nprintf 'settings=%s\\n' \"$when\"")
+typed_script = ("until [ -e ask-typed ]; do sleep .02; done\n"
+                "choice=$(m.ask 'Typed ahead choice?' keep drop)\nprintf 'typed=%s\\n' \"$choice\"")
+exit_script = ("until [ -e ask-exit ]; do sleep .02; done\n"
+               "choice=$(m.ask 'One last choice?' keep drop)\nprintf 'last=%s\\n' \"$choice\"")
+mock.reset([
+    tool_call("as0", "search", json.dumps({"query": "ask the user to choose"})),
+    tool_call("as1", "execute", json.dumps({"script": choice_script, "timeout": 1})),
+    reply("Release done."),
+    execute("as2", "color=$(m.ask 'Which color?' blue green)\nprintf 'color=%s\\n' \"$color\""),
+    reply("Color done."),
+    execute("as3", draft_script), reply("Name done."),
+    execute("as4", "choice=$(m.ask 'Deploy now?' yes no) || { printf 'ask failed cleanly\\n'; exit 0; }"),
+    reply("Cancel done."),
+    execute("as5", "m.ask 'Only one?' solo || true\nm.parallel <<'JOBS' || true\nm.ask 'In parallel?' a b\nJOBS\nprintf 'errors handled\\n'"),
+    reply("Errors done."),
+    execute("as6", "(m.ask 'First queued question?' alpha beta >ask-one.txt) &\nsleep .15\n(m.ask 'Second queued question?' gamma delta >ask-two.txt) &\nwait\nprintf 'one=%s two=%s\\n' \"$(cat ask-one.txt)\" \"$(cat ask-two.txt)\""),
+    reply("Queue done."),
+    execute("as7", settings_script), reply("Settings question done."),
+    execute("as8", "m.agent <<'TASK'\ntry asking\nTASK"),
+    execute("as9", "m.ask 'Child question?' a b || true\nprintf 'child handled\\n'"),
+    reply("Child finished."), reply("Subagent done."),
+    execute("as10", typed_script), reply("Typed turn done."), reply("Next task done."),
+    execute("as11", exit_script), reply("Exit answer."),
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+screen = Screen(20, 80)
+pump("double Ctrl-C exits")
+send("ask me\r")
+lines = pump("Which release should I prepare?")
+check("m.ask draws choices in the composer and search can find it",
+      any("1. stable" in x for x in lines) and any("2. preview" in x for x in lines)
+      and any("Type another answer" in x for x in lines)
+      and "m.ask QUESTION" in ask_tools(1)[-1],
+      (lines, mock.requests[1][0]["messages"]))
+time.sleep(1.2)  # past the script's one-second timeout, on purpose
+send("\x1b[B\r")
+lines = pump("Release done.")
+check("a choice resumes the same script and answering time doesn't time it out",
+      "selected=preview" in ask_tools()[-1]
+      and any("› preview" in x for x in screen.scrollback + lines)
+      and any("Ask mcode…" in x for x in lines),
+      (ask_tools(), lines, screen.scrollback))
+
+send("color\r")
+pump("Which color?")
+send("burnt orange\r")
+pump("Color done.")
+check("typing from a choice sends another answer",
+      "color=burnt orange" in ask_tools()[-1], ask_tools())
+
+send("name it\r")
+pump("ask-go")
+send("keep this draft")
+pump("keep this draft")
+(tmp / "ask-go").touch()
+pump("Name the branch?")
+send("feature/ask\r")
+lines = pump("Name done.")
+check("free text answers and the chat draft waits underneath",
+      "name=feature/ask" in ask_tools()[-1]
+      and any("keep this draft" in x for x in lines),
+      (ask_tools(), lines))
+send(b"\x15")  # Ctrl-U clears the restored draft
+
+send("deploy\r")
+pump("Deploy now?")
+send(b"\x1b")
+pump("Cancel done.")
+check("Esc fails m.ask distinctly instead of answering emptily",
+      "the user cancelled the question" in ask_tools()[-1]
+      and "ask failed cleanly" in ask_tools()[-1], ask_tools())
+
+send("bad questions\r")
+pump("Errors done.")
+check("invalid and parallel m.ask calls fail without a prompt",
+      "at least two choices" in ask_tools()[-1]
+      and "run m.ask outside m.parallel" in ask_tools()[-1]
+      and "errors handled" in ask_tools()[-1], ask_tools())
+
+send("two questions\r")
+lines = pump("First queued question?")
+send("2")
+lines = pump("Second queued question?")
+send("\r")
+pump("Queue done.")
+check("concurrent questions queue and keep their own answers",
+      "one=beta two=gamma" in ask_tools()[-1], ask_tools())
+
+send("settings first\r")
+pump("ask-settings")
+send("/settings\r")
+pump("Provider login")
+(tmp / "ask-settings").touch()
+time.sleep(.4)
+lines = pump()
+settings_kept_keyboard = any("Provider login" in x for x in lines)
+send(b"\x1b")
+pump("Question behind settings?")
+send("\r")
+pump("Settings question done.")
+check("settings keeps the keyboard and the question waits behind it",
+      settings_kept_keyboard and "settings=now" in ask_tools()[-1], ask_tools())
+
+send("delegate\r")
+pump("Subagent done.")
+child_tools = ask_tools(-2)
+check("a subagent can't reach the terminal with m.ask",
+      any("m.ask requires an interactive parent session" in x for x in child_tools)
+      and not any("Child question?" in x for x in screen.lines()),
+      (child_tools, screen.lines()))
+
+# Typeahead behind a queued command isn't an answer to a question the
+# user hadn't seen yet: some of it sits undecoded, the rest in the kernel.
+send("typed ahead\r")
+pump("ask-typed")
+send("/new\rbuffered ")
+pump()
+send("next task\r")
+pump()
+(tmp / "ask-typed").touch()
+pump("Typed ahead choice?")
+send("\r")
+pump("Next task done.")
+check("trailing typeahead survives the question in order",
+      "typed=keep" in ask_tools(-2)[-1]
+      and mock.requests[-1][0]["messages"][-1] == {"role": "user", "content": "buffered next task"},
+      (ask_tools(-2), mock.requests[-1][0]["messages"]))
+
+# A command queued before the question arrives still runs after the turn.
+send("last one\r")
+pump("ask-exit")
+send("/exit\r")
+(tmp / "ask-exit").touch()
+pump("One last choice?")
+send("\r")
+exited = proc.wait(timeout=5)
+check("the queued /exit runs after the answered turn",
+      "last=keep" in ask_tools()[-1] and exited == 0, ask_tools())
+
+# A dead sign-in must not keep mcode from opening: /login is the fix, and
+# the same session has to pick the new credential up.
+dead_dir = tmp / "dead-config"
+dead_dir.mkdir()
+(dead_dir / "auth.json").write_text(json.dumps({"default": "claude", "providers": {
+    "claude": {"type": "oauth", "access": "dead", "expires": 1},
+    "groq": {"type": "api_key", "key": "dead-key", "base_url": mock.url, "model": "mock-1"}}}))
+dead_env = {**settings_env, "MCODE_CONFIG_DIR": str(dead_dir)}
+for name in ("MCODE_PROVIDER", "MCODE_MODEL", "MCODE_BASE_URL", "MCODE_API_KEY"):
+    dead_env.pop(name, None)
+r = configured("-p", "hi", stdin="", environ=dead_env)
+check("a dead sign-in still fails a one-shot run",
+      r.returncode == 1 and "sign-in expired" in r.stderr, (r.stdout, r.stderr))
+mock.reset([reply("Back online.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+proc = spawn_tty(slave, [MCODE, "first prompt"], environ=dead_env)
+os.close(slave)
+buf = b""
+opened = read_until("Type /login to sign in")
+read_until("not signed in")
+send("still there?\r")
+read_until("sign-in expired")
+read_until("Type /login to sign in")
+blocked_requests = len(mock.requests)
+send("/login\r")
+read_until("Choose a provider to sign in to")
+send("g")          # google
+send("g")          # groq, which has a saved key
+send("\r")
+read_until("Paste or type the API key")
+send("live-key\r")
+read_until("mock-2")
+send("\x1b[B\r")   # the model chosen here is the one this session uses
+read_until("groq/mock-2")
+send("/model\r")
+read_until("  groq/mock-2")
+send("hello again\r")
+read_until("Back online.")
+send("/exit\r")
+check("mcode opens with a dead sign-in and /login reconnects the session",
+      proc.wait(timeout=5) == 0 and b"sign-in expired" in opened
+      and blocked_requests == 0 and len(mock.requests) == 1
+      and mock.requests[0][1].get("Authorization") == "Bearer live-key"
+      and mock.requests[0][0]["model"] == "mock-2"
+      and [m["content"] for m in mock.requests[0][0]["messages"][1:]] == ["hello again"],
+      (opened, blocked_requests, mock.requests))
+
+mock.reset([(429, "slow down", {"Retry-After": "20"}), reply("After the limit.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send("go\r")
+read_until("Rate limited, retrying in")
+send("draft kept")
+read_until("draft kept")
+send(b"\x03")
+read_until("interrupted")
+send("\r")
+read_until("After the limit.")
+send("/exit\r")
+check("the footer counts down, keeps the composer live, and Ctrl-C cancels",
+      proc.wait(timeout=5) == 0 and len(mock.requests) == 2
+      and mock.requests[1][0]["messages"][-1]["content"] == "draft kept", mock.requests)
+
+# /goal: turns follow each other until a verdict, and what the user types
+# goes ahead of the next one.
+goal_gate = threading.Event()
+
+
+def goal_held(handler):
+    goal_gate.wait(15)
+    handler.sse(reply("Still going."))
+
+
+mock.reset([
+    execute("g1", "echo step"), reply("Part one."),
+    reply("Checked.\n\nGOAL: DONE"),
+    reply("Which port?\nGOAL: BLOCKED"), reply("Port set."), reply("GOAL: DONE"),
+    goal_held, slow_stream, reply("Aside answered."),
+    (403, "forbidden"), reply("Idle one."), reply("Idle two."),
+    reply("Clean."),
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+
+
+def goal_prompt(i):
+    return mock.requests[i][0]["messages"][-1]["content"]
+
+
+read_until("double Ctrl-C exits")
+send("/goal\r")
+read_until("No goal.")
+check("/goal alone costs no request", not mock.requests, mock.requests)
+send("\x1b[200~/goal fix the parser\nand test it\x1b[201~\r")
+read_until("Goal done in 2 turns.")
+check("a goal continues until the model says it's done",
+      len(mock.requests) == 3
+      and all("fix the parser\nand test it" in goal_prompt(i) for i in (0, 2))
+      and "Goal mode is on" in goal_prompt(0) and "isn't marked finished" in goal_prompt(2),
+      mock.requests)
+send("/goal serve it\r")
+read_until("Goal blocked. Your next prompt")
+send("8080\r")
+read_until("Goal done in 2 turns.")
+check("answering a blocked goal continues it",
+      len(mock.requests) == 6 and goal_prompt(4) == "8080" and "serve it" in goal_prompt(5),
+      [m["content"] for m in mock.requests[-1][0]["messages"]])
+send("/goal long haul\r")
+wait_requests(7)
+send("/goal pause\r")
+read_until("Queued")
+goal_gate.set()
+read_until("Goal paused. /goal resume continues it.")
+collect(.3)
+check("/goal pause typed during a turn stops the next one", len(mock.requests) == 7, len(mock.requests))
+send("/goal resume\r")
+read_until("partial-")
+send(b"\x03")
+read_until("Goal paused. /goal resume continues it.")
+send("an aside\r")
+read_until("Aside answered.")
+collect(.3)
+check("Ctrl-C pauses a goal, and an aside leaves it paused",
+      len(mock.requests) == 9 and goal_prompt(8) == "an aside", len(mock.requests))
+send(".\r")
+read_until("Goal paused. /goal resume continues it.")
+collect(.3)
+check("a provider error pauses a goal", len(mock.requests) == 10, len(mock.requests))
+send("/goal resume\r")
+read_until("no tool calls for two turns")
+collect(.3)
+check("a goal that only talks pauses", len(mock.requests) == 12, len(mock.requests))
+send("/new\r")
+send("plain\r")
+read_until("Clean.")
+collect(.3)
+send("/quit\r")
+check("/new drops the goal",
+      proc.wait(timeout=5) == 0 and len(mock.requests) == 13
+      and [m["content"] for m in mock.requests[12][0]["messages"][1:]] == ["plain"], mock.requests[-1])
 
 mock.server.shutdown()
 print(f"\n{passed} checks passed")
