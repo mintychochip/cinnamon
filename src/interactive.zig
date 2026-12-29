@@ -22,11 +22,12 @@ const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = 
 const command_style: tui.Style = .{ .fg = .{ .indexed = 79 } };
 const dim: tui.Style = .{ .dim = true };
 
-const Command = enum { new, clear, goal, todo, model, mode, usage, login, settings, reload, help, exit };
+const Command = enum { new, clear, goal, autoresearch, todo, model, mode, usage, login, settings, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .clear, .description = "Clear screen, keep context" },
     .{ .action = .goal, .description = "Work until a goal is met" },
+    .{ .action = .autoresearch, .description = "Improve a metric by experiments" },
     .{ .action = .todo, .description = "Hide or show the task panel" },
     .{ .action = .model, .description = "Show provider and model" },
     .{ .action = .mode, .description = "Show or switch inference mode" },
@@ -97,7 +98,7 @@ const CommandInput = union(enum) { known: Command, unknown: []const u8 };
 /// Reserve command-shaped names on a single line, including typos, so an
 /// unknown command doesn't cost a model turn. Paths with another slash or
 /// an extension and pasted blocks containing commands are still prompts;
-/// only `/goal` takes text that may run over several lines.
+/// only `/goal` and `/autoresearch` take text that may run over several lines.
 fn command(text: []const u8) ?CommandInput {
     const rest = if (std.mem.startsWith(u8, text, "./"))
         text[2..]
@@ -106,7 +107,7 @@ fn command(text: []const u8) ?CommandInput {
     else
         return null;
     const name = rest[0 .. std.mem.findAny(u8, rest, " \t\n") orelse rest.len];
-    if (std.mem.findScalar(u8, rest, '\n') != null and !std.mem.eql(u8, name, "goal")) return null;
+    if (std.mem.findScalar(u8, rest, '\n') != null and !std.mem.eql(u8, name, "goal") and !std.mem.eql(u8, name, "autoresearch")) return null;
     if (name.len == 0 or !std.ascii.isAlphabetic(name[0])) return null;
     for (name[1..]) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return null;
@@ -461,8 +462,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         }
         ed.chrome.?.footer_right = switch (goal.state) {
             .none, .active => idle_footer,
-            .paused => "Goal paused · /goal resume",
-            .blocked => "Goal blocked · reply to continue",
+            .paused => if (goal.kind == .goal) "Goal paused · /goal resume" else "Autoresearch paused · /autoresearch resume",
+            .blocked => if (goal.kind == .goal) "Goal blocked · reply to continue" else "Autoresearch blocked · reply to continue",
         };
         const line = try ed.readLine() orelse return;
         const text = std.mem.trim(u8, line, " \t\n");
@@ -485,34 +486,43 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (input.known == .mode) {
                 try switchMode(connection, agent, saved, &printer, text);
                 ed.chrome.?.footer_left = connection.label;
-            } else if (input.known == .goal) {
+            } else if (input.known == .goal or input.known == .autoresearch) {
+                // One loop with two sets of instructions, so either name
+                // controls whichever is running.
+                const kind: goal_mod.Kind = if (input.known == .goal) .goal else .autoresearch;
+                const title = goal.kind.title();
+                const name = @tagName(goal.kind);
+                var note_buf: [96]u8 = undefined;
                 const waiting = goal.waiting();
-                const note: []const u8 = switch (goal_mod.parse(text[std.mem.findScalar(u8, text, '/').? + "/goal".len ..])) {
+                const note: []const u8 = switch (goal_mod.parse(text[std.mem.findScalar(u8, text, '/').? + 1 + @tagName(kind).len ..])) {
                     .set => |objective| note: {
-                        try goal.set(objective);
+                        try goal.set(kind, objective);
                         try ed.remember(line);
                         unsent = null;
                         break :note "";
                     },
                     .status => switch (goal.state) {
-                        .none => "  No goal. /goal followed by what you want done starts one.",
-                        .active => "  Goal active:\n",
-                        .paused => "  Goal paused; /goal resume continues it:\n",
-                        .blocked => "  Goal blocked; your next prompt continues it:\n",
+                        .none => switch (kind) {
+                            .goal => "  No goal. /goal followed by what you want done starts one.",
+                            .autoresearch => "  No autoresearch. /autoresearch followed by what to improve starts it.",
+                        },
+                        .active => std.fmt.bufPrint(&note_buf, "  {s} active:\n", .{title}) catch unreachable,
+                        .paused => std.fmt.bufPrint(&note_buf, "  {s} paused; /{s} resume continues it:\n", .{ title, name }) catch unreachable,
+                        .blocked => std.fmt.bufPrint(&note_buf, "  {s} blocked; your next prompt continues it:\n", .{title}) catch unreachable,
                     },
                     .pause => note: {
-                        if (goal.state == .none) break :note "  No goal to pause.";
+                        if (goal.state == .none) break :note "  Nothing to pause.";
                         goal.state = .paused;
-                        break :note "  Goal paused. /goal resume continues it.";
+                        break :note std.fmt.bufPrint(&note_buf, "  {s} paused. /{s} resume continues it.", .{ title, name }) catch unreachable;
                     },
                     .@"resume" => note: {
                         if (waiting) goal.activate();
-                        break :note if (goal.state == .none) "  No goal to resume." else "";
+                        break :note if (goal.state == .none) "  Nothing to resume." else "";
                     },
                     .clear => note: {
                         const had = goal.state != .none;
                         goal.clear();
-                        break :note if (had) "  Goal cleared." else "  No goal to clear.";
+                        break :note if (had) std.fmt.bufPrint(&note_buf, "  {s} cleared.", .{title}) catch unreachable else "  Nothing to clear.";
                     },
                 };
                 const show = std.mem.endsWith(u8, note, "\n");
@@ -520,7 +530,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (std.mem.findAny(u8, text, " \t") != null) {
                 try printer.commit(&.{ .{ .text = "  Usage: /" }, .{ .text = @tagName(input.known) } }, .none);
             } else switch (input.known) {
-                .settings, .login, .mode, .goal => unreachable,
+                .settings, .login, .mode, .goal, .autoresearch => unreachable,
                 .new => {
                     agent.newConversation();
                     unsent = null;
@@ -568,15 +578,17 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     try printer.commit(try usage.spans(arena.allocator(), captured.written()), .words);
                 },
                 .help => {
-                    var names: [commands.len][16]u8 = undefined;
+                    var names: [commands.len][20]u8 = undefined;
                     var spans: [2 + commands.len * 2 + 1]tui.Span = undefined;
                     spans[0] = .{ .text = "\n" };
                     spans[1] = .{ .text = "  Commands\n", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } };
                     for (choices[0..commands.len], 0..) |item, i| {
-                        spans[2 + i * 2] = .{ .text = std.fmt.bufPrint(&names[i], "{s}  {s:<11}", .{ if (i > 0) "\n" else "", item.text }) catch unreachable, .style = command_style };
+                        // One long name runs past the column rather than
+                        // widening it, which would wrap narrow terminals.
+                        spans[2 + i * 2] = .{ .text = std.fmt.bufPrint(&names[i], "{s}  {s:<10} ", .{ if (i > 0) "\n" else "", item.text }) catch unreachable, .style = command_style };
                         spans[3 + i * 2] = .{ .text = item.description };
                     }
-                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Ctrl-C pauses it right away.\n  /todo toggles the task panel, even while mcode works.\n  /login and /settings open over the composer, even while mcode works; Esc steps back.\n  . continues; !command runs in Bash and shares its output with the model.\n  While mcode works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Double Ctrl-C exits.\n  You can also use ./, as in ./new", .style = dim };
+                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Ctrl-C pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /todo toggles the task panel, even while mcode works.\n  /login and /settings open over the composer, even while mcode works; Esc steps back.\n  . continues; !command runs in Bash and shares its output with the model.\n  While mcode works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Double Ctrl-C exits.\n  You can also use ./, as in ./new", .style = dim };
                     try printer.commit(&spans, .words);
                 },
                 .reload => {
@@ -750,7 +762,7 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, text: []const u8, type
     try agent.out.beginTurn();
     if (automatic and goal.turns > 1) {
         var buf: [48]u8 = undefined;
-        try agent.out.emit(.{ .notice = std.fmt.bufPrint(&buf, "Goal: turn {d}", .{goal.turns}) catch unreachable });
+        try agent.out.emit(.{ .notice = std.fmt.bufPrint(&buf, "{s}: turn {d}", .{ goal.kind.title(), goal.turns }) catch unreachable });
     }
     agent.runTyped(text, typed) catch |err| {
         ed.accept = null;
@@ -787,6 +799,7 @@ test "slash commands reserve command-shaped single-line names" {
     try testing.expectEqual(Command.clear, command("/clear").?.known);
     try testing.expectEqual(Command.goal, command("/goal").?.known);
     try testing.expectEqual(Command.goal, command("./goal\nfix it\nand test").?.known);
+    try testing.expectEqual(Command.autoresearch, command("/autoresearch make it\nfaster").?.known);
     try testing.expectEqual(Command.todo, command("/todo").?.known);
     try testing.expectEqual(Command.todo, command("./todo").?.known);
     try testing.expectEqual(Command.model, command("./model").?.known);

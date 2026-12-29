@@ -2777,5 +2777,38 @@ check("/new drops the goal",
       proc.wait(timeout=5) == 0 and len(mock.requests) == 13
       and [m["content"] for m in mock.requests[12][0]["messages"][1:]] == ["plain"], mock.requests[-1])
 
+# /autoresearch: the same loop with its own instructions.
+mock.reset([
+    execute("r1", "echo baseline"), reply("Baseline logged."),
+    execute("r2", "echo faster"), reply("Target met.\n\nGOAL: DONE"),
+    slow_stream,
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send("/autoresearch\r")
+read_until("No autoresearch.")
+check("/autoresearch alone costs no request", not mock.requests, mock.requests)
+send("\x1b[200~/autoresearch halve parse time\nkeep tests green\x1b[201~\r")
+read_until("Autoresearch done in 2 turns.")
+check("autoresearch runs experiments until its target is met",
+      len(mock.requests) == 4
+      and all("halve parse time\nkeep tests green" in goal_prompt(i) and "autoresearch.md" in goal_prompt(i) for i in (0, 2))
+      and "Autoresearch mode is on" in goal_prompt(0) and "run the next experiment" in goal_prompt(2),
+      mock.requests)
+send("/autoresearch shrink the binary\r")
+read_until("partial-")
+send(b"\x03")
+read_until("Autoresearch paused. /autoresearch resume continues it.")
+send("/autoresearch clear\r")
+read_until("Autoresearch cleared.")
+collect(.3)
+send("/quit\r")
+check("Ctrl-C pauses autoresearch and clear drops it",
+      proc.wait(timeout=5) == 0 and len(mock.requests) == 5, len(mock.requests))
+
 mock.server.shutdown()
 print(f"\n{passed} checks passed")

@@ -82,6 +82,16 @@ paste shortcut still pastes text.
   provider error, two turns without a tool call, or 50 turns. The model
   judges completion itself, so check work that matters. `/new` and `/reload`
   drop the goal; after a reload, Up recalls it.
+- `/autoresearch TEXT` improves something you can measure, such as
+  `/autoresearch make the parser benchmark faster without breaking the tests`.
+  The model picks a metric and measures a baseline, then tries one idea at a
+  time, keeping only changes that beat the noise and pass the checks. It's told
+  to work on an `autoresearch/` branch in its own git worktree, and to log
+  every result, failures included, in `autoresearch.md` there. It runs on the
+  `/goal` loop, so steering, `pause`, `resume`, `clear`, Ctrl-C and the
+  50-turn pause work the same, and only one of the two can be active. Without a target
+  or limit in TEXT it keeps experimenting until it pauses. These rules are
+  instructions to the model, not a sandbox, and every turn uses tokens.
 - `/model` shows the active provider and model.
 - `/usage` shows what fills the current context, then recorded token use,
   including responses from the current session.
