@@ -1,0 +1,277 @@
+// Drives tabs for mcode over native messaging. Only two kinds of tab are
+// ever in `driven`: ones mcode opened, and ones the user shared with the
+// toolbar button. Chrome shows its debugging bar while any is attached, and
+// Cancel there releases them.
+importScripts('page.js');
+
+// tab id -> { worlds: frame -> context, sessions: child -> parent, numbers: frame -> number, focus, note }
+const driven = new Map();
+let port, current, windowId;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const cdp = (tabId, method, params, sessionId) => chrome.debugger.sendCommand({ tabId, ...(sessionId && { sessionId }) }, method, params);
+const FRAMES = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
+
+function connect() {
+  if (port) return;
+  const mine = port = chrome.runtime.connectNative('dev.mcode.browser');
+  mine.onMessage.addListener(async ({ id, args }) => {
+    let reply;
+    try { reply = { id, ok: true, ...await run(args) }; }
+    catch (e) { reply = { id, ok: false, text: String(e?.message ?? e) }; }
+    if (port === mine) mine.postMessage(reply);
+  });
+  mine.onDisconnect.addListener(() => { void chrome.runtime.lastError; if (port === mine) port = undefined; });
+}
+// An open port keeps this worker alive; the alarm brings back a lost one.
+chrome.alarms.create('connect', { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener(connect);
+chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onInstalled.addListener(connect);
+connect();
+
+async function drive(tabId) {
+  if (!driven.has(tabId)) {
+    await chrome.debugger.attach({ tabId }, '1.3');
+    driven.set(tabId, { worlds: new Map(), sessions: new Map(), numbers: new Map() });
+    await cdp(tabId, 'Page.enable');
+    await cdp(tabId, 'Target.setAutoAttach', FRAMES);
+    await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    await chrome.action.setBadgeText({ tabId, text: 'ON' });
+  }
+  current = tabId;
+}
+function forget(tabId) {
+  driven.delete(tabId);
+  if (current === tabId) current = [...driven.keys()].at(-1);
+  chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+}
+chrome.debugger.onDetach.addListener(({ tabId }) => forget(tabId));
+chrome.action.onClicked.addListener(async ({ id }) => {
+  connect();
+  if (driven.has(id)) { await chrome.debugger.detach({ tabId: id }).catch(() => {}); forget(id); }
+  else await drive(id).catch(() => chrome.action.setBadgeText({ tabId: id, text: '!' }));
+});
+chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
+  const tab = driven.get(tabId);
+  if (!tab) return;
+  if (method === 'Page.frameNavigated') tab.worlds.delete(params.frame.id);
+  if (method === 'Target.attachedToTarget') {
+    if (params.targetInfo.type !== 'iframe') return;
+    tab.sessions.set(params.sessionId, sessionId);
+    tab.worlds.delete(params.targetInfo.targetId);
+    for (const [name, value] of [['Page.enable'], ['Target.setAutoAttach', FRAMES], ['Emulation.setFocusEmulationEnabled', { enabled: true }]])
+      void cdp(tabId, name, value, params.sessionId).catch(() => {});
+  }
+  if (method === 'Target.detachedFromTarget') tab.sessions.delete(params.sessionId);
+  if (method === 'Page.javascriptDialogOpening') {
+    // An open dialog freezes the page. Saying no to a question is the safe answer.
+    const accept = params.type === 'alert' || params.type === 'beforeunload';
+    tab.note = `The page showed ${params.type} "${params.message.slice(0, 300)}"; mcode ${accept ? 'accepted' : 'dismissed'} it.`;
+    void cdp(tabId, 'Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => {});
+  }
+});
+
+// Every frame in the tab, the page itself first. Frames from other sites run
+// in their own process and answer on their own debugger session.
+async function frames(tabId) {
+  const tab = driven.get(tabId), found = new Map();
+  for (const [session, parentSession] of [[undefined, undefined], ...tab.sessions]) {
+    const tree = await cdp(tabId, 'Page.getFrameTree', {}, session).catch(e => { if (!session) throw e; });
+    (function walk(node, parent, root) {
+      if (!node || (found.has(node.frame.id) && !root)) return;
+      const { id, url, parentId } = node.frame;
+      found.set(id, { id, url, session, parent: parent ?? parentId, ownerSession: root ? parentSession : session });
+      for (const child of node.childFrames ?? []) walk(child, id, false);
+    })(tree?.frameTree, undefined, true);
+  }
+  const [main, ...rest] = found.values();
+  const shown = [];
+  for (const frame of rest) {
+    // Trackers and hidden helpers aren't part of the page the user sees.
+    const box = await place(tabId, frame, found).catch(() => null);
+    if (!box || box.width < 20 || box.height < 20) continue;
+    if (!tab.numbers.has(frame.id)) tab.numbers.set(frame.id, tab.numbers.size + 1);
+    shown.push({ ...frame, prefix: `${tab.numbers.get(frame.id)}.` });
+  }
+  return { all: found, list: [{ ...main, prefix: '' }, ...shown] };
+}
+// Where a frame's top left corner is in the tab.
+async function place(tabId, frame, all) {
+  const { backendNodeId } = await cdp(tabId, 'DOM.getFrameOwner', { frameId: frame.id }, frame.ownerSession);
+  const { model } = await cdp(tabId, 'DOM.getBoxModel', { backendNodeId }, frame.ownerSession);
+  let [x, y] = model.content;
+  if (frame.ownerSession) {
+    // Measured from the top of that process's own frame, so add where it sits.
+    const root = [...all.values()].find(f => f.session === frame.ownerSession && f.ownerSession !== f.session);
+    const outer = await place(tabId, root, all);
+    x += outer.x; y += outer.y;
+  }
+  return { x, y, width: model.width, height: model.height, backendNodeId };
+}
+
+async function page(tabId, frame, ...args) {
+  const { worlds } = driven.get(tabId);
+  const expression = `(${mcodePage})(${[frame.prefix, ...args].map(a => JSON.stringify(a) ?? 'undefined').join(',')})`;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (!worlds.has(frame.id)) {
+        const { executionContextId } = await cdp(tabId, 'Page.createIsolatedWorld', { frameId: frame.id, worldName: 'mcode' }, frame.session);
+        worlds.set(frame.id, executionContextId);
+      }
+      const { result, exceptionDetails } = await cdp(tabId, 'Runtime.evaluate', { expression, contextId: worlds.get(frame.id), returnByValue: true }, frame.session);
+      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+      if (result.value.error) throw Object.assign(new Error(result.value.error), { final: true });
+      return result.value.value;
+    } catch (e) {
+      worlds.delete(frame.id); // The page navigated underneath us.
+      if (e.final || attempt === 2) throw e;
+      await sleep(200);
+    }
+  }
+}
+// Finds an element by number or name in any frame. An exact name anywhere
+// beats a partial one, and a tie is an error rather than a guess.
+async function locate(tabId, target) {
+  const { all, list } = await frames(tabId);
+  const number = /^(\d+\.)?(\d+)$/.exec(target);
+  if (number) {
+    const frame = list.find(f => f.prefix === (number[1] ?? ''));
+    if (!frame) throw new Error(`frame ${number[1]} is gone; read the page again`);
+    return { all, frame, ref: Number(number[2]) };
+  }
+  const hits = (await Promise.all(list.map(async frame =>
+    (await page(tabId, frame, 'match', target).catch(e => { if (!frame.prefix) throw e; return []; })).map(hit => ({ all, frame, ...hit }))))).flat();
+  const exact = hits.filter(hit => hit.exact), best = exact.length ? exact : hits;
+  if (!best.length) throw new Error(`nothing to use on the page is named "${target}"`);
+  if (best.length > 1) throw new Error(`"${target}" matches ${best.length} elements; use a number: ${best.slice(0, 8).map(hit => hit.label).join(' ')}`);
+  return best[0];
+}
+async function settle(tabId) {
+  await sleep(150);
+  for (let i = 0; i < 100 && (await chrome.tabs.get(tabId)).status !== 'complete'; i++) await sleep(100);
+}
+async function where(tabId, did) {
+  const { title, url } = await chrome.tabs.get(tabId), tab = driven.get(tabId);
+  const note = tab?.note ? `\n${tab.note}` : '';
+  if (tab) tab.note = undefined;
+  return { text: `${did}\ntab ${tabId}: ${title} ${url}${note}` };
+}
+function webURL(value) {
+  const url = URL.parse(value) ?? URL.parse(`https://${value}`);
+  if (!url || !/^https?:$/.test(url.protocol)) throw new Error('only http and https pages can be opened');
+  return url.href;
+}
+
+const KEYS = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, PageUp: 33, PageDown: 34, Home: 36, End: 35 };
+const COUNT = { open: 1, tabs: 0, read: 0, click: 1, type: 2, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
+
+async function run(args) {
+  let tabId = current;
+  if (args[0] === '-t') { tabId = Number(args[1]); args = args.slice(2); }
+  const [op, a, b] = args;
+  if (!Object.hasOwn(COUNT, op) || args.length - 1 < COUNT[op]) throw new Error('see m.browser usage');
+  if (op === 'tabs') {
+    const list = await Promise.all([...driven.keys()].map(id => chrome.tabs.get(id)));
+    return { text: list.map(t => `${t.id}${t.id === current ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the mcode button on theirs' };
+  }
+  if (op === 'open') {
+    const url = webURL(a);
+    // Its own window, so the user's isn't taken over.
+    if (windowId && !await chrome.windows.get(windowId).catch(() => null)) windowId = undefined;
+    let tab;
+    if (windowId) tab = await chrome.tabs.create({ windowId, url: 'about:blank' });
+    else { const w = await chrome.windows.create({ url: 'about:blank', focused: false, width: 1280, height: 900 }); windowId = w.id; [tab] = w.tabs; }
+    await drive(tab.id);
+    const { errorText } = await cdp(tab.id, 'Page.navigate', { url });
+    if (errorText) throw new Error(`couldn't open ${url}: ${errorText}`);
+    await settle(tab.id);
+    return where(tab.id, 'opened');
+  }
+  if (!driven.has(tabId)) throw new Error('no such driven tab; use m.browser open URL, or ask the user to click the mcode button on theirs');
+  current = tabId;
+  switch (op) {
+  case 'read': {
+    const tab = driven.get(tabId), { list: [main, ...inner] } = await frames(tabId);
+    let text = await page(tabId, main, 'read');
+    for (const frame of inner) {
+      const part = await page(tabId, frame, 'read').catch(() => null);
+      if (part === null) continue;
+      if (text.length + part.length > 45000) { text += '\n\n[more embedded frames; not shown]'; break; }
+      text += `\n\n--- embedded frame ${frame.prefix.slice(0, -1)} ---\n${part}`;
+    }
+    const note = tab.note;
+    tab.note = undefined;
+    return { text: note ? `${text}\n\n${note}` : text };
+  }
+  case 'click': {
+    const { all, frame, ref } = await locate(tabId, a);
+    let { x, y, label } = await page(tabId, frame, 'click', ref);
+    if (frame.prefix) {
+      await sleep(100); // Scrolling reaches the outer page a moment later.
+      const at = await place(tabId, frame, all);
+      x += at.x; y += at.y;
+      // Each page around the frame could be covering it.
+      for (let outer = all.get(frame.parent); outer; outer = all.get(outer.parent)) {
+        const from = outer.parent ? await place(tabId, outer, all) : { x: 0, y: 0 };
+        const by = await page(tabId, { ...outer, prefix: '' }, 'covered', x - from.x, y - from.y);
+        if (by) throw new Error(`${label} is covered by ${by}`);
+      }
+    }
+    const mouse = (type, more) => cdp(tabId, 'Input.dispatchMouseEvent', { type, x, y, ...more });
+    await mouse('mouseMoved');
+    await mouse('mousePressed', { button: 'left', buttons: 1, clickCount: 1 });
+    await mouse('mouseReleased', { button: 'left', clickCount: 1 });
+    if (driven.has(tabId)) driven.get(tabId).focus = frame.session;
+    await settle(tabId);
+    return where(tabId, `clicked ${label}`);
+  }
+  case 'type': {
+    const { frame, ref } = await locate(tabId, a);
+    const { label, done } = await page(tabId, frame, 'type', ref, b);
+    driven.get(tabId).focus = frame.session;
+    if (!done) {
+      if (b) await cdp(tabId, 'Input.insertText', { text: b }, frame.session);
+      else await press(tabId, 'Delete');
+    }
+    return where(tabId, `filled ${done ?? label}`);
+  }
+  case 'key':
+    if (!KEYS[a]) throw new Error(`keys: ${Object.keys(KEYS).join(' ')}`);
+    await press(tabId, a);
+    await settle(tabId);
+    return where(tabId, `pressed ${a}`);
+  case 'wait': {
+    const seconds = b === undefined ? 15 : Number(b);
+    if (!(seconds >= 0 && seconds <= 100)) throw new Error('SECONDS must be 0 to 100');
+    for (const end = Date.now() + seconds * 1000; ;) {
+      const { list } = await frames(tabId);
+      const seen = await Promise.all(list.map(f => page(tabId, f, 'has', a).catch(e => { if (!f.prefix) throw e; return false; })));
+      if (seen.includes(true)) return where(tabId, `found "${a}"`);
+      if (Date.now() > end) throw new Error(`"${a}" didn't appear in ${seconds}s`);
+      await sleep(200);
+    }
+  }
+  case 'shot':
+    return { text: '', image: (await cdp(tabId, 'Page.captureScreenshot', { format: 'png' })).data };
+  case 'eval': {
+    const { result, exceptionDetails } = await cdp(tabId, 'Runtime.evaluate', { expression: a, returnByValue: true, awaitPromise: true, userGesture: true });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return { text: typeof result.value === 'string' ? result.value : JSON.stringify(result.value) ?? 'undefined' };
+  }
+  case 'back':
+    await chrome.tabs.goBack(tabId);
+    await settle(tabId);
+    return where(tabId, 'went back');
+  case 'close':
+    await chrome.tabs.remove(tabId);
+    forget(tabId);
+    return { text: `closed tab ${tabId}` };
+  }
+}
+async function press(tabId, key) {
+  const event = { key, code: key, windowsVirtualKeyCode: KEYS[key] };
+  // Keys go to the frame last clicked or typed in, if it's still there.
+  const tab = driven.get(tabId), focus = tab.sessions.has(tab.focus) ? tab.focus : undefined;
+  await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', ...event, ...(key === 'Enter' && { text: '\r' }) }, focus);
+  if (driven.has(tabId)) await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...event }, driven.get(tabId).sessions.has(focus) ? focus : undefined).catch(() => {});
+}

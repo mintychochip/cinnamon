@@ -14,6 +14,9 @@ const Output = @import("output.zig").Output;
 const session = @import("interactive.zig");
 const reload = @import("reload.zig");
 const modes = @import("modes.zig");
+const browser = @import("browser.zig");
+const browser_install = @import("browser_install.zig");
+const term = @import("term.zig");
 
 const usage =
     \\usage: mcode [options] [prompt...]
@@ -22,6 +25,8 @@ const usage =
     \\       mcode logout <provider> | providers | models [provider]
     \\       mcode usage [--json]
     \\       mcode modes [provider]
+    \\       mcode browser install | uninstall
+    \\       mcode terminal [name]
     \\       mcode settings [list] | get <key> | set <key> <value> | unset <key>
     \\       mcode settings role [list] | set <name> <model> [options] | unset <name>
     \\
@@ -110,6 +115,22 @@ pub fn main(init: std.process.Init) !u8 {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
         return script.worker(init.gpa, arena, io, init.environ_map, out, err, rest.items, harness);
+    };
+
+    if (first) |word| if (eql(word, "--mcode-browser-host"))
+        return browser.host(init.gpa, arena, io, args.next() orelse return 2);
+
+    if (first) |word| if (eql(word, "browser"))
+        return browser_install.run(arena, io, init.environ_map, out, err, args.next() orelse "");
+    if (first) |word| if (eql(word, "terminal")) return term.attach(arena, io, init.environ_map, args.next() orelse "shared") catch |e| {
+        const why = switch (e) {
+            error.FileNotFound => "tmux isn't installed",
+            error.InvalidName => "a terminal name is 1 to 32 letters, digits, - or _",
+            else => @errorName(e),
+        };
+        try err.print("mcode: can't open the terminal: {s}\n", .{why});
+        try err.flush();
+        return 1;
     };
 
     // Usage is a local report. It shouldn't load credentials or read stdin.
@@ -303,6 +324,7 @@ pub fn main(init: std.process.Init) !u8 {
         .disable_thinking = options.disable_thinking,
         .system_prompt = system_prompt,
         .roles = try saved.rolesPrompt(),
+        .drivers = try script.driversPrompt(arena, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map)),
         .images_dir = Trace.statePath(arena, init.environ_map, "images") catch |e| switch (e) {
             error.NoStateDirectory => null,
             else => return e,
@@ -566,6 +588,8 @@ test {
     _ = @import("sse.zig");
     _ = @import("tools.zig");
     _ = @import("change.zig");
+    _ = @import("term.zig");
+    _ = @import("browser_install.zig");
     _ = script;
     _ = provider_mod;
     _ = auth;

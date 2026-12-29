@@ -10,6 +10,7 @@ import os
 import pty
 import re
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -1548,6 +1549,37 @@ check("inline rendering leaves results and the script's own fd 3 alone",
       and (tmp / "own.txt").read_text() == "", mock.requests[1][0]["messages"][-1])
 send("/quit\r")
 check("inline session exits 0", proc.wait(timeout=5) == 0)
+
+# A terminal outlives its script and turn, and the user can join the same one.
+if shutil.which("tmux"):
+    term_dir = tempfile.mkdtemp(prefix="mcode-tmux-")
+    term_env = {**env, "TMUX_TMPDIR": term_dir}
+    try:
+        mock.reset([
+            execute("t1", "m.term start job 'read -r word; echo got-$word'\nm.term send job blue\nm.term wait job got-blue 10"),
+            execute("t2", "m.term wait job; m.term list; m.term read nope"),
+            reply("Terminal done."),
+        ])
+        r = run("-p", "use a terminal", environ=term_env, timeout=30)
+        results = [m["content"] for m in mock.requests[2][0]["messages"] if m["role"] == "tool"]
+        check("a terminal keeps its screen between turns",
+              r.returncode == 0 and "got-blue" in results[0] and "got-blue" in results[1]
+              and "job\tdetached" in results[1] and 'no terminal "nope"' in results[1]
+              and "m.term start NAME" in mock.requests[0][0]["messages"][0]["content"]
+              and "m.browser" not in mock.requests[0][0]["messages"][0]["content"], (r.stderr, results))
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        proc = spawn_tty(slave, [MCODE, "terminal", "job"], term_env)
+        os.close(slave)
+        buf = b""
+        read_until("got-blue")
+        send("echo from-$((40+2))\r")
+        read_until("from-42")
+        send(b"\x02d")
+        check("mcode terminal joins the same terminal and can leave it", proc.wait(timeout=5) == 0)
+    finally:
+        subprocess.run(["tmux", "-L", "mcode", "kill-server"], env=term_env, capture_output=True)
+        shutil.rmtree(term_dir, ignore_errors=True)
 
 # Live work: a silent request, then parallel children blocked in their own
 # scripts. Their tasks and commands come back through fd 3; the terminal

@@ -1,0 +1,206 @@
+//! `m.term`: terminals that outlive a script, for programs that need one.
+//!
+//! They live on mcode's own tmux server, so nothing here can reach the
+//! user's other terminals or tmux sessions. `mcode terminal` attaches the
+//! user to the same ones, which is how a terminal is shared.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const linux = std.os.linux;
+const tools = @import("tools.zig");
+
+pub const usage = "m.term start NAME [COMMAND] | send NAME TEXT | key NAME KEY... | read NAME [LINES] | wait NAME [TEXT [SECONDS]] | list | stop NAME";
+const session_format = "#{session_name}\t#{?session_attached,shared with the user,detached}\t#{pane_current_command}\t#{pane_current_path}";
+
+const Tmux = struct {
+    arena: Allocator,
+    io: Io,
+    env: *std.process.Environ.Map,
+
+    fn run(t: Tmux, args: []const []const u8) !std.process.RunResult {
+        const argv = try std.mem.concat(t.arena, []const u8, &.{ &base, args });
+        return std.process.run(t.arena, t.io, .{
+            .argv = argv,
+            .environ_map = t.env,
+            .stdout_limit = .limited(4 * 1024 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+        });
+    }
+};
+const base = [_][]const u8{ "tmux", "-L", "mcode", "-f", "/dev/null" };
+
+/// A shell in here is a new root: it mustn't inherit a script's place in
+/// the agent tree, nor think it's nested in the user's tmux.
+fn cleanEnv(arena: Allocator, env: *const std.process.Environ.Map) !*std.process.Environ.Map {
+    const copy = try arena.create(std.process.Environ.Map);
+    copy.* = try env.clone(arena);
+    for ([_][]const u8{ "MCODE_AGENT_DEPTH", "MCODE_TRACE_RUN", "MCODE_TRACE_PARENT", "MCODE_STREAM_OPTIONS_REJECTED", "TMUX", "TMUX_PANE" }) |name|
+        _ = copy.swapRemove(name);
+    return copy;
+}
+
+fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 32 or name[0] == '-') return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+    return true;
+}
+
+pub fn runCli(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) error{OutOfMemory}!tools.Result {
+    // The tmux server outlives the script and must not hold its pipe.
+    _ = linux.fcntl(3, linux.F.SETFD, linux.FD_CLOEXEC);
+    const t: Tmux = .{ .arena = arena, .io = io, .env = try cleanEnv(arena, env) };
+    return command(t, args) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.FileNotFound => tools.failure(arena, "m.term needs tmux, which isn't installed", .{}),
+        else => tools.failure(arena, "m.term: {t}", .{err}),
+    };
+}
+
+fn command(t: Tmux, args: []const []const u8) !tools.Result {
+    const a = t.arena;
+    if (args.len == 0) return tools.failure(a, "usage: {s}", .{usage});
+    const verb = std.meta.stringToEnum(enum { start, send, key, read, wait, list, stop }, args[0]) orelse
+        return tools.failure(a, "usage: {s}", .{usage});
+    if (verb == .list) {
+        const r = try t.run(&.{ "list-sessions", "-F", session_format });
+        return .{ .ok = true, .text = if (r.term.success() and r.stdout.len > 0) r.stdout else "no terminals; start one with m.term start NAME" };
+    }
+    if (args.len < 2 or !validName(args[1])) return tools.failure(a, "a terminal name is 1 to 32 letters, digits, - or _", .{});
+    const name = args[1];
+    const rest = args[2..];
+    // `=` asks for this exact session; the colon makes it a pane target.
+    const pane = try std.fmt.allocPrint(a, "={s}:", .{name});
+    if (verb != .start and !(try t.run(&.{ "has-session", "-t", pane })).term.success())
+        return tools.failure(a, "no terminal \"{s}\"; see m.term list, or start it", .{name});
+    switch (verb) {
+        .list => unreachable,
+        .start => {
+            const r = try t.run(&.{ "new-session", "-d", "-s", name, "-x", "120", "-y", "40" });
+            if (!r.term.success()) return failed(a, r);
+            if (rest.len > 0) try typeLine(t, pane, try std.mem.join(a, " ", rest));
+            return done(a, "started {s}; the user can watch or type in it with: mcode terminal {s}", .{ name, name });
+        },
+        .send => {
+            if (rest.len != 1) return tools.failure(a, "usage: m.term send NAME TEXT", .{});
+            try typeLine(t, pane, rest[0]);
+            return .{ .ok = true, .text = "" };
+        },
+        .key => {
+            if (rest.len == 0) return tools.failure(a, "usage: m.term key NAME KEY..., such as Enter, C-c, Up or Escape", .{});
+            const r = try t.run(try std.mem.concat(a, []const u8, &.{ &.{ "send-keys", "-t", pane, "--" }, rest }));
+            return if (r.term.success()) .{ .ok = true, .text = "" } else failed(a, r);
+        },
+        .read => {
+            const back = if (rest.len > 0) std.fmt.parseInt(u16, rest[0], 10) catch
+                return tools.failure(a, "LINES must be a number", .{}) else 0;
+            return .{ .ok = true, .text = try screen(t, pane, back) };
+        },
+        .wait => return wait(t, pane, name, rest),
+        .stop => {
+            const r = try t.run(&.{ "kill-session", "-t", pane });
+            return if (r.term.success()) done(a, "stopped {s}", .{name}) else failed(a, r);
+        },
+    }
+}
+
+fn done(a: Allocator, comptime fmt: []const u8, args: anytype) !tools.Result {
+    return .{ .ok = true, .text = try std.fmt.allocPrint(a, fmt, args) };
+}
+
+fn failed(a: Allocator, r: std.process.RunResult) !tools.Result {
+    return tools.failure(a, "tmux: {s}", .{std.mem.trim(u8, r.stderr, " \r\n")});
+}
+
+fn typeLine(t: Tmux, pane: []const u8, text: []const u8) !void {
+    // Literal, so "Enter" as text stays text.
+    if (text.len > 0 and !(try t.run(&.{ "send-keys", "-t", pane, "-l", "--", text })).term.success()) return error.SendFailed;
+    if (!(try t.run(&.{ "send-keys", "-t", pane, "Enter" })).term.success()) return error.SendFailed;
+}
+
+/// The visible screen, plus `back` lines of scrollback.
+fn screen(t: Tmux, pane: []const u8, back: u16) ![]const u8 {
+    const from = try std.fmt.allocPrint(t.arena, "-{d}", .{back});
+    const r = try t.run(&.{ "capture-pane", "-p", "-J", "-t", pane, "-S", if (back == 0) "0" else from });
+    if (!r.term.success()) return error.TerminalClosed;
+    return std.mem.trimEnd(u8, r.stdout, " \n");
+}
+
+/// Without TEXT, waits for the shell to have the terminal back.
+fn wait(t: Tmux, pane: []const u8, name: []const u8, rest: []const []const u8) !tools.Result {
+    const a = t.arena;
+    if (rest.len > 2) return tools.failure(a, "usage: m.term wait NAME [TEXT [SECONDS]]", .{});
+    const seconds = if (rest.len == 2) std.fmt.parseInt(u16, rest[1], 10) catch
+        return tools.failure(a, "SECONDS must be a number", .{}) else 30;
+    const text = if (rest.len > 0) rest[0] else "";
+    const tries = @as(usize, seconds) * 5 + 1;
+    var idle: usize = 0;
+    for (0..tries) |_| {
+        if (text.len > 0) {
+            const shown = try screen(t, pane, 0);
+            if (std.mem.find(u8, shown, text) != null) return .{ .ok = true, .text = shown };
+        } else {
+            const r = try t.run(&.{ "display-message", "-p", "-t", pane, "#{pane_pid} #{pane_tty}" });
+            idle = if (try shellHasTerminal(t, r.stdout)) idle + 1 else 0;
+            // Three in a row: a command just sent may not have started.
+            if (idle == 3) return .{ .ok = true, .text = try screen(t, pane, 0) };
+        }
+        try t.io.sleep(.fromMilliseconds(200), .awake);
+    }
+    return tools.failure(a, "{s} was still {s} after {d}s. Its screen:\n{s}", .{ name, if (text.len > 0) "without that text" else "busy", seconds, try screen(t, pane, 0) });
+}
+
+/// The shell's process group is the terminal's foreground group.
+fn shellHasTerminal(t: Tmux, described: []const u8) !bool {
+    var it = std.mem.tokenizeAny(u8, described, " \n");
+    const pid = it.next() orelse return error.TerminalClosed;
+    const path = try std.fmt.allocPrint(t.arena, "/proc/{s}/stat", .{pid});
+    const file = Io.Dir.cwd().openFile(t.io, path, .{}) catch return error.TerminalClosed;
+    defer file.close(t.io);
+    // Streamed, because /proc reports every file as empty.
+    var buf: [1024]u8 = undefined;
+    var reader = file.readerStreaming(t.io, &buf);
+    const stat = reader.interface.allocRemaining(t.arena, .limited(4096)) catch return error.TerminalClosed;
+    // The command name can hold spaces and parens; fields resume after it.
+    const at = std.mem.findScalarLast(u8, stat, ')') orelse return false;
+    var fields = std.mem.tokenizeScalar(u8, stat[at + 1 ..], ' ');
+    _ = fields.next(); // state
+    _ = fields.next(); // ppid
+    const pgrp = fields.next() orelse return false;
+    _ = fields.next(); // session
+    _ = fields.next(); // tty
+    return std.mem.eql(u8, pgrp, fields.next() orelse return false);
+}
+
+/// `mcode terminal [NAME]`: the user's end. Only returns on failure.
+pub fn attach(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !u8 {
+    if (!validName(name)) return error.InvalidName;
+    const t: Tmux = .{ .arena = arena, .io = io, .env = try cleanEnv(arena, env) };
+    const hint = try std.fmt.allocPrint(arena, " mcode can see and type here | {s} | Ctrl-B D leaves ", .{name});
+    const target = try std.fmt.allocPrint(arena, "={s}:", .{name});
+    if (!(try t.run(&.{ "has-session", "-t", target })).term.success()) {
+        const r = try t.run(&.{ "new-session", "-d", "-s", name });
+        if (!r.term.success()) return error.TmuxFailed;
+    }
+    _ = try t.run(&.{ "set-option", "-t", target, "status-left-length", "100" });
+    _ = try t.run(&.{ "set-option", "-t", target, "status-left", hint });
+    const argv = try std.mem.concat(arena, []const u8, &.{ &base, &.{ "attach-session", "-t", target } });
+    return std.process.replace(io, .{ .argv = argv, .environ_map = t.env });
+}
+
+pub fn available(io: Io, env: *const std.process.Environ.Map) bool {
+    var dirs = std.mem.tokenizeScalar(u8, env.get("PATH") orelse "", ':');
+    while (dirs.next()) |dir| {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "{s}/tmux", .{dir}) catch continue;
+        Io.Dir.cwd().access(io, path, .{ .execute = true }) catch continue;
+        return true;
+    }
+    return false;
+}
+
+test "terminal names can't become tmux targets or flags" {
+    for ([_][]const u8{ "", "-x", "a:b", "a.b", "a b", "=a" }) |bad| try std.testing.expect(!validName(bad));
+    try std.testing.expect(validName("dev-server_1"));
+}

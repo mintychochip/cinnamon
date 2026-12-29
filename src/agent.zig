@@ -80,6 +80,8 @@ pub const Agent = struct {
     images_dir: ?[]const u8 = null,
     /// The settings roles, as system prompt text; empty without any.
     roles: []const u8 = "",
+    /// How to use a terminal or browser, when this machine has them.
+    drivers: []const u8 = "",
     /// The reply that ended the last run normally, valid until the next
     /// request; null when the run was interrupted, refused or cut off.
     answer: ?[]const u8 = null,
@@ -98,6 +100,8 @@ pub const Agent = struct {
         /// Where pasted images live; null leaves their markers as text.
         images_dir: ?[]const u8 = null,
         roles: []const u8 = "",
+        /// How to use a terminal or browser, when this machine has them.
+        drivers: []const u8 = "",
     };
 
     const suffix = "]}";
@@ -125,6 +129,7 @@ pub const Agent = struct {
             .custom_system = options.system_prompt,
             .images_dir = options.images_dir,
             .roles = options.roles,
+            .drivers = options.drivers,
             .harness = options.harness,
             .stats_id = std.fmt.bytesToHex(id, .lower),
         };
@@ -194,6 +199,7 @@ pub const Agent = struct {
                 selected,
                 if (a.depth == 0 and a.out.mode == .tty) script.ask_prompt else "",
                 if (a.depth < script.max_depth) a.roles else "",
+                a.drivers,
                 role,
                 "\nWorking directory: ",
                 cwd,

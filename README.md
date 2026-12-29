@@ -552,10 +552,43 @@ Session resume, compaction (a full context window comes back as a
 provider error), Google and Bedrock sign-ins, MCP, extensions, permission
 prompts, and anything but Linux.
 
+## Browser and terminal
+
+    mcode browser install      # once; asks for your password
+    mcode browser uninstall
+    mcode terminal [name]      # join a terminal mcode is using
+
+`m.browser` drives your own Chrome, Chromium or Brave. Installing needs no
+developer mode or web store: the browser packs mcode's extension with a key
+made on your machine, and the password prompt covers one file in the
+browser's system extension folder, which registers it for every user here.
+Restart the browser afterwards. Run install again after updating mcode; it
+asks for the password only when the extension changed.
+
+mcode can drive only tabs it opens, in a window of its own, and tabs you share
+by clicking its toolbar button. Click again, or press Cancel in the browser's
+debugging bar, to take one back. Both kinds use your logins. The model is told
+to ask before it buys, sends, publishes or deletes, but nothing enforces that.
+Password values are left out of what it reads, though `eval` can still reach
+them. The extension talks to mcode through a private Unix socket, so no port is
+open. Visible embedded frames are read and driven like the page around them, even
+from other sites; their controls get numbers such as `1.2`. `eval` runs only in
+the page itself. Firefox, Flatpak browsers and custom `--user-data-dir` profiles
+aren't supported.
+
+`m.term` keeps terminals running between scripts, for servers, REPLs and
+full-screen programs. They live on mcode's own tmux server, apart from your
+tmux sessions, and stay up until stopped, even after mcode exits. It needs
+`tmux`. In `mcode terminal`, you and the model share one screen and keyboard,
+so don't type secrets there; Ctrl-B D leaves it running.
+
+The model hears about each only on machines that have it.
+
 ## Checks
 
     zig build test        # unit tests
     python3 tests/e2e.py  # mock provider plus a PTY driving the real TUI
+    tests/browser.sh      # real Chrome in a sandbox; needs bubblewrap
 
 The end-to-end script covers parallel scripts and subagents, search and guide stops,
 connection reuse, JSONL events, tool traces, usage across all three protocols,
