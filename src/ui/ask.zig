@@ -12,7 +12,7 @@ const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
 const tui = @import("tui");
-const tools = @import("tools.zig");
+const tools = @import("../tools/tools.zig");
 
 const max_options = 6;
 const max_question_bytes = 600;

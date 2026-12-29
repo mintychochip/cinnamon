@@ -1,22 +1,22 @@
 const std = @import("std");
 const Io = std.Io;
-const auth = @import("auth.zig");
-const interrupt = @import("interrupt.zig");
-const login = @import("login.zig");
-const provider_mod = @import("provider.zig");
-const script = @import("script.zig");
-const Trace = @import("trace.zig");
-const usage_mod = @import("usage.zig");
-const settings_mod = @import("settings.zig");
+const auth = @import("provider/auth.zig");
+const interrupt = @import("core/interrupt.zig");
+const login = @import("ui/login.zig");
+const provider_mod = @import("provider/provider.zig");
+const script = @import("tools/script.zig");
+const Trace = @import("core/trace.zig");
+const usage_mod = @import("core/usage.zig");
+const settings_mod = @import("config/settings.zig");
 const Settings = settings_mod.Settings;
-const Agent = @import("agent.zig").Agent;
-const Output = @import("output.zig").Output;
-const session = @import("interactive.zig");
-const reload = @import("reload.zig");
-const modes = @import("modes.zig");
-const browser = @import("browser.zig");
-const browser_install = @import("browser_install.zig");
-const term = @import("term.zig");
+const Agent = @import("agent/agent.zig").Agent;
+const Output = @import("ui/output.zig").Output;
+const session = @import("ui/interactive.zig");
+const reload = @import("ui/reload.zig");
+const modes = @import("provider/modes.zig");
+const browser = @import("browser/browser.zig");
+const browser_install = @import("browser/browser_install.zig");
+const term = @import("tools/term.zig");
 
 const usage =
     \\usage: mcode [options] [prompt...]
@@ -581,15 +581,15 @@ fn eql(a: []const u8, b: []const u8) bool {
 }
 
 test {
-    _ = @import("json.zig");
-    _ = @import("goal.zig");
-    _ = @import("project.zig");
-    _ = @import("image.zig");
-    _ = @import("sse.zig");
-    _ = @import("tools.zig");
-    _ = @import("change.zig");
-    _ = @import("term.zig");
-    _ = @import("browser_install.zig");
+    _ = @import("core/json.zig");
+    _ = @import("agent/goal.zig");
+    _ = @import("ui/project.zig");
+    _ = @import("ui/image.zig");
+    _ = @import("provider/sse.zig");
+    _ = @import("tools/tools.zig");
+    _ = @import("tools/change.zig");
+    _ = @import("tools/term.zig");
+    _ = @import("browser/browser_install.zig");
     _ = script;
     _ = provider_mod;
     _ = auth;
@@ -598,7 +598,7 @@ test {
     _ = modes;
     _ = usage_mod;
     _ = settings_mod;
-    _ = @import("web_search.zig");
-    _ = @import("context_tools.zig");
-    _ = @import("agent.zig");
+    _ = @import("tools/web_search.zig");
+    _ = @import("tools/context_tools.zig");
+    _ = @import("agent/agent.zig");
 }

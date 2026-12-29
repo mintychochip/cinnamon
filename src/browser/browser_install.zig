@@ -8,8 +8,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Trace = @import("trace.zig");
-const config = @import("config.zig");
+const Trace = @import("../core/trace.zig");
+const config = @import("../config/config.zig");
 
 const files = [_]struct { name: []const u8, data: []const u8 }{
     .{ .name = "manifest.json", .data = @embedFile("extension/manifest.json") },

@@ -5,7 +5,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const auth = @import("auth.zig");
+const auth = @import("../provider/auth.zig");
 
 /// What a binary prints when it can take over a session. Bump the number
 /// whenever `State` or the serialized history changes meaning, so an older

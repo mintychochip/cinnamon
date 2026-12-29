@@ -4,9 +4,9 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const auth = @import("auth.zig");
+const auth = @import("../provider/auth.zig");
 const config_file = @import("config.zig");
-const modes = @import("modes.zig");
+const modes = @import("../provider/modes.zig");
 
 pub const Key = enum {
     provider,

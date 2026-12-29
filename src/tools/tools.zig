@@ -3,7 +3,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
-const interrupt = @import("interrupt.zig");
+const interrupt = @import("../core/interrupt.zig");
 const change_mod = @import("change.zig");
 
 pub const Definition = struct {
@@ -58,11 +58,11 @@ pub const natives = [_]struct {
 };
 
 /// The request's `tools` field, in each protocol's shape.
-pub fn renderSchemas(comptime protocol: @import("auth.zig").Protocol, comptime definitions: []const Definition) []const u8 {
+pub fn renderSchemas(comptime protocol: @import("../provider/auth.zig").Protocol, comptime definitions: []const Definition) []const u8 {
     return renderSchemasOpts(protocol, definitions, false);
 }
 
-pub fn renderSchemasOpts(comptime protocol: @import("auth.zig").Protocol, comptime definitions: []const Definition, comptime cache_last: bool) []const u8 {
+pub fn renderSchemasOpts(comptime protocol: @import("../provider/auth.zig").Protocol, comptime definitions: []const Definition, comptime cache_last: bool) []const u8 {
     comptime var out: []const u8 = "[";
     inline for (definitions, 0..) |d, i| {
         if (i > 0) out = out ++ ",";
@@ -339,7 +339,7 @@ pub const Progress = struct {
 
 pub const ShellUi = struct {
     progress: ?Progress = null,
-    output: ?*@import("output.zig").Output = null,
+    output: ?*@import("../ui/output.zig").Output = null,
     compact: bool = false,
 };
 

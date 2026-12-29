@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const Io = std.Io;
-const auth = @import("auth.zig");
+const auth = @import("../provider/auth.zig");
 const Auth = auth.Auth;
-const Settings = @import("settings.zig").Settings;
+const Settings = @import("../config/settings.zig").Settings;
 
 pub const Ui = struct {
     out: *Io.Writer,

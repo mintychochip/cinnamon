@@ -1,6 +1,6 @@
 # Provider logos
 
-Shown by the login panel through `src/logos.zig`. `ovh.svg` and
+Shown by the login panel through `src/ui/logos.zig`. `ovh.svg` and
 `scaleway.svg` come from simple-icons 16.42.0 (CC0-1.0), with a
 `currentColor` fill added. `llamacpp.svg` is the llama.cpp web UI favicon
 (MIT, the ggml authors), recoloured to `currentColor`. The rest come from

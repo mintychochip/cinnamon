@@ -1,20 +1,20 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const interrupt = @import("interrupt.zig");
-const json = @import("json.zig");
-const image = @import("image.zig");
-const script = @import("script.zig");
+const interrupt = @import("../core/interrupt.zig");
+const json = @import("../core/json.zig");
+const image = @import("../ui/image.zig");
+const script = @import("../tools/script.zig");
 const explore = @import("explore.zig");
-const tools = @import("tools.zig");
-const Trace = @import("trace.zig");
-const Output = @import("output.zig").Output;
-const provider_mod = @import("provider.zig");
-const Context = @import("usage.zig").Context;
+const tools = @import("../tools/tools.zig");
+const Trace = @import("../core/trace.zig");
+const Output = @import("../ui/output.zig").Output;
+const provider_mod = @import("../provider/provider.zig");
+const Context = @import("../core/usage.zig").Context;
 const Provider = provider_mod.Provider;
 const Reply = provider_mod.Reply;
-const Config = @import("auth.zig").Config;
-const modes = @import("modes.zig");
+const Config = @import("../provider/auth.zig").Config;
+const modes = @import("../provider/modes.zig");
 
 const preamble =
     \\You are mcode, a coding agent working in the user's terminal.

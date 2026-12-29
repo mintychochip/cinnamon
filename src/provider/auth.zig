@@ -8,8 +8,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
-const json = @import("json.zig");
-const config_file = @import("config.zig");
+const json = @import("../core/json.zig");
+const config_file = @import("../config/config.zig");
 const modes = @import("modes.zig");
 
 pub const Protocol = enum { chat, anthropic, responses };

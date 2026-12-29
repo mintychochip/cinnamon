@@ -9,18 +9,18 @@
 //! can't drift apart.
 
 const std = @import("std");
-const modes = @import("modes.zig");
+const modes = @import("../provider/modes.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const auth = @import("auth.zig");
+const auth = @import("../provider/auth.zig");
 const tools = @import("tools.zig");
 const context_tools = @import("context_tools.zig");
 const web_search = @import("web_search.zig");
 const change = @import("change.zig");
 const term = @import("term.zig");
-const browser = @import("browser.zig");
-const Output = @import("output.zig").Output;
-const ask = @import("ask.zig");
+const browser = @import("../browser/browser.zig");
+const Output = @import("../ui/output.zig").Output;
+const ask = @import("../ui/ask.zig");
 const fast_grep = @import("fast_grep.zig");
 
 const definitions = [_]tools.Definition{
@@ -52,15 +52,15 @@ const sread_tool_definitions = [_]tools.Definition{
 };
 
 /// The request's `tools` field, in each protocol's shape.
-pub fn schemas(comptime protocol: @import("auth.zig").Protocol) []const u8 {
+pub fn schemas(comptime protocol: @import("../provider/auth.zig").Protocol) []const u8 {
     return tools.renderSchemas(protocol, &definitions);
 }
 
-pub fn schemasCached(comptime protocol: @import("auth.zig").Protocol) []const u8 {
+pub fn schemasCached(comptime protocol: @import("../provider/auth.zig").Protocol) []const u8 {
     return tools.renderSchemasOpts(protocol, &definitions, true);
 }
 
-pub fn schemasFor(comptime protocol: @import("auth.zig").Protocol, harness: Harness) []const u8 {
+pub fn schemasFor(comptime protocol: @import("../provider/auth.zig").Protocol, harness: Harness) []const u8 {
     return switch (harness) {
         .sread_tool => tools.renderSchemasOpts(protocol, &sread_tool_definitions, protocol == .anthropic),
         else => tools.renderSchemasOpts(protocol, &definitions, protocol == .anthropic),

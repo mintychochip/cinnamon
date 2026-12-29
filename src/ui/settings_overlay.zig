@@ -8,14 +8,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const tui = @import("tui");
-const auth = @import("auth.zig");
-const modes = @import("modes.zig");
-const config_file = @import("config.zig");
+const auth = @import("../provider/auth.zig");
+const modes = @import("../provider/modes.zig");
+const config_file = @import("../config/config.zig");
 const login_mod = @import("login.zig");
 const logos = @import("logos.zig");
-const settings_mod = @import("settings.zig");
+const settings_mod = @import("../config/settings.zig");
 const Settings = settings_mod.Settings;
-const Job = @import("settings_job.zig").Job;
+const Job = @import("../config/settings_job.zig").Job;
 
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
 const border: tui.Style = .{ .fg = .cyan };

@@ -13,12 +13,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
-const auth = @import("auth.zig");
-const json = @import("json.zig");
-const sse = @import("sse.zig");
+const auth = @import("../provider/auth.zig");
+const json = @import("../core/json.zig");
+const sse = @import("../provider/sse.zig");
 const tools = @import("tools.zig");
-const Trace = @import("trace.zig");
-const Tokens = @import("usage.zig").Tokens;
+const Trace = @import("../core/trace.zig");
+const Tokens = @import("../core/usage.zig").Tokens;
 
 pub const default_limit: usize = 10;
 pub const max_limit: usize = 20;

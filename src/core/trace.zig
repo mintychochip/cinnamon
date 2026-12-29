@@ -3,9 +3,9 @@ const std = @import("std");
 const Io = std.Io;
 const json = @import("json.zig");
 const usage = @import("usage.zig");
-const provider = @import("provider.zig");
-const modes = @import("modes.zig");
-const Result = @import("tools.zig").Result;
+const provider = @import("../provider/provider.zig");
+const modes = @import("../provider/modes.zig");
+const Result = @import("../tools/tools.zig").Result;
 const Trace = @This();
 
 env: *const std.process.Environ.Map,

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const tui = @import("tui");
-const auth = @import("auth.zig");
+const auth = @import("../provider/auth.zig");
 
 const sources = std.StaticStringMap([]const u8).initComptime(.{
     .{ "claude", @embedFile("logos/claude.svg") },

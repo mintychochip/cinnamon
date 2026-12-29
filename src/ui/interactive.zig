@@ -4,20 +4,20 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const tui = @import("tui");
 const Writer = std.Io.Writer;
-const interrupt = @import("interrupt.zig");
-const tools = @import("tools.zig");
+const interrupt = @import("../core/interrupt.zig");
+const tools = @import("../tools/tools.zig");
 const reload = @import("reload.zig");
 const Project = @import("project.zig").Project;
-const modes = @import("modes.zig");
-const goal_mod = @import("goal.zig");
+const modes = @import("../provider/modes.zig");
+const goal_mod = @import("../agent/goal.zig");
 const Goal = goal_mod.Goal;
-const Agent = @import("agent.zig").Agent;
-const Auth = @import("auth.zig").Auth;
-const Settings = @import("settings.zig").Settings;
+const Agent = @import("../agent/agent.zig").Agent;
+const Auth = @import("../provider/auth.zig").Auth;
+const Settings = @import("../config/settings.zig").Settings;
 const SettingsOverlay = @import("settings_overlay.zig").Overlay;
-const usage = @import("usage.zig");
+const usage = @import("../core/usage.zig");
 const image = @import("image.zig");
-const Job = @import("settings_job.zig").Job;
+const Job = @import("../config/settings_job.zig").Job;
 
 const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = true } };
 const command_style: tui.Style = .{ .fg = .{ .indexed = 79 } };
@@ -266,7 +266,7 @@ pub const Connection = struct {
         // Credentials go through the pipe, never argv or the environment.
         var line: Writer.Allocating = .init(gpa);
         defer line.deinit();
-        try std.json.Stringify.value(@import("auth.zig").WindowQuery.from(agent.config), .{}, &line.writer);
+        try std.json.Stringify.value(@import("../provider/auth.zig").WindowQuery.from(agent.config), .{}, &line.writer);
         var job = try Job.start(gpa, agent.io, c.auth.env, &.{"--mcode-window"});
         errdefer job.deinit(gpa, agent.io);
         try job.answer(agent.io, line.written());
@@ -681,7 +681,7 @@ fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connec
     unreachable;
 }
 
-pub fn label(arena: Allocator, config: *const @import("auth.zig").Config) ![]const u8 {
+pub fn label(arena: Allocator, config: *const @import("../provider/auth.zig").Config) ![]const u8 {
     if (config.mode == .none) return std.fmt.allocPrint(arena, "{s}/{s}", .{ config.id, config.model });
     return std.fmt.allocPrint(arena, "{s}/{s} · {t}", .{ config.id, config.model, config.mode });
 }

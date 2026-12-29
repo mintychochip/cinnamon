@@ -9,8 +9,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
-const tools = @import("tools.zig");
-const Trace = @import("trace.zig");
+const tools = @import("../tools/tools.zig");
+const Trace = @import("../core/trace.zig");
 
 pub const usage = "m.browser [-t TAB] open URL | read | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
 const max_reply = 64 * 1024 * 1024;

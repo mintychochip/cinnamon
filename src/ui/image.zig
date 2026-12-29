@@ -7,7 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const tui = @import("tui");
-const config = @import("config.zig");
+const config = @import("../config/config.zig");
 
 /// Providers cap an image at 5 MB, counted after base64 adds a third.
 pub const max_bytes = 3_750_000;

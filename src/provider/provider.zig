@@ -6,10 +6,10 @@ const Allocator = std.mem.Allocator;
 const http = std.http;
 const auth = @import("auth.zig");
 const tui = @import("tui");
-const interrupt = @import("interrupt.zig");
+const interrupt = @import("../core/interrupt.zig");
 const sse = @import("sse.zig");
-const Tokens = @import("usage.zig").Tokens;
-const Output = @import("output.zig").Output;
+const Tokens = @import("../core/usage.zig").Tokens;
+const Output = @import("../ui/output.zig").Output;
 pub const Config = auth.Config;
 
 pub const Call = struct {

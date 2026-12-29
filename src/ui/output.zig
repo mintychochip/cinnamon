@@ -1,10 +1,10 @@
 const std = @import("std");
-const writeCompact = @import("usage.zig").writeCompact;
-const json = @import("json.zig");
+const writeCompact = @import("../core/usage.zig").writeCompact;
+const json = @import("../core/json.zig");
 const linux = std.os.linux;
 const tui = @import("tui");
 const ask = @import("ask.zig");
-const change = @import("change.zig");
+const change = @import("../tools/change.zig");
 const Writer = std.Io.Writer;
 
 pub const Event = union(enum) {

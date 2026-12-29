@@ -37,15 +37,15 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-pub const terminal = @import("terminal.zig");
-pub const events = @import("events.zig");
-pub const session = @import("session.zig");
-pub const canvas = @import("canvas.zig");
-pub const widgets = @import("widgets.zig");
-pub const markdown = @import("markdown.zig");
-pub const highlight = @import("highlight.zig");
-pub const mermaid = @import("mermaid.zig");
-pub const svg = @import("svg.zig");
+pub const terminal = @import("tui/terminal.zig");
+pub const events = @import("tui/events.zig");
+pub const session = @import("tui/session.zig");
+pub const canvas = @import("tui/canvas.zig");
+pub const widgets = @import("tui/widgets.zig");
+pub const markdown = @import("tui/markdown.zig");
+pub const highlight = @import("tui/highlight.zig");
+pub const mermaid = @import("tui/mermaid.zig");
+pub const svg = @import("tui/svg.zig");
 
 pub const Size = terminal.Size;
 pub const Position = terminal.Position;
