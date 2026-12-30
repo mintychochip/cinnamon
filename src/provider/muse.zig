@@ -19,6 +19,10 @@ const diff = @import("muse_diff.zig");
 const script = @import("../tools/script.zig");
 
 pub const id = "muse-code";
+const capture_wait_s = 30;
+const max_capture_bytes = 1024 * 1024;
+const max_error_bytes = 64 * 1024;
+const poll_ms = 50;
 
 /// An API key outranks the account sign-in, and would be billed instead.
 const command = [_][]const u8{ "env", "-u", "META_API_KEY", "muse" };
@@ -41,14 +45,14 @@ pub fn capture(arena: Allocator, io: Io, args: []const []const u8) !?std.process
 
 /// Any client run through `env`, or null if it isn't installed.
 pub fn captureCommand(arena: Allocator, io: Io, argv: []const []const u8) !?std.process.RunResult {
-    return captureWithin(arena, io, argv, 30);
+    return captureWithin(arena, io, argv, capture_wait_s);
 }
 
 pub fn captureWithin(arena: Allocator, io: Io, argv: []const []const u8, seconds: i64) !?std.process.RunResult {
     const result = try std.process.run(arena, io, .{
         .argv = argv,
-        .stdout_limit = .limited(1024 * 1024),
-        .stderr_limit = .limited(1024 * 1024),
+        .stdout_limit = .limited(max_capture_bytes),
+        .stderr_limit = .limited(max_capture_bytes),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(seconds), .clock = .awake } },
     });
     // What `env` reports for a command it can't find.
@@ -183,7 +187,7 @@ pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File
                 break;
             }
         }
-        if (out.composer != null) try out.poll(&fds, 50) else _ = try posix.poll(fds[0..2], 50);
+        if (out.composer != null) try out.poll(&fds, poll_ms) else _ = try posix.poll(fds[0..2], poll_ms);
         var buf: [16 * 1024]u8 = undefined;
         if (fds[0].fd >= 0 and fds[0].revents != 0) {
             const n = try posix.read(fds[0].fd, &buf);
@@ -193,7 +197,7 @@ pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File
             const n = try posix.read(fds[1].fd, &buf);
             if (n == 0) fds[1].fd = -1;
             // Only the end can explain a failure.
-            if (errors.items.len > 64 * 1024) errors.clearRetainingCapacity();
+            if (errors.items.len > max_error_bytes) errors.clearRetainingCapacity();
             try errors.appendSlice(arena, buf[0..n]);
         }
     }

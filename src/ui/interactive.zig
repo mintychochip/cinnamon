@@ -27,6 +27,9 @@ const image = @import("image.zig");
 const logos = @import("logos.zig");
 const model_name = @import("model_name.zig");
 const Job = @import("../config/settings_job.zig").Job;
+const window_job_ms = 10_000;
+const window_wait_ms = 1500; // how long a command holds up for the answer
+const window_poll_ms = 10;
 
 const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = true } };
 const command_style: tui.Style = .{ .fg = .{ .indexed = 79 } };
@@ -454,7 +457,7 @@ pub const Connection = struct {
         if (c.window_known or c.problem != null) return c.window;
         if (!c.window_tried) {
             c.window_tried = true;
-            c.window_deadline = tui.session.milliseconds() + 10_000;
+            c.window_deadline = tui.session.milliseconds() + window_job_ms;
             c.window_job = c.startWindowJob(gpa, agent) catch null;
         }
         if (c.window_job) |*job| {
@@ -503,10 +506,10 @@ pub const Connection = struct {
         // rather than asking the same endpoint twice at once.
         if (c.window_job == null) {
             c.window_tried = true;
-            c.window_deadline = tui.session.milliseconds() + 10_000;
+            c.window_deadline = tui.session.milliseconds() + window_job_ms;
             c.window_job = try c.startWindowJob(gpa, agent);
         }
-        const deadline = tui.session.milliseconds() + 1500;
+        const deadline = tui.session.milliseconds() + window_wait_ms;
         while (tui.session.milliseconds() < deadline and !interrupt.requested()) {
             if (try c.window_job.?.poll(gpa, agent.io)) |ok| {
                 if (ok) c.keepWindow(&c.window_job.?, agent);
@@ -514,7 +517,7 @@ pub const Connection = struct {
                 return;
             }
             var none: [0]std.posix.pollfd = .{};
-            _ = try std.posix.poll(&none, 10);
+            _ = try std.posix.poll(&none, window_poll_ms);
         }
         // A silent endpoint keeps its child: the meter's poll collects it
         // if it ever answers, and drops it at its own deadline.

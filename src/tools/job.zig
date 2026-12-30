@@ -19,6 +19,11 @@ const tools = @import("tools.zig");
 pub const running = "running";
 const tail_lines = 30;
 const tail_bytes = 4 * 1024;
+const max_spec_bytes = 16 * 1024 * 1024;
+const start_tries = 250;
+const start_poll_ms = 20;
+const output_tries = 50;
+const output_poll_ms = 100;
 
 /// What the runner needs. The tmux server's own environment dates from its
 /// first terminal, maybe in another project, so the script's comes along.
@@ -77,10 +82,10 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
         &runner,
     }));
     if (!r.term.success()) return term.failed(a, r);
-    for (0..250) |_| {
+    for (0..start_tries) |_| {
         Io.Dir.cwd().access(t.io, path, .{}) catch
             return term.done(a, "job {s} is running; a message will say how it ended. The user can watch it with: pengu terminal {s}", .{ name, name });
-        try t.io.sleep(.fromMilliseconds(20), .awake);
+        try t.io.sleep(.fromMilliseconds(start_poll_ms), .awake);
     }
     _ = try t.run(&.{ "kill-session", "-t", pane });
     return tools.failure(a, "the job \"{s}\" didn't start", .{name});
@@ -89,7 +94,7 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
 /// The runner, inside the job's terminal. Ends as the user's shell.
 pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, args: []const []const u8) !u8 {
     if (args.len != 1) return 2;
-    const text = try Io.Dir.cwd().readFileAlloc(io, args[0], arena, .limited(16 * 1024 * 1024));
+    const text = try Io.Dir.cwd().readFileAlloc(io, args[0], arena, .limited(max_spec_bytes));
     const spec = try std.json.parseFromSliceLeaky(Spec, arena, text, .{});
     var env: std.process.Environ.Map = .init(arena);
     var i: usize = 0;
@@ -157,10 +162,10 @@ fn describe(arena: Allocator, ended: std.process.Child.Term, ms: u64) ![]const u
 /// tmux reads the terminal in its own time, so the output is complete only
 /// once the closing line after it shows up.
 fn lastOutput(t: term.Tmux, pane: []const u8, closing: []const u8) ![]const u8 {
-    for (0..50) |_| {
+    for (0..output_tries) |_| {
         const r = try t.run(&.{ "capture-pane", "-p", "-J", "-t", pane, "-S", "-200" });
         if (std.mem.findLast(u8, r.stdout, closing)) |end| return tail(t.arena, r.stdout[0..end]);
-        try t.io.sleep(.fromMilliseconds(100), .awake);
+        try t.io.sleep(.fromMilliseconds(output_poll_ms), .awake);
     }
     return "";
 }

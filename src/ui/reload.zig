@@ -11,6 +11,10 @@ const auth = @import("../provider/auth.zig");
 /// whenever `State` or the serialized history changes meaning, so an older
 /// or newer build is refused while the conversation is still safe.
 pub const handshake = "pengu-reload 7\n";
+/// Shared with saved sessions, which use the same format.
+pub const max_state_bytes = 1 << 30;
+const max_check_output = 4096;
+const check_wait_s = 5;
 
 /// Travels in an anonymous file: conversations are private and can be far
 /// larger than argv allows. Credentials aren't here; the new process
@@ -56,9 +60,9 @@ pub fn installedPath(arena: Allocator, io: Io) ![]const u8 {
 pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
     const result = std.process.run(arena, io, .{
         .argv = &.{ exe, "--pengu-reload", "check" },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        .stdout_limit = .limited(max_check_output),
+        .stderr_limit = .limited(max_check_output),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(check_wait_s), .clock = .awake } },
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return try std.fmt.allocPrint(arena, "{s} doesn't start ({t})", .{ exe, err }),
@@ -78,7 +82,7 @@ pub fn store(arena: Allocator, io: Io, state: State) !i32 {
 }
 
 pub fn load(arena: Allocator, io: Io, fd: i32) !State {
-    const text = try Io.Dir.cwd().readFileAlloc(io, try fdPath(arena, fd), arena, .limited(1 << 30));
+    const text = try Io.Dir.cwd().readFileAlloc(io, try fdPath(arena, fd), arena, .limited(max_state_bytes));
     // Tools and subagents mustn't inherit the conversation.
     _ = linux.close(fd);
     return std.json.parseFromSliceLeaky(State, arena, text, .{});

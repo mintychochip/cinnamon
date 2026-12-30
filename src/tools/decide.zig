@@ -15,6 +15,9 @@ const watch = @import("../ui/watch.zig");
 
 pub const usage = "m.decide [--min P] QUESTION [OPTION[=MEANING] ... | --score LEVEL ...] <<< \"$text\"";
 const max_state = 1024 * 1024;
+const max_review_bytes = 4096;
+const max_kind_bytes = 64 * 1024;
+const ready_wait_ms = 300;
 
 pub const Target = struct {
     host: enum { auto, off, laya, typesafe, openrouter, url },
@@ -97,7 +100,7 @@ fn layaRunning(env: *const std.process.Environ.Map) bool {
 
 fn ready(fd: i32, events: i16) bool {
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-    return (std.posix.poll(&fds, 300) catch return false) > 0;
+    return (std.posix.poll(&fds, ready_wait_ms) catch return false) > 0;
 }
 
 const Option = struct { key: []const u8, meaning: []const u8 };
@@ -316,7 +319,7 @@ pub fn printGoalReview(a: *auth.Auth, saved: *const settings.Settings, out: *Io.
     const target = resolve(saved) orelse return 1;
     var buf: [4096]u8 = undefined;
     var reader = Io.File.stdin().readerStreaming(a.io, &buf);
-    const state = try reader.interface.allocRemaining(a.arena, .limited(4096));
+    const state = try reader.interface.allocRemaining(a.arena, .limited(max_review_bytes));
     if (evidence) {
         const accepted = try reviewChecks(a, target, state) orelse return 1;
         try out.writeAll(if (accepted) "complete\n" else "partial\n");
@@ -376,7 +379,7 @@ pub fn printKind(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer
     const target = resolve(saved) orelse return 1;
     var buf: [4096]u8 = undefined;
     var reader = Io.File.stdin().readerStreaming(a.io, &buf);
-    const text = reader.interface.allocRemaining(a.arena, .limited(64 * 1024)) catch return 1;
+    const text = reader.interface.allocRemaining(a.arena, .limited(max_kind_bytes)) catch return 1;
     var request: Io.Writer.Allocating = .init(a.arena);
     const w = &request.writer;
     try w.writeAll("{\"state\":");

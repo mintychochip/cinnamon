@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const script = @import("../tools/script.zig");
 const interactive = @import("../ui/interactive.zig");
+const max_manifest_bytes = 64 * 1024;
 
 pub const Tool = struct {
     name: []const u8,
@@ -138,7 +139,7 @@ fn scan(arena: Allocator, io: Io, path: []const u8, names: *std.ArrayList([]cons
 fn read(arena: Allocator, io: Io, dir: []const u8, name: []const u8, loaded: Set, why: *[]const u8) error{ OutOfMemory, Invalid }!Manifest {
     if (!validName(name)) return invalid(arena, why, "{s}", .{name_rule});
     const file = try std.fs.path.join(arena, &.{ dir, "plugin.json" });
-    const text = Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(64 * 1024)) catch |err| switch (err) {
+    const text = Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(max_manifest_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return invalid(arena, why, "can't read plugin.json ({t})", .{err}),
     };

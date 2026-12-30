@@ -32,6 +32,9 @@ const max_added = 24;
 const write_edge = 3;
 /// Lines of a write worth keeping to unfold later.
 const max_whole = 2000;
+/// The largest written file read back to show a report in full.
+pub const max_report_file_bytes = 256 * 1024;
+const send_wait_ms = 50;
 
 /// The replaced text widened to whole lines on both sides.
 pub fn ofEdit(path: []const u8, before: []const u8, after: []const u8, at: usize, old_len: usize, new_len: usize) Change {
@@ -148,7 +151,7 @@ pub fn send(arena: Allocator, env: *const std.process.Environ.Map, change: Chang
     const line = std.mem.concat(arena, u8, &.{ report, "\n" }) catch return;
     // Room for PIPE_BUF bytes means this write can't block the script.
     var fds = [_]posix.pollfd{.{ .fd = 3, .events = posix.POLL.OUT, .revents = 0 }};
-    if ((posix.poll(&fds, 50) catch return) == 0 or fds[0].revents & posix.POLL.OUT == 0) return;
+    if ((posix.poll(&fds, send_wait_ms) catch return) == 0 or fds[0].revents & posix.POLL.OUT == 0) return;
     _ = linux.write(3, line.ptr, line.len);
 }
 

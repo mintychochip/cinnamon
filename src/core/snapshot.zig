@@ -23,6 +23,14 @@ const max_copied_files = 200_000;
 const time_limit_ms = 120_000;
 /// For tidying up after an undo, with the user waiting.
 const sweep_limit_ms = 10_000;
+const max_git_output = 512 * 1024 * 1024;
+const max_git_errors = 16 * 1024 * 1024;
+const max_exclude_bytes = 1024 * 1024;
+// The small files a snapshot keeps about itself.
+const max_repo_bytes = 64 * 1024;
+const max_tree_bytes = 256;
+const max_settled_bytes = 64;
+const copy_buffer_bytes = 64 * 1024;
 
 const private_dir: Io.File.Permissions = @fromBackingInt(@as(posix.mode_t, 0o700));
 const private_file: Io.File.Permissions = @fromBackingInt(@as(posix.mode_t, 0o600));
@@ -213,7 +221,7 @@ pub const Repo = struct {
     /// Opens what `take` left in `dir`, for reading.
     pub fn open(arena: Allocator, io: Io, env: *const Env, dir: []const u8) !Repo {
         var r = try init(arena, io, env, dir);
-        const text = try Io.Dir.cwd().readFileAlloc(io, try r.at("repo"), arena, .limited(64 * 1024));
+        const text = try Io.Dir.cwd().readFileAlloc(io, try r.at("repo"), arena, .limited(max_repo_bytes));
         var it = std.mem.splitScalar(u8, text, 0);
         r.root = it.next() orelse return error.Malformed;
         r.objects = it.next() orelse return error.Malformed;
@@ -304,8 +312,8 @@ pub const Repo = struct {
             defer cwd.deleteFile(r.io, c.err) catch {};
             return .{
                 .ok = term.success(),
-                .out = try cwd.readFileAlloc(r.io, c.out, r.arena, .limited(512 * 1024 * 1024)),
-                .err = try cwd.readFileAlloc(r.io, c.err, r.arena, .limited(16 * 1024 * 1024)),
+                .out = try cwd.readFileAlloc(r.io, c.out, r.arena, .limited(max_git_output)),
+                .err = try cwd.readFileAlloc(r.io, c.err, r.arena, .limited(max_git_errors)),
             };
         }
     };
@@ -427,7 +435,7 @@ pub const Repo = struct {
         try r.write("git/config", config.items);
 
         var exclude: std.ArrayList(u8) = .empty;
-        try exclude.appendSlice(a, cwd.readFileAlloc(r.io, paths[2], a, .limited(1024 * 1024)) catch "");
+        try exclude.appendSlice(a, cwd.readFileAlloc(r.io, paths[2], a, .limited(max_exclude_bytes)) catch "");
         // Someone's home directory can be a repository, and then pengu's own
         // files are inside it. They change all the time.
         if (try insideRoot(r, std.fs.path.dirname(std.fs.path.dirname(r.dir) orelse "/") orelse "/")) |rel| try exclude.print(a, "\n{s}\n", .{rel});
@@ -722,7 +730,7 @@ pub const Repo = struct {
         }
         if (copied > max_copied or files > max_copied_files) return r.failed("there's too much here that git doesn't have yet ({d} files, {d} MB)", .{ files, copied / (1024 * 1024) });
 
-        var tree: []const u8 = Io.Dir.cwd().readFileAlloc(r.io, try r.at("tree"), a, .limited(256)) catch "";
+        var tree: []const u8 = Io.Dir.cwd().readFileAlloc(r.io, try r.at("tree"), a, .limited(max_tree_bytes)) catch "";
         if (drop.items.len + add.items.len > 0) {
             // Gone before the index moves on, in case this is cut short.
             Io.Dir.cwd().deleteFile(r.io, try r.at("tree")) catch {};
@@ -798,7 +806,7 @@ pub const Repo = struct {
     /// When the index was last known to be right, or 0.
     fn unsettle(r: *Repo) !i96 {
         const path = try r.at("settled");
-        const text = Io.Dir.cwd().readFileAlloc(r.io, path, r.arena, .limited(64)) catch return 0;
+        const text = Io.Dir.cwd().readFileAlloc(r.io, path, r.arena, .limited(max_settled_bytes)) catch return 0;
         try Io.Dir.cwd().deleteFile(r.io, path);
         return std.fmt.parseInt(i96, text, 10) catch 0;
     }
@@ -1055,7 +1063,7 @@ pub const Repo = struct {
         // waiting while this one would be read.
         if (opened.mode & linux.S.IFMT != linux.S.IFREG or opened.size > max_known) return .other;
         var hash: Hasher = .init(r.format, opened.size);
-        var buf: [64 * 1024]u8 = undefined;
+        var buf: [copy_buffer_bytes]u8 = undefined;
         var total: u64 = 0;
         // A byte further than it should go, to see that it ends there.
         while (total <= opened.size) {
@@ -1567,7 +1575,7 @@ pub const Repo = struct {
         const file = try newFile(dir, name, 0o600);
         defer file.close(r.io);
         errdefer _ = linux.unlinkat(dir, name, 0);
-        var buf: [64 * 1024]u8 = undefined;
+        var buf: [copy_buffer_bytes]u8 = undefined;
         while (true) {
             const n = try posix.read(in, &buf);
             if (n == 0) break;
@@ -1868,7 +1876,7 @@ const Blobs = struct {
     fn copy(b: *Blobs, oid: []const u8, file: Io.File) !void {
         var left = try b.ask(oid);
         var hash: Hasher = .init(b.r.format, left);
-        var buf: [64 * 1024]u8 = undefined;
+        var buf: [copy_buffer_bytes]u8 = undefined;
         var result: anyerror!void = {};
         while (left > 0) {
             const part = buf[0..@intCast(@min(left, buf.len))];

@@ -57,6 +57,9 @@ const max_k: usize = 20;
 const default_k: usize = 6;
 const max_output_bytes: usize = 24 * 1024;
 const max_name_bytes: usize = 80;
+const max_git_list_bytes = 16 * 1024 * 1024;
+const max_git_error_bytes = 64 * 1024;
+const git_wait_s = 10;
 
 // -- The vector index (quant's index.go and vector.go, flat) ----------------
 
@@ -500,9 +503,9 @@ fn gitFiles(arena: Allocator, io: Io, root: []const u8) !?Allowed {
     if (!in_repo) return null;
     const result = std.process.run(arena, io, .{
         .argv = &.{ "git", "-C", abs, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "." },
-        .stdout_limit = .limited(16 * 1024 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+        .stdout_limit = .limited(max_git_list_bytes),
+        .stderr_limit = .limited(max_git_error_bytes),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(git_wait_s), .clock = .awake } },
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound => return error.GitMissing,

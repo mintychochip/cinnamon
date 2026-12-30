@@ -21,6 +21,7 @@ const max_grep_per_file = 8;
 const max_grep_total = 60;
 const max_grep_line_len = 200;
 const max_grep_files_scanned = 4000;
+const max_clean_file_bytes = 2 * 1024 * 1024;
 
 /// Compact 4-hex-char (16-bit) FNV-1a hash of a line (ignoring trailing CR) for
 /// stale-line detection in `m.patch`.
@@ -1026,8 +1027,8 @@ fn runWaterfillImpl(arena: Allocator, io: Io, args: []const []const u8) !tools.R
     const cleaned = try arena.alloc([]const u8, paths.len);
     var total: usize = 0;
     for (paths, 0..) |p, idx| {
-        const raw = Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(2 * 1024 * 1024)) catch "";
-        var sanitizer: tools.CompactOutput = .{ .arena = arena, .limit = 2 * 1024 * 1024 };
+        const raw = Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(max_clean_file_bytes)) catch "";
+        var sanitizer: tools.CompactOutput = .{ .arena = arena, .limit = max_clean_file_bytes };
         try sanitizer.feed(raw);
         const res = try sanitizer.finish();
         cleaned[idx] = res.items;

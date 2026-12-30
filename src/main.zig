@@ -29,6 +29,11 @@ const term = @import("tools/term.zig");
 const inbox_mod = @import("agent/inbox.zig");
 const watch = @import("ui/watch.zig");
 const snapshot = @import("core/snapshot.zig");
+const max_window_query = 64 * 1024;
+const max_system_file = 1024 * 1024;
+const max_piped_prompt = 16 * 1024 * 1024;
+const max_serve_line = 16 * 1024 * 1024;
+const turn_keep_bytes = 64 * 1024; // capacity kept between served turns
 
 pub const panic = std.debug.FullPanic(interrupt.panic);
 
@@ -269,7 +274,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (first) |word| if (eql(word, "--pengu-window")) {
         var in_buf: [4096]u8 = undefined;
         var in = Io.File.stdin().readerStreaming(io, &in_buf);
-        const text = try in.interface.allocRemaining(arena, .limited(64 * 1024));
+        const text = try in.interface.allocRemaining(arena, .limited(max_window_query));
         const query = try std.json.parseFromSliceLeaky(auth.WindowQuery, arena, text, .{});
         const models = a.fetchJson(query.url, .{ .headers = query.headers, .user_agent = query.user_agent }) catch return 1;
         const window = auth.contextWindow(models, query.model) orelse auth.contextWindow(models, query.base_model);
@@ -442,7 +447,7 @@ pub fn main(init: std.process.Init) !u8 {
     } else if (interactive) if (carried) |state| store.rejoin(state.session);
     var system_prompt: ?[]const u8 = null;
     if (options.system_file) |sf| {
-        system_prompt = Io.Dir.cwd().readFileAlloc(io, sf, arena, .limited(1024 * 1024)) catch |e| {
+        system_prompt = Io.Dir.cwd().readFileAlloc(io, sf, arena, .limited(max_system_file)) catch |e| {
             try err.print("pengu: cannot read system file {s}: {t}\n", .{ sf, e });
             try err.flush();
             return 1;
@@ -453,7 +458,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (!stdin_tty) {
             var in_buf: [4096]u8 = undefined;
             var stdin = Io.File.stdin().readerStreaming(io, &in_buf);
-            const piped = try stdin.interface.allocRemaining(arena, .limited(16 * 1024 * 1024));
+            const piped = try stdin.interface.allocRemaining(arena, .limited(max_piped_prompt));
             const separator = if (prompt.len > 0 and piped.len > 0) "\n\n" else "";
             prompt = try std.mem.concat(arena, u8, &.{ prompt, separator, piped });
         }
@@ -627,7 +632,6 @@ const ServeRequest = struct {
 /// Persistent headless JSONL server: keeps the Agent buffer and Provider's
 /// HTTP/TLS connection pool alive across turns until stdin hits EOF.
 fn serveLoop(gpa: std.mem.Allocator, io: Io, agent: *Agent, provider: *provider_mod.Provider, output: *Output, initial_system: ?[]const u8) !u8 {
-    const max_line = 16 * 1024 * 1024;
     var in_buf: [8192]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &in_buf);
     var line: Io.Writer.Allocating = .init(gpa);
@@ -640,7 +644,7 @@ fn serveLoop(gpa: std.mem.Allocator, io: Io, agent: *Agent, provider: *provider_
 
     while (true) {
         line.writer.end = 0;
-        _ = stdin.interface.streamDelimiterLimit(&line.writer, '\n', .limited(max_line)) catch |e| switch (e) {
+        _ = stdin.interface.streamDelimiterLimit(&line.writer, '\n', .limited(max_serve_line)) catch |e| switch (e) {
             error.StreamTooLong => {
                 _ = stdin.interface.discardDelimiterInclusive('\n') catch {};
                 try output.emit(.{ .@"error" = "request line exceeded 16MB limit" });
@@ -656,7 +660,7 @@ fn serveLoop(gpa: std.mem.Allocator, io: Io, agent: *Agent, provider: *provider_
             if (!delimited) break;
             continue;
         }
-        _ = turn_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+        _ = turn_arena.reset(.{ .retain_with_limit = turn_keep_bytes });
         const req = std.json.parseFromSliceLeaky(ServeRequest, turn_arena.allocator(), raw, .{ .ignore_unknown_fields = true }) catch {
             try output.emit(.{ .@"error" = "invalid serve request JSON" });
             continue;

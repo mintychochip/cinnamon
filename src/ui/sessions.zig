@@ -13,6 +13,7 @@ const reload = @import("reload.zig");
 
 pub const keep_ms = 30 * std.time.ms_per_day;
 const max_title = 200;
+const head_bytes = 16 * 1024;
 const private_dir: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o700));
 const private_file: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600));
 
@@ -162,7 +163,7 @@ pub const Store = struct {
         if (s.dir == null) return error.FileNotFound;
         const held = try s.lock(arena, id);
         errdefer held.close(s.io);
-        const text = try Io.Dir.cwd().readFileAlloc(s.io, try s.path(arena, id, ".json"), arena, .limited(1 << 30));
+        const text = try Io.Dir.cwd().readFileAlloc(s.io, try s.path(arena, id, ".json"), arena, .limited(reload.max_state_bytes));
         const end = std.mem.findScalar(u8, text, '\n') orelse return error.Unreadable;
         const header = std.json.parseFromSliceLeaky(Header, arena, text[0..end], .{ .ignore_unknown_fields = true }) catch return error.Unreadable;
         if (!compatible(header.format) or !std.mem.eql(u8, header.cwd, s.cwd)) return error.Unreadable;
@@ -220,7 +221,7 @@ pub const Store = struct {
             else => return err,
         };
         defer dir.close(s.io);
-        const buf = try arena.alloc(u8, 16 * 1024);
+        const buf = try arena.alloc(u8, head_bytes);
         var it = dir.iterate();
         while (try it.next(s.io)) |file| {
             const id = idOf(file.name) orelse continue;

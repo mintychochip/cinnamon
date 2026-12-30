@@ -41,6 +41,8 @@ pub const max_rounds = 10;
 const max_text = 16 * 1024;
 const max_packet = 128 * 1024;
 const max_batch = 32;
+const max_info_bytes = 64 * 1024;
+const bell_poll_ms = 100;
 
 /// What an agent publishes about itself.
 pub const Info = struct {
@@ -234,7 +236,7 @@ fn publish(arena: Allocator, io: Io, dir: []const u8, info: Info) !void {
 fn readInfo(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8) ?Info {
     var buf: [64]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, "{s}.json", .{id}) catch return null;
-    const text = dir.readFileAlloc(io, name, arena, .limited(64 * 1024)) catch return null;
+    const text = dir.readFileAlloc(io, name, arena, .limited(max_info_bytes)) catch return null;
     const info = std.json.parseFromSliceLeaky(Info, arena, text, .{ .ignore_unknown_fields = true }) catch return null;
     return if (std.mem.eql(u8, info.id, id)) info else null;
 }
@@ -526,8 +528,8 @@ fn command(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: 
             const seconds = if (rest.len == 1) std.fmt.parseInt(u16, rest[0], 10) catch
                 return tools.failure(arena, "SECONDS must be a number", .{}) else 60;
             const bell = try std.fmt.allocPrint(arena, "{s}.bell", .{mine});
-            for (0..@as(usize, seconds) * 10 + 1) |i| {
-                if (i > 0) try io.sleep(.fromMilliseconds(100), .awake);
+            for (0..@as(usize, seconds) * (std.time.ms_per_s / bell_poll_ms) + 1) |i| {
+                if (i > 0) try io.sleep(.fromMilliseconds(bell_poll_ms), .awake);
                 dir.access(io, bell, .{}) catch continue;
                 return done(arena, "a message arrived; it follows this script's output", .{});
             }

@@ -1796,7 +1796,7 @@ pub const Output = struct {
         // Opening a pipe would hang.
         const stat = dir.statFile(io, report.path, .{}) catch return null;
         if (stat.kind != .file) return null;
-        const text = dir.readFileAlloc(io, report.path, arena, .limited(256 * 1024)) catch return null;
+        const text = dir.readFileAlloc(io, report.path, arena, .limited(change.max_report_file_bytes)) catch return null;
         return report.whole(arena, text) catch null;
     }
 

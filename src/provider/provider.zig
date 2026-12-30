@@ -11,6 +11,11 @@ const sse = @import("sse.zig");
 const Tokens = @import("../core/usage.zig").Tokens;
 const Output = @import("../ui/output.zig").Output;
 pub const Config = auth.Config;
+const stream_poll_ms = 80;
+const max_error_body = 64 * 1024;
+const backoff_base_ms = 1000;
+const max_backoff_doublings = 6;
+const max_jitter_ms = 2000;
 
 pub const Call = struct {
     id: std.ArrayList(u8) = .empty,
@@ -458,7 +463,7 @@ const InteractiveRead = struct {
         while (fds[0].revents == 0) {
             if (self.out.composer != null) {
                 self.out.poll(&fds, -1) catch return error.Canceled;
-            } else _ = std.posix.poll(fds[0..1], 80) catch return error.Canceled;
+            } else _ = std.posix.poll(fds[0..1], stream_poll_ms) catch return error.Canceled;
             // A pause in the stream still earns the coalesced preview.
             if (self.calls) |hook| hook.flush(hook.context, false) catch return error.Canceled;
         }
@@ -790,7 +795,7 @@ pub const Provider = struct {
         var transfer_buf: [8192]u8 = undefined;
         const reader = response.reader(&transfer_buf);
         if (status != .ok) {
-            const text = reader.allocRemaining(arena, .limited(64 * 1024)) catch "";
+            const text = reader.allocRemaining(arena, .limited(max_error_body)) catch "";
             p.cache_key_refused = cacheKeyRefused(p.status.?, text);
             // An exhausted balance is also a 429, but waiting won't refill it.
             p.retryable = switch (p.status.?) {
@@ -909,10 +914,10 @@ fn wholeNumber(value: []const u8) ?u64 {
 /// The server's wait, or 1s doubling. Jitter only adds to it, so parallel
 /// subagents spread out without resending before the server allows it.
 fn retryDelay(attempt: u8, retry_after_ms: ?u64, random: u16) u64 {
-    const backoff = @as(u64, 1000) << @intCast(@min(attempt, 6));
+    const backoff = @as(u64, backoff_base_ms) << @intCast(@min(attempt, max_backoff_doublings));
     const asked = retry_after_ms orelse 0;
     const wait = if (asked > 0) asked else backoff;
-    const spread: u64 = @min(wait / 4, 2000);
+    const spread: u64 = @min(wait / 4, max_jitter_ms);
     return wait +| spread * random / std.math.maxInt(u16);
 }
 

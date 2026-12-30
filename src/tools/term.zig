@@ -10,6 +10,11 @@ const Io = std.Io;
 const linux = std.os.linux;
 const tools = @import("tools.zig");
 const job = @import("job.zig");
+const max_tmux_output = 4 * 1024 * 1024;
+const max_tmux_errors = 64 * 1024;
+const tmux_wait_s = 10;
+const default_wait_s = 30;
+const wait_poll_ms = 200;
 
 pub const usage = "m.term start NAME [COMMAND] | job NAME COMMAND | send NAME TEXT | key NAME KEY... | read NAME [LINES] | wait NAME [TEXT [SECONDS]] | list | stop NAME";
 const session_format = "#{session_name}\t#{?session_attached,shared with the user,detached}\t#{pane_current_command}\t#{pane_current_path}#{?@pengu_job,\tjob #{@pengu_job},}";
@@ -24,9 +29,9 @@ pub const Tmux = struct {
         return @import("../core/optional_tool.zig").run(t.arena, t.io, .{
             .argv = argv,
             .environ_map = t.env,
-            .stdout_limit = .limited(4 * 1024 * 1024),
-            .stderr_limit = .limited(64 * 1024),
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+            .stdout_limit = .limited(max_tmux_output),
+            .stderr_limit = .limited(max_tmux_errors),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(tmux_wait_s), .clock = .awake } },
         });
     }
 };
@@ -134,9 +139,9 @@ fn wait(t: Tmux, pane: []const u8, name: []const u8, rest: []const []const u8) !
     const a = t.arena;
     if (rest.len > 2) return tools.failure(a, "usage: m.term wait NAME [TEXT [SECONDS]]", .{});
     const seconds = if (rest.len == 2) std.fmt.parseInt(u16, rest[1], 10) catch
-        return tools.failure(a, "SECONDS must be a number", .{}) else 30;
+        return tools.failure(a, "SECONDS must be a number", .{}) else default_wait_s;
     const text = if (rest.len > 0) rest[0] else "";
-    const tries = @as(usize, seconds) * 5 + 1;
+    const tries = @as(usize, seconds) * (std.time.ms_per_s / wait_poll_ms) + 1;
     var idle: usize = 0;
     for (0..tries) |_| {
         if (text.len > 0) {
@@ -150,7 +155,7 @@ fn wait(t: Tmux, pane: []const u8, name: []const u8, rest: []const []const u8) !
             // Three in a row: a command just sent may not have started.
             if (idle == 3) return .{ .ok = true, .text = try screen(t, pane, 0) };
         }
-        try t.io.sleep(.fromMilliseconds(200), .awake);
+        try t.io.sleep(.fromMilliseconds(wait_poll_ms), .awake);
     }
     return tools.failure(a, "{s} was still {s} after {d}s. Its screen:\n{s}", .{ name, if (text.len > 0) "without that text" else "busy", seconds, try screen(t, pane, 0) });
 }
@@ -165,7 +170,7 @@ pub fn shellHasTerminal(t: Tmux, described: []const u8) !bool {
     // Streamed, because /proc reports every file as empty.
     var buf: [1024]u8 = undefined;
     var reader = file.readerStreaming(t.io, &buf);
-    const stat = reader.interface.allocRemaining(t.arena, .limited(4096)) catch return error.TerminalClosed;
+    const stat = reader.interface.allocRemaining(t.arena, .limited(tools.max_proc_stat)) catch return error.TerminalClosed;
     // The command name can hold spaces and parens; fields resume after it.
     const at = std.mem.findScalarLast(u8, stat, ')') orelse return false;
     var fields = std.mem.tokenizeScalar(u8, stat[at + 1 ..], ' ');

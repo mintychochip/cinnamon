@@ -29,6 +29,7 @@ const Allocator = std.mem.Allocator;
 
 pub const max_steps = 12;
 pub const max_bytes = 8 * 1024;
+const max_scanned_prompt = 16 * 1024;
 
 pub const Step = struct {
     title: []const u8,
@@ -382,7 +383,7 @@ pub fn suggestion(reason: Reason) []const u8 {
 /// to plan one, and asking for a plan alone gets a plan in the reply
 /// rather than a nudge toward executing it.
 pub fn suggest(raw: []const u8) ?Reason {
-    const text = raw[0..@min(raw.len, 16 * 1024)];
+    const text = raw[0..@min(raw.len, max_scanned_prompt)];
     if (hasAny(text, &.{
         "just a plan",           "only a plan",            "plan only",         "don't implement",
         "dont implement",

@@ -4,6 +4,7 @@ const std = @import("std");
 const posix = std.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const max_output_bytes = 4 * 1024 * 1024;
 
 pub const Job = struct {
     child: std.process.Child,
@@ -67,7 +68,7 @@ pub const Job = struct {
                 var buf: [8192]u8 = undefined;
                 const n = try posix.read(fd.fd, &buf);
                 closed.* = n == 0;
-                if (stream.items.len + n > 4 * 1024 * 1024) return error.OutputTooLong;
+                if (stream.items.len + n > max_output_bytes) return error.OutputTooLong;
                 try stream.appendSlice(gpa, buf[0..n]);
             }
         }

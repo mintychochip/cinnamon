@@ -25,6 +25,8 @@ const Env = std.process.Environ.Map;
 /// How long a turn's first tool, or a command, waits for a snapshot.
 const turn_wait_ms = 10_000;
 const command_wait_ms = 5_000;
+const poll_ms = 50;
+const max_reply_bytes = 256 * 1024 * 1024;
 const max_turns = 100;
 const max_cards = 200;
 const max_listed = 30;
@@ -225,7 +227,7 @@ pub const History = struct {
             if (interrupt.requested()) return .stopped;
             if (tui.session.milliseconds() >= deadline) return .late;
             var fds = [_]posix.pollfd{ h.watched(), undefined };
-            if (h.out.composer != null) h.out.poll(&fds, 50) catch return .late else _ = posix.poll(fds[0..1], 50) catch return .late;
+            if (h.out.composer != null) h.out.poll(&fds, poll_ms) catch return .late else _ = posix.poll(fds[0..1], poll_ms) catch return .late;
         }
     }
 
@@ -390,7 +392,7 @@ pub const History = struct {
         var arena: std.heap.ArenaAllocator = .init(h.gpa);
         defer arena.deinit();
         const path = try snapshot.replyPath(arena.allocator(), h.dir.?);
-        const text = try Io.Dir.cwd().readFileAlloc(h.io, path, arena.allocator(), .limited(256 * 1024 * 1024));
+        const text = try Io.Dir.cwd().readFileAlloc(h.io, path, arena.allocator(), .limited(max_reply_bytes));
         return .parse(h.gpa, text);
     }
 
@@ -459,7 +461,7 @@ pub const History = struct {
             if (h.job == null) return true;
             if (tui.session.milliseconds() >= deadline) return false;
             var fds = [_]posix.pollfd{h.watched()};
-            _ = posix.poll(&fds, 50) catch {};
+            _ = posix.poll(&fds, poll_ms) catch {};
         }
     }
 

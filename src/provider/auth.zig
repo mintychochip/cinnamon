@@ -12,6 +12,9 @@ const json = @import("../core/json.zig");
 const config_file = @import("../config/config.zig");
 const modes = @import("modes.zig");
 const thinking = @import("thinking.zig");
+const max_store_bytes = 1024 * 1024;
+const login_wait_s = 5 * std.time.s_per_min;
+const login_poll_ms = 1000;
 
 pub const Protocol = enum { chat, anthropic, responses };
 pub const Kind = enum { claude, chatgpt, copilot, muse_code, antigravity, openrouter, api_key, local };
@@ -121,7 +124,7 @@ pub const Store = struct {
     pub fn load(s: *Store, arena: Allocator, io: Io) !void {
         s.default_provider = null;
         s.entries = .empty;
-        const text = Io.Dir.cwd().readFileAlloc(io, s.path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
+        const text = Io.Dir.cwd().readFileAlloc(io, s.path, arena, .limited(max_store_bytes)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => |e| return e,
         };
@@ -790,10 +793,10 @@ const Callback = struct {
     }
 
     fn wait(c: *Callback, io: Io, arena: Allocator) !Params {
-        const deadline = unixNow(io) + 300;
+        const deadline = unixNow(io) + login_wait_s;
         while (unixNow(io) < deadline) {
             var fds = [_]std.posix.pollfd{.{ .fd = c.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, 1000) == 0) continue;
+            if (try std.posix.poll(&fds, login_poll_ms) == 0) continue;
             var stream = try c.server.accept(io);
             defer stream.close(io);
             var buf: [8192]u8 = undefined;

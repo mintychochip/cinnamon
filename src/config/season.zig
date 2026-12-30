@@ -1,6 +1,8 @@
 //! Local calendar for seasonal defaults, without starting a subprocess.
 const std = @import("std");
 const Io = std.Io;
+const zone_memory_bytes = 64 * 1024;
+const max_zone_bytes = 16 * 1024;
 
 pub fn december(io: Io, env: *const std.process.Environ.Map) bool {
     const seconds: i64 = @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
@@ -13,7 +15,7 @@ fn decemberAt(seconds: i64, offset: i32) bool {
 }
 
 fn localOffset(io: Io, zone: ?[]const u8, seconds: i64) !i32 {
-    var storage: [64 * 1024]u8 = undefined;
+    var storage: [zone_memory_bytes]u8 = undefined;
     var memory = std.heap.FixedBufferAllocator.init(&storage);
     const alloc = memory.allocator();
     const path = if (zone) |tz| blk: {
@@ -22,7 +24,7 @@ fn localOffset(io: Io, zone: ?[]const u8, seconds: i64) !i32 {
         if (std.fs.path.isAbsolute(name)) break :blk name;
         break :blk try std.fmt.allocPrint(alloc, "/usr/share/zoneinfo/{s}", .{name});
     } else "/etc/localtime";
-    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(16 * 1024));
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_zone_bytes));
     var reader: Io.Reader = .fixed(bytes);
     var tz = try std.tz.Tz.parse(alloc, &reader);
     defer tz.deinit();

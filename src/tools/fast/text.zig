@@ -4,6 +4,7 @@ const mem = std.mem;
 const Io = std.Io;
 const fallback = 125;
 const max_bytes = 128 * 1024;
+const max_counted_bytes = 64 * 1024 * 1024;
 const Command = enum { cat, head, tail, wc, sed };
 
 const Sed = struct {
@@ -289,7 +290,7 @@ fn openSource(io: Io, dir: Io.Dir, path: []const u8, dest: Io.File.Stat, limit: 
 // therefore only subtracts up to N newlines, even without a final LF.
 fn newlines(io: Io, path: []const u8) ?usize {
     const dest = Io.File.stdout().stat(io) catch return null;
-    const source = openSource(io, .cwd(), path, dest, 64 * 1024 * 1024) orelse return null;
+    const source = openSource(io, .cwd(), path, dest, max_counted_bytes) orelse return null;
     defer source.file.close(io);
     var buf: [32 * 1024]u8 = undefined;
     var count: usize = 0;

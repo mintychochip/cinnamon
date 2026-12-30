@@ -26,6 +26,8 @@ const guessed_ms = 60 * 60 * 1000;
 const partial_ms = 5 * 60 * 1000;
 const limits_ms = 5 * 60 * 1000;
 const max_picks = 6;
+const max_cache_bytes = 1024 * 1024;
+const poll_ms = 10;
 /// Percent of a plan used at which its models give way to the next choice.
 const nearly_spent = 80;
 
@@ -75,7 +77,7 @@ const Picker = struct {
             slot.* = Job.start(p.gpa, p.io, p.env, args) catch continue;
             if (input) |text| slot.*.?.answer(p.io, text) catch {} else slot.*.?.closeInput(p.io);
         }
-        const deadline = p.now() + seconds * 1000;
+        const deadline = p.now() + seconds * std.time.ms_per_s;
         while (true) {
             var waiting = false;
             for (jobs, results, 0..) |*slot, *result, i| if (slot.*) |*job| {
@@ -94,7 +96,7 @@ const Picker = struct {
             };
             if (!waiting or p.now() >= deadline) return results;
             var none: [0]std.posix.pollfd = .{};
-            _ = std.posix.poll(&none, 10) catch {};
+            _ = std.posix.poll(&none, poll_ms) catch {};
         }
     }
 
@@ -179,7 +181,7 @@ const Picker = struct {
     }
 
     fn cached(p: *Picker, comptime T: type, path: ?[]const u8) T {
-        const text = Io.Dir.cwd().readFileAlloc(p.io, path orelse return .{}, p.arena, .limited(1024 * 1024)) catch return .{};
+        const text = Io.Dir.cwd().readFileAlloc(p.io, path orelse return .{}, p.arena, .limited(max_cache_bytes)) catch return .{};
         return std.json.parseFromSliceLeaky(T, p.arena, text, .{ .ignore_unknown_fields = true }) catch .{};
     }
 

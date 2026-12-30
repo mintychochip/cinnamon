@@ -29,6 +29,7 @@ const fast = @import("fast/root.zig");
 const pipeline = @import("fast/pipeline.zig");
 const quant = @import("quant.zig");
 const plugins_mod = @import("../config/plugins.zig");
+const max_stdin_bytes = 16 * 1024 * 1024;
 
 const definitions = [_]tools.Definition{
     .{ .name = "execute", .description = "Run one Bash script in the working directory, with the native functions and scheduling helpers from the system prompt inlined. Put independent jobs in m.parallel rather than spending a turn on each. Returns the script's output, last 50KB.", .parameters =
@@ -2349,7 +2350,7 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     {
         var buf: [4096]u8 = undefined;
         var stdin = Io.File.stdin().readerStreaming(io, &buf);
-        content = stdin.interface.allocRemaining(arena, .limited(16 * 1024 * 1024)) catch |e| {
+        content = stdin.interface.allocRemaining(arena, .limited(max_stdin_bytes)) catch |e| {
             try err.print("error: reading file content: {t}\n", .{e});
             try err.flush();
             return 1;

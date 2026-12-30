@@ -12,6 +12,10 @@ const thinking = @import("../provider/thinking.zig");
 const rules = @import("../agent/rules.zig");
 const themes = @import("../ui/theme.zig");
 const season = @import("season.zig");
+const max_file_bytes = 1024 * 1024;
+pub const max_role_name = 32;
+pub const max_role_description = 200;
+pub const max_role_prompt = 16 * 1024;
 
 pub const Christmas = enum { auto, on, off };
 
@@ -268,7 +272,7 @@ pub const Settings = struct {
         s.extra = .empty;
         s.roles = .empty;
 
-        const text = Io.Dir.cwd().readFileAlloc(s.io, s.path, s.arena, .limited(1024 * 1024)) catch |err| switch (err) {
+        const text = Io.Dir.cwd().readFileAlloc(s.io, s.path, s.arena, .limited(max_file_bytes)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => |e| return s.fail("can't read settings file {s}: {t}", .{ s.path, e }),
         };
@@ -337,13 +341,13 @@ pub const Settings = struct {
         if (try s.roleText(object, "thinking_levels")) |text| role.thinking_levels = try thinking.decode(s.arena, text);
         if (try s.roleText(object, "description")) |text| {
             // It goes into the system prompt, so it stays one short line.
-            if (!displayable(text) or text.len > 200)
-                return s.fail("the description must be one line of at most 200 bytes", .{});
+            if (!displayable(text) or text.len > max_role_description)
+                return s.fail("the description must be one line of at most {d} bytes", .{max_role_description});
             role.description = text;
         }
         if (try s.roleText(object, "prompt")) |text| {
-            if (!std.unicode.utf8ValidateSlice(text) or text.len > 16 * 1024 or std.mem.trim(u8, text, " \t\r\n").len == 0)
-                return s.fail("the prompt must be 1 byte to 16 KB of UTF-8 text", .{});
+            if (!std.unicode.utf8ValidateSlice(text) or text.len > max_role_prompt or std.mem.trim(u8, text, " \t\r\n").len == 0)
+                return s.fail("the prompt must be 1 byte to {d} KB of UTF-8 text", .{max_role_prompt / 1024});
             role.prompt = text;
         }
         if (role.auto()) {
@@ -365,10 +369,10 @@ pub const Settings = struct {
     }
 
     pub fn checkRoleName(s: *Settings, name: []const u8) !void {
-        const ok = name.len > 0 and name.len <= 32 and name[0] != '-' and for (name) |c| {
+        const ok = name.len > 0 and name.len <= max_role_name and name[0] != '-' and for (name) |c| {
             if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') break false;
         } else true;
-        if (!ok) return s.fail("a role name is 1 to 32 letters, digits, - or _", .{});
+        if (!ok) return s.fail("a role name is 1 to {d} letters, digits, - or _", .{max_role_name});
     }
 
     pub fn findRole(s: *Settings, name: []const u8) !Role {

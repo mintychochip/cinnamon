@@ -31,6 +31,7 @@ const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInf
 
 /// How long agy gets to wind a cancelled turn down.
 const grace_ms = 4000;
+const poll_ms = 50;
 
 /// The process and what it already knows. Outlives turns, so it owns its
 /// memory through the agent's allocator.
@@ -298,7 +299,7 @@ const Exchange = struct {
             .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
             undefined, // composer
         };
-        if (t.out.composer != null) try t.out.poll(&fds, 50) else _ = try posix.poll(fds[0..1], 50);
+        if (t.out.composer != null) try t.out.poll(&fds, poll_ms) else _ = try posix.poll(fds[0..1], poll_ms);
         if (fds[0].revents == 0) return true;
         var buf: [16 * 1024]u8 = undefined;
         const n = try posix.read(fds[0].fd, &buf);

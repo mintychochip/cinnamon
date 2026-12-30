@@ -42,6 +42,7 @@ const Writer = std.Io.Writer;
 pub const terminal = @import("tui/terminal.zig");
 pub const frames = @import("tui/frames.zig");
 const snow_effect = @import("tui/snow.zig");
+const modal_poll_ms = 50;
 pub const events = @import("tui/events.zig");
 pub const session = @import("tui/session.zig");
 pub const canvas = @import("tui/canvas.zig");
@@ -869,7 +870,7 @@ pub const Editor = struct {
                     const mouse_wait = try e.term.mouseWait();
                     if (!e.term.buffered()) try e.draw(false);
                     var timeout: i32 = if (e.modal) |modal|
-                        if (modal.active(modal.ctx) and modal.polling(modal.ctx)) 50 else e.idleInterval()
+                        if (modal.active(modal.ctx) and modal.polling(modal.ctx)) modal_poll_ms else e.idleInterval()
                     else
                         e.idleInterval();
                     if (mouse_wait) |left| {

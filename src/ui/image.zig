@@ -16,6 +16,9 @@ const config = @import("../config/config.zig");
 /// Providers cap an image at 5 MB, counted after base64 adds a third.
 pub const max_bytes = 3_750_000;
 const max_side = 8000;
+const max_error_bytes = 64 * 1024;
+const clipboard_wait_s = 3;
+const convert_wait_s = 5;
 const open = "[Image ";
 const id_len = 16;
 
@@ -160,8 +163,8 @@ pub const Clipboard = struct {
         const result = try optional_tool.run(arena, c.io, .{
             .argv = argv,
             .stdout_limit = .limited(max_bytes),
-            .stderr_limit = .limited(64 * 1024),
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } },
+            .stderr_limit = .limited(max_error_bytes),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(clipboard_wait_s), .clock = .awake } },
         });
         // An empty clipboard is a failure to both tools.
         return if (result.term.success()) result.stdout else error.NoImage;
@@ -251,8 +254,8 @@ pub const Files = struct {
                 "-vcodec", "png",      "-",
             },
             .stdout_limit = .limited(tui.picture.max_bytes),
-            .stderr_limit = .limited(64 * 1024),
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+            .stderr_limit = .limited(max_error_bytes),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(convert_wait_s), .clock = .awake } },
         }) catch return null;
         if (!result.term.success() or result.stdout.len == 0) return null;
         const bytes: ?[]u8 = try gpa.dupe(u8, result.stdout);

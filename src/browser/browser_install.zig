@@ -10,6 +10,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Trace = @import("../core/trace.zig");
 const config = @import("../config/config.zig");
+const max_file_bytes = 4 * 1024 * 1024;
+const pack_wait_s = 60;
 
 const files = [_]struct { name: []const u8, data: []const u8 }{
     .{ .name = "manifest.json", .data = @embedFile("extension/manifest.json") },
@@ -45,7 +47,7 @@ const Install = struct {
     }
 
     fn read(s: Install, path: []const u8) !?[]const u8 {
-        return Io.Dir.cwd().readFileAlloc(s.io, path, s.arena, .limited(4 * 1024 * 1024)) catch |e| switch (e) {
+        return Io.Dir.cwd().readFileAlloc(s.io, path, s.arena, .limited(max_file_bytes)) catch |e| switch (e) {
             error.FileNotFound => null,
             else => e,
         };
@@ -104,7 +106,7 @@ const Install = struct {
             try std.fmt.allocPrint(s.arena, "--user-data-dir={s}", .{profile}), try std.fmt.allocPrint(s.arena, "--pack-extension={s}", .{try s.at("extension")}),
         });
         if (try s.read(key) != null) try argv.append(s.arena, try std.fmt.allocPrint(s.arena, "--pack-extension-key={s}", .{key}));
-        _ = try std.process.run(s.arena, s.io, .{ .argv = argv.items, .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } } });
+        _ = try std.process.run(s.arena, s.io, .{ .argv = argv.items, .timeout = .{ .duration = .{ .raw = .fromSeconds(pack_wait_s), .clock = .awake } } });
         if (try s.read(try s.at("extension.crx")) == null) return error.PackFailed;
         try Io.Dir.cwd().setFilePermissions(s.io, key, @fromBackingInt(@as(std.posix.mode_t, 0o600)), .{});
         try config.save(s.io, try s.at("version"), version);

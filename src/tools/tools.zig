@@ -82,6 +82,8 @@ pub fn renderSchemasOpts(comptime protocol: @import("../provider/auth.zig").Prot
 pub const max_bytes = 50 * 1024;
 const max_lines = 2000;
 const max_edit_file = 16 * 1024 * 1024;
+pub const max_proc_stat = 4096;
+const default_timeout_s = 120;
 
 pub const Result = struct {
     ok: bool,
@@ -387,8 +389,8 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
         .{ .fd = progress_pipe, .events = posix.POLL.IN, .revents = 0 },
         undefined, // composer, only while waiting for the process
     };
-    const seconds: i64 = timeout orelse 120;
-    var deadline = nowMs() + seconds * 1000;
+    const seconds: i64 = timeout orelse default_timeout_s;
+    var deadline = nowMs() + seconds * std.time.ms_per_s;
     var tail: Tail = .{ .arena = arena };
     var compact_out: CompactOutput = .{ .arena = arena, .limit = max_bytes, .preserve_head = false };
     var lines: Lines = .{ .arena = arena, .progress = hooks.progress, .evidence = hooks.evidence };
@@ -524,7 +526,7 @@ pub fn killTree(arena: Allocator, io: Io, root: i32) void {
             defer file.close(io);
             var buf: [1024]u8 = undefined;
             var reader = file.readerStreaming(io, &buf);
-            const stat = reader.interface.allocRemaining(arena, .limited(4096)) catch continue;
+            const stat = reader.interface.allocRemaining(arena, .limited(max_proc_stat)) catch continue;
             const close = std.mem.findScalarLast(u8, stat, ')') orelse continue;
             var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
             _ = fields.next(); // state; the command name may hold spaces

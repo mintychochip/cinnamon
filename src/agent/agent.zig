@@ -28,6 +28,9 @@ const limits = @import("../provider/limits.zig");
 const muse = @import("../provider/muse.zig");
 const antigravity = @import("../provider/antigravity.zig");
 const agy_acp = @import("../provider/agy_acp.zig");
+/// Capacity kept between requests; anything larger is freed.
+const scratch_keep_bytes = 64 * 1024;
+const body_keep_bytes = 64 * 1024;
 
 const preamble =
     \\You are pengu, a coding agent working in the user's terminal.
@@ -547,7 +550,7 @@ pub const Agent = struct {
     // buffers, and only once any rollback or borrowed input is finished.
     fn trimBody(a: *Agent) void {
         const w = &a.body.writer;
-        if (w.buffer.len <= 64 * 1024 or w.end > w.buffer.len / 2) return;
+        if (w.buffer.len <= body_keep_bytes or w.end > w.buffer.len / 2) return;
         var bytes = a.body.toArrayList();
         bytes.shrinkAndFree(a.gpa, bytes.items.len);
         a.body = .fromArrayList(a.gpa, &bytes);
@@ -644,7 +647,7 @@ pub const Agent = struct {
             "";
         const add_snapshot = a.harness == .explore and !a.explored and !a.usesClient();
         if (add_snapshot) {
-            _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+            _ = a.scratch.reset(.{ .retain_with_limit = scratch_keep_bytes });
             const arena = a.scratch.allocator();
             const snapshot = try explore.snapshot(arena, a.io, Io.Dir.cwd());
             _ = try a.userMessage(try std.mem.concat(arena, u8, &.{ prompt, suggestion, "\n\n", snapshot }), typed);
@@ -681,7 +684,7 @@ pub const Agent = struct {
         // rather than starting another turn once this one ends. That covers
         // what the round limit held back, and what a queued task or a goal
         // that only talked left behind.
-        _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        _ = a.scratch.reset(.{ .retain_with_limit = scratch_keep_bytes });
         const waiting = try a.takeMail(a.scratch.allocator(), false);
         for (waiting) |text| try a.message("user", text);
 
@@ -696,7 +699,7 @@ pub const Agent = struct {
         }
 
         while (true) {
-            _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+            _ = a.scratch.reset(.{ .retain_with_limit = scratch_keep_bytes });
             const arena = a.scratch.allocator();
             var reply: Reply = .{};
             a.request(arena, &reply) catch |err| {
@@ -1146,7 +1149,7 @@ pub const Agent = struct {
             // `shown` can point into the last round's arena.
             const text = try a.gpa.dupe(u8, shown);
             defer a.gpa.free(text);
-            _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+            _ = a.scratch.reset(.{ .retain_with_limit = scratch_keep_bytes });
             const arena = a.scratch.allocator();
             const images = try a.clientImages(arena, text);
             var session, var prompt = try a.unsentPrompt(arena, false);

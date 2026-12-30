@@ -19,6 +19,7 @@ const Review = enum { off, complete, partial, unavailable, missing };
 pub const max_turns = 50;
 /// Turns in a row without a tool call or a verdict.
 const max_stalled = 2;
+const review_wait_ms = 2000;
 
 pub const Verdict = enum { done, blocked };
 
@@ -265,7 +266,7 @@ pub const Goal = struct {
         defer job.deinit(g.gpa, io);
         try job.answer(io, state);
         const start = std.Io.Clock.awake.now(io);
-        while (!interrupt.requested() and start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2000) {
+        while (!interrupt.requested() and start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < review_wait_ms) {
             if (try job.poll(g.gpa, io)) |ok| {
                 if (!ok) return .unavailable;
                 if (std.mem.eql(u8, job.output.items, "complete\n")) return .complete;

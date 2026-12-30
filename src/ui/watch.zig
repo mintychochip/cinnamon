@@ -18,6 +18,7 @@ const decide = @import("../tools/decide.zig");
 const page = @embedFile("watch.html");
 const max_event = 16 * 1024;
 const max_history = 4000;
+const poll_ms = 1000;
 
 // -- Sending ------------------------------------------------------------
 
@@ -234,7 +235,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
         try fds.append(gpa, .{ .fd = inbox, .events = posix.POLL.IN, .revents = 0 });
         try fds.append(gpa, .{ .fd = listener.socket.handle, .events = posix.POLL.IN, .revents = 0 });
         for (s.clients.items) |client| try fds.append(gpa, .{ .fd = client.fd, .events = posix.POLL.IN, .revents = 0 });
-        if (try posix.poll(fds.items, 1000) == 0) continue;
+        if (try posix.poll(fds.items, poll_ms) == 0) continue;
         // Backwards, since dropping one moves the last into its place.
         var i = s.clients.items.len;
         while (i > 0) {

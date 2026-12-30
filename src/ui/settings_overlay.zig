@@ -200,9 +200,9 @@ pub const Overlay = struct {
 
         fn max(f: Field) usize {
             return switch (f) {
-                .name => 32,
-                .description => 200,
-                .prompt => 16 * 1024,
+                .name => settings_mod.max_role_name,
+                .description => settings_mod.max_role_description,
+                .prompt => settings_mod.max_role_prompt,
                 .decider => 256,
             };
         }

@@ -77,6 +77,9 @@ const answer_ms = 250;
 const rest_ms = 3000;
 const max_source = 1024 * 1024;
 const max_message = 32 * 1024 * 1024;
+const read_bytes = 64 * 1024;
+const max_capture_bytes = 1024 * 1024;
+const capture_wait_s = 120;
 
 fn nowMs() i64 {
     var ts: linux.timespec = undefined;
@@ -262,7 +265,7 @@ pub const Pool = struct {
     }
 
     fn fill(p: *Pool, s: *Server) !void {
-        try s.in.ensureUnusedCapacity(p.gpa, 64 * 1024);
+        try s.in.ensureUnusedCapacity(p.gpa, read_bytes);
         const n = try posix.read(s.child.stdout.?.handle, s.in.unusedCapacitySlice());
         if (n == 0) return error.Closed;
         s.in.items.len += n;
@@ -584,8 +587,8 @@ const Cli = struct {
     fn capture(c: Cli, argv: []const []const u8) ![]const u8 {
         const r = try std.process.run(c.arena, c.io, .{
             .argv = argv,
-            .stdout_limit = .limited(1024 * 1024),
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } },
+            .stdout_limit = .limited(max_capture_bytes),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(capture_wait_s), .clock = .awake } },
         });
         if (!r.term.success()) return error.CommandFailed;
         return std.mem.trim(u8, r.stdout, " \r\n");
