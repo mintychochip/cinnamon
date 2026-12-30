@@ -20,6 +20,7 @@ const thinking = @import("../provider/thinking.zig");
 const config_file = @import("../config/config.zig");
 const login_mod = @import("login.zig");
 const logos = @import("logos.zig");
+const radar = @import("model_radar.zig");
 const theme = @import("theme.zig");
 const settings_mod = @import("../config/settings.zig");
 const Settings = settings_mod.Settings;
@@ -1886,7 +1887,7 @@ pub const Overlay = struct {
             _ = try tui.drawPreview(frame.sub(0, 0, size.cols, 1), if (o.home == .model) "Model · Esc close" else "Settings · Esc close", accent);
             return .{ .row = 0, .col = 0 };
         }
-        const width = @min(size.cols, 82);
+        const width = @min(size.cols, if (o.mode == .models) @as(usize, 82 + radar.cols) else 82);
         const x = (size.cols - width) / 2;
         const inner = try (tui.Panel{ .title = if (o.home == .model) "Model" else "Settings", .border = .rounded, .style = border }).draw(frame.sub(x, 0, width, height));
         const content = inner.sub(2, 0, inner.cols -| 4, inner.rows);
@@ -2231,7 +2232,13 @@ pub const Overlay = struct {
             return cursor;
         }
         const list_x: usize = if (sidebar) sidebar_cols else 0;
-        if (!sidebar) list = try o.drawModelLogo(list);
+        const entry_id = o.models.items[o.filtered.items[o.model_index]];
+        const scores = if (list.cols >= radar.cols + 26 and list.rows >= radar.rows) radar.lookup(entry_id) else null;
+        if (scores) |values| {
+            const split = list.cols - radar.cols;
+            try radar.draw(list.sub(split, 0, radar.cols, list.rows), values);
+            list = list.sub(0, 0, split, list.rows);
+        } else if (!sidebar) list = try o.drawModelLogo(list);
         // All reads by provider, in the catalog's own order, rather
         // than repeating a provider on every row. Headings aren't
         // choices, so navigation still counts models and only the
