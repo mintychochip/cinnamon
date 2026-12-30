@@ -4,6 +4,7 @@
 //! never parsed as ANSI, so untrusted bytes cannot issue terminal commands.
 const std = @import("std");
 const terminal = @import("terminal.zig");
+const Picture = @import("picture.zig").Picture;
 const Writer = std.Io.Writer;
 
 pub const Color = union(enum) {
@@ -209,6 +210,9 @@ pub const Canvas = struct {
     /// the top should take them with `takeSetups` instead, since the
     /// bytes would otherwise leave with the row they rode on.
     setups: std.ArrayList(u8) = .empty,
+    /// The pictures whose pixels are in this frame's setups, so whoever
+    /// sends them can mark them resident. Valid until the next `begin`.
+    uploads: std.ArrayList(*Picture) = .empty,
     cols: usize = 0,
     rows: usize = 0,
 
@@ -234,6 +238,7 @@ pub const Canvas = struct {
         self.cells.deinit(self.gpa);
         self.bytes.deinit(self.gpa);
         self.setups.deinit(self.gpa);
+        self.uploads.deinit(self.gpa);
     }
 
     /// Start a blank frame of `size` and return a view of all of it. Every
@@ -255,6 +260,7 @@ pub const Canvas = struct {
         @memset(self.cells.items, .{});
         self.bytes.clearRetainingCapacity();
         self.setups.clearRetainingCapacity();
+        self.uploads.clearRetainingCapacity();
         return .{
             .canvas = self,
             .x = 0,

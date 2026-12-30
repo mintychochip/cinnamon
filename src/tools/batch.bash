@@ -10,7 +10,7 @@ m.batch() (
       *) echo 'usage: m.batch [--apply] [--jobs 1-4] < tasks' >&2; return 2 ;;
     esac
   done
-  if (( __pengu_depth >= __pengu_max_depth )) || [[ ${PENGU_VFS_ID-} ]]; then
+  if (( __noah_depth >= __noah_max_depth )) || [[ ${NOAH_VFS_ID-} ]]; then
     echo 'm.batch: requires a parent outside VFS with delegation depth available' >&2; return 2
   fi
   if [[ $(git rev-parse --show-toplevel 2>/dev/null) != "$(pwd -P)" ]]; then
@@ -38,7 +38,7 @@ m.batch() (
     scopes[count]=$spec; prompts[count]=$prompt; (( ++count ))
   done
   (( count )) || { echo 'm.batch: no tasks' >&2; return 2; }
-  dir=$(mktemp -d /tmp/pengu-batch.XXXXXXXXXX) || return 1
+  dir=$(mktemp -d /tmp/noah-batch.XXXXXXXXXX) || return 1
   trap 'rm -rf -- "$dir"' EXIT
   # Keep workers occupied even if the first task is slow. Only wait for
   # our own children; once a worker fails, drain the rest without launching.
@@ -47,7 +47,7 @@ m.batch() (
   while (( i<count || running )); do
     while (( !failed && i<count && running<limit )); do
       (
-        local __pengu_batch_id_file=$dir/$i.id
+        local __noah_batch_id_file=$dir/$i.id
         m.agent --source --deliverable patch "Edit only these exact paths: ${scopes[i]}. Source-only snapshot, no .git. Leave no build artifacts. ${prompts[i]}" </dev/null
       ) >"$dir/$i.log" 2>&1 &
       pids[i]=$!

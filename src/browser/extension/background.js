@@ -1,5 +1,5 @@
-// Drives tabs for pengu over native messaging. Only two kinds of tab are
-// ever in `driven`: ones pengu opened, and ones the user shared with the
+// Drives tabs for noah over native messaging. Only two kinds of tab are
+// ever in `driven`: ones noah opened, and ones the user shared with the
 // toolbar button. Chrome shows its debugging bar while any is attached, and
 // Cancel there releases them.
 importScripts('page.js', 'tree.js');
@@ -13,7 +13,7 @@ const FRAMES = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true 
 
 function connect() {
   if (port) return;
-  const mine = port = chrome.runtime.connectNative('dev.pengu.browser');
+  const mine = port = chrome.runtime.connectNative('dev.noah.browser');
   mine.onMessage.addListener(async ({ id, args }) => {
     let reply;
     try { reply = { id, ok: true, ...await run(args) }; }
@@ -66,7 +66,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
   if (method === 'Page.javascriptDialogOpening') {
     // An open dialog freezes the page. Saying no to a question is the safe answer.
     const accept = params.type === 'alert' || params.type === 'beforeunload';
-    tab.note = `The page showed ${params.type} "${params.message.slice(0, 300)}"; pengu ${accept ? 'accepted' : 'dismissed'} it.`;
+    tab.note = `The page showed ${params.type} "${params.message.slice(0, 300)}"; noah ${accept ? 'accepted' : 'dismissed'} it.`;
     void cdp(tabId, 'Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => {});
   }
 });
@@ -111,11 +111,11 @@ async function place(tabId, frame, all) {
 
 async function page(tabId, frame, ...args) {
   const { worlds } = driven.get(tabId);
-  const expression = `(${penguPage})(${[frame.prefix, ...args].map(a => JSON.stringify(a) ?? 'undefined').join(',')})`;
+  const expression = `(${noahPage})(${[frame.prefix, ...args].map(a => JSON.stringify(a) ?? 'undefined').join(',')})`;
   for (let attempt = 0; ; attempt++) {
     try {
       if (!worlds.has(frame.id)) {
-        const { executionContextId } = await cdp(tabId, 'Page.createIsolatedWorld', { frameId: frame.id, worldName: 'pengu' }, frame.session);
+        const { executionContextId } = await cdp(tabId, 'Page.createIsolatedWorld', { frameId: frame.id, worldName: 'noah' }, frame.session);
         worlds.set(frame.id, executionContextId);
       }
       const { result, exceptionDetails } = await cdp(tabId, 'Runtime.evaluate', { expression, contextId: worlds.get(frame.id), returnByValue: true }, frame.session);
@@ -203,7 +203,7 @@ async function run(args) {
   if (!Object.hasOwn(COUNT, op) || args.length - 1 < COUNT[op]) throw new Error('see m.browser usage');
   if (op === 'tabs') {
     const list = await Promise.all([...driven.keys()].map(id => chrome.tabs.get(id)));
-    return { text: list.map(t => `${t.id}${t.id === current ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the pengu button on theirs' };
+    return { text: list.map(t => `${t.id}${t.id === current ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the noah button on theirs' };
   }
   if (op === 'open') {
     const url = webURL(a);
@@ -218,7 +218,7 @@ async function run(args) {
     await settle(tab.id);
     return where(tab.id, 'opened');
   }
-  if (!driven.has(tabId)) throw new Error('no such driven tab; use m.browser open URL, or ask the user to click the pengu button on theirs');
+  if (!driven.has(tabId)) throw new Error('no such driven tab; use m.browser open URL, or ask the user to click the noah button on theirs');
   current = tabId;
   switch (op) {
   case 'read': {
@@ -242,14 +242,14 @@ async function run(args) {
     tab.note = undefined;
     if (op === 'shortlist') {
       tab.baseline = whole;
-      return { text: JSON.stringify({ ...penguTree.shortlists(whole, args.slice(1)), note }) };
+      return { text: JSON.stringify({ ...noahTree.shortlists(whole, args.slice(1)), note }) };
     }
     let text;
-    if (op === 'nread') text = penguTree.read(whole, args.slice(1));
-    else if (!tab.baseline) text = penguTree.read(whole, []);
+    if (op === 'nread') text = noahTree.read(whole, args.slice(1));
+    else if (!tab.baseline) text = noahTree.read(whole, []);
     else if (tab.baseline.url !== whole.url)
-      text = `The page moved from ${tab.baseline.url}, so this is the new page rather than a diff.\n\n${penguTree.read(whole, [])}`;
-    else text = penguTree.diff(tab.baseline, whole);
+      text = `The page moved from ${tab.baseline.url}, so this is the new page rather than a diff.\n\n${noahTree.read(whole, [])}`;
+    else text = noahTree.diff(tab.baseline, whole);
     tab.baseline = whole;
     return { text: note ? `${text}\n${note}` : text };
   }

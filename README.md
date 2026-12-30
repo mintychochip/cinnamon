@@ -1,56 +1,62 @@
-# Pengu
+# Noah
 
 A minimal coding agent harness in Zig: one agent loop, two tools, and an
 interactive terminal mode plus headless text and JSON modes. No
 dependencies beyond the Zig standard library, no libc, no threads.
 
     zig build --release=small
-    ./zig-out/bin/pengu
+    ./zig-out/bin/noah
 
 Without arguments on a terminal it opens an interactive session. With
 `-p`, `--json`, or piped input or output, it answers one prompt and exits.
 
-    pengu -p "fix the failing test"          # answer on stdout
-    pengu --json "summarize src/" | jq .     # one JSON event per line
-    git diff | pengu -p "review this"        # piped stdin joins the prompt
-    pengu "start with this prompt"           # interactive, prompt runs first
+    noah -p "fix the failing test"          # answer on stdout
+    noah --json "summarize src/" | jq .     # one JSON event per line
+    git diff | noah -p "review this"        # piped stdin joins the prompt
+    noah "start with this prompt"           # interactive, prompt runs first
 
-A fresh session opens with one quiet line, `◆ Pengu  latency first`, in the
-theme's accent colour. At the
-interactive prompt, type `/help` to list commands. Both `/new` and
+At the interactive prompt, type `/help` to list commands. Both `/new` and
 `./new` start a fresh conversation with the same model and project
 instructions, clearing the screen and any active task list. `/todo` hides or
 shows the live task panel, even while a turn is running. Prompts are still
 available with Up, but the model no longer sees the previous turns.
 
 Christmas mode starts automatically in December. Snow falls across the welcome
-screen around a centered Pengu banner. Send a prompt and the banner shrinks
+screen around a centered Noah banner. Send a prompt and the banner shrinks
 to a single greeting in the transcript. To disable Christmas mode, choose **Off**
-in `/settings christmas` or run `pengu settings set christmas off`. **Auto**
+in `/settings christmas` or run `noah settings set christmas off`. **Auto**
 restores the December default; **On** enables it year-round. `/christmas`
 still toggles it just for the current session. When the saved setting is Auto,
-`PENGU_CHRISTMAS=1` or `0` can override the calendar for one launch.
+`NOAH_CHRISTMAS=1` or `0` can override the calendar for one launch.
 
 Snow piles up above the idle composer. Hover over the bank to pack nearby
 snow into a ball. Drag it along the bank to grow it, or flick it and let go
 to send it rolling. With
-`PENGU_MOUSE=0`, snow still falls but the bank is not interactive.
+`NOAH_MOUSE=0`, snow still falls but the bank is not interactive.
 
-**Upgrading from x2 or mcode.**
+`/pet` shows or hides a small pixel person who stands on the idle composer.
+He blinks, wanders about and waves when clicked. The choice is saved; `noah
+settings set pet on` does the same. He steps out while a turn runs, while a
+preview is pinned, and in panes too short to spare his seven rows.
 
-The command is now `pengu`, with a `pengu-vfs` helper. Update shell aliases and
-scripts, and rename any `X2_*` or `MCODE_*` environment variables to `PENGU_*`.
+**Upgrading from x2, mcode or pengu.**
+
+The command is now `noah`, with a `noah-vfs` helper. Update shell aliases and
+scripts, and rename any `X2_*`, `MCODE_*` or `PENGU_*` environment variables to
+`NOAH_*`.
 
 To keep your logins, settings, and sessions, exit the old harness. Back up its
-`x2` or `mcode` directories under `${XDG_CONFIG_HOME:-$HOME/.config}` and
-`${XDG_STATE_HOME:-$HOME/.local/state}`, then move them to `pengu` in those same
-locations. Do not replace an existing `pengu` directory. If you use a custom
-config directory, point `PENGU_CONFIG_DIR` at it instead. If you installed the
-browser extension, run `x2 browser uninstall` (or `mcode browser uninstall`)
-before moving the data, then run `pengu browser install` after upgrading.
+`x2`, `mcode` or `pengu` directories under `${XDG_CONFIG_HOME:-$HOME/.config}` and
+`${XDG_STATE_HOME:-$HOME/.local/state}`, then move them to `noah` in those same
+locations. Do not replace an existing `noah` directory. If you use a custom
+config directory, point `NOAH_CONFIG_DIR` at it instead. If you installed the
+browser extension, run `x2 browser uninstall` (or the `mcode` or `pengu` equivalent)
+before moving the data, then run `noah browser install` after upgrading.
 
 The transcript paints a background only behind the lines an edit or write
-adds (green) and removes (red); everything else sits on your terminal's. Your prompts keep a rail in the composer's frame colour
+adds (green) and removes (red), stronger behind the words that changed within
+a replaced line; everything else sits on your terminal's. When a narrow row
+would clip the change, both lines skip ahead to it. Your prompts keep a rail in the composer's frame colour
 down their left edge, which is what makes a turn findable once it has
 scrolled away, and everything else leans on its marker: a spinner while
 work runs, a check or a red rail when it ends, an `[mailbox]` tag for mail,
@@ -81,7 +87,7 @@ as one live line and settles in place with its outcome; successful output
 doesn't enter scrollback, and failures keep their diagnostic tail. A shell
 row says what the work was rather than repeating the shell that did it.
 Muse Code already sends the model's short label with each Bash result, so
-that row settles as `Inspect footer metrics`, while pengu's own scripts
+that row settles as `Inspect footer metrics`, while noah's own scripts
 and any call without a usable label become actions such as `read
 src/tui.zig:2002–2145 · search "metrics" in src · zig build test`. Section
 markers, output caps and chatter redirections don't reach the row, an
@@ -105,7 +111,7 @@ visible text. Release to copy it in terminals that allow OSC 52 clipboard
 writes. The highlight holds the view still until you click, scroll, press
 Esc or type. In Ghostty, use Shift-drag for native selection and Shift-wheel
 for older terminal scrollback.
-`PENGU_MOUSE=0` leaves the mouse alone, and cards stay folded.
+`NOAH_MOUSE=0` leaves the mouse alone, and cards stay folded.
 Subagents show their edits and writes but not their reads. This is only for
 you: the model gets the same results as before, headless tool lines use the
 same readable display, and `--json` still carries every full event, exact
@@ -157,7 +163,7 @@ Ctrl-V pastes an image from the clipboard, using `wl-paste` on Wayland or
 the model gets the picture along with it. The icon needs a Nerd Font, which
 Ghostty has built in. You can paste several, and Backspace
 removes one whole. PNG, JPEG, WebP and GIF up to 3.75 MB work, and the
-model has to accept images. Copies stay in `~/.local/state/pengu/images`
+model has to accept images. Copies stay in `~/.local/state/noah/images`
 (under `$XDG_STATE_HOME` if set) until you delete them. Your terminal's own
 paste shortcut still pastes text.
 
@@ -199,16 +205,16 @@ shell. The same demo also accepts `enclosure` and `knob`.
 - `/handoff [next task]` starts a fresh conversation and immediately
   continues the work. For example, `/handoff test the parser on empty files`
   asks for a summary focused on that task, then sends the task as your next
-  prompt. Without a task, pengu sends `continue`. The new conversation gets
+  prompt. Without a task, noah sends `continue`. The new conversation gets
   the summary and the last request (up to 8 KiB), not raw tool results or
   old turns. The files and working directory stay the same. This costs one
   summary request plus the normal work turn. The original stays in `/resume`;
-  if it cannot be saved or the summary fails, pengu does not switch.
+  if it cannot be saved or the summary fails, noah does not switch.
 - `/shake` trims older tool output locally, without a model request. It keeps
   the two newest batches intact. For older results of at least 4 KiB, it
   keeps the beginning and end, marking the gap. Prompts, replies and tool
   calls stay intact. This can invalidate the prompt cache. As with `/compact`,
-  pengu tries to save the full conversation for `/resume` first.
+  noah tries to save the full conversation for `/resume` first.
 - `/compact` has the model summarize the older part of the conversation to
   free context. Add what matters most after it, as in
   `/compact keep the API decisions`. The latest request stays word for word,
@@ -222,18 +228,52 @@ shell. The same demo also accepts `enclosure` and `knob`.
   not launch a new task. Without a known window, `/compact auto` trims if
   possible and otherwise uses a normal summary.
   Each summary costs one request and a prompt cache miss. A summary can
-  lose details, so pengu saves the full conversation first and lists it
+  lose details, so noah saves the full conversation first and lists it
   in `/resume`. If that save fails,
-  pengu says so, and an earlier one stays as it was. If the summary fails,
+  noah says so, and an earlier one stays as it was. If the summary fails,
   the conversation stays as it was.
 - `/goal TEXT` works toward a goal across as many turns as it takes. When
-  the model stops without saying the goal is done or blocked, pengu starts
+  the model stops without saying the goal is done or blocked, noah starts
   the next turn. Steer it as usual by typing. Esc or Ctrl-C pauses it right away;
   `/goal pause` waits for the current turn. `/goal resume` or `.` continues,
   `/goal` shows the goal, and `/goal clear` drops it. If the model is blocked
   on you, your next prompt continues the goal. It also pauses after a
   provider error, two turns without a tool call, or 50 turns. The model
-  normally judges completion itself. With `PENGU_GOAL_REVIEW=1`, a proposed
+  normally judges completion itself, but an unresolved failed `m.verify`
+  pauses a completion claim. Rerun the same label to resolve it.
+- `/goal --verify TEXT` also requires at least one fresh passing `m.verify`
+  from the parent after the last observed edit. `/eval` or `./eval` shows the
+  current checks or the last completed local checks until the next goal or
+  reset. Neither command requests another model turn. Up to 32 distinct labels
+  are tracked per goal; exceeding that pauses completion. Direct `true`, `:`,
+  `echo` and `printf` are not evidence. This checks execution, not whether
+  the command tests the right behavior. For a single explicit file objective
+  such as `/goal --verify Create result.txt`, Noah also checks the requested
+  transition and compares file contents at verification and completion. Run
+  `m.verify file test -s result.txt` from the project root, passing the path
+  as a separate argument. This uses the same simple relative regular file
+  limits as evidence mode below. Other raw shell edits can go undetected.
+  Use evidence mode below for per-requirement review instead.
+- `/goal --review TEXT` opts into a local second opinion on completion.
+  For example, `/goal --review Search returns relevant matches; empty queries show no results`.
+  Separate up to eight requirements with semicolons or newlines. Noah requires
+  a fresh `m.verify goalN` per requirement and settles direct file checks
+  locally as in evidence mode below. Missing, failed, stale and trivial checks
+  pause before model review. For other checks, one loopback Laya request asks
+  whether each command exercises the requested behavior and whether the report
+  accounts for it. Both scores must reach 0.7; this threshold is experimental.
+  `/eval` shows the first weak check or report gap; `/goal resume` continues.
+  The reviewer receives the criteria, shell-expanded commands and final report,
+  not stdout, source code or chat history. Keep secrets out of those fields.
+  A missing reviewer, timeout, oversized input or incomplete response pauses
+  the goal. A passing review is not independent execution of the tests.
+- `/verify [TEXT]` requests a single verification turn in this conversation.
+  Without text it checks the current goal or most recent task. It requests
+  non-destructive checks, not fixes, and shows observed `m.verify` results
+  separately from the model’s report. It does not resume or complete a paused
+  goal. This is an instruction to the model, not a read-only sandbox.
+- `NOAH_GOAL_REVIEW=1` selects report-only review instead of the default local
+  policy (an explicit `--verify` still requires a check). A proposed
   `GOAL: DONE` in `/goal` sends the original objective and final report to
   the configured decision model (which may be remote). It asks about missing
   work and coverage in one request. A disputed claim, unavailable model,
@@ -242,7 +282,7 @@ shell. The same demo also accepts `enclosure` and `knob`.
   This experimental check can miss omissions: it reads claims, not files or
   tool results. It does not review ordinary chat or `/autoresearch`.
   `/new` starts without a goal. `/reload` drops ordinary goals; Up recalls them.
-- `PENGU_GOAL_REVIEW=evidence` tracks an objective in interactive chat.
+- `NOAH_GOAL_REVIEW=evidence` tracks an objective in interactive chat.
   For direct English requests like `Please create alpha.txt and write beta.txt`,
   local rules extract up to eight criteria from a prompt of at most 4096 bytes.
   There is no classification request or automatic next turn. Follow-ups carry
@@ -260,7 +300,7 @@ shell. The same demo also accepts `enclosure` and `knob`.
   later observed edits (`m.edit`, `m.write`) or failed tool calls invalidate
   prior passes. Missing checks pause completion without a model call.
   For a direct file instruction such as `Update README.md` or `Delete old.txt`,
-  pengu compares the original file, its state at check exit, and its current
+  noah compares the original file, its state at check exit, and its current
   contents. Only simple relative regular files up to 16 MiB are supported;
   symlinks are not followed. A matching `test -s`, `test -f`, `test -e` or
   negated deletion check can be settled locally. Other checks use one batched
@@ -269,7 +309,7 @@ shell. The same demo also accepts `enclosure` and `knob`.
   final report. Keep secrets out of arguments. Requires a loopback HTTP Laya
   endpoint; unavailable or truncated reviews pause. Checks survive pause and
   context compaction. An unfinished evidence goal follows its conversation
-  through `/reload`, `/resume` and `pengu --continue`, even if the new shell
+  through `/reload`, `/resume` and `noah --continue`, even if the new shell
   lacks the flag. It reopens paused, with old passes marked stale. Run `/goal`
   to inspect it, `/goal resume` to recheck, or `/goal clear` to discard it.
   Goal metadata stores the objective, statuses and file baseline hashes, not expanded arguments;
@@ -288,10 +328,10 @@ shell. The same demo also accepts `enclosure` and `knob`.
   instructions to the model, not a sandbox, and every turn uses tokens.
 - `/wpm` shows the reply speed. Set it for this session with `/wpm 180`
   (30–600 words per minute), or use `/wpm 0` for instant output. Set
-  `PENGU_WPM` to change the startup default of 180. Interactive replies
+  `NOAH_WPM` to change the startup default of 180. Interactive replies
   pause at punctuation and catch up on long bursts. Tools and piped output
   do not wait for playback.
-- `/model` opens the model picker itself, for the model pengu starts on.
+- `/model` opens the model picker itself, for the model noah starts on.
   Every signed-in provider sits under its own heading, typing filters, and
   Tab reaches the model roles. The highlighted model's thinking levels sit
   under the list, and Shift-Tab cycles them. `/model roles` starts at that list, and
@@ -299,12 +339,13 @@ shell. The same demo also accepts `enclosure` and `knob`.
 - `/usage` shows what fills the current context, then recorded token use,
   including responses from the current session.
 - `/login` picks a provider to sign in to, and `/login claude` goes straight
-  to that provider's sign-in. Both use the same panel as `/settings`. If a saved
-  sign-in has expired or been revoked, pengu still opens and says so; sign
+  to that provider's sign-in. Type to search the list; Ctrl-L there signs in
+  again. Both use the same panel as `/settings`. If a saved
+  sign-in has expired or been revoked, noah still opens and says so; sign
   in with `/login` and the session connects right away. The highlighted
   provider's logo shows beside the list and its sign-in when the panel is
   wide enough.
-- `/settings` opens a panel over the composer, even while pengu is
+- `/settings` opens a panel over the composer, even while noah is
   working. It contains provider logins, the decision model, themes, and
   switches for token stats and notifications, and typing searches those settings. Models and
   roles live in `/model` instead. Choosing the default model there moves
@@ -314,14 +355,14 @@ shell. The same demo also accepts `enclosure` and `knob`.
   starts with `/new`.
 - `/resume` lists the other conversations saved from this directory, and
   Enter reopens one with its model and your prompts. Type to filter by title,
-  use ↑/↓ or Page Up/Down to choose, and Ctrl-U to clear the filter. `pengu --continue` (`-c`)
+  use ↑/↓ or Page Up/Down to choose, and Ctrl-U to clear the filter. `noah --continue` (`-c`)
   reopens the latest from the shell, skipping any that another terminal has
-  open. pengu saves after each turn, so closing the terminal midway loses
+  open. noah saves after each turn, so closing the terminal midway loses
   only the turn that was running. The transcript isn't redrawn. Evidence goals
   come back paused; ordinary goals and task panels do not. Sessions live in
-  `~/.local/state/pengu/sessions` (under `$XDG_STATE_HOME` if set), including
+  `~/.local/state/noah/sessions` (under `$XDG_STATE_HOME` if set), including
   whatever the model read. Ones untouched for 30 days are deleted. Turning
-  tracing off, with `PENGU_TRACE=0` or in settings, also stops saving. After an
+  tracing off, with `NOAH_TRACE=0` or in settings, also stops saving. After an
   update that changes the format, older ones aren't offered.
 - `/undo` puts files back as they were before the last turn that changed any,
   however it changed them: edits, `sed -i`, `rm`, or a subagent writing to
@@ -329,9 +370,9 @@ shell. The same demo also accepts `enclosure` and `knob`.
   what it will revert first; Enter goes ahead and Esc cancels. Typing it
   again goes back another turn. A file changed since that turn, by you or
   another program, is left alone and named, and each one is checked again
-  as it's taken out. Also left alone is anything new in a folder pengu
+  as it's taken out. Also left alone is anything new in a folder noah
   couldn't read before the turn, and any file older than the turn's first
-  tool call, unless it's one pengu had a copy of that is going back under its
+  tool call, unless it's one noah had a copy of that is going back under its
   old name. That can be one you saved meanwhile or an ignored one the turn
   moved, but also one it unpacked with its old date. `/undo` can't tell who
   changed a file after that first call or, with Muse Code, which runs its own
@@ -339,11 +380,11 @@ shell. The same demo also accepts `enclosure` and `knob`.
   only once its old name is back.
 
   Before a file is replaced or removed, it moves to a private backup in
-  `~/.local/state/pengu/undo-backup`, with the same path as in the
+  `~/.local/state/noah/undo-backup`, with the same path as in the
   repository; `/undo` says where. What couldn't be put back is there too.
-  `.pengu-undo.txt` in each backup lists the modes files had. Without a
-  backup, a file isn't touched. Backups are deleted after 30 days. If pengu
-  is killed right in between, a file can be left named `.pengu-undo-` and
+  `.noah-undo.txt` in each backup lists the modes files had. Without a
+  backup, a file isn't touched. Backups are deleted after 30 days. If noah
+  is killed right in between, a file can be left named `.noah-undo-` and
   some digits beside the original.
 
   If some files can't be put back, you can try once more before `/undo` moves
@@ -364,18 +405,18 @@ shell. The same demo also accepts `enclosure` and `knob`.
   left out, as are files over 10 MB that git doesn't have yet (100 MB for ones
   it does); `/undo` names a skipped file that changed. Contents, the
   executable bit and symlinks come back exactly, but other permissions, empty
-  folders and git's own state, such as commits, don't. pengu keeps its copies
-  in `~/.local/state/pengu/undo` (under `$XDG_STATE_HOME` if set), never in
+  folders and git's own state, such as commits, don't. noah keeps its copies
+  in `~/.local/state/noah/undo` (under `$XDG_STATE_HOME` if set), never in
   your `.git`, and deletes them when the session ends. If it was killed, the
   next session in a repository does. `/reload` starts over, so earlier turns
   can't be undone after it, and `/diff` begins from there.
-- `/reload` restarts into the pengu binary now on disk, in the same terminal
+- `/reload` restarts into the noah binary now on disk, in the same terminal
   and with the conversation, its model, and your prompt history intact. When
-  working on pengu itself, run `!zig build --release=small`, then `/reload`.
+  working on noah itself, run `!zig build --release=small`, then `/reload`.
   The system prompt, tools and `AGENTS.md` are read fresh, so the next
   request misses the provider's prompt cache once. If the new build doesn't
   start, the running session stays as it was. The task panel isn't carried.
-- `/exit` or `/quit` closes pengu. Esc or Ctrl-C stops the current turn;
+- `/exit` or `/quit` closes noah. Esc or Ctrl-C stops the current turn;
   double Ctrl-C also exits.
 
 Two shortcuts work without a slash:
@@ -384,7 +425,7 @@ Two shortcuts work without a slash:
   before any reply, it sends that prompt again.
 - `!command` runs in Bash without a model turn. Its output appears in the
   transcript and joins the conversation, so your next prompt can refer to
-  it. There's no timeout; Esc or Ctrl-C cancels it. Each command starts in pengu's
+  it. There's no timeout; Esc or Ctrl-C cancels it. Each command starts in noah's
   directory with no stdin, so `cd` doesn't persist and full-screen programs
   won't work.
 
@@ -397,15 +438,15 @@ passed on the command line or piped in are still sent to the model as written.
 
 ## Providers
 
-    pengu login                # pick from the list
-    pengu login claude         # browser sign-in, --manual to paste a code
-    pengu login copilot        # GitHub device code
-    pengu providers            # what's signed in, what's selected
-    pengu models groq          # ask the endpoint what it offers
-    pengu --provider chatgpt -m gpt-5.6-sol
+    noah login                # pick from the list
+    noah login claude         # browser sign-in, --manual to paste a code
+    noah login copilot        # GitHub device code
+    noah providers            # what's signed in, what's selected
+    noah models groq          # ask the endpoint what it offers
+    noah --provider chatgpt -m gpt-6.2-sol
 
-`pengu providers` lists all 38 providers, their sign-in methods and key
-environment variables. `pengu login` accepts a provider number or ID and
+`noah providers` lists all 38 providers, their sign-in methods and key
+environment variables. `noah login` accepts a provider number or ID and
 makes that provider the default, settings included.
 
 - **Account sign-in:** `claude`, `chatgpt`, `copilot`, `openrouter`.
@@ -415,27 +456,27 @@ makes that provider the default, settings included.
   `moonshot`, `zai`, `baseten`, `deepinfra`, `inception`, `minimax`,
   `nebius`, `novita`, `ollama-cloud`, `ovhcloud`, `sambanova`, `scaleway`,
   `siliconflow`, `venice`, `vercel`, `muse`, `stepfun`, `stepfun-plan`. Enter a key at the hidden prompt or
-  set the variable shown by `pengu providers`.
+  set the variable shown by `noah providers`.
 - **Local:** `ollama`, `lmstudio`, `llamacpp`. `/model` lists the
   models the server actually has. For a server that requires a bearer
-  token, use `pengu login <provider> --api-key-env VAR` or `--api-key -`.
+  token, use `noah login <provider> --api-key-env VAR` or `--api-key -`.
 
 `muse-code` uses a Muse Code subscription through the installed `muse`
 command, because Meta only honors the plan inside its own client. That
 client does the work with its own tools, prompt, permissions and session, so
-pengu's tools, `m.agent` and `--no-tools` don't apply, and a message sent
-mid-turn waits for the turn to end. `pengu login muse-code` uses the sign-in
+noah's tools, `m.agent` and `--no-tools` don't apply, and a message sent
+mid-turn waits for the turn to end. `noah login muse-code` uses the sign-in
 `muse` already has, or starts one.
 
 `antigravity` works the same way for a Google Antigravity plan, through the
 installed and unmodified `agy` command. A session keeps one `agy acp` process
 open and talks to it over the Agent Client Protocol. When agy wants to run or
-change something its own settings don't already allow, pengu shows the request
+change something its own settings don't already allow, noah shows the request
 with Deny selected, so Enter alone never approves. `-p`, `--json` and
 subagents use agy's headless mode instead, where agy refuses whatever would
 need approval; add rules under `permissions.allow` in agy's settings for
-those. `pengu login antigravity` uses the sign-in `agy` already has, or
-starts one, and `pengu models antigravity` lists each model once, since
+those. `noah login antigravity` uses the sign-in `agy` already has, or
+starts one, and `noah models antigravity` lists each model once, since
 `--thinking` picks the level. `/model` offers the same list with each
 model's levels, and moving between them keeps the conversation. `/usage`
 shows agy's own count of the context and what's left of the plan; Gemini
@@ -446,55 +487,55 @@ them that way.
 permit wrapping the unmodified harness in another interface over ACP, headless
 mode, and calling it as a subagent. They forbid using Antigravity credentials
 outside agy, bypassing agy, using it as a raw model behind another agent loop,
-and sharing an account. So agy runs its own loop, tools and prompt; pengu
+and sharing an account. So agy runs its own loop, tools and prompt; noah
 never reads its credentials, never passes `--dangerously-skip-permissions`,
 and doesn't offer `--no-tools` or `--serve` with it. For Gemini models with
-pengu's own tools, use `google` with an API key.
+noah's own tools, use `google` with an API key.
 
-`muse` reaches the same models with pengu's own tools, through Meta's
+`muse` reaches the same models with noah's own tools, through Meta's
 pay-as-you-go Model API and a key from dev.meta.ai.
 
 `stepfun` is StepFun's pay-as-you-go API and `stepfun-plan` its Step Plan
 subscription. They use the international site; an account from the China
 site needs its own endpoint, which the sign-in remembers:
 
-    pengu login stepfun --base-url https://api.stepfun.com/v1
-    pengu login stepfun-plan --base-url https://api.stepfun.com/step_plan/v1
+    noah login stepfun --base-url https://api.stepfun.com/v1
+    noah login stepfun-plan --base-url https://api.stepfun.com/step_plan/v1
 
 Every hosted provider has a default model. For example, after
-`pengu login nvidia`, run `pengu` to use `qwen/qwen4-35b-a3b`.
-`--model` overrides `PENGU_MODEL`, then the model in settings, then the
-model saved by `pengu login <provider> --model NAME`, then the provider
+`noah login nvidia`, run `noah` to use `qwen/qwen4-35b-a3b`.
+`--model` overrides `NOAH_MODEL`, then the model in settings, then the
+model saved by `noah login <provider> --model NAME`, then the provider
 default.
 
 Underneath there are three wire protocols — Anthropic Messages, OpenAI
 Responses and chat completions — so subscriptions run tools properly
 rather than through a compatibility shim. Credentials live in
-`~/.config/pengu/auth.json` at 0600, written atomically, and keys never
+`~/.config/noah/auth.json` at 0600, written atomically, and keys never
 travel in argv. A custom `--base-url` never receives a catalog
 credential, though `login <provider> --base-url` can point a saved key at
 your own gateway on purpose.
 
 ### Inference modes
 
-    pengu modes                       # what each provider offers
-    pengu --mode flex -p "..."        # one run; PENGU_MODE does the same
-    pengu settings set mode flex      # saved for the current provider
+    noah modes                       # what each provider offers
+    noah --mode flex -p "..."        # one run; NOAH_MODE does the same
+    noah settings set mode flex      # saved for the current provider
     /mode priority                    # this session, keeping the conversation
 
 `flex` and `spot` trade speed or availability for price or higher limits.
 `priority`, `fast` and `ultrafast` usually cost more. `standard` asks for
 ordinary capacity where a provider has a name for it, `auto` lets the
-provider choose, and `none`, the default, sends nothing. pengu translates
+provider choose, and `none`, the default, sends nothing. noah translates
 these to each provider's request: a `service_tier` value, Anthropic's
 `speed`, Vercel's gateway option, or a separate model ID on Fireworks,
 Together, Moonshot, Baseten, MiniMax, Nebius, Novita and Hugging Face.
 
 A mode the provider doesn't offer is an error before any request. Whether
-your model and plan include it is the provider's call, and pengu doesn't
+your model and plan include it is the provider's call, and noah doesn't
 keep a list of models; a refusal names the mode and any swapped model ID.
 Flex requests can queue for minutes, so give scripts with subagents a longer
-timeout. If the reply names a different tier, pengu says so
+timeout. If the reply names a different tier, noah says so
 once. Exhausted capacity is retried in the same mode and never moved to a
 dearer one. Subagents and `/reload` keep the mode; switching provider clears
 a saved one. A mode that changes the model ID starts a new prompt cache.
@@ -509,9 +550,9 @@ back, which matters while a completion menu is up, because then Shift-Tab
 still moves the choice. `/thinking` says what this model offers, and
 `/thinking xhigh` sets it by name.
 
-    pengu thinking                    # what each provider's default model takes
-    pengu --thinking xhigh -p "..."   # one run; PENGU_THINKING does the same
-    pengu settings set thinking high  # saved for the current model
+    noah thinking                    # what each provider's default model takes
+    noah --thinking xhigh -p "..."   # one run; NOAH_THINKING does the same
+    noah settings set thinking high  # saved for the current model
     m.agent --thinking low '...'      # one subagent, whatever its role says
 
 The levels follow the provider *and* the model, gaps and all. Claude 4.6
@@ -520,13 +561,13 @@ Mercury starts at `instant`, Novita only switches it on or off, and
 OVHcloud and LM Studio document no control at all. Where a catalog
 publishes a model's levels — Anthropic, ChatGPT, Copilot, DeepSeek,
 Mistral, OpenRouter, Hugging Face, Vercel and Venice do — the published
-set wins over pengu's table, in `/model` and in the session, so a model
+set wins over noah's table, in `/model` and in the session, so a model
 that gains a level overnight offers it that morning. A level a model
 doesn't have is an error before any request, and it lists the ones it does.
 
 `auto`, the default, sends nothing, and that isn't always a middle
 setting: Claude 4.6 and Mistral Small don't think at all without a field,
-while GLM, Kimi and MiniMax default to their top level. Underneath, pengu
+while GLM, Kimi and MiniMax default to their top level. Underneath, noah
 sends each provider its own form — adaptive thinking plus effort on
 Anthropic, `reasoning.effort` on Responses, a toggle on Novita, a token
 budget on SiliconFlow, Muse Code's own `--reasoning-effort`, agy's `--effort` — and it
@@ -545,27 +586,27 @@ A level chosen mid-turn waits for the next turn, because a tool loop's
 history is signed against the thinking that produced it. Subagents keep
 their parent's level unless a role or `--thinking` gives them their own,
 auto roles get theirs per run, and `/reload` carries it. Usage rows split
-by level, so `pengu usage` shows what `xhigh` actually costs you. ChatGPT's
+by level, so `noah usage` shows what `xhigh` actually costs you. ChatGPT's
 `ultra` isn't offered, since it's a delegation mode in OpenAI's own client
 rather than a depth; Muse Code's is real, so it's there.
 
 ### Rate limits
 
 A request refused with HTTP 408, 429, 498, 503 or 529 is sent again, up to five times.
-pengu waits as long as `Retry-After` asks, or backs off from one second,
+noah waits as long as `Retry-After` asks, or backs off from one second,
 doubling each time; a little jitter keeps parallel subagents from returning
 together. The composer footer counts down, headless runs say so on stderr, and
 Esc or Ctrl-C cancels the wait. It gives up at once when the total wait would pass two
 minutes or OpenAI reports an exhausted quota. A reply that has started
 streaming is never resent. A subagent's waits still count against its script's
-timeout. `PENGU_RETRIES` changes the limit, and `0` turns retries off.
+timeout. `NOAH_RETRIES` changes the limit, and `0` turns retries off.
 
 ### Output limits
 
 Providers differ in what they call the output cap and in what they do
 without one: Groq's default is 1024 tokens and Fireworks' is 2048, too short
 for a large script. `src/provider/limits.zig` has a row for each provider with the
-field name it takes and whether pengu sends a cap from the start:
+field name it takes and whether noah sends a cap from the start:
 
 - Claude models get their documented maximum. Other models on an Anthropic
   endpoint get 16384.
@@ -575,36 +616,36 @@ field name it takes and whether pengu sends a cap from the start:
   use up a rate limit without need.
 
 If a reply is cut off below 65536 tokens, later requests ask for 65536. If
-the endpoint refuses a cap pengu chose, pengu steps it down or drops it and
+the endpoint refuses a cap noah chose, noah steps it down or drops it and
 sends the request again. `--max-tokens N` turns all of this off and sends
 `N`. ChatGPT sign-ins accept no cap, so the flag only prints a warning there.
 
 ## Folder trust
 
-The first time you open an interactive session in a folder, pengu shows
+The first time you open an interactive session in a folder, noah shows
 its path in a trust dialog. Use ↑/↓ to select **Trust and remember**
 and press Enter to continue. **Exit** is selected by default, and Esc
-always closes pengu. Only approve folders you trust: project
+always closes noah. Only approve folders you trust: project
 instructions can influence the model, and commands run without a sandbox.
 
 Approval is saved in your user `settings.json` for that exact resolved
-path, not its subfolders. Run `pengu settings trust list` to see trusted
-folders. From a folder, run `pengu settings trust remove` to ask again
-next time, or `pengu settings trust add` to approve it in advance.
+path, not its subfolders. Run `noah settings trust list` to see trusted
+folders. From a folder, run `noah settings trust remove` to ask again
+next time, or `noah settings trust add` to approve it in advance.
 Non-interactive runs (including `-p`, `--json` and pipes) do not check
 folder trust. Only run them in folders you trust.
 
 Approving a folder says nothing about the ones above it. An `AGENTS.md`
 between the repository root and the folder you're in is used only if its own
-folder is trusted too. Otherwise pengu doesn't open it, and names it when it
+folder is trusted too. Otherwise noah doesn't open it, and names it when it
 starts. This holds for non-interactive runs and subagents as well. To use the
 repository's instructions from its subfolders, run
-`pengu settings trust add` at its root.
+`noah settings trust add` at its root.
 
 ## Settings
 
 At the chat prompt, `/model` opens straight on the picker for `default`,
-the model pengu starts on, and `/settings` covers everything else. The
+the model noah starts on, and `/settings` covers everything else. The
 picker lists every signed-in provider and any custom endpoint together,
 each under its own heading in All, so switching providers is picking a
 model rather than going back through login. `←→` moves between All and one
@@ -616,8 +657,8 @@ var put it somewhere else. You never have to know or enter a model ID.
 The list opens at once and fills in as each provider answers; you can
 filter and choose while the rest are loading.
 
-`/settings` has eight rows: provider login, decision model, theme, isolation,
-token stats, notifications, Christmas mode, and compaction. Typing searches those settings by name, by the words kept for
+`/settings` has nine rows: provider login, decision model, theme, isolation,
+token stats, notifications, Christmas mode, compaction, and skills. Typing searches those settings by name, by the words kept for
 them, and by what they currently say, so `decider`, `api key`, `token` and
 a theme's own name all land on the right row. Arrows and Tab move through
 the matches, Enter opens one, Esc clears a query before a second Esc
@@ -635,7 +676,11 @@ trims old tool output, `compact` summarizes with recent turns, and `handoff`
 uses a brief without recent turns. `off` disables background cleanup. With
 `shake` or `off`, the window can fill up. Manual commands still work.
 The choice applies at the next context check and persists across sessions.
-From a shell, use `pengu settings set compaction auto`.
+From a shell, use `noah settings set compaction auto`.
+
+**Skills** (`/settings skills`) chooses which [skills](#skills) the model hears
+about: `project` (default), `all` to add your personal ones, or `off`. A change
+applies from the next conversation.
 
 The Theme row (or `/settings theme`) lists Terminal, Catppuccin Mocha,
 Dracula, Tokyo Night, Nord, Rosé Pine, Gruvbox Dark, One Dark, Solarized
@@ -652,7 +697,7 @@ A theme is a palette rather than a coat of paint, so the composer, syntax,
 links, diffs, usage charts, and the rail beside your prompts all move
 together, while the transcript keeps your terminal's own background.
 That's why the two light schemes want a light terminal, and why provider
-logos and diagrams keep their own colours. `pengu settings set theme dracula`
+logos and diagrams keep their own colours. `noah settings set theme dracula`
 does the same from the shell, `terminal` hands the colours back, and headless
 text and JSON don't change by a byte.
 
@@ -678,20 +723,20 @@ context a third full. Open **Token stats** in `/settings` to toggle
 input, output, rate, file headers, the composer total, or the context
 meter independently. The master switch hides all of them without losing
 your choices. They're on by default and only appear in interactive chat.
-From the shell, use `pengu settings set stats off` for the master switch,
-or `pengu settings set stats-rate off` to hide just the rate.
+From the shell, use `noah settings set stats off` for the master switch,
+or `noah settings set stats-rate off` to hide just the rate.
 
-If you've switched to another window, pengu sends a desktop notification
+If you've switched to another window, noah sends a desktop notification
 when at least ten seconds of work ends, or as soon as a script asks you a
-question: `pengu: finished in 2m 10s`, with the project directory's name. A
+question: `noah: finished in 2m 10s`, with the project directory's name. A
 `/goal`, an `/autoresearch` or a run of queued prompts sends one, at its end,
 and work you stop yourself sends none. It goes through the terminal, so it
 works over SSH, and it needs a terminal that reports focus; without that
-pengu stays quiet. kitty, Ghostty, WezTerm, iTerm2, Warp, foot and urxvt get a
+noah stays quiet. kitty, Ghostty, WezTerm, iTerm2, Warp, foot and urxvt get a
 notification, and other terminals also get a bell. In tmux, `set -g
 focus-events on` is required, `set -g allow-passthrough on` lets the
 notification through, and otherwise you get tmux's bell. Enter on the
-Notifications row or `pengu settings set notify off` turns them off. They're on
+Notifications row or `noah settings set notify off` turns them off. They're on
 by default and exist only in the interactive session.
 
 While subagents run, each row shows how full its context is, such as
@@ -699,49 +744,49 @@ While subagents run, each row shows how full its context is, such as
 limit, the row shows tokens instead (`ctx 34k`). Chat endpoints report this
 only while tracing is on, and terminals under 54 columns leave it out.
 
-In the shell, `pengu settings` shows the effective defaults and where
+In the shell, `noah settings` shows the effective defaults and where
 each one came from:
 
-    pengu settings
-    pengu settings set provider groq
-    pengu settings set model openai/gpt-oss-120b
-    pengu settings get model
-    pengu settings unset model
-    pengu settings set trace off
+    noah settings
+    noah settings set provider groq
+    noah settings set model openai/gpt-oss-120b
+    noah settings get model
+    noah settings unset model
+    noah settings set trace off
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
 `anthropic`, or `responses`, for a custom endpoint), `mode`, `thinking`, `trace` (`on`
-or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `isolation`, `compaction`, `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
+or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `isolation`, `skills` (`project`, `all`, or `off`), `compaction`, `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and
 signing out clears a selection that named that provider. A saved
 endpoint still never receives a catalog credential; its key, when it
-needs one, comes from `PENGU_API_KEY`.
+needs one, comes from `NOAH_API_KEY`.
 
-Flags win over settings, and so do `PENGU_PROVIDER`, `PENGU_MODEL`,
-`PENGU_BASE_URL`, `PENGU_MODE`, `PENGU_THINKING` and `PENGU_TRACE`, each for a single run. Choosing a
+Flags win over settings, and so do `NOAH_PROVIDER`, `NOAH_MODEL`,
+`NOAH_BASE_URL`, `NOAH_MODE`, `NOAH_THINKING`, `NOAH_SKILLS` and `NOAH_TRACE`, each for a single run. Choosing a
 provider or endpoint for one run inherits nothing saved, model
 included, which is also why subagents keep their parent's exact
 provider and model unless a role says otherwise.
-`pengu models` without a provider and the marker in `pengu providers`
+`noah models` without a provider and the marker in `noah providers`
 follow the same selection as a normal run.
 
 ### Model roles
 
-`default` is what pengu starts on. Each other role names a model for one
+`default` is what noah starts on. Each other role names a model for one
 kind of delegated work, so a subagent can run on something cheaper or
-stronger than its parent. Four come with pengu, each
+stronger than its parent. Four come with noah, each
 with instructions and an automatically picked model: `task` for small edits,
 `designer` for user interfaces, `review` for finding bugs, and `scout` for
 finding things in the code. Saving a role under the same name replaces one,
 `role unset` turns it off, and `role reset` brings the original back.
 
-    pengu settings role set fast MODEL --description "simple lookups"
-    pengu settings role set review MODEL --provider claude --description "reviewing diffs" \
+    noah settings role set fast MODEL --description "simple lookups"
+    noah settings role set review MODEL --provider claude --description "reviewing diffs" \
         --prompt "Report only real bugs, with file and line."
-    pengu settings role                  # list them, default first
-    pengu settings role unset fast
+    noah settings role                  # list them, default first
+    noah settings role unset fast
 
 Default isn't stored beside those roles, and `role set default` says so.
 The `provider` or `base-url`, `model`, `mode` and `thinking` keys above are default,
@@ -759,30 +804,30 @@ signed-in provider's catalog together: `←→` switches provider, typing
 filters by words in any order, and the names of roles already using a
 model show beside it. Default has no `auto`, though. Auto picks delegated
 work and falls back to the parent when nothing suits, so it can't be the
-model pengu itself starts on. Choosing `auto` for another role on a
+model noah itself starts on. Choosing `auto` for another role on a
 provider's tab keeps the pick to that provider. A default change applies
 to the next start, while other changes apply to the next subagent; the
 model hears about new roles in the next conversation, or right away if
 this one hasn't started.
 
-Leave the model out and pengu picks one from what the role says it is:
+Leave the model out and noah picks one from what the role says it is:
 
-    pengu settings role set task --prompt "Small, well-specified edits. Be quick."
+    noah settings role set task --prompt "Small, well-specified edits. Be quick."
 
-pengu first judges whether the work is light or needs careful reasoning. A
+noah first judges whether the work is light or needs careful reasoning. A
 local Laya decides that from the role's description (or its prompt) when
 `laya-serve` is up, and a word list does when it isn't or Laya is unsure. Then it ranks every
 model your signed-in providers list by name: size words such as Haiku, Flash
 or Opus, parameter counts and version numbers. Light work gets a small model
 and the rest a large one, on your current provider when it has one that fits.
-No language model is asked, so picking costs no tokens. A name pengu doesn't
+No language model is asked, so picking costs no tokens. A name noah doesn't
 know counts as medium-sized.
 
 A ranking is kept for a day when Laya judged it and an hour when the word
 list did, or until the role or your providers change. Every launch then takes
 the best one whose plan is under 80% used. Only Claude and ChatGPT
 subscriptions report that; other providers always count as having room.
-`pengu watch` shows how it was picked. If no listed model suits, the subagent
+`noah watch` shows how it was picked. If no listed model suits, the subagent
 runs on its parent's model, and its row says so.
 `--provider` limits the choice to that provider.
 
@@ -805,16 +850,16 @@ To try a model once without saving a role, ask for it: the model runs
 compare providers on the same task. `--model` alone stays on the current
 provider, or the role's when combined with `--role`, which keeps the role's
 instructions. `m.agent --thinking LEVEL` sets one subagent's level over any of that, which is also how an auto role gets one, since a saved level needs a model of its own.
-New roles reach the prompt the next time pengu starts. With every other
+New roles reach the prompt the next time noah starts. With every other
 role turned off, the prompt doesn't mention them.
 
 ### Watching it happen
 
-    pengu watch            # opens a page in your browser; --no-open prints the address
+    noah watch            # opens a page in your browser; --no-open prints the address
 
 The page shows each subagent as it runs: how its role was judged, the ranked
 models and which was picked, then its commands and result. It also lists every
-`m.decide` answer with its probabilities. Leave it running and use pengu in
+`m.decide` answer with its probabilities. Leave it running and use noah in
 another terminal; it sees every session that shares its state directory,
 from the moment it starts. It listens on this machine only, at an address with a
 random token, and keeps everything in memory.
@@ -822,24 +867,24 @@ random token, and keeps everything in memory.
 ### Decision models
 
 Decision ("System One") models such as Laya and Jev answer a typed question
-with a pick and its probability instead of prose. By default (`auto`) pengu
+with a pick and its probability instead of prose. By default (`auto`) noah
 uses a local Laya whenever `laya-serve` answers on localhost:8000, to judge
 model roles and to give scripts `m.decide`, so the model can sort or branch
 without spending a turn on it. Without one, roles fall back to the word list
 and `m.decide` isn't offered. You can also name one, or use `off`:
 
-    pengu settings set decider laya                          # Laya, even if it isn't up yet
-    pengu settings set decider typesafe                      # TYPESAFE_API_KEY
-    pengu settings set decider openrouter/typesafe/jev-1.16  # your OpenRouter sign-in
-    pengu settings set decider http://host:9000/v1#MODEL     # any /v1/systemone server
+    noah settings set decider laya                          # Laya, even if it isn't up yet
+    noah settings set decider typesafe                      # TYPESAFE_API_KEY
+    noah settings set decider openrouter/typesafe/jev-1.16  # your OpenRouter sign-in
+    noah settings set decider http://host:9000/v1#MODEL     # any /v1/systemone server
 
     kind=$(m.decide --min 0.8 'What failed?' build='compile error' test='failing test' <<<"$out")
 
 Without options it answers yes or no; `--score` rates against ordered levels.
 It fails when the answer isn't one of the options or is less sure than
 `--min`. `LAYA_API_BASE` and `LAYA_API_KEY` move or unlock the Laya server,
-and `PENGU_DECIDER_API_KEY` is the key for a URL. The text you ask about goes
-to that service. Laya reads about 512 tokens and pengu says when it cut the
+and `NOAH_DECIDER_API_KEY` is the key for a URL. The text you ask about goes
+to that service. Laya reads about 512 tokens and noah says when it cut the
 rest. For roles it only judges the kind of work: Laya judges text well but
 doesn't know one model name from another.
 
@@ -941,7 +986,7 @@ redirections and stateful commands stay with Bash from the start.
 Unsupported forms, including streams and complex regexes, go to the system
 command. Workers can request fallback only before writing output. Existing
 functions and custom executables on `PATH` take precedence. Use `command ls`
-for an individual bypass or start pengu with `PENGU_FAST_SHELL=0` to disable
+for an individual bypass or start noah with `NOAH_FAST_SHELL=0` to disable
 command wrappers. Other commands still run normally in Bash.
 
 To check parity and rerun the local A/B experiment without a model:
@@ -963,7 +1008,7 @@ For optional alternative shells, see [the comparison protocol](bench/README.md#s
 
 The fast_shell benchmark compares the full helper setup with stock Bash/GNU commands
 against the optimized setup in C.UTF-8. It checks stdout, stderr and status
-before alternating timed batches. Pass `--baseline /path/to/previous/pengu`
+before alternating timed batches. Pass `--baseline /path/to/previous/noah`
 to compare two builds that support `shell-prelude`; both must still match
 stock commands. Use one call per shell for startup costs
 and the default batch for repeated commands. Times include Bash startup,
@@ -999,7 +1044,7 @@ doesn't leave its work running.
 
 Choose **Isolation** in `/settings` (or open `/settings isolation`) to set the
 workspace for new subagents, including async jobs. This does not move the
-main session. From the terminal, use `pengu settings set isolation worktree`.
+main session. From the terminal, use `noah settings set isolation worktree`.
 The choices are `auto` (default), `worktree`, `vfs`, `snapshot`, and `shared`.
 An explicit `m.agent` workspace flag overrides this choice for one launch.
 `shared` writes directly into your files. In `auto`, non-Git directories are
@@ -1043,7 +1088,7 @@ edits; this default mode is not a frozen snapshot.
   remains the default outside Git.
 
 Empty agent layers are removed. After writes, even on failure, the result
-includes a workspace ID and its `/tmp/pengu-vfs.*` path. The registry reads
+includes a workspace ID and its `/tmp/noah-vfs.*` path. The registry reads
 metadata from each layer, so IDs survive session restarts, not `/tmp` cleanup.
 
     m.vfs list                 # this OS user’s layers across projects
@@ -1056,9 +1101,9 @@ metadata from each layer, so IDs survive session restarts, not `/tmp` cleanup.
     m.vfs ID cat src/main.zig  # shorthand for run; full layer paths also work
     m.vfs destroy ID           # permanently discard all private changes
 
-The separate `pengu-vfs` binary installed by `zig build` manages these same
-layers from a terminal. Replace `m.vfs` with `pengu-vfs` in the commands above;
-for example, `pengu-vfs diff ID` works without starting a chat.
+The separate `noah-vfs` binary installed by `zig build` manages these same
+layers from a terminal. Replace `m.vfs` with `noah-vfs` in the commands above;
+for example, `noah-vfs diff ID` works without starting a chat.
 
 `merge` uses Python 3 and Git for a three-way merge from a snapshot into
 its original parent. Review `diff` first. Select exact root-relative paths
@@ -1115,7 +1160,7 @@ calls are ignored so they cannot overwrite the parent list.
 
 Planning isn't a mode you enter, so there's no `/plan`. The model puts
 `m.plan` at the top of a script when it judges the work complex, risky or
-ambiguous enough to need an approach first, and pengu suggests one in the
+ambiguous enough to need an approach first, and noah suggests one in the
 cases it can see locally: a prompt that looks multi-part or risky, or says
 outright that you want a plan before execution, plus two failing scripts in
 a turn that had no plan. The suggestion rides the prompt or a tool result
@@ -1124,7 +1169,7 @@ list can't know the change is really one file. Questions, reviews, routine
 fixes and asking for a plan alone don't get one.
 
 If the model needs facts, its first script is read-only exploration. The
-plan then tops the first script that changes anything, and pengu reads it
+plan then tops the first script that changes anything, and noah reads it
 out of that script before the script runs: a sound plan appears in the
 transcript and its steps become the task list, while one missing an
 approach, real steps or a way to check the result runs nothing that
@@ -1180,13 +1225,13 @@ The composer numbers up to 16 questions and shows one at a time. Esc skips
 just that question. After the last prompt the script receives one ordered
 JSON array of `{question, answer}` objects, with `null` for skipped answers.
 
-`m.inbox` lets the pengu agents you're running, in any directory, leave each
+`m.inbox` lets the noah agents you're running, in any directory, leave each
 other messages. An agent is named after its first prompt, such as
 `fix-auth-refresh`, and the model can pick a better name of two or three words
 and a line about what it's doing. You can use it from a shell too:
 
-    pengu inbox                                  # who's running, and on what
-    pengu inbox send fix-auth-refresh "rebase before you build"
+    noah inbox                                  # who's running, and on what
+    noah inbox send fix-auth-refresh "rebase before you build"
 
 A busy agent reads its messages with its next request after a tool call, so
 they cost no extra turn. An idle session starts a turn for them and keeps your
@@ -1198,10 +1243,10 @@ transcript shows one row a message, `[mailbox] LEXER_SPLIT > Token.kind is
 now Token.tag …`, so agents are asked to lead with the point; the model
 still gets the whole text.
 
-Each agent listens on a private Unix socket in `$XDG_RUNTIME_DIR/pengu/agents`,
-or in pengu's state directory without one; there's no background service. Unread messages are
+Each agent listens on a private Unix socket in `$XDG_RUNTIME_DIR/noah/agents`,
+or in noah's state directory without one; there's no background service. Unread messages are
 lost when an agent exits or reloads. Muse Code runs its own tools, so its
-agents get the same inbox as a shell command, `"$PENGU_EXE" inbox …`, with
+agents get the same inbox as a shell command, `"$NOAH_EXE" inbox …`, with
 their identity in the environment. They can't be handed anything mid-turn,
 which means their mail arrives once the turn ends, in a session or headless.
 Agents using `--no-tools`, `--serve` or `--system-file` don't have an inbox.
@@ -1212,7 +1257,7 @@ provider (`PERPLEXITY_API_KEY`, `ANTHROPIC_SEARCH_API_KEY` or stored
 `EXA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`, `SEARXNG_ENDPOINT`, or a
 credential-free DuckDuckGo HTML fallback). Pass `--provider P` (including
 keyless `exa` MCP when explicitly requested), `--limit N` (1–20), and
-`--recency day|week|month|year` before the query; `PENGU_WEB_SEARCH_PROVIDER`
+`--recency day|week|month|year` before the query; `NOAH_WEB_SEARCH_PROVIDER`
 sets a default provider. Google-style directives (`site:`, `-site:`, `inurl:`,
 `intitle:`, `filetype:`, `after:`, `before:`) are mapped natively where
 supported and leniently post-filtered otherwise, relaxing any constraint that
@@ -1220,12 +1265,12 @@ would empty the results.
 
 Every `AGENTS.md` from the repository root down to the working directory is
 read at startup, if its folder is [trusted](#folder-trust) or is the working
-directory, and placed in the same system context as pengu's own prompt,
+directory, and placed in the same system context as noah's own prompt,
 in every protocol. Several are labelled with their paths, outermost first,
 and the model is told that the deeper file wins where they conflict. Outside
-a repository only the working directory counts. pengu doesn't look in
+a repository only the working directory counts. noah doesn't look in
 subfolders. Each file must be under 256 KB, and together they share 256 KB: the
-nearest files go first, and pengu names any it left out when it starts. One
+nearest files go first, and noah names any it left out when it starts. One
 it can't read is an error in the working directory and is left out and named
 further up. Switching models, signing in and `/resume` read them again; if
 the working directory's can't be read then, the session keeps the version it
@@ -1239,11 +1284,11 @@ a sandbox.
 
 ## Usage
 
-    /usage                 # inside pengu
-    pengu usage            # in the shell
-    pengu usage --json
+    /usage                 # inside noah
+    noah usage            # in the shell
+    noah usage --json
 
-pengu records the token counts a provider reports for each completed model
+noah records the token counts a provider reports for each completed model
 response, including plain answers, tool turns and subagents. The report
 groups the last 24 hours, the last seven days and all recorded history, then
 breaks all of it down by provider, model and inference mode, with a separate
@@ -1257,7 +1302,7 @@ This is local history, not a provider's remaining quota or bill. It can't
 backfill work from before recording existed, failed or interrupted responses
 don't get invented counts, and a provider that reports nothing still shows
 up as an unreported request. Records live in private JSONL files under the
-state directory described below, in `pengu/usage/` rather than with tool
+state directory described below, in `noah/usage/` rather than with tool
 traces, and carry only the time, provider, model, mode, any different tier served,
 and token counts.
 Inside a session, `/usage` starts with the context window as one block of
@@ -1275,11 +1320,11 @@ waiting at most 1.5 seconds. `/usage`
 graphs`/usage`
 graphs fourteen rolling 24-hour periods and scales each model against
 the largest, split into uncached input, cache reads and output; the shell form keeps the wider table.
-`PENGU_TRACE=0`, or `trace` set to `off` in settings, turns usage
+`NOAH_TRACE=0`, or `trace` set to `off` in settings, turns usage
 recording off along with tool traces, and headless chat requests then
 don't ask the provider to include usage either. An interactive session
 still asks while token stats are on. Some strict chat endpoints reject
-that optional request field; when one returns 400 or 422, pengu retries
+that optional request field; when one returns 400 or 422, noah retries
 the request once without it and remembers the rejection for that process
 and its subagents if the retry works.
 
@@ -1317,21 +1362,21 @@ remove retained layers with `m.vfs destroy ID` when no longer needed.
 `m.inbox send-owner PATH TEXT` routes only to a unique matching editor, never
 to self or across working directories or VFS IDs. This is best-effort history,
 not a lock. Native edits and applied merges publish up to eight recent entries
-when tracing is enabled. Both commands also work as `pengu inbox ...`.
+when tracing is enabled. Both commands also work as `noah inbox ...`.
 
 ### Prompt cache routing
 
-    PENGU_PROMPT_CACHE_KEY=1 pengu --provider chatgpt
-    pengu trace analyze --last 5
+    NOAH_PROMPT_CACHE_KEY=1 noah --provider chatgpt
+    noah trace analyze --last 5
 
-Off by default. When enabled, pengu adds a random `prompt_cache_key` to
+Off by default. When enabled, noah adds a random `prompt_cache_key` to
 requests to the official ChatGPT Codex OAuth endpoint and the official OpenAI
 Chat Completions and Responses API endpoints only. Custom endpoints do not
 receive it. It stays stable across turns and compatible model switches at the
 same endpoint. New conversations, provider changes and restored sessions
 get fresh keys. The key is not saved in conversation history or request logs.
 
-If HTTP 400 or 422 names the field, pengu retries without it. After a
+If HTTP 400 or 422 names the field, noah retries without it. After a
 successful fallback, it warns once and omits the key for that connection
 configuration. This can cost one extra HTTP attempt on an unsupported endpoint.
 Routing does not guarantee cache hits or change provider retention settings.
@@ -1354,8 +1399,8 @@ same name can appear. Comments and strings are not matches. Pass at most 32
 files of up to 1 MiB each. Results are capped per category. No matches, a
 parse error or a skipped file gives a nonzero exit status.
 
-    pengu trace analyze --last 5
-    pengu trace analyze --last 20 --json
+    noah trace analyze --last 5
+    noah trace analyze --last 20 --json
 
 This offline report groups requests and tools by task (legacy files by run).
 It reads local history across projects, newest activity first; the default is
@@ -1373,9 +1418,9 @@ a diagnostic threshold, not a provider caching rule.
 
 A new user or idle inbox turn gets its own task ID. Goal continuations in
 one process reuse the goal ID. Synchronous and background children inherit
-`PENGU_TASK_ID` and keep their own span IDs. Task identity is trace-backed;
-turn numbers are process-local. `PENGU_TRACE=0` disables this recording.
-For tool-enabled pengu prompts the startup hints include PATH availability
+`NOAH_TASK_ID` and keep their own span IDs. Task identity is trace-backed;
+turn numbers are process-local. `NOAH_TRACE=0` disables this recording.
+For tool-enabled noah prompts the startup hints include PATH availability
 of git/rg and selected project names, not a recursive index or file bodies.
 
 Inside execute, `m.verify unit zig build test` runs the given command and
@@ -1399,23 +1444,23 @@ nothing merges automatically.
 ## Tool traces
 
 In v1, tool tracing is on by default while the format settles. That matters:
-scripts and their output can contain secrets, and pengu keeps them in a local
-record for later inspection or export. Set `PENGU_TRACE=0` for one run,
-or run `pengu settings set trace off` for every run, to turn traces and
+scripts and their output can contain secrets, and noah keeps them in a local
+record for later inspection or export. Set `NOAH_TRACE=0` for one run,
+or run `noah settings set trace off` for every run, to turn traces and
 usage recording off:
 
-    PENGU_TRACE=0 pengu -p "fix the failing test"
+    NOAH_TRACE=0 noah -p "fix the failing test"
 
 Each agent process that completes a tool call gets its own private
-(`0600`) JSONL file under `$XDG_STATE_HOME/pengu/traces/`, or under
-`~/.local/state/pengu/traces/` when `XDG_STATE_HOME` isn't an absolute
+(`0600`) JSONL file under `$XDG_STATE_HOME/noah/traces/`, or under
+`~/.local/state/noah/traces/` when `XDG_STATE_HOME` isn't an absolute
 path. One versioned object covers each model-visible `execute` or `search`
 call, including failed, malformed and interrupted calls. It carries the
 call's ID, run and parent IDs, depth, provider and model, start time and
 elapsed milliseconds, tool name, arguments, `ok`, and the output returned
 to the model — including the existing 50KB output bound and replacement of
 invalid UTF-8. The native functions inside a script don't get separate
-records; the script and what it returned are the record. pengu doesn't add
+records; the script and what it returned are the record. noah doesn't add
 prompts, reasoning or credentials, although a script or its output may
 contain sensitive text of its own — a spawning script, for instance,
 contains its subagent's task.
@@ -1433,11 +1478,11 @@ credentials.
 Subagents write separate files, so parallel work can't interleave lines.
 Their records share the root `run_id` and name the spawning call in
 `parent_id`. A future exporter can read the versioned JSONL directly;
-nothing is uploaded, and files stay until you delete them. If pengu can't
+nothing is uploaded, and files stay until you delete them. If noah can't
 write a trace, it warns once on stderr and continues the run.
 
-    jq -s 'sort_by(.started_ms)[] | {started_ms, depth, name, ok, elapsed_ms, output}' "${XDG_STATE_HOME:-$HOME/.local/state}/pengu/traces/"*.jsonl
-    rm -r "${XDG_STATE_HOME:-$HOME/.local/state}/pengu/traces"
+    jq -s 'sort_by(.started_ms)[] | {started_ms, depth, name, ok, elapsed_ms, output}' "${XDG_STATE_HOME:-$HOME/.local/state}/noah/traces/"*.jsonl
+    rm -r "${XDG_STATE_HOME:-$HOME/.local/state}/noah/traces"
 
 ## How it stays small
 
@@ -1445,13 +1490,13 @@ The request body grows in a single buffer until `/new` rewinds it. The system
 prompt, tool schemas and every message are serialized into it once, and
 sending a turn appends the closing brackets and hands the buffer to the
 TLS writer — nothing is copied or re-serialized per turn, and the
-byte-stable prefix is what providers cache. pengu itself stays one blocking
+byte-stable prefix is what providers cache. noah itself stays one blocking
 thread — parallel jobs are the script's child processes — tool output
 keeps only its last 50KB however long the command
 runs, and a scratch arena holding one reply and its tool results is reset
 each round trip.
 
-`/undo` needs to know the files before and after each turn. A child of pengu
+`/undo` needs to know the files before and after each turn. A child of noah
 takes those snapshots with a private git index that starts as a copy of
 yours, so on 10,000 files the first takes about 65 ms and later ones 12 to
 20 ms. They run beside the prompt and the model's request. A turn's first
@@ -1466,7 +1511,7 @@ Esc or Ctrl-C during a turn shuts down the live socket and kills the running
 command's process group from the signal handler, because the standard
 library retries reads that a signal interrupted. The history is then
 left in a state the next prompt can follow: partial replies are marked
-interrupted, and calls that never ran still get results. If pengu itself
+interrupted, and calls that never ran still get results. If noah itself
 crashes, it puts the terminal back before the usual panic message or core
 dump.
 
@@ -1475,30 +1520,30 @@ dump.
 On this machine, `--release=small`, after a live Groq turn that used a
 tool:
 
-| | pengu | pi | jcode (published) |
+| | noah | pi | jcode (published) |
 |:--|--:|--:|--:|
 | Binary | 767,008 B static | 165 MB package | — |
 | `--help` startup, median | 0.7 ms | 361 ms | — |
 | 1 session, PSS | 1.04 MiB | 113 MiB idle | 56.09 MiB |
 | Each additional session | 0.48 MiB | — | 0.67 MiB |
 
-Five concurrent pengu sessions totaled 2.94 MiB PSS. The comparison isn't
+Five concurrent noah sessions totaled 2.94 MiB PSS. The comparison isn't
 like-for-like: jcode's numbers come from its December 2026 five-turn
-scripted benchmark, and both jcode and pi do far more than pengu does
-yet. pengu needs no shared background server to get there, though — each
+scripted benchmark, and both jcode and pi do far more than noah does
+yet. noah needs no shared background server to get there, though — each
 session is an independent process, and the executable's pages are shared
 by the kernel.
 
 ## The TUI library
 
 The terminal code is a standalone Zig library, exported as `tui` from
-`build.zig`, and pengu's prompt and live output use it throughout. To use it
+`build.zig`, and noah's prompt and live output use it throughout. To use it
 from another project, add this repository as a dependency in
 `build.zig.zon`, then wire the module up in `build.zig`:
 
 ```zig
-const pengu = b.dependency("pengu", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("tui", pengu.module("tui"));
+const noah = b.dependency("noah", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("tui", noah.module("tui"));
 ```
 
 `Session` owns raw modes and reads keyboard, mouse, paste, focus and resize
@@ -1554,7 +1599,7 @@ source stays readable as code. `Svg` is
 also usable directly for static diagrams with paths, shapes, transforms,
 strokes, transparency, and labels, gradients, style sheets, clips, masks,
 patterns, and markers, though it doesn't draw embedded images or animation. `Editor` is the
-multiline inline prompt pengu uses, with history and completion. There's a
+multiline inline prompt noah uses, with history and completion. There's a
 worked session example at the top of `src/tui.zig`.
 
 Everything runs on Linux with the Zig standard library alone: no libc, no
@@ -1562,10 +1607,10 @@ threads, no allocation per frame once the largest frame has been drawn.
 
 ## Plugins
 
-A plugin is a directory in `~/.config/pengu/plugins` (or `plugins` under
-`$PENGU_CONFIG_DIR` or `$XDG_CONFIG_HOME/pengu`) with a `plugin.json`:
+A plugin is a directory in `~/.config/noah/plugins` (or `plugins` under
+`$NOAH_CONFIG_DIR` or `$XDG_CONFIG_HOME/noah`) with a `plugin.json`:
 
-    ~/.config/pengu/plugins/deploy/
+    ~/.config/noah/plugins/deploy/
       plugin.json
       deploy.sh            # executable, in any language
 
@@ -1598,13 +1643,46 @@ Every field at the top is optional.
 - **Instructions** join the system prompt.
 
 Tool signatures and instructions are sent with every request, so keep them
-short; in return the model needs no extra turn to discover them. `pengu plugins`
-lists what loaded. A plugin with a mistake, or with a name that's built in or
-already taken, is skipped whole and pengu says why. `/reload` picks up changes.
+short; in return the model needs no extra turn to discover them. Run
+`noah extensions` (alias: `noah plugins`) or `./extensions` from the checkout
+to list plugins. In a `noah` chat, use `/extensions` or `./extensions` to see the
+current session’s plugins, tools, commands and loading errors without a model
+request. A plugin with a mistake, or with a name that's built in or
+already taken, is skipped whole and noah says why. `/reload` picks up changes.
 
-Plugins run as you, without a sandbox, so install only ones you trust. pengu
+Plugins run as you, without a sandbox, so install only ones you trust. noah
 never loads them from the project directory, so opening a repository can't
 install one. `--no-tools`, `--serve` and `--system-file` leave them out.
+
+## Skills
+
+A skill is a folder with a `SKILL.md` that starts with a short description of
+when to use it:
+
+    .agents/skills/add-migration/SKILL.md
+
+    ---
+    name: add-migration
+    description: Use when changing the database schema.
+    ---
+    1. Create `migrations/NNNN_name.sql` ...
+
+noah lists each folder name and description in the system prompt, and the model
+reads the file with `m.read` when the work fits. By default it lists the
+project's skills, from the current directory up to the repository root. As with
+`AGENTS.md`, folders above the current one count only if you've trusted them,
+and the nearest skill wins when two share a name.
+
+`noah settings set skills all` adds your personal skills from
+`~/.agents/skills`, or from `NOAH_SKILLS_DIR`. They're off by default because
+the list goes out with every request, whether or not a skill applies: 38 of
+them added about 4,000 input tokens each time. Descriptions are cut at 300
+bytes, and past 12 KiB the rest are listed by name only.
+`noah settings set skills off` lists none.
+
+Skills marked `disable-model-invocation: true` aren't listed. noah says which
+ones it left out because their `SKILL.md` can't be read or has no description.
+Muse Code and Antigravity use their own prompts, so this list doesn't reach them.
 
 ## Not here yet
 
@@ -1614,16 +1692,16 @@ prompts, and anything but Linux.
 
 ## Language servers
 
-    pengu lsp                       # which servers are installed
-    pengu lsp install               # add the missing ones
-    pengu lsp install zig go        # or only these
+    noah lsp                       # which servers are installed
+    noah lsp install               # add the missing ones
+    noah lsp install zig go        # or only these
 
 To rename a symbol and its references, run the following from the project
 root with the relevant language server installed:
 
 ```bash
-pengu lsp rename src/config.zig 42 7 newName
-pengu lsp rename --apply src/config.zig 42 7 newName
+noah lsp rename src/config.zig 42 7 newName
+noah lsp rename --apply src/config.zig 42 7 newName
 ```
 
 The first command previews the edits; the second requests them again and
@@ -1635,48 +1713,84 @@ operations are rejected. An apply is not a multi-file transaction.
 
 In a session, the lines an `m.edit` or `m.write` adds take their colours from a
 language server, which can tell a parameter from a local or a type from a value.
-pengu uses `zls`, `rust-analyzer`, `gopls`, `typescript-language-server`,
+noah uses `zls`, `rust-analyzer`, `gopls`, `typescript-language-server`,
 `basedpyright` and `clangd`, from your `PATH` first and then from its own state
 directory. A server starts when a script first touches a file it understands and
 stops with the session. Automatic highlighting only runs in interactive
 sessions, not in `-p`, `--json`, `--serve` or subagents. Starting may hold
 a card up for 0.4s and an answer for 0.25s; after a miss, cards stop
 waiting for 3s. Without an answer, and for removed lines, the built-in
-highlighter's colours stand. `PENGU_LSP=0` turns automatic highlighting off.
+highlighter's colours stand. `NOAH_LSP=0` turns automatic highlighting off.
 
-Nothing is installed until you run `pengu lsp install`. It uses the toolchain
+Nothing is installed until you run `noah lsp install`. It uses the toolchain
 each server belongs to: `zig`, `rustup`, `go`, `npm` and `uv`, skipping any you
-don't have. `rust-analyzer` goes into your Rust toolchain, the rest into pengu's
+don't have. `rust-analyzer` goes into your Rust toolchain, the rest into noah's
 state directory. The `zls` build is the one made for your Zig version.
+
+## Inside Paseo and other clients
+
+`noah acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
+on stdin and stdout, so another program can be the interface. For
+[Paseo](https://paseo.sh), add this to `~/.paseo/config.json` and run
+`paseo reload`:
+
+    "agents": { "providers": { "noah": {
+      "extends": "acp",
+      "label": "noah",
+      "command": ["/home/you/.local/bin/noah", "acp"]
+    } } }
+
+The client gets streamed answers and thinking, each script with its output,
+the task list, edits as diffs, a row for each subagent, context use,
+cancelling, image attachments, model and thinking pickers, and saved sessions
+that resume in a new process. Sign in with `noah login` first. A key that's
+only in your shell's environment has to reach the client's own process too.
+
+Slash commands appear in the client's menu, with those from plugins:
+`/goal`, `/autoresearch`, `/verify`, `/eval`, `/diff`, `/undo` (asks first),
+`/compact`, `/shake`, `/handoff`, `/new`, `/usage`, `/model`, `/thinking`,
+`/mode`, `/todo`, `/extensions` and `/help`. `!command` and `.` work too. A
+goal's turns all belong to the prompt that started it, so cancelling pauses
+it. `/handoff`, `/new` and compacting leave the full conversation saved for
+`/resume` in the terminal. Commands about the terminal or sign-in say where
+to go instead, and none of them cost a model turn by accident.
+
+`m.ask` shows up as a choice to tap, and waiting for the answer doesn't
+count toward the script's timeout. There's nowhere to type one, so open
+questions belong in the final answer.
+
+As everywhere in noah, commands run without asking. The client's MCP servers
+aren't used. An
+`AGENTS.md` still needs its folder trusted.
 
 ## Browser and terminal
 
-    pengu browser install      # once; asks for your password
-    pengu browser uninstall
-    pengu terminal [name]      # join a terminal pengu is using
+    noah browser install      # once; asks for your password
+    noah browser uninstall
+    noah terminal [name]      # join a terminal noah is using
 
 `m.browser` drives your own Chrome, Chromium or Brave. Installing needs no
-developer mode or web store: the browser packs pengu's extension with a key
+developer mode or web store: the browser packs noah's extension with a key
 made on your machine, and the password prompt covers one file in the
 browser's system extension folder, which registers it for every user here.
-Restart the browser afterwards. Run install again after updating pengu; it
+Restart the browser afterwards. Run install again after updating noah; it
 asks for the password only when the extension changed.
 
-pengu can drive only tabs it opens, in a window of its own, and tabs you share
+noah can drive only tabs it opens, in a window of its own, and tabs you share
 by clicking its toolbar button. Click again, or press Cancel in the browser's
 debugging bar, to take one back. Both kinds use your logins. The model is told
 to ask before it buys, sends, publishes or deletes, but nothing enforces that.
 Password values are left out of what it reads, though `eval` can still reach
-them. The extension talks to pengu through a private Unix socket, so no port is
+them. The extension talks to noah through a private Unix socket, so no port is
 open. Visible embedded frames are read and driven like the page around them, even
 from other sites; their controls get numbers such as `1.2`. `eval` runs only in
 the page itself. Firefox, Flatpak browsers and custom `--user-data-dir` profiles
 aren't supported.
 
 `m.term` keeps terminals running between scripts, for servers, REPLs and
-full-screen programs. They live on pengu's own tmux server, apart from your
-tmux sessions, and stay up until stopped, even after pengu exits. It needs
-`tmux`. In `pengu terminal`, you and the model share one screen and keyboard,
+full-screen programs. They live on noah's own tmux server, apart from your
+tmux sessions, and stay up until stopped, even after noah exits. It needs
+`tmux`. In `noah terminal`, you and the model share one screen and keyboard,
 so don't type secrets there; Ctrl-B D leaves it running.
 
 `m.term job build 'zig build test'` runs a Bash command in such a terminal and
@@ -1685,7 +1799,7 @@ the exit status, the time it took and the last lines of output. The message
 arrives like any other: with the next request while the agent is busy, or as a
 new turn in an idle session, and it counts toward the same limit of 10 turns in
 a row. The job starts in the script's directory with its exported variables, and
-its terminal stays open afterwards, so `pengu terminal build` shows the rest.
+its terminal stays open afterwards, so `noah terminal build` shows the rest.
 Its name can be used again once it's done. Stopping a job sends no report, and
 neither does one whose agent has exited. A headless run doesn't wait for its
 jobs unless the model does, with `m.inbox wait`.
@@ -1696,6 +1810,8 @@ The model hears about each only on machines that have it.
 
     zig build test        # unit tests
     python3 tests/e2e.py  # mock provider plus a PTY driving the real TUI
+    python3 tests/acp.py  # `noah acp` driven as a client would
+    python3 tests/skills.py  # which skills reach the prompt; needs pexpect
     python3 tests/lsp_rename.py  # mock language server; run after zig build
     tests/browser.sh      # real Chrome in a sandbox; needs bubblewrap
 

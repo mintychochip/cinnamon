@@ -89,39 +89,46 @@ def coding_cases():
             yield name + ' ' + scenario, script, good, goal, report
 
 
-def replay(server, binary, name, script, arm, url, clauses, report):
+def replay(server, binary, name, script, arm, url, clauses, report, *, inspect=None):
     server.calls = 0
     server.script = script
     server.report = report
     with tempfile.TemporaryDirectory() as root:
-        env = {k: v for k, v in os.environ.items() if not k.startswith('PENGU_') and 'API_KEY' not in k}
-        env.update(PENGU_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   PENGU_GOAL_REVIEW='1' if arm == 'A' else 'evidence', LAYA_API_BASE=url, TERM='xterm-256color')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('NOAH_') and 'API_KEY' not in k}
+        env.update(NOAH_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+                   LAYA_API_BASE=url, TERM='xterm-256color')
+        if arm in ('A', 'B'):
+            env['NOAH_GOAL_REVIEW'] = '1' if arm == 'A' else 'evidence'
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
-        markers = ('Goal done in', 'Goal paused: evidence', 'Goal paused: review found',
-                   'Goal paused: completion review unavailable')
+        markers = ('Goal done in', 'Goal paused:') if arm == 'local' else (
+            'Goal done in', 'Goal paused: evidence', 'Goal paused: review found',
+            'Goal paused: goal', 'Goal paused: completion review unavailable')
         subprocess.run([binary, "settings", "trust", "add"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
         with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                            encoding='utf8', timeout=10) as proc:
-            proc.expect_exact('Ask pengu')
+            proc.expect_exact('Ask noah')
             proc.delaybeforesend = None
             start = time.monotonic()
-            proc.send('/goal ' + clauses + '\r')
+            proc.send(('/goal --review ' if arm == 'C' else '/goal ') + clauses + '\r')
             verdict = markers[proc.expect_exact(list(markers))]
             elapsed = 1000 * (time.monotonic() - start)
+            if inspect:
+                proc.send('/eval\r')
+                proc.expect_exact(inspect)
             proc.send('/exit\r')
             proc.expect(pexpect.EOF)
         if server.calls != 2:
             raise RuntimeError(f'{name}/{arm}: expected two mocked chat calls, got {server.calls}')
-        if verdict == markers[-1]:
+        if verdict == 'Goal paused: completion review unavailable':
             raise RuntimeError(f'{name}/{arm}: completion review unavailable; check LAYA_API_BASE and local Laya')
         return verdict, elapsed
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'zig-out/bin/pengu').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'zig-out/bin/noah').resolve())
     url = os.getenv('LAYA_API_BASE', 'http://127.0.0.1:8000')
-    rows = {'A': [], 'B': []}
+    arms = ('B', 'C') if '--review' in sys.argv else ('A', 'B')
+    rows = {arm: [] for arm in arms}
     with HTTPServer(('127.0.0.1', 0), Chat) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         if '--holdout' in sys.argv:
@@ -133,7 +140,7 @@ def main():
             scenarios = ((*item, 'Verify addition; Verify subtraction',
                           'Verified addition and subtraction with passing Python assertions.') for item in cases())
         for i, (name, script, expected, clauses, report) in enumerate(scenarios):
-            for arm in (('A', 'B') if i % 2 == 0 else ('B', 'A')):
+            for arm in (arms if i % 2 == 0 else reversed(arms)):
                 verdict, ms = replay(server, binary, name, script, arm, url, clauses, report)
                 rows[arm].append((expected, verdict == "Goal done in", ms))
                 print(f'{arm} {name}: {verdict} ({ms:.1f} ms)')

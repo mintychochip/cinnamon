@@ -69,8 +69,8 @@ def step(bodies):
     context = add("(GEOMETRIC_REPRESENTATION_CONTEXT(3) REPRESENTATION_CONTEXT('',''))")
     add(f"FACETED_BREP_SHAPE_REPRESENTATION('',({','.join(solids)}),{context})")
     return '\n'.join([
-        'ISO-10303-21;', 'HEADER;', "FILE_DESCRIPTION(('Pengu live STEP demo'),'2;1');",
-        "FILE_NAME('demo.step','2025-01-01T00:00:00',(''),(''),'Pengu','Pengu','');",
+        'ISO-10303-21;', 'HEADER;', "FILE_DESCRIPTION(('Noah live STEP demo'),'2;1');",
+        "FILE_NAME('demo.step','2025-01-01T00:00:00',(''),(''),'Noah','Noah','');",
         "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));", 'ENDSEC;', 'DATA;', *entities,
         'ENDSEC;', 'END-ISO-10303-21;', '',
     ])

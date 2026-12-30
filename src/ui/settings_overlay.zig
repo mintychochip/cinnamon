@@ -1,6 +1,6 @@
 //! `/settings` and `/model` as one panel over the live composer, with
 //! two homes. `/model` opens straight on the picker for `default`, the
-//! saved selection pengu starts on, listing every signed-in provider
+//! saved selection noah starts on, listing every signed-in provider
 //! together, and Tab reaches the roles behind it. `/settings` is the
 //! shorter list — logins, the decision model, themes, isolation, compaction, token
 //! stats, notifications and Christmas mode —
@@ -9,7 +9,7 @@
 //! the sign-in step.
 //! Login and catalog requests run as child commands, so a
 //! browser callback or slow endpoint never blocks the agent behind it.
-//! Custom endpoints, protocols and tracing stay in `pengu settings`.
+//! Custom endpoints, protocols and tracing stay in `noah settings`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -33,10 +33,11 @@ const dim: tui.Style = .{ .dim = true };
 const bad: tui.Style = .{ .fg = .red };
 const good: tui.Style = .{ .fg = .green };
 
-const Mode = enum { browse, providers, key, login, models, roles, role, field, themes, isolation, compaction, stats, christmas };
+const Mode = enum { browse, providers, key, login, models, roles, role, field, themes, isolation, compaction, stats, christmas, skills };
 const christmas_choices = std.enums.values(settings_mod.Christmas);
 const compaction_modes = std.enums.values(settings_mod.Compaction);
 const isolation_modes = std.enums.values(settings_mod.Isolation);
+const skills_choices = std.enums.values(settings_mod.Skills);
 const stats_rows = [_]struct { key: settings_mod.Key, label: []const u8 }{
     .{ .key = .stats, .label = "Token stats" },
     .{ .key = .stats_input, .label = "Input tokens" },
@@ -69,10 +70,11 @@ const browse_rows = [_]BrowseRow{
     .{ .name = "Notifications", .search = "notifications notify desktop alert bell away unfocused done" },
     .{ .name = "Christmas mode", .search = "christmas snow snowball festive seasonal december" },
     .{ .name = "Compaction", .search = "context cleanup auto shake compact handoff off summary" },
+    .{ .name = "Skills", .search = "agent skill.md project personal all off" },
 };
 const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Thinking", "Mode", "Remove" };
 /// Default isn't delegated work, so it has no description or instructions
-/// to edit, and pengu always starts on something.
+/// to edit, and noah always starts on something.
 const default_role_rows = [_][]const u8{ "Model", "Thinking", "Mode" };
 
 const model_height = 22;
@@ -123,6 +125,7 @@ pub const Overlay = struct {
     selected: usize = 0,
     browse_filter: std.ArrayList(u8) = .empty,
     provider: usize = 0,
+    provider_filter: std.ArrayList(u8) = .empty,
     model_index: usize = 0,
     store: ?auth.Store = null,
     logo: ?logos.Logo = null,
@@ -183,6 +186,7 @@ pub const Overlay = struct {
     theme_home: usize = 0,
     compaction_index: usize = 0,
     isolation_index: usize = 0,
+    skills_index: usize = 0,
     christmas_index: usize = 0,
     christmas_changed: bool = false,
     stats_index: usize = 0,
@@ -216,6 +220,7 @@ pub const Overlay = struct {
         o.filtered.deinit(o.gpa);
         o.filter.deinit(o.gpa);
         o.browse_filter.deinit(o.gpa);
+        o.provider_filter.deinit(o.gpa);
         o.tabs.deinit(o.gpa);
         o.clearInput();
         o.input.deinit(o.gpa);
@@ -290,13 +295,14 @@ pub const Overlay = struct {
             if ((eql(word, "theme") or eql(word, "themes")) and !extra) return o.beginThemes();
             if (eql(word, "compaction") and !extra) return o.beginCompaction();
             if (eql(word, "isolation") and !extra) return o.beginIsolation();
+            if (eql(word, "skills") and !extra) return o.beginSkills();
             if (eql(word, "christmas") and !extra) return o.beginChristmas();
             const bare = (eql(word, "list") or eql(word, "help") or eql(word, "--help")) and !extra;
             if (!bare) try o.setStatus(true, "Type to search settings here · /model picks models and roles");
         }
     }
 
-    /// `/model` starts at the picker itself, for the model pengu starts
+    /// `/model` starts at the picker itself, for the model noah starts
     /// on. Naming `roles` starts at the list instead, and naming a role
     /// starts at that role's picker, since somebody who knows the name
     /// shouldn't have to walk the list to change one model.
@@ -417,6 +423,7 @@ pub const Overlay = struct {
     fn beginProviders(o: *Overlay) void {
         o.mode = .providers;
         o.signing_in = false;
+        o.provider_filter.clearRetainingCapacity();
         o.status.clearRetainingCapacity();
         if (o.currentProvider()) |def| o.highlight(def);
     }
@@ -440,7 +447,7 @@ pub const Overlay = struct {
 
     fn fetchModels(o: *Overlay, return_mode: ?Mode) !void {
         o.picking_role = false;
-        var args: [3][]const u8 = .{ "models", "--pengu-levels", undefined };
+        var args: [3][]const u8 = .{ "models", "--noah-levels", undefined };
         var count: usize = 2;
         if (o.target_provider) |def| {
             args[2] = def.id;
@@ -499,6 +506,8 @@ pub const Overlay = struct {
     }
 
     fn activateProvider(o: *Overlay) !void {
+        var buf: ProviderRows = undefined;
+        if (o.providerMatches(&buf).len == 0) return;
         const def = &auth.catalog[o.provider];
         if (o.signing_in or eql(o.providerStatus(def), "-")) return o.beginLogin(def);
         o.setProviderTarget(def);
@@ -608,7 +617,7 @@ pub const Overlay = struct {
     fn jobError(o: *Overlay, job: *const Job) !void {
         const raw = if (std.mem.trim(u8, job.errors.items, " \t\r\n").len > 0) job.errors.items else job.output.items;
         var text = std.mem.trim(u8, raw, " \t\r\n");
-        if (std.mem.startsWith(u8, text, "pengu: ")) text = text["pengu: ".len..];
+        if (std.mem.startsWith(u8, text, "noah: ")) text = text["noah: ".len..];
         o.status_bad = true;
         o.status.clearRetainingCapacity();
         if (text.len == 0) return o.status.appendSlice(o.gpa, "That didn't work; try again");
@@ -635,7 +644,7 @@ pub const Overlay = struct {
         o.tab = 0;
         if (o.picking_role) {
             // Auto falls back to the parent when nothing suits, which
-            // makes no sense for the model pengu itself starts on.
+            // makes no sense for the model noah itself starts on.
             if (!o.onDefault()) {
                 try o.models.append(o.gpa, "auto");
                 try o.model_levels.append(o.gpa, "");
@@ -717,12 +726,18 @@ pub const Overlay = struct {
             .stats => &o.stats_index,
             .compaction => &o.compaction_index,
             .isolation => &o.isolation_index,
+            .skills => &o.skills_index,
             .christmas => &o.christmas_index,
             else => return,
         };
         switch (m.button) {
             .left => index.* = hit,
-            .wheel_up, .wheel_down => _ = move(index, list.count, .{ .code = if (m.button == .wheel_up) .up else .down }),
+            // Its rows are catalog positions, which a search leaves gaps in.
+            .wheel_up, .wheel_down => if (o.mode == .providers) {
+                _ = o.moveProvider(.{ .code = if (m.button == .wheel_up) .up else .down });
+            } else {
+                _ = move(index, list.count, .{ .code = if (m.button == .wheel_up) .up else .down });
+            },
             else => return,
         }
         if (o.mode == .models) {
@@ -771,6 +786,7 @@ pub const Overlay = struct {
                     .themes => try o.pickingTheme(pressed),
                     .compaction => try o.pickingCompaction(pressed),
                     .isolation => try o.pickingIsolation(pressed),
+                    .skills => try o.pickingSkills(pressed),
                     .stats => try o.pickingStats(pressed),
                     .christmas => try o.pickingChristmas(pressed),
                 }
@@ -789,7 +805,9 @@ pub const Overlay = struct {
             } else {
                 o.open = false;
             },
-            .providers => if (o.signing_in) {
+            .providers => if (o.provider_filter.items.len > 0) {
+                o.provider_filter.clearRetainingCapacity();
+            } else if (o.signing_in) {
                 o.open = false;
             } else {
                 o.mode = .browse;
@@ -812,7 +830,7 @@ pub const Overlay = struct {
                 theme.use(themeAt(o.theme_home));
                 o.mode = .browse;
             },
-            .isolation, .compaction, .stats, .christmas => o.mode = .browse,
+            .isolation, .compaction, .stats, .christmas, .skills => o.mode = .browse,
             .role => o.mode = .roles,
             .field => {
                 o.clearInput();
@@ -839,6 +857,7 @@ pub const Overlay = struct {
                 5 => if (o.saved.notifyEnabled()) "on" else "off",
                 6 => @tagName(o.saved.christmas),
                 7 => @tagName(o.saved.compaction orelse .auto),
+                8 => @tagName(o.saved.skillsChoice()),
                 else => unreachable,
             };
             const extra: []const u8 = switch (i) {
@@ -905,6 +924,7 @@ pub const Overlay = struct {
             5 => try o.toggleNotify(),
             6 => o.beginChristmas(),
             7 => o.beginCompaction(),
+            8 => o.beginSkills(),
             else => unreachable,
         }
     }
@@ -922,6 +942,40 @@ pub const Overlay = struct {
         _ = o.saved.setText(.isolation, @tagName(choice)) catch return o.setStatus(true, o.saved.message);
         o.mode = .browse;
         try o.setStatus(false, "Saved · applies to the next subagent");
+    }
+
+    fn beginSkills(o: *Overlay) void {
+        o.mode = .skills;
+        o.status.clearRetainingCapacity();
+        o.skills_index = @backingInt(o.saved.skills orelse .project);
+    }
+
+    fn pickingSkills(o: *Overlay, pressed: tui.Key) !void {
+        if (move(&o.skills_index, skills_choices.len, pressed)) return;
+        if (pressed.code != .enter) return;
+        const choice = skills_choices[o.skills_index];
+        _ = o.saved.setText(.skills, @tagName(choice)) catch return o.setStatus(true, o.saved.message);
+        o.mode = .browse;
+        try o.setStatus(false, if (o.saved.skillsChoice() == choice) "Saved · applies from the next conversation" else "Saved · NOAH_SKILLS still overrides it here");
+    }
+
+    fn drawSkills(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        const first = firstRow(o.skills_index, skills_choices.len, body.rows);
+        o.trackList(body, skills_choices.len, first);
+        for (skills_choices[first..@min(skills_choices.len, first + body.rows)], 0..) |choice, row| {
+            const selected = first + row == o.skills_index;
+            if (selected) _ = try body.text(0, row, "›", accent);
+            _ = try tui.drawPreview(body.sub(2, row, body.cols - 2, 1), @tagName(choice), if (selected) accent else .{});
+            if (body.cols <= 12) continue;
+            if (choice == o.saved.skills orelse .project) _ = try body.text(11, row, "✓", good);
+            if (body.cols <= 14) continue;
+            _ = try tui.drawPreview(body.sub(14, row, body.cols - 14, 1), switch (choice) {
+                .project => "This project's .agents/skills",
+                .all => "Adds ~/.agents/skills · more tokens per request",
+                .off => "Don't list any",
+            }, dim);
+        }
+        return .{ .row = 1 + body_y + o.skills_index - first, .col = panel_x + 3 };
     }
 
     fn beginCompaction(o: *Overlay) void {
@@ -1172,7 +1226,7 @@ pub const Overlay = struct {
             .mode = o.saved.mode,
             .thinking = o.saved.thinking,
             .thinking_levels = o.saved.thinking_levels,
-            .description = "what pengu starts on",
+            .description = "what noah starts on",
         };
     }
 
@@ -1231,7 +1285,7 @@ pub const Overlay = struct {
             "auto"
         else
             try std.fmt.allocPrint(o.saved.arena, "{s}/{s}", .{ o.draft.provider orelse o.homeId(), o.draft.model });
-        try o.fetch(return_mode, &.{"--pengu-catalog"});
+        try o.fetch(return_mode, &.{"--noah-catalog"});
     }
 
     /// Default saves through the startup selection, so choosing from
@@ -1358,7 +1412,7 @@ pub const Overlay = struct {
             .name => {
                 o.saved.checkRoleName(text) catch return o.setStatus(true, "Use 1 to 32 letters, digits, - or _");
                 if (eql(text, settings_mod.default_role))
-                    return o.setStatus(true, "default is already there · it's the model pengu starts on");
+                    return o.setStatus(true, "default is already there · it's the model noah starts on");
                 for (o.saved.roles.items) |known| if (eql(known.name, text))
                     return o.setStatus(true, "There's already a role with that name");
                 o.draft = .{ .name = text, .model = "auto" };
@@ -1467,25 +1521,79 @@ pub const Overlay = struct {
         try o.status.print(o.gpa, "Notifications {s}", .{next});
     }
 
+    const ProviderRows = [auth.catalog.len]usize;
+
+    /// Catalog positions of the providers a search finds, in order. Each
+    /// word has to be part of the name or id; agy is also known by its
+    /// command.
+    fn matchProviders(query: []const u8, buf: *ProviderRows) []const usize {
+        var n: usize = 0;
+        for (&auth.catalog, 0..) |*def, i| {
+            var words = std.mem.tokenizeScalar(u8, query, ' ');
+            const also: []const u8 = if (def.kind == .antigravity) "agy gemini" else "";
+            const all = while (words.next()) |word| {
+                if (!containsIgnoreCase(def.name, word) and !containsIgnoreCase(def.id, word) and !containsIgnoreCase(also, word)) break false;
+            } else true;
+            if (!all) continue;
+            buf[n] = i;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    fn providerMatches(o: *const Overlay, buf: *ProviderRows) []const usize {
+        return matchProviders(o.provider_filter.items, buf);
+    }
+
+    fn moveProvider(o: *Overlay, pressed: tui.Key) bool {
+        var buf: ProviderRows = undefined;
+        const rows = o.providerMatches(&buf);
+        var at = std.mem.findScalar(usize, rows, o.provider) orelse 0;
+        if (!move(&at, rows.len, pressed)) return false;
+        if (rows.len > 0) o.provider = rows[at];
+        return true;
+    }
+
+    /// Keeps the cursor on something the search found, starting with an
+    /// id that begins with it: `google` is Gemini before Antigravity.
+    fn searchedProvider(o: *Overlay) void {
+        o.status.clearRetainingCapacity();
+        var buf: ProviderRows = undefined;
+        const rows = o.providerMatches(&buf);
+        if (rows.len == 0) return;
+        const query = std.mem.trim(u8, o.provider_filter.items, " ");
+        if (query.len > 0) for (rows) |i| if (std.ascii.startsWithIgnoreCase(auth.catalog[i].id, query)) {
+            o.provider = i;
+            return;
+        };
+        if (std.mem.findScalar(usize, rows, o.provider) == null) o.provider = rows[0];
+    }
+
+    /// Letters search, as in the model list. A paste isn't taken: it may
+    /// be a key, and this row would show it.
     fn pickingProvider(o: *Overlay, pressed: tui.Key) !void {
-        if (move(&o.provider, auth.catalog.len, pressed)) return;
+        if (o.moveProvider(pressed)) return;
         switch (pressed.code) {
             .enter => try o.activateProvider(),
-            .character => if (!pressed.ctrl and !pressed.alt) switch (pressed.char) {
-                'j' => o.provider = (o.provider + 1) % auth.catalog.len,
-                'k' => o.provider = (o.provider + auth.catalog.len - 1) % auth.catalog.len,
-                'l' => try o.beginLogin(&auth.catalog[o.provider]),
-                ' ' => try o.activateProvider(),
-                else => if (pressed.char < 128) {
-                    const wanted = std.ascii.toLower(@intCast(pressed.char));
-                    for (1..auth.catalog.len + 1) |step| {
-                        const i = (o.provider + step) % auth.catalog.len;
-                        if (auth.catalog[i].id[0] == wanted) {
-                            o.provider = i;
-                            break;
-                        }
-                    }
+            .backspace, .delete => {
+                popQuery(&o.provider_filter);
+                o.searchedProvider();
+            },
+            .character => if (pressed.ctrl) switch (pressed.char) {
+                'l' => {
+                    var buf: ProviderRows = undefined;
+                    if (o.providerMatches(&buf).len > 0) try o.beginLogin(&auth.catalog[o.provider]);
                 },
+                'u' => {
+                    o.provider_filter.clearRetainingCapacity();
+                    o.searchedProvider();
+                },
+                else => {},
+            } else if (!pressed.alt) {
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(pressed.char, &buf) catch return;
+                try o.appendQuery(&o.provider_filter, buf[0..n]);
+                o.searchedProvider();
             },
             else => {},
         }
@@ -1632,7 +1740,24 @@ pub const Overlay = struct {
         }
     }
 
+    /// The provider a search with no models was for, when it's missing
+    /// only because nobody signed in to it here.
+    fn unsignedMatch(o: *Overlay) ?*const auth.Definition {
+        if (!o.picking_role or !o.onDefault() or o.filter.items.len == 0 or o.filtered.items.len > 0) return null;
+        var buf: ProviderRows = undefined;
+        for (matchProviders(o.filter.items, &buf)) |i|
+            if (eql(o.providerStatus(&auth.catalog[i]), "-")) return &auth.catalog[i];
+        return null;
+    }
+
     fn chooseModel(o: *Overlay) !void {
+        if (o.unsignedMatch()) |def| {
+            o.cancelJob();
+            o.beginProviders();
+            o.signing_in = true;
+            o.highlight(def);
+            return o.beginLogin(def);
+        }
         if (o.filtered.items.len == 0) return;
         const model = o.models.items[o.filtered.items[o.model_index]];
         if (o.picking_role) return o.chooseRoleModel(model);
@@ -1747,6 +1872,7 @@ pub const Overlay = struct {
             .browse => 8 + browse_rows.len,
             .compaction => 7 + compaction_modes.len,
             .isolation => 7 + isolation_modes.len,
+            .skills => 7 + skills_choices.len,
             .stats => 7 + stats_rows.len,
             .christmas => 8 + christmas_choices.len,
             .key => if (size.cols >= logo_min_cols + 6) 18 else 11,
@@ -1776,13 +1902,14 @@ pub const Overlay = struct {
                 .browse => "Type to search · /model picks models and roles",
                 .compaction => "Context compaction at 80%",
                 .isolation => "Isolation for subagents",
+                .skills => "Skills listed for the model",
                 .stats => "Token stats · choose what appears and where",
                 .christmas => "Christmas mode · festive greeting and snow",
                 .providers => if (o.signing_in) "Choose a provider to sign in to" else "Choose a provider · Enter signs in when needed",
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
-                .roles => "Default is what pengu starts on · the rest are for subagents",
+                .roles => "Default is what noah starts on · the rest are for subagents",
                 .themes => if (themeAt(o.theme_index)) |t| t.about else theme.terminal_about,
-                .role => if (o.onDefault()) "Role default · what pengu starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
+                .role => if (o.onDefault()) "Role default · what noah starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
                 .field => if (o.field == .decider) "Decision model · judges roles and answers m.decide" else if (o.field == .name) "Add a role" else std.fmt.bufPrint(&buf, "{s} {s}", .{ if (o.adding) "Add role" else "Role", o.draft.name }) catch "Role",
                 .models => o.modelsSubtitle(&buf),
             };
@@ -1805,6 +1932,7 @@ pub const Overlay = struct {
             .themes => cursor = try o.drawThemes(body, x, y),
             .compaction => cursor = try o.drawPolicy(body, x, y, true),
             .isolation => cursor = try o.drawPolicy(body, x, y, false),
+            .skills => cursor = try o.drawSkills(body, x, y),
             .stats => cursor = try o.drawStats(body, x, y),
             .christmas => cursor = try o.drawChristmas(body, x, y),
         }
@@ -1818,12 +1946,12 @@ pub const Overlay = struct {
         }
         _ = try tui.drawPreview(content.sub(0, y, content.cols, 1), switch (o.mode) {
             .browse => if (o.browse_filter.items.len > 0) "↑↓ move · Enter open · Ctrl-U clear · Esc clear" else "Type to search · ↑↓ move · Enter open · Esc close",
-            .providers => if (o.signing_in) "↑↓ move · Enter sign in · Esc back" else "↑↓ move · Enter choose or sign in · L sign in again · Esc back",
+            .providers => if (o.signing_in) "↑↓ move · type to search · Enter sign in · Esc back" else "↑↓ move · Enter choose or sign in · Ctrl-L sign in again · Esc back",
             .key => "Enter sign in · Esc back",
             .login => if (o.awaiting_code) "Enter continue · Esc cancel" else "Waiting for sign-in · Esc cancels it",
             .roles => if (o.roles_return == .models) "↑↓ move · Enter open · A add · Tab picker · Esc picker" else "↑↓ move · Enter open · A add · Esc close",
             .themes => "↑↓ preview · Enter keep · Esc back without keeping it",
-            .isolation, .compaction, .christmas => "↑↓ move · Enter save · Esc back",
+            .isolation, .compaction, .christmas, .skills => "↑↓ move · Enter save · Esc back",
             .stats => "↑↓ move · Space/Enter toggle · Esc back",
             .role => "↑↓ move · Enter change · Esc back",
             .field => if (o.field == .prompt) "Enter save · Ctrl-J new line · Ctrl-U clear · Esc cancel" else if (o.adding) "Enter continue · Esc cancel" else "Enter save · Esc cancel",
@@ -1925,6 +2053,9 @@ pub const Overlay = struct {
             } else if (i == 7) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.compaction orelse .auto), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "context cleanup at 80%", dim);
+            } else if (i == 8) {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.skillsChoice()), .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "instructions it can look up", dim);
             } else if (i == 6) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), christmasLabel(o.saved.christmas), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "festive greeting and snow", dim);
@@ -2004,18 +2135,36 @@ pub const Overlay = struct {
     }
 
     fn drawProviders(o: *Overlay, full: tui.View, panel_x: usize, body_y: usize) !tui.Position {
-        const body = try o.drawLogo(full, &auth.catalog[o.provider], null);
-        const first = firstRow(o.provider, auth.catalog.len, body.rows);
-        o.trackList(body, auth.catalog.len, first);
-        var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
+        var rows_buf: ProviderRows = undefined;
+        const rows = o.providerMatches(&rows_buf);
+        var body = if (rows.len > 0) try o.drawLogo(full, &auth.catalog[o.provider], null) else full;
+        var list_y = body_y;
+        if (body.rows >= 3) {
+            var buf: [192]u8 = undefined;
+            const text = if (o.provider_filter.items.len == 0)
+                std.fmt.bufPrint(&buf, "Type to search · {d} providers", .{rows.len}) catch "Type to search"
+            else
+                std.fmt.bufPrint(&buf, "Search: {s} · {d} of {d}", .{ o.provider_filter.items, rows.len, auth.catalog.len }) catch "Search";
+            _ = try tui.drawPreview(body.sub(0, 0, body.cols, 1), text, dim);
+            body = body.sub(0, 1, body.cols, body.rows - 1);
+            list_y += 1;
+        }
+        var cursor: tui.Position = .{ .row = 1 + list_y, .col = panel_x + 3 };
+        if (rows.len == 0) {
+            _ = try tui.drawText(body, "No provider by that name. Esc clears the search.", .{ .style = dim });
+            return cursor;
+        }
+        const at = std.mem.findScalar(usize, rows, o.provider) orelse 0;
+        const first = firstRow(at, rows.len, body.rows);
+        o.trackList(body, rows.len, null);
         const current = o.currentProvider();
-        for (0..@min(body.rows, auth.catalog.len - first)) |row| {
-            const i = first + row;
+        for (rows[first..@min(rows.len, first + body.rows)], 0..) |i, row| {
+            if (row < o.mouse_list.?.indices.len) o.mouse_list.?.indices[row] = i;
             const def = &auth.catalog[i];
             const selected = i == o.provider;
             if (selected) {
                 _ = try body.text(0, row, "›", accent);
-                cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
+                cursor = .{ .row = 1 + list_y + row, .col = panel_x + 3 };
             }
             if (current == def) _ = try body.text(1, row, "●", good);
             const has_status = body.cols > 24;
@@ -2073,6 +2222,11 @@ pub const Overlay = struct {
             list_y += 2;
         }
         if (o.filtered.items.len == 0) {
+            if (o.unsignedMatch()) |def| {
+                var buf: [160]u8 = undefined;
+                _ = try tui.drawText(list, std.fmt.bufPrint(&buf, "{s} isn't signed in here. Enter signs in and lists its models.", .{def.name}) catch "Enter signs in to that provider.", .{});
+                return cursor;
+            }
             _ = try tui.drawText(list, "Nothing in the catalog matches that filter.", .{ .style = dim });
             return cursor;
         }
@@ -2411,7 +2565,7 @@ fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
         try line(view, 8, &.{
             .{ .text = " │", .style = frame },
             .{ .text = " › ", .style = .{ .fg = .green, .bold = true } },
-            .{ .text = "Ask pengu…", .style = .{ .italic = true } },
+            .{ .text = "Ask noah…", .style = .{ .italic = true } },
         });
         if (view.rows > 8) _ = try view.text(view.cols - 1, 8, "│", frame);
     }
@@ -2506,7 +2660,7 @@ test "Roles are added, given a model from any provider, edited and removed" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("PENGU_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
     defer o.deinit();
@@ -2600,7 +2754,7 @@ test "Settings only logs in and chooses catalog models" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("PENGU_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, std.testing.io, &env);
     _ = try saved.setText(.base_url, "https://example.com/v1");
     _ = try saved.setText(.model, "mock-1");
@@ -2640,6 +2794,7 @@ test "Settings only logs in and chooses catalog models" {
     try std.testing.expect(saved.christmas == .off and overlay.christmas_changed);
     try overlay.openText("/settings");
     // Notifications toggle in place; stats has its own page.
+    try overlay.handle(key(.up));
     try overlay.handle(key(.up));
     try overlay.handle(key(.up));
     try overlay.handle(key(.up));
@@ -2778,7 +2933,7 @@ test "settings mouse selects only visible rows without opening or saving" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("PENGU_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, t.io, &env);
     var o: Overlay = .{ .gpa = t.allocator, .saved = &saved, .open = true };
     defer o.deinit();
@@ -2825,7 +2980,7 @@ test "settings mouse selects only visible rows without opening or saving" {
 
     o.mode = .providers;
     _ = try o.draw(&canvas, size);
-    try press(&o, .left, 4);
+    try press(&o, .left, 5); // Under the search row
     try t.expect(o.provider == 1 and o.mode == .providers);
     o.mode = .models;
     o.picking_role = true;
@@ -2848,7 +3003,7 @@ test "A catalog still loading keeps the filter and a moved cursor" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("PENGU_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved, .picking_role = true, .mode = .models, .open = true };
     defer o.deinit();
@@ -2876,7 +3031,7 @@ test "Default is the first model role, and its picker spans providers without au
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("PENGU_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     _ = try saved.setText(.base_url, "https://example.com/v1");
     _ = try saved.setText(.model, "mock-1");
@@ -2909,13 +3064,13 @@ test "Default is the first model role, and its picker spans providers without au
 
     // Settings has no model row at all now, and says where they went.
     try o.openText("/settings");
-    try testing.expectEqual(8, browse_rows.len);
+    try testing.expectEqual(9, browse_rows.len);
     for (browse_rows) |row| try testing.expect(!eql(row.name, "Model") and !eql(row.name, "Mode") and !eql(row.name, "Model roles"));
     try Do.shows(&o, &canvas, alloc, "/model picks models and roles");
     try o.openText("/model roles");
     try testing.expect(o.mode == .roles and o.role_index == 0);
     try Do.shows(&o, &canvas, alloc, "custom/mock-1");
-    try Do.shows(&o, &canvas, alloc, "what pengu starts on");
+    try Do.shows(&o, &canvas, alloc, "what noah starts on");
 
     // Default edits only what belongs to it: the concrete model, its
     // thinking and its inference mode. Delegation text and removal
@@ -2928,7 +3083,7 @@ test "Default is the first model role, and its picker spans providers without au
     try testing.expect(saved.mode.? == .standard);
     try Do.press(&o, .home);
 
-    // The same picker as the other roles, apart from auto. A model pengu
+    // The same picker as the other roles, apart from auto. A model noah
     // starts on has to be one model, and another role using a listed
     // model still shows beside it.
     o.mode = .models;
@@ -3003,7 +3158,7 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("PENGU_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     _ = try saved.setText(.base_url, "https://example.com/v1");
     _ = try saved.setText(.model, "mock-1");
@@ -3124,6 +3279,23 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try testing.expect((saved.isolation orelse .auto) == .auto);
     try Do.press(&o, .escape);
 
+    try o.openText("/settings");
+    try Do.typed(&o, "skill");
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .skills and o.skills_index == 0);
+    _ = try o.draw(&canvas, .{ .cols = 14, .rows = 5 });
+    const listed = try Do.shown(&o, &canvas, alloc);
+    for (skills_choices) |choice| try testing.expect(std.mem.find(u8, listed, @tagName(choice)) != null);
+    try Do.press(&o, .down);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .browse and saved.skills == .all);
+    try o.openText("./settings skills");
+    try testing.expect(o.mode == .skills and skills_choices[o.skills_index] == .all);
+    try Do.press(&o, .home);
+    try Do.press(&o, .enter);
+    try testing.expect(saved.skillsChoice() == .project);
+    try Do.press(&o, .escape);
+
     try o.openText("./settings");
     try Do.typed(&o, "context");
     try Do.press(&o, .enter);
@@ -3207,6 +3379,49 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     if (o.store) |*store| store.default_provider = null;
     try o.openText("/model");
     try testing.expect(o.home == .model and o.mode == .providers and o.signing_in);
+
+    // Typing searches the providers. An l is a letter here, not a sign-in.
+    const Type = struct {
+        fn text(over: *Overlay, letters: []const u8) !void {
+            for (letters) |c| try over.handle(.{ .key = .{ .code = .character, .char = c } });
+        }
+        fn id(over: *Overlay) []const u8 {
+            return auth.catalog[over.provider].id;
+        }
+    };
+    for ([_][2][]const u8{ .{ "antigravity", "antigravity" }, .{ "agy", "antigravity" }, .{ "google", "google" }, .{ "google plan", "antigravity" }, .{ "claude", "claude" }, .{ "llama", "llamacpp" } }) |case| {
+        try Type.text(&o, case[0]);
+        try testing.expect(o.mode == .providers);
+        try testing.expectEqualStrings(case[1], Type.id(&o));
+        _ = try o.draw(&canvas, .{ .cols = 90, .rows = 24 });
+        try o.handle(.{ .key = .{ .code = .escape } });
+        try testing.expect(o.open and o.provider_filter.items.len == 0);
+    }
+    // Moving stays inside what was found, and nothing found chooses nothing.
+    try Type.text(&o, "stepfun");
+    try o.handle(.{ .key = .{ .code = .down } });
+    try testing.expectEqualStrings("stepfun-plan", Type.id(&o));
+    try o.handle(.{ .key = .{ .code = .down } });
+    try testing.expectEqualStrings("stepfun", Type.id(&o));
+    try Type.text(&o, "zzz");
+    _ = try o.draw(&canvas, .{ .cols = 90, .rows = 24 });
+    try o.handle(.{ .key = .{ .code = .enter } });
+    try testing.expect(o.mode == .providers);
+    // A pasted key isn't put on screen.
+    try o.handle(.{ .key = .{ .code = .escape } });
+    try o.handle(.{ .paste = "sk-secret" });
+    try testing.expectEqual(0, o.provider_filter.items.len);
+
+    // Searching the models for a provider that isn't signed in says so.
+    o.mode = .models;
+    o.picking_role = true;
+    o.draft = o.defaultRole();
+    try o.installModels("groq/g-1\n");
+    try Type.text(&o, "antigrav");
+    try testing.expectEqualStrings("antigravity", o.unsignedMatch().?.id);
+    _ = try o.draw(&canvas, .{ .cols = 90, .rows = 24 });
+    try Type.text(&o, "zzz");
+    try testing.expect(o.unsignedMatch() == null);
 }
 
 test "Themes preview for real, Esc puts the saved one back, and Enter keeps one" {
@@ -3217,7 +3432,7 @@ test "Themes preview for real, Esc puts the saved one back, and Enter keeps one"
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("PENGU_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
     defer o.deinit();

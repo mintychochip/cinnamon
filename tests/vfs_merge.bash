@@ -2,10 +2,10 @@
 # Linux integration test; requires Bubblewrap overlay, Python 3 and git.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
-__pengu_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/pengu}")
+__noah_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/noah}")
 source "$repo/src/tools/vfs.bash"
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX PENGU_VFS_ID
-suite=$(mktemp -d /tmp/pengu-merge.XXXXXXXXXX)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX NOAH_VFS_ID
+suite=$(mktemp -d /tmp/noah-merge.XXXXXXXXXX)
 id=
 cleanup() {
   if [[ -n $id ]]; then m.vfs destroy "$id" || :; fi
@@ -73,7 +73,7 @@ for p in '' /etc/passwd ../selected ./selected 'sub dir//file' 'sub dir' '.git/d
   reject --apply selected "$p"
   [[ $(cat selected) == original ]]
 done
-[[ $(cat conflict) == host && -z $(find . -name '.pengu-merge-*' -print -quit) ]]
+[[ $(cat conflict) == host && -z $(find . -name '.noah-merge-*' -print -quit) ]]
 for p in add-conflict delete-conflict delete-mode edit-conflict; do
   reject --apply added removed "$p"
   grep -q conflict "$suite/error"
@@ -81,9 +81,9 @@ for p in add-conflict delete-conflict delete-mode edit-conflict; do
 done
 [[ $(cat omitted) == preserve && $(cat add-conflict) == host && $(cat delete-conflict) == host ]]
 [[ -x delete-mode && ! -e edit-conflict ]]
-PENGU_VFS_ID=other reject --apply selected
+NOAH_VFS_ID=other reject --apply selected
 (
-  exec {lock}<"/tmp/pengu-vfs.$id"
+  exec {lock}<"/tmp/noah-vfs.$id"
   flock -n "$lock"
   reject --apply selected
   grep -q busy "$suite/error"
@@ -98,7 +98,7 @@ chmod +x "$suite/bin/git"
 PATH="$suite/bin:$PATH" reject --apply selected stale 'sub dir/file'
 grep -q "stale parent" "$suite/error"
 [[ $(cat stale) == concurrent && $(cat selected) == original ]]
-[[ -z $(find . -name '.pengu-merge-*' -print -quit) ]]
+[[ -z $(find . -name '.noah-merge-*' -print -quit) ]]
 
 for p in stale-add stale-delete; do
   printf '#!/bin/bash\necho concurrent > %q\nexec %q "$@"\n' "$root/$p" "$real_git" > "$suite/bin/git"
@@ -106,7 +106,7 @@ for p in stale-add stale-delete; do
   grep -q "stale parent" "$suite/error"
   [[ $(cat "$p") == concurrent && ! -e added && $(cat removed) == base ]]
 done
-[[ -z $(find . -name '.pengu-merge-*' -print -quit) ]]
+[[ -z $(find . -name '.noah-merge-*' -print -quit) ]]
 
 out=$(m.vfs merge "$id" added removed empty)
 [[ $out == *"would add"* && $out == *"would delete"* ]]
@@ -115,7 +115,7 @@ m.vfs merge "$id" --apply added removed empty
 [[ $(cat added) == edited && -x added && ! -e removed && -f empty && ! -s empty ]]
 out=$(m.vfs merge "$id" --apply added removed empty)
 [[ $(grep -c ^unchanged <<<"$out") == 3 ]]
-[[ -z $(find . -name '.pengu-merge-*' -print -quit) ]]
+[[ -z $(find . -name '.noah-merge-*' -print -quit) ]]
 
 # Paths refer to the creation root, not the invocation directory. Keep the
 # parent index, unrelated files and the snapshot itself intact.

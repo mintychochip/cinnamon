@@ -343,6 +343,7 @@ pub const ShellUi = struct {
     evidence: ?*@import("../core/evidence.zig") = null,
     progress: ?Progress = null,
     output: ?*@import("../ui/output.zig").Output = null,
+    client: ?@import("../ui/output.zig").Output.Acp = null,
     compact: bool = false,
 };
 
@@ -360,9 +361,9 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     // On its own line so that a syntax error in the command is captured too.
     // A composer means a user is there, which is the whole licence `m.ask`
     // needs; headless and subagent scripts never get the flag.
-    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null) "__pengu_interactive=1\n" else "", prelude, command });
+    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__noah_interactive=1\n" else "", prelude, command });
     var child = try std.process.spawn(io, .{
-        .argv = if (worker) |exe| &.{ exe, "--pengu-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
+        .argv = if (worker) |exe| &.{ exe, "--noah-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -399,8 +400,9 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     while (true) {
         // Time the user spends answering `m.ask` isn't run time, so the
         // deadline moves by however long a question was up.
-        if (hooks.output) |out| {
-            if (out.questions.active()) {
+        const asking = if (hooks.output) |out| out.questions.active() else if (hooks.client) |client| client.asking(client.ctx) else false;
+        if (hooks.output != null or hooks.client != null) {
+            if (asking) {
                 if (paused_at == null) paused_at = nowMs();
             } else if (paused_at) |at| {
                 deadline += nowMs() - at;

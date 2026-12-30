@@ -75,16 +75,16 @@ def latest_user(messages):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/pengu').resolve())
-    with tempfile.TemporaryDirectory(prefix='pengu-goal-chat-') as root, \
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/noah').resolve())
+    with tempfile.TemporaryDirectory(prefix='noah-goal-chat-') as root, \
             ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
         server.chats = []
         server.reviews = []
         server.health = 0
         url = f'http://127.0.0.1:{server.server_port}'
-        env = dict(PATH=os.environ['PATH'], HOME=root, PENGU_CONFIG_DIR=root,
+        env = dict(PATH=os.environ['PATH'], HOME=root, NOAH_CONFIG_DIR=root,
                    XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root, TERM='xterm-256color',
-                   PENGU_GOAL_REVIEW='evidence', LAYA_API_BASE=url)
+                   NOAH_GOAL_REVIEW='evidence', LAYA_API_BASE=url)
         args = ['--base-url', url + '/v1', '--model', 'mock-1']
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env,
                        check=True, stdout=subprocess.DEVNULL)
@@ -92,7 +92,7 @@ def main():
         try:
             with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                                encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask pengu')
+                proc.expect_exact('Ask noah')
                 proc.delaybeforesend = None
                 proc.send('Please create alpha.txt and write beta.txt\r')
                 proc.expect_exact('Goal paused: evidence')
@@ -116,7 +116,7 @@ def main():
                 assert all(name in review['state'] for name in ('alpha.txt', 'beta.txt')), review
 
                 proc.send('/new\r')
-                proc.expect_exact('Ask pengu')
+                proc.expect_exact('Ask noah')
                 proc.send('What does this project do?\r')
                 proc.expect_exact('This project creates text files.')
                 proc.send('/goal\r')

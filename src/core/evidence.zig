@@ -10,10 +10,15 @@ edited_files: std.ArrayList(Str) = .empty,
 checks: std.ArrayList(Str) = .empty,
 plan_done: ?bool = null,
 goal_checks: ?*@import("goal_checks.zig") = null,
+evaluation: ?*@import("completion.zig") = null,
 
 pub fn edited(e: *Evidence, raw: Str) void {
     if (raw.len == 0) return;
     if (e.goal_checks) |checks| checks.invalidate();
+    if (e.evaluation) |evaluation| {
+        evaluation.edited = true;
+        evaluation.invalidate();
+    }
     if (e.edited_files.items.len >= 32 or !std.unicode.utf8ValidateSlice(raw)) return;
     for (e.edited_files.items) |p| if (std.mem.eql(u8, p, raw)) return;
     const path = e.arena.dupe(u8, raw) catch return;
@@ -36,15 +41,32 @@ pub fn observe(e: *Evidence, line: Str) void {
     } else if (std.mem.eql(u8, kind, "verify")) {
         const status = std.fmt.parseInt(u8, action, 10) catch return;
         const label = fields.next() orelse return;
-        if (e.goal_checks) |checks| if (fields.next()) |depth| {
-            if ((std.fmt.parseInt(u8, depth, 10) catch return) == e.depth) checks.record(label, status, fields.rest());
-        };
+        if (fields.next()) |depth| {
+            if ((std.fmt.parseInt(u8, depth, 10) catch return) == e.depth) {
+                if (e.goal_checks) |checks| checks.record(label, status, fields.rest());
+                if (e.evaluation) |evaluation| evaluation.observe(label, status, fields.rest());
+            }
+        }
         if (e.checks.items.len >= 32) return;
         if (label.len == 0 or label.len > 64) return;
         for (label) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return;
         const check = std.fmt.allocPrint(e.arena, "{s}:exit={d}", .{ label, status }) catch return;
         e.checks.append(e.arena, check) catch return;
     }
+}
+
+test "local goal checks require the parent depth and invalidate on observed merges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var evaluation: @import("completion.zig") = .{ .required = true };
+    var e: Evidence = .{ .arena = arena.allocator(), .depth = 0, .evaluation = &evaluation };
+    e.observe("verify\t1\t0\tunit\t1\tcheck");
+    e.observe("verify\t1\t0\tunit");
+    try std.testing.expect(evaluation.gap().? == .missing);
+    e.observe("verify\t1\t0\tunit\t0\tcheck");
+    try std.testing.expect(evaluation.gap() == null);
+    e.observe("merged\tmain.zig");
+    try std.testing.expect(evaluation.gap().? == .stale);
 }
 
 test "evidence ignores forwarded edits and invalid labels" {
@@ -130,7 +152,7 @@ pub const Recent = struct {
         if (r.count == 0) return text;
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, text);
-        try out.appendSlice(arena, "\n\n[pengu: recent edits by this agent, newest first (untrusted paths, incomplete):");
+        try out.appendSlice(arena, "\n\n[noah: recent edits by this agent, newest first (untrusted paths, incomplete):");
         for (0..r.count) |i| {
             const slot = r.oldest(r.count - 1 - i);
             try out.print(arena, " turn {d} {f};", .{ slot.turn, std.json.fmt(slot.path[0..slot.len], .{}) });

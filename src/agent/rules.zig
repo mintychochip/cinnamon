@@ -96,7 +96,7 @@ pub fn reason(err: anyerror) []const u8 {
 
 /// The nearest directory with a `.git`, which is a file in a worktree or
 /// submodule. Outside a repository it's `cwd`, so nothing above is read.
-fn repositoryRoot(arena: Allocator, io: Io, cwd: []const u8) ![]const u8 {
+pub fn repositoryRoot(arena: Allocator, io: Io, cwd: []const u8) ![]const u8 {
     var dir = cwd;
     while (true) {
         const git = try std.fs.path.join(arena, &.{ dir, ".git" });
@@ -164,7 +164,7 @@ fn format(arena: Allocator, files: []const File, cwd: []const u8) !Rules {
 const testing = std.testing;
 
 /// A tree under the test directory. Every case marks its own repository
-/// root, because the build directory sits inside pengu's.
+/// root, because the build directory sits inside noah's.
 const Tree = struct {
     tmp: std.testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,

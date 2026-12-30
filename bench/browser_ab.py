@@ -202,32 +202,32 @@ def browser_env(work: Path) -> dict:
     env = dict(os.environ)
     env["XDG_STATE_HOME"] = str(work / "state")
     env["PATH"] = f"{work / 'bin'}:{env['PATH']}"
-    for name in ("PENGU_AGENT_DEPTH", "PENGU_TRACE_RUN", "PENGU_TRACE_PARENT"):
+    for name in ("NOAH_AGENT_DEPTH", "NOAH_TRACE_RUN", "NOAH_TRACE_PARENT"):
         env.pop(name, None)
     return env
 
 
-def tool(pengu: Path, work: Path, *args: str, arm: str = "a") -> str:
-    env = browser_env(work) | {"PENGU_HARNESS": arm}
-    done = subprocess.run([str(pengu), "--pengu-tool", "browser", *args],
+def tool(noah: Path, work: Path, *args: str, arm: str = "a") -> str:
+    env = browser_env(work) | {"NOAH_HARNESS": arm}
+    done = subprocess.run([str(noah), "--noah-tool", "browser", *args],
                           env=env, capture_output=True, text=True, timeout=60)
     return done.stdout or done.stderr
 
 
-def close_tabs(pengu: Path, work: Path) -> None:
-    for line in tool(pengu, work, "tabs").splitlines():
+def close_tabs(noah: Path, work: Path) -> None:
+    for line in tool(noah, work, "tabs").splitlines():
         if line.split() and line.split(":")[0].split()[0].isdigit():
-            tool(pengu, work, "-t", line.split(":")[0].split()[0], "close")
+            tool(noah, work, "-t", line.split(":")[0].split()[0], "close")
 
 
-def start_browser(pengu: Path, work: Path) -> subprocess.Popen:
+def start_browser(noah: Path, work: Path) -> subprocess.Popen:
     """Install the extension into the covered folders, then launch Chrome."""
     (work / "bin").mkdir(parents=True, exist_ok=True)
     pkexec = work / "bin" / "pkexec"
     pkexec.write_text('#!/bin/sh\nexec "$@"\n')
     pkexec.chmod(0o755)
     env = browser_env(work) | {"XDG_CONFIG_HOME": str(work / "config")}
-    done = subprocess.run([str(pengu), "browser", "install"], env=env,
+    done = subprocess.run([str(noah), "browser", "install"], env=env,
                           capture_output=True, text=True, timeout=180)
     if done.returncode:
         raise SystemExit(f"browser install failed:\n{done.stdout}{done.stderr}")
@@ -245,7 +245,7 @@ def start_browser(pengu: Path, work: Path) -> subprocess.Popen:
         stdout=(work / "chrome.log").open("w"), stderr=subprocess.STDOUT,
         start_new_session=True)
     for _ in range(120):
-        if "no tabs" in tool(pengu, work, "tabs") or "current" in tool(pengu, work, "tabs"):
+        if "no tabs" in tool(noah, work, "tabs") or "current" in tool(noah, work, "tabs"):
             return chrome
         time.sleep(0.5)
     raise SystemExit("the browser never connected; see chrome.log in the output")
@@ -277,7 +277,7 @@ def start_decider(work: Path) -> subprocess.Popen | None:
 
 
 def trace_files(work: Path) -> set[Path]:
-    return set((work / "state/pengu").glob("*/*.jsonl"))
+    return set((work / "state/noah").glob("*/*.jsonl"))
 
 
 def run_one(args, work: Path, port: int, task: str, repeat: int, arm: str) -> dict:
@@ -285,11 +285,11 @@ def run_one(args, work: Path, port: int, task: str, repeat: int, arm: str) -> di
     run_dir = args.output / run
     workspace = run_dir / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
-    close_tabs(args.pengu, work)
+    close_tabs(args.noah, work)
     before = trace_files(work)
     env = browser_env(work) | {
-        "PENGU_HARNESS": arm, "PENGU_RETRIES": "0",
-        "PENGU_STATS_DIR": str(run_dir / "stats"),
+        "NOAH_HARNESS": arm, "NOAH_RETRIES": "0",
+        "NOAH_STATS_DIR": str(run_dir / "stats"),
     }
     # A running decider would also put m.decide in the other arms'
     # prompts. Pointing them at a dead port keeps the control honest.
@@ -303,7 +303,7 @@ def run_one(args, work: Path, port: int, task: str, repeat: int, arm: str) -> di
               "before you finish.")
     started = time.perf_counter()
     process = subprocess.Popen(
-        [str(args.pengu), *args.provider_args, "-p", prompt], cwd=workspace,
+        [str(args.noah), *args.provider_args, "-p", prompt], cwd=workspace,
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, start_new_session=True)
     timed_out = False
@@ -353,12 +353,12 @@ def probe(args, work: Path, port: int) -> None:
     goals = {"invoices": "delete invoice 42 Acme", "shop": "Aurora Trail Backpack 65L add to cart",
               "settings": "weekly summary email digest day notifications"}
     for task, goal in goals.items():
-        close_tabs(args.pengu, work)
-        print(tool(args.pengu, work, "open", f"http://127.0.0.1:{port}/{task}?run=probe").strip())
+        close_tabs(args.noah, work)
+        print(tool(args.noah, work, "open", f"http://127.0.0.1:{port}/{task}?run=probe").strip())
         for arm in ARMS:
             started = time.perf_counter()
-            text = tool(args.pengu, work, "read", goal, arm=arm) if arm != "a" \
-                else tool(args.pengu, work, "read")
+            text = tool(args.noah, work, "read", goal, arm=arm) if arm != "a" \
+                else tool(args.noah, work, "read")
             print(f"  {task} {LABELS[arm]}: {len(text.encode())} bytes, "
                   f"{(time.perf_counter() - started) * 1000:.0f}ms")
             print("    " + "\n    ".join(text.splitlines()[:8]))
@@ -395,7 +395,7 @@ def show(runs: list[dict]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pengu", default="zig-out/bin/pengu")
+    parser.add_argument("--noah", default="zig-out/bin/noah")
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--repeats", type=int, default=2)
@@ -407,7 +407,7 @@ def main() -> int:
     parser.add_argument("--probe", action="store_true",
                         help="drive the arms directly; call no model")
     args = parser.parse_args()
-    args.pengu = Path(args.pengu).resolve()
+    args.noah = Path(args.noah).resolve()
     args.output = (args.output or Path("bench/results") /
                    ("browser-" + datetime.now().strftime("%Y%m%d-%H%M%S"))).resolve()
     tasks = args.tasks.split(",") if args.tasks else list(TASKS)
@@ -422,7 +422,7 @@ def main() -> int:
     # Cover the system extension folders, as tests/browser.sh does, so
     # installing the extension touches nothing real. HOME stays the
     # user's, because the model needs their credentials.
-    if not os.environ.get("PENGU_BROWSER_BENCH"):
+    if not os.environ.get("NOAH_BROWSER_BENCH"):
         work = args.output / "work"
         (work / "covers/chrome").mkdir(parents=True, exist_ok=True)
         (work / "covers/chromium").mkdir(parents=True, exist_ok=True)
@@ -431,7 +431,7 @@ def main() -> int:
                               ("chromium", "/usr/share/chromium/extensions")):
             if Path(system).is_dir():
                 binds += ["--bind", str(work / "covers" / cover), system]
-        env = dict(os.environ) | {"PENGU_BROWSER_BENCH": str(args.output)}
+        env = dict(os.environ) | {"NOAH_BROWSER_BENCH": str(args.output)}
         done = subprocess.run(
             ["bwrap", "--dev-bind", "/", "/", *binds, "--die-with-parent",
              sys.executable, str(Path(__file__).resolve()),
@@ -443,7 +443,7 @@ def main() -> int:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
-    chrome = start_browser(args.pengu, work)
+    chrome = start_browser(args.noah, work)
     laya = start_decider(work) if "web_decide" in arms else None
     try:
         if args.probe:

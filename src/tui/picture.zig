@@ -75,6 +75,10 @@ pub const Picture = struct {
     /// Already sampled for half-block output (two pixels per cell).
     cell_pixels: bool = false,
     transmission: ?[]u8 = null,
+    /// The terminal still holds the pixels, so drawing sends only a
+    /// placement. Whoever writes the frame out keeps this true: a canvas
+    /// may be measured, held back or dropped without reaching the screen.
+    resident: bool = false,
 
     pub fn deinit(p: *Picture) void {
         p.gpa.free(p.raster.rgba);
@@ -109,11 +113,13 @@ pub const Picture = struct {
     }
 
     fn drawGraphics(p: *Picture, view: canvas.View, size: terminal.Size) !void {
-        try view.canvas.addSetup(try p.transmit());
+        if (!p.resident) {
+            try view.canvas.addSetup(try p.transmit());
+            try view.canvas.uploads.append(view.canvas.gpa, p);
+        }
         var buf: [80]u8 = undefined;
         // A fresh virtual placement each time, under one placement id:
-        // the transmission just sent deleted the old one, and this
-        // size is the one the cells below were laid out for.
+        // a transmission deletes the old one, and this size is the one the cells below were laid out for.
         try view.canvas.addSetup(std.fmt.bufPrint(
             &buf,
             "\x1b_Ga=p,U=1,q=2,i={d},p=1,c={d},r={d}\x1b\\",
@@ -122,14 +128,15 @@ pub const Picture = struct {
         const style: canvas.Style = .{ .fg = .{ .rgb = .{
             @intCast(p.id >> 16), @truncate(p.id >> 8), @truncate(p.id),
         } } };
-        // Every cell names its own row and column. The protocol lets a
-        // cell inherit from its left neighbour, but a page that clips
-        // the top rows or a region that resends one row alone still
-        // has to land exact, and the diacritics cost a few bytes.
+        // Each row names itself, since a page may clip the ones above it
+        // or a region resend it alone. Cells after the first inherit
+        // from their left neighbour: half the bytes, and the terminal
+        // needn't keep a combining cluster for every cell it scrolls.
         for (0..size.rows) |y| for (0..size.cols) |x| {
             var cell: [16]u8 = undefined;
             var n: usize = 0;
-            for ([_]u21{ 0x10eeee, diacritics[y], diacritics[x] }) |cp|
+            const cps = [_]u21{ 0x10eeee, diacritics[y], diacritics[0] };
+            for (cps[0..if (x == 0) 3 else 1]) |cp|
                 n += std.unicode.utf8Encode(cp, cell[n..]) catch unreachable;
             _ = try view.text(x, y, cell[0..n], style);
         };

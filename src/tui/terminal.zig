@@ -79,10 +79,14 @@ pub const Region = struct {
     /// outside the region must end a row and go through `advance`, or
     /// the span stops meaning anything.
     anchor: ?struct { screen: usize, span: usize } = null,
+    /// Permanent rows tall content scrolled off the screen, less what has
+    /// been written since. A shrink leaves about this many rows blank.
+    displaced: usize = 0,
 
     pub fn anchorAt(r: *Region, screen: usize, span: usize) void {
         const rows = @max(1, screen);
         r.anchor = .{ .screen = rows, .span = @min(rows, @max(1, span)) };
+        r.displaced = 0;
     }
 
     /// Blank rows `content` needs to reach the bottom of the screen.
@@ -95,6 +99,7 @@ pub const Region = struct {
     /// than the span still floors it at one row.
     pub fn advance(r: *Region, rows: usize) void {
         if (r.anchor) |*a| a.span = @max(1, a.span -| rows);
+        r.displaced -|= rows;
     }
 
     pub fn init(gpa: std.mem.Allocator) Region {
@@ -154,7 +159,11 @@ pub const Region = struct {
         // bottom, which scrolled the transcript up with the region's
         // top. Remembering the total is what lets a later shrink put
         // the padding back instead of leaving a gap under the region.
-        if (r.anchor) |*a| a.span = @min(a.screen, @max(a.span, count));
+        if (r.anchor) |*a| {
+            const span = @min(a.screen, @max(a.span, count));
+            r.displaced += span - a.span;
+            a.span = span;
+        }
         std.mem.swap(Writer.Allocating, &r.previous, &r.next);
     }
 
@@ -328,6 +337,7 @@ test "the anchor pads to the span and survives commits and erases" {
     try region.begin().writeAll("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
     try region.present(&out.writer, .{ .row = 10, .col = 0 });
     try testing.expectEqual(@as(usize, 11), region.anchor.?.span);
+    try testing.expectEqual(@as(usize, 1), region.displaced);
     try region.erase(&out.writer);
     try testing.expectEqual(@as(usize, 11), region.anchor.?.span);
     region.reset();
@@ -335,6 +345,7 @@ test "the anchor pads to the span and survives commits and erases" {
 
     // A commit several spans tall floors at one row, never zero.
     region.advance(500);
+    try testing.expectEqual(@as(usize, 0), region.displaced);
     try testing.expectEqual(@as(usize, 1), region.anchor.?.span);
     region.anchorAt(0, 0);
     try testing.expectEqual(@as(usize, 1), region.anchor.?.screen);

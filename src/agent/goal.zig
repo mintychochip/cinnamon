@@ -13,7 +13,8 @@ const interrupt = @import("../core/interrupt.zig");
 const Checks = @import("../core/goal_checks.zig");
 const criteria = @import("../core/criteria.zig");
 const Digest = @import("../core/artifact.zig").Digest;
-const Review = enum { off, complete, partial, unavailable, missing };
+const Review = enum { off, complete, partial, unavailable, missing, local_gap };
+const Evaluation = @import("../core/completion.zig");
 
 /// Turns before a goal stops to check in; `/goal resume` grants as many again.
 pub const max_turns = 50;
@@ -90,6 +91,7 @@ pub const Saved = struct {
     objective: []const u8,
     status: [Checks.limit]Checks.Status = @splat(.missing),
     natural: bool = false,
+    semantic: bool = false,
     initial: [Checks.limit]?Digest = @splat(null),
 };
 
@@ -108,6 +110,7 @@ pub const Goal = struct {
     stalled: usize = 0,
     note: [160]u8 = undefined,
     review: Review = .off,
+    evaluation: Evaluation = .{},
     checks: ?Checks = null,
     // In ordinary chat, never schedule another turn on the user's behalf.
     natural: bool = false,
@@ -130,14 +133,29 @@ pub const Goal = struct {
         g.state = .active;
     }
 
+    pub fn invalidateChecks(g: *Goal) void {
+        if (g.checks) |*checks| checks.invalidate();
+        g.evaluation.invalidate();
+    }
+
+    pub fn evaluationSummary(g: *const Goal, arena: Allocator) ![]const u8 {
+        if (g.checks) |*checks| return checks.summary(arena);
+        return g.evaluation.summary(arena);
+    }
+
+    pub fn enableReview(g: *Goal) void {
+        g.checks = Checks.init(g.objective);
+        g.checks.?.semantic = true;
+    }
+
     pub fn enableEvidence(g: *Goal, env: *const std.process.Environ.Map) void {
-        if (g.kind == .goal and std.mem.eql(u8, env.get("PENGU_GOAL_REVIEW") orelse "", "evidence"))
+        if (g.kind == .goal and std.mem.eql(u8, env.get("NOAH_GOAL_REVIEW") orelse "", "evidence"))
             g.checks = Checks.init(g.objective);
     }
 
     pub fn snapshot(g: *const Goal) ?Saved {
         const checks = if (g.checks) |*c| c else return null;
-        var saved: Saved = .{ .objective = g.objective, .natural = g.natural };
+        var saved: Saved = .{ .objective = g.objective, .natural = g.natural, .semantic = checks.semantic };
         for (checks.items[0..checks.count], 0..) |item, i| {
             saved.status[i] = item.status;
             saved.initial[i] = item.initial;
@@ -152,6 +170,7 @@ pub const Goal = struct {
         g.natural = data.natural;
         g.checks = Checks.parse(g.objective, g.natural);
         const checks = &g.checks.?;
+        checks.semantic = data.semantic;
         for (checks.items[0..checks.count], 0..) |*item, i| {
             item.status = data.status[i];
             item.initial = data.initial[i];
@@ -164,7 +183,7 @@ pub const Goal = struct {
     /// earlier objective for the latest user instruction or starts a loop.
     pub fn chat(g: *Goal, arena: Allocator, env: *const std.process.Environ.Map, text: []const u8) ![]const u8 {
         if (g.state == .none) {
-            if (!std.mem.eql(u8, env.get("PENGU_GOAL_REVIEW") orelse "", "evidence") or
+            if (!std.mem.eql(u8, env.get("NOAH_GOAL_REVIEW") orelse "", "evidence") or
                 text.len > 4096 or !criteria.actionable(text)) return text;
             const parsed = Checks.parse(text, true);
             if (parsed.count == 0 or parsed.overflow) return text;
@@ -206,14 +225,17 @@ pub const Goal = struct {
             g.objective,
             research_rules,
         });
-        const details = if (g.checks) |*checks| try checks.summary(arena) else "";
-        defer if (g.checks != null) arena.free(details);
+        const show = g.checks != null or g.evaluation.required or g.evaluation.count > 0;
+        const details = if (show) try g.evaluationSummary(arena) else "";
+        defer if (show) arena.free(details);
         return std.mem.concat(arena, u8, &.{
             if (g.sent) "The goal isn't marked finished. Continue with the next unfinished step." else "Goal mode is on. Work until this goal is met.",
             if (g.review == .partial or g.review == .unavailable) "\nThe last completion was not accepted. Check for omissions and briefly state the result for each requirement." else "",
             "\n\nGoal:\n",
             g.objective,
             details,
+            if (g.checks != null and g.checks.?.semantic) "\nIndependent review: exercise the actual requested behavior, not just prerequisites. Briefly report the observed outcome and any gaps for each criterion. The commands and report go to a local reviewer; omit secrets." else "",
+            if (g.checks == null) "\nUse m.verify LABEL COMMAND [ARGS...] for relevant checks. Reuse the same label to resolve a failure. Check after the last edit. Separate unverified claims from observed outcomes." else "",
             if (g.checks != null) "\nFor each criterion run m.verify goalN COMMAND [ARGS...] with its exact label above and a meaningful check after the last edit. Batch checks together. Do not include secrets in commands. An exit code alone is not proof. If more than 8 criteria, ask the user to split the goal and mark blocked." else "",
             "\n\nKeep going without stopping to report progress or to ask permission for the next step. " ++
                 "Before you finish, check every part of the goal against real evidence, such as a test run or the changed files. " ++
@@ -231,17 +253,30 @@ pub const Goal = struct {
     /// the goal use the same decision. Never retry or spend a chat turn.
     pub fn checkCompletion(g: *Goal, io: std.Io, env: ?*const std.process.Environ.Map, answer: []const u8) void {
         g.review = .off;
-        if (g.kind != .goal or verdict(answer) != .done or (g.checks != null and g.state != .active)) return;
+        if (g.kind != .goal or g.state != .active or verdict(answer) != .done) return;
+        const report_only = if (env) |vars| std.mem.eql(u8, vars.get("NOAH_GOAL_REVIEW") orelse "", "1") else false;
+        // Preserve the opt-in report-only comparison arm unless the user
+        // explicitly requested verification for this goal.
+        g.evaluation.validate(io);
+        if (g.checks == null and (!report_only or g.evaluation.required) and g.evaluation.gap() != null) {
+            g.review = .local_gap;
+            return;
+        }
         const vars = env orelse return;
         if (g.checks) |*checks| {
+            checks.feedback = null;
             checks.validate(io);
             if (checks.count == 0 or checks.overflow or checks.missing() != null) {
                 g.review = .missing;
                 return;
             }
-        } else if (!std.mem.eql(u8, vars.get("PENGU_GOAL_REVIEW") orelse "", "1")) return;
+        } else if (!report_only) return;
         g.review = g.ask(io, vars, answer) catch .unavailable;
         // A concurrent write during model review must not inherit approval.
+        if (g.review == .complete and g.evaluation.target != null) {
+            g.evaluation.validate(io);
+            if (g.evaluation.gap() != null) g.review = .local_gap;
+        }
         if (g.review == .complete) if (g.checks) |*checks| {
             if (!checks.allDirect()) checks.validate(io);
             if (checks.missing() != null) g.review = .missing;
@@ -258,11 +293,11 @@ pub const Goal = struct {
         var buf: [4095]u8 = undefined;
         var storage = std.heap.ArenaAllocator.init(g.gpa);
         defer storage.deinit();
-        const state = if (g.checks) |*checks| try checks.payload(storage.allocator()) else try std.fmt.bufPrint(&buf, "Original objective: {s}\nFinal report: {s}", .{ g.objective, report });
+        const state = if (g.checks) |*checks| try checks.payload(storage.allocator(), report) else try std.fmt.bufPrint(&buf, "Original objective: {s}\nFinal report: {s}", .{ g.objective, report });
         if (state.len > buf.len) return .unavailable;
         // A restored goal can outlive the environment that enabled it.
         // Never route expanded checks through the report-only worker.
-        var job = try Job.start(g.gpa, io, env, &.{if (g.checks != null) "--pengu-goal-checks" else "--pengu-goal-review"});
+        var job = try Job.start(g.gpa, io, env, &.{if (g.checks != null) "--noah-goal-checks" else "--noah-goal-review"});
         defer job.deinit(g.gpa, io);
         try job.answer(io, state);
         const start = std.Io.Clock.awake.now(io);
@@ -271,6 +306,15 @@ pub const Goal = struct {
                 if (!ok) return .unavailable;
                 if (std.mem.eql(u8, job.output.items, "complete\n")) return .complete;
                 if (std.mem.eql(u8, job.output.items, "partial\n")) return .partial;
+                if (g.checks) |*checks| if (checks.semantic) {
+                    const result = std.mem.trimEnd(u8, job.output.items, "\n");
+                    const split = std.mem.findScalar(u8, result, ' ') orelse return .unavailable;
+                    const n = std.fmt.parseInt(usize, result[split + 1 ..], 10) catch return .unavailable;
+                    if (n == 0 or n > checks.count) return .unavailable;
+                    const reason = std.meta.stringToEnum(Checks.Feedback.Reason, result[0..split]) orelse return .unavailable;
+                    checks.feedback = .{ .index = n, .reason = reason };
+                    return .partial;
+                };
                 return .unavailable;
             }
             try io.sleep(.fromMilliseconds(5), .awake);
@@ -279,13 +323,14 @@ pub const Goal = struct {
     }
 
     pub fn accepts(g: *const Goal, answer: []const u8) bool {
-        return verdict(answer) == .done and ((g.checks == null and g.review == .off) or g.review == .complete);
+        if (g.state == .paused or verdict(answer) != .done) return false;
+        return g.review == .complete or (g.checks == null and g.review == .off and g.evaluation.gap() == null);
     }
 
     /// Takes in a finished turn and returns what to tell the user. A null
     /// answer is a turn that was interrupted, refused or cut off.
     pub fn settle(g: *Goal, answer: ?[]const u8, worked: bool) ?[]const u8 {
-        if (g.state == .none or (g.checks != null and g.state != .active)) return null;
+        if (g.state == .none or g.state == .paused or (g.checks != null and g.state != .active)) return null;
         // Taken now, since finishing clears the goal.
         const title = g.kind.title();
         const name = @tagName(g.kind);
@@ -298,19 +343,32 @@ pub const Goal = struct {
             .done => {
                 if (!g.accepts(text)) {
                     g.state = .paused;
+                    if (g.review == .local_gap) return switch (g.evaluation.gap().?) {
+                        .failure => |label| g.say("Goal paused: {s} failed. /eval shows checks; /goal resume to retry.", .{label}),
+                        .missing => "Goal paused: no passing verification. /goal resume to run a meaningful m.verify check.",
+                        .stale => "Goal paused: verification predates an edit. /goal resume to recheck.",
+                        .overflow => "Goal paused: too many checks. Start a new goal with at most 32 labels.",
+                    };
                     if (g.review == .missing) {
                         const checks = &g.checks.?;
                         if (checks.overflow or checks.count == 0) return "Goal paused: evidence needs 1-8 criteria. Set a new /goal.";
                         const n = checks.missing().?;
                         return g.say("Goal paused: evidence for goal{d} is {t}. /goal shows all checks; /goal resume continues.", .{ n, checks.items[n - 1].status });
                     }
+                    if (g.checks) |checks| if (checks.feedback) |f|
+                        return g.say("Goal paused: goal{d}: {s}. /eval shows details; /goal resume continues.", .{ f.index, f.text() });
                     return if (g.review == .partial)
                         "Goal paused: review found insufficient evidence for the full objective. /goal resume to address gaps."
                     else
                         "Goal paused: completion review unavailable or input too long. /goal resume to retry.";
                 }
                 const turns = g.turns;
+                // Retain only local labels and outcomes for /eval, not the objective.
+                g.evaluation.target = null;
+                g.evaluation.initial = null;
+                const evaluation = g.evaluation;
                 g.clear();
+                g.evaluation = evaluation;
                 return g.say("{s} done in {d} turn{s}.", .{ title, turns, if (turns == 1) "" else "s" });
             },
             .blocked => {
@@ -422,7 +480,7 @@ test "a report cannot satisfy missing checks; resume preserves labels and replac
     defer g.deinit();
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
-    try env.put("PENGU_GOAL_REVIEW", "evidence");
+    try env.put("NOAH_GOAL_REVIEW", "evidence");
     try g.set(.goal, "Review diff; merge safely");
     g.enableEvidence(&env);
     g.checks.?.record("goal1", 0, "diff-test");
@@ -443,7 +501,7 @@ test "saved goal owns restored text, drops commands and never restores a pass" {
     var g: Goal = .{ .gpa = std.testing.allocator };
     defer g.deinit();
     try g.set(.goal, "diff;merge");
-    g.checks = Checks.init(g.objective);
+    g.enableReview();
     g.checks.?.record("goal1", 0, "private-expanded-argument");
     g.checks.?.record("goal2", 1, "different-command");
     const encoded = try std.json.Stringify.valueAlloc(g.gpa, g.snapshot(), .{});
@@ -451,6 +509,7 @@ test "saved goal owns restored text, drops commands and never restores a pass" {
     try std.testing.expect(std.mem.find(u8, encoded, "private-expanded-argument") == null);
     try g.restore(g.snapshot());
     try std.testing.expect(g.state == .paused);
+    try std.testing.expect(g.checks.?.semantic);
     try std.testing.expectEqualStrings("diff", g.checks.?.items[0].criterion);
     try std.testing.expect(g.checks.?.items[0].status == .stale);
     try std.testing.expect(g.checks.?.items[1].status == .failed);
@@ -469,7 +528,7 @@ test "ordinary chat holds the original scope without automatic turns and keeps b
     const request = "Create alpha.txt and write beta.txt";
     try t.expectEqualStrings(request, try g.chat(a, &env, request));
     try t.expect(g.state == .none);
-    try env.put("PENGU_GOAL_REVIEW", "evidence");
+    try env.put("NOAH_GOAL_REVIEW", "evidence");
     _ = try g.chat(a, &env, request);
     g.checks.?.capture(t.io);
     try t.expect(g.settle("All done!", false) != null and g.state == .paused);

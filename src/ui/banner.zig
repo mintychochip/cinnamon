@@ -4,33 +4,28 @@
 const std = @import("std");
 const tui = @import("tui");
 
-const spans = [_]tui.Span{
-    .{ .text = "◆ Pengu", .style = .{ .fg = .{ .indexed = 141 }, .bold = true } },
-    .{ .text = "  latency first", .style = .{ .dim = true } },
-};
-
 const christmas = [_]tui.Span{
-    .{ .text = "✦ Pengu", .style = .{ .fg = .{ .indexed = 114 }, .bold = true } },
+    .{ .text = "✦ Noah", .style = .{ .fg = .{ .indexed = 114 }, .bold = true } },
     .{ .text = "  Merry Christmas", .style = .{ .fg = .{ .indexed = 203 }, .bold = true } },
 };
 
 /// A blank row either side of the line.
 pub const rows = 3;
 
-pub fn draw(view: tui.View) !void {
-    return drawSpans(view, &spans);
-}
-
 pub fn drawChristmas(view: tui.View) !void {
-    return drawSpans(view, &christmas);
+    var x: usize = 0;
+    for (christmas) |span| {
+        if (x >= view.cols) return;
+        x += try view.text(x, 1, span.text, span.style);
+    }
 }
 
 const wordmark = [_][]const u8{
-    "██████▄ ███████ ██▄  ██ ▄██████ ██   ██",
-    "██   ██ ██      ███▄ ██ ██      ██   ██",
-    "██████▀ ██████  ██ █▄██ ██  ███ ██   ██",
-    "██      ██      ██  ███ ██   ██ ██   ██",
-    "██      ███████ ██   ██ ▀█████▀ ▀█████▀",
+    "██▄  ██ ▄█████▄ ▄█████▄ ██   ██",
+    "███▄ ██ ██   ██ ██   ██ ██   ██",
+    "██ █▄██ ██   ██ ███████ ███████",
+    "██  ███ ██   ██ ██   ██ ██   ██",
+    "██   ██ ▀█████▀ ██   ██ ██   ██",
 };
 const gold: tui.Style = .{ .fg = .{ .indexed = 221 }, .bold = true };
 const red: tui.Style = .{ .fg = .{ .indexed = 210 }, .bold = true };
@@ -64,7 +59,7 @@ pub fn welcome(view: tui.View) !void {
             try fir(view.sub(x + width + 3, y, 7, 5));
         }
     } else {
-        const name = "✦ Pengu";
+        const name = "✦ Noah";
         _ = try view.text((view.cols -| tui.textWidth(name)) / 2, y, name, .{ .fg = .{ .indexed = 114 }, .bold = true });
     }
     const greeting = "Merry Christmas";
@@ -78,26 +73,18 @@ pub fn welcome(view: tui.View) !void {
     }
 }
 
-fn drawSpans(view: tui.View, line: []const tui.Span) !void {
-    var x: usize = 0;
-    for (line) |span| {
-        if (x >= view.cols) return;
-        x += try view.text(x, 1, span.text, span.style);
-    }
-}
-
-test "the banner is one line that fits any width" {
+test "the Christmas greeting is one line that fits any width" {
     const testing = std.testing;
     var canvas = tui.Canvas.init(testing.allocator);
     defer canvas.deinit();
     for ([_]struct { usize, bool }{ .{ 104, true }, .{ 30, true }, .{ 8, false }, .{ 1, false } }) |case| {
         const view = try canvas.begin(.{ .cols = case[0], .rows = rows });
-        try draw(view);
+        try drawChristmas(view);
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
         try canvas.write(&out.writer);
-        try testing.expect(std.mem.find(u8, out.written(), "◆") != null);
-        try testing.expectEqual(case[1], std.mem.find(u8, out.written(), "latency first") != null);
+        try testing.expect(std.mem.find(u8, out.written(), "✦") != null);
+        try testing.expectEqual(case[1], std.mem.find(u8, out.written(), "Merry Christmas") != null);
     }
 }
 
@@ -120,7 +107,7 @@ test "Christmas welcome centers the wordmark and falls back to text in small pan
         var lines = std.mem.splitScalar(u8, out.written(), '\n');
         const height: usize = if (case.large) 7 else 3;
         for (0..(case.height - height) / 2) |_| try testing.expectEqualStrings("", lines.next().?);
-        try testing.expect(std.mem.find(u8, lines.next().?, if (case.large) wordmark[0] else "✦ Pengu") != null);
+        try testing.expect(std.mem.find(u8, lines.next().?, if (case.large) wordmark[0] else "✦ Noah") != null);
         for (1..height - 1) |_| _ = lines.next();
         try testing.expect(std.mem.find(u8, lines.next().?, "Merry Christmas") != null);
     }

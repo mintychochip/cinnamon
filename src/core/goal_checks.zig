@@ -5,7 +5,7 @@ const artifact = @import("artifact.zig");
 const criteria = @import("criteria.zig");
 const Str = []const u8;
 pub const limit = 8;
-pub const Status = enum { missing, failed, stale, passed, oversized, artifact_unverified };
+pub const Status = enum { missing, failed, stale, passed, oversized, artifact_unverified, trivial };
 const Check = struct {
     criterion: Str = "", // borrows the goal's owned objective
     status: Status = .missing,
@@ -18,6 +18,19 @@ const Check = struct {
 items: [limit]Check = @splat(.{}),
 count: usize = 0,
 overflow: bool = false,
+semantic: bool = false,
+feedback: ?Feedback = null,
+
+pub const Feedback = struct {
+    index: usize, // one-based, like goalN
+    reason: Reason,
+
+    pub const Reason = enum { weak, gap };
+
+    pub fn text(f: Feedback) Str {
+        return if (f.reason == .weak) "weak check" else "report gap";
+    }
+};
 
 pub fn init(objective: Str) Checks {
     return parse(objective, false);
@@ -94,6 +107,14 @@ pub fn record(c: *Checks, label: Str, rc: u8, command: Str) void {
         item.status = .oversized;
         return;
     }
+    if (c.semantic) {
+        var words = std.mem.tokenizeScalar(u8, cmd, ' ');
+        const name = std.fs.path.basename(words.next() orelse "");
+        for ([_]Str{ "true", ":", "echo", "printf", "" }) |noop| if (std.mem.eql(u8, name, noop)) {
+            item.status = .trivial;
+            return;
+        };
+    }
     @memcpy(item.command[0..cmd.len], cmd);
     item.len = cmd.len;
     item.status = .passed;
@@ -109,6 +130,7 @@ pub fn summary(c: *const Checks, arena: std.mem.Allocator) !Str {
     var out: std.Io.Writer.Allocating = .init(arena);
     errdefer out.deinit();
     for (c.items[0..c.count], 1..) |item, n| try out.writer.print("\ngoal{d} [{t}]: {s}", .{ n, item.status, item.criterion });
+    if (c.feedback) |f| try out.writer.print("\nLast review — goal{d}: {s}. {s}", .{ f.index, f.text(), if (f.reason == .weak) "Exercise the requested behavior, not just a prerequisite." else "Explain the observed outcome and any remaining limitation." });
     return out.toOwnedSlice();
 }
 
@@ -139,10 +161,13 @@ pub fn allDirect(c: *const Checks) bool {
     return true;
 }
 
-pub fn payload(c: *const Checks, arena: std.mem.Allocator) !Str {
+pub const ReviewInput = struct { entries: []const Entry, report: Str };
+
+pub fn payload(c: *const Checks, arena: std.mem.Allocator, report: Str) !Str {
     if (c.overflow or c.count == 0 or c.missing() != null) return error.Incomplete;
     var entries: [limit]Entry = undefined;
     for (c.items[0..c.count], 0..) |*item, i| entries[i] = .{ .criterion = item.criterion, .command = item.command[0..item.len] };
+    if (c.semantic) return std.json.Stringify.valueAlloc(arena, ReviewInput{ .entries = entries[0..c.count], .report = report }, .{});
     return std.json.Stringify.valueAlloc(arena, entries[0..c.count], .{});
 }
 
@@ -159,7 +184,7 @@ test "every clause needs a fresh success, not an unrelated label or earlier pass
     c.invalidate();
     try std.testing.expectEqual(@as(?usize, 1), c.missing());
     const too_many = init("1;2;3;4;5;6;7;8;9");
-    try std.testing.expectError(error.Incomplete, too_many.payload(std.testing.allocator));
+    try std.testing.expectError(error.Incomplete, too_many.payload(std.testing.allocator, ""));
 }
 
 test "raw shell rewrites, unchanged deliverables and missing outputs cannot earn a pass" {

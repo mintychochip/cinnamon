@@ -22,7 +22,7 @@ class Browser:
     def __init__(self, executable=None, *, paced=False, headed=False):
         self.headed = headed
         self.flags = () if paced or headed else FAST_FRAMES
-        self.executable = executable or os.getenv('PENGU_CHROME') or 'google-chrome'
+        self.executable = executable or os.getenv('NOAH_CHROME') or 'google-chrome'
 
     def __enter__(self):
         self.profile = tempfile.TemporaryDirectory()

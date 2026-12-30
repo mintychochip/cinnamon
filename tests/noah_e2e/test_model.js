@@ -4,7 +4,7 @@ const {examples, training, generate} = require('./train.js');
 
 const source = fs.readFileSync(`${__dirname}/model.js`, 'utf8');
 const train = training();
-assert.equal(source, generate(train), 'rerun node tests/pengu_e2e/train.js');
+assert.equal(source, generate(train), 'rerun node tests/noah_e2e/train.js');
 const confidence = new Function(`${source}\nreturn confidence;`)();
 assert.equal(confidence([]), 0);
 assert.ok(confidence([{score: 1}]) > 0.9);

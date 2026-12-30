@@ -1,4 +1,4 @@
-//! User defaults in `settings.json`, shared by startup, `pengu settings`,
+//! User defaults in `settings.json`, shared by startup, `noah settings`,
 //! and `/settings`. Credentials deliberately stay in `auth.json`.
 
 const std = @import("std");
@@ -21,6 +21,9 @@ pub const Christmas = enum { auto, on, off };
 
 pub const Compaction = enum { auto, shake, compact, handoff, off };
 pub const Isolation = enum { auto, worktree, vfs, snapshot, shared };
+/// Which agent skills the system prompt lists. Personal ones aren't on by
+/// default: every description costs tokens in each request.
+pub const Skills = enum { project, all, off };
 
 pub const StatsDisplay = struct {
     enabled: bool = true,
@@ -37,6 +40,7 @@ pub const StatsDisplay = struct {
 pub const Key = enum {
     compaction,
     isolation,
+    skills,
     provider,
     model,
     base_url,
@@ -62,6 +66,8 @@ pub const Key = enum {
     theme,
     /// Snow and a festive greeting, on in December unless overridden.
     christmas,
+    /// The pixel person above the composer. Interactive only.
+    pet,
 
     pub fn parse(text: []const u8) ?Key {
         if (std.mem.eql(u8, text, "base-url")) return .base_url;
@@ -98,7 +104,7 @@ pub const Key = enum {
 };
 
 const stats_option_keys = [_]Key{ .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context };
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .isolation, .compaction, .decider, .theme, .christmas };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .isolation, .skills, .compaction, .decider, .theme, .christmas, .pet };
 
 const Value = union(enum) {
     text: []const u8,
@@ -109,8 +115,10 @@ const Value = union(enum) {
     stats: bool,
     compaction: Compaction,
     isolation: Isolation,
+    skills: Skills,
     notify: bool,
     christmas: Christmas,
+    pet: bool,
 
     fn display(value: Value) []const u8 {
         return switch (value) {
@@ -119,14 +127,15 @@ const Value = union(enum) {
             .mode => |mode| mode.name(),
             .compaction => |mode| @tagName(mode),
             .isolation => |mode| @tagName(mode),
+            .skills => |choice| @tagName(choice),
             .thinking => |level| @tagName(level),
             .christmas => |choice| @tagName(choice),
-            .trace, .stats, .notify => |on| if (on) "on" else "off",
+            .trace, .stats, .notify, .pet => |on| if (on) "on" else "off",
         };
     }
 };
 
-/// The role pengu starts in. It isn't stored with the other roles: the
+/// The role noah starts in. It isn't stored with the other roles: the
 /// saved provider or endpoint, model, mode and thinking are default.
 pub const default_role = "default";
 
@@ -144,7 +153,7 @@ pub const Role = struct {
     description: ?[]const u8 = null,
     /// Instructions added to the subagent's own system prompt.
     prompt: ?[]const u8 = null,
-    /// Ships with pengu and isn't in the settings file.
+    /// Ships with noah and isn't in the settings file.
     builtin: bool = false,
 
     /// No model of its own: `pick.zig` chooses one when it's launched.
@@ -215,12 +224,14 @@ pub const Settings = struct {
     stats_options: std.EnumArray(StatsDisplay.Option, ?bool) = .initFill(null),
     compaction: ?Compaction = null,
     isolation: ?Isolation = null,
+    skills: ?Skills = null,
     notify: ?bool = null,
     decider: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     christmas: Christmas = .auto,
+    pet: ?bool = null,
     /// Keys this version doesn't know, kept intact across writes so a
-    /// newer pengu's settings survive an older binary editing one value.
+    /// newer noah's settings survive an older binary editing one value.
     extra: std.json.ObjectMap = .empty,
     /// Parsed from the `roles` object, whose raw form stays in `extra` so
     /// fields from another version survive a write.
@@ -265,10 +276,12 @@ pub const Settings = struct {
         s.stats_options = .initFill(null);
         s.compaction = null;
         s.isolation = null;
+        s.skills = null;
         s.notify = null;
         s.decider = null;
         s.theme = null;
         s.christmas = .auto;
+        s.pet = null;
         s.extra = .empty;
         s.roles = .empty;
 
@@ -388,7 +401,7 @@ pub const Settings = struct {
 
     pub fn setRole(s: *Settings, role: Role) !void {
         if (eql(role.name, default_role))
-            return s.fail("default is the model pengu starts on; change provider and model, or pick it in /settings roles", .{});
+            return s.fail("default is the model noah starts on; change provider and model, or pick it in /settings roles", .{});
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
@@ -425,7 +438,7 @@ pub const Settings = struct {
         if (eql(name, default_role)) {
             // Only an ignored entry from before can be cleared here.
             if (!roles.orderedRemove(name))
-                return s.fail("default is the model pengu starts on, so it can't be removed", .{});
+                return s.fail("default is the model noah starts on, so it can't be removed", .{});
             try s.extra.put(s.arena, "roles", .{ .object = roles });
             try s.save();
             return true;
@@ -441,11 +454,11 @@ pub const Settings = struct {
         return true;
     }
 
-    /// Puts a role that ships with pengu back the way it came.
+    /// Puts a role that ships with noah back the way it came.
     fn resetRole(s: *Settings, name: []const u8) !void {
         if (eql(name, default_role))
-            return s.fail("default is the model pengu starts on, so there's no shipped one to go back to", .{});
-        if (builtinRole(name) == null) return s.fail("\"{s}\" doesn't ship with pengu, so there's no default to go back to", .{shown(name)});
+            return s.fail("default is the model noah starts on, so there's no shipped one to go back to", .{});
+        if (builtinRole(name) == null) return s.fail("\"{s}\" doesn't ship with noah, so there's no default to go back to", .{shown(name)});
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
@@ -532,6 +545,7 @@ pub const Settings = struct {
         if (s.trace) |value| try object.put(s.arena, "trace", .{ .bool = value });
         if (s.compaction) |value| try object.put(s.arena, "compaction", .{ .string = @tagName(value) });
         if (s.isolation) |value| try object.put(s.arena, "isolation", .{ .string = @tagName(value) });
+        if (s.skills) |value| try object.put(s.arena, "skills", .{ .string = @tagName(value) });
         if (s.stats) |value| try object.put(s.arena, "stats", .{ .bool = value });
         for (stats_option_keys) |key| {
             if (s.stats_options.get(key.statsOption().?)) |value| try object.put(s.arena, @tagName(key), .{ .bool = value });
@@ -540,6 +554,7 @@ pub const Settings = struct {
         if (s.decider) |value| try object.put(s.arena, "decider", .{ .string = value });
         if (s.theme) |value| try object.put(s.arena, "theme", .{ .string = value });
         if (s.christmas != .auto) try object.put(s.arena, "christmas", .{ .string = @tagName(s.christmas) });
+        if (s.pet) |value| try object.put(s.arena, "pet", .{ .bool = value });
         var it = s.extra.iterator();
         while (it.next()) |entry| try object.put(s.arena, entry.key_ptr.*, entry.value_ptr.*);
 
@@ -563,10 +578,12 @@ pub const Settings = struct {
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.set(key.statsOption().?, value.stats),
             .compaction => s.compaction = value.compaction,
             .isolation => s.isolation = value.isolation,
+            .skills => s.skills = value.skills,
             .notify => s.notify = value.notify,
             .decider => s.decider = value.text,
             .theme => s.theme = value.text,
             .christmas => s.christmas = value.christmas,
+            .pet => s.pet = value.pet,
         }
     }
 
@@ -583,10 +600,12 @@ pub const Settings = struct {
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.get(key.statsOption().?) != null,
             .compaction => s.compaction != null,
             .isolation => s.isolation != null,
+            .skills => s.skills != null,
             .notify => s.notify != null,
             .decider => s.decider != null,
             .theme => s.theme != null,
             .christmas => s.christmas != .auto,
+            .pet => s.pet != null,
         };
         switch (key) {
             .provider => s.provider = null,
@@ -600,10 +619,12 @@ pub const Settings = struct {
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.set(key.statsOption().?, null),
             .compaction => s.compaction = null,
             .isolation => s.isolation = null,
+            .skills => s.skills = null,
             .notify => s.notify = null,
             .decider => s.decider = null,
             .theme => s.theme = null,
             .christmas => s.christmas = .auto,
+            .pet => s.pet = null,
         }
         return existed;
     }
@@ -613,6 +634,7 @@ pub const Settings = struct {
             .trace => .{ .trace = on },
             .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => .{ .stats = on },
             .notify => .{ .notify = on },
+            .pet => .{ .pet = on },
             else => unreachable,
         };
     }
@@ -621,7 +643,7 @@ pub const Settings = struct {
         switch (key) {
             .provider => {
                 if (auth.find(text) == null)
-                    return s.fail("unknown provider \"{s}\"; run pengu providers", .{shown(text)});
+                    return s.fail("unknown provider \"{s}\"; run noah providers", .{shown(text)});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .model => {
@@ -656,7 +678,9 @@ pub const Settings = struct {
                 return s.fail("compaction must be auto, shake, compact, handoff, or off", .{}) },
             .isolation => return .{ .isolation = std.meta.stringToEnum(Isolation, text) orelse
                 return s.fail("isolation must be auto, worktree, vfs, snapshot, or shared", .{}) },
-            .trace, .stats, .notify, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
+            .skills => return .{ .skills = std.meta.stringToEnum(Skills, text) orelse
+                return s.fail("skills must be project, all, or off", .{}) },
+            .trace, .stats, .notify, .pet, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
                 const on = parseSwitch(text) orelse return s.fail("{s} must be on or off", .{key.name()});
                 return switchValue(key, on);
             },
@@ -670,12 +694,12 @@ pub const Settings = struct {
     /// subagents, which receive their parent's exact selection, unaffected.
     pub fn choose(s: *const Settings, launch: auth.Auth.Choice) auth.Auth.Choice {
         if (launch.provider != null or launch.base_url != null) return launch;
-        if (s.env.get("PENGU_PROVIDER") != null or s.env.get("PENGU_BASE_URL") != null) return launch;
+        if (s.env.get("NOAH_PROVIDER") != null or s.env.get("NOAH_BASE_URL") != null) return launch;
         var result = launch;
-        if (result.model == null and s.env.get("PENGU_MODEL") == null)
+        if (result.model == null and s.env.get("NOAH_MODEL") == null)
             result.model = s.model;
-        if (result.mode == null and s.env.get("PENGU_MODE") == null) result.mode = s.mode;
-        if (result.thinking == null and s.env.get("PENGU_THINKING") == null) result.thinking = s.thinking;
+        if (result.mode == null and s.env.get("NOAH_MODE") == null) result.mode = s.mode;
+        if (result.thinking == null and s.env.get("NOAH_THINKING") == null) result.thinking = s.thinking;
         // Published levels only describe the model they were read for.
         if (result.model != null and s.model != null and eql(result.model.?, s.model.?)) result.thinking_levels = s.thinking_levels;
         result.provider = s.provider;
@@ -695,12 +719,14 @@ pub const Settings = struct {
             .trace => if (s.trace) |on| if (on) "on" else "off" else null,
             .compaction => if (s.compaction) |mode| @tagName(mode) else null,
             .isolation => if (s.isolation) |mode| @tagName(mode) else null,
+            .skills => if (s.skills) |choice| @tagName(choice) else null,
             .stats => if (s.stats) |on| if (on) "on" else "off" else null,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => if (s.stats_options.get(key.statsOption().?)) |on| if (on) "on" else "off" else null,
             .notify => if (s.notify) |on| if (on) "on" else "off" else null,
             .decider => s.decider,
             .theme => s.theme,
             .christmas => if (s.christmas == .auto) null else @tagName(s.christmas),
+            .pet => if (s.pet) |on| if (on) "on" else "off" else null,
         };
     }
 
@@ -721,11 +747,23 @@ pub const Settings = struct {
         return s.notify orelse true;
     }
 
+    fn skillsOverride(s: *const Settings) ?Skills {
+        return std.meta.stringToEnum(Skills, s.env.get("NOAH_SKILLS") orelse return null);
+    }
+
+    pub fn skillsChoice(s: *const Settings) Skills {
+        return s.skillsOverride() orelse s.skills orelse .project;
+    }
+
+    pub fn petEnabled(s: *const Settings) bool {
+        return s.pet orelse false;
+    }
+
     fn christmasOverride(s: *const Settings) ?bool {
         return switch (s.christmas) {
             .on => true,
             .off => false,
-            .auto => if (s.env.get("PENGU_CHRISTMAS")) |value| if (eql(value, "1")) true else if (eql(value, "0")) false else null else null,
+            .auto => if (s.env.get("NOAH_CHRISTMAS")) |value| if (eql(value, "1")) true else if (eql(value, "0")) false else null else null,
         };
     }
 
@@ -734,25 +772,25 @@ pub const Settings = struct {
     }
 
     pub fn traceEnabled(s: *const Settings) bool {
-        if (s.env.get("PENGU_TRACE")) |value| return !std.mem.eql(u8, value, "0");
+        if (s.env.get("NOAH_TRACE")) |value| return !std.mem.eql(u8, value, "0");
         return s.trace orelse true;
     }
 
     pub fn effective(s: *const Settings, key: Key) Effective {
-        const env_base = s.env.get("PENGU_BASE_URL");
-        const env_provider = s.env.get("PENGU_PROVIDER");
+        const env_base = s.env.get("NOAH_BASE_URL");
+        const env_provider = s.env.get("NOAH_PROVIDER");
         const custom = env_base != null or (env_provider == null and s.base_url != null);
         return switch (key) {
             .provider => if (env_base != null)
                 .{ .source = "custom endpoint" }
             else if (env_provider) |value|
-                .{ .value = shown(value), .source = "PENGU_PROVIDER" }
+                .{ .value = shown(value), .source = "NOAH_PROVIDER" }
             else if (s.provider) |value|
                 .{ .value = value, .source = "saved" }
             else
                 .{ .source = if (custom) "custom endpoint" else "login default" },
-            .model => if (s.env.get("PENGU_MODEL")) |value|
-                .{ .value = shown(value), .source = "PENGU_MODEL" }
+            .model => if (s.env.get("NOAH_MODEL")) |value|
+                .{ .value = shown(value), .source = "NOAH_MODEL" }
             else if (env_base != null or env_provider != null)
                 .{ .source = if (s.model != null) "saved value ignored for this selection" else if (custom) "required for the custom endpoint" else "provider default" }
             else if (s.model) |value|
@@ -760,9 +798,9 @@ pub const Settings = struct {
             else
                 .{ .source = if (custom) "required for the custom endpoint" else "provider default" },
             .base_url => if (env_base) |value|
-                .{ .value = safeUrl(value) orelse "<private or invalid URL>", .source = "PENGU_BASE_URL" }
+                .{ .value = safeUrl(value) orelse "<private or invalid URL>", .source = "NOAH_BASE_URL" }
             else if (env_provider != null)
-                .{ .source = if (s.base_url != null) "saved value ignored while PENGU_PROVIDER is set" else "provider default" }
+                .{ .source = if (s.base_url != null) "saved value ignored while NOAH_PROVIDER is set" else "provider default" }
             else if (s.base_url) |value|
                 .{ .value = value, .source = "saved" }
             else
@@ -771,30 +809,34 @@ pub const Settings = struct {
                 .{ .value = @tagName(s.protocol.?), .source = "saved · custom only" }
             else
                 .{ .value = "chat", .source = "default · custom only" },
-            .mode => if (s.env.get("PENGU_MODE")) |value|
-                .{ .value = shown(value), .source = "PENGU_MODE" }
+            .mode => if (s.env.get("NOAH_MODE")) |value|
+                .{ .value = shown(value), .source = "NOAH_MODE" }
             else if (s.mode != null and (env_base != null or env_provider != null))
                 .{ .source = "saved value ignored for this selection" }
             else if (s.mode) |value|
                 .{ .value = value.name(), .source = "saved" }
             else
                 .{ .value = "none", .source = "provider default" },
-            .thinking => if (s.env.get("PENGU_THINKING")) |value|
-                .{ .value = shown(value), .source = "PENGU_THINKING" }
+            .thinking => if (s.env.get("NOAH_THINKING")) |value|
+                .{ .value = shown(value), .source = "NOAH_THINKING" }
             else if (s.thinking != null and (env_base != null or env_provider != null))
                 .{ .source = "saved value ignored for this selection" }
             else if (s.thinking) |value|
                 .{ .value = @tagName(value), .source = "saved" }
             else
                 .{ .value = "auto", .source = "provider default" },
-            .trace => if (s.env.get("PENGU_TRACE")) |value|
-                .{ .value = if (std.mem.eql(u8, value, "0")) "off" else "on", .source = "PENGU_TRACE" }
+            .trace => if (s.env.get("NOAH_TRACE")) |value|
+                .{ .value = if (std.mem.eql(u8, value, "0")) "off" else "on", .source = "NOAH_TRACE" }
             else if (s.trace) |on|
                 .{ .value = if (on) "on" else "off", .source = "saved" }
             else
                 .{ .value = "on", .source = "default" },
             .compaction => .{ .value = @tagName(s.compaction orelse .auto), .source = if (s.compaction != null) "saved" else "default" },
             .isolation => .{ .value = @tagName(s.isolation orelse .auto), .source = if (s.isolation != null) "saved" else "default" },
+            .skills => .{
+                .value = @tagName(s.skillsChoice()),
+                .source = if (s.skillsOverride() != null) "NOAH_SKILLS" else if (s.skills != null) "saved" else "default",
+            },
             .stats => .{
                 .value = if (s.statsEnabled()) "on" else "off",
                 .source = if (s.stats != null) "saved · chat only" else "default · chat only",
@@ -810,7 +852,11 @@ pub const Settings = struct {
             .decider => .{ .value = s.decider orelse "auto", .source = if (s.decider != null) "saved" else "default · a local laya-serve when it's up" },
             .christmas => .{
                 .value = if (s.christmasEnabled()) "on" else "off",
-                .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "PENGU_CHRISTMAS" else "default · December only",
+                .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "NOAH_CHRISTMAS" else "default · December only",
+            },
+            .pet => .{
+                .value = if (s.petEnabled()) "on" else "off",
+                .source = if (s.pet != null) "saved · chat only" else "default · chat only",
             },
             .theme => .{
                 .value = s.theme orelse themes.terminal_id,
@@ -820,33 +866,34 @@ pub const Settings = struct {
     }
 
     /// The catalog provider settings or the environment select, for the
-    /// marker in `pengu providers`. Null means a custom endpoint or the
+    /// marker in `noah providers`. Null means a custom endpoint or the
     /// login default decides.
     pub fn selectedProvider(s: *const Settings) ?[]const u8 {
-        if (s.env.get("PENGU_BASE_URL") != null) return null;
-        if (s.env.get("PENGU_PROVIDER")) |id| return id;
+        if (s.env.get("NOAH_BASE_URL") != null) return null;
+        if (s.env.get("NOAH_PROVIDER")) |id| return id;
         return s.provider;
     }
 
     pub fn customEndpoint(s: *const Settings) bool {
-        return s.env.get("PENGU_BASE_URL") != null or
-            (s.env.get("PENGU_PROVIDER") == null and s.base_url != null);
+        return s.env.get("NOAH_BASE_URL") != null or
+            (s.env.get("NOAH_PROVIDER") == null and s.base_url != null);
     }
 
     pub fn override(s: *const Settings, key: Key) ?[]const u8 {
-        const selection: ?[]const u8 = if (s.env.get("PENGU_BASE_URL") != null)
-            "PENGU_BASE_URL"
-        else if (s.env.get("PENGU_PROVIDER") != null)
-            "PENGU_PROVIDER"
+        const selection: ?[]const u8 = if (s.env.get("NOAH_BASE_URL") != null)
+            "NOAH_BASE_URL"
+        else if (s.env.get("NOAH_PROVIDER") != null)
+            "NOAH_PROVIDER"
         else
             null;
         return switch (key) {
             .provider, .base_url, .protocol => selection,
-            .model => if (s.env.get("PENGU_MODEL") != null) "PENGU_MODEL" else selection,
-            .mode => if (s.env.get("PENGU_MODE") != null) "PENGU_MODE" else selection,
-            .thinking => if (s.env.get("PENGU_THINKING") != null) "PENGU_THINKING" else selection,
-            .trace => if (s.env.get("PENGU_TRACE") != null) "PENGU_TRACE" else null,
-            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .isolation, .compaction, .decider, .theme, .christmas => null,
+            .model => if (s.env.get("NOAH_MODEL") != null) "NOAH_MODEL" else selection,
+            .mode => if (s.env.get("NOAH_MODE") != null) "NOAH_MODE" else selection,
+            .thinking => if (s.env.get("NOAH_THINKING") != null) "NOAH_THINKING" else selection,
+            .trace => if (s.env.get("NOAH_TRACE") != null) "NOAH_TRACE" else null,
+            .skills => if (s.skillsOverride() != null) "NOAH_SKILLS" else null,
+            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .isolation, .compaction, .decider, .theme, .christmas, .pet => null,
         };
     }
 
@@ -1056,8 +1103,8 @@ fn shown(text: []const u8) []const u8 {
     return if (displayable(text)) text else "<invalid>";
 }
 
-/// A custom endpoint pengu is willing to save or print. The key for one
-/// belongs in PENGU_API_KEY, never in the URL, where it would end up in
+/// A custom endpoint noah is willing to save or print. The key for one
+/// belongs in NOAH_API_KEY, never in the URL, where it would end up in
 /// the settings file and in every listing of it.
 pub fn safeUrl(text: []const u8) ?[]const u8 {
     if (!displayable(text) or std.mem.findScalar(u8, text, ' ') != null) return null;
@@ -1074,14 +1121,14 @@ const Ui = struct {
     err: *Io.Writer,
 
     fn problem(ui: Ui, message: []const u8, status: u8, hint: bool) !u8 {
-        try ui.err.print("pengu: {s}\n", .{message});
-        if (hint) try ui.err.writeAll("Try pengu settings --help.\n");
+        try ui.err.print("noah: {s}\n", .{message});
+        if (hint) try ui.err.writeAll("Try noah settings --help.\n");
         try ui.err.flush();
         return status;
     }
 };
 
-/// `pengu settings [list|get <key>|set <key> <value>|unset <key>]`.
+/// `noah settings [list|get <key>|set <key> <value>|unset <key>]`.
 /// Chat gets the overlay in settings_overlay.zig instead of text.
 pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     const ui: Ui = .{ .out = out, .err = err };
@@ -1146,7 +1193,7 @@ pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Wri
         try out.flush();
         return 0;
     }
-    return ui.problem("usage: pengu settings [list] | get <key> | set <key> <value> | unset <key>", 2, true);
+    return ui.problem("usage: noah settings [list] | get <key> | set <key> <value> | unset <key>", 2, true);
 }
 
 /// The choice a subagent launches with once a role is laid over its
@@ -1167,7 +1214,7 @@ pub fn movesEndpoint(role: Role, parent: auth.Auth.Choice) bool {
     return parent.provider == null or !eql(parent.provider.?, id);
 }
 
-const role_usage = "usage: pengu settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--thinking LEVEL] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
+const role_usage = "usage: noah settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--thinking LEVEL] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
 
 fn roleCommand(s: *Settings, ui: Ui, args: []const []const u8) !u8 {
     if (args.len == 0 or (args.len == 1 and eql(args[0], "list"))) {
@@ -1235,9 +1282,9 @@ fn listRoles(s: *Settings, ui: Ui) !void {
     });
     if (s.effective(.mode).value) |mode| if (!eql(mode, "none")) try ui.out.print(", {s} mode", .{mode});
     if (s.effective(.thinking).value) |level| if (!eql(level, "auto")) try ui.out.print(", {s} thinking", .{level});
-    try ui.out.writeAll(") — what pengu starts on\n");
+    try ui.out.writeAll(") — what noah starts on\n");
     if (s.roles.items.len == 0)
-        try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with pengu settings role set <name> --prompt TEXT.\n");
+        try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with noah settings role set <name> --prompt TEXT.\n");
     for (s.roles.items) |role| {
         try ui.out.print("role {s}: {s} ({s}", .{ role.name, role.model, role.provider orelse if (role.auto()) "any signed-in provider" else "parent's provider" });
         if (role.mode) |mode| try ui.out.print(", {s} mode", .{mode.name()});
@@ -1255,7 +1302,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, isolation, compaction, decider, theme, or christmas", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, isolation, skills, compaction, decider, theme, christmas, or pet", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -1266,55 +1313,57 @@ fn list(s: *Settings, ui: Ui) !u8 {
         });
     }
     try listRoles(s, ui);
-    try ui.out.print("\nFile: {s}\nChange one with pengu settings set <key> <value>, or clear it with unset <key>.\n", .{s.path});
+    try ui.out.print("\nFile: {s}\nChange one with noah settings set <key> <value>, or clear it with unset <key>.\n", .{s.path});
     try ui.out.flush();
     return 0;
 }
 
 fn help(s: *Settings, ui: Ui) !u8 {
     try ui.out.writeAll(
-        \\Usage: pengu settings [list]
-        \\       pengu settings get <key>
-        \\       pengu settings set <key> <value>
-        \\       pengu settings unset <key>
-        \\       pengu settings trust [list|add|remove]   (add/remove the current folder)
-        \\       pengu settings role [list]
-        \\       pengu settings role set <name> [<model>] [--provider ID]
+        \\Usage: noah settings [list]
+        \\       noah settings get <key>
+        \\       noah settings set <key> <value>
+        \\       noah settings unset <key>
+        \\       noah settings trust [list|add|remove]   (add/remove the current folder)
+        \\       noah settings role [list]
+        \\       noah settings role set <name> [<model>] [--provider ID]
         \\                               [--mode MODE] [--thinking LEVEL] [--description TEXT]
         \\                               [--prompt TEXT]
-        \\       pengu settings role unset <name>
-        \\       pengu settings role reset <name>
+        \\       noah settings role unset <name>
+        \\       noah settings role reset <name>
         \\
-        \\  provider   catalog provider id (pengu providers)
+        \\  provider   catalog provider id (noah providers)
         \\  model      model name, saved for the current provider or endpoint
         \\  base-url   custom http(s) endpoint, replacing the provider
         \\  protocol   chat, anthropic, or responses, for a custom endpoint
-        \\  mode       inference mode for the current provider (pengu modes)
-        \\  thinking   how hard the saved model reasons (pengu thinking)
+        \\  mode       inference mode for the current provider (noah modes)
+        \\  thinking   how hard the saved model reasons (noah thinking)
         \\  trace      on or off
         \\  compaction  automatic context cleanup: auto, shake, compact, handoff, or off
         \\  isolation  subagents: auto, worktree, vfs, snapshot, or shared (direct writes)
+        \\  skills     listed for the model: project, all (project and personal), or off
         \\  stats      on or off: master switch for chat usage displays
         \\  stats-input, stats-output, stats-rate      on or off: individual metrics
         \\  stats-headers, stats-footer, stats-context on or off: display locations
         \\  notify     on or off: desktop notifications while the terminal is unfocused
         \\  christmas  auto (December only), on, or off: festive greeting and snow
+        \\  pet        on or off: a pixel person above the prompt
         \\  decider    decision model: auto, off, laya, typesafe,
         \\             openrouter/MODEL, or URL#MODEL
         \\  theme      chat colours: terminal, catppuccin-mocha, dracula,
         \\             tokyo-night, nord, rose-pine, gruvbox-dark, one-dark,
         \\             solarized-dark, catppuccin-latte, or solarized-light
         \\
-        \\Default is the role pengu starts in, so provider, base-url, model
+        \\Default is the role noah starts in, so provider, base-url, model
         \\mode and thinking above are default rather than a role you can set or remove.
         \\The other roles name a model that subagents can be given for one kind
         \\of work. Without --provider one runs on the endpoint of the agent
-        \\that starts it. Leave its model out and pengu picks one from its
+        \\that starts it. Leave its model out and noah picks one from its
         \\description and prompt.
         \\
         \\Changing the provider or endpoint clears a model saved for the old
-        \\one. Flags and PENGU_PROVIDER, PENGU_MODEL, PENGU_BASE_URL,
-        \\PENGU_MODE, PENGU_THINKING and PENGU_TRACE win over saved values for one run. Keys and other
+        \\one. Flags and NOAH_PROVIDER, NOAH_MODEL, NOAH_BASE_URL,
+        \\NOAH_MODE, NOAH_THINKING and NOAH_TRACE win over saved values for one run. Keys and other
         \\credentials aren't settings; they stay in the environment or the
         \\credential file.
         \\
@@ -1337,7 +1386,7 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
     const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path});
-    try env.put("PENGU_CONFIG_DIR", dir);
+    try env.put("NOAH_CONFIG_DIR", dir);
     var s = try Settings.init(alloc, std.testing.io, &env);
 
     try s.load();
@@ -1398,6 +1447,18 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     }
     _ = try again.unset(.isolation);
     try std.testing.expect(again.isolation == null);
+    try std.testing.expectEqual(Skills.project, again.skillsChoice());
+    try std.testing.expectError(error.Settings, again.setText(.skills, "personal"));
+    for (std.enums.values(Skills)) |choice| {
+        _ = try again.setText(.skills, @tagName(choice));
+        try again.load();
+        try std.testing.expectEqual(choice, again.skills.?);
+    }
+    try env.put("NOAH_SKILLS", "all");
+    try std.testing.expect(again.skillsChoice() == .all and again.skills == .off);
+    try std.testing.expectEqualStrings("NOAH_SKILLS", again.effective(.skills).source);
+    _ = env.swapRemove("NOAH_SKILLS");
+    try std.testing.expect((try again.unset(.skills)).existed and again.skillsChoice() == .project);
     try std.testing.expectEqualStrings("auto", again.effective(.compaction).value.?);
     try std.testing.expectError(error.Settings, again.setText(.compaction, "unknown"));
     for (std.enums.values(Compaction)) |method| {
@@ -1428,20 +1489,20 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     try std.testing.expectEqualStrings("off", again.savedValue(.notify).?);
     try std.testing.expect((try again.unset(.notify)).existed and again.notifyEnabled());
     try std.testing.expectError(error.Settings, again.setText(.christmas, "maybe"));
-    try env.put("PENGU_CHRISTMAS", "1");
+    try env.put("NOAH_CHRISTMAS", "1");
     try std.testing.expect(again.christmasEnabled());
     _ = try again.setText(.christmas, "off");
     try again.load();
     try std.testing.expectEqual(Christmas.off, again.christmas);
     try std.testing.expect(!again.christmasEnabled());
-    try env.put("PENGU_CHRISTMAS", "0");
+    try env.put("NOAH_CHRISTMAS", "0");
     _ = try again.setText(.christmas, "on");
     try again.load();
     try std.testing.expect(again.christmasEnabled());
     _ = try again.setText(.christmas, "auto");
     try again.load();
     try std.testing.expect(again.savedValue(.christmas) == null and !again.christmasEnabled());
-    try env.put("PENGU_CHRISTMAS", "1");
+    try env.put("NOAH_CHRISTMAS", "1");
     _ = try again.setText(.christmas, "off");
     try std.testing.expect((try again.unset(.christmas)).existed);
     try std.testing.expect(again.christmasEnabled());
@@ -1490,9 +1551,9 @@ test "flags and environment beat saved settings as a whole selection" {
     choice = s.choose(.{ .protocol = .anthropic });
     try std.testing.expectEqual(auth.Protocol.anthropic, choice.protocol.?);
 
-    try env.put("PENGU_PROVIDER", "nvidia");
-    try env.put("PENGU_MODEL", "env-model");
-    try env.put("PENGU_TRACE", "1");
+    try env.put("NOAH_PROVIDER", "nvidia");
+    try env.put("NOAH_MODEL", "env-model");
+    try env.put("NOAH_TRACE", "1");
     choice = s.choose(.{});
     try std.testing.expect(choice.provider == null and choice.base_url == null and choice.model == null);
     try std.testing.expect(s.traceEnabled());
@@ -1505,7 +1566,7 @@ test "roles round-trip, and replace the parent's choice without mixing endpoints
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("PENGU_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var s = try Settings.init(alloc, std.testing.io, &env);
     try s.load();
     // The built-in roles need no file, can be replaced or turned off, and

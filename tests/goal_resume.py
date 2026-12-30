@@ -14,12 +14,12 @@ from goal_evidence import Chat
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/pengu').resolve())
-    with tempfile.TemporaryDirectory(prefix='pengu-goal-resume-') as root:
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/noah').resolve())
+    with tempfile.TemporaryDirectory(prefix='noah-goal-resume-') as root:
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith('PENGU_') and 'API_KEY' not in k and k != 'HF_TOKEN'}
-        env.update(PENGU_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   PENGU_GOAL_REVIEW='evidence', LAYA_API_BASE='http://127.0.0.1:9',
+               if not k.startswith('NOAH_') and 'API_KEY' not in k and k != 'HF_TOKEN'}
+        env.update(NOAH_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+                   NOAH_GOAL_REVIEW='evidence', LAYA_API_BASE='http://127.0.0.1:9',
                    TERM='xterm-256color')
         server = HTTPServer(('127.0.0.1', 0), Chat)
         server.calls = 0
@@ -33,7 +33,7 @@ def main():
                            check=True, stdout=subprocess.DEVNULL)
             with pexpect.spawn(binary, subprocess_args, env=env, cwd=root,
                                dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask pengu')
+                proc.expect_exact('Ask noah')
                 proc.delaybeforesend = None
                 proc.send('/goal Verify addition; Verify subtraction\r')
                 proc.expect_exact('Goal paused: evidence')
@@ -45,10 +45,10 @@ def main():
                 proc.send('/exit\r')
                 proc.expect(pexpect.EOF)
 
-            del env['PENGU_GOAL_REVIEW']
+            del env['NOAH_GOAL_REVIEW']
             with pexpect.spawn(binary, ['--continue'], env=env, cwd=root,
                                dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask pengu')
+                proc.expect_exact('Ask noah')
                 proc.delaybeforesend = None
                 proc.send('/goal\r')
                 proc.expect_exact('goal1 [stale]')
@@ -56,7 +56,7 @@ def main():
                 if server.calls != 2:
                     raise AssertionError(f'continue unexpectedly made chat calls: {server.calls}')
                 proc.send('/new\r')
-                proc.expect_exact('Ask pengu')
+                proc.expect_exact('Ask noah')
                 proc.send('/goal\r')
                 proc.expect_exact('No goal.')
                 proc.send('/resume\r')
@@ -80,7 +80,7 @@ def main():
 
             with pexpect.spawn(binary, ['--continue'], env=env, cwd=root,
                                dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask pengu')
+                proc.expect_exact('Ask noah')
                 proc.delaybeforesend = None
                 proc.send('/goal\r')
                 proc.expect_exact('No goal.')

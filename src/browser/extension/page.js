@@ -1,11 +1,11 @@
 // Runs inside a driven page, in an isolated world the page can't touch.
 // `prefix` marks an embedded frame's controls: "2." makes [2.5 button].
-function penguPage(prefix, op, target, value) {
+function noahPage(prefix, op, target, value) {
   const INTERACTIVE = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=combobox],[contenteditable=""],[contenteditable=true]';
   const BLOCK = /^(address|article|aside|blockquote|dd|div|dl|dt|fieldset|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tr|ul)$/;
-  const refs = globalThis.penguRefs ??= [];
-  const nodeRefs = globalThis.penguNodeRefs ??= [];
-  const prints = globalThis.penguPrints ??= [];
+  const refs = globalThis.noahRefs ??= [];
+  const nodeRefs = globalThis.noahNodeRefs ??= [];
+  const prints = globalThis.noahPrints ??= [];
   const clean = s => (s ?? '').replace(/\s+/g, ' ').trim();
   const visible = el => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
 

@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
-  "name": "Pengu",
+  "name": "Noah",
   "version": "0",
-  "description": "Lets Pengu on this computer drive the tabs it opens and the tabs you share.",
+  "description": "Lets Noah on this computer drive the tabs it opens and the tabs you share.",
   "minimum_chrome_version": "126",
   "permissions": ["alarms", "debugger", "nativeMessaging", "tabs"],
-  "action": { "default_title": "Share this tab with Pengu" },
+  "action": { "default_title": "Share this tab with Noah" },
   "background": { "service_worker": "background.js" }
 }

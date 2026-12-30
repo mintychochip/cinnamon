@@ -365,7 +365,7 @@ pub const Plan = struct {
             error.WorkspaceTooLarge => "workspace edit exceeds rename limits; use the language server directly for large changes",
             else => @errorName(why),
         };
-        try p.err.writeAll("pengu: rename: ");
+        try p.err.writeAll("noah: rename: ");
         try std.json.Stringify.value(path, .{}, p.err);
         try p.err.print(": {s}\n", .{hint});
         try p.err.flush();
@@ -405,7 +405,7 @@ pub const Plan = struct {
                         change.send(scratch.allocator(), env, change.ofEdit(file.orig.path, file.orig.text, file.result, start, old_len, new_len));
                     }
                 } else |why| {
-                    try p.err.print("pengu: rename: stopped after replacing {d} file(s)\n", .{replaced});
+                    try p.err.print("noah: rename: stopped after replacing {d} file(s)\n", .{replaced});
                     return p.failure(file.orig.path, why);
                 }
             }

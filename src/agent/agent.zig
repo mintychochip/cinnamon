@@ -7,9 +7,11 @@ const image = @import("../ui/image.zig");
 const script = @import("../tools/script.zig");
 const goal = @import("goal.zig");
 const rules_mod = @import("rules.zig");
+const skills_mod = @import("skills.zig");
 const plan_mod = @import("plan.zig");
 const compaction = @import("compact.zig");
 const Compaction = @import("../config/settings.zig").Compaction;
+const Skills = @import("../config/settings.zig").Skills;
 const inbox_mod = @import("inbox.zig");
 const Inbox = inbox_mod.Inbox;
 const plugins_mod = @import("../config/plugins.zig");
@@ -33,7 +35,7 @@ const scratch_keep_bytes = 64 * 1024;
 const body_keep_bytes = 64 * 1024;
 
 const preamble =
-    \\You are pengu, a coding agent working in the user's terminal.
+    \\You are noah, a coding agent working in the user's terminal.
     \\Look at the relevant code before changing it. Prefer m.edit over m.write for existing files. Check your work when a quick check exists.
 ;
 const tail = "\nBe concise. Say what you did and anything that failed.";
@@ -67,6 +69,10 @@ pub const Agent = struct {
     project: ?Project = null,
     /// Decides whether AGENTS.md in a folder further up may be read.
     trust: ?rules_mod.Trust = null,
+    /// Which skills the system prompt lists.
+    skills: Skills = .off,
+    /// Where personal skills live; listed only when `skills` is `all`.
+    skills_dir: ?[]const u8 = null,
     /// Says which AGENTS.md files aren't in the prompt and why, or that an
     /// earlier version is; empty when there's nothing to say. `takeRulesNote`
     /// gives each one out once.
@@ -105,7 +111,7 @@ pub const Agent = struct {
     /// switched under their own reasoning.
     pending_thinking: ?Config = null,
     in_turn: bool = false,
-    /// Replaces pengu's built-in system prompt, cwd, and AGENTS.md.
+    /// Replaces noah's built-in system prompt, cwd, and AGENTS.md.
     custom_system: ?[]const u8 = null,
     harness: script.Harness = .a,
     explored: bool = false,
@@ -140,6 +146,7 @@ pub const Agent = struct {
     answer: ?[]const u8 = null,
     /// A goal is set, so a verdict in the answer settles the task list too.
     current_goal: ?*goal.Goal = null,
+    verification: ?*@import("../core/completion.zig") = null,
     review_env: ?*const std.process.Environ.Map = null,
     /// The plan the model offered for this work, if it offered one, and
     /// how this turn is going against it.
@@ -169,7 +176,7 @@ pub const Agent = struct {
         no_tools: bool = false,
         json_object: bool = false,
         max_tokens: ?u32 = null,
-        /// Replaces pengu's built-in system prompt, cwd, and AGENTS.md.
+        /// Replaces noah's built-in system prompt, cwd, and AGENTS.md.
         system_prompt: ?[]const u8 = null,
         /// Where pasted images live; null leaves their markers as text.
         images_dir: ?[]const u8 = null,
@@ -183,12 +190,14 @@ pub const Agent = struct {
         role: Role = .{},
         inbox: ?*const Inbox = null,
         trust: ?rules_mod.Trust = null,
+        skills: Skills = .off,
+        skills_dir: ?[]const u8 = null,
     };
 
     /// What a subagent was launched as; the name is empty without a role.
     pub const Role = struct { name: []const u8 = "", prompt: []const u8 = "", model: []const u8 = "", shown: []const u8 = "" };
 
-    const Project = struct { arena: std.heap.ArenaAllocator, cwd: []const u8, rules: rules_mod.Rules };
+    const Project = struct { arena: std.heap.ArenaAllocator, cwd: []const u8, rules: rules_mod.Rules, skills: []const u8 };
 
     const suffix = "]}";
 
@@ -225,6 +234,8 @@ pub const Agent = struct {
             .role = options.role,
             .inbox = options.inbox,
             .trust = options.trust,
+            .skills = options.skills,
+            .skills_dir = options.skills_dir,
             .harness = options.harness,
             .stats_id = std.fmt.bytesToHex(id, .lower),
         };
@@ -306,6 +317,22 @@ pub const Agent = struct {
         return true;
     }
 
+    /// Like `setRoles`: false while there's a conversation, so a change
+    /// waits for the next one.
+    pub fn setSkills(a: *Agent, choice: Skills) !bool {
+        if (a.skills == choice) return true;
+        if (a.body.writer.end != a.prefix_len) return false;
+        const before = a.skills;
+        a.skills = choice;
+        a.loadProject() catch |err| {
+            a.skills = before;
+            return err;
+        };
+        a.body.writer.end = 0;
+        try a.writeSystem();
+        return true;
+    }
+
     /// Same provider and conversation in another inference mode. The body
     /// opens with the model, which a mode may swap for a variant.
     pub fn setMode(a: *Agent, config: Config) !void {
@@ -369,7 +396,7 @@ pub const Agent = struct {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const why = rules_mod.reason(err);
             if (a.project == null) {
-                try a.out.err.print("pengu: can't read {s}: {s}\n", .{ failed, why });
+                try a.out.err.print("noah: can't read {s}: {s}\n", .{ failed, why });
                 try a.out.err.flush();
                 return error.BadRules;
             }
@@ -383,10 +410,13 @@ pub const Agent = struct {
         if (rules.unread.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, can't be read: {s}", .{try std.mem.join(arena, ", ", rules.unread)}));
         if (rules.untrusted.len > 0)
-            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run pengu settings trust add in its folder, then start pengu again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run noah settings trust add in its folder, then start noah again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
+        const skills: skills_mod.Set = if (a.skills == .off) .{} else try skills_mod.load(arena, a.io, cwd, if (a.skills == .all) a.skills_dir else null, a.trust);
+        if (skills.skipped.len > 0)
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Skills left out: {s}", .{try std.mem.join(arena, ", ", skills.skipped)}));
         try a.setRulesNote(try std.mem.join(arena, ". ", notes.items));
         if (a.project) |*old| old.arena.deinit();
-        a.project = .{ .arena = arena_state, .cwd = cwd, .rules = rules };
+        a.project = .{ .arena = arena_state, .cwd = cwd, .rules = rules, .skills = skills.text };
     }
 
     fn readProject(io: Io, arena: Allocator, trust: ?rules_mod.Trust, failed: *[]const u8) !struct { []const u8, rules_mod.Rules } {
@@ -434,14 +464,15 @@ pub const Agent = struct {
                 .quant => quant_system_prompt,
                 .a, .explore, .cache, .compact, .web_vector, .web_decide => system_prompt,
             };
-            // Muse Code has its own prompt and tools, so pengu's would only
+            // Muse Code has its own prompt and tools, so noah's would only
             // describe things it can't call. The transcript is still
-            // pengu's, though, and nothing in Muse's prompt knows it draws
+            // noah's, though, and nothing in Muse's prompt knows it draws
             // Mermaid; left alone, it hand-draws the diagram in text.
             const own = !a.usesClient();
             break :sys try std.mem.concat(arena, u8, &.{
                 if (own) selected else "",
                 if (own and a.depth == 0 and a.out.mode == .tty) script.interactive_prompt else "",
+                if (own and a.depth == 0 and a.out.mode == .acp) script.acp_prompt else "",
                 if (own and a.depth < script.max_depth) a.roles else "",
                 if (own) a.drivers else "",
                 // agy would tack this onto commands the user has to approve,
@@ -460,6 +491,7 @@ pub const Agent = struct {
                 project.cwd,
                 if (own and a.orientation.len > 0) "\n" else "",
                 if (own) a.orientation else "",
+                if (own) project.skills else "",
                 project.rules.heading,
                 project.rules.text,
             });
@@ -758,11 +790,11 @@ pub const Agent = struct {
             var checklist_closed = false;
             if (reply.calls.items.len > 0) if (a.before_tools) |hook| hook.run(hook.ctx);
             for (reply.calls.items) |*c| {
-                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth };
+                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth, .evaluation = a.verification };
                 if (a.current_goal) |g| {
-                    if (g.state == .active) if (g.checks) |*checks| {
-                        evidence.goal_checks = checks;
-                    };
+                    if (g.state == .active and g.kind == .goal) {
+                        if (g.checks) |*checks| evidence.goal_checks = checks else evidence.evaluation = &g.evaluation;
+                    }
                 }
                 const started: ?Trace.Started = if (a.trace != null) Trace.begin(a.io) else null;
                 const span_id = if (a.trace) |t| t.spanId(arena) catch null else null;
@@ -815,7 +847,7 @@ pub const Agent = struct {
                     }, arena, a.io);
                 };
                 if (a.current_goal) |g| {
-                    if (g.state != .active and evidence.edited_files.items.len > 0) if (g.checks) |*checks| checks.invalidate();
+                    if (g.state != .active and evidence.edited_files.items.len > 0) g.invalidateChecks();
                 }
                 if (!result.ok) {
                     if (evidence.goal_checks) |checks| checks.invalidate();
@@ -840,7 +872,7 @@ pub const Agent = struct {
             if (results.items.len != 0 and !interrupt.requested()) {
                 const last = &results.items[results.items.len - 1];
                 if (checklist_closed and a.planning.plans_this_turn > 0) if (a.planning.current) |plan| {
-                    if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[pengu: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
+                    if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[noah: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
                 };
                 if (try a.out.todoNudge(arena)) |nudge|
                     last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
@@ -1066,7 +1098,7 @@ pub const Agent = struct {
     }
 
     /// Muse Code runs its own tools, so it gets the inbox as a shell
-    /// command rather than one of pengu's functions.
+    /// command rather than one of noah's functions.
     pub fn inboxCommand(a: *const Agent) []const u8 {
         return if (a.usesClient()) inbox_mod.shell_command else "m.inbox";
     }
@@ -1183,7 +1215,7 @@ pub const Agent = struct {
                 return a.provider.fail("{s}", .{result.failure orelse "the client stopped without an answer"});
             }
             try a.message("assistant", result.text.items);
-            if (!a.usesAgy() and !result.model_used) a.out.warn("muse didn't report using {s}; pengu models muse-code lists its models", .{a.config.model});
+            if (!a.usesAgy() and !result.model_used) a.out.warn("muse didn't report using {s}; noah models muse-code lists its models", .{a.config.model});
             if (a.out.composer != null) {
                 try a.out.modelProgress(false, result.tokens.output);
                 a.out.modelDone(result.context orelse result.tokens.input);
@@ -1988,7 +2020,7 @@ test "default Anthropic arm emits valid JSON with bounded cache_control breakpoi
         .protocol = .anthropic,
         .oauth = true,
         .headers = &.{},
-        .user_agent = "pengu-test",
+        .user_agent = "noah-test",
     };
 
     var a_agent = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, oauth_cfg, 0, .{ .harness = .a });
@@ -2504,7 +2536,7 @@ test "a muse agent learns the transcript draws mermaid" {
     var sink: Io.Writer.Discarding = .init(&sink_buf);
     var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
     var dummy_provider: Provider = undefined;
-    // Muse Code skips pengu's prompt, and its own tells it to draw with
+    // Muse Code skips noah's prompt, and its own tells it to draw with
     // text characters. Without this piece it hand-draws the architecture
     // in a text fence, which is exactly what the user kept seeing.
     var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
@@ -2522,7 +2554,7 @@ test "a muse agent learns the transcript draws mermaid" {
     const system = a.body.writer.buffered();
     try testing.expect(std.mem.find(u8, system, "```mmd works too") != null);
     try testing.expect(std.mem.find(u8, system, "Don't hand-draw") != null);
-    // Not the rest of pengu's prompt: those tools aren't Muse's to call.
+    // Not the rest of noah's prompt: those tools aren't Muse's to call.
     try testing.expect(std.mem.find(u8, system, "execute's optional mmd") == null);
     try testing.expect(std.mem.find(u8, system, "m.parallel") == null);
 }
@@ -2596,7 +2628,7 @@ test "ChatGPT cache refusal retries unkeyed once and records only routing flags"
         try a.request(arena, &reply);
         try t.expect(a.prompt_cache_rejected);
     }
-    const record = try tmp.dir.readFileAlloc(t.io, "pengu/requests/" ++ trace.agent_id ++ ".jsonl", arena, .limited(16384));
+    const record = try tmp.dir.readFileAlloc(t.io, "noah/requests/" ++ trace.agent_id ++ ".jsonl", arena, .limited(16384));
     try t.expectEqual(1, std.mem.count(u8, record, "\"prompt_cache_routed\":true"));
     try t.expectEqual(2, std.mem.count(u8, record, "\"prompt_cache_routed\":false"));
     try t.expect(std.mem.find(u8, record, &a.prompt_cache_key.?) == null);

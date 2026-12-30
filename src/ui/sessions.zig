@@ -1,4 +1,4 @@
-//! Saved conversations, for `pengu --continue` and `/resume`.
+//! Saved conversations, for `noah --continue` and `/resume`.
 //!
 //! Each is one private file: a header line that's cheap to list, then the
 //! same state `/reload` carries. Whoever has a conversation open holds a
@@ -34,7 +34,7 @@ const format = std.mem.trimEnd(u8, reload.handshake, "\n");
 
 fn compatible(saved: []const u8) bool {
     // V6 lacks artifact baselines; V4/5 also lack goal state. Defaults are conservative.
-    return std.mem.eql(u8, saved, format) or std.mem.eql(u8, saved, "pengu-reload 6") or std.mem.eql(u8, saved, "pengu-reload 5") or std.mem.eql(u8, saved, "pengu-reload 4");
+    return std.mem.eql(u8, saved, format) or std.mem.eql(u8, saved, "noah-reload 6") or std.mem.eql(u8, saved, "noah-reload 5") or std.mem.eql(u8, saved, "noah-reload 4");
 }
 
 pub const Store = struct {
@@ -71,6 +71,20 @@ pub const Store = struct {
         s.mark = null;
     }
 
+    fn newId(s: *Store) Id {
+        var raw: [8]u8 = undefined;
+        s.io.random(&raw);
+        return std.fmt.bytesToHex(raw, .lower);
+    }
+
+    /// Names a new conversation before there's anything to save, for a
+    /// client that has to be told. Nothing reaches the disk until then.
+    pub fn begin(s: *Store) Id {
+        s.reset();
+        s.id = s.newId();
+        return s.id.?;
+    }
+
     pub fn title(s: *const Store) []const u8 {
         return if (s.title_len > 0) s.title_buf[0..s.title_len] else "Untitled";
     }
@@ -100,7 +114,7 @@ pub const Store = struct {
         if (state.evidence_goal) |goal| {
             hash.update("evidence-goal");
             hash.update(goal.objective);
-            hash.update(&.{@intFromBool(goal.natural)});
+            hash.update(&.{ @intFromBool(goal.natural), @intFromBool(goal.semantic) });
             for (goal.status, goal.initial) |status, initial| {
                 hash.update(&.{ @backingInt(status), @intFromBool(initial != null) });
                 if (initial) |digest| hash.update(&digest);
@@ -125,6 +139,19 @@ pub const Store = struct {
         return true;
     }
 
+    /// Leaves a copy under another name, for a client whose session has to
+    /// keep the one it was given.
+    pub fn fork(s: *Store, state: reload.State, suffix: []const u8) !bool {
+        const id, const held, const mark = .{ s.id, s.held, s.mark };
+        s.id = null;
+        s.held = null;
+        defer {
+            if (s.held) |file| file.close(s.io);
+            s.id, s.held, s.mark = .{ id, held, mark };
+        }
+        return s.write(state, suffix);
+    }
+
     fn write(s: *Store, state: reload.State, suffix: []const u8) !bool {
         const dir = s.dir orelse return false;
         if (!s.saving) return false;
@@ -134,10 +161,8 @@ pub const Store = struct {
         const arena = arena_state.allocator();
         const opened = try Io.Dir.cwd().createDirPathOpen(s.io, dir, .{ .permissions = private_dir });
         opened.close(s.io);
-        if (s.id == null) {
-            var raw: [8]u8 = undefined;
-            s.io.random(&raw);
-            const id = std.fmt.bytesToHex(raw, .lower);
+        if (s.held == null) {
+            const id = s.id orelse s.newId();
             s.held = try s.lock(arena, id);
             s.id = id;
         }
@@ -444,7 +469,7 @@ test "a conversation comes back only here, and only while nobody has it open" {
     const file = try b.path(arena, b.id.?, ".json");
     const id = b.id.?;
     b.reset();
-    try config.save(testing.io, file, "{\"format\":\"pengu-reload 0\",\"cwd\":\"/work\"}\n{}");
+    try config.save(testing.io, file, "{\"format\":\"noah-reload 0\",\"cwd\":\"/work\"}\n{}");
     try testing.expectEqual(@as(usize, 0), (try b.list(arena)).len);
     try testing.expectError(error.Unreadable, b.open(arena, id));
 }
@@ -598,7 +623,7 @@ test "recent edits belong only to the saved conversation; legacy and invalid met
     }) |metadata| {
         _ = try s.open(arena, id);
         try config.save(testing.io, file, try std.mem.concat(arena, u8, &.{
-            "{\"format\":\"pengu-reload 4\",\"cwd\":\"/work\"}\n",
+            "{\"format\":\"noah-reload 4\",\"cwd\":\"/work\"}\n",
             "{\"pinned\":{\"model\":\"m\"},\"history\":\"other\"",
             metadata,
             "}",
@@ -632,7 +657,7 @@ test "goal changes are saved even without a chat turn; v5 sessions have no goal"
     try testing.expect((try s.open(arena, id)).evidence_goal == null);
     s.reset();
     try config.save(testing.io, try s.path(arena, id, ".json"),
-        \\{"format":"pengu-reload 5","cwd":"/work"}
+        \\{"format":"noah-reload 5","cwd":"/work"}
         \\{"pinned":{"model":"m"},"history":"old"}
     );
     try testing.expect((try s.open(arena, id)).evidence_goal == null);

@@ -18,7 +18,7 @@ pub const Job = struct {
         // provider keys in the environment still have to reach the child.
         var child_env = try env.clone(gpa);
         defer child_env.deinit();
-        for ([_][]const u8{ "PENGU_PROVIDER", "PENGU_BASE_URL", "PENGU_MODEL", "PENGU_MODE" }) |name|
+        for ([_][]const u8{ "NOAH_PROVIDER", "NOAH_BASE_URL", "NOAH_MODEL", "NOAH_MODE" }) |name|
             _ = child_env.swapRemove(name);
         var argv: [16][]const u8 = undefined;
         argv[0] = "/proc/self/exe";

@@ -42,6 +42,7 @@ const Writer = std.Io.Writer;
 pub const terminal = @import("tui/terminal.zig");
 pub const frames = @import("tui/frames.zig");
 const snow_effect = @import("tui/snow.zig");
+const pet_effect = @import("tui/pet.zig");
 const modal_poll_ms = 50;
 pub const events = @import("tui/events.zig");
 pub const session = @import("tui/session.zig");
@@ -362,9 +363,12 @@ pub const Editor = struct {
     prompt: Prompt,
     term: Session,
     frame: Canvas,
+    /// Rows the composer itself last took, without the snow over it.
+    body_rows: usize = 0,
     /// Null keeps the plain prompt. Set it before `readLine`.
     chrome: ?Chrome = null,
     snow: ?snow_effect.Scene = null,
+    pet: ?pet_effect.Pet = null,
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     screen_dirty: bool = false,
@@ -542,6 +546,10 @@ pub const Editor = struct {
         e.snow = if (on) .{} else null;
     }
 
+    pub fn showPet(e: *Editor, on: bool) void {
+        e.pet = if (on) .{} else null;
+    }
+
     fn scrollTranscript(e: *Editor, direction: Transcript.Scroll) !void {
         const t = e.transcript orelse return;
         const scroll = t.scroll orelse return;
@@ -644,6 +652,14 @@ pub const Editor = struct {
                 if (e.modal) |modal| if (modal.active(modal.ctx))
                     return modal.event(modal.ctx, .{ .mouse = local });
                 e.palette.mouse(e, local);
+                return;
+            }
+        }
+        if (e.pet) |*pet| {
+            const screen = terminal.size();
+            if (e.modalActive() or e.screen_dirty or e.anchorStale(screen) or e.drawn_cols != screen.cols) pet.hide();
+            if (pet.pointer(m, session.milliseconds())) {
+                e.pressed = null;
                 return;
             }
         }
@@ -776,6 +792,22 @@ pub const Editor = struct {
             (e.term.region.anchor != null and e.drawn_cols != 0 and e.drawn_cols != current.cols))
             try e.resized(current);
         return current;
+    }
+
+    /// Rows a transcript page has to leave for the frame below it. The
+    /// frame can include sky, which is only there because rows are spare.
+    pub fn reservedRows(e: *const Editor) usize {
+        return @max(1, if (e.modalActive() or e.body_rows == 0) e.frame.rows else e.body_rows);
+    }
+
+    /// Whether something tall, now gone, scrolled the transcript away and
+    /// left a gap worth repainting. Repainted rows reach scrollback twice,
+    /// so a menu or a few draft rows closing leaves things alone.
+    fn gapped(e: *const Editor, screen: Size) bool {
+        if (e.transcript == null or e.modalActive() or e.splashActive()) return false;
+        const region_ = &e.term.region;
+        const least = @max(8, screen.rows / 4);
+        return region_.displaced >= least and region_.padding(e.reservedRows()) >= least;
     }
 
     fn anchorStale(e: *const Editor, current: Size) bool {
@@ -1107,6 +1139,10 @@ pub const Editor = struct {
         if (!e.modalActive()) if (e.idle_panel) |panel| {
             const next = panel.interval(panel.ctx);
             if (next > 0) splash = if (splash < 0) next else @min(splash, next);
+        };
+        if (e.pet) |*pet| if (pet.field != null and e.term.focused != false) {
+            const next = pet.interval(session.milliseconds());
+            splash = if (splash < 0) next else @min(splash, next);
         };
         if (e.snow) |*snow| if (snow.field != null and e.term.focused != false) {
             const next = snow.interval(session.milliseconds());
@@ -1616,7 +1652,7 @@ pub const Editor = struct {
     /// by the prompt after `present` grew the span for tall content lands
     /// the same as counting from the span the prompt started with.
     fn leave(e: *Editor) !void {
-        if (e.splash) |splash| if (splash.active(splash.ctx)) try splash.commit(splash.ctx);
+        if (e.splash) |splash| try splash.commit(splash.ctx);
         e.cursor = e.text.items.len;
         try e.draw(true);
         try e.w.writeByte('\n');
@@ -1725,6 +1761,7 @@ pub const Editor = struct {
             try e.resized(screen);
         if (!full and e.holdingView()) return;
         if (e.transcript_pending) try e.scrollTranscript(.live);
+        if (!full and e.gapped(screen)) try e.resized(screen);
         // After a resize, which may have cleared the images away.
         if (!full) try e.sendIcon();
         e.drawn_cols = screen.cols;
@@ -1771,6 +1808,8 @@ pub const Editor = struct {
     fn renderFrame(e: *Editor, screen: Size, full: bool, idle: bool) !Position {
         var snow_drawn = false;
         defer if (!snow_drawn) if (e.snow) |*snow| snow.hide();
+        var pet_drawn = false;
+        defer if (!pet_drawn) if (e.pet) |*pet| pet.hide();
         e.status_shown = false;
         e.pulse_shown = false;
         const screen_rows = @max(1, screen.rows);
@@ -1842,15 +1881,19 @@ pub const Editor = struct {
         // the composer inside the region. Differential presentation
         // then retransmits only the rows the animation changed.
         const body = queue_rows + composer_rows;
-        const snow_ok = idle and e.snow != null and edge > 0 and queue_rows == 0 and cols >= 18 and screen_rows >= 7 and e.term.region.anchor != null;
+        if (!full) e.body_rows = body;
+        const sky_ok = idle and edge > 0 and queue_rows == 0 and cols >= 18 and screen_rows >= 7 and e.term.region.anchor != null;
+        const snow_ok = sky_ok and e.snow != null;
+        // He needs his own rows, and leaves at least as many to read.
+        const pet_ok = sky_ok and e.pet != null and screen_rows >= body + pet_effect.rows * 2;
         // Use space the region would already fill with padding. On a full
         // screen let the ledge have two rows, but never hide the draft.
-        const spare = @min(screen_rows -| body, @max(2, e.term.region.padding(body)));
-        const total = if (splash_rows > 0) screen_rows else body + if (snow_ok) spare else 0;
+        const spare = @min(screen_rows -| body, @max(if (pet_ok) pet_effect.rows else 2, e.term.region.padding(body)));
+        const total = if (splash_rows > 0) screen_rows else body + if (snow_ok) spare else if (pet_ok) pet_effect.rows else 0;
         const top = total - body;
         const whole = try e.frame.begin(.{ .cols = cols, .rows = total });
         const sky = whole.sub(0, 0, cols, top);
-        const now = if (splash_rows > 0 or snow_ok) session.milliseconds() else 0;
+        const now = if (splash_rows > 0 or snow_ok or pet_ok) session.milliseconds() else 0;
         if (snow_ok and top > 0) {
             try e.snow.?.draw(sky, screen_rows - total, now);
             snow_drawn = true;
@@ -1858,6 +1901,10 @@ pub const Editor = struct {
         if (splash_rows > 0) {
             const header = if (e.snow != null) sky else sky.sub(0, 0, cols, splash_rows);
             try e.splash.?.draw(e.splash.?.ctx, header, now);
+        }
+        if (pet_ok and top >= pet_effect.rows) {
+            try e.pet.?.draw(sky, screen_rows - total, now);
+            pet_drawn = true;
         }
         // A ball dragged across the title stays under the pointer.
         if (snow_drawn) try e.snow.?.drawBall(sky);

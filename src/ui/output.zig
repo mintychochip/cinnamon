@@ -7,6 +7,7 @@ const linux = std.os.linux;
 const tui = @import("tui");
 const ask = @import("ask.zig");
 const Notifier = @import("notify.zig").Notifier;
+const line_diff = @import("line_diff.zig");
 const theme = @import("theme.zig");
 const banner_art = @import("banner.zig");
 const change = @import("../tools/change.zig");
@@ -62,6 +63,7 @@ pub const Output = struct {
     /// Work beside a turn that has to be looked after now and then. It runs
     /// when `poll` wakes up anyway, so it mustn't wait or print.
     background: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
+    acp: ?Acp = null,
     /// HTTP status of a provider error when known; emitted on JSON error events.
     provider_status: ?u16 = null,
     /// When true in `.json` mode (`--serve`), buffers text/usage and emits a
@@ -94,7 +96,18 @@ pub const Output = struct {
     pin_graphic: ?u24 = null,
 
     pub const Shading = theme.Shading;
-    pub const Mode = enum { text, json, tty, agent };
+    pub const Mode = enum { text, json, tty, agent, acp };
+    /// Another program's client, which draws events itself.
+    pub const Acp = struct {
+        ctx: *anyopaque,
+        event: *const fn (*anyopaque, Event) Writer.Error!void,
+        /// The task list changed.
+        todo: *const fn (*anyopaque) Writer.Error!void,
+        /// A line a running script reported: a file change, a subagent, a question.
+        progress: *const fn (*anyopaque, []const u8) Writer.Error!void,
+        /// Whether a script is waiting for the user, which isn't run time.
+        asking: *const fn (*anyopaque) bool,
+    };
     pub const TokensSource = struct { ctx: *anyopaque, get: *const fn (*anyopaque) ?u64 };
 
     pub fn emit(o: *Output, event: Event) Writer.Error!void {
@@ -139,6 +152,12 @@ pub const Output = struct {
             },
             .tty => try o.emitTty(event),
             .agent => try o.emitAgent(event),
+            .acp => if (o.acp) |client| {
+                if (event == .plan) {
+                    o.seedPlanTodo(event.plan.plan);
+                    try client.todo(client.ctx);
+                } else try client.event(client.ctx, event);
+            },
         }
         try o.out.flush();
         try o.err.flush();
@@ -152,10 +171,10 @@ pub const Output = struct {
     pub fn warn(o: *Output, comptime fmt: []const u8, args: anytype) void {
         var buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
-        if (o.mode == .tty) {
+        if (o.mode == .tty or o.mode == .acp) {
             o.emit(.{ .notice = text }) catch {};
         } else {
-            o.err.print("pengu: {s}\n", .{text}) catch {};
+            o.err.print("noah: {s}\n", .{text}) catch {};
             o.err.flush() catch {};
         }
     }
@@ -220,11 +239,11 @@ pub const Output = struct {
             },
             .notice => |m| {
                 try o.endLine();
-                try o.err.print("pengu: {s}\n", .{m});
+                try o.err.print("noah: {s}\n", .{m});
             },
             .@"error" => |m| {
                 try o.endLine();
-                try o.err.writeAll("pengu: ");
+                try o.err.writeAll("noah: ");
                 try printable(o.err, m);
                 try o.err.writeByte('\n');
             },
@@ -285,7 +304,7 @@ pub const Output = struct {
             .plan => {},
             .notice => |m| o.answer.print(o.allocator, "\n[{s}]", .{m}) catch return error.WriteFailed,
             .@"error" => |m| {
-                try o.err.writeAll("pengu: ");
+                try o.err.writeAll("noah: ");
                 try printable(o.err, m);
                 try o.err.writeByte('\n');
             },
@@ -345,7 +364,7 @@ pub const Output = struct {
         forward("tool\t{d}\t\n", .{linux.getpid()});
     }
 
-    /// A question from a client pengu drives, answered in this process;
+    /// A question from a client noah drives, answered in this process;
     /// `questions.takeLocal` has the answer. False without a user to ask.
     pub fn askUser(o: *Output, question: []const u8, options: []const []const u8, start: usize) Writer.Error!bool {
         if (o.mode != .tty or o.composer == null) return false;
@@ -370,6 +389,12 @@ pub const Output = struct {
         const kind = fields.first();
         const id = fields.next() orelse return;
         _ = std.fmt.parseInt(u32, id, 10) catch return;
+        if (o.mode == .acp) {
+            if (!std.mem.eql(u8, "todo", kind)) return if (o.acp) |client| client.progress(client.ctx, line) else {};
+            const action = fields.next() orelse return;
+            if (o.applyTodo(action, fields.rest())) if (o.acp) |client| try client.todo(client.ctx);
+            return;
+        }
         if (std.meta.stringToEnum(change.Kind, kind) != null) return o.fileChange(line);
         if (std.mem.eql(u8, "ask", kind)) {
             if (o.mode != .tty or o.composer == null or o.findActivity(.agent, id) != null) return;
@@ -636,6 +661,10 @@ pub const Output = struct {
         ed.progress = if (list.count == 0) null else .{ .done = list.doneCount(), .total = list.count };
     }
 
+    pub fn todoDone(o: *const Output) bool {
+        return o.tty.todo.done;
+    }
+
     pub fn todoCount(o: *const Output) usize {
         return o.tty.todo.count;
     }
@@ -682,7 +711,7 @@ pub const Output = struct {
         }
         list.idle += 1;
         if (list.idle < 2 or !std.math.isPowerOfTwo(list.idle)) return null;
-        return try std.fmt.allocPrint(arena, "\n[pengu: the task list still shows {d}/{d}, \"{s}\". If that step is finished, put m.todo N or m.todo done in your next script; don't spend a turn only on this.]", .{
+        return try std.fmt.allocPrint(arena, "\n[noah: the task list still shows {d}/{d}, \"{s}\". If that step is finished, put m.todo N or m.todo done in your next script; don't spend a turn only on this.]", .{
             list.current + 1, list.count, list.items[list.current].slice(),
         });
     }
@@ -806,7 +835,7 @@ pub const Output = struct {
                 try o.out.flush();
             },
             .agent => forward("tool\t{d}\t{s}, retrying in {d}s\n", .{ linux.getpid(), reason, seconds }),
-            .text, .json => o.warn("{s} (HTTP {d}), retrying in {d}s ({d}/{d})", .{ reason, status_code, seconds, attempt, limit }),
+            .text, .json, .acp => o.warn("{s} (HTTP {d}), retrying in {d}s ({d}/{d})", .{ reason, status_code, seconds, attempt, limit }),
         }
     }
 
@@ -1027,7 +1056,7 @@ pub const Output = struct {
             },
             // The parent gets both replies as one answer.
             .agent => if (answered) try o.emit(.{ .text = "\n\n" }),
-            .text, .json => try o.emit(.{ .notice = head }),
+            .text, .json, .acp => try o.emit(.{ .notice = head }),
         }
     }
 
@@ -1340,6 +1369,7 @@ pub const Output = struct {
         o.tty.presented = null;
         o.dropLive();
         try o.canvasOf().write(o.out);
+        try o.landed();
         try o.out.writeByte('\n');
         // The canvas stops at the usable width, so nothing wrapped and
         // the row count is exact however tall the commit was.
@@ -1859,6 +1889,7 @@ pub const Output = struct {
             if (above <= offset or above > p.visible or (over and p.click)) continue;
             const bytes = try o.itemBytes(cols, entries[i].item);
             const line = tailRows(bytes, rows, rows - control.row);
+            o.tty.painted_rows = 0;
             try o.regionOf().patch(o.out, above - offset, line[0..std.mem.findScalar(u8, line, '\n').?]);
         }
         if (o.composer) |ed| try ed.term.linkPointer(on_link);
@@ -1907,6 +1938,7 @@ pub const Output = struct {
                 const above = below + rows - run.row;
                 if (above <= o.tty.scroll_rows or above > p.visible) continue;
                 const line = tailRows(bytes, rows, rows - run.row);
+                o.tty.painted_rows = 0;
                 try o.regionOf().patch(o.out, above - o.tty.scroll_rows, line[0..std.mem.findScalar(u8, line, '\n').?]);
             }
             entry.hover = next;
@@ -2029,6 +2061,7 @@ pub const Output = struct {
         var old_state: tui.highlight.State = .{};
         var new_state: tui.highlight.State = .{};
         var marks = r.marks;
+        const pairs: line_diff.Pairs = if (r.kind == .edit) .of(r.iterator(), cols -| (x + 8)) else .{};
         var index: usize = 0;
         while (it.next()) |text| : ({
             row += 1;
@@ -2042,6 +2075,7 @@ pub const Output = struct {
                 new_state = .{};
             }
             const number = if (text[0] == '-') &old else &new;
+            const span = pairs.get(text[0], number.* - r.line);
             const label = std.fmt.bufPrint(&buf, "{d:>5} ", .{number.*}) catch unreachable;
             number.* += 1;
             const style: tui.Style = .{ .fg = if (text[0] == '-') .red else .green };
@@ -2050,10 +2084,21 @@ pub const Output = struct {
             // The sign says which side a line is on; its code keeps its colours.
             const state = if (text[0] == '-') &old_state else &new_state;
             const shade = if (text[0] == '-') theme.diffShade(.removed) else theme.diffShade(.added);
-            state.* = try drawSource(view, at + 2, row, cols -| (at + 2), text[1..], if (lang == .plain and shade == null) style else .{}, lang, state.*);
+            const from = at + 2 + @intFromBool(span.skip > 0);
+            const room = cols -| from;
+            if (span.skip > 0) _ = view.text(at + 2, row, "…", dim_style) catch return error.WriteFailed;
+            state.* = try drawSource(view, from, row, room, text[1..], span.skip, if (lang == .plain and shade == null) style else .{}, lang, state.*);
             if (text[0] == '+' and marks.len >= text.len - 1) {
-                paintMarks(view, at + 2, row, cols -| (at + 2), text[1..], marks[0 .. text.len - 1]);
+                paintMarks(view, from, row, room, text[1..], marks[0 .. text.len - 1], span.skip);
                 marks = marks[text.len - 1 ..];
+            }
+            if (span.to > span.from) {
+                const before = tui.textWidth(text[1..][span.skip..span.from]);
+                const width = @min(tui.textWidth(text[1..][span.from..span.to]), room -| before);
+                if (theme.wordShade(if (text[0] == '-') .removed else .added)) |s|
+                    view.sub(from + before, row, width, 1).tint(s)
+                else
+                    view.paint(from + before, row, width, .{ .bold = true });
             }
             // Last, so it only fills in what the syntax left alone.
             if (shade) |s| view.sub(x, row, cols -| x, 1).tint(s);
@@ -2091,13 +2136,18 @@ pub const Output = struct {
 
     /// One row of source with its syntax coloured. Returns what the line
     /// leaves open, even when the row was too narrow to show all of it.
-    fn drawSource(view: tui.View, x: usize, y: usize, room: usize, text: []const u8, style: tui.Style, lang: tui.highlight.Lang, state: tui.highlight.State) Writer.Error!tui.highlight.State {
-        const used = try clipped(view, x, y, room, text, style);
-        const shown = if (tui.textWidth(text) > room) used -| 1 else used;
+    /// `skip` bytes stay off the left, but still count towards the syntax.
+    fn drawSource(view: tui.View, x: usize, y: usize, room: usize, text: []const u8, skip: usize, style: tui.Style, lang: tui.highlight.Lang, state: tui.highlight.State) Writer.Error!tui.highlight.State {
+        const used = try clipped(view, x, y, room, text[skip..], style);
+        const shown = if (tui.textWidth(text[skip..]) > room) used -| 1 else used;
         var tokens: tui.highlight.Tokens = .{ .text = text, .lang = lang, .state = state };
         var col: usize = 0;
+        var end: usize = 0;
         while (tokens.next()) |token| {
-            const width = tui.textWidth(token.text);
+            const start = @max(end, skip);
+            end += token.text.len;
+            if (end <= skip) continue;
+            const width = tui.textWidth(text[start..end]);
             if (col < shown and !std.meta.eql(token.style, tui.Style{}))
                 view.paint(x + col, y, @min(width, shown - col), token.style);
             col += width;
@@ -2107,9 +2157,9 @@ pub const Output = struct {
 
     /// A server's colours over the highlighter's, which stay wherever the
     /// server had nothing to say.
-    fn paintMarks(view: tui.View, x: usize, y: usize, room: usize, text: []const u8, marks: []const u8) void {
-        const shown = if (tui.textWidth(text) > room) room -| 1 else room;
-        var from: usize = 0;
+    fn paintMarks(view: tui.View, x: usize, y: usize, room: usize, text: []const u8, marks: []const u8, skip: usize) void {
+        const shown = if (tui.textWidth(text[skip..]) > room) room -| 1 else room;
+        var from: usize = skip;
         var col: usize = 0;
         while (from < text.len and col < shown) {
             var end = from + 1;
@@ -2599,6 +2649,7 @@ pub const Output = struct {
             fn forget(ctx: *anyopaque) void {
                 const out = of(ctx);
                 out.resetWindow();
+                out.forgetUploads();
                 out.tty.journal.clear(out.allocator);
                 out.pin.setup_pending = out.pin.setups.items.len > 0;
             }
@@ -2610,9 +2661,10 @@ pub const Output = struct {
         try o.record(.{ .spans = .{ .spans = spans, .wrap = wrap } });
     }
 
-    /// The line a fresh session opens with. It waits in the editor's
-    /// live region until work starts, and the journal then keeps it as
-    /// a banner, so a resize or a theme preview draws it again.
+    /// Marks a fresh session. Only Christmas mode draws anything: its
+    /// welcome waits in the editor's live region until work starts, and
+    /// the journal then keeps a one-line greeting, so a resize or a theme
+    /// preview draws it again.
     pub fn banner(o: *Output) Writer.Error!void {
         if (o.mode != .tty) return;
         o.tty.splash_live = true;
@@ -2624,14 +2676,14 @@ pub const Output = struct {
                 return @ptrCast(@alignCast(ctx));
             }
             fn active(ctx: *anyopaque) bool {
-                return of(ctx).tty.splash_live;
+                const out = of(ctx);
+                return out.tty.splash_live and out.snowing();
             }
             fn rows(_: *anyopaque, _: usize) usize {
                 return banner_art.rows;
             }
-            fn draw(ctx: *anyopaque, view: tui.View, _: i64) anyerror!void {
-                if (of(ctx).composer) |ed| if (ed.snow != null) return banner_art.welcome(view);
-                try banner_art.draw(view);
+            fn draw(_: *anyopaque, view: tui.View, _: i64) anyerror!void {
+                try banner_art.welcome(view);
             }
             fn commit(ctx: *anyopaque) anyerror!void {
                 try of(ctx).commitSplash();
@@ -2646,19 +2698,23 @@ pub const Output = struct {
     pub fn commitSplash(o: *Output) Writer.Error!void {
         if (!o.tty.splash_live) return;
         o.tty.splash_live = false;
+        if (!o.snowing()) return;
         o.tty.screen = o.tty.screen_override orelse if (o.composer) |ed|
             ed.syncedScreen() catch return error.WriteFailed
         else
             tui.size();
-        const festive = if (o.composer) |ed| ed.snow != null else false;
-        try o.record(.{ .banner = festive });
-        try o.drawBanner(o.transcriptCols(), festive);
+        try o.record(.banner);
+        try o.drawBanner(o.transcriptCols());
         try o.commitFrame();
     }
 
-    fn drawBanner(o: *Output, cols: usize, festive: bool) Writer.Error!void {
+    fn snowing(o: *const Output) bool {
+        return if (o.composer) |ed| ed.snow != null else false;
+    }
+
+    fn drawBanner(o: *Output, cols: usize) Writer.Error!void {
         const view = try o.beginFrame(cols, banner_art.rows);
-        (if (festive) banner_art.drawChristmas(view) else banner_art.draw(view)) catch return error.WriteFailed;
+        banner_art.drawChristmas(view) catch return error.WriteFailed;
     }
 
     fn record(o: *Output, item: Journal.Item) Writer.Error!void {
@@ -2666,9 +2722,50 @@ pub const Output = struct {
         o.tty.journal.append(o.allocator, item) catch return error.WriteFailed;
     }
 
+    /// Pixels to count on the terminal keeping. Kitty and Ghostty both
+    /// allow 320 MB a screen and drop the oldest images past it, so this
+    /// stays short of that, leaving room for the pin and the logos.
+    const resident_bytes = 256 * 1000 * 1000;
+
+    /// The frame's uploads are on their way to the terminal, which keeps
+    /// them until a clear or until newer ones crowd them out. Sending
+    /// megabytes again for each picture scrolled past is what made
+    /// scrolling through screenshots crawl.
+    fn landed(o: *Output) Writer.Error!void {
+        const list = &o.tty.resident;
+        for (o.canvasOf().uploads.items) |p| {
+            if (p.resident) continue;
+            list.append(o.allocator, p) catch return error.WriteFailed;
+            p.resident = true;
+        }
+        var total: usize = 0;
+        var keep = list.items.len;
+        while (keep > 0) : (keep -= 1) {
+            total += list.items[keep - 1].raster.rgba.len;
+            if (total > resident_bytes) break;
+        }
+        if (keep == 0) return;
+        for (list.items[0..keep]) |p| p.resident = false;
+        list.replaceRangeAssumeCapacity(0, keep, &.{});
+        // Logos aren't counted, and may be older than what just went.
+        if (o.icons) |icons| for (icons.known.items) |icon| {
+            icon.resident = false;
+        };
+    }
+
+    /// A clear may have deleted every image on the screen.
+    pub fn forgetUploads(o: *Output) void {
+        for (o.tty.resident.items) |p| p.resident = false;
+        o.tty.resident.clearRetainingCapacity();
+        if (o.icons) |icons| for (icons.known.items) |icon| {
+            icon.resident = false;
+        };
+    }
+
     fn resetWindow(o: *Output) void {
         for (o.tty.journal.entries.items) |*entry| entry.dropPicture(o.allocator);
         o.tty.scroll_rows = 0;
+        o.tty.painted_rows = 0;
         o.tty.deferred_entries = 0;
         o.tty.deferred_rows = 0;
         if (o.composer) |ed| {
@@ -2694,6 +2791,7 @@ pub const Output = struct {
         for (items[items.len - count ..]) |entry| {
             try o.drawItem(o.transcriptCols(), entry.item);
             try o.canvasOf().write(o.out);
+            try o.landed();
             try o.out.writeByte('\n');
             region.advance(o.canvasOf().rows);
         }
@@ -2716,18 +2814,52 @@ pub const Output = struct {
 
     // Replace only permanent rows. Never feed a newline at the bottom of
     // the terminal: that would shift the live region into scrollback.
+    // Rows still on screen are shifted by the terminal, inside margins
+    // that stop above the live region. Inserting and deleting lines never
+    // touches scrollback, unlike scrolling the same margins would.
     fn paintWindow(o: *Output, visible: usize, target: usize) Writer.Error!void {
         if (visible == 0) return;
+        // Held commits move this along with the tail, so it always says
+        // where the rows on screen are.
+        const from = o.tty.scroll_rows;
         const page = try o.windowPage(visible, target, .scroll);
-        const cursor = o.regionOf().cursor;
+        const to = o.tty.scroll_rows;
+        const setups = if (page.rows > 0) o.tty.page_setups.items else "";
+        try o.out.writeAll(setups);
         try o.out.writeAll("\x1b[H");
-        var lines = std.mem.splitScalar(u8, page.bytes, '\n');
+
+        const known = o.tty.painted_rows == visible;
+        const shift = if (to > from) to - from else from - to;
+        const shifted = known and shift > 0 and shift < visible;
+        if (shifted) try o.out.print("\x1b[1;{d}r\x1b[{d}{c}\x1b[r", .{ visible, shift, @as(u8, if (to > from) 'L' else 'M') });
+
+        if (o.tty.painted == null) o.tty.painted = .init(o.allocator);
+        if (o.tty.painting == null) o.tty.painting = .init(o.allocator);
+        const next = &o.tty.painting.?;
+        next.writer.end = 0;
+        var before = std.mem.splitScalar(u8, o.tty.painted.?.written(), '\n');
+        if (shifted and to < from) for (0..shift) |_| {
+            _ = before.next();
+        };
+        var lines = std.mem.splitScalar(u8, page.bytes[setups.len..], '\n');
         for (0..visible) |row| {
-            try o.out.writeAll("\r\x1b[K");
-            if (row >= visible - page.rows) try o.out.writeAll(lines.next() orelse "");
-            try o.out.writeAll("\x1b[B");
+            const line = if (row >= visible - page.rows) lines.next() orelse "" else "";
+            if (row > 0) try next.writer.writeByte('\n');
+            try next.writer.writeAll(line);
+            const old: ?[]const u8 = if (!known)
+                null
+            else if (shifted and to > from and row < shift)
+                "" // just inserted
+            else
+                before.next() orelse ""; // or just deleted into
+            if (old) |bytes| if (std.mem.eql(u8, bytes, line)) continue;
+            try o.out.print("\x1b[{d};1H\x1b[K{s}", .{ row + 1, line });
         }
-        try o.out.writeByte('\r');
+        std.mem.swap(Writer.Allocating, &o.tty.painted.?, next);
+        o.tty.painted_rows = visible;
+
+        const cursor = o.regionOf().cursor;
+        try o.out.print("\x1b[{d};1H", .{visible + 1});
         if (cursor.row > 0) try o.out.print("\x1b[{d}B", .{cursor.row});
         if (cursor.col > 0) try o.out.print("\x1b[{d}C", .{cursor.col});
         try o.out.flush();
@@ -2736,9 +2868,10 @@ pub const Output = struct {
     /// The newest rows that fit above the composer and whatever is live.
     fn composePage(o: *Output, screen: tui.Size) Writer.Error!tui.Transcript.Page {
         o.resetWindow();
+        o.forgetUploads();
         o.tty.screen = screen;
         o.pin.setup_pending = o.pin.setups.items.len > 0;
-        var reserve = @max(1, o.composer.?.frame.rows);
+        var reserve = o.composer.?.reservedRows();
         if (o.tty.started != null) {
             reserve += o.tty.live_rows + 1;
             if (o.tty.todo.visible and o.tty.todo.count > 0) reserve += o.tty.todo.count + 2;
@@ -2810,6 +2943,7 @@ pub const Output = struct {
             // deleted — at the size this width laid out, which is why
             // the placement is rebuilt here instead of kept.
             o.canvasOf().takeSetups(o.allocator, &o.tty.page_setups) catch return error.WriteFailed;
+            if (mode != .snapshot) try o.landed();
             o.canvasOf().write(&page.writer) catch return error.WriteFailed;
             try page.writer.writeByte('\n');
             if (mode == .scroll and entry.item == .block) {
@@ -2822,12 +2956,15 @@ pub const Output = struct {
         }
         // Subagent rows share a logo per provider, so each goes out once.
         if (o.icons) |icons| for (icons.known.items) |icon| {
+            if (icon.resident) continue;
             const used = for (items[first..last]) |entry| {
                 if (entry.item == .activity and entry.item.activity.entry.logo == icon) break true;
             } else for (o.tty.activities.items[0..o.tty.active]) |*entry| {
                 if (entry.logo == icon) break true;
             } else false;
-            if (used) o.tty.page_setups.appendSlice(o.allocator, icon.setup.items) catch return error.WriteFailed;
+            if (!used) continue;
+            o.tty.page_setups.appendSlice(o.allocator, icon.setup.items) catch return error.WriteFailed;
+            if (mode != .snapshot) icon.resident = true;
         };
         const shown = @min(rows - clip, budget);
         if (shown == 0) return .{ .bytes = "", .rows = 0, .full = rows > budget or first > 0 };
@@ -2846,7 +2983,7 @@ pub const Output = struct {
     fn drawItem(o: *Output, cols: usize, item: Journal.Item) Writer.Error!void {
         switch (item) {
             .blank => _ = try o.beginFrame(cols, 1),
-            .banner => |festive| try o.drawBanner(cols, festive),
+            .banner => try o.drawBanner(cols),
             .prompt => |text| {
                 const p = o.composer.?.prompt;
                 const wanted = tui.textWidth(p.text);
@@ -2951,7 +3088,7 @@ const Journal = struct {
     };
     const Item = union(enum) {
         blank,
-        banner: bool,
+        banner,
         prompt: []const u8,
         spans: struct { spans: []const tui.Span, wrap: tui.Wrap },
         /// `source` matters only to a drawn image, chart or table.
@@ -3374,8 +3511,8 @@ const Tty = struct {
     /// A turn put the composer up. It stays up as the next prompt, but
     /// nothing polls or draws it before the first turn.
     composer_shown: bool = false,
-    /// The banner is up in the live region and hasn't settled into the
-    /// journal yet.
+    /// The session is fresh, so Christmas mode shows its welcome in the
+    /// live region until work settles it into the journal.
     splash_live: bool = false,
     /// The size the current event works at, taken once in `prepare`, so a
     /// resize partway through is the next event's to clean up.
@@ -3408,6 +3545,13 @@ const Tty = struct {
     page: ?Writer.Allocating = null,
     page_all: ?Writer.Allocating = null,
     page_setups: std.ArrayList(u8) = .empty,
+    /// The rows `paintWindow` last left on screen, for the next one to
+    /// shift. Zero rows once anything else has drawn over them.
+    painted: ?Writer.Allocating = null,
+    painting: ?Writer.Allocating = null,
+    painted_rows: usize = 0,
+    /// Pictures the terminal still holds, oldest upload first.
+    resident: std.ArrayList(*tui.Picture) = .empty,
     replay: ?tui.Markdown = null,
 
     pulsing: bool = false,
@@ -3448,6 +3592,9 @@ const Tty = struct {
         if (t.page) |*p| p.deinit();
         if (t.page_all) |*p| p.deinit();
         t.page_setups.deinit(allocator);
+        t.resident.deinit(allocator);
+        if (t.painted) |*p| p.deinit();
+        if (t.painting) |*p| p.deinit();
         if (t.replay) |*md| md.deinit();
         t.journal.clear(allocator);
         t.typing.queue.deinit(allocator);
@@ -3825,7 +3972,7 @@ fn mailLine(allocator: std.mem.Allocator, from: []const u8, text: []const u8) ![
 /// smuggle punctuation into the label, and mail from a shell says so
 /// instead of repeating the tag beside it.
 fn inboxName(allocator: std.mem.Allocator, from: []const u8) ![]const u8 {
-    if (std.mem.eql(u8, from, "pengu inbox")) return allocator.dupe(u8, "SHELL");
+    if (std.mem.eql(u8, from, "noah inbox")) return allocator.dupe(u8, "SHELL");
     const raw = firstLine(from, 80);
     if (raw.len == 0) return allocator.dupe(u8, "AGENT");
     const out = try allocator.alloc(u8, raw.len);
@@ -4170,7 +4317,7 @@ test "hover highlights web links once and restores the text pointer on leave" {
     try t.expect(std.mem.find(u8, out.buffered()[n..], "4;7;") == null);
 }
 
-test "scroll reuses clipped picture rows but uploads again after leaving the window" {
+test "scrolling uploads a picture once, until a clear or the budget drops it" {
     const t = std.testing;
     var out: Writer.Allocating = .init(t.allocator);
     defer out.deinit();
@@ -4203,10 +4350,33 @@ test "scroll reuses clipped picture rows but uploads again after leaving the win
     try t.expect(entry.picture_rows == null);
     out.writer.end = 0;
     try o.paintWindow(5, 6);
-    try t.expect(std.mem.find(u8, out.written(), upload) != null);
+    try t.expect(std.mem.find(u8, out.written(), upload) == null);
+    try t.expect(std.mem.find(u8, out.written(), "\x1b_Ga=p") != null);
     const rebuilt = try o.composePage(o.tty.screen);
     try t.expect(entry.picture_rows == null);
     try t.expect(std.mem.find(u8, rebuilt.bytes, upload) != null);
+
+    // The rebuilt page went out, so scrolling over it sends no pixels.
+    out.writer.end = 0;
+    try o.paintWindow(5, 6);
+    try t.expect(std.mem.find(u8, out.written(), upload) == null);
+
+    // Newer pictures crowd out the oldest, as they do in the terminal.
+    var big: tui.Picture = .{ .gpa = t.allocator, .graphics = true, .id = 1235, .raster = pic.raster };
+    big.raster.rgba.len = Output.resident_bytes; // counted, never read
+    try o.canvasOf().uploads.append(t.allocator, &big);
+    try o.landed();
+    try t.expect(big.resident and !pic.resident);
+    o.forgetUploads();
+    try t.expect(!big.resident and o.tty.resident.items.len == 0);
+
+    // A frame held back while browsing never reached the terminal.
+    ed.browsing = true;
+    try o.commitBlock(40, .{ .x = 0, .picture = &pic, .rows = 16, .max_rows = 16 }, "");
+    try t.expect(!pic.resident);
+    ed.browsing = false;
+    try o.follow();
+    try t.expect(pic.resident);
 }
 
 test "wheel scroll keeps pointer coordinates aligned across wrapped rows" {
@@ -5028,7 +5198,7 @@ test "a streamed table stays live, commits once and redraws narrower" {
     defer o.deinit();
     o.tty.screen_override = .{ .cols = 81, .rows = 24 };
 
-    try o.emit(.{ .text = "Parity:\n| Capability | pengu |\n|---|:-" });
+    try o.emit(.{ .text = "Parity:\n| Capability | noah |\n|---|:-" });
     try o.emit(.{ .text = "--:|\n| Nested isolation | ✅ |\n" });
     try testing.expectEqual(Live.text, o.tty.live);
     try testing.expectEqual(@as(usize, 3), o.tty.live_rows);
@@ -5036,12 +5206,12 @@ test "a streamed table stays live, commits once and redraws narrower" {
     try testing.expect(o.markdownOf().held == null);
     try o.emit(.done);
     const rendered = plainText(out.buffered(), &plain_buf);
-    try expectPlain(rendered, "Three-way merge     ✗");
+    try expectPlain(rendered, "Three-way merge    ✗");
 
     // The journal keeps the source, so a resize lays it out again.
     var md = tui.Markdown.init(testing.allocator);
     defer md.deinit();
-    for ([_][]const u8{ "| Capability | pengu |", "|---|---|", "| Nested agent isolation | ✅ |" }) |line| _ = try md.push(60, line, false);
+    for ([_][]const u8{ "| Capability | noah |", "|---|---|", "| Nested agent isolation | ✅ |" }) |line| _ = try md.push(60, line, false);
     const block = (try md.finish(60)).?;
     var owned: std.heap.ArenaAllocator = .init(testing.allocator);
     defer owned.deinit();
@@ -5527,7 +5697,7 @@ test "storage warnings stay on stderr outside the terminal" {
         defer o.deinit();
         o.warn("usage not saved ({t})", .{error.AccessDenied});
         try testing.expectEqualStrings("", out.buffered());
-        try testing.expectEqualStrings("pengu: usage not saved (AccessDenied)\n", err.buffered());
+        try testing.expectEqualStrings("noah: usage not saved (AccessDenied)\n", err.buffered());
     }
 }
 
@@ -5820,6 +5990,20 @@ test "file changes settle inline, bounded, and redraw at another width" {
     try testing.expect(std.mem.find(u8, out.written(), "48;5;52") != null);
     try testing.expect(std.mem.find(u8, out.written(), "48;5;22") != null);
 
+    // A replaced line shades the words that changed, and a narrow row
+    // moves along to show them.
+    for ([_]usize{ 80, 44 }) |cols| {
+        o.tty.screen_override = .{ .cols = cols, .rows = 24 };
+        out.clearRetainingCapacity();
+        try Output.childProgress(&o, "edit\t7\t0\t12\t0\tsrc/a.zig\t1\t1\t-const page = try o.windowPage(visible, top);\t+const page = try o.windowPage(visible, top, .scroll);");
+        try testing.expect(std.mem.find(u8, out.written(), "48;5;28") != null);
+        try testing.expect(std.mem.find(u8, out.written(), "48;5;88") == null);
+        const row = plainText(out.written(), &plain);
+        try expectPlain(row, "top, .scroll);");
+        try testing.expectEqual(cols == 44, std.mem.find(u8, row, "12 + …") != null);
+    }
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+
     // Code keeps its syntax colours over the highlight.
     out.clearRetainingCapacity();
     try Output.childProgress(&o, "write\t7\t0\t1\t0\tsrc/b.zig\t0\t1\t+const x = 1;");
@@ -5878,7 +6062,7 @@ test "mail shows one 📬 NAME row, and a resize clips it at the new width" {
     // A message that's already one short line needs no ellipsis, and one
     // long line clips at the edge like a tool detail does.
     o.tty.screen_override = .{ .cols = 81, .rows = 24 };
-    try o.mail("pengu inbox", "ping 11\n", false);
+    try o.mail("noah inbox", "ping 11\n", false);
     // A sender who signed the opening line doesn't get named twice.
     try o.mail("staging-release", "staging-release: Your jars work is done.\n\nThe basket shipped with it.", false);
     try o.mail("theme-preview", "Cycling the theme repaints the real session behind the settings panel, with \x1b[2J enough trailing detail to fall off the edge", false);
@@ -5955,4 +6139,111 @@ test "SGR drag stays highlighted across streaming commits and copies the origina
     try ed.pollInput();
     try t.expect(!ed.holdingView());
     try t.expect(std.mem.find(u8, out.buffered()[before..], "new output") != null);
+}
+
+/// Just enough terminal to replay `paintWindow`: whole rows of bytes.
+const TestScreen = struct {
+    rows: [12][]const u8 = @splat(""),
+    row: usize = 0,
+    bottom: usize = 12,
+
+    fn feed(s: *TestScreen, bytes: []const u8) !void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (std.mem.startsWith(u8, bytes[i..], "\x1b_G")) {
+                i = std.mem.findPos(u8, bytes, i, "\x1b\\").? + 2;
+                continue;
+            }
+            try std.testing.expect(std.mem.startsWith(u8, bytes[i..], "\x1b["));
+            var end = i + 2;
+            while (bytes[end] < 0x40) end += 1;
+            var params = std.mem.splitScalar(u8, bytes[i + 2 .. end], ';');
+            const first = std.fmt.parseInt(usize, params.next().?, 10) catch 1;
+            i = end + 1;
+            switch (bytes[end]) {
+                'H' => s.row = first - 1,
+                'r' => {
+                    s.bottom = if (params.next()) |n| try std.fmt.parseInt(usize, n, 10) else 12;
+                    s.row = 0;
+                },
+                'L' => {
+                    std.mem.copyBackwards([]const u8, s.rows[s.row + first .. s.bottom], s.rows[s.row .. s.bottom - first]);
+                    @memset(s.rows[s.row..][0..first], "");
+                },
+                'M' => {
+                    std.mem.copyForwards([]const u8, s.rows[s.row .. s.bottom - first], s.rows[s.row + first .. s.bottom]);
+                    @memset(s.rows[s.bottom - first .. s.bottom], "");
+                },
+                'K' => {
+                    // The row runs to the next cursor address.
+                    var stop = i;
+                    while (stop < bytes.len) : (stop += 1) {
+                        if (!std.mem.startsWith(u8, bytes[stop..], "\x1b[")) continue;
+                        var at = stop + 2;
+                        while (bytes[at] < 0x40) at += 1;
+                        if (bytes[at] == 'H') break;
+                    }
+                    s.rows[s.row] = bytes[i..stop];
+                    i = stop;
+                },
+                'B', 'C' => {},
+                else => return error.UnexpectedSequence,
+            }
+        }
+    }
+};
+
+test "shifted scrolling leaves the same screen as painting it whole" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var pic: tui.Picture = .{ .gpa = t.allocator, .graphics = true, .id = 1234, .raster = .{
+        .width = 160,
+        .height = 160,
+        .rgba = try t.allocator.alloc(u8, 160 * 160 * 4),
+    } };
+    defer pic.deinit();
+    @memset(pic.raster.rgba, 255);
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = t.allocator, .composer = &ed };
+    defer o.deinit();
+    o.tty.screen = .{ .cols = 40, .rows = 12 };
+    for (0..30) |n| {
+        const text = try std.fmt.allocPrint(arena.allocator(), "row {d}", .{n / 2});
+        try o.record(.{ .spans = .{ .spans = &.{.{ .text = text, .style = .{ .bold = n % 3 == 0 } }}, .wrap = .words } });
+        if (n % 4 == 0) try o.record(.blank);
+        if (n % 10 == 5) try o.record(.{ .block = .{ .block = .{ .x = 0, .picture = &pic, .rows = 10, .max_rows = 10 }, .source = "", .top = 1, .gutter = false } });
+    }
+    var shifted: TestScreen = .{};
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    ed.browsing = true;
+    for (0..400) |step| {
+        // Past the oldest row now and then, where the window clamps.
+        const visible: usize = if (step % 50 < 40) 9 else 7;
+        const at = o.tty.scroll_rows;
+        const by = random.uintLessThan(usize, 12);
+        const target = @max(1, if (random.boolean()) at + by else at -| by);
+        out.writer.end = 0;
+        try o.paintWindow(visible, target);
+        try shifted.feed(try arena.allocator().dupe(u8, out.written()));
+
+        o.tty.painted_rows = 0;
+        out.writer.end = 0;
+        try o.paintWindow(visible, target);
+        var whole: TestScreen = .{};
+        try whole.feed(try arena.allocator().dupe(u8, out.written()));
+        for (shifted.rows[0..visible], whole.rows[0..visible]) |a, b| try t.expectEqualStrings(b, a);
+
+        if (step % 60 == 30) {
+            // Output held back while browsing moves the tail, not the view.
+            try o.record(.blank);
+            _ = try o.beginFrame(40, 1);
+            try o.commitFrame();
+        }
+    }
 }

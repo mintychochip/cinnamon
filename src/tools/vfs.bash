@@ -1,6 +1,6 @@
 # Only the project gets a new mount. Preserve the host paths, devices,
 # process group, stdin and progress fd used by the rest of the harness.
-__pengu_mount_view() {
+__noah_mount_view() {
   local layer=$1 root=$2 cwd=$3 status=0
   shift 3
   local lower=$root
@@ -22,7 +22,7 @@ __pengu_mount_view() {
     root=$merged
     cwd=$layer
   fi
-  PENGU_VFS_ID=${layer##*.} command bwrap --die-with-parent --dev-bind / / "${binds[@]}" \
+  NOAH_VFS_ID=${layer##*.} command bwrap --die-with-parent --dev-bind / / "${binds[@]}" \
     --overlay-src "$lower" --overlay "$layer/upper" "$layer/work" "$root" \
     --chdir "$cwd" -- "$@" || status=$?
   # OverlayFS creates a mode-000 internal work directory. Make it removable
@@ -35,7 +35,7 @@ __pengu_mount_view() {
 
 # Keep the directory descriptor locked in the caller's subshell through
 # unmount or removal. A crash releases the lock without leaving a busy flag.
-__pengu_vfs_lock() {
+__noah_vfs_lock() {
   exec {lock}<"$layer" || return 1
   command flock -n "$lock" || {
     printf 'm.vfs: workspace %s is busy or cannot be locked\n' "${layer##*.}" >&2
@@ -45,7 +45,7 @@ __pengu_vfs_lock() {
 
 # Full copies are opt-in. Refuse large trees before consuming /tmp, including
 # ignored caches and local Git objects. Keep symlinks as links, not targets.
-__pengu_vfs_capture() {
+__noah_vfs_capture() {
   if [[ $view == source ]]; then
     # Stream names, never Git blobs. Extra excludes apply only to untracked
     # paths. A tracked directory may now be a link outside the work tree.
@@ -156,7 +156,7 @@ PY
   command cp -a --reflink=auto -- "$root" "$layer/base"
 }
 
-__pengu_vfs_remove() {
+__noah_vfs_remove() {
   # Restoring restrictive source directory modes can prevent recursive removal.
   if [[ -f $layer/base.readonly ]]; then
     find -P "$layer/base" -type d ! -perm -700 -exec chmod u+rwx -- {} \; || return 1
@@ -164,19 +164,19 @@ __pengu_vfs_remove() {
   rm -rf --one-file-system -- "$layer"
 }
 
-__pengu_vfs_create() {
+__noah_vfs_create() {
   local registration=register
   if [[ $view == snapshot || $view == source ]]; then registration=snapshot; fi
   if [[ $root != /* || $root == / || $root == /tmp ]]; then
     printf 'm.vfs: cannot overlay %q\n' "$root" >&2
     return 1
   fi
-  layer=$(mktemp -d /tmp/pengu-vfs.XXXXXXXXXX) || return 1
-  if ! __pengu_vfs_lock || ! mkdir "$layer/upper" "$layer/work" ||
+  layer=$(mktemp -d /tmp/noah-vfs.XXXXXXXXXX) || return 1
+  if ! __noah_vfs_lock || ! mkdir "$layer/upper" "$layer/work" ||
      ! printf '%s\0' "$root" > "$layer/root" ||
-     ! __pengu_vfs_capture ||
-     ! "$__pengu_exe" --pengu-tool vfs "$registration" "${layer##*.}" "$root"; then
-    __pengu_vfs_remove
+     ! __noah_vfs_capture ||
+     ! "$__noah_exe" --noah-tool vfs "$registration" "${layer##*.}" "$root"; then
+    __noah_vfs_remove
     return 1
   fi
 }
@@ -186,7 +186,7 @@ m.vfs() (
   set -o pipefail
   local root layer lock id action=run view=live
   case ${1-} in
-    list|inspect) "$__pengu_exe" --pengu-tool vfs "$@"; return ;;
+    list|inspect) "$__noah_exe" --noah-tool vfs "$@"; return ;;
     create)
       if [[ $# == 2 && ( $2 == --snapshot || $2 == --source ) ]]; then
         view=${2#--}
@@ -198,12 +198,12 @@ m.vfs() (
         fi
         root=$(pwd -P) || return 1
       fi
-      __pengu_vfs_create || return 1
+      __noah_vfs_create || return 1
       printf '%s\n' "${layer##*.}"
       return ;;
     diff|merge|destroy|run) action=$1; shift ;;
   esac
-  id=${1-}; id=${id#/tmp/pengu-vfs.}
+  id=${1-}; id=${id#/tmp/noah-vfs.}
   if [[ $action == diff && $# != 1 && ! ( $# == 2 && $2 == -p ) ]] ||
      [[ $action == merge && ( $# -lt 2 || ( $# == 2 && $2 == --apply ) ) ]] ||
      [[ ! $id =~ ^[a-zA-Z0-9]{10}$ ]] ||
@@ -211,15 +211,15 @@ m.vfs() (
     printf 'usage: m.vfs create [--snapshot|--source] | list | inspect ID | [run] ID COMMAND... | diff ID [-p] | merge ID [--apply] PATH... | destroy ID\n' >&2
     return 2
   fi
-  layer=/tmp/pengu-vfs.$id
+  layer=/tmp/noah-vfs.$id
   [[ -d $layer && -O $layer && ! -L $layer ]] || { printf 'm.vfs: unknown workspace %s\n' "$id" >&2; return 1; }
-  __pengu_vfs_lock || return 1
+  __noah_vfs_lock || return 1
   # Older, unregistered layers can still be reviewed by full path only.
   if [[ $action != run || $1 != "$layer" || -e $layer/registry.json || -e $layer/base ]]; then
-    view=$("$__pengu_exe" --pengu-tool vfs mode "$id") || return 1
+    view=$("$__noah_exe" --noah-tool vfs mode "$id") || return 1
   fi
   if [[ $action == destroy ]]; then
-    __pengu_vfs_remove
+    __noah_vfs_remove
     return
   fi
   shift
@@ -232,7 +232,7 @@ m.vfs() (
     fi
     local merged status=0
     merged=$(mktemp -d "$layer/merged.XXXXXXXX") || return 1
-    __pengu_mount_view "$layer" "$root" "$root" python3 -I - "$root" "$merged" "${PENGU_VFS_ID-}" "$@" <<'PY' || status=$?
+    __noah_mount_view "$layer" "$root" "$root" python3 -I - "$root" "$merged" "${NOAH_VFS_ID-}" "$@" <<'PY' || status=$?
 import contextlib, json, os, secrets, stat, subprocess, sys, tempfile
 
 root, child, parent, *paths = sys.argv[1:]
@@ -370,7 +370,7 @@ try:
             if data is None:
                 staged.append((path, fd, name, original, None))
                 continue
-            tmp = '.pengu-merge-' + secrets.token_hex(12)
+            tmp = '.noah-merge-' + secrets.token_hex(12)
             out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             cleanup.callback(discard, fd, tmp)
             with os.fdopen(out, 'wb') as f:
@@ -396,10 +396,10 @@ try:
             else:
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
                 print('merged', ascii(path))
-            # Native progress channel only. A standalone pengu-vfs invocation
+            # Native progress channel only. A standalone noah-vfs invocation
             # may also have fd 3 open; never write to an unrelated descriptor.
-            if os.environ.get('PENGU_AGENT_CWD') and not any(c in path for c in '\r\n\t'):
-                rel = path if os.environ['PENGU_AGENT_CWD'] == root else root + '/' + path
+            if os.environ.get('NOAH_AGENT_CWD') and not any(c in path for c in '\r\n\t'):
+                rel = path if os.environ['NOAH_AGENT_CWD'] == root else root + '/' + path
                 event = b'merged\t' + os.fsencode(rel) + b'\n'
                 with contextlib.suppress(OSError):
                     if len(event) < 3500 and stat.S_ISFIFO(os.fstat(3).st_mode):
@@ -413,7 +413,7 @@ PY
   if [[ $action == diff ]]; then
     # Normalize Git's differences-found exit code *inside* the namespace,
     # never converting a failed Bubblewrap launch into an empty diff.
-    __pengu_mount_view "$layer" "$root" "$root" bash -c '
+    __noah_mount_view "$layer" "$root" "$root" bash -c '
       unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX
       export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
       format=--name-status
@@ -422,10 +422,10 @@ PY
     ' diff "${1-}" | command sed -E $'s/^([ADMT]\t"?)[ab]\\//\\1/'
     return
   fi
-  __pengu_mount_view "$layer" "$root" "$root" "$@"
+  __noah_mount_view "$layer" "$root" "$root" "$@"
 )
 
-__pengu_vfs() {
+__noah_vfs() {
   local root=$1 layer lock cwd changed status=0 action=run view=live
   if [[ ${mode-} == snapshot || ${mode-} == source ]]; then view=$mode; fi
   shift
@@ -442,20 +442,20 @@ __pengu_vfs() {
     printf 'm.agent: cannot overlay this workspace: %q\n' "$root" >&2
     return 1
   fi
-  __pengu_vfs_create || return 1
-  __pengu_mount_view "$layer" "$root" "$cwd" "$@" || status=$?
+  __noah_vfs_create || return 1
+  __noah_mount_view "$layer" "$root" "$cwd" "$@" || status=$?
   if changed=$(command find "$layer/upper" -mindepth 1 -print -quit) && [[ -z $changed ]]; then
-    __pengu_vfs_remove || return 1
-    if [[ ${__pengu_deliverable-} == patch && $status == 0 ]]; then
-      __pengu_patch empty || status=$?
+    __noah_vfs_remove || return 1
+    if [[ ${__noah_deliverable-} == patch && $status == 0 ]]; then
+      __noah_patch empty || status=$?
     fi
   else
-    if [[ ${__pengu_batch_id_file-} ]]; then printf "%s\n" "${layer##*.}" >"$__pengu_batch_id_file" || return 1; fi
+    if [[ ${__noah_batch_id_file-} ]]; then printf "%s\n" "${layer##*.}" >"$__noah_batch_id_file" || return 1; fi
     printf '\n[m.agent kept VFS: %s; review with m.vfs %s COMMAND; not merged]\n' "$layer" "${layer##*.}"
-    if [[ ${__pengu_deliverable-} == patch && $status == 0 ]]; then
+    if [[ ${__noah_deliverable-} == patch && $status == 0 ]]; then
       # m.vfs diff reacquires the same workspace lock.
       exec {lock}<&- || return 1
-      __pengu_patch vfs "${layer##*.}" || status=$?
+      __noah_patch vfs "${layer##*.}" || status=$?
     fi
   fi
   return "$status"

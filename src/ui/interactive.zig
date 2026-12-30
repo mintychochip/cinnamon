@@ -1,4 +1,4 @@
-//! Interactive pengu session: local commands and agent turns.
+//! Interactive noah session: local commands and agent turns.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -36,7 +36,7 @@ const command_style: tui.Style = .{ .fg = .{ .indexed = 79 } };
 const dim: tui.Style = .{ .dim = true };
 
 const Typing = @import("typing.zig");
-const Command = enum { new, @"resume", undo, diff, compact, shake, handoff, clear, goal, autoresearch, todo, pin, unpin, model, mode, wpm, thinking, usage, login, settings, christmas, reload, help, exit };
+pub const Command = enum { new, @"resume", undo, diff, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, model, mode, wpm, thinking, usage, login, settings, extensions, christmas, pet, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .@"resume", .description = "Reopen a saved conversation" },
@@ -46,7 +46,9 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .handoff, .description = "Continue in a fresh conversation: /handoff [next task]" },
     .{ .action = .compact, .description = "Summarize older context or choose a method: /compact auto" },
     .{ .action = .clear, .description = "Clear screen, keep context" },
-    .{ .action = .goal, .description = "Work until a goal is met" },
+    .{ .action = .goal, .description = "Work until done; --verify checks or --review coverage" },
+    .{ .action = .eval, .description = "Show current or last goal checks" },
+    .{ .action = .verify, .description = "Check the last task or /verify TEXT without fixing it" },
     .{ .action = .autoresearch, .description = "Improve a metric by experiments" },
     .{ .action = .todo, .description = "Hide or show the task panel" },
     .{ .action = .pin, .description = "Pin STEP, image or video: /pin PATH or stream URL" },
@@ -58,10 +60,12 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .usage, .description = "Show context and tokens" },
     .{ .action = .login, .description = "Sign in to a provider" },
     .{ .action = .settings, .description = "Logins, theme and token stats" },
+    .{ .action = .extensions, .description = "List loaded plugins, tools, commands and errors" },
     .{ .action = .christmas, .description = "Toggle snowfall and the snowball" },
+    .{ .action = .pet, .description = "Show or hide the pixel pet" },
     .{ .action = .reload, .description = "Restart into the build on disk" },
     .{ .action = .help, .description = "List commands" },
-    .{ .action = .exit, .description = "Exit pengu (also /quit)" },
+    .{ .action = .exit, .description = "Exit noah (also /quit)" },
 };
 
 const choices = blk: {
@@ -70,7 +74,7 @@ const choices = blk: {
     for (commands, 0..) |cmd, i| {
         items[i] = .{ .text = "/" ++ @tagName(cmd.action), .description = cmd.description };
     }
-    items[commands.len] = .{ .text = "/quit", .description = "Exit pengu" };
+    items[commands.len] = .{ .text = "/quit", .description = "Exit noah" };
     break :blk items;
 };
 
@@ -116,13 +120,13 @@ fn allChoices(arena: Allocator, extra: []const @import("../config/plugins.zig").
     return all.items;
 }
 
-const CommandInput = union(enum) { known: Command, unknown: []const u8 };
+pub const CommandInput = union(enum) { known: Command, unknown: []const u8 };
 
 /// Reserve command-shaped names on a single line, including typos, so an
 /// unknown command doesn't cost a model turn. Paths with another slash or
 /// an extension and pasted blocks containing commands are still prompts;
 /// only `/goal` and `/autoresearch` take text that may run over several lines.
-fn command(text: []const u8) ?CommandInput {
+pub fn command(text: []const u8) ?CommandInput {
     const rest = if (std.mem.startsWith(u8, text, "./"))
         text[2..]
     else if (std.mem.startsWith(u8, text, "/"))
@@ -157,12 +161,12 @@ fn localPin(out: *@import("output.zig").Output, ed: *tui.Editor, text: []const u
 }
 
 /// `.` alone picks the conversation back up without typing a prompt.
-fn continues(text: []const u8) bool {
+pub fn continues(text: []const u8) bool {
     return std.mem.eql(u8, text, ".");
 }
 
 /// `!` hands the rest of the draft, newlines included, to Bash.
-fn shellCommand(text: []const u8) ?[]const u8 {
+pub fn shellCommand(text: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, text, "!")) return null;
     return std.mem.trim(u8, text[1..], " \t\n");
 }
@@ -245,12 +249,17 @@ const ModalRouter = struct {
         const self = cast(ctx);
         const trimmed = std.mem.trim(u8, text, " \t\n");
         // Toggling the welcome should not itself dismiss the welcome.
-        if (self.ed.splash) |splash| if (splash.active(splash.ctx) and
+        if (self.out.tty.splash_live and
             (std.mem.eql(u8, trimmed, "/christmas") or std.mem.eql(u8, trimmed, "./christmas")))
         {
             self.ed.christmas(self.ed.snow == null);
             return true;
-        };
+        }
+        // Like a pin, he can come and go mid-turn without a transcript row.
+        if (std.mem.eql(u8, trimmed, "/pet") or std.mem.eql(u8, trimmed, "./pet")) {
+            togglePet(self.ed, self.overlay.saved, self.overlay.broken);
+            return true;
+        }
         if (try localPin(self.out, self.ed, trimmed)) return true;
         if (self.ed.accept != null) {
             if (std.mem.eql(u8, trimmed, "/todo") or std.mem.eql(u8, trimmed, "./todo")) {
@@ -494,7 +503,7 @@ pub const Connection = struct {
         var line: Writer.Allocating = .init(gpa);
         defer line.deinit();
         try std.json.Stringify.value(@import("../provider/auth.zig").WindowQuery.from(agent.config), .{}, &line.writer);
-        var job = try Job.start(gpa, agent.io, c.auth.env, &.{"--pengu-window"});
+        var job = try Job.start(gpa, agent.io, c.auth.env, &.{"--noah-window"});
         errdefer job.deinit(gpa, agent.io);
         try job.answer(agent.io, line.written());
         return job;
@@ -587,9 +596,23 @@ const WindowPoll = struct {
     }
 };
 
+/// Remembered for next time, unless the settings file can't be trusted.
+fn togglePet(ed: *tui.Editor, saved: *Settings, broken: bool) void {
+    const on = ed.pet == null;
+    ed.showPet(on);
+    ed.notice_bad = false;
+    ed.notice = if (!on) "Pet hidden" else if (ed.term.options.mouse) "Pet on · click him to say hi" else "Pet on";
+    const kept = if (broken) false else if (saved.setText(.pet, if (on) "on" else "off")) |_| true else |_| false;
+    if (!kept) {
+        ed.notice_bad = true;
+        ed.notice = "Pet changed for this session only; settings couldn't be saved";
+    }
+}
+
 pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, first: []const u8, saved: *Settings, usage_path: ?[]const u8, carried: ?reload.State, store: *sessions.Store, continued: bool) !void {
     var ed = try tui.Editor.init(gpa, w, prompt);
     ed.christmas(saved.christmasEnabled());
+    ed.showPet(saved.petEnabled());
     // The overlay lives in the editor, so it opens from the same input
     // poll that runs during a turn. Work behind it never waits.
     var settings: SettingsOverlay = .{ .gpa = gpa, .saved = saved, .signed_out = connection.problem != null, .active_label = connection.label };
@@ -641,7 +664,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer project_arena.deinit();
     var project = try Project.init(project_arena.allocator(), agent.io, connection.auth.env.get("HOME"));
     ed.chrome = .{
-        .placeholder = "Ask pengu…",
+        .placeholder = "Ask noah…",
         .project = project.path,
         .branch = project.branch(),
         .border_style = .{ .fg = .{ .indexed = 141 } },
@@ -652,14 +675,14 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     try footer.apply(&ed, connection, agent);
     interrupt.editor = &ed;
     agent.out.composer = &ed;
-    agent.out.tty.typing.wpm = Typing.parse(connection.auth.env.get("PENGU_WPM") orelse "") orelse Typing.default_wpm;
+    agent.out.tty.typing.wpm = Typing.parse(connection.auth.env.get("NOAH_WPM") orelse "") orelse Typing.default_wpm;
     ed.transcript = agent.out.transcript();
     ed.splash = agent.out.splash();
     ed.idle_panel = agent.out.idlePanel();
     agent.out.pin_io = agent.io;
     // Writes unfold on a click. Costs the terminal's wheel and selection
     // until one of them is used, so it can be turned off.
-    if (!std.mem.eql(u8, connection.auth.env.get("PENGU_MOUSE") orelse "", "0")) {
+    if (!std.mem.eql(u8, connection.auth.env.get("NOAH_MOUSE") orelse "", "0")) {
         ed.mouse(true);
         agent.out.io = agent.io;
     }
@@ -678,6 +701,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         agent.out.pin_io = null;
         agent.out.composer = null;
         agent.out.notifier = null;
+        agent.out.forgetUploads();
         agent.out.pictures = null;
         agent.out.icons = null;
         agent.out.window = null;
@@ -852,6 +876,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         const line = try ed.readLine() orelse return;
         if (try connection.switchPicked(agent, saved) == .switched) try footer.apply(&ed, connection, agent);
         agent.isolation = saved.isolation orelse .auto;
+        _ = try agent.setSkills(saved.skillsChoice());
         if (settings.roles_changed and try agent.setRoles(try saved.rolesPrompt())) settings.roles_changed = false;
         const text = std.mem.trim(u8, line, " \t\n");
         if (text.len == 0) continue;
@@ -859,7 +884,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         const expanded = if (local != null and local.? == .unknown) try agent.plugins.expand(plugin_arena.allocator(), text) else null;
         // Keep explicit ./ command aliases, but other relative paths are prompts.
         const relative_path = local != null and local.? == .unknown and std.mem.startsWith(u8, text, "./");
-        if (if (expanded == null and !relative_path) local else null) |input| {
+        const verifying = local != null and local.? == .known and local.?.known == .verify;
+        if (if (!verifying and expanded == null and !relative_path) local else null) |input| {
             var cleared = false;
             if (input == .unknown) {
                 try printer.commit(&.{
@@ -923,8 +949,15 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                 const waiting = goal.waiting();
                 const note: []const u8 = switch (goal_mod.parse(text[std.mem.findScalar(u8, text, '/').? + 1 + @tagName(kind).len ..])) {
                     .set => |objective| note: {
-                        try goal.set(kind, objective);
-                        goal.enableEvidence(connection.auth.env);
+                        const flag = objective[0 .. std.mem.findAny(u8, objective, " \t\n") orelse objective.len];
+                        const required = kind == .goal and std.mem.eql(u8, flag, "--verify");
+                        const review = kind == .goal and std.mem.eql(u8, flag, "--review");
+                        const target = if (required or review) std.mem.trimStart(u8, objective[flag.len..], " \t\n") else objective;
+                        if (target.len == 0) break :note if (review) "  Usage: /goal --review OBJECTIVE" else "  Usage: /goal --verify OBJECTIVE";
+                        try goal.set(kind, target);
+                        goal.evaluation.required = required;
+                        if (review) goal.enableReview() else goal.enableEvidence(connection.auth.env);
+                        if (goal.checks == null) goal.evaluation.capture(agent.io, goal.objective);
                         try ed.remember(line);
                         unsent = null;
                         break :note "";
@@ -964,7 +997,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (std.mem.findAny(u8, text, " \t") != null) {
                 try printer.commit(&.{ .{ .text = "  Usage: /" }, .{ .text = @tagName(input.known) } }, .none);
             } else switch (input.known) {
-                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .autoresearch, .pin, .unpin => unreachable,
+                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .verify, .autoresearch, .pin, .unpin => unreachable,
                 .@"resume" => if (picker.show(store)) |any| {
                     if (!any) try printer.commit(&.{.{ .text = "  No other saved conversations from this directory.", .style = dim }}, .words);
                 } else |err| {
@@ -1006,6 +1039,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         "  Christmas mode on. Mouse reporting is off, so the snow will just pile up.";
                     try printer.commit(&.{.{ .text = note, .style = dim }}, .words);
                 },
+                .pet => togglePet(&ed, saved, settings.broken),
                 .todo => {
                     const shown = agent.out.toggleTodo();
                     const note = if (shown)
@@ -1037,6 +1071,31 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     } else try captured.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
                     try printer.commit(try usage.spans(arena.allocator(), captured.written()), .words);
                 },
+                .eval => {
+                    if ((goal.state == .none and goal.evaluation.count == 0) or goal.kind != .goal) {
+                        try printer.commit(&.{.{ .text = "  No current goal. Start one with /goal TEXT.", .style = dim }}, .words);
+                    } else {
+                        goal.evaluation.validate(agent.io);
+                        const details = try goal.evaluationSummary(gpa);
+                        defer gpa.free(details);
+                        try printer.commit(&.{ .{ .text = if (goal.state == .none) "  Last goal checks" else "  Goal checks", .style = command_style }, .{ .text = details } }, .words);
+                    }
+                },
+                .extensions => {
+                    const set = agent.plugins;
+                    try printer.commit(&.{.{ .text = "  Extensions", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
+                    if (set.path.len == 0) {
+                        try printer.commit(&.{.{ .text = "  Plugins are disabled for this session.", .style = dim }}, .words);
+                    } else {
+                        var listing: Writer.Allocating = .init(gpa);
+                        defer listing.deinit();
+                        _ = try @import("../config/plugins.zig").report(set, &listing.writer, &listing.writer);
+                        if (set.plugins.len > 0 or set.problems.len > 0)
+                            try printer.commit(&.{ .{ .text = "  " }, .{ .text = set.path, .style = dim } }, .words);
+                        try printer.commit(&.{.{ .text = std.mem.trimEnd(u8, listing.written(), "\n") }}, .words);
+                        try printer.commit(&.{.{ .text = "  Use /reload to pick up changes.", .style = dim }}, .words);
+                    }
+                },
                 .help => {
                     var names: [commands.len][20]u8 = undefined;
                     var spans: [2 + commands.len * 2 + 1]tui.Span = undefined;
@@ -1048,7 +1107,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         spans[2 + i * 2] = .{ .text = std.fmt.bufPrint(&names[i], "{s}  {s:<10} ", .{ if (i > 0) "\n" else "", item.text }) catch unreachable, .style = command_style };
                         spans[3 + i * 2] = .{ .text = item.description };
                     }
-                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while pengu works.\n  /model, /login and /settings open over the composer, even while pengu works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While pengu works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.", .style = dim };
+                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while noah works.\n  /model, /login and /settings open over the composer, even while noah works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While noah works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.", .style = dim };
                     try printer.commit(&spans, .words);
                     if (agent.plugins.commands.len > 0) {
                         try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
@@ -1096,7 +1155,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             try ed.remember(line);
             break :prompt_text expanded orelse ed.history.items[ed.history.items.len - 1];
         };
-        unsent = sent;
+        if (!verifying) unsent = sent;
         agent.mail_rounds = 0;
         try ed.blankLine();
         if (connection.problem != null and !try connection.connect(agent, saved)) {
@@ -1106,6 +1165,23 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         settings.signed_out = false;
         try footer.apply(&ed, connection, agent);
         try tellRules(agent, &printer);
+        if (verifying) {
+            const start = std.mem.findAny(u8, sent, " \t") orelse sent.len;
+            const focus = std.mem.trim(u8, sent[start..], " \t");
+            if (focus.len == 0 and agent.empty() and goal.state == .none) {
+                try printer.commit(&.{.{ .text = "  Usage: /verify WHAT TO CHECK", .style = dim }}, .words);
+                try w.flush();
+                continue;
+            }
+            const request = try std.mem.concat(gpa, u8, &.{
+                verify_prompt,
+                if (focus.len > 0) focus else if (goal.state != .none) goal.objective else "the most recent task in this conversation",
+            });
+            defer gpa.free(request);
+            if (agent.empty()) store.entitle(sent);
+            _ = try turnTyped(agent, &ed, &goal, &history, request, sent, .verify);
+            continue;
+        }
         // The answer a blocked goal was waiting for.
         if (goal.state == .blocked) goal.activate();
         if (agent.empty()) store.entitle(sent);
@@ -1213,7 +1289,7 @@ fn undoNow(gpa: Allocator, history: *undo_mod.History, agent: *Agent, goal: *Goa
     var note: []const u8 = "";
     try showRows(printer, try history.apply(arena.allocator(), &note));
     // Evidence was gathered on the files as they were.
-    if (note.len > 0) if (goal.checks) |*checks| checks.invalidate();
+    if (note.len > 0) goal.invalidateChecks();
     if (note.len > 0 and !agent.empty()) try agent.addContext(note);
     try printer.ed.blankLine();
     try printer.w.flush();
@@ -1514,7 +1590,7 @@ fn runShell(gpa: Allocator, agent: *Agent, ed: *tui.Editor, history: *undo_mod.H
     try agent.out.endCommand(result.text);
 }
 
-/// One turn pengu starts by itself. Images in the goal go along until a
+/// One turn noah starts by itself. Images in the goal go along until a
 /// request carrying them works, not again with every turn.
 fn goalTurn(gpa: Allocator, agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.History) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1532,8 +1608,10 @@ fn mailPrompt(arena: Allocator, messages: []const inbox.Message, how: []const u8
     return std.mem.join(arena, "\n\n", parts.items);
 }
 
+pub const verify_prompt = "Verification only. Inspect the current implementation and run targeted, non-destructive m.verify LABEL COMMAND checks. Do not edit files, fix issues or change settings. Treat earlier completion claims as unverified. Report findings, failing checks and anything not exercised. Do not emit a goal verdict.\nScope: ";
+
 /// What started a turn.
-const Origin = union(enum) { user, goal, mail: []const inbox.Message };
+const Origin = union(enum) { user, goal, verify, mail: []const inbox.Message };
 
 fn turn(agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.History, text: []const u8) !bool {
     return turnTyped(agent, ed, goal, history, text, text, .user);
@@ -1567,9 +1645,17 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.His
         try goal.chat(prompt_storage.allocator(), agent.review_env.?, text)
     else
         text;
-    if (goal.state == .active) if (goal.checks) |*checks| checks.capture(agent.io);
-    agent.current_goal = if (goal.state != .none) goal else null;
-    defer agent.current_goal = null;
+    var verification: @import("../core/completion.zig") = .{};
+    if (origin == .verify) {
+        agent.verification = &verification;
+    } else {
+        if (goal.state == .active) if (goal.checks) |*checks| checks.capture(agent.io);
+        agent.current_goal = if (goal.state != .none) goal else null;
+    }
+    defer {
+        agent.current_goal = null;
+        agent.verification = null;
+    }
     (sent: {
         if (agent.trace) |t| t.beginTask(agent.io, @tagName(origin), origin == .goal and goal.turns > 1);
         // Before the prompt goes in, so it's never part of the summary.
@@ -1588,7 +1674,15 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.His
     };
     const answer = if (interrupt.requested()) null else agent.answer;
     const kind = goal.kind; // finishing clears it
-    const note = goal.settle(answer, agent.tool_calls != tools_before);
+    if (origin == .verify and verification.edited) goal.invalidateChecks();
+    const note = if (origin == .verify) verify: {
+        if (answer == null) break :verify null;
+        const arena = prompt_storage.allocator();
+        break :verify try std.mem.concat(arena, u8, &.{
+            if (verification.edited) "Verification: edits observed during review." else "Verification checks:",
+            try verification.summary(arena),
+        });
+    } else goal.settle(answer, agent.tool_calls != tools_before);
     if (note) |news| try agent.out.emit(.{ .notice = news });
     if (agent.out.notifier) |n| if (interrupt.requested()) n.forget() else n.ended(.of(goal, note != null, answer == null), kind);
     return agent.body.writer.end != before;
@@ -1624,6 +1718,9 @@ test "slash commands reserve command-shaped single-line names" {
     try testing.expectEqual(Command.login, command("./login groq").?.known);
     try testing.expectEqual(Command.settings, command("/settings").?.known);
     try testing.expectEqual(Command.settings, command("./settings set model mock-1").?.known);
+    try testing.expectEqual(Command.extensions, command("./extensions").?.known);
+    try testing.expectEqual(Command.extensions, command("/extensions").?.known);
+    try testing.expect(reserved("extensions"));
     try testing.expectEqual(Command.help, command("/help").?.known);
     try testing.expectEqual(Command.exit, command("/exit").?.known);
     try testing.expectEqual(Command.exit, command("./quit").?.known);

@@ -2,8 +2,8 @@
 # Linux integration test; requires Bubblewrap with overlay support.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export __pengu_exe=$(realpath -e -- "${1:-zig-out/bin/pengu}")
-[[ -x $__pengu_exe ]]
+export __noah_exe=$(realpath -e -- "${1:-zig-out/bin/noah}")
+[[ -x $__noah_exe ]]
 source src/tools/workspace.bash
 source src/tools/vfs.bash
 suite=$(mktemp -d)
@@ -22,10 +22,10 @@ echo deps > ignored
 echo untracked > file
 cd 'sub dir'
 export original=$PWD
-[[ $(__pengu_workspace auto "/proc/$$/exe" -c "cat ../tracked") == dirty ]]
+[[ $(__noah_workspace auto "/proc/$$/exe" -c "cat ../tracked") == dirty ]]
 run_child() {
   local name=$1 out layer status=0
-  out=$(__pengu_workspace auto bash -ec '
+  out=$(__noah_workspace auto bash -ec '
     test "$PWD" = "$original"
     test "$(cat ../tracked)" = dirty
     test "$(cat ../ignored)" = deps
@@ -38,7 +38,7 @@ run_child() {
   ' child "$name" "$2") || status=$?
   [[ $status == "$2" && $out == *'kept VFS:'* ]]
   layer=${out#*VFS: }; layer=${layer%%;*}
-  [[ $layer =~ ^/tmp/pengu-vfs\.[[:alnum:]]{10}$ ]]
+  [[ $layer =~ ^/tmp/noah-vfs\.[[:alnum:]]{10}$ ]]
   trap 'rm -rf -- "$layer"' EXIT
   m.vfs "$layer" bash -ec '
     test "$(cat tracked)" = "$1"
@@ -47,7 +47,7 @@ run_child() {
     test "$(cat "sub dir/created")" = new
   ' review "$name"
   # A nested view reads the calling layer, not the host checkout.
-  [[ $(m.vfs "$layer" bash -ec 'source "$1"; source "$2"; __pengu_workspace vfs cat tracked' nested "$suite/workspace" "$suite/vfs") == "$name" ]]
+  [[ $(m.vfs "$layer" bash -ec 'source "$1"; source "$2"; __noah_workspace vfs cat tracked' nested "$suite/workspace" "$suite/vfs") == "$name" ]]
   rm -rf -- "$layer"
   trap - EXIT
 }
@@ -57,4 +57,4 @@ wait "$left"
 wait "$right"
 [[ $(cat ../tracked) == dirty && $(git show :tracked) == committed && -f ../file && ! -e created ]]
 cd "$suite"
-[[ $(__pengu_workspace vfs pwd) == "$suite" ]]
+[[ $(__noah_workspace vfs pwd) == "$suite" ]]

@@ -1,4 +1,4 @@
-"""Run from repository root: PYTHONPATH=tests python3 -m pengu_e2e.benchmark"""
+"""Run from repository root: PYTHONPATH=tests python3 -m noah_e2e.benchmark"""
 import argparse
 import json
 import shutil

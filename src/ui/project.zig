@@ -80,7 +80,7 @@ test "the project path shortens home and HEAD names a branch or commit" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("~/dev/pengu", try shorten(a, "/home/jo/dev/pengu", "/home/jo/"));
+    try testing.expectEqualStrings("~/dev/noah", try shorten(a, "/home/jo/dev/noah", "/home/jo/"));
     try testing.expectEqualStrings("~", try shorten(a, "/home/jo", "/home/jo"));
     try testing.expectEqualStrings("/home/joan/x", try shorten(a, "/home/joan/x", "/home/jo"));
     try testing.expectEqualStrings("/srv/x", try shorten(a, "/srv/x", ""));

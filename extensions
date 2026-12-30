@@ -1,0 +1,8 @@
+#!/bin/sh
+# Use the same build as this checkout, not a legacy mcode on PATH.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ ! -x "$root/zig-out/bin/noah" ]; then
+    (cd "$root" && zig build)
+fi
+exec "$root/zig-out/bin/noah" extensions "$@"

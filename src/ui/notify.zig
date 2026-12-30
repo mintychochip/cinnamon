@@ -96,7 +96,7 @@ pub const Notifier = struct {
 
     /// Questions don't wait for the ten seconds: the script is stuck.
     pub fn question(n: *Notifier) !void {
-        if (n.on) try n.send("pengu has a question");
+        if (n.on) try n.send("noah has a question");
     }
 
     fn send(n: *Notifier, text: []const u8) !void {
@@ -110,7 +110,7 @@ pub const Notifier = struct {
 
 fn finished(buf: []u8, outcome: Outcome, kind: goal_mod.Kind, elapsed_ms: i64) []const u8 {
     var w: Writer = .fixed(buf);
-    w.writeAll("pengu: ") catch unreachable;
+    w.writeAll("noah: ") catch unreachable;
     switch (outcome) {
         .finished, .going => w.writeAll("finished in ") catch unreachable,
         .failed => w.writeAll("failed after ") catch unreachable,
@@ -176,7 +176,7 @@ fn write(w: *Writer, channel: Channel, project: []const u8, text: []const u8) !v
     const gap = if (name.len > 0) " · " else "";
     switch (channel) {
         .osc9, .osc9_bell => try w.print("\x1b]9;{s}{s}{s}\x1b\\", .{ text, gap, name }),
-        .osc777, .osc777_bell => try w.print("\x1b]777;notify;{s};{s}\x1b\\", .{ if (name.len > 0) name else "pengu", text }),
+        .osc777, .osc777_bell => try w.print("\x1b]777;notify;{s};{s}\x1b\\", .{ if (name.len > 0) name else "noah", text }),
         // Every Esc inside the wrapper is doubled.
         .tmux => try w.print("\x1bPtmux;\x1b\x1b]9;{s}{s}{s}\x1b\x1b\\\x1b\\", .{ text, gap, name }),
         .bell => {},
@@ -214,10 +214,10 @@ fn clean(buf: *[max_project * 4 + 3]u8, text: []const u8) []const u8 {
 test "what a notification says" {
     const t = std.testing;
     var buf: [96]u8 = undefined;
-    try t.expectEqualStrings("pengu: finished in 2m 10s", finished(&buf, .finished, .goal, 130_900));
-    try t.expectEqualStrings("pengu: failed after 12s", finished(&buf, .failed, .goal, 12_000));
-    try t.expectEqualStrings("pengu: goal done in 1h 02m", finished(&buf, .done, .goal, 3_725_000));
-    try t.expectEqualStrings("pengu: autoresearch paused after 1m 05s", finished(&buf, .paused, .autoresearch, 65_000));
+    try t.expectEqualStrings("noah: finished in 2m 10s", finished(&buf, .finished, .goal, 130_900));
+    try t.expectEqualStrings("noah: failed after 12s", finished(&buf, .failed, .goal, 12_000));
+    try t.expectEqualStrings("noah: goal done in 1h 02m", finished(&buf, .done, .goal, 3_725_000));
+    try t.expectEqualStrings("noah: autoresearch paused after 1m 05s", finished(&buf, .paused, .autoresearch, 65_000));
 }
 
 test "a goal's outcome follows its verdict, and a plain turn's its error" {

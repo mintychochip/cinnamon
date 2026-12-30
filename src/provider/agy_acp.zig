@@ -1,7 +1,7 @@
 //! An interactive Antigravity session over the Agent Client Protocol: one
 //! `agy acp` process kept for the whole session, JSON-RPC on its stdin and
 //! stdout. It's the interface Google documents for third-party clients, and
-//! pengu is only that client: agy runs its own loop, tools and sign-in, and
+//! noah is only that client: agy runs its own loop, tools and sign-in, and
 //! what it asks permission for is the user's to answer. `antigravity.zig`
 //! has the terms this follows.
 
@@ -27,7 +27,7 @@ const count = antigravity.count;
 /// No approval flag, ever: a request agy makes is the user's to answer.
 const args = [_][]const u8{"acp"};
 
-const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"pengu\",\"title\":\"Pengu\",\"version\":\"1\"}}";
+const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"noah\",\"title\":\"Noah\",\"version\":\"1\"}}";
 
 /// How long agy gets to wind a cancelled turn down.
 const grace_ms = 4000;
@@ -47,7 +47,7 @@ pub const Link = struct {
     level: ?[]u8 = null,
 
     /// Lets agy end by itself, which closing its input does. Nothing waits:
-    /// this runs when pengu exits or moves to another provider.
+    /// this runs when noah exits or moves to another provider.
     pub fn close(l: *Link, gpa: Allocator, io: Io) void {
         if (l.child) |*child| {
             if (child.stdin) |file| file.close(io);
@@ -272,7 +272,7 @@ const Exchange = struct {
                     t.code = if (member(e, "code")) |c| (if (c == .integer) c.integer else 0) else 0;
                     const why = std.mem.trim(u8, string(e, "message") orelse "agy refused the request", " \r\n");
                     t.result.failure = if (t.code == -32000)
-                        "Antigravity isn't signed in; run pengu login antigravity"
+                        "Antigravity isn't signed in; run noah login antigravity"
                     else
                         why[0 .. std.mem.findAny(u8, why, "\r\n") orelse why.len];
                     return null;
@@ -324,7 +324,7 @@ const Exchange = struct {
             t.requests.clearRetainingCapacity();
             t.asked = false;
             t.out.questions.dropAll("the turn was cancelled");
-            // A second Ctrl-C exits pengu, and mustn't leave this behind.
+            // A second Ctrl-C exits noah, and mustn't leave this behind.
             interrupt.killChildNext(t.link.child.?.id.?);
             return;
         };

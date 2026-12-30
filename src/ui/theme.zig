@@ -1,11 +1,11 @@
 //! The predefined themes.
 //!
 //! A theme is a palette, not a coat of paint over the terminal. The
-//! canvas resolves pengu's named and indexed colours through it at
+//! canvas resolves noah's named and indexed colours through it at
 //! write time, so the composer, syntax, links, usage charts and this
 //! picker all move together, and a transcript kept for resize comes
 //! back in the new scheme. The transcript keeps the terminal's own
-//! foreground and background, because pengu lives in scrollback rather
+//! foreground and background, because noah lives in scrollback rather
 //! than on a screen of its own; a light theme therefore wants a light
 //! terminal, and the picker says which is which. The transcript paints
 //! backgrounds only behind a diff's added and removed lines. Icons,
@@ -61,7 +61,7 @@ pub const Theme = struct {
 };
 
 pub const terminal_id = "terminal";
-pub const terminal_about = "Your terminal decides · pengu paints no backgrounds";
+pub const terminal_about = "Your terminal decides · noah paints no backgrounds";
 
 /// The schemes people already have in their editors, with their own
 /// published colours. A few run short of hues — Nord has no pink,
@@ -128,7 +128,7 @@ pub fn use(t: ?*const Theme) void {
     tui.setPalette(if (t) |theme| palette(theme) else null);
 }
 
-/// pengu's colours as a canvas palette. The indexed entries are the
+/// noah's colours as a canvas palette. The indexed entries are the
 /// ones the interface actually draws with — the lavender frame, the
 /// pink headings, blue paths, syntax from a language server, the usage
 /// charts — and a scheme that missed one would leave a stray colour
@@ -185,20 +185,41 @@ pub fn page(t: ?*const Theme) ?tui.Shade {
 /// that reads on it. A theme's own base carries the tint. The cube is
 /// too coarse to blend in, so without truecolor the highlight is one of
 /// its fixed greens or reds. Null when `NO_COLOR` asked for none.
-pub fn diffShade(side: enum { added, removed }) ?tui.Shade {
+pub fn diffShade(side: Side) ?tui.Shade {
+    return shadeOf(side, 3, .{ 194, 224, 22, 52 });
+}
+
+/// The stronger one behind the words that changed within such a line.
+pub fn wordShade(side: Side) ?tui.Shade {
+    var shade = shadeOf(side, 5, .{ 157, 217, 28, 88 }) orelse return null;
+    // A soft scheme's own text would fade into the stronger colour.
+    shade.fg = ink(if (lightBase()) 0x000000 else 0xffffff);
+    return shade;
+}
+
+fn lightBase() bool {
+    const base = channels(if (active) |t| t.base else 0x1a1a1a);
+    return @as(u16, base[0]) + base[1] + base[2] > 384;
+}
+
+pub const Side = enum { added, removed };
+
+/// `strength` is tenths of the hue over the base. `cube` has the light
+/// pair and then the dark one, added first.
+fn shadeOf(side: Side, strength: u16, cube: [4]u8) ?tui.Shade {
     if (depth == .none) return null;
     const added = side == .added;
     const base = channels(if (active) |t| t.base else 0x1a1a1a);
-    const light = @as(u16, base[0]) + base[1] + base[2] > 384;
+    const light = lightBase();
     const fg = ink(if (active) |t| t.text else 0xe6e6e6);
     if (depth == .indexed) return .{ .bg = .{ .indexed = if (light)
-        (if (added) 194 else 224)
+        (if (added) cube[0] else cube[1])
     else
-        (if (added) 22 else 52) }, .fg = fg };
+        (if (added) cube[2] else cube[3]) }, .fg = fg };
     // Not the theme's own green and red: Rosé Pine's green is a blue.
     const hue = channels(if (added) 0x2ea043 else 0xf85149);
     var bg: [3]u8 = undefined;
-    for (&bg, base, hue) |*out, b, h| out.* = @intCast((@as(u16, b) * 7 + @as(u16, h) * 3) / 10);
+    for (&bg, base, hue) |*out, b, h| out.* = @intCast((@as(u16, b) * (10 - strength) + @as(u16, h) * strength) / 10);
     return .{ .bg = .{ .rgb = bg }, .fg = fg };
 }
 
@@ -285,7 +306,7 @@ test "themes are findable, readable in the preview, and leave the terminal alone
         const removed = diffShade(.removed).?;
         try testing.expect(added.bg.rgb[1] > added.bg.rgb[0] and added.bg.rgb[1] > added.bg.rgb[2]);
         try testing.expect(removed.bg.rgb[0] > removed.bg.rgb[1] and removed.bg.rgb[0] > removed.bg.rgb[2]);
-        for ([_]tui.Shade{ added, removed }) |shade| {
+        for ([_]tui.Shade{ added, removed, wordShade(.added).?, wordShade(.removed).? }) |shade| {
             const ratio = luminance(shade.fg.rgb, shade.bg.rgb);
             if (ratio < 3) {
                 std.debug.print("{s}: diff contrast {d:.2}\n", .{ t.id, ratio });

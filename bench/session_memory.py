@@ -60,7 +60,7 @@ def sample(pid, turn):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('binary', type=Path, nargs='?', default='zig-out/bin/pengu')
+    parser.add_argument('binary', type=Path, nargs='?', default='zig-out/bin/noah')
     parser.add_argument('--cycles', type=int, default=10)
     parser.add_argument('--turns', type=int, default=25, help='turns between /new commands')
     args = parser.parse_args()
@@ -73,7 +73,7 @@ def main():
         source = cwd / 'sample.zig'
         source.write_text('const value = 0;\n' + ''.join(f'const entry{i} = {i};\n' for i in range(1500)))
         env = dict(PATH=os.environ['PATH'], HOME=root, TERM='xterm-256color',
-                   XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root, PENGU_CONFIG_DIR=root, PENGU_LSP='1')
+                   XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root, NOAH_CONFIG_DIR=root, NOAH_LSP='1')
         subprocess.run([exe, 'settings', 'trust', 'add'], cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL)
         server.calls = 0
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -83,16 +83,16 @@ def main():
             with pexpect.spawn(exe, ['--base-url', url, '--model', 'mock-1'], env=env, cwd=str(cwd),
                                dimensions=(40, 160), encoding='utf8', timeout=12) as p:
                 p.delaybeforesend = None
-                p.expect_exact('Ask pengu')
+                p.expect_exact('Ask noah')
                 for cycle in range(args.cycles):
                     if cycle:
                         p.send('/new\r')
-                        p.expect_exact('Ask pengu')
+                        p.expect_exact('Ask noah')
                     for i in range(args.turns):
                         turn = cycle * args.turns + i + 1
                         p.send(f'change value to {turn}\r')
                         p.expect_exact(f'CompletedTurn{turn:06d}.')
-                        p.expect_exact('Ask pengu')
+                        p.expect_exact('Ask noah')
                     samples.append(sample(p.pid, turn))
                 p.send('/exit\r')
                 p.expect(pexpect.EOF)

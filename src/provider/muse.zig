@@ -1,6 +1,6 @@
 //! Muse Code subscriptions, through the installed `muse` command. Meta only
 //! honors the subscription inside its own client, so that client does the
-//! work: it runs its own tools and keeps its own session, and pengu sends
+//! work: it runs its own tools and keeps its own session, and noah sends
 //! prompts and shows what happens.
 
 const std = @import("std");
@@ -104,7 +104,7 @@ pub const Result = struct {
 
 pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) !void {
     // A prompt can be larger than argv allows, and `muse` wants a real file.
-    const fd = try posix.memfd_create("pengu-muse", linux.MFD.CLOEXEC);
+    const fd = try posix.memfd_create("noah-muse", linux.MFD.CLOEXEC);
     defer _ = linux.close(fd);
     const path = try std.fmt.allocPrint(arena, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = turn.prompt });
@@ -124,7 +124,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     const ended = try drive(arena, io, argv.items, null, turn.own_group, out, &stream);
     if (result.completed) return;
     if (ended.missing()) {
-        result.failure = "the muse command isn't installed; get Muse Code from Meta, then run pengu login muse-code";
+        result.failure = "the muse command isn't installed; get Muse Code from Meta, then run noah login muse-code";
     } else if (result.failure == null) {
         result.failure = ended.reason() orelse "muse stopped before the turn was complete";
     }
@@ -180,7 +180,7 @@ pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File
             if (stopping == null) {
                 stopping = now;
                 _ = linux.kill(pid, .INT);
-                // A second Ctrl-C exits pengu, and mustn't leave this behind.
+                // A second Ctrl-C exits noah, and mustn't leave this behind.
                 if (own_group) interrupt.killChildNext(pid);
             } else if (now - stopping.? > 4000) {
                 stopTree(arena, io, pid);

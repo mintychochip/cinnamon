@@ -2,12 +2,12 @@
 # Linux integration test; requires git, Python 3 and Bubblewrap with overlay.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-__pengu_exe=$(realpath -e -- "${1:-zig-out/bin/pengu}")
+__noah_exe=$(realpath -e -- "${1:-zig-out/bin/noah}")
 source src/tools/vfs.bash
 source src/tools/workspace.bash
 source src/tools/delegate.bash
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX PENGU_VFS_ID
-suite=$(mktemp -d /tmp/pengu-source.XXXXXXXXXX)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX NOAH_VFS_ID
+suite=$(mktemp -d /tmp/noah-source.XXXXXXXXXX)
 id=
 cleanup() {
   if [[ $id ]]; then m.vfs destroy "$id" || :; fi
@@ -22,7 +22,7 @@ reject() {
 }
 reject m.vfs create --source
 grep -q 'Git working tree' err
-reject __pengu_workspace source true
+reject __noah_workspace source true
 mkdir 'my project' outside
 echo private > outside/secret
 cd 'my project'
@@ -50,7 +50,7 @@ reject m.vfs create --snapshot
 grep -q '512 MiB' err
 id=$(cd 'sub dir'; m.vfs create --source)
 [[ $(m.vfs inspect "$id") == *'"snapshot": true'* ]]
-base=/tmp/pengu-vfs.$id/base
+base=/tmp/noah-vfs.$id/base
 [[ ! -e $base/.git && ! -e $base/gone && ! -e $base/ignored ]]
 [[ -f $base/.zig-cache/keep && ! -e $base/.zig-cache/huge ]]
 [[ $(readlink "$base/old") == ../outside && $(readlink "$base/dangling") == nowhere ]]
@@ -69,8 +69,8 @@ m.vfs run "$id" bash -c 'echo changed > tracked'
 m.vfs destroy "$id"
 id=
 # Exercise m.agent's option parsing and workspace launch without a provider.
-__pengu_depth=0 __pengu_max_depth=1
-__pengu_agent_args=()
-__pengu_delegate() { __pengu_workspace "$1" bash -ec 'test ! -e ../.git; cat ../tracked'; }
+__noah_depth=0 __noah_max_depth=1
+__noah_agent_args=()
+__noah_delegate() { __noah_workspace "$1" bash -ec 'test ! -e ../.git; cat ../tracked'; }
 cd 'sub dir'
 [[ $(m.agent --source task) == later ]]

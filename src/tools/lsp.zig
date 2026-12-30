@@ -453,7 +453,7 @@ fn lineMarks(arena: Allocator, text: []const u8, all: []const u8, report: *const
 
 const bins = [_][]const u8{ "bin", "node_modules/.bin" };
 
-/// The user's own server first, then one `pengu lsp install` put here.
+/// The user's own server first, then one `noah lsp install` put here.
 fn locate(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !?[]const u8 {
     var dirs = std.mem.tokenizeScalar(u8, env.get("PATH") orelse "", ':');
     while (dirs.next()) |dir| {
@@ -476,18 +476,18 @@ fn renameFailure(err: *Io.Writer, step: []const u8, server: []const u8, why: any
     const hint: []const u8 = switch (why) {
         error.Timeout, error.Stuck => "timed out after 10 seconds; retry after the project is ready",
         error.Closed => "closed the connection; check that the server starts in this project",
-        error.FileNotFound => "not found; check PATH or run pengu lsp install",
+        error.FileNotFound => "not found; check PATH or run noah lsp install",
         error.NoRename => "server does not advertise rename support",
         error.BadEncoding => "server selected an unsupported position encoding",
         else => @errorName(why),
     };
-    try err.print("pengu: rename: {s} ({s}): {s}\n", .{ step, server, hint });
+    try err.print("noah: rename: {s} ({s}): {s}\n", .{ step, server, hint });
     try err.flush();
     return 1;
 }
 
 fn serverRejection(err: *Io.Writer, server: []const u8, rejection: Value) !u8 {
-    try err.print("pengu: rename: {s} rejected the request: ", .{server});
+    try err.print("noah: rename: {s} rejected the request: ", .{server});
     try std.json.Stringify.value(if (field(rejection, "message") == .null) rejection else field(rejection, "message"), .{}, err);
     try err.writeByte('\n');
     try err.flush();
@@ -499,7 +499,7 @@ pub fn runRename(gpa: Allocator, arena: Allocator, io: Io, env: *const std.proce
     const apply = args.len > 0 and std.mem.eql(u8, args[0], "--apply");
     const operands = args[@intFromBool(apply)..];
     const line, const column = renameArgs(operands) orelse {
-        try err.writeAll("pengu: usage: lsp rename [--apply] PATH LINE COLUMN NEW_NAME (line and UTF-8 byte column are 1-based)\n");
+        try err.writeAll("noah: usage: lsp rename [--apply] PATH LINE COLUMN NEW_NAME (line and UTF-8 byte column are 1-based)\n");
         try err.flush();
         return 2;
     };
@@ -507,12 +507,12 @@ pub fn runRename(gpa: Allocator, arena: Allocator, io: Io, env: *const std.proce
     var plan: rename.Plan = .{ .a = arena, .gpa = gpa, .io = io, .cwd = cwd, .err = err };
     const target = plan.target(operands[0]) catch |why| return plan.failure(operands[0], why);
     const i, const language = serverFor(target.path) orelse {
-        try err.writeAll("pengu: rename: no language server configured for this file extension\n");
+        try err.writeAll("noah: rename: no language server configured for this file extension\n");
         try err.flush();
         return 1;
     };
     const position = rename.requestPosition(target.text, line, column) catch |why| {
-        try err.print("pengu: rename: line {d}, UTF-8 byte column {d} is not on a character boundary in the file ({t})\n", .{ line, column, why });
+        try err.print("noah: rename: line {d}, UTF-8 byte column {d} is not on a character boundary in the file ({t})\n", .{ line, column, why });
         try err.flush();
         return 2;
     };
@@ -543,7 +543,7 @@ pub fn runRename(gpa: Allocator, arena: Allocator, io: Io, env: *const std.proce
     pool.stop();
     if (reply.@"error" != .null) return serverRejection(err, server, reply.@"error");
     const edit = reply.result orelse {
-        try err.print("pengu: rename: {s} returned no workspace edit; check that the position names a renamable symbol\n", .{server});
+        try err.print("noah: rename: {s} returned no workspace edit; check that the position names a renamable symbol\n", .{server});
         try err.flush();
         return 1;
     };
@@ -563,9 +563,9 @@ fn renameArgs(args: []const []const u8) ?struct { usize, usize } {
     return if (line == 0 or column == 0) null else .{ line, column };
 }
 
-// -- pengu lsp --------------------------------------------------------------
+// -- noah lsp --------------------------------------------------------------
 
-/// What each server is installed with. `$1` is pengu's own directory.
+/// What each server is installed with. `$1` is noah's own directory.
 const Recipe = struct { needs: []const u8, script: []const u8 };
 const recipes = [defs.len]Recipe{
     .{ .needs = "zig", .script = "" }, // see installZls
@@ -605,7 +605,7 @@ const Cli = struct {
     fn sh(c: Cli, script: []const u8, args: []const []const u8) !void {
         try c.out.flush();
         var child = try std.process.spawn(c.io, .{
-            .argv = try std.mem.concat(c.arena, []const u8, &.{ &.{ "sh", "-ec", script, "pengu" }, args }),
+            .argv = try std.mem.concat(c.arena, []const u8, &.{ &.{ "sh", "-ec", script, "noah" }, args }),
             .stdin = .ignore,
         });
         if (!(try child.wait(c.io)).success()) return error.CommandFailed;
@@ -654,7 +654,7 @@ const Cli = struct {
     }
 };
 
-/// `pengu lsp` lists the servers; `pengu lsp install [LANGUAGE...]` adds the
+/// `noah lsp` lists the servers; `noah lsp install [LANGUAGE...]` adds the
 /// missing ones.
 pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, args: []const []const u8) !u8 {
     const c: Cli = .{ .arena = arena, .io = io, .env = env, .out = out, .dir = try Trace.statePath(arena, env, "lsp") };
@@ -676,7 +676,7 @@ pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *
         } else known = false;
     }
     if (!known) {
-        try err.writeAll("pengu: usage: pengu lsp [install [zig|rust|go|typescript|python|c]...]\n");
+        try err.writeAll("noah: usage: noah lsp [install [zig|rust|go|typescript|python|c]...]\n");
         try err.flush();
         return 2;
     }

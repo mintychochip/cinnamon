@@ -46,12 +46,12 @@ def compare(args, root, env, tool, cases, rendered):
                            capture_output=True)
         return (p.returncode, p.stdout, p.stderr), (time.perf_counter_ns() - start) / 1000
 
-    def pengu(binary, name, script):
+    def noah(binary, name, script):
         full = 'exec 3>&2 2>&1\n' + rendered(script, binary)
         if name == 'builtin':
             return ['/usr/bin/bash', '-c', full]
         # Fail if a native workload silently falls back (or vice versa).
-        probe = [binary, '--pengu-tool', 'shell-native', script]
+        probe = [binary, '--noah-tool', 'shell-native', script]
         result, _ = invoke(probe, env)
         if binary == tool[0] and (result[0] == 125) != (name == 'fallback'):
             raise SystemExit(f'{name}: unexpected dispatch for {binary}: {result[0]}')
@@ -62,8 +62,8 @@ def compare(args, root, env, tool, cases, rendered):
     for name, script in workloads.items():
         arms = {k: ([*cmd, '-c', script], e) for k, (cmd, e) in shells.items()}
         if args.baseline:
-            arms['before'] = (pengu(str(args.baseline.resolve()), name, script), env)
-        arms['pengu'] = (pengu(tool[0], name, script), env)
+            arms['before'] = (noah(str(args.baseline.resolve()), name, script), env)
+        arms['noah'] = (noah(tool[0], name, script), env)
         expected, _ = invoke(*arms['bash'])
         if expected[0] or expected[2] or not expected[1]:
             raise SystemExit(f'{name}: invalid Bash reference {str(expected)[:120]}')

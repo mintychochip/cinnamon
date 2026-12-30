@@ -29,6 +29,7 @@ const term = @import("tools/term.zig");
 const inbox_mod = @import("agent/inbox.zig");
 const watch = @import("ui/watch.zig");
 const snapshot = @import("core/snapshot.zig");
+const acp = @import("agent/acp.zig");
 const max_window_query = 64 * 1024;
 const max_system_file = 1024 * 1024;
 const max_piped_prompt = 16 * 1024 * 1024;
@@ -38,23 +39,24 @@ const turn_keep_bytes = 64 * 1024; // capacity kept between served turns
 pub const panic = std.debug.FullPanic(interrupt.panic);
 
 const usage =
-    \\usage: pengu [options] [prompt...]
-    \\       pengu login [provider] [--manual] [--model NAME]
-    \\       pengu login <provider> --api-key - | --api-key-env VAR
-    \\       pengu logout <provider> | providers | models [provider]
-    \\       pengu usage [--json]
-    \\       pengu trace analyze [--last N] [--json]
-    \\       pengu modes [provider] | thinking [provider]
-    \\       pengu plugins
-    \\       pengu watch [--no-open]
-    \\       pengu browser install | uninstall
-    \\       pengu lsp [install [language...]]
-    \\       pengu lsp rename [--apply] PATH LINE COLUMN NEW_NAME
-    \\       pengu terminal [name]
-    \\       pengu inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]
-    \\       pengu settings [list] | get <key> | set <key> <value> | unset <key>
-    \\       pengu settings trust [list|add|remove]
-    \\       pengu settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
+    \\usage: noah [options] [prompt...]
+    \\       noah login [provider] [--manual] [--model NAME]
+    \\       noah login <provider> --api-key - | --api-key-env VAR
+    \\       noah logout <provider> | providers | models [provider]
+    \\       noah usage [--json]
+    \\       noah trace analyze [--last N] [--json]
+    \\       noah modes [provider] | thinking [provider]
+    \\       noah extensions | plugins
+    \\       noah acp [--provider ID] [--model NAME] [--thinking LEVEL]
+    \\       noah watch [--no-open]
+    \\       noah browser install | uninstall
+    \\       noah lsp [install [language...]]
+    \\       noah lsp rename [--apply] PATH LINE COLUMN NEW_NAME
+    \\       noah terminal [name]
+    \\       noah inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]
+    \\       noah settings [list] | get <key> | set <key> <value> | unset <key>
+    \\       noah settings trust [list|add|remove]
+    \\       noah settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
     \\
     \\Opens an interactive session, or answers one prompt and exits when -p or
     \\--json is given or when stdin or stdout is not a terminal.
@@ -68,25 +70,25 @@ const usage =
     \\      --max-tokens N     cap output tokens (e.g. 4096)
     \\      --no-thinking      the same as --thinking off
     \\      --serve            persistent headless JSONL mode on stdin/stdout (implies --no-tools --json)
-    \\      --provider ID      claude, chatgpt, copilot, groq, … (pengu providers)
-    \\  -m, --model NAME       model to use (PENGU_MODEL)
+    \\      --provider ID      claude, chatgpt, copilot, groq, … (noah providers)
+    \\  -m, --model NAME       model to use (NOAH_MODEL)
     \\      --mode MODE        none, standard, or a provider mode
-    \\                         (pengu modes [provider], PENGU_MODE)
+    \\                         (noah modes [provider], NOAH_MODE)
     \\      --thinking LEVEL   auto, off, low, medium, high, xhigh, max and the
-    \\                         rest, as the model offers them (pengu thinking)
-    \\      --base-url URL     custom endpoint (PENGU_BASE_URL, key in PENGU_API_KEY)
+    \\                         rest, as the model offers them (noah thinking)
+    \\      --base-url URL     custom endpoint (NOAH_BASE_URL, key in NOAH_API_KEY)
     \\      --protocol P       chat, anthropic or responses, for a custom endpoint
     \\  -V, --version          show version and exit
     \\  -h, --help             show this help
     \\
-    \\Run pengu providers for sign-in methods and key variables. Claude,
+    \\Run noah providers for sign-in methods and key variables. Claude,
     \\ChatGPT, Copilot and OpenRouter support account sign-in. Hosted providers
     \\have default models. For local servers, choose a model; keys are optional.
-    \\Signing in makes a provider the default. pengu settings saves provider,
+    \\Signing in makes a provider the default. noah settings saves provider,
     \\model, endpoint, protocol, isolation and tracing defaults; flags and
     \\environment variables win for one run, and credentials aren't settings.
-    \\pengu usage reports provider-reported token counts recorded locally; it
-    \\doesn't show a provider's remaining quota. PENGU_TRACE=0 or trace off
+    \\noah usage reports provider-reported token counts recorded locally; it
+    \\doesn't show a provider's remaining quota. NOAH_TRACE=0 or trace off
     \\in settings turns recording off. Trace analysis shows the 20 most recently
     \\active tasks by default; use --last N to select up to 1000.
     \\
@@ -96,7 +98,7 @@ const usage =
     \\
 ;
 
-const version_string = "pengu 0.0.1\n";
+const version_string = "noah 0.0.1\n";
 
 const Options = struct {
     print: bool = false,
@@ -114,6 +116,8 @@ const Options = struct {
     json_object: bool = false,
     max_tokens: ?u32 = null,
     serve: bool = false,
+    /// Driven by another program over the Agent Client Protocol.
+    acp: bool = false,
     system_file: ?[]const u8 = null,
     version: bool = false,
     help: bool = false,
@@ -139,27 +143,35 @@ pub fn main(init: std.process.Init) !u8 {
 
     // The experiment arm travels in the environment, so tool workers and
     // child agents can't drift into the other arm halfway through a run.
-    const harness_name = init.environ_map.get("PENGU_HARNESS") orelse "a";
+    const harness_name = init.environ_map.get("NOAH_HARNESS") orelse "a";
     const harness = std.meta.stringToEnum(script.Harness, harness_name) orelse
-        return usageError(err, "PENGU_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_native, sread_tool, sread_slim, quant, web_vector, web_decide), not {s}", .{harness_name});
+        return usageError(err, "NOAH_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_native, sread_tool, sread_slim, quant, web_vector, web_decide), not {s}", .{harness_name});
+
+    if (init.environ_map.get("NOAH_SKILLS")) |name| if (std.meta.stringToEnum(settings_mod.Skills, name) == null)
+        return usageError(err, "NOAH_SKILLS must be project, all, or off, not {s}", .{name});
 
     var args = init.minimal.args.iterate();
     _ = args.skip();
-    const first = args.next();
+    var first = args.next();
+    // Forks, so it comes before anything is opened or started.
+    const acp_input: ?Io.File = if (first != null and eql(first.?, "acp")) input: {
+        first = null;
+        break :input try acp.startReader();
+    } else null;
     // A script's m.read and friends, before auth gets a chance to slow them down.
-    if (first) |word| if (eql(word, "--pengu-tool")) {
+    if (first) |word| if (eql(word, "--noah-tool")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
         return script.worker(init.gpa, arena, io, init.environ_map, out, err, rest.items, harness);
     };
 
-    if (first) |word| if (eql(word, "--pengu-snapshot")) {
+    if (first) |word| if (eql(word, "--noah-snapshot")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
         return snapshot.worker(arena, io, init.environ_map, out, rest.items);
     };
 
-    if (first) |word| if (eql(word, "--pengu-browser-host"))
+    if (first) |word| if (eql(word, "--noah-browser-host"))
         return browser.host(init.gpa, arena, io, args.next() orelse return 2);
 
     if (first) |word| if (eql(word, "browser"))
@@ -177,7 +189,7 @@ pub fn main(init: std.process.Init) !u8 {
             error.InvalidName => "a terminal name is 1 to 32 letters, digits, - or _",
             else => @errorName(e),
         };
-        try err.print("pengu: can't open the terminal: {s}\n", .{why});
+        try err.print("noah: can't open the terminal: {s}\n", .{why});
         try err.flush();
         return 1;
     };
@@ -211,7 +223,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
         const path = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
             error.NoStateDirectory => {
-                try err.writeAll("pengu: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
+                try err.writeAll("noah: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
                 try err.flush();
                 return 1;
             },
@@ -238,7 +250,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     };
 
-    if (first) |word| if (eql(word, "plugins")) {
+    if (first) |word| if (eql(word, "plugins") or eql(word, "extensions")) {
         if (args.next()) |arg| return usageError(err, "unexpected argument {s}", .{arg});
         return plugins_mod.report(try plugins_mod.load(arena, io, init.environ_map), out, err);
     };
@@ -262,7 +274,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var a = auth.Auth.init(init.gpa, arena, io, init.environ_map) catch |e| switch (e) {
         error.InvalidAuthFile => {
-            try err.writeAll("pengu: the credential file isn't valid JSON; fix or remove it\n");
+            try err.writeAll("noah: the credential file isn't valid JSON; fix or remove it\n");
             try err.flush();
             return 1;
         },
@@ -271,7 +283,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer a.deinit();
 
     // `/usage` asks for the model's context limit in a child it can abandon.
-    if (first) |word| if (eql(word, "--pengu-window")) {
+    if (first) |word| if (eql(word, "--noah-window")) {
         var in_buf: [4096]u8 = undefined;
         var in = Io.File.stdin().readerStreaming(io, &in_buf);
         const text = try in.interface.allocRemaining(arena, .limited(max_window_query));
@@ -292,23 +304,23 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     };
 
-    if (first) |word| if (eql(word, "--pengu-catalog")) {
+    if (first) |word| if (eql(word, "--noah-catalog")) {
         if (!try loadSettings(&saved, err)) return 1;
         return pick.printCatalog(init.gpa, &a, &saved, out, err);
     };
 
-    if (first) |word| if (eql(word, "--pengu-goal-review") or eql(word, "--pengu-goal-checks")) {
+    if (first) |word| if (eql(word, "--noah-goal-review") or eql(word, "--noah-goal-checks")) {
         if (!try loadSettings(&saved, err)) return 1;
-        return decide.printGoalReview(&a, &saved, out, eql(word, "--pengu-goal-checks"));
+        return decide.printGoalReview(&a, &saved, out, eql(word, "--noah-goal-checks"));
     };
 
-    if (first) |word| if (eql(word, "--pengu-kind")) {
+    if (first) |word| if (eql(word, "--noah-kind")) {
         if (!try loadSettings(&saved, err)) return 1;
         return decide.printKind(&a, &saved, out);
     };
 
     // A subscription's use, asked for by a picker that can stop waiting.
-    if (first) |word| if (eql(word, "--pengu-limits")) return pick.printLimit(&a, args.next() orelse return 2, out);
+    if (first) |word| if (eql(word, "--noah-limits")) return pick.printLimit(&a, args.next() orelse return 2, out);
 
     if (first) |word| for (commands) |command| if (eql(word, command)) {
         var ui: login.Ui = .{ .out = out, .err = err, .io = io, .arena = arena };
@@ -321,7 +333,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (!try loadSettings(&saved, err)) return 1;
         return login.run(&a, &ui, command, options, &saved) catch |e| switch (e) {
             error.Auth => {
-                try err.print("pengu: {s}\n", .{a.message});
+                try err.print("noah: {s}\n", .{a.message});
                 try err.flush();
                 return 1;
             },
@@ -333,6 +345,7 @@ pub fn main(init: std.process.Init) !u8 {
         error.Usage => return 2,
         else => return e,
     };
+    options.acp = acp_input != null;
     if (options.version) {
         try out.writeAll(version_string);
         try out.flush();
@@ -350,13 +363,13 @@ pub fn main(init: std.process.Init) !u8 {
     var role_note: []const u8 = "";
     var undecided: ?settings_mod.Role = null;
     if (options.role) |name| {
-        if (!options.agent) return usageError(err, "--pengu-role is internal; use m.agent --role", .{});
+        if (!options.agent) return usageError(err, "--noah-role is internal; use m.agent --role", .{});
         // Default is the parent's own selection, which the flags already
         // carried here, so naming it changes nothing.
         if (!eql(name, settings_mod.default_role)) {
             const role = saved.findRole(name) catch |e| switch (e) {
                 error.Settings => {
-                    try err.print("pengu: {s}\n", .{saved.message});
+                    try err.print("noah: {s}\n", .{saved.message});
                     try err.flush();
                     return 1;
                 },
@@ -376,10 +389,10 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     if (options.agent_model orelse options.agent_provider) |_| {
-        if (!options.agent) return usageError(err, "--pengu-model is internal; use --model", .{});
+        if (!options.agent) return usageError(err, "--noah-model is internal; use --model", .{});
         const model = options.agent_model orelse "";
         if (model.len == 0) {
-            try err.writeAll("pengu: m.agent --provider needs --model NAME; list them with \"$__pengu_exe\" models ID\n");
+            try err.writeAll("noah: m.agent --provider needs --model NAME; list them with \"$__noah_exe\" models ID\n");
             try err.flush();
             return 1;
         }
@@ -396,12 +409,12 @@ pub fn main(init: std.process.Init) !u8 {
             try out.flush();
             return 0;
         }
-        const fd = std.fmt.parseInt(i32, arg, 10) catch return usageError(err, "--pengu-reload is internal; use /reload", .{});
-        carried = reload.load(arena, io, fd) catch return usageError(err, "--pengu-reload is internal; use /reload", .{});
+        const fd = std.fmt.parseInt(i32, arg, 10) catch return usageError(err, "--noah-reload is internal; use /reload", .{});
+        carried = reload.load(arena, io, fd) catch return usageError(err, "--noah-reload is internal; use /reload", .{});
     }
 
     const stdin_tty = try Io.File.stdin().isTty(io);
-    const interactive = !options.print and !options.json and !options.agent and !options.no_tools and !options.serve and stdin_tty and try Io.File.stdout().isTty(io);
+    const interactive = !options.print and !options.json and !options.agent and !options.no_tools and !options.serve and !options.acp and stdin_tty and try Io.File.stdout().isTty(io);
     var frames: tui.Frames = .init(init.gpa, out);
     defer frames.deinit();
     const screen = if (interactive) &frames.writer else out;
@@ -423,7 +436,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (interactive and !saved.trusts(store.cwd)) {
         if (!try @import("ui/trust.zig").confirm(init.gpa, screen, store.cwd)) return 1;
         saved.setTrust(store.cwd, true) catch |e| {
-            try err.print("pengu: {s}\n", .{if (e == error.Settings) saved.message else @errorName(e)});
+            try err.print("noah: {s}\n", .{if (e == error.Settings) saved.message else @errorName(e)});
             try err.flush();
             return 1;
         };
@@ -435,12 +448,12 @@ pub fn main(init: std.process.Init) !u8 {
             return usageError(err, "--continue keeps the conversation's own model; change it with /model once it's open", .{});
         const latest = store.openLatest(arena) catch |e| {
             if (e == error.OutOfMemory) return e;
-            try err.print("pengu: can't list the saved conversations in {s} ({t})\n", .{ store.dir.?, e });
+            try err.print("noah: can't list the saved conversations in {s} ({t})\n", .{ store.dir.?, e });
             try err.flush();
             return 1;
         };
         carried = latest orelse {
-            try err.writeAll("pengu: no saved conversation to continue in this directory\n");
+            try err.writeAll("noah: no saved conversation to continue in this directory\n");
             try err.flush();
             return 1;
         };
@@ -448,13 +461,13 @@ pub fn main(init: std.process.Init) !u8 {
     var system_prompt: ?[]const u8 = null;
     if (options.system_file) |sf| {
         system_prompt = Io.Dir.cwd().readFileAlloc(io, sf, arena, .limited(max_system_file)) catch |e| {
-            try err.print("pengu: cannot read system file {s}: {t}\n", .{ sf, e });
+            try err.print("noah: cannot read system file {s}: {t}\n", .{ sf, e });
             try err.flush();
             return 1;
         };
     }
     var prompt = options.prompt;
-    if (!interactive and !options.serve) {
+    if (!interactive and !options.serve and !options.acp) {
         if (!stdin_tty) {
             var in_buf: [4096]u8 = undefined;
             var stdin = Io.File.stdin().readerStreaming(io, &in_buf);
@@ -472,7 +485,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (undecided) |role| {
         // The first launch of a role can take a few seconds to decide, so
         // its row goes up before that.
-        Output.agentChoosing(std.fmt.parseInt(u8, init.environ_map.get("PENGU_AGENT_DEPTH") orelse "1", 10) catch 1, prompt);
+        Output.agentChoosing(std.fmt.parseInt(u8, init.environ_map.get("NOAH_AGENT_DEPTH") orelse "1", 10) catch 1, prompt);
         const outcome = try pick.run(init.gpa, &a, &saved, role, options.choice);
         role_note = outcome.note;
         if (outcome.role) |ready| {
@@ -482,7 +495,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (options.agent_thinking) |level| {
-        if (!options.agent) return usageError(err, "--pengu-thinking is internal; use m.agent --thinking", .{});
+        if (!options.agent) return usageError(err, "--noah-thinking is internal; use m.agent --thinking", .{});
         options.choice.thinking = level;
     }
 
@@ -494,11 +507,11 @@ pub fn main(init: std.process.Init) !u8 {
             problem = a.message;
             break :signed_out auth.Config.signed_out;
         } else {
-            try err.print("pengu: {s}\n", .{a.message});
-            if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("PENGU_MODE") == null)
-                try err.writeAll("The mode is saved; clear it with pengu settings unset mode.\n");
-            if (a.thinking_rejected and options.choice.thinking == null and init.environ_map.get("PENGU_THINKING") == null)
-                try err.writeAll("The level is saved; clear it with pengu settings unset thinking.\n");
+            try err.print("noah: {s}\n", .{a.message});
+            if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("NOAH_MODE") == null)
+                try err.writeAll("The mode is saved; clear it with noah settings unset mode.\n");
+            if (a.thinking_rejected and options.choice.thinking == null and init.environ_map.get("NOAH_THINKING") == null)
+                try err.writeAll("The level is saved; clear it with noah settings unset thinking.\n");
             try err.flush();
             return 1;
         },
@@ -508,7 +521,7 @@ pub fn main(init: std.process.Init) !u8 {
         return usageError(err, "invalid endpoint: {s}", .{config.endpoint});
     defer provider.deinit();
     var output: Output = .{
-        .mode = if (interactive) .tty else if (options.agent) .agent else if (options.json or options.serve) .json else .text,
+        .mode = if (interactive) .tty else if (options.acp) .acp else if (options.agent) .agent else if (options.json or options.serve) .json else .text,
         .buffer_json = options.serve,
         .out = screen,
         .err = err,
@@ -518,12 +531,12 @@ pub fn main(init: std.process.Init) !u8 {
     defer output.deinit();
     var servers: lsp.Pool = .{ .gpa = init.gpa, .io = io, .env = init.environ_map };
     defer servers.stop();
-    if (interactive and !eql(init.environ_map.get("PENGU_LSP") orelse "", "0")) output.servers = &servers;
+    if (interactive and !eql(init.environ_map.get("NOAH_LSP") orelse "", "0")) output.servers = &servers;
     output.shading = shading;
-    if (init.environ_map.get("PENGU_RETRIES")) |text|
+    if (init.environ_map.get("NOAH_RETRIES")) |text|
         provider.retries = std.fmt.parseInt(u8, text, 10) catch
-            return usageError(err, "PENGU_RETRIES must be a number from 0 to 255, not {s}", .{text});
-    const depth = if (init.environ_map.get("PENGU_AGENT_DEPTH")) |text|
+            return usageError(err, "NOAH_RETRIES must be a number from 0 to 255, not {s}", .{text});
+    const depth = if (init.environ_map.get("NOAH_AGENT_DEPTH")) |text|
         std.fmt.parseInt(u8, text, 10) catch 0
     else
         0;
@@ -538,13 +551,13 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (inbox) |*box| box.deinit();
     var agent = Agent.init(init.gpa, io, &provider, &output, config, depth, .{
         .harness = harness,
-        .stats_dir = init.environ_map.get("PENGU_STATS_DIR"),
-        .prompt_cache_routing = eql(init.environ_map.get("PENGU_PROMPT_CACHE_KEY") orelse "", "1"),
+        .stats_dir = init.environ_map.get("NOAH_STATS_DIR"),
+        .prompt_cache_routing = eql(init.environ_map.get("NOAH_PROMPT_CACHE_KEY") orelse "", "1"),
         .trace = if (trace) |*t| t else null,
         // Internal child state, like trace correlation: a root invocation
         // must probe the endpoint it actually resolved, and so must a role
         // that left its parent's.
-        .stream_options_rejected = options.agent and !moved and eql(init.environ_map.get("PENGU_STREAM_OPTIONS_REJECTED") orelse "", "1"),
+        .stream_options_rejected = options.agent and !moved and eql(init.environ_map.get("NOAH_STREAM_OPTIONS_REJECTED") orelse "", "1"),
         .no_tools = no_tools,
         .json_object = options.json_object,
         .max_tokens = options.max_tokens,
@@ -556,6 +569,10 @@ pub fn main(init: std.process.Init) !u8 {
         .drivers = try script.driversPrompt(arena, harness, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), decide.resolve(&saved) != null, inbox != null),
         .inbox = if (inbox) |*box| box else null,
         .trust = saved.trust(),
+        .skills = saved.skillsChoice(),
+        .skills_dir = if (init.environ_map.get("NOAH_SKILLS_DIR")) |dir|
+            (if (dir.len > 0) dir else null)
+        else if (init.environ_map.get("HOME")) |home| try std.fs.path.join(arena, &.{ home, ".agents/skills" }) else null,
         .role = .{
             .name = options.role orelse "",
             .prompt = role_prompt,
@@ -577,7 +594,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer agent.deinit();
     if (!interactive and !options.agent) if (agent.takeRulesNote()) |note| {
-        try err.print("pengu: {s}\n", .{note});
+        try err.print("noah: {s}\n", .{note});
         try err.flush();
     };
 
@@ -597,6 +614,34 @@ pub fn main(init: std.process.Init) !u8 {
         store.saving = trace != null;
         try session.run(init.gpa, &agent, screen, &connection, prompt, &saved, usage_path, carried, &store, options.resume_last);
         return 0;
+    }
+    if (acp_input) |input| {
+        var server: acp.Server = .{
+            .gpa = init.gpa,
+            .arena = arena,
+            .io = io,
+            .env = init.environ_map,
+            .auth = &a,
+            .agent = &agent,
+            .w = out,
+            .version = std.mem.trim(u8, version_string["noah ".len..], "\n"),
+            .launch = reload.pin(&config),
+            .children_arena = .init(init.gpa),
+            .goal = .{ .gpa = init.gpa },
+            .launch_id = config.id,
+            .store = .{
+                .gpa = init.gpa,
+                .io = io,
+                .dir = Trace.statePath(arena, init.environ_map, "sessions") catch |e| switch (e) {
+                    error.NoStateDirectory => null,
+                    else => return e,
+                },
+                .cwd = try std.process.currentPathAlloc(io, arena),
+                .saving = trace != null,
+            },
+        };
+        defer server.deinit();
+        return server.run(input);
     }
     if (options.serve) {
         return serveLoop(init.gpa, io, &agent, &provider, &output, system_prompt);
@@ -619,8 +664,8 @@ pub fn main(init: std.process.Init) !u8 {
 /// Signing in can't repair a launch that names an unknown provider or a
 /// custom endpoint without a model; those are still errors in the shell.
 fn fixableInside(launch: auth.Auth.Choice, env: *const std.process.Environ.Map) bool {
-    if (launch.provider orelse env.get("PENGU_PROVIDER")) |id| return auth.find(id) != null;
-    return launch.base_url == null and env.get("PENGU_BASE_URL") == null;
+    if (launch.provider orelse env.get("NOAH_PROVIDER")) |id| return auth.find(id) != null;
+    return launch.base_url == null and env.get("NOAH_BASE_URL") == null;
 }
 
 const ServeRequest = struct {
@@ -698,7 +743,7 @@ fn serveLoop(gpa: std.mem.Allocator, io: Io, agent: *Agent, provider: *provider_
 fn loadSettings(saved: *Settings, err: *Io.Writer) !bool {
     saved.load() catch |e| switch (e) {
         error.Settings => {
-            try err.print("pengu: {s}\n", .{saved.message});
+            try err.print("noah: {s}\n", .{saved.message});
             try err.flush();
             return false;
         },
@@ -744,17 +789,17 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
             options.no_tools = true;
         } else if (eql(arg, "-c") or eql(arg, "--continue")) {
             options.resume_last = true;
-        } else if (eql(arg, "--pengu-reload")) {
+        } else if (eql(arg, "--noah-reload")) {
             options.reload = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--pengu-agent")) {
+        } else if (eql(arg, "--noah-agent")) {
             options.agent = true;
-        } else if (eql(arg, "--pengu-role")) {
+        } else if (eql(arg, "--noah-role")) {
             options.role = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--pengu-model")) {
+        } else if (eql(arg, "--noah-model")) {
             options.agent_model = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--pengu-provider")) {
+        } else if (eql(arg, "--noah-provider")) {
             options.agent_provider = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--pengu-thinking")) {
+        } else if (eql(arg, "--noah-thinking")) {
             const value = it.next() orelse return missing(err, arg);
             options.agent_thinking = thinking.Level.parse(value) orelse {
                 _ = try usageError(err, "unknown thinking level {s}; use " ++ thinking.names, .{value});
@@ -802,7 +847,7 @@ fn parseLogin(it: *std.process.Args.Iterator, err: *Io.Writer) !login.Options {
     while (it.next()) |arg| {
         if (eql(arg, "--manual") or eql(arg, "--no-browser")) {
             options.manual = true;
-        } else if (eql(arg, "--pengu-levels")) {
+        } else if (eql(arg, "--noah-levels")) {
             options.levels = true;
         } else if (eql(arg, "--model") or eql(arg, "-m")) {
             options.model = it.next() orelse return missingLogin(err, arg);
@@ -841,7 +886,7 @@ fn missingLogin(err: *Io.Writer, arg: []const u8) !login.Options {
 }
 
 fn usageError(err: *Io.Writer, comptime fmt: []const u8, args: anytype) !u8 {
-    try err.print("pengu: " ++ fmt ++ "\nTry pengu --help.\n", args);
+    try err.print("noah: " ++ fmt ++ "\nTry noah --help.\n", args);
     try err.flush();
     return 2;
 }
@@ -859,6 +904,7 @@ test {
     _ = @import("core/json.zig");
     _ = @import("agent/goal.zig");
     _ = @import("agent/rules.zig");
+    _ = @import("agent/skills.zig");
     _ = @import("agent/plan.zig");
     _ = @import("agent/compact.zig");
     _ = inbox_mod;
@@ -892,6 +938,7 @@ test {
     _ = decide;
     _ = watch;
     _ = snapshot;
+    _ = acp;
     _ = @import("ui/undo.zig");
     _ = usage_mod;
     _ = analyze;

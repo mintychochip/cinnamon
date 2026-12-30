@@ -166,6 +166,8 @@ pub const Icon = struct {
     id: u24,
     shown: ?[]const u8 = null,
     setup: std.ArrayList(u8) = .empty,
+    /// A scrolled page already sent this one; `Output` keeps it true.
+    resident: bool = false,
     generation: u64 = 0,
     spans: [1]tui.Span,
 

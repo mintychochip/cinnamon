@@ -2,3 +2,6 @@
 zig-out/
 zig-pkg/
 bench/results/
+__pycache__/
+*.pyc
+tests/.e2e_skills_tmp.py

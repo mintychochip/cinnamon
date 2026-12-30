@@ -1,4 +1,4 @@
-//! Provider-reported token counts and the `pengu usage` report.
+//! Provider-reported token counts and the `noah usage` report.
 //!
 //! Input includes cache reads and writes, and output includes reasoning
 //! where the provider reports those subsets. A missing count stays null:
@@ -246,7 +246,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.W
         readDir(gpa, arena, io, dir, now, &report) catch |e| switch (e) {
             error.OutOfMemory => return e,
             else => {
-                try err.print("{s}pengu: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
+                try err.print("{s}noah: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
                 try err.flush();
                 return 1;
             },
@@ -254,7 +254,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.W
     } else |e| switch (e) {
         error.FileNotFound => {},
         else => {
-            try err.print("{s}pengu: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
+            try err.print("{s}noah: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
             try err.flush();
             return 1;
         },
@@ -346,17 +346,17 @@ fn writeText(arena: Allocator, w: *Io.Writer, path: []const u8, report: *const R
         try w.writeAll(
             \\No usage recorded yet.
             \\
-            \\pengu records provider-reported token counts after completed model
+            \\noah records provider-reported token counts after completed model
             \\responses. Complete a model response first; earlier work isn't
             \\backfilled, and
-            \\PENGU_TRACE=0 or trace off in settings disables recording.
+            \\NOAH_TRACE=0 or trace off in settings disables recording.
             \\
         );
         try notes(arena, w, path, report, false);
         return;
     }
 
-    try w.writeAll("Token usage recorded by pengu\n\n");
+    try w.writeAll("Token usage recorded by noah\n\n");
     try table(arena, w, "", &.{
         .{ .label = "last 24 hours", .all = &report.last_day },
         .{ .label = "last 7 days", .all = &report.last_week },
@@ -569,6 +569,36 @@ pub fn writeContext(arena: Allocator, w: *Io.Writer, c: Context, width: usize) !
     try w.writeAll("\n" ++ plain_ink);
 }
 
+/// The same split as a Markdown list, for clients without a terminal's
+/// width or colours.
+pub fn writeContextList(arena: Allocator, w: *Io.Writer, c: Context) !void {
+    var sum: u64 = 0;
+    for (c.bytes) |n| sum += n;
+    if (sum == 0) return;
+    const total = c.tokens orelse (sum + 3) / 4;
+    if (c.window) |window|
+        try w.print("**Context:** ~{s} of {s} tokens, {s} used\n\n", .{ try compact(arena, total), try compact(arena, window), try percent(arena, total, @max(1, window)) })
+    else
+        try w.print("**Context:** ~{s} tokens used\n\n", .{try compact(arena, total)});
+    for (c.bytes, Context.labels) |n, label| if (n > 0)
+        try w.print("- {s}: ~{s}\n", .{ label, try compact(arena, @intCast(@as(u128, total) * n / sum)) });
+    try w.writeByte('\n');
+}
+
+/// Recorded totals as a list, beside `writeContextList`.
+pub fn writeTotals(gpa: Allocator, arena: Allocator, io: Io, w: *Io.Writer, path: []const u8) !void {
+    var report: Report = .{};
+    var dir = Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    readDir(gpa, arena, io, dir, Io.Clock.real.now(io).toMilliseconds(), &report) catch |err| return if (err == error.OutOfMemory) err else {};
+    if (report.all.requests == 0) return;
+    try w.writeAll("**Recorded on this machine**\n\n");
+    for ([_][]const u8{ "Last 24 hours", "Last 7 days", "All time" }, [_]*const Aggregate{ &report.last_day, &report.last_week, &report.all }) |label, a| {
+        const tokens = std.math.cast(u64, a.tokens[5]) orelse std.math.maxInt(u64);
+        try w.print("- {s}: {s} tokens in {d} requests\n", .{ label, try compact(arena, tokens), a.requests });
+    }
+}
+
 fn square(w: *Io.Writer, part: usize) !void {
     if (part == 7) return w.writeAll(free_ink ++ tile ++ plain_ink);
     try w.print("{s}{s}{s}", .{ partInk(part), tile, plain_ink });
@@ -752,7 +782,7 @@ fn notes(arena: Allocator, w: *Io.Writer, path: []const u8, report: *const Repor
         try w.print("Skipped {d} incomplete or malformed record(s).\n", .{report.skipped});
     if (report.unreadable > 0)
         try w.print("Couldn't read {d} usage file(s).\n", .{report.unreadable});
-    try w.print("Local history: {s}\nThis is pengu's recorded token use, not a provider's remaining quota.\n", .{try clean(arena, path)});
+    try w.print("Local history: {s}\nThis is noah's recorded token use, not a provider's remaining quota.\n", .{try clean(arena, path)});
 }
 
 fn table(arena: Allocator, w: *Io.Writer, label_header: []const u8, rows: []const Row) !void {

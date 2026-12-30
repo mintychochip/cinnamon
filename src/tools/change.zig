@@ -142,7 +142,7 @@ pub fn hunk(arena: Allocator, path: []const u8, line: usize, old: []const []cons
 
 /// Subagents report what they change, but not everything they read.
 pub fn send(arena: Allocator, env: *const std.process.Environ.Map, change: Change) void {
-    const depth = std.fmt.parseInt(u8, env.get("PENGU_AGENT_DEPTH") orelse "0", 10) catch 0;
+    const depth = std.fmt.parseInt(u8, env.get("NOAH_AGENT_DEPTH") orelse "0", 10) catch 0;
     if (depth > 0 and change.kind == .read) return;
     // The script may have pointed fd 3 at a file of its own.
     const get_pipe_size = 1032;

@@ -2,7 +2,7 @@
 //!
 //! The model can put `m.plan` at the top of the first script that changes
 //! anything whenever it judges the work complex, risky or ambiguous
-//! enough to need an approach first. pengu also suggests one, locally and
+//! enough to need an approach first. noah also suggests one, locally and
 //! without a request of its own, when a prompt looks multi-part or risky
 //! and again when repeated failures say the work was harder than it
 //! looked. The suggestion rides text the model is about to read anyway,
@@ -21,7 +21,7 @@
 //! This isn't a sandbox and doesn't pretend to be one. Nothing forces the
 //! model to plan, and Bash can still change files during what it meant as
 //! exploration. The gate covers the plan itself: once the model offers
-//! one, pengu checks its shape and puts it in front of the user before it
+//! one, noah checks its shape and puts it in front of the user before it
 //! lets the script that carries it run.
 
 const std = @import("std");
@@ -358,9 +358,9 @@ pub const Session = struct {
         if (s.failures < 2 or s.nudged) return null;
         s.nudged = true;
         return if (s.plans_this_turn > 0)
-            "\n[pengu: scripts have failed twice since the plan. If the evidence changed the approach, put a revised m.plan first in the next script that changes anything instead of drifting from the old one; ignore this if the next step is obvious.]"
+            "\n[noah: scripts have failed twice since the plan. If the evidence changed the approach, put a revised m.plan first in the next script that changes anything instead of drifting from the old one; ignore this if the next step is obvious.]"
         else
-            "\n[pengu: two scripts have failed without a plan, so this may be harder than it looked. If the next step isn't obvious, stop and read what you're missing, then put m.plan first in the next script that changes anything.]";
+            "\n[noah: two scripts have failed without a plan, so this may be harder than it looked. If the next step isn't obvious, stop and read what you're missing, then put m.plan first in the next script that changes anything.]";
     }
 };
 
@@ -369,9 +369,9 @@ pub const Reason = enum { asked, complex, risky };
 pub fn suggestion(reason: Reason) []const u8 {
     const tail = " Explore read-only first if you need facts, then put m.plan first in the first script that changes anything, with the work itself after it in that same script. Skip it if exploration shows the change is smaller than the prompt made it look.]";
     return switch (reason) {
-        .asked => "\n\n[pengu: the user asked for a plan before execution." ++ tail,
-        .complex => "\n\n[pengu: this looks multi-part enough that a plan may help, though the call is yours." ++ tail,
-        .risky => "\n\n[pengu: this touches something risky enough that a plan may help, though the call is yours." ++ tail,
+        .asked => "\n\n[noah: the user asked for a plan before execution." ++ tail,
+        .complex => "\n\n[noah: this looks multi-part enough that a plan may help, though the call is yours." ++ tail,
+        .risky => "\n\n[noah: this touches something risky enough that a plan may help, though the call is yours." ++ tail,
     };
 }
 

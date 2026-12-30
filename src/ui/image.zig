@@ -83,6 +83,23 @@ pub fn load(gpa: Allocator, io: Io, dir: []const u8, name: []const u8) ![]u8 {
 }
 
 /// The composer's Ctrl-V.
+/// Room for any marker `keep` writes.
+pub const marker_len = open.len + id_len + ".jpeg]".len;
+
+/// Saves a picture for a prompt and returns the marker that names it.
+pub fn keep(arena: Allocator, io: Io, dir: []const u8, bytes: []const u8, buf: []u8) ![]const u8 {
+    const kind = sniff(bytes) orelse return error.NoImage;
+    if (oversized(bytes)) return error.TooWide;
+    // Named by content, so pasting the same picture twice keeps one file.
+    const marker = try std.fmt.bufPrint(buf, open ++ "{x:0>16}.{t}]", .{ std.hash.Wyhash.hash(0, bytes), kind });
+    const opened = try Io.Dir.cwd().createDirPathOpen(io, dir, .{
+        .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o700)),
+    });
+    opened.close(io);
+    try config.save(io, try std.fs.path.join(arena, &.{ dir, marker[open.len .. marker.len - 1] }), bytes);
+    return marker;
+}
+
 pub const Clipboard = struct {
     gpa: Allocator,
     io: Io,
@@ -113,16 +130,7 @@ pub const Clipboard = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const bytes = try c.read(arena);
-        const kind = sniff(bytes) orelse return error.NoImage;
-        if (oversized(bytes)) return error.TooWide;
-        // Named by content, so pasting the same picture twice keeps one file.
-        const marker = try std.fmt.bufPrint(&c.marker, open ++ "{x:0>16}.{t}]", .{ std.hash.Wyhash.hash(0, bytes), kind });
-        const opened = try Io.Dir.cwd().createDirPathOpen(c.io, dir, .{
-            .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o700)),
-        });
-        opened.close(c.io);
-        try config.save(c.io, try std.fs.path.join(arena, &.{ dir, marker[open.len .. marker.len - 1] }), bytes);
-        return marker;
+        return keep(arena, c.io, dir, bytes, &c.marker);
     }
 
     fn read(c: *Clipboard, arena: Allocator) ![]const u8 {
@@ -292,7 +300,7 @@ test "missing clipboard tools leave no child behind" {
     const children = "/proc/thread-self/children";
     const before = try Io.Dir.cwd().readFileAlloc(io, children, gpa, .limited(4096));
     defer gpa.free(before);
-    for (0..3) |_| try std.testing.expectError(error.FileNotFound, clipboard.output(gpa, &.{"/proc/self/no-such-pengu-command"}));
+    for (0..3) |_| try std.testing.expectError(error.FileNotFound, clipboard.output(gpa, &.{"/proc/self/no-such-noah-command"}));
     const after = try Io.Dir.cwd().readFileAlloc(io, children, gpa, .limited(4096));
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);

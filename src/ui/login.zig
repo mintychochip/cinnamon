@@ -1,4 +1,4 @@
-//! `pengu login`, `logout`, `providers` and `models`.
+//! `noah login`, `logout`, `providers` and `models`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -75,13 +75,13 @@ pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Set
         defer lock.close(a.io);
         try a.store.load(a.arena, a.io);
         if (!a.store.remove(id)) {
-            try ui.err.print("pengu: no saved sign-in for {s}\n", .{id});
+            try ui.err.print("noah: no saved sign-in for {s}\n", .{id});
             try ui.err.flush();
             return 1;
         }
         try a.store.save(a.arena, a.io);
         saved.forgetProvider(id) catch {
-            try ui.err.print("pengu: signed out of {s}, but settings couldn't be updated: {s}\n", .{ id, saved.message });
+            try ui.err.print("noah: signed out of {s}, but settings couldn't be updated: {s}\n", .{ id, saved.message });
             try ui.err.flush();
             return 1;
         };
@@ -94,7 +94,7 @@ pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Set
 }
 
 fn usage(ui: *Ui, text: []const u8) !u8 {
-    try ui.err.print("pengu: {s}\nTry pengu --help.\n", .{text});
+    try ui.err.print("noah: {s}\nTry noah --help.\n", .{text});
     try ui.err.flush();
     return 2;
 }
@@ -132,8 +132,8 @@ fn providers(a: *Auth, ui: *Ui, saved: *const Settings) !u8 {
     }
     try ui.out.print("\n* selected. Credentials: {s}\n", .{a.store.path});
     if (saved.customEndpoint())
-        try ui.out.writeAll("A custom endpoint is selected; see pengu settings.\n");
-    try ui.out.writeAll("Sign in with pengu login <provider>.\n");
+        try ui.out.writeAll("A custom endpoint is selected; see noah settings.\n");
+    try ui.out.writeAll("Sign in with noah login <provider>.\n");
     try ui.out.flush();
     return 0;
 }
@@ -150,7 +150,7 @@ fn pick(a: *Auth, ui: *Ui) !?*const auth.Definition {
 fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
     const def: *const auth.Definition = if (options.id) |id|
         auth.find(id) orelse {
-            try ui.err.print("pengu: unknown provider \"{s}\"; run pengu providers\n", .{id});
+            try ui.err.print("noah: unknown provider \"{s}\"; run noah providers\n", .{id});
             try ui.err.flush();
             return 2;
         }
@@ -171,14 +171,14 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
             });
         },
         .muse_code => {
-            if (wants_key) return usage(ui, "muse-code uses your Meta account; for an API key, use pengu login muse");
+            if (wants_key) return usage(ui, "muse-code uses your Meta account; for an API key, use noah login muse");
             if (!try museSignedIn(a)) {
                 if (!try muse.login(a.io) or !try museSignedIn(a)) return a.fail("Muse Code isn't signed in", .{});
             }
             credential = .{ .type = "muse" };
         },
         .antigravity => {
-            if (wants_key) return usage(ui, "antigravity uses your Google account; for an API key, use pengu login google");
+            if (wants_key) return usage(ui, "antigravity uses your Google account; for an API key, use noah login google");
             if (!try agySignedIn(a)) {
                 if (!try antigravity.login(a.io, options.manual) or !try agySignedIn(a)) return a.fail("Antigravity isn't signed in", .{});
             }
@@ -209,7 +209,7 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
     // The claim below has to be true on the next run, so settings move
     // with the sign-in: a saved endpoint and its model don't outrank it.
     saved.selectProvider(def.id) catch {
-        try ui.err.print("pengu: signed in to {s}, but settings couldn't select it: {s}\n", .{ def.name, saved.message });
+        try ui.err.print("noah: signed in to {s}, but settings couldn't select it: {s}\n", .{ def.name, saved.message });
         try ui.err.flush();
         return 1;
     };
@@ -266,7 +266,7 @@ fn readKey(a: *Auth, ui: *Ui, options: Options) ![]const u8 {
 fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
     const cfg = if (options.id) |id| cfg: {
         const def = auth.find(id) orelse {
-            try ui.err.print("pengu: unknown provider \"{s}\"\n", .{id});
+            try ui.err.print("noah: unknown provider \"{s}\"\n", .{id});
             try ui.err.flush();
             return 2;
         };
@@ -293,7 +293,7 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
     }
     try ui.out.flush();
     if (count == 0) {
-        try ui.err.print("pengu: {s} listed no models\n", .{cfg.models_url});
+        try ui.err.print("noah: {s} listed no models\n", .{cfg.models_url});
         try ui.err.flush();
         return 1;
     }

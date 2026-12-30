@@ -1463,7 +1463,7 @@ test "chart fences draw bars and bad charts stay readable" {
 
 const parity =
     \\**Feature parity**
-    \\| Capability | pengu | OVNFS |
+    \\| Capability | noah | OVNFS |
     \\|---|:---:|:---:|
     \\| Copy-on-write isolation | ✅ | ✅ |
     \\| Private Git state | Partial | ✅ |
@@ -1494,7 +1494,7 @@ fn expectMarkdown(cols: usize, text: []const u8, wanted: []const u8) !void {
 test "tables line up, with status marks one cell wide" {
     try expectMarkdown(60, parity,
         \\Feature parity
-        \\Capability                pengu   OVNFS
+        \\Capability                noah    OVNFS
         \\━━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━  ━━━━━
         \\Copy-on-write isolation     ✓       ✓
         \\Private Git state        Partial    ✓

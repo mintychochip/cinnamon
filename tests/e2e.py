@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end checks against a mock OpenAI-compatible provider.
 
-Usage: python3 tests/e2e.py [path-to-pengu]
+Usage: python3 tests/e2e.py [path-to-noah]
 """
 import atexit
 import urllib.error
@@ -26,7 +26,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PENGU = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/pengu").resolve())
+NOAH = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/noah").resolve())
 passed = 0
 
 
@@ -164,18 +164,18 @@ class Mock:
 
 
 mock = Mock()
-tmp = Path(tempfile.mkdtemp(prefix="pengu-e2e-"))
+tmp = Path(tempfile.mkdtemp(prefix="noah-e2e-"))
 atexit.register(shutil.rmtree, tmp, ignore_errors=True)  # /tmp is often a small tmpfs
 env = {k: v for k, v in os.environ.items()
-       if "API_KEY" not in k and not k.startswith("PENGU_") and k != "HF_TOKEN"}
+       if "API_KEY" not in k and not k.startswith("NOAH_") and k != "HF_TOKEN"}
 env["GROQ_API_KEY"] = "must-not-leak"
 env["TERM"] = "xterm-256color"
-env["PENGU_CHRISTMAS"] = "0"  # Generic terminal snapshots must not depend on the test date.
+env["NOAH_CHRISTMAS"] = "0"  # Generic terminal snapshots must not depend on the test date.
 env["LAYA_API_BASE"] = "http://127.0.0.1:9"  # not a Laya the developer runs
-env["PENGU_CONFIG_DIR"] = str(tmp / "config")
+env["NOAH_CONFIG_DIR"] = str(tmp / "config")
 env["XDG_STATE_HOME"] = str(tmp / "state")  # traces are on by default
 env["XDG_RUNTIME_DIR"] = str(tmp / "runtime")  # apart from the agents you're running
-base = [PENGU, "--base-url", mock.url, "--model", "mock-1"]
+base = [NOAH, "--base-url", mock.url, "--model", "mock-1"]
 
 
 def run(*args, stdin=None, timeout=10, environ=None):
@@ -287,7 +287,7 @@ check("guide stopped the script and the next turn fixed the file",
 # --- planning the model chooses ----------------------------------------------
 # A multi-part prompt earns a suggestion judged locally, in the prompt the
 # model was going to read anyway. Exploration comes first, then the plan
-# tops the first changing script: pengu shows it before that script runs,
+# tops the first changing script: noah shows it before that script runs,
 # the work follows in the same script, and planning costs no extra request.
 (tmp / "plan.txt").write_text("old\n")
 plan_script = """m.plan <<'PLAN'
@@ -316,7 +316,7 @@ check("a suggested plan precedes execution without an extra turn",
       and r.stderr.index("Plan —") < r.stderr.rindex("[Execute]"),
       (r.returncode, r.stdout, r.stderr, mock.requests))
 check("the suggestion rides the prompt and leaves the call to the model",
-      "[pengu: this looks multi-part enough that a plan may help, though the call is yours."
+      "[noah: this looks multi-part enough that a plan may help, though the call is yours."
       in mock.requests[0][0]["messages"][1]["content"]
       and "m.plan <<'PLAN'" in mock.requests[0][0]["messages"][0]["content"],
       mock.requests[0][0]["messages"])
@@ -349,7 +349,7 @@ check("a thin plan runs nothing, then the model's own plan carries the work",
 
 # The other suggestion comes from evidence. Two failing scripts put one
 # sentence on the result the model already has to read, and it can stop,
-# plan, and carry on without pengu spending a turn on the advice either.
+# plan, and carry on without noah spending a turn on the advice either.
 (tmp / "plan3.txt").write_text("old\n")
 mock.reset([
     execute("c1", "printf 'first failure\\n' >&2; exit 1"),
@@ -375,8 +375,8 @@ check("repeated failures suggest a plan on the next tool result",
 sys_path = tmp / "system.txt"
 sys_path.write_text("Constrained policy prompt only.")
 r_ver = run("--version")
-check("--version prints pengu version and exits 0",
-      r_ver.returncode == 0 and r_ver.stdout.startswith("pengu "),
+check("--version prints noah version and exits 0",
+      r_ver.returncode == 0 and r_ver.stdout.startswith("noah "),
       (r_ver.returncode, r_ver.stdout, r_ver.stderr))
 
 mock.reset([
@@ -388,7 +388,7 @@ mock.reset([
     ],
 ])
 r_nt = run("--no-tools", "--json", "--json-object", "--system-file", str(sys_path), '{"candidate":1}',
-           environ={**env, "PENGU_TRACE": "0"})
+           environ={**env, "NOAH_TRACE": "0"})
 nt_events = [json.loads(line) for line in r_nt.stdout.splitlines() if line.strip()]
 nt_req = mock.requests[0][0]
 check("constrained mode omits tools, AGENTS.md, ignores stray calls, emits usage",
@@ -413,7 +413,7 @@ serve_input = "\n".join([
     json.dumps({"system": "Policy A.", "prompt": "first", "reset": True}),
     json.dumps({"system": "Policy A.", "prompt": "second", "reset": True}),
 ]) + "\n"
-r_sv = run("--serve", "--json-object", stdin=serve_input, environ={**env, "PENGU_TRACE": "0"})
+r_sv = run("--serve", "--json-object", stdin=serve_input, environ={**env, "NOAH_TRACE": "0"})
 sv_events = [json.loads(line) for line in r_sv.stdout.splitlines() if line.strip()]
 sv_done_count = sum(1 for e in sv_events if e.get("type") in ("done", "turn"))
 check("--serve handles multiple turns in one process without tools or AGENTS.md",
@@ -491,11 +491,11 @@ check("a failed subagent stops dependent work with its error",
 
 # A role puts a subagent on another model, or another provider with its own
 # key. What the parent learned about its endpoint must not follow it there.
-role_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "role-config"), "PENGU_API_KEY": "parent-key"}
+role_env = {**env, "NOAH_CONFIG_DIR": str(tmp / "role-config"), "NOAH_API_KEY": "parent-key"}
 
 
 def roles(*args, stdin=None):
-    return subprocess.run([PENGU, *args], cwd=tmp, env=role_env, input=stdin,
+    return subprocess.run([NOAH, *args], cwd=tmp, env=role_env, input=stdin,
                           capture_output=True, text=True, timeout=10)
 
 
@@ -508,12 +508,12 @@ try:
         r = roles(*args, stdin=stdin)
         assert r.returncode == 0, (args, r.stdout, r.stderr)
     r = roles("settings", "role")
-    check("settings lists roles", r.stdout.startswith("role default: the provider's default model (groq) — what pengu starts on")
+    check("settings lists roles", r.stdout.startswith("role default: the provider's default model (groq) — what noah starts on")
           and "role fast: mock-2 (parent's provider) — simple lookups" in r.stdout
           and "role deep: big-1 (groq)" in r.stdout, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "default", "other")
     check("default can't be saved as a second role",
-          r.returncode == 1 and "default is the model pengu starts on" in r.stderr, (r.stdout, r.stderr))
+          r.returncode == 1 and "default is the model noah starts on" in r.stderr, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "bad", "m", "--provider", "nope")
     check("a role with an unknown provider isn't saved",
           r.returncode == 1 and "unknown provider" in r.stderr
@@ -576,7 +576,7 @@ try:
           and elsewhere.requests[1][0]["model"] == "wide-5-pro"
           and "m.decide" in mock.requests[0][0]["messages"][0]["content"], (r.stderr, elsewhere.requests))
     # The page's event stream shows a pick step by step.
-    watcher = subprocess.Popen([PENGU, "watch", "--no-open"], env=role_env, stdout=subprocess.PIPE, text=True)
+    watcher = subprocess.Popen([NOAH, "watch", "--no-open"], env=role_env, stdout=subprocess.PIPE, text=True)
     try:
         address = watcher.stdout.readline().split()[-1]
         roles("settings", "role", "set", "task", "--prompt", "Small edits, watched.")
@@ -594,8 +594,8 @@ try:
         except urllib.error.HTTPError as e:
             guarded = e.code == 404
         seen = {e["ev"]: e.get("data") for e in events}
-        check("pengu watch streams a role's judgement, ranking and run",
-              guarded and "<title>pengu watch</title>" in page
+        check("noah watch streams a role's judgement, ranking and run",
+              guarded and "<title>noah watch</title>" in page
               and [e["ev"] for e in events if e["ev"] in ("start", "listed", "judge", "rank", "pick", "model", "end")]
               == ["start", "listed", "judge", "rank", "pick", "model", "end"]
               and seen["start"] == {"role": "task", "task": "look", "auto": True}
@@ -661,9 +661,9 @@ def deciding_with(answer):
         handler.wfile.write(data)
     return step
 decide_paths = []
-decide_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "decide-config"), "PENGU_API_KEY": "chat-key",
-              "PENGU_DECIDER_API_KEY": "decide-key"}
-r = subprocess.run([PENGU, "settings", "set", "decider", mock.url + "#tiny"], env=decide_env,
+decide_env = {**env, "NOAH_CONFIG_DIR": str(tmp / "decide-config"), "NOAH_API_KEY": "chat-key",
+              "NOAH_DECIDER_API_KEY": "decide-key"}
+r = subprocess.run([NOAH, "settings", "set", "decider", mock.url + "#tiny"], env=decide_env,
                    capture_output=True, text=True, timeout=10)
 assert r.returncode == 0, r.stderr
 mock.reset([
@@ -729,8 +729,10 @@ mock.reset([reply("Plain.")])
 r = run("--no-tools", "-p", "go")
 check("--no-tools leaves plugins out",
       "shout" not in json.dumps(mock.requests[0][0]) and "plugin" not in r.stderr, r.stderr)
-r = subprocess.run([PENGU, "plugins"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
-check("pengu plugins lists them", r.returncode == 1 and "m.shout" in r.stdout and "/louder" in r.stdout, r)
+r = subprocess.run([NOAH, "plugins"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
+check("noah plugins lists them", r.returncode == 1 and "m.shout" in r.stdout and "/louder" in r.stdout, r)
+alias = subprocess.run([NOAH, "extensions"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
+check("noah extensions reports the same plugins and errors", (alias.returncode, alias.stdout, alias.stderr) == (r.returncode, r.stdout, r.stderr), alias)
 shutil.rmtree(tmp / "config" / "plugins")
 
 # --- JSONL ------------------------------------------------------------------
@@ -748,7 +750,7 @@ check("json events parse and cover the turn",
 # the exact provider result, not just that a file appeared. A child gets its
 # own file and names the spawning call as its parent.
 trace_state = tmp / "trace-state"
-traced = {**env, "XDG_STATE_HOME": str(trace_state), "PENGU_PROMPT_CACHE_KEY": "1"}  # custom endpoints stay unkeyed
+traced = {**env, "XDG_STATE_HOME": str(trace_state), "NOAH_PROMPT_CACHE_KEY": "1"}  # custom endpoints stay unkeyed
 failing = "printf 'héllo \"quoted\" \\\\ \\377\\nsecond\\n'; exit 7"
 mock.reset([
     [chunk({"reasoning": "trace-reasoning-secret"})] + execute("c1", failing),
@@ -758,7 +760,7 @@ mock.reset([
     reply("Done."),
 ])
 r = run("--json", "trace-prompt-secret", environ=traced)
-trace_dir = trace_state / "pengu/traces"
+trace_dir = trace_state / "noah/traces"
 files = sorted(trace_dir.glob("*.jsonl"))
 records = [json.loads(line) for f in files for line in f.read_text().splitlines()]
 roots = sorted((x for x in records if x["depth"] == 0),
@@ -767,7 +769,7 @@ child = next(x for x in records if x["depth"] == 1)
 schema = {"version", "started_ms", "elapsed_ms", "depth", "id", "run_id", "task_id", "trigger", "turn",
           "provider", "model", "call_id", "name", "arguments", "ok", "output"}
 check("default traces keep the exact schema and provider result in private files",
-      "PENGU_TRACE" not in traced and r.returncode == 0
+      "NOAH_TRACE" not in traced and r.returncode == 0
       and len(files) == 2 and len(records) == 3
       and trace_dir.stat().st_mode & 0o777 == 0o700
       and all(f.stat().st_mode & 0o777 == 0o600 for f in files)
@@ -791,7 +793,7 @@ check("a subagent trace shares the run and names its parent call",
           == {roots[0]["run_id"], child["id"].rsplit(":", 1)[0]},
       records)
 
-request_dir = trace_state / "pengu/requests"
+request_dir = trace_state / "noah/requests"
 request_files = sorted(request_dir.glob("*.jsonl"))
 request_records = [json.loads(line) for f in request_files
                    for line in f.read_text().splitlines()]
@@ -839,7 +841,7 @@ def delayed_tool(handler):
 mock.reset([(400, "invalid request"), delayed_tool,
             (429, "slow down", {"retry-after-ms": "40"}), reply("Done.")])
 r = run("-p", "go", environ={**env, "XDG_STATE_HOME": str(timing_state)})
-timed = [json.loads(line) for f in (timing_state / "pengu/requests").glob("*.jsonl")
+timed = [json.loads(line) for f in (timing_state / "noah/requests").glob("*.jsonl")
          for line in f.read_text().splitlines()]
 timed.sort(key=lambda x: (x["request"], x["attempt"]))
 check("request timing separates head, first content, generation and retries",
@@ -859,9 +861,9 @@ check("request timing separates head, first content, generation and retries",
 
 untraced = tmp / "trace-off"
 mock.reset([execute("c1", "printf 'ran\\n'"), reply("Done.")])
-r = run("-p", "go", environ={**traced, "PENGU_TRACE": "0",
+r = run("-p", "go", environ={**traced, "NOAH_TRACE": "0",
                              "XDG_STATE_HOME": str(untraced)})
-check("PENGU_TRACE=0 creates no state and doesn't ask for usage",
+check("NOAH_TRACE=0 creates no state and doesn't ask for usage",
       r.returncode == 0 and not untraced.exists()
       and all("stream_options" not in q[0] for q in mock.requests),
       (r.returncode, r.stderr, mock.requests))
@@ -891,10 +893,10 @@ usage_config = tmp / "usage-broken-config"
 usage_config.mkdir()
 (usage_config / "auth.json").write_text("not json")
 usage_env = {**env, "XDG_STATE_HOME": str(usage_state),
-             "PENGU_CONFIG_DIR": str(usage_config)}
+             "NOAH_CONFIG_DIR": str(usage_config)}
 
 def usage_cli(*args, stdin=None):
-    return subprocess.run([PENGU, "usage", *args], cwd=tmp, env=usage_env,
+    return subprocess.run([NOAH, "usage", *args], cwd=tmp, env=usage_env,
                           input=stdin, capture_output=True, text=True, timeout=10)
 
 mock.reset([])
@@ -927,14 +929,14 @@ mock.reset([
     reply("Done."),  # completed, but this provider response reports nothing
 ])
 r = run("-p", "usage-prompt-secret", environ={**usage_env,
-                                               "PENGU_CONFIG_DIR": env["PENGU_CONFIG_DIR"]})
+                                               "NOAH_CONFIG_DIR": env["NOAH_CONFIG_DIR"]})
 check("chat usage is requested on every logical request",
       r.returncode == 0 and len(mock.requests) == 3
       and all(q[0]["stream_options"] == {"include_usage": True}
               for q in mock.requests),
       (r.returncode, r.stderr, mock.requests))
 
-live_env = {**usage_env, "PENGU_CONFIG_DIR": env["PENGU_CONFIG_DIR"]}
+live_env = {**usage_env, "NOAH_CONFIG_DIR": env["NOAH_CONFIG_DIR"]}
 mock.reset([[
     {"type": "message_start", "message": {"usage": {
         "input_tokens": 10, "cache_creation_input_tokens": 5,
@@ -968,13 +970,13 @@ check("Anthropic and Responses don't get chat stream options",
       and all("stream_options" not in q[0] for q in mock.requests),
       (r.stderr, r2.stderr, r3.stderr, mock.requests))
 
-# Failed and unfinished responses may have cost something, but pengu has no
+# Failed and unfinished responses may have cost something, but noah has no
 # completed provider record for either and mustn't invent one.
 mock.reset([(401, "bad key"), [text("never finished")],
             [{"error": {"message": "mid-stream boom"}}]])
 failures = [run("-p", "go", environ=live_env) for _ in range(3)]
 
-usage_dir = usage_state / "pengu/usage"
+usage_dir = usage_state / "noah/usage"
 now_ms = int(time.time() * 1000)
 seeded = [
     {"version": 1, "timestamp_ms": now_ms - 2 * 86400000, "provider": "old",
@@ -1035,13 +1037,13 @@ check("usage text marks lower bounds and repeated reads don't grow it",
       first_report.stdout)
 bad = usage_cli("extra")
 bad_flag = usage_cli("--bogus")
-help_run = subprocess.run([PENGU, "--help"], cwd=tmp, env=live_env,
+help_run = subprocess.run([NOAH, "--help"], cwd=tmp, env=live_env,
                           capture_output=True, text=True, timeout=10)
 check("usage rejects arguments before work and appears in help",
       bad.returncode == bad_flag.returncode == 2
       and "unexpected argument extra" in bad.stderr
       and "unexpected argument --bogus" in bad_flag.stderr
-      and "pengu usage [--json]" in help_run.stdout and not mock.requests,
+      and "noah usage [--json]" in help_run.stdout and not mock.requests,
       (bad, bad_flag, help_run.stdout))
 
 # A strict endpoint needn't name the optional field it rejected. The same
@@ -1057,7 +1059,7 @@ mock.reset([
 ])
 r = run("-p", "go", environ=strict_env)
 strict_usage = subprocess.run(
-    [PENGU, "usage", "--json"], cwd=tmp, env=strict_env,
+    [NOAH, "usage", "--json"], cwd=tmp, env=strict_env,
     capture_output=True, text=True, timeout=10)
 check("a strict chat endpoint loses stream options, not the run",
       r.returncode == 0 and "Strict done." in r.stdout
@@ -1089,13 +1091,13 @@ check("rate limits and overloads are retried after the requested wait",
 for name, step, extra in [
     ("a wait past the budget fails at once", (429, "daily limit", {"Retry-After": "3600"}), {}),
     ("an exhausted quota isn't retried", (429, "insufficient_quota"), {}),
-    ("PENGU_RETRIES=0 turns retries off", (429, "slow down", {"Retry-After": "1"}), {"PENGU_RETRIES": "0"}),
+    ("NOAH_RETRIES=0 turns retries off", (429, "slow down", {"Retry-After": "1"}), {"NOAH_RETRIES": "0"}),
 ]:
     mock.reset([step, reply("too late")])
     r = run("-p", "go", environ=dict(env, **extra))
     check(name, r.returncode == 1 and len(mock.requests) == 1 and "HTTP 429: " + step[1] in r.stderr, r)
 mock.reset([(429, "slow down", {"retry-after-ms": "20"})] * 3)
-r = run("--json", "go", environ=dict(env, PENGU_RETRIES="2"))
+r = run("--json", "go", environ=dict(env, NOAH_RETRIES="2"))
 check("exhausted retries report the last error with its status",
       r.returncode == 1 and len(mock.requests) == 3 and json.loads(r.stdout)["status"] == 429, r)
 mock.reset([execute("c1", "m.agent 'child'"), (429, "slow down", {"retry-after-ms": "50"}),
@@ -1120,8 +1122,8 @@ check("SIGINT cancels a retry wait promptly",
     "fn initialize() {\n    timeout = 30;\n}\nfn reconnect() {\n    timeout = 30;\n}\n")
 ambiguous = "m.edit timeout.txt 'timeout = 30;' 'timeout = 5;'"
 mock.reset([execute("c1", ambiguous), reply("Seen.")])
-r = run("-p", "change reconnect", environ={**env, "PENGU_HARNESS": "a",
-                                             "PENGU_STATS_DIR": str(tmp / "stats-a")})
+r = run("-p", "change reconnect", environ={**env, "NOAH_HARNESS": "a",
+                                             "NOAH_STATS_DIR": str(tmp / "stats-a")})
 stats_a = [json.loads(f.read_text()) for f in (tmp / "stats-a").glob("*.json")]
 check("arm A keeps the current prompt and sparse edit error",
       r.returncode == 0
@@ -1133,8 +1135,8 @@ check("arm A keeps the current prompt and sparse edit error",
 
 mock.reset([execute("c1", "m.agent 'child task'"),
             execute("c2", ambiguous), reply("child seen"), reply("Done.")])
-r = run("-p", "change reconnect", environ={**env, "PENGU_HARNESS": "b",
-                                             "PENGU_STATS_DIR": str(tmp / "stats-b")})
+r = run("-p", "change reconnect", environ={**env, "NOAH_HARNESS": "b",
+                                             "NOAH_STATS_DIR": str(tmp / "stats-b")})
 stats_b = [json.loads(f.read_text()) for f in (tmp / "stats-b").glob("*.json")]
 prompts = [mock.requests[i][0]["messages"][0]["content"] for i in (0, 1)]
 check("arm B contracts and edit context reach child agents, with all requests counted",
@@ -1153,7 +1155,7 @@ check("arm B contracts and edit context reach child agents, with all requests co
 (tmp / "aaa_explore.py").write_text("EXPLORE_MARKER = 41\n")
 (tmp / ".env").write_text("TOKEN=explore-secret\n")
 mock.reset([reply("Seen.")])
-r = run("-p", "inspect the marker", environ={**env, "PENGU_HARNESS": "explore"})
+r = run("-p", "inspect the marker", environ={**env, "NOAH_HARNESS": "explore"})
 messages = mock.requests[0][0]["messages"]
 check("explore adds a bounded project snapshot to the first request only as data",
       r.returncode == 0 and "inspect the marker" in messages[1]["content"]
@@ -1173,12 +1175,12 @@ fi
 m.replace replace.txt <<'EDIT'
 beta
 gamma
-=== pengu new ===
+=== noah new ===
 B
 G
 EDIT
 """), reply("Done.")])
-r = run("-p", "replace the block", environ={**env, "PENGU_HARNESS": "edit"})
+r = run("-p", "replace the block", environ={**env, "NOAH_HARNESS": "edit"})
 check("edit accepts one heredoc for an exact multiline replacement",
       r.returncode == 0 and (tmp / "replace.txt").read_text() == "alpha\nB\nG\n"
       and "m.replace PATH" in mock.requests[0][0]["messages"][0]["content"]
@@ -1189,7 +1191,7 @@ check("edit accepts one heredoc for an exact multiline replacement",
 patch_path = tmp / "patch variant.txt"
 original = "first\nsecond\nthird\n"
 patch_path.write_text(original)
-anchors = subprocess.run([PENGU, "--pengu-tool", "read", "--hash", patch_path.name],
+anchors = subprocess.run([NOAH, "--noah-tool", "read", "--hash", patch_path.name],
                          cwd=tmp, env=env, capture_output=True, text=True, timeout=10, check=True)
 first, _, last = re.findall(r"^(\d+#[0-9a-f]{4})\|", anchors.stdout, re.M)
 patch_body = f"@ {first}-{last}\nafter\n"
@@ -1198,7 +1200,7 @@ patch_script = f"""m.patch_file '{patch_path.name}' <<'PATCH'
 m.verify patch-check grep -qx after '{patch_path.name}'
 """
 patch_state = tmp / "patch-variant-state"
-patch_env = {**env, "PENGU_HARNESS": "sread_tool", "XDG_STATE_HOME": str(patch_state)}
+patch_env = {**env, "NOAH_HARNESS": "sread_tool", "XDG_STATE_HOME": str(patch_state)}
 mock.reset([
     tool_call("direct-patch", "patch_file", json.dumps({"path": patch_path.name, "patch": patch_body})),
     reply("Patched directly."),
@@ -1215,7 +1217,7 @@ check("m.patch_file and m.verify finish in one execute call",
 patch_path.write_text(original.replace("first", "stale"))
 mock.reset([execute("stale-patch", patch_script), reply("Stale anchor.")])
 r = run("-p", "try a stale patch", environ=patch_env)
-patch_traces = {record["call_id"]: record for path in (patch_state / "pengu/traces").glob("*.jsonl")
+patch_traces = {record["call_id"]: record for path in (patch_state / "noah/traces").glob("*.jsonl")
                 for record in map(json.loads, path.read_text().splitlines())}
 check("stale m.patch_file stops before verification and does not write",
       r.returncode == 0 and patch_path.read_text() == "stale\nsecond\nthird\n"
@@ -1229,8 +1231,8 @@ check("direct and batched patch both record the edited file; only the batch reco
       and patch_traces["batched-patch"]["ok"]
       and patch_traces["batched-patch"]["edited_files"] == [patch_path.name]
       and patch_traces["batched-patch"]["checks"] == ["patch-check:exit=0"], patch_traces)
-no_patch = subprocess.run([PENGU, "--pengu-tool", "patch_file", patch_path.name],
-                          cwd=tmp, env={**env, "PENGU_HARNESS": "a"}, input=patch_body,
+no_patch = subprocess.run([NOAH, "--noah-tool", "patch_file", patch_path.name],
+                          cwd=tmp, env={**env, "NOAH_HARNESS": "a"}, input=patch_body,
                           capture_output=True, text=True, timeout=10)
 check("the default harness cannot invoke the experimental patch worker",
       no_patch.returncode == 1 and "only available in the sread_tool experiment" in no_patch.stderr,
@@ -1240,7 +1242,7 @@ check("the default harness cannot invoke the experimental patch worker",
 (tmp / "tests/test_variant.py").write_text(
     "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n")
 mock.reset([execute("c1", "cd tests && m.check"), reply("Checked.")])
-r = run("-p", "check it", environ={**env, "PENGU_HARNESS": "verify"})
+r = run("-p", "check it", environ={**env, "NOAH_HARNESS": "verify"})
 check("verify runs the conventional suite from the original directory",
       r.returncode == 0
       and "m.check" in mock.requests[0][0]["messages"][0]["content"]
@@ -1251,7 +1253,7 @@ check("verify runs the conventional suite from the original directory",
 (tmp / "tests/test_variant.py").write_text(
     "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self): self.assertTrue(False)\n")
 mock.reset([execute("c1", "m.check"), reply("Failed as expected.")])
-r = run("-p", "check it", environ={**env, "PENGU_HARNESS": "verify"})
+r = run("-p", "check it", environ={**env, "NOAH_HARNESS": "verify"})
 check("verify returns a failing suite to the model",
       r.returncode == 0 and "FAILED" in mock.requests[1][0]["messages"][3]["content"],
       (r.returncode, r.stderr, mock.requests))
@@ -1264,7 +1266,7 @@ check("verify returns a failing suite to the model",
 (tmp / "quant-demo/credentials.json").write_text('{"refresh": "hunter2"}\n')
 mock.reset([execute("c1", "cd quant-demo && m.find -k 2 'refresh session token' "
                           "'rotate logs archive'"), reply("Found.")])
-r = run("-p", "where do tokens refresh", environ={**env, "PENGU_HARNESS": "quant"})
+r = run("-p", "where do tokens refresh", environ={**env, "NOAH_HARNESS": "quant"})
 found = mock.requests[1][0]["messages"][3]["content"]
 check("quant answers every query from one index build",
       r.returncode == 0
@@ -1279,9 +1281,9 @@ check("quant answers every query from one index build",
       and "hunter2" not in found,
       (r.returncode, r.stderr, mock.requests))
 mock.reset([execute("c1", "declare -F m.find || echo no-find\n"
-                          "\"$__pengu_exe\" --pengu-tool find token || true"),
+                          "\"$__noah_exe\" --noah-tool find token || true"),
             reply("Seen.")])
-r = run("-p", "look around", environ={**env, "PENGU_HARNESS": "a"})
+r = run("-p", "look around", environ={**env, "NOAH_HARNESS": "a"})
 check("arm A has no m.find and can't reach the index directly",
       r.returncode == 0
       and "m.find" not in mock.requests[0][0]["messages"][0]["content"]
@@ -1382,7 +1384,7 @@ cmp expected.err actual.err
 [[ $(PATH="$PWD/bin:$PATH" grep hit other.txt) == 'wrapper grep' ]]
 (exec grep -n hit other.txt) >/dev/null
 (set -x; grep hit other.txt >/dev/null) 2>trace.out
-if command grep -q __pengu_grep trace.out; then exit 9; fi
+if command grep -q __noah_grep trace.out; then exit 9; fi
 m.parallel <<'JOBS'
 grep -n hit other.txt
 ---
@@ -1419,15 +1421,15 @@ check("a grep function from the environment wins over the built-in one",
       (r.returncode, r.stderr, mock.requests))
 
 mock.reset([execute("c1", "if type m.check >/dev/null 2>&1 || type m.replace >/dev/null 2>&1; then exit 9; fi\nprintf isolated"), reply("A.")])
-r = run("-p", "go", environ={**env, "PENGU_HARNESS": "a"})
+r = run("-p", "go", environ={**env, "NOAH_HARNESS": "a"})
 check("arm A exposes neither candidate helper",
       r.returncode == 0 and "isolated" in mock.requests[1][0]["messages"][3]["content"],
       (r.returncode, r.stderr, mock.requests))
 
 mock.reset([])
-r = run("-p", "go", environ={**env, "PENGU_HARNESS": "c"})
+r = run("-p", "go", environ={**env, "NOAH_HARNESS": "c"})
 check("an unknown harness arm is a usage error before any request",
-      r.returncode == 2 and "PENGU_HARNESS must be a, b, explore, edit, or verify" in r.stderr
+      r.returncode == 2 and "NOAH_HARNESS must be a, b, explore, edit, or verify" in r.stderr
       and not mock.requests, (r.returncode, r.stderr, mock.requests))
 
 # --- provider failures -------------------------------------------------------
@@ -1482,7 +1484,7 @@ def spawn_tty(fd, argv=base, environ=None):
 
 
 def folder_trust(action, environ=env, cwd=tmp):
-    return subprocess.check_output([PENGU, "settings", "trust", action], cwd=cwd, env=environ, text=True)
+    return subprocess.check_output([NOAH, "settings", "trust", action], cwd=cwd, env=environ, text=True)
 
 
 proc = spawn_tty(slave, base + ["do not send"])
@@ -1543,24 +1545,24 @@ read_until("Esc Quit")
 send(b"\x1b[A")
 read_until("› Trust and remember")
 send("\r")
-startup = read_until("Ask pengu…")
+startup = read_until("Ask noah…")
 check("approval remembers the exact folder", folder_trust("list").splitlines() == [str(tmp.resolve())])
 collect(.1)                          # a read can end partway through a frame
 # Nobody has typed anything, so anything the terminal sends now is the
-# banner failing to hold still.
+# idle screen failing to hold still.
 animated = b""
 deadline = time.time() + .45
 while time.time() < deadline:
     ready, _, _ = select.select([master], [], [], .05)
     if ready: animated += os.read(master, 65536)
-check("interactive startup clears before a banner that holds still",
-      startup.index(b"\x1b[H\x1b[2J") < startup.index("◆".encode())
+check("interactive startup clears before a composer that holds still",
+      startup.index(b"\x1b[H\x1b[2J") < startup.index(b"Ask noah")
       and b"\x1b[3J" not in startup and not animated,
       (startup, animated))
 send("asd")
 read_until("asd")
 send(b"\x03")
-cleared = read_until("Ask pengu…")
+cleared = read_until("Ask noah…")
 check("Ctrl-C clears the draft without echoing it into scrollback", b"asd" not in cleared, cleared)
 send("hellp\x7fo\r")                 # backspace before submitting
 read_until("Hello there.")
@@ -1599,7 +1601,7 @@ seen = read_until("Type ./ or ../ for paths")
 send("./model\r")
 model_panel = read_until("session custom/mock-1") + collect(.2)
 send(b"\x1b")                              # the picker is the first page, so Esc closes it
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("/new please\r")
 read_until("Usage: /new")
 send("/comamnd\r")
@@ -1611,7 +1613,7 @@ check("/help, ./model, bad usage and unknown commands stay local",
                                   b"Pick a model and edit", b"Logins, theme and token",
                                   b"Show context and tokens", b"for roles) and searches settings",
                                   b"List commands",
-                                  b"Exit pengu (also /quit)")), seen)
+                                  b"Exit noah (also /quit)")), seen)
 
 send("/tmp/file\r")
 read_until("Path kept.")
@@ -1623,8 +1625,8 @@ send("after clear\r")
 time.sleep(0.1)
 send(" ./new \r")                    # waits for the running turn, then resets
 read_until("Clear kept context.")
-read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
-read_until("Ask pengu…")
+read_until("\x1b[H\x1b[2J")          # /new clears back to the composer
+read_until("Ask noah…")
 check("paths, pasted commands and /clear keep context",
       mock.requests[6][0]["messages"][-1]["content"] == "/tmp/file"
       and mock.requests[7][0]["messages"][-1]["content"] == "/new\nplease explain"
@@ -1635,11 +1637,11 @@ check("paths, pasted commands and /clear keep context",
 send("./wat fresh one\r")            # not a command, so a path in a prompt
 read_until("Fresh one.")
 send("/new\r")
-read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
-read_until("Ask pengu…")
+read_until("\x1b[H\x1b[2J")          # /new clears back to the composer
+read_until("Ask noah…")
 send("/new\r")                       # resetting an empty conversation is fine
-read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
-read_until("Ask pengu…")
+read_until("\x1b[H\x1b[2J")          # /new clears back to the composer
+read_until("Ask noah…")
 send("fresh two\r")
 read_until("Fresh two.")
 first, fresh = mock.requests[0][0], mock.requests[10][0]
@@ -1678,7 +1680,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "PATH": f"{clip}:{env['PATH']}", "WAYLAND_DISPLAY": "wayland-test", "DISPLAY": ""})
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send(b"\x16")
 read_until("No supported image in the clipboard")
 (clip / "types").write_text("text/html\nimage/png\n")
@@ -1702,7 +1704,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send(".\r")
 read_until("Nothing to continue yet.")
 send("!\r")
@@ -1748,7 +1750,7 @@ send("/quit\r")
 check("quit after shortcuts", proc.wait(timeout=5) == 0)
 
 # /reload execs the binary on disk, in place, with the conversation.
-reload_bin = tmp / "reload-pengu"
+reload_bin = tmp / "reload-noah"
 
 
 def install_reload(data):
@@ -1759,7 +1761,7 @@ def install_reload(data):
     os.replace(staged, reload_bin)
 
 
-good_build = Path(PENGU).read_bytes()
+good_build = Path(NOAH).read_bytes()
 install_reload(good_build)
 (tmp / "reload-note.txt").write_text("helper-still-works\n")
 mock.reset([reply("Before reload."), execute("r1", "m.read reload-note.txt"), reply("Helper ran."),
@@ -1769,7 +1771,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 cooked = termios.tcgetattr(slave)
 proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("remember me\r")
 read_until("Before reload.")
 install_reload(b"#!/bin/sh\necho broken build >&2\nexit 1\n")
@@ -1807,8 +1809,8 @@ os.close(slave)
 resume_state = tmp / "resume-state"
 # --continue refuses model flags, so the endpoint comes from the environment.
 resume_env = {**env, "XDG_STATE_HOME": str(resume_state),
-              "PENGU_BASE_URL": base[base.index("--base-url") + 1], "PENGU_MODEL": "mock-1"}
-resume_dir = resume_state / "pengu" / "sessions"
+              "NOAH_BASE_URL": base[base.index("--base-url") + 1], "NOAH_MODEL": "mock-1"}
+resume_dir = resume_state / "noah" / "sessions"
 
 
 def resume_tty(*args):
@@ -1816,7 +1818,7 @@ def resume_tty(*args):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     buf = b""
-    return spawn_tty(slave, argv=[PENGU, *args], environ=resume_env)
+    return spawn_tty(slave, argv=[NOAH, *args], environ=resume_env)
 
 
 mock.reset([reply("First answer."), reply("Second answer."), reply("Other answer."),
@@ -1833,7 +1835,7 @@ check("--continue refuses model flags", proc.wait(timeout=5) == 2)
 os.close(slave)
 
 proc = resume_tty()
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("alpha topic\r")
 read_until("First answer.")
 deadline = time.time() + 5
@@ -1861,7 +1863,7 @@ check("--continue leaves a conversation open elsewhere alone", proc.wait(timeout
 os.close(slave)
 
 proc = resume_tty()
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("beta topic\r")
 read_until("Other answer.")
 send("/resume\r")
@@ -1911,7 +1913,7 @@ mock.reset([
     sized(reply("SUMMARY-THREE mid-turn"), 9000), sized(reply("Turn finished."), 6000),
 ])
 proc = resume_tty()
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("/compact\r")
 read_until("Nothing to compact yet.")
 check("/compact with no conversation costs no request", not mock.requests)
@@ -1967,7 +1969,7 @@ mock.reset([execute("h1", "echo RAW-ONLY"), reply("Original answer."),
             execute("invalid", "echo not-a-summary"), reply("BRIEF-ONE"),
             reply("Next answer."), reply("BRIEF-TWO"), reply("Continued work.")])
 proc = resume_tty()
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("/handoff\r")
 read_until("Nothing to hand off yet.")
 check("empty handoff makes no request", not mock.requests)
@@ -2010,7 +2012,7 @@ mock.reset([execute("a1", noisy), execute("a2", noisy), execute("a3", "echo thir
             execute("a4", noisy), reply("More numbers."), sized(reply("RAW-RECENT"), 190000),
             sized(reply("PRESSURE-BRIEF"), 3000), reply("Kept working.")])
 proc = resume_tty()
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("read some numbers\r")
 read_until("Ready for cleanup.")
 send("/compact auto\r")
@@ -2036,7 +2038,7 @@ send("/quit\r")
 check("auto session exits cleanly", proc.wait(timeout=5) == 0)
 os.close(slave)
 
-# AGENTS.md from the repository root down, wherever in it pengu starts.
+# AGENTS.md from the repository root down, wherever in it noah starts.
 nested = tmp / "above" / "repo"
 deep = nested / "src" / "ui"
 deep.mkdir(parents=True)
@@ -2069,7 +2071,7 @@ proc = spawn_tty(slave, argv=["env", "-C", str(deep)] + base)
 os.close(slave)
 buf = b""
 seen = read_until("folder not trusted")
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("hi\r")
 read_until("Asked.")
 send("/quit\r")
@@ -2109,7 +2111,7 @@ proc = spawn_tty(slave, argv=["env", "-C", str(deep)] + base)
 os.close(slave)
 buf = b""
 read_until("Left out")
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("first\r")
 read_until("Before the edit.")
 (nested / "AGENTS.md").write_text("Rule from the root.\n")
@@ -2139,10 +2141,10 @@ check("a bad AGENTS.md further up is skipped and named",
 mock.reset([])
 r = run_in(deep, "-p", "hi")
 check("a bad AGENTS.md right here stops the start with the reason",
-      r.returncode == 1 and r.stderr == f"pengu: can't read {deep}/AGENTS.md: it's 256 KB or more\n" and not mock.requests, r)
+      r.returncode == 1 and r.stderr == f"noah: can't read {deep}/AGENTS.md: it's 256 KB or more\n" and not mock.requests, r)
 (deep / "AGENTS.md").write_text("Rule for the UI.")
 rough_env = {**resume_env, "XDG_STATE_HOME": str(tmp / "rough-state")}
-rough_dir = tmp / "rough-state" / "pengu" / "sessions"
+rough_dir = tmp / "rough-state" / "noah" / "sessions"
 
 
 def rough_tty(*args):
@@ -2150,7 +2152,7 @@ def rough_tty(*args):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
     buf = b""
-    return spawn_tty(slave, argv=["env", "-C", str(deep), PENGU, *args], environ=rough_env)
+    return spawn_tty(slave, argv=["env", "-C", str(deep), NOAH, *args], environ=rough_env)
 
 
 def rough_saves(count):
@@ -2167,7 +2169,7 @@ mock.reset([
     reply("Other talk."), reply("Back again."), reply("Still here."),
 ])
 proc = rough_tty()
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("count for me\r")
 read_until("Numbers read.")
 full = rough_saves(1)
@@ -2190,7 +2192,7 @@ check("a summary never replaces the full conversation when that couldn't be save
       and sum("SHORT-SUMMARY" in body for body in saves.values()) == 1
       and [json.loads(body.split("\n")[0])["title"] for body in saves.values()] == ["count for me"] * 2, list(saves))
 send("/new\r")
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("other topic\r")
 read_until("Other talk.")
 rough_saves(3)
@@ -2233,8 +2235,8 @@ for sig, codes in ((signal.SIGTERM, (130,)), (signal.SIGSEGV, (-signal.SIGSEGV, 
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     cooked = termios.tcgetattr(slave)
     buf = b""
-    proc = spawn_tty(slave, environ={**env, "PENGU_MOUSE": "1"})
-    seen = read_until("Ask pengu…") + collect(.2)
+    proc = spawn_tty(slave, environ={**env, "NOAH_MOUSE": "1"})
+    seen = read_until("Ask noah…") + collect(.2)
     raw_mode = termios.tcgetattr(slave) != cooked
     proc.send_signal(sig)
     code = proc.wait(timeout=20)
@@ -2260,7 +2262,7 @@ class Away:
         self.proc = spawn_tty(slave, environ={**away_env, **(extra or {})})
         os.close(slave)
         self.sessions.append(self)
-        self.until("Ask pengu…")
+        self.until("Ask noah…")
         count = len(mock.requests)
         self.send(prompt + "\r")
         wait_requests(count + 1)
@@ -2296,11 +2298,11 @@ away_env = {k: v for k, v in env.items()
             if k not in ("TMUX", "STY", "LC_TERMINAL", "VTE_VERSION", "KONSOLE_VERSION")}
 away_env["TERM_PROGRAM"] = "iTerm.app"
 quiet_config = tmp / "quiet-config"
-r = subprocess.run([PENGU, "settings", "set", "notify", "off"], capture_output=True, text=True,
-                   env={**env, "PENGU_CONFIG_DIR": str(quiet_config)})
+r = subprocess.run([NOAH, "settings", "set", "notify", "off"], capture_output=True, text=True,
+                   env={**env, "NOAH_CONFIG_DIR": str(quiet_config)})
 check("notifications can be turned off from the shell",
       r.returncode == 0 and json.loads((quiet_config / "settings.json").read_text()) == {"notify": False}, r.stderr)
-folder_trust("add", {**env, "PENGU_CONFIG_DIR": str(quiet_config)})
+folder_trust("add", {**env, "NOAH_CONFIG_DIR": str(quiet_config)})
 mock.reset([])
 away = Away("long one", reply("Long done."))
 back = Away("came back", reply("Back done."))
@@ -2309,7 +2311,7 @@ stopped = Away("stop me", reply("Never shown."))
 failing = Away("fail", (403, "forbidden"), {"TMUX": "/tmp/none,1,1"})
 looping = Away("/goal loop it", reply("Turn one."))
 queueing = Away("first", reply("First done."))
-quiet = Away("say nothing", reply("Quiet done."), {"PENGU_CONFIG_DIR": str(quiet_config)})
+quiet = Away("say nothing", reply("Quiet done."), {"NOAH_CONFIG_DIR": str(quiet_config)})
 picking = Away("then pick", reply("Then pick."))
 # Both keys are read at the end of a long turn, the second by the check for
 # a late focus report rather than by the prompt.
@@ -2340,16 +2342,16 @@ Away.drain(.5)
 stopped.gate.set()
 here = f" · {tmp.name}"
 check("a long turn tells a user who looked away, once",
-      len(away.alerts()) == 1 and re.fullmatch(r"pengu: finished in 1\ds" + re.escape(here), away.alerts()[0])
+      len(away.alerts()) == 1 and re.fullmatch(r"noah: finished in 1\ds" + re.escape(here), away.alerts()[0])
       and b"\x07" not in away.raw, away.alerts())
 check("no notification when focused, unknown, stopped or turned off",
       not any(s.alerts() for s in (back, unsure, stopped, quiet)),
       [s.alerts() for s in (back, unsure, stopped, quiet)])
 check("the setting also stops focus reports", b"\x1b[?1004h" in away.raw and b"\x1b[?1004" not in quiet.raw)
 check("tmux gets a wrapped notification and a bell",
-      re.search(rb"\x1bPtmux;\x1b\x1b\]9;pengu: failed after 1\ds.*?\x1b\x1b\\\x1b\\\x07", failing.raw), failing.raw[-600:])
+      re.search(rb"\x1bPtmux;\x1b\x1b\]9;noah: failed after 1\ds.*?\x1b\x1b\\\x1b\\\x07", failing.raw), failing.raw[-600:])
 check("a goal notifies at its end, not between turns",
-      len(looping.alerts()) == 1 and looping.alerts()[0].startswith("pengu: goal done in 1"), looping.alerts())
+      len(looping.alerts()) == 1 and looping.alerts()[0].startswith("noah: goal done in 1"), looping.alerts())
 check("queued prompts notify once, after the last",
       len(queueing.alerts()) == 1 and queueing.raw.index(b"Second done.") < queueing.raw.index(b"\x1b]9;"),
       queueing.alerts())
@@ -2361,7 +2363,7 @@ check("focus reports don't redraw an idle prompt", len(away.raw) == before, away
 mock.steps += [execute("n1", "x=$(m.ask 'Ship it?' yes no); echo \"got $x\""), reply("Asked.")]
 away.send("ask me\r")
 away.until("Ship it?")
-away.until("\x1b]9;pengu has a question" + here)
+away.until("\x1b]9;noah has a question" + here)
 away.send("\x1b[I\x1b[O\r")
 away.until("Asked.")
 Away.drain(.3)
@@ -2411,7 +2413,7 @@ def undo_tty(argv=base):
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     started = subprocess.Popen(argv, cwd=undo_repo / "sub", env=undo_env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=claim)
-    read_until("Ask pengu…")
+    read_until("Ask noah…")
     return started
 
 
@@ -2438,10 +2440,10 @@ send("first\r")
 read_until("First pass.")
 # Streamed text precedes the end of a turn. Wait for the idle prompt so
 # the next input starts a new undo record instead of steering this one.
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("second\r")
 read_until("Second pass.")
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("talk\r")
 read_until("Only talk.")
 undo_asked = len(mock.requests)
@@ -2466,7 +2468,7 @@ read_until("Undid")
 seen = undo_plain(collect(.3))
 check("/undo reverts the last turn and leaves a file changed since",
       (undo_repo / "edited").read_text() == "one\n2\n" and (undo_repo / "second").read_text() == "theirs\n")
-undo_backups = undo_state / "pengu" / "undo-backup"
+undo_backups = undo_state / "noah" / "undo-backup"
 undo_kept = list(undo_backups.iterdir())
 check("/undo keeps what it replaced, privately, and says where",
       len(undo_kept) == 1 and undo_kept[0].name in re.sub(r"\s", "", seen) and (undo_kept[0] / "edited").read_text() == "one\n2\nthree\n"
@@ -2498,7 +2500,7 @@ send("\r")
 read_until("Undid")
 collect(.2)
 check("/undo typed during a turn waits for it", not (undo_repo / "late").exists())
-undo_private = undo_state / "pengu" / "undo"
+undo_private = undo_state / "noah" / "undo"
 check("snapshots are private", undo_private.stat().st_mode & 0o777 == 0o700
       and all(p.stat().st_mode & 0o777 == 0o700 for p in undo_private.iterdir() if p.is_dir()))
 proc.kill()
@@ -2516,7 +2518,7 @@ check("a session deletes its own snapshots", proc.wait(timeout=5) == 0 and not l
 os.close(slave)
 mock.reset([reply("Fine.")])
 proc = resume_tty()
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("hello\r")
 read_until("Fine.")
 for name in ("undo", "diff"):
@@ -2735,7 +2737,7 @@ send("/quit\r")
 check("without git a session works and /undo says why it can't", proc.wait(timeout=5) == 0)
 os.close(slave)
 # Evidence belongs to the files it was gathered on, and /undo to this tree.
-undo_env.update(PATH=env["PATH"], PENGU_GOAL_REVIEW="evidence")
+undo_env.update(PATH=env["PATH"], NOAH_GOAL_REVIEW="evidence")
 mock.reset([
     execute("g1", "cd ..; printf goal > edited; m.verify goal1 true; m.verify goal2 true"), reply("Need you.\nGOAL: BLOCKED"),
     execute("w1", "cd ..; m.agent --worktree 'edit apart'"), execute("w2", "printf child > isolated"), reply("Child done."),
@@ -2774,11 +2776,11 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "XDG_STATE_HOME": str(usage_tty_state)})
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("/us")
 completion = read_until("Show context and tokens")
 send(b"\x03")
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("/usage\r")
 empty_usage = read_until("Local history, not remaining provider quota:")
 send("go\r")
@@ -2791,8 +2793,8 @@ chart_records = [
     {"version": 1, "timestamp_ms": chart_now - 36 * 3600000,
      "provider": "old", "model": "model", "tokens": {}},
 ]
-(usage_tty_state / "pengu/usage").mkdir(parents=True, exist_ok=True)
-(usage_tty_state / "pengu/usage/seeded.jsonl").write_text(
+(usage_tty_state / "noah/usage").mkdir(parents=True, exist_ok=True)
+(usage_tty_state / "noah/usage/seeded.jsonl").write_text(
     "".join(json.dumps(x) + "\n" for x in chart_records))
 send("/usage\r")
 report = read_until("Local history, not remaining provider quota:")
@@ -2845,7 +2847,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("start\r")
 read_until("Enter steers")
 send("\x1b[200~use blue\nwith care\x1b[201~\rand keep testx\x7fs\runsent draft")
@@ -2914,7 +2916,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("show the work\r")
 seen = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", read_until("Inline done."))
 check("reads and edits show inline, a subagent's edits included",
@@ -2962,7 +2964,7 @@ for kind in ("works", "silent"):
     proc = spawn_tty(slave, environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}", "FAKE_LSP": kind, "FAKE_LSP_PID": str(lsp_pid)})
     os.close(slave)
     buf = b""
-    read_until("Ask pengu…")
+    read_until("Ask noah…")
     send("colour it\r")
     seen = read_until("Coloured.")
     check(f"a language server that {kind} leaves the card readable, coloured when it answers",
@@ -2992,7 +2994,7 @@ for flags in (["-p"], ["--json"]):
 
 # A terminal outlives its script and turn, and the user can join the same one.
 if shutil.which("tmux"):
-    term_dir = tempfile.mkdtemp(prefix="pengu-tmux-")
+    term_dir = tempfile.mkdtemp(prefix="noah-tmux-")
     term_env = {**env, "TMUX_TMPDIR": term_dir}
     try:
         mock.reset([
@@ -3038,7 +3040,7 @@ if shutil.which("tmux"):
         proc = spawn_tty(slave, environ=term_env)
         os.close(slave)
         buf = b""
-        read_until("Ask pengu…")
+        read_until("Ask noah…")
         send("start the build\r")
         read_until("Started it.")
         read_until("NIGHTLY > finished after")
@@ -3050,16 +3052,16 @@ if shutil.which("tmux"):
         check("a session with a job exits cleanly", proc.wait(timeout=5) == 0)
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        proc = spawn_tty(slave, [PENGU, "terminal", "job"], term_env)
+        proc = spawn_tty(slave, [NOAH, "terminal", "job"], term_env)
         os.close(slave)
         buf = b""
         read_until("got-blue")
         send("echo from-$((40+2))\r")
         read_until("from-42")
         send(b"\x02d")
-        check("pengu terminal joins the same terminal and can leave it", proc.wait(timeout=5) == 0)
+        check("noah terminal joins the same terminal and can leave it", proc.wait(timeout=5) == 0)
     finally:
-        subprocess.run(["tmux", "-L", "pengu", "kill-server"], env=term_env, capture_output=True)
+        subprocess.run(["tmux", "-L", "noah", "kill-server"], env=term_env, capture_output=True)
         shutil.rmtree(term_dir, ignore_errors=True)
 
 # Live work: a silent request, then parallel children blocked in their own
@@ -3091,7 +3093,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("delegate quietly\r")
 seen = read_until("inspect auth")
 read_until("inspect tools")
@@ -3132,7 +3134,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("start\r")
 read_until("-> queues")
 send("-> second task")
@@ -3249,7 +3251,7 @@ check("responses history shape",
 
 # --- credential store -----------------------------------------------------------
 def bare(*args, stdin=None):
-    return subprocess.run([PENGU, *args], cwd=tmp, env=env, input=stdin,
+    return subprocess.run([NOAH, *args], cwd=tmp, env=env, input=stdin,
                           capture_output=True, text=True, timeout=10)
 
 r = bare("login", "groq", "--base-url", mock.url, "--model", "mock-1", "--api-key", "-", stdin="secret-key\n")
@@ -3324,7 +3326,7 @@ check("all key and local providers log in and route credentials",
       (failures, mock.gets))
 
 # The reported bug: NVIDIA is the saved default and has a key, but no model
-# was ever chosen. Bare pengu must still open and use the catalog default.
+# was ever chosen. Bare noah must still open and use the catalog default.
 r = bare("login", "nvidia", "--base-url", mock.url, "--api-key", "-",
          stdin="fake-nvidia\n")
 check("NVIDIA login needs no model",
@@ -3334,7 +3336,7 @@ check("NVIDIA login needs no model",
 mock.reset([reply("NVIDIA worked.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-proc = spawn_tty(slave, [PENGU])
+proc = spawn_tty(slave, [NOAH])
 os.close(slave)
 buf = b""
 header = read_until("nvidia/qwen/qwen4-35b-a3b")
@@ -3345,7 +3347,7 @@ time.sleep(0.2)
 send(b"\x03")
 # A tap that lands idle but before raw mode exits 130 from the signal
 # handler; the editor's double tap returns 0. Either way it exits.
-check("bare pengu opens with NVIDIA and no saved model",
+check("bare noah opens with NVIDIA and no saved model",
       proc.wait(timeout=5) in (0, 130)
       and b"nvidia/qwen/qwen4-35b-a3b" in header
       and mock.requests[0][0]["model"] == "qwen/qwen4-35b-a3b"
@@ -3388,7 +3390,7 @@ finally:
 
 # --- inference modes ------------------------------------------------------------
 def run_usage(environ, *args):
-    return subprocess.run([PENGU, "usage", *args], cwd=tmp, env=environ,
+    return subprocess.run([NOAH, "usage", *args], cwd=tmp, env=environ,
                           capture_output=True, text=True, timeout=10)
 
 r = bare("modes")
@@ -3415,8 +3417,8 @@ check("each provider gets its own form of a mode", sent == {
     ("huggingface", "fast"): (0, "a/b:fastest", None, None)}, sent)
 mock.reset([(400, "unknown field stream_options"), execute("c1", "m.agent 'child task'"),
             reply("child"), reply("Parent done.")])
-r = run("--mode", "flex", "-p", "go", environ={**env, "PENGU_MODE": "spot"})
-check("the flag beats PENGU_MODE, survives the usage retry, and reaches subagents",
+r = run("--mode", "flex", "-p", "go", environ={**env, "NOAH_MODE": "spot"})
+check("the flag beats NOAH_MODE, survives the usage retry, and reaches subagents",
       r.returncode == 0 and len(mock.requests) == 4
       and all(b.get("service_tier") == "flex" for b, _ in mock.requests), (r.stderr, mock.requests))
 mock.reset([])
@@ -3445,7 +3447,7 @@ check("usage separates modes and downgrades",
       sorted((m.get("mode", ""), m.get("served", ""), m["requests"]) for m in split)
       == [("", "", 1), ("flex", "", 1), ("flex", "default", 1)]
       and "[flex, served default]" in run_usage(mode_env).stdout, split)
-r = subprocess.run([PENGU, "--pengu-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
+r = subprocess.run([NOAH, "--noah-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
                    input=json.dumps({"url": mock.url + "/models", "model": "mock-1-fast",
                                      "base_model": "mock-1", "user_agent": "t", "headers": []}))
 check("an unlisted variant uses its base model's context limit", r.stdout == "200000\n", (r.stdout, r.stderr))
@@ -3460,7 +3462,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("one\r")
 read_until("First answer.")
 send("/mode flex\r")
@@ -3546,8 +3548,8 @@ check("Responses effort goes out and encrypted reasoning returns",
 # A subagent keeps its parent's level, and --thinking sets its own.
 mock.reset([execute("c1", "m.agent 'child'\nm.agent --thinking low 'quick'"),
             reply("child"), reply("quick"), reply("Parent done.")])
-r = run("--thinking", "high", "-p", "go", environ={**env, "PENGU_THINKING": "off"})
-check("the flag beats PENGU_THINKING, reaches subagents, and m.agent can lower it",
+r = run("--thinking", "high", "-p", "go", environ={**env, "NOAH_THINKING": "off"})
+check("the flag beats NOAH_THINKING, reaches subagents, and m.agent can lower it",
       r.returncode == 0
       and [b.get("reasoning_effort") for b, _ in mock.requests] == ["high", "high", "low", "high"],
       (r.stderr, mock.requests))
@@ -3556,7 +3558,7 @@ check("the flag beats PENGU_THINKING, reaches subagents, and m.agent can lower i
 mock.models = [{"id": "mock-1", "context_window": 200000,
                 "reasoning": {"supported_efforts": ["low", "high", "max"], "mandatory": False}},
                {"id": "mock-2"}]
-r = subprocess.run([PENGU, "--pengu-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
+r = subprocess.run([NOAH, "--noah-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
                    input=json.dumps({"url": mock.url + "/models", "provider": "openrouter", "model": "mock-1",
                                      "base_model": "mock-1", "user_agent": "t", "headers": []}))
 check("the window lookup also brings published thinking levels",
@@ -3570,7 +3572,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("one")
 send("\x1b[Z\x1b[Z")          # auto -> off -> minimal
 read_until("Thinking: minimal")
@@ -3591,9 +3593,9 @@ check("Shift-Tab cycles thinking without touching the draft, and /thinking sets 
 
 
 # A saved level, a role's own, and a model change that can't keep it.
-think_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "thinking-config")}
+think_env = {**env, "NOAH_CONFIG_DIR": str(tmp / "thinking-config")}
 def thought(*args):
-    return subprocess.run([PENGU, *args], cwd=tmp, env=think_env,
+    return subprocess.run([NOAH, *args], cwd=tmp, env=think_env,
                           capture_output=True, text=True, timeout=10)
 for args in (("settings", "set", "base-url", mock.url), ("settings", "set", "model", "mock-1"),
              ("settings", "set", "thinking", "high"),
@@ -3610,12 +3612,12 @@ check("a saved level runs the session and a role keeps its own",
 # An isolated config and state directory, so saved defaults can't borrow
 # the credential store above or leave traces in its state.
 settings_state = tmp / "settings-state"
-settings_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "settings-config"),
+settings_env = {**env, "NOAH_CONFIG_DIR": str(tmp / "settings-config"),
                 "XDG_STATE_HOME": str(settings_state)}
 settings_file = tmp / "settings-config" / "settings.json"
 
 def configured(*args, stdin=None, environ=None):
-    return subprocess.run([PENGU, *args], cwd=tmp,
+    return subprocess.run([NOAH, *args], cwd=tmp,
                           env=settings_env if environ is None else environ,
                           input=stdin, capture_output=True, text=True, timeout=10)
 
@@ -3652,13 +3654,13 @@ check("saved endpoint and model run without a catalog key or traces",
 before = settings_file.read_text()
 mock.reset([reply("Flag."), reply("Environment.")])
 configured("--model", "flag-model", "-p", "go")
-configured("-p", "go", environ={**settings_env, "PENGU_MODEL": "env-model"})
+configured("-p", "go", environ={**settings_env, "NOAH_MODEL": "env-model"})
 check("flag and environment models win once without rewriting settings",
       [body["model"] for body, _ in mock.requests] == ["flag-model", "env-model"]
       and settings_file.read_text() == before, mock.requests)
 r = configured("settings", environ={
-    **settings_env, "PENGU_API_KEY": "env-secret",
-    "PENGU_BASE_URL": "https://user:url-secret@example.com/v1?key=query-secret"})
+    **settings_env, "NOAH_API_KEY": "env-secret",
+    "NOAH_BASE_URL": "https://user:url-secret@example.com/v1?key=query-secret"})
 check("settings list never prints environment credentials",
       r.returncode == 0 and "<private or invalid URL>" in r.stdout
       and "secret" not in r.stdout + r.stderr, (r.stdout, r.stderr))
@@ -3721,7 +3723,7 @@ try:
     configured("settings", "set", "model", "groq-model")
     mock.reset([reply("One-off."), reply("Environment selection.")])
     configured("--provider", "nvidia", "-p", "go")
-    configured("-p", "go", environ={**settings_env, "PENGU_PROVIDER": "nvidia"})
+    configured("-p", "go", environ={**settings_env, "NOAH_PROVIDER": "nvidia"})
     check("one-off selections don't inherit the saved model",
           [body["model"] for body, _ in mock.requests]
           == ["qwen/qwen4-35b-a3b", "qwen/qwen4-35b-a3b"], mock.requests)
@@ -3794,14 +3796,14 @@ mock.reset([gated_settings, reply("After overlay.")
             + [{"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 80}}]])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-proc = spawn_tty(slave, [PENGU], environ=settings_env)
+proc = spawn_tty(slave, [NOAH], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("/set")
 seen = read_until("Logins, theme and token stats")
 send(b"\x03")
-read_until("Ask pengu…")
+read_until("Ask noah…")
 # Both panels open from the composer's own input poll while the request
 # is gated. Typing in settings searches settings — roles aren't there
 # to find — and the model catalog comes from the endpoints in a child,
@@ -3824,7 +3826,7 @@ catalog = read_until("Type to filter") + collect(.3)
 catalog_in_flight = (not settings_gate.is_set() and len(mock.gets) == 2
                      and all(path == "/v1/models" for path, _ in mock.gets))
 send("\t")                                # roles, with the catalog kept
-screens += read_until("what pengu starts on") + collect(.2)
+screens += read_until("what noah starts on") + collect(.2)
 send("\t")                                # and back to the picker
 read_until("Type to filter")
 collect(.2)
@@ -3842,14 +3844,16 @@ send("/settings\r")
 read_until("Provider login")
 send("\r")
 read_until("Choose a provider")
-send("\x1b[B" * expected_providers.index("groq") + "l")              # Groq
+send("groq")
+read_until("1 of 39")
+send("\x0c")                              # Ctrl-L signs in again
 read_until("Paste or type the API key")
 send("new-secret\r")
 login_output = read_until("Type to filter")
 send("\x1b[B\r")
 read_until("Saved groq/mock-2")
 send(b"\x1b")
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("which model?\r")
 read_until("After overlay.")
 read_until("↑1.2k ↓80")
@@ -3867,7 +3871,7 @@ read_until("Search: token")
 send(b"\x1b")                              # clears "token"
 read_until("Provider login")
 send(b"\x1b")
-settled = (read_until("Ask pengu…") + collect(.3)).decode(errors="replace")
+settled = (read_until("Ask noah…") + collect(.3)).decode(errors="replace")
 stats_hidden = "↑1.2k" not in settled and "━" not in settled
 interactive_asked = all("stream_options" in body for body, _ in mock.requests)
 send("/exit\r")
@@ -3879,7 +3883,7 @@ settings_checks = {
     "panel": all(x in panel for x in (b"Provider login", b"Search: type a setting", b"/model picks models and roles")),
     "no_roles_row": b"Model roles" not in panel,
     "searched": b"Search: roles" in searched,
-    "screens": b"what pengu starts on" in screens and b"custom/mock-1" in screens,
+    "screens": b"what noah starts on" in screens and b"custom/mock-1" in screens,
     "grouped": all(x in catalog for x in (b"Custom endpoint", b"Groq", b"All", b"Tab roles", b"mock-1", b"mock-2")),
     "no_repeated_provider": b"groq/mock-1" not in catalog,
     "no_auto": b"picks one to suit" not in catalog and b"Thinking" in catalog,
@@ -3902,10 +3906,10 @@ before_roles = settings_file.read_text()
 mock.reset([reply("Knows roles.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-proc = spawn_tty(slave, [PENGU], environ=settings_env)
+proc = spawn_tty(slave, [NOAH], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")          # stats are off, so there's no meter to wait for
+read_until("Ask noah…")          # stats are off, so there's no meter to wait for
 send("/settings roles\r")
 read_until("Add a role")
 send("a")
@@ -3921,7 +3925,7 @@ read_until("Saved groq/mock-1")
 send(b"\x1b")
 read_until("Add a role")
 send(b"\x1b")                              # /settings roles opened /model, so this closes
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("hello\r")
 read_until("Knows roles.")
 send("/exit\r")
@@ -3950,10 +3954,10 @@ bad_theme = configured("settings", "set", "theme", "chartreuse")
 mock.reset([reply("Themed.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
-proc = spawn_tty(slave, [PENGU], environ={**settings_env, "COLORTERM": "truecolor"})
+proc = spawn_tty(slave, [NOAH], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("!echo shell before the theme\r")
 read_until("shell before the theme")
 collect(.4)        # let the command settle before opening the panel
@@ -3964,7 +3968,7 @@ preview = read_until("Dark and vivid") + collect(.25)
 send(b"\x1b")                              # back without keeping it
 restored = read_until("colours for the chat") + collect(.25)
 send(b"\x1b")
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("/settings theme\r")
 read_until("fix the failing test")
 send("\x1b[B\x1b[B")
@@ -3974,15 +3978,15 @@ send("\r")
 read_until("Theme Dracula")
 collect(.25)
 send(b"\x1b")
-repainted = read_until("Ask pengu…") + collect(.25)
+repainted = read_until("Ask noah…") + collect(.25)
 send("/exit\r")
 theme_exit = proc.wait(timeout=5)
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
-proc = spawn_tty(slave, [PENGU], environ={**settings_env, "COLORTERM": "truecolor"})
+proc = spawn_tty(slave, [NOAH], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-restarted = read_until("Ask pengu…")
+restarted = read_until("Ask noah…")
 send("/exit\r")
 headless_themed = configured("-p", "go")
 # The submitted prompt is the real session, not the sample beside the
@@ -4001,7 +4005,7 @@ check("the panel previews a theme on the session itself, and the next start keep
       and b"48;2;" not in repainted and b"48;5;" not in repainted
       and theme_exit == 0 and proc.wait(timeout=5) == 0
       and json.loads(settings_file.read_text())["theme"] == "dracula"
-      and b"38;2;189;147;249" in restarted and b"latency first" in restarted
+      and b"38;2;189;147;249" in restarted
       and headless_themed.returncode == 0 and "\x1b" not in headless_themed.stdout,
       (bad_theme.stdout, bad_theme.stderr, preview[-400:], restored[-400:], repainted[-400:],
        restarted[:400], headless_themed.stdout, settings_file.read_text()))
@@ -4080,10 +4084,10 @@ def pump(needle=None, settle=.2):
         if time.time() > deadline:
             if needle: raise AssertionError(f"no {needle!r} on screen: {screen.lines()}")
             return screen.lines()
-lines = pump("Ask pengu…")
-check("the banner is one line above the idle composer",
-      any(x.rstrip() == "◆ Pengu  latency first" for x in lines[:12])
-      and lines[12].startswith("╭") and "Ask pengu…" in lines[13]
+lines = pump("Ask noah…")
+check("a fresh session shows only the idle composer",
+      not any(x.strip() for x in lines[:12])
+      and lines[12].startswith("╭") and "Ask noah…" in lines[13]
       and lines[14].startswith("╰") and "━" not in lines[14]
       and "Ctrl-C" not in lines[15] and "/help" not in lines[15], lines)
 send("go wide\r")
@@ -4112,14 +4116,35 @@ check("a tall turn scrolls transcript, not padding, into scrollback",
       lines[12].startswith("╭") and "━" in lines[14] and "ctx" not in lines[15]
       and any("tall line 0" in x for x in screen.scrollback) and blank_run <= 2,
       (lines, screen.scrollback))
+send("/settings\r")
+opened = pump(settle=.6)
+send(b"\x1b")
+lines = pump("Ask noah…", settle=.6)
+check("closing a full-screen panel brings the transcript back",
+      not any("tall line 29" in x for x in opened)
+      and any("tall line 29" in x for x in lines[8:12]) and lines[12].startswith("╭"), (opened, lines))
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 80, 0, 0))
 screen.resize(10)
 proc.send_signal(signal.SIGWINCH)
-lines = pump("Ask pengu…")
+lines = pump("Ask noah…")
 check("a height-only resize re-anchors the composer",
       lines[6].startswith("╭") and "━" in lines[8], lines)
 check("a resize keeps the end of the transcript above the composer",
       "tall line 29" in lines[4] and "tall line 25" in lines[0], lines)
+fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
+screen.resize(16)
+proc.send_signal(signal.SIGWINCH)
+pump("Ask noah…", settle=.4)
+send("/christmas\r")
+pump("Christmas mode", settle=.6)
+send("/settings\r")
+pump(settle=.6)
+send(b"\x1b")
+lines = pump("Ask noah…", settle=.6)
+check("snow leaves the transcript its rows after a full-screen panel closes",
+      any("tall line 2" in x for x in lines[:12]) and lines[12].startswith("╭"), lines)
+send("/christmas\r")
+pump(settle=.6)
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 3, 80, 0, 0))
 screen.resize(3)
 proc.send_signal(signal.SIGWINCH)
@@ -4160,7 +4185,7 @@ def click(needle):
     row = row_of(needle)
     mouse(0, row)
     mouse(0, row, up=True)
-pump("Ask pengu…")
+pump("Ask noah…")
 send(b"\x07settings")
 pump("Commands: settings")
 send("\r")
@@ -4176,7 +4201,7 @@ mouse(64, row_of("Token stats"))
 lines = pump()
 check("the settings wheel moves selection", "›" not in lines[row_of("Token stats")], lines)
 send(b"\x1b")
-pump("Ask pengu…")
+pump("Ask noah…")
 send("write it\r")
 folded = pump("After the fold.", settle=.5)
 check("a long write folds", any("… 24 more lines" in x for x in folded), folded)
@@ -4251,7 +4276,7 @@ def anthropic_truncated_tool(ident="toolu_trunc"):
 
 mock.reset([anthropic_truncated_tool("toolu_trunc_1"), anthropic_truncated_tool("toolu_trunc_2")])
 r_trunc = subprocess.run(
-    [PENGU, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock", "--json", "-p", "go"],
+    [NOAH, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock", "--json", "-p", "go"],
     cwd=tmp, env=env, capture_output=True, text=True, timeout=15,
 )
 trunc_events = [json.loads(line) for line in r_trunc.stdout.splitlines() if line.strip()]
@@ -4286,10 +4311,10 @@ def anthropic_text(message):
 mock.reset([anthropic_truncated_tool("toolu_trunc_first"), gated_anthropic_truncated_tool, anthropic_text("Second answer.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
-proc = spawn_tty(slave, [PENGU, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
+proc = spawn_tty(slave, [NOAH, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask pengu…")
+pump("Ask noah…")
 send("first turn\r")
 wait_requests(2)
 send("stale guidance\r")
@@ -4347,7 +4372,7 @@ for model, extra, cap in (("claude-opus-5-6", [], 128000),
                           ("claude-opus-5-6", ["--max-tokens", "77"], 77)):
     mock.reset([anthropic_text("Capped.")])
     capped = subprocess.run(
-        [PENGU, "--base-url", mock.url, "--protocol", "anthropic", "--model", model, *extra, "-p", "go"],
+        [NOAH, "--base-url", mock.url, "--protocol", "anthropic", "--model", model, *extra, "-p", "go"],
         cwd=tmp, env=env, capture_output=True, text=True, timeout=15)
     check(f"{model} {' '.join(extra)} sends max_tokens {cap}",
           capped.returncode == 0 and mock.requests[0][0]["max_tokens"] == cap,
@@ -4362,14 +4387,14 @@ cap_names = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 def caps(body):
     return {k: body[k] for k in cap_names if k in body}
 def capped_run(ident, *args):
-    return subprocess.run([PENGU, "--provider", ident, "--base-url", mock.url, "--model", "m", *args, "-p", "go"],
+    return subprocess.run([NOAH, "--provider", ident, "--base-url", mock.url, "--model", "m", *args, "-p", "go"],
                           cwd=tmp, env=cap_env, capture_output=True, text=True, timeout=15)
-cap_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "cap-config")}
+cap_env = {**env, "NOAH_CONFIG_DIR": str(tmp / "cap-config")}
 wrong = []
 for ident in key_providers:
     if ident == "anthropic":
         continue
-    login = subprocess.run([PENGU, "login", ident, "--base-url", mock.url, "--model", "m", "--api-key", "-"],
+    login = subprocess.run([NOAH, "login", ident, "--base-url", mock.url, "--model", "m", "--api-key", "-"],
                            cwd=tmp, env=cap_env, input="k\n", capture_output=True, text=True, timeout=15)
     name = "max_tokens" if ident in plain_name else "max_completion_tokens"
     for args, wanted in (((), {name: 32768} if ident in short else {}), (("--max-tokens", "77"), {name: 77})):
@@ -4430,16 +4455,16 @@ images = [a[i + 1] for i, x in enumerate(a) if x == "--image"]
 for p in images:  # the real muse refuses the whole turn over one of these
     try: open(p, "rb").read()
     except OSError as e: print(f"failed to read --image {p}: {e.strerror} (os error {e.errno})", file=sys.stderr); sys.exit(1)
-with open(log, "a") as f: f.write(json.dumps([o["--session-id"], o["--model"], prompt, "META_API_KEY" in os.environ, os.environ.get("PENGU_AGENT_ID", ""), os.environ.get("PENGU_EXE", ""), images, o.get("--reasoning-effort")]) + "\\n")
+with open(log, "a") as f: f.write(json.dumps([o["--session-id"], o["--model"], prompt, "META_API_KEY" in os.environ, os.environ.get("NOAH_AGENT_ID", ""), os.environ.get("NOAH_EXE", ""), images, o.get("--reasoning-effort")]) + "\\n")
 if "inbox-" in prompt:
     # Muse Code's own shell, which is the only way it can reach the inbox.
     import subprocess
-    exe = os.environ["PENGU_EXE"]
+    exe = os.environ["NOAH_EXE"]
     subprocess.run([exe, "inbox", "name", "muse-lexer-split", "Splitting from Muse"], check=True)
     if "inbox-send-test" in prompt:
         subprocess.run([exe, "inbox", "send", "fix-auth-refresh", "Token.tag from Muse"], check=True)
     if "inbox-self-test" in prompt:
-        shell = {k: v for k, v in os.environ.items() if k != "PENGU_AGENT_ID"}
+        shell = {k: v for k, v in os.environ.items() if k != "NOAH_AGENT_ID"}
         subprocess.run([exe, "inbox", "send", "muse-lexer-split", "shell mail while busy"], env=shell, check=True)
 def say(t, **p): print(json.dumps({"payload_type": t, "payload": p}), flush=True)
 if "fail" in prompt.split(): say("run.terminal.failed", reason="out of quota"); sys.exit(1)
@@ -4457,9 +4482,9 @@ say("run.terminal.completed", text=answer)
 (muse_bin / "muse").chmod(0o755)
 muse_log = tmp / "muse.log"
 muse_env = {**env, "PATH": f"{muse_bin}:{env['PATH']}", "MUSE_LOG": str(muse_log),
-            "META_API_KEY": "must-not-bill", "PENGU_CONFIG_DIR": str(tmp / "muse-config")}
+            "META_API_KEY": "must-not-bill", "NOAH_CONFIG_DIR": str(tmp / "muse-config")}
 def muse_run(*args, stdin=None, environ=None):
-    return subprocess.run([PENGU, *args], cwd=tmp, env=environ or muse_env, input=stdin,
+    return subprocess.run([NOAH, *args], cwd=tmp, env=environ or muse_env, input=stdin,
                           capture_output=True, text=True, timeout=20)
 def muse_calls():
     return [json.loads(line) for line in muse_log.read_text().splitlines()] if muse_log.exists() else []
@@ -4478,14 +4503,14 @@ check("muse gets the prompt without the billed key",
       and muse_calls()[0][2].endswith("read it") and not muse_calls()[0][3], muse_calls())
 # Muse's own prompt tells it to draw with text characters, since it can't
 # know this transcript renders Mermaid. Without this it hand-draws boxes.
-check("muse knows the transcript draws mermaid, without pengu's tools",
+check("muse knows the transcript draws mermaid, without noah's tools",
       "```mmd works too" in muse_calls()[0][2] and "Don't hand-draw" in muse_calls()[0][2]
       and "execute's optional mmd" not in muse_calls()[0][2], muse_calls()[0][2])
-# A marker is plain text, so a pasted transcript can quote pengu's own
+# A marker is plain text, so a pasted transcript can quote noah's own
 # example and name a file that never existed here. The readable picture
 # still goes, the missing and corrupt ones just warn, and the turn runs
 # instead of dying on --image and failing again on every `.` resend.
-image_dir = Path(env["XDG_STATE_HOME"]) / "pengu" / "images"
+image_dir = Path(env["XDG_STATE_HOME"]) / "noah" / "images"
 image_dir.mkdir(parents=True, exist_ok=True)
 real_image = image_dir / "1111111111111111.png"
 real_image.write_bytes(png)
@@ -4516,10 +4541,10 @@ folder_trust("add", muse_env)
 muse_log.unlink()
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 90, 0, 0))
-proc = spawn_tty(slave, [PENGU], muse_env)
+proc = spawn_tty(slave, [NOAH], muse_env)
 os.close(slave)
 screen = Screen(20, 90)
-pump("Ask pengu…")
+pump("Ask noah…")
 send("first question\r")
 lines = pump("Muse answer.")
 check("the TUI shows what muse ran", any("Read the data file" in x for x in screen.scrollback + lines)
@@ -4642,9 +4667,9 @@ say("result", {"conversation_id": cid, "status": "SUCCESS", "response": "Agy ans
 (agy_bin / "agy").chmod(0o755)
 agy_log = tmp / "agy.log"
 agy_env = {**env, "PATH": f"{agy_bin}:{env['PATH']}", "AGY_LOG": str(agy_log),
-           "PENGU_CONFIG_DIR": str(tmp / "agy-config")}
+           "NOAH_CONFIG_DIR": str(tmp / "agy-config")}
 def agy_run(*args, environ=None):
-    return subprocess.run([PENGU, *args], cwd=tmp, env=environ or agy_env, stdin=subprocess.DEVNULL,
+    return subprocess.run([NOAH, *args], cwd=tmp, env=environ or agy_env, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=20)
 def agy_calls():
     return [json.loads(line) for line in agy_log.read_text().splitlines()] if agy_log.exists() else []
@@ -4652,10 +4677,10 @@ r = agy_run("login", "antigravity")
 check("antigravity signs in through agy", r.returncode == 0 and "Opening the browser" in r.stdout
       and "Signed in to Antigravity" in r.stdout, (r.stdout, r.stderr))
 check("antigravity lists each model once", agy_run("models", "antigravity").stdout == "gemini-4-carbon\nclaude-opus-5-5\n")
-r = agy_run("models", "--pengu-levels", "antigravity")
+r = agy_run("models", "--noah-levels", "antigravity")
 check("the picker gets each antigravity model's levels",
       r.stdout == "gemini-4-carbon\tlow,medium\nclaude-opus-5-5\thigh\n", (r.stdout, r.stderr))
-r = agy_run("--pengu-limits", "antigravity")
+r = agy_run("--noah-limits", "antigravity")
 check("agy's two sets of limits stay apart", r.stdout == "60\n0\n", (r.stdout, r.stderr))
 r = agy_run("--json", "-p", "read it")
 events = [json.loads(line) for line in r.stdout.splitlines()]
@@ -4686,10 +4711,10 @@ def agy_tty(*args):
     global proc, screen, master
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-    proc = spawn_tty(slave, [PENGU, *args], agy_env)
+    proc = spawn_tty(slave, [NOAH, *args], agy_env)
     os.close(slave)
     screen = Screen(24, 100)
-    pump("Ask pengu…")
+    pump("Ask noah…")
 def agy_seen(key):
     return [c for c in agy_calls() if key in c]
 def agy_until(ready):
@@ -4731,8 +4756,8 @@ check("one agy process and conversation carry the session, and only news is sent
       len(asked) == 4 and len({c["pid"] for c in asked}) == 1 and len({c["sid"] for c in asked}) == 1
       and asked[1]["prompt"] == "permit second" and asked[0]["settings"] == {"model": "gemini-4-carbon"}, asked)
 start = agy_seen("init")[0]
-check("pengu names itself to agy and turns nothing off", start["args"] == ["acp"]
-      and start["init"]["clientInfo"]["name"] == "pengu" and "_meta" not in start["init"]
+check("noah names itself to agy and turns nothing off", start["args"] == ["acp"]
+      and start["init"]["clientInfo"]["name"] == "noah" and "_meta" not in start["init"]
       and agy_seen("new")[0]["new"]["mcpServers"] == [], start)
 # The picker moves the live conversation to another model, levels included.
 send("/model\r")
@@ -4790,7 +4815,7 @@ send("/exit\r")
 check("the antigravity session exits cleanly", proc.wait(timeout=5) == 0)
 deadline = time.time() + 5
 while Path(f"/proc/{pid}").exists() and "Z" not in Path(f"/proc/{pid}/stat").read_text() and time.time() < deadline: time.sleep(.05)
-check("agy ends with pengu", not Path(f"/proc/{pid}").exists() or ") Z" in Path(f"/proc/{pid}/stat").read_text())
+check("agy ends with noah", not Path(f"/proc/{pid}").exists() or ") Z" in Path(f"/proc/{pid}/stat").read_text())
 
 # Live m.todo panel, /todo toggle mid-turn, resize compaction, persistence,
 # settling to a single line, and /new reset.
@@ -4818,7 +4843,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask pengu…")
+pump("Ask noah…")
 send("start tasks\r")
 lines = pump("Add refresh")
 # The progress line is the frame's bottom edge, so the composer sits
@@ -4848,7 +4873,7 @@ proc.send_signal(signal.SIGWINCH)
 lines = pump("Tasks 1/3")
 check("short screen compacts the task panel cleanly",
       any("Tasks 1/3 · Add refresh" in x for x in lines)
-      and any("Ask pengu…" in x for x in lines)
+      and any("Ask noah…" in x for x in lines)
       and any(" 1/3 · 33% ─╯" in x for x in lines),
       lines)
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
@@ -4910,7 +4935,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask pengu…")
+pump("Ask noah…")
 send("run parent\r")
 deadline = time.time() + 10
 while not (tmp / "todo-int").exists() and time.time() < deadline:
@@ -4996,7 +5021,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(20, 80)
-pump("Ask pengu…")
+pump("Ask noah…")
 send("ask me\r")
 lines = pump("Which release should I prepare?")
 check("m.ask draws choices in the composer and search can find it",
@@ -5010,7 +5035,7 @@ lines = pump("Release done.")
 check("a choice resumes the same script and answering time doesn't time it out",
       "selected=preview" in ask_tools()[-1]
       and any("› preview" in x for x in screen.scrollback + lines)
-      and any("Ask pengu…" in x for x in lines),
+      and any("Ask noah…" in x for x in lines),
       (ask_tools(), lines, screen.scrollback))
 
 send("color\r")
@@ -5109,15 +5134,15 @@ exited = proc.wait(timeout=5)
 check("the queued /exit runs after the answered turn",
       "last=keep" in ask_tools()[-1] and exited == 0, ask_tools())
 
-# A dead sign-in must not keep pengu from opening: /login is the fix, and
+# A dead sign-in must not keep noah from opening: /login is the fix, and
 # the same session has to pick the new credential up.
 dead_dir = tmp / "dead-config"
 dead_dir.mkdir()
 (dead_dir / "auth.json").write_text(json.dumps({"default": "claude", "providers": {
     "claude": {"type": "oauth", "access": "dead", "expires": 1},
     "groq": {"type": "api_key", "key": "dead-key", "base_url": mock.url, "model": "mock-1"}}}))
-dead_env = {**settings_env, "PENGU_CONFIG_DIR": str(dead_dir)}
-for name in ("PENGU_PROVIDER", "PENGU_MODEL", "PENGU_BASE_URL", "PENGU_API_KEY"):
+dead_env = {**settings_env, "NOAH_CONFIG_DIR": str(dead_dir)}
+for name in ("NOAH_PROVIDER", "NOAH_MODEL", "NOAH_BASE_URL", "NOAH_API_KEY"):
     dead_env.pop(name, None)
 r = configured("-p", "hi", stdin="", environ=dead_env)
 check("a dead sign-in still fails a one-shot run",
@@ -5126,7 +5151,7 @@ folder_trust("add", dead_env)
 mock.reset([reply("Back online.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-proc = spawn_tty(slave, [PENGU, "first prompt"], environ=dead_env)
+proc = spawn_tty(slave, [NOAH, "first prompt"], environ=dead_env)
 os.close(slave)
 buf = b""
 opened = read_until("Type /login to sign in")
@@ -5137,8 +5162,8 @@ read_until("Type /login to sign in")
 blocked_requests = len(mock.requests)
 send("/login\r")
 read_until("Choose a provider to sign in to")
-send("g")          # google
-send("g")          # groq, which has a saved key
+send("groq")       # which has a saved key
+read_until("1 of 39")
 send("\r")
 read_until("Paste or type the API key")
 send("live-key\r")
@@ -5156,7 +5181,7 @@ collect(.2)
 send("hello again\r")
 read_until("Back online.")
 send("/exit\r")
-check("pengu opens with a dead sign-in and /login reconnects the session",
+check("noah opens with a dead sign-in and /login reconnects the session",
       proc.wait(timeout=5) == 0 and b"sign-in expired" in opened
       and blocked_requests == 0 and len(mock.requests) == 1
       and mock.requests[0][1].get("Authorization") == "Bearer live-key"
@@ -5170,7 +5195,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("go\r")
 read_until("Rate limited, retrying in")
 send("draft kept")
@@ -5197,7 +5222,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(30, 100)
-pump("Ask pengu…")
+pump("Ask noah…")
 send("/goal tidy up\r")
 lines = pump("Goal done in 2 turns.")
 nudged = [json.dumps(b["messages"][-1]) for b, _ in mock.requests]
@@ -5240,7 +5265,7 @@ def goal_prompt(i):
     return mock.requests[i][0]["messages"][-1]["content"]
 
 
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("/goal\r")
 read_until("No goal.")
 check("/goal alone costs no request", not mock.requests, mock.requests)
@@ -5303,7 +5328,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("/autoresearch\r")
 read_until("No autoresearch.")
 check("/autoresearch alone costs no request", not mock.requests, mock.requests)
@@ -5338,7 +5363,14 @@ proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
 read_until("plugin broken skipped")
-read_until("Ask pengu…")
+read_until("Ask noah…")
+for spelling in ("./extensions", "/extensions"):
+    send(spelling + "\r")
+    read_until("Extensions")
+    read_until("Say it louder")
+    read_until("plugin broken skipped")
+    read_until("Use /reload")
+    check(f"{spelling} lists loaded and skipped plugins locally", not mock.requests, mock.requests)
 send("/help\r")
 read_until("From plugins")
 read_until("Say it louder")
@@ -5353,7 +5385,7 @@ check("a session with plugins exits cleanly", proc.wait(timeout=5) == 0)
 
 # --- Messages between agents --------------------------------------------------
 def inbox_cli(*args, stdin=""):
-    return subprocess.run([PENGU, "inbox", *args], cwd=tmp, env=env, input=stdin,
+    return subprocess.run([NOAH, "inbox", *args], cwd=tmp, env=env, input=stdin,
                           capture_output=True, text=True, timeout=10)
 
 
@@ -5364,7 +5396,7 @@ def headless(prompt):
 # A busy agent gets a message with its next request, and wait stops for one.
 mock.reset([
     execute("i1", "m.inbox name 'Parser rewrite' 'Splitting the lexer'\nm.inbox list\n"
-                  "(sleep .3; env -u PENGU_AGENT_ID \"$__pengu_exe\" inbox send parser-rewrite 'from a shell') >/dev/null &\n"
+                  "(sleep .3; env -u NOAH_AGENT_ID \"$__noah_exe\" inbox send parser-rewrite 'from a shell') >/dev/null &\n"
                   "m.inbox wait 5"),
     reply("Got it."),
 ])
@@ -5384,7 +5416,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("please fix the auth refresh\r")
 read_until("Ready.")
 collect(.3)
@@ -5400,7 +5432,7 @@ r = headless("tell the other agent")
 shown = read_until("📬") + read_until("LEXER_SPLIT > Token.kind is now Token.tag …")
 shown += read_until("Mail handled.")
 wait_requests(3)
-got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another pengu agent" in b["messages"][-1]["content"]]
+got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another noah agent" in b["messages"][-1]["content"]]
 check("a message starts a turn in an idle session",
       r.returncode == 0 and len(got) == 1 and "lexer-split (id " in got[0]
       and got[0].endswith("Token.kind is now Token.tag\n\nThe parser moved with it.")
@@ -5443,7 +5475,7 @@ r = muse_run("-p", "inbox-self-test")
 calls = muse_calls()[before:]
 check("a headless muse-code agent names itself and reads its mail",
       r.returncode == 0 and len(calls) == 2
-      and '"$PENGU_EXE" inbox name' in calls[0][2] and "never poll" in calls[0][2]
+      and '"$NOAH_EXE" inbox name' in calls[0][2] and "never poll" in calls[0][2]
       and calls[0][4].isdigit() and calls[0][5].endswith("/exe")
       and calls[1][2].endswith("shell mail while busy") and calls[0][0] == calls[1][0],
       (r.returncode, r.stderr, calls))
@@ -5455,7 +5487,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask pengu…")
+read_until("Ask noah…")
 send("please fix the auth refresh\r")
 read_until("Ready again.")
 collect(.3)
@@ -5466,7 +5498,7 @@ read_until("MUSE_LEXER_SPLIT > Token.tag from Muse")
 read_until("Muse mail handled.")
 got = mock.requests[-1][0]["messages"][-1]["content"]
 check("a muse-code agent's message carries its name and a way back",
-      r.returncode == 0 and "another pengu agent, muse-lexer-split (id " in got
+      r.returncode == 0 and "another noah agent, muse-lexer-split (id " in got
       and "use m.inbox send " in got and got.endswith("Token.tag from Muse"), (r.stderr, got))
 collect(.3)
 send("/quit\r")
@@ -5481,14 +5513,14 @@ for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
     graphics_env = {**env, "TERM": term, "ANTHROPIC_API_KEY": "fake",
-                    "PENGU_CONFIG_DIR": str(tmp / "footer-config")}
+                    "NOAH_CONFIG_DIR": str(tmp / "footer-config")}
     folder_trust("add", graphics_env)
     graphics_env.pop("TMUX", None)
-    proc = spawn_tty(slave, [PENGU, "--provider", "anthropic", "--model", "claude-opus-5-6"],
+    proc = spawn_tty(slave, [NOAH, "--provider", "anthropic", "--model", "claude-opus-5-6"],
                      environ=graphics_env)
     os.close(slave)
     buf = b""
-    startup = read_until("Ask pengu…") + collect(.2)
+    startup = read_until("Ask noah…") + collect(.2)
     if drawn:
         check("ghostty footer draws the logo beside a readable name",
               b"\x1b_Ga=T,U=1,q=2,f=32,s=64,v=64,c=2,r=1,i=" in startup

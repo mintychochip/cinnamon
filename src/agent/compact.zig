@@ -72,15 +72,15 @@ const opening_lead = "[The earlier conversation was compacted to save context.";
 const request_lead = "\n\n[The latest request before this point, word for word]\n\n";
 const working_note = "\n\n[You were in the middle of this work. Continue it from the next step.]";
 
-/// Starts every user message that pengu adds on its own, such as `!command`
+/// Starts every user message that noah adds on its own, such as `!command`
 /// output or another agent's message. Providers have no role for those, and
 /// without a mark they'd read as the user's latest request.
-pub const context_mark = "[Context added by pengu]\n\n";
+pub const context_mark = "[Context added by noah]\n\n";
 
-/// Starts the acceptance criteria pengu puts after a prompt while it follows
+/// Starts the acceptance criteria noah puts after a prompt while it follows
 /// an objective. They go along with every prompt, so a carried request
 /// leaves them out rather than keep an old state of the checks.
-pub const criteria_lead = "\n\n[pengu: Original acceptance criteria, for context only.";
+pub const criteria_lead = "\n\n[noah: Original acceptance criteria, for context only.";
 
 pub fn opening(arena: Allocator, summary: []const u8, request: []const u8, working: bool) ![]const u8 {
     return std.mem.concat(arena, u8, &.{
@@ -325,7 +325,7 @@ test "history is cut at prompts, never between a call and its result" {
     try testing.expect(!due(159_999, 200_000) and due(160_000, 200_000) and !due(5, 0));
 }
 
-test "the user's request survives any number of compactions and whatever pengu adds" {
+test "the user's request survives any number of compactions and whatever noah adds" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
