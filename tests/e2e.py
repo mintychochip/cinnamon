@@ -1398,8 +1398,11 @@ def spawn_tty(fd, argv=base, environ=None):
                             stdin=fd, stdout=fd, stderr=fd, preexec_fn=claim)
 
 
-proc = spawn_tty(slave)
-os.close(slave)
+def folder_trust(action, environ=env, cwd=tmp):
+    return subprocess.check_output([MCODE, "settings", "trust", action], cwd=cwd, env=environ, text=True)
+
+
+proc = spawn_tty(slave, base + ["do not send"])
 buf = b""
 
 
@@ -1443,7 +1446,22 @@ def send(data):
     os.write(master, data.encode() if isinstance(data, str) else data)
 
 
+question = read_until("Esc Quit")
+send("\r")
+check("folder trust defaults to exit before sending the initial prompt",
+      str(tmp.resolve()).encode() in question and "› Exit".encode() in question
+      and proc.wait(timeout=5) == 1
+      and not mock.requests and not folder_trust("list"), question)
+folder_trust("add")
+folder_trust("remove")
+proc = spawn_tty(slave)
+os.close(slave)
+read_until("Esc Quit")
+send(b"\x1b[A")
+read_until("› Trust and remember")
+send("\r")
 startup = read_until("Ask mcode…")
+check("approval remembers the exact folder", folder_trust("list").splitlines() == [str(tmp.resolve())])
 # Nobody has typed anything, so anything the terminal sends now is the
 # banner animating in the live region.
 animated = b""
@@ -2683,6 +2701,7 @@ settings_file.write_text(json.dumps(
     {"default": "groq", "providers": {"groq": {
         "type": "api_key", "key": "old-secret", "base_url": mock.url,
         "model": "mock-1"}}}))
+folder_trust("add", settings_env)
 settings_gate = threading.Event()
 def gated_settings(handler):
     settings_gate.wait(15)
@@ -2780,7 +2799,8 @@ settings_checks = {
     "key_hidden": b"new-secret" not in login_output,
     # The default picked in /model moves the conversation under way.
     "requests": [body["model"] for body, _ in mock.requests] == ["mock-1", "mock-2"],
-    "saved": saved == {"provider": "groq", "model": "mock-2", "trace": False, "stats": False},
+    "saved": saved == {"provider": "groq", "model": "mock-2", "trace": False, "stats": False,
+                       "trusted_folders": {str(tmp.resolve()): True}},
     "credentials": credentials["providers"]["groq"]["key"] == "new-secret" and credentials["providers"]["groq"]["base_url"] == mock.url,
     # Two catalogs and the relogin's, plus the context meter's one window
     # lookup for each model the session was on, if it got there in time.
@@ -3304,6 +3324,7 @@ bare_bin.mkdir()
 r = muse_run("-p", "x", environ={**muse_env, "PATH": str(bare_bin)})
 check("a missing muse command is named", r.returncode == 1 and "isn't installed" in r.stderr, r.stderr)
 
+folder_trust("add", muse_env)
 muse_log.unlink()
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 90, 0, 0))
@@ -3679,6 +3700,7 @@ for name in ("MCODE_PROVIDER", "MCODE_MODEL", "MCODE_BASE_URL", "MCODE_API_KEY")
 r = configured("-p", "hi", stdin="", environ=dead_env)
 check("a dead sign-in still fails a one-shot run",
       r.returncode == 1 and "sign-in expired" in r.stderr, (r.stdout, r.stderr))
+folder_trust("add", dead_env)
 mock.reset([reply("Back online.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
@@ -4034,6 +4056,7 @@ for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
     graphics_env = {**env, "TERM": term, "ANTHROPIC_API_KEY": "fake",
                     "MCODE_CONFIG_DIR": str(tmp / "footer-config")}
+    folder_trust("add", graphics_env)
     graphics_env.pop("TMUX", None)
     proc = spawn_tty(slave, [MCODE, "--provider", "anthropic", "--model", "claude-opus-5-6"],
                      environ=graphics_env)

@@ -40,6 +40,7 @@ const usage =
     \\       mcode terminal [name]
     \\       mcode inbox [list] | send NAME|ID [TEXT]
     \\       mcode settings [list] | get <key> | set <key> <value> | unset <key>
+    \\       mcode settings trust [list|add|remove]
     \\       mcode settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
     \\
     \\Opens an interactive session, or answers one prompt and exits when -p or
@@ -357,6 +358,20 @@ pub fn main(init: std.process.Init) !u8 {
 
     const stdin_tty = try Io.File.stdin().isTty(io);
     const interactive = !options.print and !options.json and !options.agent and !options.no_tools and !options.serve and stdin_tty and try Io.File.stdout().isTty(io);
+    const cwd = if (interactive) try std.process.currentPathAlloc(io, arena) else "";
+    const shading = theme.Shading.detect(init.environ_map.get("NO_COLOR"), init.environ_map.get("COLORTERM"));
+    if (interactive) {
+        theme.setShading(shading);
+        theme.use(if (saved.theme) |id| theme.find(id) else null);
+    }
+    if (interactive and !saved.trusts(cwd)) {
+        if (!try @import("ui/trust.zig").confirm(init.gpa, out, cwd)) return 1;
+        saved.setTrust(cwd, true) catch |e| {
+            try err.print("mcode: {s}\n", .{if (e == error.Settings) saved.message else @errorName(e)});
+            try err.flush();
+            return 1;
+        };
+    }
     var system_prompt: ?[]const u8 = null;
     if (options.system_file) |sf| {
         system_prompt = Io.Dir.cwd().readFileAlloc(io, sf, arena, .limited(1024 * 1024)) catch |e| {
@@ -430,13 +445,7 @@ pub fn main(init: std.process.Init) !u8 {
     var servers: lsp.Pool = .{ .gpa = init.gpa, .io = io, .env = init.environ_map };
     defer servers.stop();
     if (interactive and !eql(init.environ_map.get("MCODE_LSP") orelse "", "0")) output.servers = &servers;
-    output.shading = .detect(init.environ_map.get("NO_COLOR"), init.environ_map.get("COLORTERM"));
-    // Only the chat draws, so only the chat gets a palette. Headless
-    // text and JSON keep their exact bytes whatever theme is saved.
-    if (interactive) {
-        theme.setShading(output.shading);
-        theme.use(if (saved.theme) |id| theme.find(id) else null);
-    }
+    output.shading = shading;
     if (init.environ_map.get("MCODE_RETRIES")) |text|
         provider.retries = std.fmt.parseInt(u8, text, 10) catch
             return usageError(err, "MCODE_RETRIES must be a number from 0 to 255, not {s}", .{text});

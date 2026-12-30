@@ -341,6 +341,21 @@ the endpoint refuses a cap mcode chose, mcode steps it down or drops it and
 sends the request again. `--max-tokens N` turns all of this off and sends
 `N`. ChatGPT sign-ins accept no cap, so the flag only prints a warning there.
 
+## Folder trust
+
+The first time you open an interactive session in a folder, mcode shows
+its path in a trust dialog. Use ↑/↓ to select **Trust and remember**
+and press Enter to continue. **Exit** is selected by default, and Esc
+always closes mcode. Only approve folders you trust: project
+instructions can influence the model, and commands run without a sandbox.
+
+Approval is saved in your user `settings.json` for that exact resolved
+path, not its subfolders. Run `mcode settings trust list` to see trusted
+folders. From a folder, run `mcode settings trust remove` to ask again
+next time, or `mcode settings trust add` to approve it in advance.
+Non-interactive runs (including `-p`, `--json` and pipes) do not check
+folder trust. Only run them in folders you trust.
+
 ## Settings
 
 At the chat prompt, `/model` opens straight on the picker for `default`,

@@ -385,6 +385,33 @@ pub const Settings = struct {
         try s.save();
     }
 
+    fn trustedFolders(s: *const Settings) std.json.ObjectMap {
+        const value = s.extra.get("trusted_folders") orelse return .empty;
+        return if (value == .object) value.object else .empty;
+    }
+
+    pub fn trusts(s: *const Settings, cwd: []const u8) bool {
+        const value = s.trustedFolders().get(cwd) orelse return false;
+        return value == .bool and value.bool;
+    }
+
+    pub fn setTrust(s: *Settings, cwd: []const u8, allow: bool) !void {
+        if (!std.unicode.utf8ValidateSlice(cwd)) return s.fail("can't save a non-UTF-8 folder path", .{});
+        const lock = try s.locked();
+        defer lock.close(s.io);
+        try s.load();
+        if (s.extra.get("trusted_folders")) |value| {
+            if (value != .object) return s.invalid("trusted_folders must be an object", .{});
+        }
+        if (s.trusts(cwd) == allow) return;
+        var folders = s.trustedFolders();
+        if (allow) {
+            try folders.put(s.arena, cwd, .{ .bool = true });
+        } else _ = folders.orderedRemove(cwd);
+        try s.extra.put(s.arena, "trusted_folders", .{ .object = folders });
+        try s.save();
+    }
+
     fn rawRoles(s: *const Settings) std.json.ObjectMap {
         const value = s.extra.get("roles") orelse return .empty;
         return if (value == .object) value.object else .empty;
@@ -914,6 +941,24 @@ pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Wri
         return list(s, ui);
     }
     if (eql(args[0], "role") or eql(args[0], "roles")) return roleCommand(s, ui, args[1..]);
+    if (eql(args[0], "trust")) {
+        const action = if (args.len < 2) "list" else args[1];
+        if (args.len > 2 or !(eql(action, "list") or eql(action, "add") or eql(action, "remove")))
+            return ui.problem("expected settings trust [list|add|remove]", 2, false);
+        if (eql(action, "list")) {
+            s.load() catch return ui.problem(s.message, 1, false);
+            for (s.trustedFolders().keys()) |path| {
+                if (s.trusts(path)) try out.print("{f}\n", .{std.zig.fmtString(path)});
+            }
+        } else {
+            const cwd = try std.process.currentPathAlloc(s.io, s.arena);
+            const allow = eql(action, "add");
+            s.setTrust(cwd, allow) catch return ui.problem(s.message, 1, false);
+            try out.print("{s}: {f}\n", .{ if (allow) "Trusted" else "Not trusted", std.zig.fmtString(cwd) });
+        }
+        try out.flush();
+        return 0;
+    }
     if (args.len == 2 and eql(args[0], "get")) {
         const key = Key.parse(args[1]) orelse
             return ui.problem(try unknownKey(s, args[1]), 2, true);
@@ -1081,6 +1126,7 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\       mcode settings get <key>
         \\       mcode settings set <key> <value>
         \\       mcode settings unset <key>
+        \\       mcode settings trust [list|add|remove]   (add/remove the current folder)
         \\       mcode settings role [list]
         \\       mcode settings role set <name> [<model>] [--provider ID]
         \\                               [--mode MODE] [--thinking LEVEL] [--description TEXT]
