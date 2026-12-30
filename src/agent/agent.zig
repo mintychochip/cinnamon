@@ -139,7 +139,7 @@ pub const Agent = struct {
     };
 
     /// What a subagent was launched as; the name is empty without a role.
-    pub const Role = struct { name: []const u8 = "", prompt: []const u8 = "", model: []const u8 = "" };
+    pub const Role = struct { name: []const u8 = "", prompt: []const u8 = "", model: []const u8 = "", shown: []const u8 = "" };
 
     const suffix = "]}";
 
@@ -482,13 +482,7 @@ pub const Agent = struct {
         var child_ok = false;
         if (child) {
             a.out.emit(.{ .agent_start = .{ .depth = a.depth, .label = prompt } }) catch {};
-            var buf: [96]u8 = undefined;
-            const system = std.fmt.bufPrint(&buf, "mcode built-in{s}{s}, {d:.1} KB", .{
-                if (a.role.prompt.len > 0) " + role prompt" else "",
-                if (a.project_len > 0) " + AGENTS.md" else "",
-                @as(f64, @floatFromInt(a.system_len)) / 1024,
-            }) catch unreachable;
-            a.out.agentAbout(a.role.name, a.role.model, system, a.role.prompt);
+            a.out.agentAbout(a.role.name, a.config.id, a.role.shown, a.role.model);
         }
         defer if (child) a.out.emit(.{ .agent_end = .{
             .depth = a.depth,

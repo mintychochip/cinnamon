@@ -546,6 +546,9 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     pictures.loader = files.source();
     defer pictures.deinit();
     agent.out.pictures = &pictures;
+    var icons: logos.Icons = .{ .gpa = gpa };
+    defer icons.deinit();
+    if (logos.graphics(connection.auth.env)) agent.out.icons = &icons;
     agent.out.images_dir = agent.images_dir;
     // Expanded prompts live here too, since `.` may resend one much later.
     var plugin_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -576,6 +579,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer {
         agent.out.composer = null;
         agent.out.pictures = null;
+        agent.out.icons = null;
         agent.out.window = null;
         agent.out.context = null;
         connection.dropWindowJob(gpa, agent);

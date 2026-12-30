@@ -470,10 +470,14 @@ pub fn main(init: std.process.Init) !u8 {
         .drivers = try script.driversPrompt(arena, harness, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), decide.resolve(&saved) != null, inbox != null),
         .inbox = if (inbox) |*box| box else null,
         .role = .{
-            // Without a role, a model named for this run tells the rows apart.
-            .name = options.role orelse options.agent_model orelse "",
+            .name = options.role orelse "",
             .prompt = role_prompt,
             .model = if (!options.agent) "" else if (role_note.len == 0) try session.label(arena, &config) else try std.fmt.allocPrint(arena, "{s} ({s})", .{ try session.label(arena, &config), role_note }),
+            // The row says when a role had to settle for its parent's model.
+            .shown = if (!options.agent) "" else try std.mem.concat(arena, u8, &.{
+                try @import("ui/model_name.zig").display(arena, config.model),
+                if (std.mem.startsWith(u8, role_note, "parent's model")) " (parent's model)" else "",
+            }),
         },
         .muse_sessions = try @import("provider/muse_diff.zig").sessionsDir(arena, init.environ_map),
         .images_dir = Trace.statePath(arena, init.environ_map, "images") catch |e| switch (e) {

@@ -261,6 +261,41 @@ pub const Icon = struct {
     }
 };
 
+/// Logos for transcript rows, one image per provider and kept for the
+/// session, because rows already in scrollback go on naming them.
+pub const Icons = struct {
+    gpa: std.mem.Allocator,
+    known: std.ArrayList(*Icon) = .empty,
+
+    pub fn deinit(all: *Icons) void {
+        for (all.known.items) |icon| {
+            icon.deinit();
+            all.gpa.destroy(icon);
+        }
+        all.known.deinit(all.gpa);
+    }
+
+    /// Null for a provider without a logo. The icon never moves.
+    pub fn get(all: *Icons, provider: []const u8) !?*const Icon {
+        const source = sources.get(provider) orelse return null;
+        for (all.known.items) |icon| if (icon.shown.?.ptr == source.ptr) return icon;
+        try all.known.ensureUnusedCapacity(all.gpa, 1);
+        const icon = try all.gpa.create(Icon);
+        icon.* = .init(all.gpa);
+        errdefer {
+            icon.deinit();
+            all.gpa.destroy(icon);
+        }
+        if (try icon.show(provider) == null) {
+            icon.deinit();
+            all.gpa.destroy(icon);
+            return null;
+        }
+        all.known.appendAssumeCapacity(icon);
+        return icon;
+    }
+};
+
 test "every provider has a logo that renders" {
     for (sources.keys()) |id| try std.testing.expect(auth.find(id) != null);
     var image = tui.Svg.init(std.testing.allocator);

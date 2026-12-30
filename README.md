@@ -493,16 +493,17 @@ know counts as medium-sized.
 A ranking is kept for a day when Laya judged it and an hour when the word
 list did, or until the role or your providers change. Every launch then takes
 the best one whose plan is under 80% used. Only Claude and ChatGPT
-subscriptions report that; other providers always count as having room. A
-finished subagent's row says `auto by laya` or `auto`. If no listed model
-suits, it runs on its parent's model and says so.
+subscriptions report that; other providers always count as having room.
+`mcode watch` shows how it was picked. If no listed model suits, the subagent
+runs on its parent's model, and its row says so.
 `--provider` limits the choice to that provider.
 
 `--prompt` adds your own instructions, up to 16 KB, to the system prompt of
 subagents in that role; for a longer one, pass `--prompt "$(cat review.md)"`.
-Setting a role again replaces all of it, prompt included. When a subagent
-finishes, its row shows the role, model, what its system prompt was made of,
-and the start of the role prompt.
+Setting a role again replaces all of it, prompt included. A subagent
+shows as `Subagent (Review)`, the role in its own colour, then the provider's
+logo where the terminal can draw one, and the model. The start of its task is
+on the line below.
 
 The system prompt lists your roles with their descriptions, and the model
 picks one with `m.agent --role review`. Without `--role` a subagent keeps

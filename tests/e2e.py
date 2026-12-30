@@ -1861,8 +1861,8 @@ check("reads and edits show inline, a subagent's edits included",
                               b"2 - old line", b"2 + new line", "● Write made.txt  1 line".encode(),
                               b"1 + hello", b"Edit inline.txt  +1 -1  subagent", b"1 + 1st"))
       and seen.count(b"Read inline.txt") == 1, seen)
-check("a finished subagent shows its model and what its system prompt holds",
-      b"mock-1" in seen and b"system prompt  mcode built-in" in seen and b"role prompt" not in seen, seen)
+check("a finished subagent shows its model, then its task below",
+      re.search("✓ Subagent  Mock 1 · .*\\s+child edit\\s".encode(), seen) and b"system prompt" not in seen, seen)
 check("inline rendering leaves results and the script's own fd 3 alone",
       mock.requests[1][0]["messages"][-1]["content"]
       == "first\nold line\nlast\nedited inline.txt at line 2\nwrote 6 bytes to made.txt\nedited inline.txt at line 3\n"

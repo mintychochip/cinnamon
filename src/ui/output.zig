@@ -1,4 +1,5 @@
 const std = @import("std");
+const logos = @import("logos.zig");
 const writeCompact = @import("../core/usage.zig").writeCompact;
 const json = @import("../core/json.zig");
 const linux = std.os.linux;
@@ -69,6 +70,8 @@ pub const Output = struct {
     /// Pictures the transcript can show. Interactive sets it; every
     /// other mode keeps image Markdown exactly as it arrived.
     pictures: ?*tui.Pictures = null,
+    /// Provider logos for subagent rows, where the terminal draws them.
+    icons: ?*logos.Icons = null,
     /// Where clipboard pastes live, so a prompt can show its own.
     images_dir: ?[]const u8 = null,
 
@@ -291,14 +294,14 @@ pub const Output = struct {
         watch.send("context", tokens);
     }
 
-    /// What a subagent runs as, for the detail under its row: role, model,
-    /// what its system prompt is made of, and the start of the role prompt.
-    pub fn agentAbout(o: *Output, role: []const u8, model: []const u8, system: []const u8, prompt: []const u8) void {
+    /// What a subagent runs as, for its row: role, provider and the model's
+    /// readable name. The watch page gets the full label.
+    pub fn agentAbout(o: *Output, role: []const u8, provider: []const u8, model: []const u8, full: []const u8) void {
         if (o.mode != .agent) return;
-        watch.send("model", watch.clip(model, 200));
+        watch.send("model", watch.clip(full, 200));
         var buf: [1024]u8 = undefined;
         var w = Writer.fixed(&buf);
-        for ([_][]const u8{ role, model, system, prompt }, [_]usize{ 32, 160, 120, 600 }, 0..) |text, max, i| {
+        for ([_][]const u8{ role, provider, model }, [_]usize{ 32, 64, 80 }, 0..) |text, max, i| {
             if (i > 0) w.writeByte('\t') catch return;
             // Fields are tab-separated on one line, so whitespace folds.
             var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
@@ -361,13 +364,19 @@ pub const Output = struct {
             try o.renderActivities();
             try o.showLive();
         } else if (std.mem.eql(u8, "about", kind)) {
-            const about = fields.rest();
-            const role = about[0 .. std.mem.findScalar(u8, about, '\t') orelse return];
-            try o.setBuffer(&entry.about, about);
+            const role = fields.next() orelse return;
+            const provider = fields.next() orelse return;
+            try o.setBuffer(&entry.model, fields.rest());
+            if (o.icons) |icons| if (icons.get(provider) catch return error.WriteFailed) |icon| {
+                entry.logo = icon;
+                try o.out.writeAll(icon.setup.items);
+            };
             if (role.len > 0) {
-                try o.setBuffer(&entry.name, "subagent ");
+                try o.setBuffer(&entry.name, "Subagent (");
+                const start = entry.name.items.len;
                 entry.name.appendSlice(o.allocator, role) catch return error.WriteFailed;
-                entry.name.shrinkRetainingCapacity(titleCase(entry.name.items).len);
+                entry.name.shrinkRetainingCapacity(start + titleCase(entry.name.items[start..]).len);
+                entry.name.append(o.allocator, ')') catch return error.WriteFailed;
             }
             try o.prepare();
             try o.renderActivities();
@@ -1296,7 +1305,8 @@ pub const Output = struct {
         entry.started = o.tty.now;
         entry.context = 0;
         entry.step.clearRetainingCapacity();
-        entry.about.clearRetainingCapacity();
+        entry.model.clearRetainingCapacity();
+        entry.logo = null;
         // Event slices die with the call that produced them, and a tool
         // outlives that call, so its row owns copies in reused buffers.
         // The name becomes its label here, once, rather than on every redraw.
@@ -1337,12 +1347,16 @@ pub const Output = struct {
         const window = for (o.tty.activities.items[0..o.tty.active]) |*entry| {
             if (entry.context > 0) break if (o.window) |source| source.get(source.ctx) else null;
         } else null;
-        const view = try o.beginFrame(cols, top + o.tty.active);
-        for (o.tty.activities.items[0..o.tty.active], 0..) |*entry, row| {
-            const end = try o.drawMetrics(view, top + row, entry, window);
-            try drawActivity(view, end, top + row, entry, o.tty.frame(), .{ .fg = .{ .indexed = 215 } }, "", o.tty.started != null);
+        var rows = top;
+        for (o.tty.activities.items[0..o.tty.active]) |*entry| rows += activityRows(entry);
+        const view = try o.beginFrame(cols, rows);
+        var row = top;
+        for (o.tty.activities.items[0..o.tty.active]) |*entry| {
+            const end = try o.drawMetrics(view, row, entry, window);
+            try drawActivity(view, end, row, entry, o.tty.frame(), .{ .fg = .{ .indexed = 215 } }, "", o.tty.started != null);
+            row += activityRows(entry);
         }
-        try o.setLive(top + o.tty.active, .activity);
+        try o.setLive(rows, .activity);
     }
 
     /// Commit one finished row, spending any blank the group was owed.
@@ -1367,20 +1381,17 @@ pub const Output = struct {
         const detail_x = x + 2 + name_width + 2;
         const suffix_width = tui.textWidth(suffix);
         const room = if (cols > detail_x) cols - detail_x else 0;
-        var about_buf: [about_rows]AboutLine = undefined;
-        const about = aboutLines(entry, cols -| (x + 2), &about_buf);
-        const fits_one = detail.len == 0 or room == 0 or
+        // A subagent's task is a whole prompt, so only its start shows.
+        const fits_one = entry.kind == .agent or detail.len == 0 or room == 0 or
             (std.mem.findScalar(u8, detail, '\n') == null and
                 tui.textWidth(detail) + (if (suffix.len > 0) suffix_width else 0) <= room);
         if (fits_one or room < 12) {
-            const view = try o.beginFrame(cols, top + 1 + about.len);
-            try drawAbout(view, x + 2, top + 1, about);
+            const view = try o.beginFrame(cols, top + activityRows(entry));
             return drawActivity(view, cols, top, entry, icon, style, suffix, false);
         }
         var lines: [16][]const u8 = undefined;
         const count = wrapActivityDetail(detail, room, suffix_width, &lines);
-        const view = try o.beginFrame(cols, top + count + about.len);
-        try drawAbout(view, x + 2, top + count, about);
+        const view = try o.beginFrame(cols, top + count);
         _ = view.text(x, top, icon, style) catch return error.WriteFailed;
         _ = tui.drawPreview(view.sub(x + 2, top, @min(nameRoom(entry, cols), cols -| (x + 2)), 1), raw, dim_style) catch return error.WriteFailed;
         for (lines[0..count], 0..) |line, i| {
@@ -1990,6 +2001,15 @@ pub const Output = struct {
             o.canvasOf().write(&page.writer) catch return error.WriteFailed;
             try page.writer.writeByte('\n');
         }
+        // Subagent rows share a logo per provider, so each goes out once.
+        if (o.icons) |icons| for (icons.known.items) |icon| {
+            const used = for (items[first..]) |entry| {
+                if (entry.item == .activity and entry.item.activity.entry.logo == icon) break true;
+            } else for (o.tty.activities.items[0..o.tty.active]) |*entry| {
+                if (entry.logo == icon) break true;
+            } else false;
+            if (used) o.tty.page_setups.appendSlice(o.allocator, icon.setup.items) catch return error.WriteFailed;
+        };
         const shown = @min(rows, budget);
         if (shown == 0) return .{ .bytes = "", .rows = 0, .full = rows > budget or first > 0 };
         const tail = tailRows(page.written(), rows, shown);
@@ -2116,11 +2136,11 @@ const Journal = struct {
             .activity => |*v| {
                 const name = try a.dupe(u8, v.entry.name.items);
                 const detail = try a.dupe(u8, v.entry.detail.items);
-                const about = try a.dupe(u8, v.entry.about.items);
-                v.entry = .{ .kind = v.entry.kind, .indent = v.entry.indent, .depth = v.entry.depth };
+                const model = try a.dupe(u8, v.entry.model.items);
+                v.entry = .{ .kind = v.entry.kind, .indent = v.entry.indent, .depth = v.entry.depth, .logo = v.entry.logo };
                 v.entry.name = .fromOwnedSlice(name);
                 v.entry.detail = .fromOwnedSlice(detail);
-                v.entry.about = .fromOwnedSlice(about);
+                v.entry.model = .fromOwnedSlice(model);
                 v.suffix = try a.dupe(u8, v.suffix);
             },
             .change => |*c| {
@@ -2243,8 +2263,9 @@ const Activity = struct {
     /// machine name, so comparisons here use the label's spelling.
     name: std.ArrayList(u8) = .empty,
     detail: std.ArrayList(u8) = .empty,
-    /// A subagent's role, model, system prompt and role prompt, tab-separated.
-    about: std.ArrayList(u8) = .empty,
+    /// What a subagent runs on, once it has said.
+    model: std.ArrayList(u8) = .empty,
+    logo: ?*const logos.Icon = null,
 };
 
 /// A machine name as the label a person reads: `bash` becomes `Bash`.
@@ -2295,33 +2316,36 @@ fn nameRoom(entry: *const Activity, cols: usize) usize {
     return if (entry.kind == .agent) @max(16, @min(41, cols / 3)) else 16;
 }
 
-const AboutLine = struct { label: []const u8, text: []const u8 };
-const about_label = 13;
-const about_rows = 9;
-
-/// The rows under a finished subagent, at most three for each field.
-fn aboutLines(entry: *const Activity, cols: usize, out: *[about_rows]AboutLine) []const AboutLine {
-    if (entry.about.items.len == 0 or cols < about_label + 12) return &.{};
-    var fields = std.mem.splitScalar(u8, entry.about.items, '\t');
-    _ = fields.first();
-    var count: usize = 0;
-    for ([_][]const u8{ "model", "system prompt", "role prompt" }) |label| {
-        const text = fields.next() orelse break;
-        var lines: [3][]const u8 = undefined;
-        for (lines[0..wrapActivityDetail(text, cols - about_label - 2, 0, &lines)], 0..) |line, i| {
-            out[count] = .{ .label = if (i == 0) label else "", .text = line };
-            count += 1;
-        }
-    }
-    return out[0..count];
+/// A role's own colour, so agents doing different work tell apart at a
+/// glance. Roles nobody planned for still keep one colour each.
+fn roleStyle(role: []const u8) tui.Style {
+    const known = [_]struct { []const u8, tui.Color }{
+        .{ "task", .blue },
+        .{ "scout", .cyan },
+        .{ "review", .yellow },
+        .{ "designer", .magenta },
+    };
+    for (known) |k| if (std.ascii.eqlIgnoreCase(role, k[0])) return .{ .fg = k[1], .bold = true };
+    const others = [_]tui.Color{ .{ .indexed = 215 }, .{ .indexed = 212 }, .{ .indexed = 75 }, .{ .indexed = 141 }, .green };
+    var sum: usize = 0;
+    for (role) |c| sum = sum *% 31 +% std.ascii.toLower(c);
+    return .{ .fg = others[sum % others.len], .bold = true };
 }
 
-fn drawAbout(view: tui.View, x: usize, top: usize, lines: []const AboutLine) Writer.Error!void {
-    for (lines, top..) |line, y| {
-        _ = view.text(x, y, line.label, dim_style) catch return error.WriteFailed;
-        const at = x + about_label + 2;
-        _ = tui.drawPreview(view.sub(at, y, view.cols -| at, 1), line.text, .{}) catch return error.WriteFailed;
-    }
+/// A subagent's task sits on a line of its own.
+fn activityRows(entry: *const Activity) usize {
+    return if (entry.kind == .agent and std.mem.trim(u8, entry.detail.items, " \t\r\n").len > 0) 2 else 1;
+}
+
+/// The model a subagent runs on, behind its provider's logo. Returns the
+/// cells used, or none where it doesn't fit whole.
+fn drawModel(view: tui.View, entry: *const Activity) !usize {
+    const model = entry.model.items;
+    const logo: usize = if (entry.logo != null) 3 else 0;
+    const width = logo + tui.textWidth(model);
+    if (model.len == 0 or view.cols < 2 + width) return 0;
+    if (entry.logo) |icon| _ = try tui.drawSpans(view.sub(2, 0, 2, 1), &icon.spans, .{ .wrap = .none });
+    return 2 + logo + try view.text(2 + logo, 0, model, .{});
 }
 
 /// Share of the model's context window, or plain tokens when the
@@ -2478,7 +2502,7 @@ const Tty = struct {
             entry.name.deinit(allocator);
             entry.detail.deinit(allocator);
             entry.step.deinit(allocator);
-            entry.about.deinit(allocator);
+            entry.model.deinit(allocator);
         }
         t.activities.deinit(allocator);
     }
@@ -2627,12 +2651,26 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
     const name = if (running and std.mem.eql(u8, raw, "Execute")) "Running" else raw;
     // The command is the news and the tool name is furniture, so the
     // emphasis follows the detail.
-    cursor += tui.drawPreview(view.sub(cursor, row, @min(nameRoom(entry, cols), cols - cursor), 1), name, dim_style) catch return error.WriteFailed;
+    const name_room = @min(nameRoom(entry, cols), cols - cursor);
+    const role_at = if (entry.kind == .agent) std.mem.findScalar(u8, name, '(') orelse name.len else name.len;
+    cursor += tui.drawPreview(view.sub(cursor, row, name_room, 1), name[0..role_at], dim_style) catch return error.WriteFailed;
+    if (role_at < name.len and name_room > role_at)
+        cursor += tui.drawPreview(view.sub(cursor, row, name_room - role_at, 1), name[role_at..], roleStyle(std.mem.trim(u8, name[role_at..], "()"))) catch return error.WriteFailed;
     const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
+    if (entry.kind == .agent) {
+        const room = (cols - cursor) -| tui.textWidth(suffix);
+        cursor += drawModel(view.sub(cursor, row, room, 1), entry) catch return error.WriteFailed;
+        if (running and entry.step.items.len > 0 and cols > cursor + 6) {
+            cursor += view.text(cursor, row, " · ", dim_style) catch return error.WriteFailed;
+            _ = tui.drawPreview(view.sub(cursor, row, cols - cursor, 1), entry.step.items, dim_style) catch return error.WriteFailed;
+        } else _ = view.text(cursor, row, suffix, dim_style) catch return error.WriteFailed;
+        _ = drawDetail(view.sub(x + 2, row + 1, view.cols, 1), entry, detail, detail) catch return error.WriteFailed;
+        return;
+    }
     if (detail.len > 0 and cols > cursor + 2) {
         cursor += 2;
-        const room = cols - cursor;
         const suffix_width = tui.textWidth(suffix);
+        const room = cols - cursor;
         if (running and entry.step.items.len > 0 and room >= 24) {
             const width = @min(tui.textWidth(detail), room / 2);
             _ = drawDetail(view.sub(cursor, row, width, 1), entry, detail, detail) catch return error.WriteFailed;
@@ -3491,8 +3529,8 @@ test "the terminal keeps the conversation and failure tails, not machinery" {
     try expectPlain(rendered, "  ⠋ thinking…");
     try expectPlain(rendered, "● Looking.\n");
     try expectPlain(rendered, "  ⠋ Execute  ls src …");
-    try expectPlain(rendered, "    ⠋ Subagent  inspect parser");
-    try expectPlain(rendered, "    ✓ Subagent  inspect parser · 1.2s\n");
+    try expectPlain(rendered, "    ⠋ Subagent\n      inspect parser");
+    try expectPlain(rendered, "    ✓ Subagent · 1.2s\n      inspect parser\n");
     try expectPlain(rendered, "  ✓ Execute  ls src …\n");
     // The reply first appears live, then commits in the same place.
     try expectPlain(rendered, "  ✗ Execute  zig build\n    │ … src/a.zig:1: error: nope\n    │ const x = y;\n    │ [exited with code 3]\n\n● Fixed.");
@@ -4157,16 +4195,17 @@ test "the composer holds the bottom through streaming, tools, menu and modal" {
     try expectPlain(liveFrame(&ed), "Subagent");
     try expectPlain(liveFrame(&ed), "inspect parser");
 
-    // A menu opening and closing doesn't move the bottom row.
+    // A menu opening and closing doesn't move the bottom row. This one
+    // takes a row from the transcript, and the region keeps it after.
     try ed.text.appendSlice(testing.allocator, "/");
     ed.cursor = 1;
     try o.emit(.{ .reasoning = "x" });
-    try testing.expectEqual(@as(usize, 9), ed.region().height);
+    try testing.expectEqual(@as(usize, 10), ed.region().height);
     try expectPlain(liveFrame(&ed), "/help");
     ed.text.clearRetainingCapacity();
     ed.cursor = 0;
     try o.emit(.{ .reasoning = "x" });
-    try testing.expectEqual(@as(usize, 9), ed.region().height);
+    try testing.expectEqual(@as(usize, 10), ed.region().height);
 
     // The modal outgrows the span and scrolls transcript away, its
     // status on a fallback row; closing it restores the padding against
@@ -4366,28 +4405,52 @@ test "the transcript paints no backgrounds, and prompts keep a rail" {
     }
 }
 
-test "a finished subagent shows its role, model and prompts" {
+test "a subagent shows its role, logo and model, with its task below" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var plain: [16384]u8 = undefined;
+    var icons: logos.Icons = .{ .gpa = testing.allocator };
+    defer icons.deinit();
     var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator };
     defer o.deinit();
-    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    o.tty.screen_override = .{ .cols = 81, .rows = 24 };
+    const task = "Add path completion to the composer, " ++ @as([300]u8, @splat('w'));
     try o.emit(.{ .tool_start = .{ .id = "a", .name = "execute", .arguments = "", .display = "delegate" } });
-    try Output.childProgress(&o, "about\t101\treview\tm\ts\tp");
-    try Output.childProgress(&o, "start\t101\t1\tcheck the diff");
-    try Output.childProgress(&o, "about\t101\treview\tbig-1\tmcode built-in, 9.0 KB\tBe strict.\x1b[2J " ++ @as([400]u8, @splat('w')));
+    try Output.childProgress(&o, "about\t101\ttask\tchatgpt\tm");
+    try Output.childProgress(&o, "start\t101\t1\t" ++ task);
+    try Output.childProgress(&o, "about\t101\ttask\tchatgpt\tGPT-6 Luna\x1b[2J");
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b[2J") == null);
+    try expectPlain(plainText(out.written(), &plain), "Subagent (Task)  GPT-6 Luna[2J");
     out.clearRetainingCapacity();
     try Output.childProgress(&o, "end\t101\t1\t1200");
-    try testing.expect(std.mem.find(u8, out.written(), "\x1b[2J") == null);
     const seen = plainText(out.written(), &plain);
-    for ([_][]const u8{ "✓ Subagent Review  check the diff · 1.2s", "model          big-1", "system prompt  mcode built-in, 9.0 KB", "role prompt    Be strict." }) |wanted|
-        try expectPlain(seen, wanted);
-    for ([_]usize{ 1, 8, 20, 40 }) |cols| for (o.tty.journal.entries.items) |*entry| switch (entry.item) {
-        .activity => |*a| try o.drawCommitted(cols, &a.entry, a.ok, a.suffix, a.top),
-        else => {},
-    };
+    try expectPlain(seen, "✓ Subagent (Task)  GPT-6 Luna[2J · 1.2s\n      Add path completion");
+    try expectPlain(seen, "w…\n");
+
+    // With a logo the image goes out once, and the row holds its cells.
+    o.icons = &icons;
+    try Output.childProgress(&o, "start\t102\t1\tcheck the diff");
+    out.clearRetainingCapacity();
+    try Output.childProgress(&o, "about\t102\t\tchatgpt\tGPT-6 Luna");
+    const icon = (try icons.get("chatgpt")).?;
+    try testing.expectEqual(1, std.mem.count(u8, out.written(), icon.setup.items));
+    const entry = o.findActivity(.agent, "102").?;
+    try testing.expect(entry.logo == icon);
+    for ([_]usize{ 1, 8, 20, 40, 81, 200 }) |cols| {
+        try o.drawCommitted(cols, entry, true, " · 1.2s", 0);
+        try testing.expectEqual(2, o.canvasOf().rows);
+        out.clearRetainingCapacity();
+        try o.canvasOf().write(&out.writer);
+        try testing.expectEqual(cols >= 40, std.mem.find(u8, out.written(), icon.spans[0].text) != null);
+    }
+    // An unknown provider still names its model, and other roles their name.
+    try Output.childProgress(&o, "start\t103\t1\tcheck");
+    try Output.childProgress(&o, "about\t103\treview\tcustom\tlocal-1");
+    try expectPlain(plainText(out.written(), &plain), "Subagent (Review)  local-1");
+    try testing.expect(!std.meta.eql(roleStyle("Review"), roleStyle("Task")));
+    try testing.expect(std.meta.eql(roleStyle("my-role"), roleStyle("My-Role")));
+    try testing.expect(o.findActivity(.agent, "103").?.logo == null);
 }
 
 test "file changes settle inline, bounded, and redraw at another width" {
