@@ -48,6 +48,7 @@ pub const highlight = @import("tui/highlight.zig");
 pub const languages = @import("tui/languages.zig");
 pub const mermaid = @import("tui/mermaid.zig");
 pub const plot = @import("tui/plot.zig");
+pub const table = @import("tui/table.zig");
 pub const svg = @import("tui/svg.zig");
 pub const picture = @import("tui/picture.zig");
 
@@ -86,6 +87,7 @@ pub const measureSpans = widgets.measureSpans;
 pub const Markdown = markdown.Markdown;
 pub const Mermaid = mermaid.Chart;
 pub const BarChart = plot.BarChart;
+pub const Grid = table.Grid;
 pub const Svg = svg.Svg;
 pub const Picture = picture.Picture;
 pub const Pictures = picture.Pictures;

@@ -7,6 +7,7 @@ const highlight = @import("highlight.zig");
 const Svg = @import("svg.zig").Svg;
 const mermaid = @import("mermaid.zig");
 const plot = @import("plot.zig");
+const table = @import("table.zig");
 const picture = @import("picture.zig");
 const dim_style: canvas.Style = .{ .dim = true };
 
@@ -22,7 +23,13 @@ pub const Markdown = struct {
     after_heading: bool = false,
     fence: ?Fence = null,
     code_prev: bool = false,
-    table_prev: bool = false,
+    /// A table still taking rows, held in `source` until a line ends it.
+    held: ?Held = null,
+    grid: table.Grid = .{},
+    /// Cell text with its escaped pipes undone, which the grid's spans borrow.
+    cell_text: std.ArrayList(u8) = .empty,
+    /// Whether `<br>` breaks the line, as it does in a table cell.
+    breaks: bool = false,
     list_cont: ?usize = null,
     source: std.ArrayList(u8) = .empty,
     image: Svg,
@@ -47,6 +54,8 @@ pub const Markdown = struct {
         o.source.deinit(o.allocator);
         o.image.deinit();
         o.chart.deinit();
+        o.grid.deinit(o.allocator);
+        o.cell_text.deinit(o.allocator);
     }
 
     pub fn reset(o: *Markdown) void {
@@ -55,7 +64,7 @@ pub const Markdown = struct {
         o.after_heading = false;
         o.fence = null;
         o.code_prev = false;
-        o.table_prev = false;
+        o.held = null;
         o.list_cont = null;
         o.source.clearRetainingCapacity();
     }
@@ -77,21 +86,63 @@ pub const Markdown = struct {
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (y < limit) {
             const raw = lines.next();
+            if (raw) |s| if (try o.before(cols, s, false)) |b| {
+                y = try place(b, cols, target, y, limit);
+                if (y >= limit) break;
+            };
             const block = if (raw) |s| try o.push(cols, s, false) else try o.finish(cols);
-            if (block) |b| {
-                y += @intFromBool(b.blank_before);
-                if (target) |v| try b.draw(v.sub(0, y, cols, b.rows));
-                y += @min(b.rows, limit - y);
-            }
+            if (block) |b| y = try place(b, cols, target, y, limit);
             if (raw == null) break;
         }
         return y;
     }
 
+    fn place(b: Block, cols: usize, target: ?canvas.View, top: usize, limit: usize) !usize {
+        const y = top + @intFromBool(b.blank_before);
+        if (target) |v| try b.draw(v.sub(0, y, cols, b.rows));
+        return y + @min(b.rows, limit -| y);
+    }
+
+    /// The finished table when this line isn't one of its rows. Ask before
+    /// every `push`, and draw the answer first: the line may be a block too.
+    pub fn before(o: *Markdown, cols: usize, raw: []const u8, provisional: bool) !?Block {
+        const held = o.held orelse return null;
+        if (cols == 0) return null;
+        const fits = o.source.items.len + raw.len < table.max_bytes;
+        if (fits and held.continues(raw, provisional)) return null;
+        return o.finishTable(cols);
+    }
+
+    fn finishTable(o: *Markdown, cols: usize) !?Block {
+        const held = o.held.?;
+        o.held = null;
+        var block = try o.tableBlock(cols, o.source.items, held.x, held.bars) orelse return null;
+        block.blank_before = o.blank_pending;
+        o.blank_pending = false;
+        o.first = false;
+        o.after_heading = false;
+        return block;
+    }
+
     /// One source line, without LF. A provisional line previews formatting
-    /// but never advances state. Only diagram fences wait for their last line.
+    /// but never advances state. Diagram fences wait for their last line,
+    /// and so do tables, though a provisional line previews all of one;
+    /// an empty line previews the rows so far.
     pub fn push(o: *Markdown, cols: usize, raw: []const u8, provisional: bool) !?Block {
         if (cols == 0) return null;
+        if (o.held) |held| {
+            const kept = o.source.items.len;
+            const row = std.mem.trim(u8, raw, " \t\r");
+            if (row.len > 0) {
+                try o.source.appendSlice(o.allocator, row);
+                try o.source.append(o.allocator, '\n');
+            }
+            if (!provisional) return null;
+            defer o.source.items.len = kept;
+            var block = try o.tableBlock(cols, o.source.items, held.x, held.bars) orelse return null;
+            block.blank_before = o.blank_pending;
+            return block;
+        }
         var parsed = try o.parseLine(cols, raw, provisional);
         if (parsed.plan) |*p| {
             p.spans = o.spans.items;
@@ -106,14 +157,16 @@ pub const Markdown = struct {
             if (parsed.plan != null) o.after_heading = parsed.heading;
             o.fence = parsed.fence;
             o.code_prev = parsed.code_prev;
-            o.table_prev = parsed.table_prev;
+            o.held = parsed.held;
             o.list_cont = parsed.list_cont;
         }
         return parsed.plan;
     }
 
-    /// Flush an unfinished diagram as literal source at end of input.
+    /// Flush a table, or an unfinished diagram as literal source, at the
+    /// end of input.
     pub fn finish(o: *Markdown, cols: usize) !?Block {
+        if (o.held != null and cols > 0) return o.finishTable(cols);
         if (o.fence == null or o.fence.?.diagram == null or cols == 0) return null;
         const kind = o.fence.?.diagram.?;
         o.fence = null;
@@ -168,6 +221,84 @@ pub const Markdown = struct {
         var block = o.finishPlan(cols, code_plan) orelse return null;
         block.spans = o.spans.items;
         return block;
+    }
+
+    /// A table laid out from its source at this width. Rows without a
+    /// separator under the first, or a pane too narrow, show the source.
+    pub fn tableBlock(o: *Markdown, cols: usize, source: []const u8, x: usize, bars: [2]?Bar) !?Block {
+        if (cols == 0) return null;
+        var block: Block = .{ .x = @min(x, cols - 1), .bars = bars, .wrap = .cells };
+        if (try o.fillGrid(source)) if (o.grid.layout(o.spans.items, cols - block.x)) |rows| {
+            block.rows = rows;
+            block.table = &o.grid;
+            return block;
+        };
+        o.spans.clearRetainingCapacity();
+        try o.addSpan(std.mem.trimEnd(u8, source, "\n"), .{});
+        block = o.finishPlan(cols, block) orelse return null;
+        block.spans = o.spans.items;
+        return block;
+    }
+
+    /// Parse every cell's inline Markdown into the grid.
+    fn fillGrid(o: *Markdown, source: []const u8) !bool {
+        var lines = std.mem.tokenizeScalar(u8, source, '\n');
+        const header = lines.next() orelse return false;
+        const separator = lines.next() orelse return false;
+        if (tableSeparator(header) or !tableSeparator(separator)) return false;
+        var count: usize = 0;
+        var cells = table.Cells.init(header, table.max_columns + 1);
+        while (cells.next() != null) count += 1;
+        if (count > table.max_columns) return false;
+
+        o.spans.clearRetainingCapacity();
+        o.scratch.clearRetainingCapacity();
+        o.cell_text.clearRetainingCapacity();
+        // Spans borrow both buffers, so neither may move while filling.
+        o.parse_len = source.len;
+        try o.cell_text.ensureTotalCapacity(o.allocator, source.len);
+        o.breaks = true;
+        defer o.breaks = false;
+        o.grid.reset(count);
+        var numeric: [table.max_columns]?bool = @splat(null);
+        try o.addRow(header, true);
+        while (lines.next()) |line| {
+            try o.addRow(line, false);
+            cells = .init(line, count);
+            for (numeric[0..count]) |*all| {
+                const cell = cells.next() orelse break;
+                if (!table.isBlank(cell)) all.* = (all.* orelse true) and table.isNumber(cell);
+            }
+        }
+        cells = .init(separator, count);
+        for (o.grid.columns[0..count], numeric[0..count]) |*column, all| {
+            const asked = table.alignmentOf(cells.next() orelse "");
+            column.alignment = asked orelse if (all orelse false) .end else .start;
+        }
+        return true;
+    }
+
+    fn addRow(o: *Markdown, line: []const u8, header: bool) !void {
+        var cells = table.Cells.init(line, o.grid.count);
+        for (0..o.grid.count) |_| {
+            const start = o.spans.items.len;
+            var cell = cells.next() orelse "";
+            var style: InlineStyle = .{ .style = .{ .bold = header } };
+            if (!header) if (table.badge(cell)) |badge| {
+                try o.addSpan(badge.text, badge.style);
+                cell = badge.rest;
+                style = .{};
+            };
+            // `\|` is the table's own escape, undone before inline parsing
+            // so that it also works in code.
+            const from = o.cell_text.items.len;
+            for (cell, 0..) |c, i| {
+                if (c == '\\' and i + 1 < cell.len and cell[i + 1] == '|') continue;
+                o.cell_text.appendAssumeCapacity(c);
+            }
+            try o.parseInline(o.cell_text.items[from..], style, false, 0);
+            try o.grid.add(o.allocator, start, o.spans.items.len);
+        }
     }
 
     /// The picture a Markdown image names, or null where there isn't
@@ -309,7 +440,6 @@ pub const Markdown = struct {
             try o.classify(cols, rest, provisional, .{ .base_x = depth * 2, .bars = bars, .quoted = true }, &parsed);
             parsed.list_cont = null;
             parsed.code_prev = false;
-            parsed.table_prev = false;
             parsed.heading = false;
             return parsed;
         }
@@ -442,11 +572,18 @@ pub const Markdown = struct {
             parsed.list_cont = x + hanging;
             return;
         }
-        if (ind.cols <= 3 and isTable(rest, o.table_prev and !ctx.quoted)) {
+        if (ind.cols <= 3 and isTable(rest)) {
             const trimmed = std.mem.trim(u8, rest, " \t");
+            // Quoted rows stay as written; nothing holds a quote open.
+            if (!ctx.quoted and !provisional) {
+                o.source.clearRetainingCapacity();
+                try o.source.appendSlice(o.allocator, trimmed);
+                try o.source.append(o.allocator, '\n');
+                parsed.held = .{ .x = ctx.base_x, .bars = ctx.bars, .piped = trimmed[0] == '|' };
+                return;
+            }
             try o.addSpan(trimmed, if (tableSeparator(trimmed)) dim_style else base);
             parsed.plan = o.finishPlan(cols, .{ .x = ctx.base_x, .bars = ctx.bars, .wrap = .cells });
-            parsed.table_prev = !ctx.quoted;
             return;
         }
         if (!ctx.quoted and ind.cols >= 2) if (o.list_cont) |x| {
@@ -599,7 +736,7 @@ pub const Markdown = struct {
                     const inside = s[i + 1 .. close];
                     if (std.mem.eql(u8, inside, "br") or std.mem.eql(u8, inside, "br/") or std.mem.eql(u8, inside, "br /")) {
                         try o.addTokens(s[plain..i], .prose, st);
-                        try o.addStyled(" ", st);
+                        try o.addStyled(if (o.breaks) "\n" else " ", st);
                         i = close + 1;
                         plain = i;
                     } else if (isAutolink(inside)) {
@@ -689,6 +826,20 @@ pub const Markdown = struct {
 };
 
 const Bar = struct { x: usize, style: canvas.Style };
+/// Where a table being collected will sit, and what its rows look like.
+const Held = struct {
+    x: usize,
+    bars: [2]?Bar,
+    piped: bool,
+
+    fn continues(h: Held, raw: []const u8, provisional: bool) bool {
+        const row = std.mem.trim(u8, raw, " \t\r");
+        if (row.len == 0) return provisional;
+        if (h.piped) return row[0] == '|';
+        if (opensFence(row) != null or parseHeading(row) != null or parseList(row) != null or row[0] == '>') return false;
+        return provisional or std.mem.findScalar(u8, row, '|') != null;
+    }
+};
 const Diagram = enum { svg, mermaid, mmd, chart };
 const Fence = struct { marker: u8, len: usize, indent: usize, diagram: ?Diagram = null, lang: highlight.Lang = .plain, state: highlight.State = .{}, document: bool = false, nested: ?Nested = null };
 /// A code fence inside a Markdown fence.
@@ -733,6 +884,7 @@ pub const Block = struct {
     max_rows: usize = 0,
     chart: ?*const mermaid.Chart = null,
     bar_chart: ?*const plot.BarChart = null,
+    table: ?*const table.Grid = null,
 
     pub fn draw(b: Block, view: canvas.View) !void {
         if (view.cols == 0 or view.rows == 0) return;
@@ -749,7 +901,9 @@ pub const Block = struct {
         for (b.bars) |maybe| if (maybe) |bar| {
             for (0..rows) |r| _ = try view.text(@min(bar.x, view.cols - 1), r, "│", bar.style);
         };
-        if (b.rule) {
+        if (b.table) |grid| {
+            try grid.draw(view.sub(b.x, 0, view.cols, rows));
+        } else if (b.rule) {
             for (@min(b.x, view.cols)..view.cols) |x| _ = try view.text(x, 0, "─", dim_style);
         } else {
             _ = try widgets.drawSpans(view.sub(b.x, 0, view.cols, rows), b.spans, .{ .wrap = b.wrap, .hanging = b.hanging });
@@ -764,7 +918,7 @@ const Parsed = struct {
     blank: bool = false,
     fence: ?Fence = null,
     code_prev: bool = false,
-    table_prev: bool = false,
+    held: ?Held = null,
     list_cont: ?usize = null,
     heading: bool = false,
 };
@@ -893,14 +1047,14 @@ fn tableSeparator(s: []const u8) bool {
     return true;
 }
 
-/// Pipes in prose stay prose: a table line opens or closes with one, is
-/// a separator, or continues a table already under way.
-fn isTable(rest: []const u8, prev: bool) bool {
+/// Pipes in prose stay prose: a table opens with a line that starts or
+/// ends with one, or is a separator.
+fn isTable(rest: []const u8) bool {
     const s = std.mem.trim(u8, rest, " \t");
     var pipes: usize = 0;
     for (s) |c| pipes += @intFromBool(c == '|');
     if (pipes == 0) return false;
-    if (prev or tableSeparator(s)) return true;
+    if (tableSeparator(s)) return true;
     return pipes >= 2 and (s[0] == '|' or s[s.len - 1] == '|');
 }
 
@@ -1177,4 +1331,121 @@ test "chart fences draw bars and bad charts stay readable" {
     const bad = try renderedMarkdown(allocator, 60, 12, "```chart\nold: quick\n```");
     defer allocator.free(bad.bytes);
     try std.testing.expect(std.mem.find(u8, bad.bytes, "old: quick") != null);
+}
+
+const parity =
+    \\**Feature parity**
+    \\| Capability | mcode | OVNFS |
+    \\|---|:---:|:---:|
+    \\| Copy-on-write isolation | ✅ | ✅ |
+    \\| Private Git state | Partial | ✅ |
+    \\| Native workspace diff | ❌ | ✅ |
+;
+
+fn plainMarkdown(cols: usize, text: []const u8) ![]u8 {
+    const result = try renderedMarkdown(std.testing.allocator, cols, 60, text);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < result.bytes.len) : (i += 1) {
+        if (result.bytes[i] == 0x1b) {
+            while (result.bytes[i] != 'm') i += 1;
+            continue;
+        }
+        result.bytes[n] = result.bytes[i];
+        n += 1;
+    }
+    return std.testing.allocator.realloc(result.bytes, n);
+}
+
+fn expectMarkdown(cols: usize, text: []const u8, wanted: []const u8) !void {
+    const got = try plainMarkdown(cols, text);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(wanted, std.mem.trimEnd(u8, got, "\n"));
+}
+
+test "tables line up, with status marks one cell wide" {
+    try expectMarkdown(60, parity,
+        \\Feature parity
+        \\Capability                mcode   OVNFS
+        \\━━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━  ━━━━━
+        \\Copy-on-write isolation     ✓       ✓
+        \\Private Git state        Partial    ✓
+        \\Native workspace diff       ✗       ✓
+    );
+    // Numbers align right unasked, `<br>` breaks, and rows get rules
+    // once one of them takes several lines.
+    try expectMarkdown(40, "| k | n |\n|---|---|\n| `a\\|b` | 5 |\n| **x**<br>y | 1,200 |\nafter",
+        \\k        n
+        \\━━━  ━━━━━
+        \\a|b      5
+        \\───  ─────
+        \\x    1,200
+        \\y
+        \\after
+    );
+}
+
+test "narrow tables wrap their widest column, then become cards" {
+    try expectMarkdown(24, "| Name | What it does |\n|---|---|\n| scan | reads every file it can find |",
+        \\Name  What it does
+        \\━━━━  ━━━━━━━━━━━━━━━━━━
+        \\scan  reads every file
+        \\      it can find
+    );
+    try expectMarkdown(22, "| Name | Command | Language | Owner |\n|---|---|---|---|\n| scan | grep | zig | |\n| plot | bars | c | me |",
+        \\scan
+        \\Command   grep
+        \\Language  zig
+        \\──────────────────────
+        \\plot
+        \\Command   bars
+        \\Language  c
+        \\Owner     me
+    );
+}
+
+test "pipes without a separator, in quotes and in code stay as written" {
+    try expectMarkdown(40, "|x| is absolute\n\n> | a | b |\n\n```\n| a | b |\n|---|---|\n```",
+        \\|x| is absolute
+        \\
+        \\│ | a | b |
+        \\
+        \\│ | a | b |
+        \\│ |---|---|
+    );
+}
+
+test "a streamed table previews whole and ends at the first other line" {
+    const t = std.testing;
+    var md = Markdown.init(t.allocator);
+    defer md.deinit();
+    for ([_][]const u8{ "| a | b |", "|---|---|", "| 1 | 2 |" }) |line| {
+        try t.expect(try md.before(30, line, false) == null);
+        try t.expect(try md.push(30, line, false) == null);
+    }
+    try t.expect(try md.before(30, "", true) == null);
+    try t.expectEqual(@as(usize, 3), (try md.push(30, "", true)).?.rows);
+    try t.expectEqual(@as(usize, 4), (try md.push(30, "| 3", true)).?.rows);
+    // The preview left nothing behind.
+    try t.expectEqual(@as(usize, 3), (try md.push(30, "", true)).?.rows);
+    try t.expectEqual(@as(usize, 3), (try md.before(30, "Then", true)).?.rows);
+    try t.expect(md.held == null);
+    try t.expect((try md.push(30, "Then", true)).?.table == null);
+}
+
+test "tables in a Markdown fence keep its bar, and any width measures as drawn" {
+    try expectMarkdown(30, "```md\n| a | b |\n|---|---|\n| x | y |\n```",
+        \\│ md
+        \\│ a  b
+        \\│ ━  ━
+        \\│ x  y
+    );
+    var md = Markdown.init(std.testing.allocator);
+    defer md.deinit();
+    for (1..70) |cols| {
+        const rows = try md.measure(cols, parity);
+        const drawn = try renderedMarkdown(std.testing.allocator, cols, rows, parity);
+        defer std.testing.allocator.free(drawn.bytes);
+        try std.testing.expectEqual(rows, drawn.rows);
+    }
 }

@@ -1129,7 +1129,8 @@ pub const Output = struct {
             }
             rest = rest[at + 1 ..];
         }
-        if (rest.len == 0) return;
+        // A table commits whole, so its rows stay live until then.
+        if (rest.len == 0 and o.markdownOf().held == null) return;
         pending.appendSlice(o.allocator, rest) catch return error.WriteFailed;
         try o.renderPartial();
     }
@@ -1142,6 +1143,7 @@ pub const Output = struct {
 
     fn renderPartial(o: *Output) Writer.Error!void {
         const cols = o.transcriptCols();
+        try o.commitTable(cols, o.tty.pending.items, true);
         const block = o.markdownOf().push(contentCols(cols), o.tty.pending.items, true) catch return error.WriteFailed;
         if (block) |b| {
             try o.setLive(try o.drawBlock(cols, b), .text);
@@ -1157,19 +1159,30 @@ pub const Output = struct {
             try o.commitTextLine(o.tty.pending.items);
             o.tty.pending.clearRetainingCapacity();
         }
-        if (!ending) return;
+        if (!ending) {
+            if (o.markdownOf().held != null) try o.renderPartial();
+            return;
+        }
         if (o.tty.markdown) |*md| {
             const cols = o.transcriptCols();
-            if (md.finish(contentCols(cols)) catch return error.WriteFailed) |block| try o.commitBlock(cols, block, "");
+            if (md.finish(contentCols(cols)) catch return error.WriteFailed) |block| try o.commitBlock(cols, block, md.source.items);
         }
     }
 
     fn commitTextLine(o: *Output, line: []const u8) Writer.Error!void {
         const cols = o.transcriptCols();
+        try o.commitTable(cols, line, false);
         const block = o.markdownOf().push(contentCols(cols), line, false) catch return error.WriteFailed;
         if (block) |b| {
             try o.commitBlock(cols, b, o.markdownOf().source.items);
         } else if (o.tty.live == .text) o.dropLive();
+    }
+
+    /// Settle a held table once `line` shows it has ended.
+    fn commitTable(o: *Output, cols: usize, line: []const u8, provisional: bool) Writer.Error!void {
+        const md = o.markdownOf();
+        const block = md.before(contentCols(cols), line, provisional) catch return error.WriteFailed;
+        if (block) |b| try o.commitBlock(cols, b, md.source.items);
     }
 
     fn commitBlock(o: *Output, cols: usize, block: tui.markdown.Block, source: []const u8) Writer.Error!void {
@@ -2028,6 +2041,8 @@ pub const Output = struct {
                     block = (md.mermaidBlock(width, b.source) catch return error.WriteFailed) orelse return error.WriteFailed;
                 } else if (block.bar_chart != null) {
                     block = (md.barBlock(width, b.source) catch return error.WriteFailed) orelse return error.WriteFailed;
+                } else if (block.table != null) {
+                    block = (md.tableBlock(width, b.source, block.x, block.bars) catch return error.WriteFailed) orelse return error.WriteFailed;
                 } else if (!block.rule) {
                     block.x = @min(block.x, width - 1);
                     block.rows = tui.measureSpans(width - block.x, block.spans, .{ .wrap = block.wrap, .hanging = block.hanging });
@@ -2062,7 +2077,7 @@ const Journal = struct {
         banner,
         prompt: []const u8,
         spans: struct { spans: []const tui.Span, wrap: tui.Wrap },
-        /// `source` matters only to a drawn image or chart.
+        /// `source` matters only to a drawn image, chart or table.
         block: struct { block: tui.markdown.Block, source: []const u8, top: usize, gutter: bool },
         activity: struct { entry: Activity, ok: bool, suffix: []const u8, top: usize },
         /// The report as it arrived; empty for the elision mark.
@@ -2093,7 +2108,7 @@ const Journal = struct {
             .prompt => |*text| text.* = try a.dupe(u8, text.*),
             .spans => |*s| s.spans = try ownSpans(a, s.spans),
             .block => |*b| {
-                const drawn = b.block.image != null or b.block.chart != null or b.block.bar_chart != null;
+                const drawn = b.block.image != null or b.block.chart != null or b.block.bar_chart != null or b.block.table != null;
                 b.source = if (drawn) try a.dupe(u8, b.source) else "";
                 b.block.caption = try a.dupe(u8, b.block.caption);
                 b.block.spans = if (drawn or b.block.picture != null) &.{} else try ownSpans(a, b.block.spans);
@@ -3580,7 +3595,7 @@ test "assistant Markdown renders as blocks, not markers" {
     // after it, while three blanks elsewhere make one paragraph break.
     try expectPlain(rendered, "● Title\n  Some bold and code and docs (https://x.test) and *literal*.\n");
     try expectPlain(rendered, "  Identifiers like plain_snake_case stay literal, o\u{336}l\u{336}d\u{336} doesn't.\n\n  Details\n  ✓ shipped\n  ○ next\n    ◦ nested\n  1. first\n  │ quoted words\n  ──────");
-    try expectPlain(rendered, "  │ zig\n  │ const x = 1;\n\n  │ const y = 2;\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n\n  │ indented = true\n");
+    try expectPlain(rendered, "  │ zig\n  │ const x = 1;\n\n  │ const y = 2;\n  a  b\n  ━  ━\n  1  2\n\n  │ indented = true\n");
     try expectPlain(rendered, "hostile");
 }
 
@@ -3734,6 +3749,41 @@ test "a streamed bar chart commits and its journal copy redraws narrower" {
     const item = try Journal.own(owned.allocator(), .{ .block = .{ .block = block, .source = md.source.items, .top = 0, .gutter = false } });
     try testing.expectEqualStrings("a: 1\nb: 2\n", item.block.source);
     try testing.expectEqual(@as(usize, 2), (try md.barBlock(30, item.block.source)).?.rows);
+}
+
+test "a streamed table stays live, commits once and redraws narrower" {
+    const testing = std.testing;
+    var out_buf: [32768]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    var plain_buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var err = Writer.fixed(&err_buf);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 81, .rows = 24 };
+
+    try o.emit(.{ .text = "Parity:\n| Capability | mcode |\n|---|:-" });
+    try o.emit(.{ .text = "--:|\n| Nested isolation | ✅ |\n" });
+    try testing.expectEqual(Live.text, o.tty.live);
+    try testing.expectEqual(@as(usize, 3), o.tty.live_rows);
+    try o.emit(.{ .text = "| Three-way merge | ❌ |\nAfter it." });
+    try testing.expect(o.markdownOf().held == null);
+    try o.emit(.done);
+    const rendered = plainText(out.buffered(), &plain_buf);
+    try expectPlain(rendered, "Three-way merge     ✗");
+
+    // The journal keeps the source, so a resize lays it out again.
+    var md = tui.Markdown.init(testing.allocator);
+    defer md.deinit();
+    for ([_][]const u8{ "| Capability | mcode |", "|---|---|", "| Nested agent isolation | ✅ |" }) |line| _ = try md.push(60, line, false);
+    const block = (try md.finish(60)).?;
+    var owned: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owned.deinit();
+    const item = try Journal.own(owned.allocator(), .{ .block = .{ .block = block, .source = md.source.items, .top = 0, .gutter = false } });
+    try o.drawItem(62, item);
+    try testing.expectEqual(@as(usize, 3), o.canvasOf().rows);
+    try o.drawItem(24, item);
+    try testing.expectEqual(@as(usize, 4), o.canvasOf().rows);
 }
 
 test "an execute Mermaid detail commits above its tool row" {

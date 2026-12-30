@@ -921,7 +921,9 @@ closes, while an acyclic Mermaid flowchart gets node cards joined by
 rounded connectors, and a `chart` fence becomes bars. A narrow pane drops
 the cards, turns the chart, and finally stacks it downwards with wrapped
 labels, so width alone never leaves the source behind. Subgraphs, classes and styling flatten away rather
-than costing the drawing, while bad, cyclic, or otherwise unsupported
+than costing the drawing. A table lines its columns up as its rows
+stream in, wraps the widest ones, and becomes one card per row when the
+pane can't hold them side by side. Bad, cyclic, or otherwise unsupported
 source stays readable as code. `Svg` is
 also usable directly for static diagrams with paths, shapes, transforms,
 strokes, transparency, and labels, though it doesn't fetch images or
