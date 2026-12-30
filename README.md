@@ -145,7 +145,7 @@ passed on the command line or piped in are still sent to the model as written.
     mcode models groq          # ask the endpoint what it offers
     mcode --provider chatgpt -m gpt-5.6-sol
 
-`mcode providers` lists all 34 providers, their sign-in methods and key
+`mcode providers` lists all 37 providers, their sign-in methods and key
 environment variables. `mcode login` accepts a provider number or ID and
 makes that provider the default, settings included.
 
@@ -155,11 +155,22 @@ makes that provider the default, settings included.
   `groq`, `cerebras`, `together`, `fireworks`, `nvidia`, `huggingface`,
   `moonshot`, `zai`, `baseten`, `deepinfra`, `inception`, `minimax`,
   `nebius`, `novita`, `ollama-cloud`, `ovhcloud`, `sambanova`, `scaleway`,
-  `siliconflow`, `venice`, `vercel`. Enter a key at the hidden prompt or
+  `siliconflow`, `venice`, `vercel`, `muse`, `stepfun`, `stepfun-plan`. Enter a key at the hidden prompt or
   set the variable shown by `mcode providers`.
 - **Local:** `ollama`, `lmstudio`, `llamacpp`. `/settings` lists the
   models the server actually has. For a server that requires a bearer
   token, use `mcode login <provider> --api-key-env VAR` or `--api-key -`.
+
+`muse` reaches Meta's Muse models through its pay-as-you-go Model API, with
+a key from dev.meta.ai. Meta limits Muse Code subscriptions to its own
+client, so that sign-in can't be used here.
+
+`stepfun` is StepFun's pay-as-you-go API and `stepfun-plan` its Step Plan
+subscription. They use the international site; an account from the China
+site needs its own endpoint, which the sign-in remembers:
+
+    mcode login stepfun --base-url https://api.stepfun.com/v1
+    mcode login stepfun-plan --base-url https://api.stepfun.com/step_plan/v1
 
 Every hosted provider has a default model. For example, after
 `mcode login nvidia`, run `mcode` to use `qwen/qwen4-35b-a3b`.
@@ -211,10 +222,29 @@ minutes or OpenAI reports an exhausted quota. A reply that has started
 streaming is never resent. A subagent's waits still count against its script's
 timeout. `MCODE_RETRIES` changes the limit, and `0` turns retries off.
 
+### Output limits
+
+Providers differ in what they call the output cap and in what they do
+without one: Groq's default is 1024 tokens and Fireworks' is 2048, too short
+for a large script. `src/provider/limits.zig` has a row for each provider with the
+field name it takes and whether mcode sends a cap from the start:
+
+- Claude models get their documented maximum. Other models on an Anthropic
+  endpoint get 16384.
+- Groq, Fireworks, NVIDIA, Baseten, Inception, Novita and SiliconFlow get
+  32768, because their own default is short, varies or isn't dependable.
+- The rest keep the provider's default, so a cap doesn't narrow routing or
+  use up a rate limit without need.
+
+If a reply is cut off below 65536 tokens, later requests ask for 65536. If
+the endpoint refuses a cap mcode chose, mcode steps it down or drops it and
+sends the request again. `--max-tokens N` turns all of this off and sends
+`N`. ChatGPT sign-ins accept no cap, so the flag only prints a warning there.
+
 ## Settings
 
-At the chat prompt, `/settings` has four rows: provider login, model,
-inference mode, and token stats.
+At the chat prompt, `/settings` has six rows: provider login, model,
+model roles, decision model, inference mode, and token stats.
 Enter on a provider signs in when needed — account sign-in, a hidden API
 key, or a local server — then fetches that provider's model catalog.
 Arrows choose from the catalog and typing filters it; you never have to
@@ -265,12 +295,48 @@ follow the same selection as a normal run.
 ### Model roles
 
 A role names a model for one kind of delegated work, so a subagent can run
-on something cheaper or stronger than its parent:
+on something cheaper or stronger than its parent. Four come with mcode, each
+with instructions and an automatically picked model: `task` for small edits,
+`designer` for user interfaces, `review` for finding bugs, and `scout` for
+finding things in the code. Saving a role under the same name replaces one,
+`role unset` turns it off, and `role reset` brings the original back.
 
     mcode settings role set fast MODEL --description "simple lookups"
-    mcode settings role set review MODEL --provider claude --description "reviewing diffs"
+    mcode settings role set review MODEL --provider claude --description "reviewing diffs" \
+        --prompt "Report only real bugs, with file and line."
     mcode settings role                  # list them
     mcode settings role unset fast
+
+In a session, `/settings roles` (or the Model roles row) does the same. Add a
+role by giving it a name and saying what it's for, then change its model,
+instructions or mode, or remove it. Its model picker lists every signed-in
+provider's catalog together: `←→` switches provider, typing filters by words
+in any order, and the names of roles already using a model show beside it.
+Choosing `auto` on a provider's tab keeps the pick to that provider. Changes
+apply to the next subagent; the model hears about new roles in the next
+conversation, or right away if this one hasn't started.
+
+Leave the model out and mcode picks one from what the role says it is:
+
+    mcode settings role set task --prompt "Small, well-specified edits. Be quick."
+
+The first launch gives a fast model the role's description and prompt along
+with every model your signed-in providers list, and it ranks up to six. The
+ranking is kept for a day, or until the role or your providers change. Every
+launch then takes the best one whose plan is under 80% used. Only Claude and
+ChatGPT subscriptions report that; other providers always count as having
+room. The first two small models your current provider lists are asked alongside
+the current model, and the first usable answer wins; a role named `router`
+with a model replaces those two. If nothing can be picked, the subagent runs
+on its parent's model, its row says so, and mcode waits five minutes before
+asking again.
+`--provider` limits the choice to that provider.
+
+`--prompt` adds your own instructions, up to 16 KB, to the system prompt of
+subagents in that role; for a longer one, pass `--prompt "$(cat review.md)"`.
+Setting a role again replaces all of it, prompt included. When a subagent
+finishes, its row shows the role, model, what its system prompt was made of,
+and the start of the role prompt.
 
 The system prompt lists your roles with their descriptions, and the model
 picks one with `m.agent --role review`. Without `--role` a subagent keeps
@@ -279,14 +345,67 @@ its parent's endpoint, so its model has to exist there; one with a provider
 uses that provider's own sign-in. A role uses its own `--mode` or none, never
 its parent's. Subagents started by a role's subagent stay on that role's
 model unless they name another. An unknown role fails before any request.
-New roles reach the prompt the next time mcode starts. With no roles, the
-prompt doesn't change.
+To try a model once without saving a role, ask for it: the model runs
+`m.agent --provider chatgpt --model NAME`, and several in one `m.parallel`
+compare providers on the same task. `--model` alone stays on the current
+provider, or the role's when combined with `--role`, which keeps the role's
+instructions.
+New roles reach the prompt the next time mcode starts. With every
+role turned off, the prompt doesn't mention them.
+
+### Decision models
+
+Decision ("System One") models such as Laya and Jev answer a typed question
+with a pick and its probability instead of prose. Point mcode at one and
+scripts get `m.decide`, so the model can sort or branch without spending a
+turn on it:
+
+    mcode settings set decider laya                          # laya-serve on localhost:8000
+    mcode settings set decider typesafe                      # TYPESAFE_API_KEY
+    mcode settings set decider openrouter/typesafe/jev-1.16  # your OpenRouter sign-in
+    mcode settings set decider http://host:9000/v1#MODEL     # any /v1/systemone server
+
+    kind=$(m.decide --min 0.8 'What failed?' build='compile error' test='failing test' <<<"$out")
+
+Without options it answers yes or no; `--score` rates against ordered levels.
+It fails when the answer isn't one of the options or is less sure than
+`--min`. `LAYA_API_BASE` and `LAYA_API_KEY` move or unlock the Laya server,
+and `MCODE_DECIDER_API_KEY` is the key for a URL. The text you ask about goes
+to that service. Laya reads about 512 tokens and mcode says when it cut the
+rest. Picking models for roles stays with a language model: Laya judges text
+well but doesn't know one model name from another.
 
 Settings live in `settings.json` beside the credential file, at 0600.
 Keys never go in that file or in argv: the panel sends a hidden key
 straight to the existing login command over stdin. Writes are
 locked and atomic, unknown keys survive them, and a malformed file
 produces an error naming the problem rather than getting overwritten.
+
+## Bar charts
+
+A `chart` fence in a reply draws as horizontal bars. The model is told to use
+one when you ask for metric results or it compares measurements, and
+`/autoresearch` asks for one with the results so far after each kept change:
+
+````
+```chart
+title: Parse time
+unit: ms
+better: lower
+baseline: 142.0 ±3.1
+simd scan: 98.2 ±1.5 kept
+arena reuse: 141.0 dropped
+```
+````
+
+Each bar is `label: value`, with an optional `±noise` and a short note.
+`title:`, `unit:` and `better:` are optional. With `better:`, the first bar is
+the baseline and the others show their change from it: green for better, red
+for worse, dim when the change is within the larger of the two noises. Bars
+start at zero, a chart holds up to 40, and all share one unit. Narrow
+terminals drop the notes, then the changes. A chart that still
+doesn't fit, or doesn't parse, stays as source. Headless output keeps the
+source too.
 
 ## Two tools, and where the turns go
 
@@ -343,7 +462,10 @@ composer during multi-step work (up to 12 short items). Pass one task per
 line on stdin to set or replace the list, a 1-based number to mark earlier
 items done and make that item current, or `done` when finished. Completed
 lists settle to a single summary line at turn end; unfinished lists print in
-full and persist until finished or cleared with `/new`. Subagents' `m.todo`
+full and persist until finished or cleared with `/new`. If the list sits still
+for two rounds of tool calls, the model gets a one-line reminder with its next
+result, and again less often after that. When a `/goal` finishes, whatever is
+still open is ticked off. Subagents' `m.todo`
 calls are ignored so they cannot overwrite the parent list.
 
     m.todo <<'LIST'
@@ -380,32 +502,6 @@ sets a default provider. Google-style directives (`site:`, `-site:`, `inurl:`,
 `intitle:`, `filetype:`, `after:`, `before:`) are mapped natively where
 supported and leniently post-filtered otherwise, relaxing any constraint that
 would empty the results.
-
-## Bar charts
-
-A `chart` fence in a reply draws as horizontal bars. The model is told to use
-one when you ask for metric results or it compares measurements, and
-`/autoresearch` asks for one with the results so far after each kept change:
-
-````
-```chart
-title: Parse time
-unit: ms
-better: lower
-baseline: 142.0 ±3.1
-simd scan: 98.2 ±1.5 kept
-arena reuse: 141.0 dropped
-```
-````
-
-Each bar is `label: value`, with an optional `±noise` and a short note.
-`title:`, `unit:` and `better:` are optional. With `better:`, the first bar is
-the baseline and the others show their change from it: green for better, red
-for worse, dim when the change is within the larger of the two noises. Bars
-start at zero, a chart holds up to 40, and all share one unit. Narrow
-terminals drop the notes, then the changes. A chart that still
-doesn't fit, or doesn't parse, stays as source. Headless output keeps the
-source too.
 
 An `AGENTS.md` in the working directory is read at startup and placed in
 the same system context as mcode's own prompt, in every protocol. This
@@ -577,10 +673,56 @@ worked session example at the top of `src/tui.zig`.
 Everything runs on Linux with the Zig standard library alone: no libc, no
 threads, no allocation per frame once the largest frame has been drawn.
 
+## Plugins
+
+A plugin is a directory in `~/.config/mcode/plugins` (or `plugins` under
+`$MCODE_CONFIG_DIR` or `$XDG_CONFIG_HOME/mcode`) with a `plugin.json`:
+
+    ~/.config/mcode/plugins/deploy/
+      plugin.json
+      deploy.sh            # executable, in any language
+
+    {
+      "description": "Deploys and release notes",
+      "instructions": "Deploy to staging before production.",
+      "tools": [{
+        "name": "deploy",
+        "usage": "ENV",
+        "description": "deploys the current branch and prints its URL",
+        "run": "deploy.sh",
+        "concepts": "ship release publish"
+      }],
+      "commands": [{
+        "name": "notes",
+        "description": "Draft release notes",
+        "prompt": "Draft release notes for $ARGUMENTS from the git log."
+      }]
+    }
+
+Every field at the top is optional.
+
+- **Tools** become `m.NAME` inside `execute`, for subagents too. The program
+  gets the arguments and stdin, runs in the script's current directory, and
+  fails the script if it exits nonzero. `usage` lists its arguments, and
+  `concepts` and `example` help `search` find it.
+- **Commands** become `/NAME` in the interactive prompt and send their
+  `prompt` as your message. `$ARGUMENTS` is what you typed after the name;
+  without it, that text goes at the end. Commands take a single line.
+- **Instructions** join the system prompt.
+
+Tool signatures and instructions are sent with every request, so keep them
+short; in return the model needs no extra turn to discover them. `mcode plugins`
+lists what loaded. A plugin with a mistake, or with a name that's built in or
+already taken, is skipped whole and mcode says why. `/reload` picks up changes.
+
+Plugins run as you, without a sandbox, so install only ones you trust. mcode
+never loads them from the project directory, so opening a repository can't
+install one. `--no-tools`, `--serve` and `--system-file` leave them out.
+
 ## Not here yet
 
 Session resume, compaction (a full context window comes back as a
-provider error), Google and Bedrock sign-ins, MCP, extensions, permission
+provider error), Google and Bedrock sign-ins, MCP, permission
 prompts, and anything but Linux.
 
 ## Browser and terminal

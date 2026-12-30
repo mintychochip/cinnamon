@@ -5,6 +5,7 @@ const interrupt = @import("core/interrupt.zig");
 const login = @import("ui/login.zig");
 const provider_mod = @import("provider/provider.zig");
 const script = @import("tools/script.zig");
+const plugins_mod = @import("config/plugins.zig");
 const Trace = @import("core/trace.zig");
 const usage_mod = @import("core/usage.zig");
 const settings_mod = @import("config/settings.zig");
@@ -14,6 +15,7 @@ const Output = @import("ui/output.zig").Output;
 const session = @import("ui/interactive.zig");
 const reload = @import("ui/reload.zig");
 const modes = @import("provider/modes.zig");
+const pick = @import("config/pick.zig");
 const browser = @import("browser/browser.zig");
 const browser_install = @import("browser/browser_install.zig");
 const term = @import("tools/term.zig");
@@ -25,10 +27,11 @@ const usage =
     \\       mcode logout <provider> | providers | models [provider]
     \\       mcode usage [--json]
     \\       mcode modes [provider]
+    \\       mcode plugins
     \\       mcode browser install | uninstall
     \\       mcode terminal [name]
     \\       mcode settings [list] | get <key> | set <key> <value> | unset <key>
-    \\       mcode settings role [list] | set <name> <model> [options] | unset <name>
+    \\       mcode settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
     \\
     \\Opens an interactive session, or answers one prompt and exits when -p or
     \\--json is given or when stdin or stdout is not a terminal.
@@ -75,6 +78,9 @@ const Options = struct {
     agent: bool = false,
     /// The settings role m.agent was asked for.
     role: ?[]const u8 = null,
+    /// A model, and perhaps its provider, m.agent was given for one run.
+    agent_model: ?[]const u8 = null,
+    agent_provider: ?[]const u8 = null,
     no_tools: bool = false,
     json_object: bool = false,
     max_tokens: ?u32 = null,
@@ -158,6 +164,11 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     };
 
+    if (first) |word| if (eql(word, "plugins")) {
+        if (args.next()) |arg| return usageError(err, "unexpected argument {s}", .{arg});
+        return plugins_mod.report(try plugins_mod.load(arena, io, init.environ_map), out, err);
+    };
+
     // Settings are local too, and they have to stay reachable when the
     // credential file is the thing that's broken.
     var saved = try Settings.init(arena, io, init.environ_map);
@@ -188,6 +199,14 @@ pub fn main(init: std.process.Init) !u8 {
         try out.flush();
         return 0;
     };
+
+    if (first) |word| if (eql(word, "--mcode-catalog")) {
+        if (!try loadSettings(&saved, err)) return 1;
+        return pick.printCatalog(init.gpa, &a, &saved, out, err);
+    };
+
+    // A subscription's use, asked for by a picker that can stop waiting.
+    if (first) |word| if (eql(word, "--mcode-limits")) return pick.printLimit(&a, args.next() orelse return 2, out);
 
     if (first) |word| for (commands) |command| if (eql(word, command)) {
         var ui: login.Ui = .{ .out = out, .err = err, .io = io, .arena = arena };
@@ -225,6 +244,9 @@ pub fn main(init: std.process.Init) !u8 {
     if (!try loadSettings(&saved, err)) return 1;
     // The flags carry the parent's selection; the role goes over it.
     var moved = false;
+    var role_prompt: []const u8 = "";
+    var role_note: []const u8 = "";
+    var undecided: ?settings_mod.Role = null;
     if (options.role) |name| {
         if (!options.agent) return usageError(err, "--mcode-role is internal; use m.agent --role", .{});
         const role = saved.findRole(name) catch |e| switch (e) {
@@ -235,8 +257,29 @@ pub fn main(init: std.process.Init) !u8 {
             },
             else => return e,
         };
-        moved = settings_mod.movesEndpoint(role, options.choice);
-        options.choice = settings_mod.roleChoice(role, options.choice);
+        role_prompt = role.prompt orelse "";
+        if (options.agent_model != null) {
+            // Named for this run, so only the role's instructions and, unless
+            // that was named too, its provider still apply.
+            if (options.agent_provider == null) options.agent_provider = role.provider;
+        } else if (role.auto()) {
+            undecided = role;
+        } else {
+            moved = settings_mod.movesEndpoint(role, options.choice);
+            options.choice = settings_mod.roleChoice(role, options.choice);
+        }
+    }
+    if (options.agent_model orelse options.agent_provider) |_| {
+        if (!options.agent) return usageError(err, "--mcode-model is internal; use --model", .{});
+        const model = options.agent_model orelse "";
+        if (model.len == 0) {
+            try err.writeAll("mcode: m.agent --provider needs --model NAME; list them with \"$__mcode_exe\" models ID\n");
+            try err.flush();
+            return 1;
+        }
+        const named: settings_mod.Role = .{ .name = "", .model = model, .provider = options.agent_provider };
+        moved = settings_mod.movesEndpoint(named, options.choice);
+        options.choice = settings_mod.roleChoice(named, options.choice);
     }
     // Asked after the credential and settings files have loaded, so a
     // broken one is reported while the old process still has the session.
@@ -271,6 +314,18 @@ pub fn main(init: std.process.Init) !u8 {
             prompt = try std.mem.concat(arena, u8, &.{ prompt, separator, piped });
         }
         if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return usageError(err, "no prompt given", .{});
+    }
+
+    if (undecided) |role| {
+        // The first launch of a role can take a few seconds to decide, so
+        // its row goes up before that.
+        Output.agentChoosing(std.fmt.parseInt(u8, init.environ_map.get("MCODE_AGENT_DEPTH") orelse "1", 10) catch 1, prompt);
+        const outcome = try pick.run(init.gpa, &a, &saved, role, options.choice);
+        role_note = outcome.note;
+        if (outcome.role) |ready| {
+            moved = settings_mod.movesEndpoint(ready, options.choice);
+            options.choice = settings_mod.roleChoice(ready, options.choice);
+        }
     }
 
     // An expired sign-in is something /login fixes, so an interactive
@@ -310,6 +365,10 @@ pub fn main(init: std.process.Init) !u8 {
         0;
     var trace = if (saved.traceEnabled()) Trace.init(io, init.environ_map, options.agent) else null;
     defer if (trace) |*t| t.deinit(io);
+    const no_tools = options.no_tools or options.serve or system_prompt != null;
+    const plugins: plugins_mod.Set = if (no_tools) .{} else try plugins_mod.load(arena, io, init.environ_map);
+    // A session shows these itself, and a subagent's parent already has.
+    if (!interactive and !options.agent) try plugins_mod.warn(plugins, err);
     var agent: Agent = try .init(init.gpa, io, &provider, &output, config, depth, .{
         .harness = harness,
         .stats_dir = init.environ_map.get("MCODE_STATS_DIR"),
@@ -318,13 +377,20 @@ pub fn main(init: std.process.Init) !u8 {
         // must probe the endpoint it actually resolved, and so must a role
         // that left its parent's.
         .stream_options_rejected = options.agent and !moved and eql(init.environ_map.get("MCODE_STREAM_OPTIONS_REJECTED") orelse "", "1"),
-        .no_tools = options.no_tools or options.serve or system_prompt != null,
+        .no_tools = no_tools,
         .json_object = options.json_object,
         .max_tokens = options.max_tokens,
         .disable_thinking = options.disable_thinking,
         .system_prompt = system_prompt,
         .roles = try saved.rolesPrompt(),
-        .drivers = try script.driversPrompt(arena, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map)),
+        .plugins = plugins,
+        .drivers = try script.driversPrompt(arena, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), saved.decider != null),
+        .role = .{
+            // Without a role, a model named for this run tells the rows apart.
+            .name = options.role orelse options.agent_model orelse "",
+            .prompt = role_prompt,
+            .model = if (!options.agent) "" else if (role_note.len == 0) try session.label(arena, &config) else try std.fmt.allocPrint(arena, "{s} ({s})", .{ try session.label(arena, &config), role_note }),
+        },
         .images_dir = Trace.statePath(arena, init.environ_map, "images") catch |e| switch (e) {
             error.NoStateDirectory => null,
             else => return e,
@@ -498,6 +564,10 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
             options.agent = true;
         } else if (eql(arg, "--mcode-role")) {
             options.role = it.next() orelse return missing(err, arg);
+        } else if (eql(arg, "--mcode-model")) {
+            options.agent_model = it.next() orelse return missing(err, arg);
+        } else if (eql(arg, "--mcode-provider")) {
+            options.agent_provider = it.next() orelse return missing(err, arg);
         } else if (eql(arg, "-V") or eql(arg, "--version")) {
             options.version = true;
         } else if (eql(arg, "-h") or eql(arg, "--help")) {
@@ -584,6 +654,7 @@ test {
     _ = @import("core/json.zig");
     _ = @import("agent/goal.zig");
     _ = @import("ui/project.zig");
+    _ = @import("provider/limits.zig");
     _ = @import("ui/image.zig");
     _ = @import("provider/sse.zig");
     _ = @import("tools/tools.zig");
@@ -596,6 +667,8 @@ test {
     _ = session;
     _ = reload;
     _ = modes;
+    _ = pick;
+    _ = @import("tools/decide.zig");
     _ = usage_mod;
     _ = settings_mod;
     _ = @import("tools/web_search.zig");

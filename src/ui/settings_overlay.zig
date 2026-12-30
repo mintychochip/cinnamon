@@ -1,6 +1,7 @@
-//! `/settings` as a panel over the live composer. It does two things:
-//! sign in to a provider and choose a model from that provider's live
-//! catalog. `/login` opens the same panel at the sign-in step.
+//! `/settings` as a panel over the live composer. It signs in to a
+//! provider, chooses a model from that provider's live catalog, and edits
+//! model roles, whose picker lists every signed-in provider together.
+//! `/login` opens the same panel at the sign-in step.
 //! Login and catalog requests run as child commands, so a
 //! browser callback or slow endpoint never blocks the agent behind it.
 //! Custom endpoints, protocols and tracing stay in `mcode settings`.
@@ -23,12 +24,13 @@ const dim: tui.Style = .{ .dim = true };
 const bad: tui.Style = .{ .fg = .red };
 const good: tui.Style = .{ .fg = .green };
 
-const Mode = enum { browse, providers, key, login, models };
+const Mode = enum { browse, providers, key, login, models, roles, role, field };
 
 /// Narrower panels keep their columns for text instead of a logo.
 const logo_min_cols = 50;
 
-const browse_rows = [_][]const u8{ "Provider login", "Model", "Mode", "Token stats" };
+const browse_rows = [_][]const u8{ "Provider login", "Model", "Model roles", "Decision model", "Mode", "Token stats" };
+const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Mode", "Remove" };
 
 pub const Overlay = struct {
     gpa: Allocator,
@@ -65,6 +67,42 @@ pub const Overlay = struct {
     job_kind: enum { login, models } = .models,
     status: std.ArrayList(u8) = .empty,
     status_bad: bool = false,
+    /// Roles were saved; the session clears this once the system prompt
+    /// has them.
+    roles_changed: bool = false,
+    role_index: usize = 0,
+    role_row: usize = 0,
+    /// The role being edited, its text owned by the settings arena.
+    draft: settings_mod.Role = .{ .name = "", .model = "auto" },
+    /// The draft is new and nothing has been saved yet.
+    adding: bool = false,
+    removing: bool = false,
+    field: Field = .name,
+    /// Byte offset of the cursor in `input` while editing a field.
+    field_at: usize = 0,
+    /// The model list is for the draft role: `provider/model` from every
+    /// signed-in provider, after an `auto` entry.
+    picking_role: bool = false,
+    /// "All", then each provider in the list. Empty outside a role's list.
+    tabs: std.ArrayList([]const u8) = .empty,
+    tab: usize = 0,
+
+    const Field = enum {
+        name,
+        description,
+        prompt,
+        /// Not a role's: the endpoint behind `m.decide`.
+        decider,
+
+        fn max(f: Field) usize {
+            return switch (f) {
+                .name => 32,
+                .description => 200,
+                .prompt => 16 * 1024,
+                .decider => 256,
+            };
+        }
+    };
 
     pub fn deinit(o: *Overlay) void {
         o.cancelJob();
@@ -72,6 +110,7 @@ pub const Overlay = struct {
         o.models.deinit(o.gpa);
         o.filtered.deinit(o.gpa);
         o.filter.deinit(o.gpa);
+        o.tabs.deinit(o.gpa);
         o.clearInput();
         o.input.deinit(o.gpa);
         o.status.deinit(o.gpa);
@@ -125,6 +164,7 @@ pub const Overlay = struct {
         const extra = words.next() != null;
         if (panelCommand(text) == .login) return o.openLogin(arg, extra);
         if (arg) |word| {
+            if (eql(word, "roles") and !extra) return o.beginRoles();
             const bare = (eql(word, "list") or eql(word, "help") or eql(word, "--help")) and !extra;
             if (!bare) try o.setStatus(true, "Choose a login or model here · other defaults stay in mcode settings");
         }
@@ -248,22 +288,29 @@ pub const Overlay = struct {
     }
 
     fn fetchModels(o: *Overlay, return_mode: Mode) !void {
-        o.cancelJob();
-        o.mode = .models;
-        o.models_return = return_mode;
-        o.job_kind = .models;
-        o.models.clearRetainingCapacity();
-        o.filtered.clearRetainingCapacity();
-        o.filter.clearRetainingCapacity();
-        o.model_index = 0;
-        o.status.clearRetainingCapacity();
+        o.picking_role = false;
         var args: [2][]const u8 = .{ "models", undefined };
         var count: usize = 1;
         if (o.target_provider) |def| {
             args[1] = def.id;
             count = 2;
         }
-        o.job = Job.start(o.gpa, o.saved.io, o.saved.env, args[0..count]) catch |err| {
+        try o.fetch(return_mode, args[0..count]);
+    }
+
+    fn fetch(o: *Overlay, return_mode: Mode, args: []const []const u8) !void {
+        o.cancelJob();
+        o.mode = .models;
+        o.models_return = return_mode;
+        o.job_kind = .models;
+        o.tabs.clearRetainingCapacity();
+        o.tab = 0;
+        o.models.clearRetainingCapacity();
+        o.filtered.clearRetainingCapacity();
+        o.filter.clearRetainingCapacity();
+        o.model_index = 0;
+        o.status.clearRetainingCapacity();
+        o.job = Job.start(o.gpa, o.saved.io, o.saved.env, args) catch |err| {
             o.status_bad = true;
             try o.status.print(o.gpa, "Couldn't fetch models: {t}", .{err});
             return;
@@ -322,7 +369,11 @@ pub const Overlay = struct {
         o.job = null;
         defer finished.deinit(o.gpa, o.saved.io);
         if (o.job_kind == .models) {
-            if (done.?) try o.installModels(finished.output.items) else try o.jobError(&finished);
+            if (!done.?) return o.jobError(&finished);
+            if (o.picking_role) std.mem.replaceScalar(u8, finished.output.items, '\t', '/');
+            try o.installModels(finished.output.items);
+            // One provider being down still leaves the others to choose from.
+            if (o.picking_role and o.status.items.len == 0 and finished.errors.items.len > 0) try o.jobError(&finished);
             return;
         }
         o.awaiting_code = false;
@@ -369,6 +420,12 @@ pub const Overlay = struct {
         try o.model_text.appendSlice(o.gpa, text);
         var seen: std.StringHashMap(void) = .init(o.gpa);
         defer seen.deinit();
+        o.tabs.clearRetainingCapacity();
+        o.tab = 0;
+        if (o.picking_role) {
+            try o.models.append(o.gpa, "auto");
+            try o.tabs.append(o.gpa, "All");
+        }
         var lines = std.mem.splitScalar(u8, o.model_text.items, '\n');
         while (lines.next()) |line| {
             const model = std.mem.trim(u8, line, " \t\r");
@@ -380,6 +437,12 @@ pub const Overlay = struct {
             if (!printable or seen.contains(model)) continue;
             try seen.put(model, {});
             try o.models.append(o.gpa, model);
+            if (o.picking_role) {
+                const id = providerOf(model);
+                for (o.tabs.items) |known| {
+                    if (eql(known, id)) break;
+                } else try o.tabs.append(o.gpa, id);
+            }
         }
         try o.rebuildFilter();
         o.status.clearRetainingCapacity();
@@ -401,8 +464,13 @@ pub const Overlay = struct {
     fn rebuildFilter(o: *Overlay) !void {
         o.filtered.clearRetainingCapacity();
         for (o.models.items, 0..) |model, i| {
-            if (o.filter.items.len == 0 or containsIgnoreCase(model, o.filter.items))
-                try o.filtered.append(o.gpa, i);
+            const everywhere = o.tab == 0 or eql(model, "auto");
+            if (!everywhere and !eql(providerOf(model), o.tabs.items[o.tab])) continue;
+            // Words match in any order, so "claude opus" and "opus 5" work.
+            var words = std.mem.tokenizeScalar(u8, o.filter.items, ' ');
+            while (words.next()) |word| {
+                if (!containsIgnoreCase(model, word)) break;
+            } else try o.filtered.append(o.gpa, i);
         }
         o.model_index = @min(o.model_index, o.filtered.items.len -| 1);
     }
@@ -418,6 +486,7 @@ pub const Overlay = struct {
                     o.model_index = 0;
                     try o.rebuildFilter();
                 },
+                .field => try o.insert(text),
                 else => {},
             },
             .key => |pressed| {
@@ -430,6 +499,9 @@ pub const Overlay = struct {
                     .key => try o.enteringKey(pressed),
                     .login => if (o.awaiting_code) try o.enteringCode(pressed),
                     .models => try o.pickingModel(pressed),
+                    .roles => try o.pickingRole(pressed),
+                    .role => try o.editingRole(pressed),
+                    .field => try o.editingField(pressed),
                 }
             },
             else => {},
@@ -452,6 +524,12 @@ pub const Overlay = struct {
             .models => {
                 o.cancelJob();
                 if (o.signing_in) o.open = false else o.mode = o.models_return;
+            },
+            .roles => o.mode = .browse,
+            .role => o.mode = .roles,
+            .field => {
+                o.clearInput();
+                o.mode = if (o.field == .decider) .browse else if (o.adding) .roles else .role;
             },
         }
         o.status.clearRetainingCapacity();
@@ -477,7 +555,12 @@ pub const Overlay = struct {
         switch (o.selected) {
             0 => o.beginProviders(),
             1 => try o.beginCurrentModels(),
-            2 => try o.nextMode(),
+            2 => o.beginRoles(),
+            3 => {
+                o.adding = false;
+                try o.beginField(.decider);
+            },
+            4 => try o.nextMode(),
             else => try o.toggleStats(),
         }
     }
@@ -488,22 +571,249 @@ pub const Overlay = struct {
         if (def == null and o.saved.base_url == null) return o.setStatus(true, "Sign in to a provider first");
         const id = if (def) |d| d.id else "custom";
         const anthropic = (if (def) |d| d.protocol else o.saved.protocol orelse .chat) == .anthropic;
-        const model = o.currentModel() orelse "";
-        const offers = modes.offered(id, anthropic);
-        if (offers.len == 0) return o.setStatus(false, "This provider has no inference modes");
-        const now = o.saved.mode orelse .none;
-        var at: usize = for (offers, 1..) |e, i| {
-            if (e.mode == now) break i;
-        } else 0;
-        const next: modes.Mode = while (true) {
-            at = (at + 1) % (offers.len + 1);
-            if (at == 0) break .none;
-            if (try modes.fits(o.saved.arena, id, anthropic, model, offers[at - 1].mode)) break offers[at - 1].mode;
-        };
+        const next = try o.modeAfter(id, anthropic, o.currentModel() orelse "", o.saved.mode orelse .none) orelse
+            return o.setStatus(false, "This provider has no inference modes");
         _ = o.saved.setText(.mode, @tagName(next)) catch return o.setStatus(true, o.saved.message);
         o.status.clearRetainingCapacity();
         o.status_bad = false;
         try o.status.print(o.gpa, "Mode {t} from the next start · /mode {t} for this session", .{ next, next });
+    }
+
+    fn modeAfter(o: *Overlay, id: []const u8, anthropic: bool, model: []const u8, now: modes.Mode) !?modes.Mode {
+        const offers = modes.offered(id, anthropic);
+        if (offers.len == 0) return null;
+        var at: usize = for (offers, 1..) |e, i| {
+            if (e.mode == now) break i;
+        } else 0;
+        while (true) {
+            at = (at + 1) % (offers.len + 1);
+            if (at == 0) return .none;
+            if (try modes.fits(o.saved.arena, id, anthropic, model, offers[at - 1].mode)) return offers[at - 1].mode;
+        }
+    }
+
+    // -- Roles ----------------------------------------------------------
+
+    fn beginRoles(o: *Overlay) void {
+        o.mode = .roles;
+        o.signing_in = false;
+        o.status.clearRetainingCapacity();
+        o.role_index = @min(o.role_index, o.saved.roles.items.len);
+    }
+
+    /// The last row adds a role.
+    fn pickingRole(o: *Overlay, pressed: tui.Key) !void {
+        const count = o.saved.roles.items.len + 1;
+        if (move(&o.role_index, count, pressed)) return;
+        if (pressed.code == .character and !pressed.ctrl and !pressed.alt) switch (pressed.char) {
+            'j' => o.role_index = (o.role_index + 1) % count,
+            'k' => o.role_index = (o.role_index + count - 1) % count,
+            'a' => o.role_index = count - 1,
+            ' ' => {},
+            else => return,
+        };
+        const opens = pressed.code == .enter or (pressed.code == .character and (pressed.char == ' ' or pressed.char == 'a'));
+        if (!opens) return;
+        o.status.clearRetainingCapacity();
+        if (o.role_index == count - 1) {
+            o.adding = true;
+            return o.beginField(.name);
+        }
+        o.adding = false;
+        o.removing = false;
+        o.draft = o.saved.roles.items[o.role_index];
+        o.role_row = 0;
+        o.mode = .role;
+    }
+
+    fn editingRole(o: *Overlay, pressed: tui.Key) !void {
+        if (move(&o.role_row, role_rows.len, pressed)) {
+            if (o.removing) o.status.clearRetainingCapacity();
+            o.removing = false;
+            return;
+        }
+        if (pressed.code != .enter and !(pressed.code == .character and pressed.char == ' ' and !pressed.ctrl)) return;
+        switch (o.role_row) {
+            0 => try o.beginRoleModels(),
+            1 => try o.beginField(.description),
+            2 => try o.beginField(.prompt),
+            3 => {
+                if (o.draft.auto()) return o.setStatus(true, "Choose a model first; auto picks run without a mode");
+                const id = o.draft.provider orelse o.homeId();
+                const anthropic = (if (auth.find(id)) |def| def.protocol else o.saved.protocol orelse .chat) == .anthropic;
+                const next = try o.modeAfter(id, anthropic, o.draft.model, o.draft.mode orelse .none) orelse
+                    return o.setStatus(false, "This provider has no inference modes");
+                var role = o.draft;
+                role.mode = if (next == .none) null else next;
+                if (try o.saveRole(role)) try o.setStatus(false, "Saved · applies to the next subagent");
+            },
+            else => {
+                if (!o.removing) {
+                    o.removing = true;
+                    return o.setStatus(true, "Press Enter again to remove this role");
+                }
+                o.removing = false;
+                _ = o.saved.unsetRole(o.draft.name) catch return o.setStatus(true, o.saved.message);
+                o.saved.load() catch return o.setStatus(true, o.saved.message);
+                o.roles_changed = true;
+                o.beginRoles();
+                o.status_bad = false;
+                for (o.saved.roles.items) |role| {
+                    if (eql(role.name, o.draft.name)) break try o.status.print(o.gpa, "{s} is back to its default", .{role.name});
+                } else try o.status.print(o.gpa, "Removed {s}", .{o.draft.name});
+            },
+        }
+    }
+
+    fn saveRole(o: *Overlay, role: settings_mod.Role) !bool {
+        o.saved.setRole(role) catch {
+            try o.setStatus(true, o.saved.message);
+            return false;
+        };
+        o.saved.load() catch {
+            try o.setStatus(true, o.saved.message);
+            return false;
+        };
+        for (o.saved.roles.items, 0..) |saved, i| if (eql(saved.name, role.name)) {
+            o.role_index = i;
+            o.draft = saved;
+        };
+        o.roles_changed = true;
+        return true;
+    }
+
+    /// What the catalog calls the endpoint a role without a provider uses.
+    fn homeId(o: *Overlay) []const u8 {
+        return if (o.currentProvider()) |def| def.id else "custom";
+    }
+
+    fn roleModel(o: *Overlay, buf: []u8, role: settings_mod.Role) []const u8 {
+        const text = if (role.auto())
+            (if (role.provider) |id| std.fmt.bufPrint(buf, "auto from {s}", .{id}) else "auto")
+        else
+            std.fmt.bufPrint(buf, "{s}/{s}", .{ role.provider orelse o.homeId(), role.model });
+        return text catch role.model;
+    }
+
+    fn beginRoleModels(o: *Overlay) !void {
+        o.picking_role = true;
+        o.wanted_model = if (o.draft.auto()) "auto" else try std.fmt.allocPrint(o.saved.arena, "{s}/{s}", .{ o.draft.provider orelse o.homeId(), o.draft.model });
+        try o.fetch(.role, &.{"--mcode-catalog"});
+    }
+
+    fn chooseRoleModel(o: *Overlay, choice: []const u8) !void {
+        const arena = o.saved.arena;
+        var role = o.draft;
+        const auto = eql(choice, "auto");
+        // On a provider's tab, auto means the best of that provider.
+        const id = if (!auto) providerOf(choice) else if (o.tab > 0) o.tabs.items[o.tab] else "custom";
+        role.provider = if (eql(id, "custom")) null else try arena.dupe(u8, id);
+        role.model = if (auto) "auto" else try arena.dupe(u8, choice[id.len + 1 ..]);
+        // A mode is chosen for one model.
+        role.mode = null;
+        if (!try o.saveRole(role)) return;
+        o.mode = .role;
+        o.status_bad = false;
+        o.status.clearRetainingCapacity();
+        var buf: [320]u8 = undefined;
+        try o.status.print(o.gpa, "Saved {s} · applies to the next subagent", .{o.roleModel(&buf, o.draft)});
+    }
+
+    fn beginField(o: *Overlay, field: Field) !void {
+        o.clearInput();
+        o.status.clearRetainingCapacity();
+        o.mode = .field;
+        o.field = field;
+        if (!o.adding) try o.input.appendSlice(o.gpa, switch (field) {
+            .name => "",
+            .description => o.draft.description orelse "",
+            .prompt => o.draft.prompt orelse "",
+            .decider => o.saved.decider orelse "",
+        });
+        o.field_at = o.input.items.len;
+    }
+
+    fn insert(o: *Overlay, text: []const u8) !void {
+        var clean: std.ArrayList(u8) = .empty;
+        defer clean.deinit(o.gpa);
+        for (text) |c| {
+            if (c == '\n' and o.field != .prompt) break;
+            if (c == '\t') try clean.append(o.gpa, ' ') else if (c == '\n' or (c >= 0x20 and c != 0x7f)) try clean.append(o.gpa, c);
+        }
+        if (o.input.items.len + clean.items.len > o.field.max()) return o.setStatus(true, "That's too long");
+        try o.input.insertSlice(o.gpa, o.field_at, clean.items);
+        o.field_at += clean.items.len;
+        o.status.clearRetainingCapacity();
+    }
+
+    fn editingField(o: *Overlay, pressed: tui.Key) !void {
+        const text = o.input.items;
+        var before = o.field_at -| 1;
+        while (before > 0 and text[before] & 0xC0 == 0x80) before -= 1;
+        var after = @min(o.field_at + 1, text.len);
+        while (after < text.len and text[after] & 0xC0 == 0x80) after += 1;
+        switch (pressed.code) {
+            .enter => if (pressed.alt or pressed.shift) try o.insert("\n") else try o.saveField(),
+            .left => o.field_at = before,
+            .right => o.field_at = after,
+            .home => o.field_at = 0,
+            .end => o.field_at = text.len,
+            .backspace => {
+                o.input.replaceRangeAssumeCapacity(before, o.field_at - before, "");
+                o.field_at = before;
+            },
+            .delete => o.input.replaceRangeAssumeCapacity(o.field_at, after - o.field_at, ""),
+            .character => if (pressed.ctrl) switch (pressed.char) {
+                'a' => o.field_at = 0,
+                'e' => o.field_at = text.len,
+                'j' => try o.insert("\n"),
+                'u' => {
+                    o.clearInput();
+                    o.field_at = 0;
+                },
+                else => {},
+            } else if (!pressed.alt) {
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(pressed.char, &buf) catch return;
+                try o.insert(buf[0..n]);
+            },
+            else => {},
+        }
+    }
+
+    /// A new role asks for its name, then what it's for. That's enough to
+    /// pick a model from, so it's saved there and the rest is optional.
+    fn saveField(o: *Overlay) !void {
+        const text = try o.saved.arena.dupe(u8, std.mem.trim(u8, o.input.items, " \t\r\n"));
+        var role = o.draft;
+        switch (o.field) {
+            .name => {
+                o.saved.checkRoleName(text) catch return o.setStatus(true, "Use 1 to 32 letters, digits, - or _");
+                for (o.saved.roles.items) |known| if (eql(known.name, text))
+                    return o.setStatus(true, "There's already a role with that name");
+                o.draft = .{ .name = text, .model = "auto" };
+                return o.beginField(.description);
+            },
+            .description => role.description = if (text.len > 0) text else null,
+            .prompt => role.prompt = if (text.len > 0) text else null,
+            .decider => {
+                if (text.len > 0) {
+                    _ = o.saved.setText(.decider, text) catch return o.setStatus(true, o.saved.message);
+                } else _ = o.saved.unset(.decider) catch return o.setStatus(true, o.saved.message);
+                o.clearInput();
+                o.mode = .browse;
+                return o.setStatus(false, if (text.len > 0) "Saved · m.decide uses it from the next start" else "m.decide is off from the next start");
+            },
+        }
+        if (o.adding and text.len == 0) return o.setStatus(true, "Say what it's for, so the right work and model go to it");
+        if (!try o.saveRole(role)) return;
+        const added = o.adding;
+        o.adding = false;
+        o.removing = false;
+        o.role_row = if (added) 0 else o.role_row;
+        o.clearInput();
+        o.mode = .role;
+        try o.setStatus(false, if (added) "Added · its model is picked automatically unless you choose one" else "Saved · applies to the next subagent");
     }
 
     fn toggleStats(o: *Overlay) !void {
@@ -541,6 +851,12 @@ pub const Overlay = struct {
     fn pickingModel(o: *Overlay, pressed: tui.Key) !void {
         if (o.job != null) return;
         if (move(&o.model_index, o.filtered.items.len, pressed)) return;
+        if (o.tabs.items.len > 0 and (pressed.code == .tab or pressed.code == .left or pressed.code == .right)) {
+            const back_one = pressed.code == .left or pressed.shift;
+            o.tab = (o.tab + if (back_one) o.tabs.items.len - 1 else 1) % o.tabs.items.len;
+            o.model_index = 0;
+            return o.rebuildFilter();
+        }
         switch (pressed.code) {
             .enter => try o.chooseModel(),
             .backspace, .delete => {
@@ -570,6 +886,7 @@ pub const Overlay = struct {
     fn chooseModel(o: *Overlay) !void {
         if (o.filtered.items.len == 0) return;
         const model = o.models.items[o.filtered.items[o.model_index]];
+        if (o.picking_role) return o.chooseRoleModel(model);
         const def = o.target_provider;
         o.saved.selectModel(if (def) |d| d.id else null, o.target_base, model) catch
             return o.setStatus(true, o.saved.message);
@@ -660,7 +977,7 @@ pub const Overlay = struct {
 
     fn draw(o: *Overlay, canvas: *tui.Canvas, size: tui.Size) !tui.Position {
         const wanted_height: usize = switch (o.mode) {
-            .browse => 12,
+            .browse => 13,
             .key => if (size.cols >= logo_min_cols + 6) 18 else 11,
             else => 18,
         };
@@ -686,7 +1003,12 @@ pub const Overlay = struct {
                 .browse => "Provider logins and model selection · this session keeps running",
                 .providers => if (o.signing_in) "Choose a provider to sign in to" else "Choose a provider · Enter signs in when needed",
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
-                .models => if (o.target_provider) |def|
+                .roles => "Subagents in a role run on its model with its instructions",
+                .role => std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
+                .field => if (o.field == .decider) "Decision model for m.decide" else if (o.field == .name) "Add a role" else std.fmt.bufPrint(&buf, "{s} {s}", .{ if (o.adding) "Add role" else "Role", o.draft.name }) catch "Role",
+                .models => if (o.picking_role)
+                    std.fmt.bufPrint(&buf, "Model for {s} · from every provider you're signed in to", .{o.draft.name}) catch "Models"
+                else if (o.target_provider) |def|
                     std.fmt.bufPrint(&buf, "Models from {s} · fetched from its catalog", .{def.name}) catch "Models"
                 else
                     "Models from the custom endpoint · fetched from its catalog",
@@ -704,6 +1026,9 @@ pub const Overlay = struct {
             .key => cursor = try o.drawKey(body, x, y),
             .login => cursor = try o.drawLogin(body, x, y),
             .models => cursor = try o.drawModels(body, x, y),
+            .roles => cursor = try o.drawRoles(body, x, y),
+            .role => cursor = try o.drawRole(body, x, y),
+            .field => cursor = try o.drawField(body, x, y),
         }
         y += body_rows + gap;
         if (status_rows > 0) {
@@ -718,7 +1043,10 @@ pub const Overlay = struct {
             .providers => if (o.signing_in) "↑↓ move · Enter sign in · Esc back" else "↑↓ move · Enter choose or sign in · L sign in again · Esc back",
             .key => "Enter sign in · Esc back",
             .login => if (o.awaiting_code) "Enter continue · Esc cancel" else "Waiting for sign-in · Esc cancels it",
-            .models => if (o.job != null) "Fetching the catalog · Esc cancels it" else "↑↓ move · type to filter · Enter choose · Esc back",
+            .roles => "↑↓ move · Enter open · A add · Esc back",
+            .role => "↑↓ move · Enter change · Esc back",
+            .field => if (o.field == .prompt) "Enter save · Ctrl-J new line · Ctrl-U clear · Esc cancel" else if (o.adding) "Enter continue · Esc cancel" else "Enter save · Esc cancel",
+            .models => if (o.job != null) "Fetching the catalog · Esc cancels it" else if (o.tabs.items.len > 2) "↑↓ move · ←→ provider · type to filter · Enter choose · Esc back" else "↑↓ move · type to filter · Enter choose · Esc back",
         }, dim);
         return cursor;
     }
@@ -752,9 +1080,18 @@ pub const Overlay = struct {
                     _ = try tui.drawPreview(body.sub(18, row, value_room, 1), "Not signed in", dim);
                 }
             } else if (i == 2) {
+                var buf: [32]u8 = undefined;
+                const count = o.saved.roles.items.len;
+                const text = if (count == 0) "None" else std.fmt.bufPrint(&buf, "{d} role{s}", .{ count, if (count == 1) "" else "s" }) catch "";
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), text, if (count == 0) dim else .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "models for subagents", dim);
+            } else if (i == 3) {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), o.saved.decider orelse "None", if (o.saved.decider == null) dim else .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "quick yes/no and sorting", dim);
+            } else if (i == 4) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.mode orelse .none), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "cost and speed · Enter for next", dim);
-            } else if (i == 3) {
+            } else if (i == 5) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.statsEnabled()) "On" else "Off", .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "↑ in ↓ out · tok/s", dim);
             } else {
@@ -824,6 +1161,13 @@ pub const Overlay = struct {
             list = body.sub(0, 1, body.cols, body.rows - 1);
             list_y += 1;
         }
+        // One provider needs no tabs beside All.
+        if (o.tabs.items.len > 2 and list.rows >= 5) {
+            var tabs: tui.Tabs = .{ .items = o.tabs.items, .selected = o.tab, .selected_style = .{ .fg = .cyan, .bold = true, .underline = true } };
+            try tabs.draw(list.sub(0, 0, list.cols, 1));
+            list = list.sub(0, 2, list.cols, list.rows - 2);
+            list_y += 2;
+        }
         if (o.filtered.items.len == 0) {
             _ = try tui.drawText(list, "Nothing in the catalog matches that filter.", .{ .style = dim });
             return cursor;
@@ -840,9 +1184,102 @@ pub const Overlay = struct {
             if (o.wanted_model) |wanted| if (eql(model, wanted)) {
                 _ = try list.text(1, row, "●", good);
             };
-            if (list.cols > 3) _ = try tui.drawPreview(list.sub(3, row, list.cols - 3, 1), model, if (selected) accent else .{});
+            if (list.cols <= 3) continue;
+            const style: tui.Style = if (selected) accent else .{};
+            if (!o.picking_role) {
+                _ = try tui.drawPreview(list.sub(3, row, list.cols - 3, 1), model, style);
+                continue;
+            }
+            if (eql(model, "auto")) {
+                var buf: [128]u8 = undefined;
+                const what = if (o.tab == 0) "picks one to suit the role" else std.fmt.bufPrint(&buf, "picks the best from {s} to suit the role", .{o.tabs.items[o.tab]}) catch "";
+                const used = try list.text(3, row, "auto", style);
+                _ = try tui.drawPreview(list.sub(@min(5 + used, list.cols), row, list.cols -| (5 + used), 1), what, dim);
+                continue;
+            }
+            // The tab already says which provider it is.
+            const shown = if (o.tab == 0) model else model[providerOf(model).len + 1 ..];
+            var x = 5 + try tui.drawPreview(list.sub(3, row, list.cols - 3, 1), shown, style);
+            for (o.saved.roles.items) |role| {
+                var buf: [320]u8 = undefined;
+                if (role.auto() or !eql(o.roleModel(&buf, role), model)) continue;
+                if (x + tui.textWidth(role.name) > list.cols) break;
+                x += 1 + try list.text(x, row, role.name, .{ .fg = .magenta });
+            }
         }
         return cursor;
+    }
+
+    fn drawRoles(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        const roles = o.saved.roles.items;
+        const total = roles.len + 1;
+        const first = firstRow(o.role_index, total, body.rows);
+        var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
+        for (first..@min(total, first + body.rows), 0..) |i, row| {
+            const selected = i == o.role_index;
+            const style: tui.Style = if (selected) accent else .{};
+            if (selected) {
+                _ = try body.text(0, row, "›", accent);
+                cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
+            }
+            if (i == roles.len) {
+                _ = try body.text(2, row, "+ Add a role", if (selected) accent else dim);
+                break;
+            }
+            const role = roles[i];
+            if (body.cols <= 24) {
+                _ = try tui.drawPreview(body.sub(2, row, body.cols -| 2, 1), role.name, style);
+                continue;
+            }
+            _ = try tui.drawPreview(body.sub(2, row, 14, 1), role.name, style);
+            var buf: [320]u8 = undefined;
+            const wide = body.cols > 60;
+            _ = try tui.drawPreview(body.sub(18, row, if (wide) 27 else body.cols - 18, 1), o.roleModel(&buf, role), .{});
+            if (wide) _ = try tui.drawPreview(body.sub(47, row, body.cols - 47, 1), role.description orelse role.prompt orelse "", dim);
+        }
+        return cursor;
+    }
+
+    fn drawRole(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
+        const step: usize = if (body.rows >= role_rows.len * 2 - 1) 2 else 1;
+        const first = firstRow(o.role_row, role_rows.len, body.rows);
+        for (first..@min(role_rows.len, first + body.rows)) |i| {
+            const row = (i - first) * step;
+            const selected = i == o.role_row;
+            if (selected) {
+                _ = try body.text(0, row, "›", accent);
+                cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
+            }
+            _ = try body.text(2, row, role_rows[i], if (selected) accent else .{});
+            if (body.cols <= 18) continue;
+            var buf: [320]u8 = undefined;
+            const value: ?[]const u8 = switch (i) {
+                0 => o.roleModel(&buf, o.draft),
+                1 => o.draft.description,
+                2 => o.draft.prompt,
+                3 => @tagName(o.draft.mode orelse .none),
+                else => "",
+            };
+            _ = try tui.drawPreview(body.sub(18, row, body.cols - 18, 1), value orelse "None", if (value == null) dim else .{});
+        }
+        return cursor;
+    }
+
+    fn drawField(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        const used = try tui.drawText(body, switch (o.field) {
+            .name => "A short name, such as review or task.",
+            .description => "What is it for? The model reads this to decide which work goes to the role, and auto picks a model from it.",
+            .prompt => "Instructions added to the system prompt of every subagent in this role.",
+            .decider => "laya for a local laya-serve, typesafe, openrouter/MODEL, or a System One URL with an optional #MODEL. Empty turns it off.",
+        }, .{ .style = dim });
+        const top = @min(body.rows -| 1, used + 1);
+        const area = body.sub(2, top, body.cols -| 2, body.rows - top);
+        _ = try body.text(0, top, "›", accent);
+        const at = try flow(null, area.cols, o.input.items, o.field_at, 0);
+        const skip = (at.row + 1) -| area.rows;
+        _ = try flow(area, area.cols, o.input.items, o.field_at, skip);
+        return .{ .row = 1 + body_y + top + at.row - skip, .col = panel_x + 5 + @min(at.col, area.cols -| 1) };
     }
 
     fn drawKey(o: *Overlay, full: tui.View, panel_x: usize, body_y: usize) !tui.Position {
@@ -886,6 +1323,43 @@ fn move(index: *usize, count: usize, pressed: tui.Key) bool {
     return true;
 }
 
+/// The provider in a `provider/model` list entry; no provider id has a slash.
+fn providerOf(entry: []const u8) []const u8 {
+    return entry[0 .. std.mem.findScalar(u8, entry, '/') orelse entry.len];
+}
+
+/// Lays text out in `cols`, breaking anywhere so the cursor's cell is easy
+/// to find. Draws from row `skip` when given a view.
+fn flow(view: ?tui.View, cols: usize, text: []const u8, cursor: usize, skip: usize) !tui.Position {
+    var at: tui.Position = .{ .row = 0, .col = 0 };
+    var row: usize = 0;
+    var col: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = @min(std.unicode.utf8ByteSequenceLength(text[i]) catch 1, text.len - i);
+        const part = text[i..][0..len];
+        const newline = part[0] == '\n';
+        const width = if (newline) 0 else tui.textWidth(part);
+        if (!newline and col + width > cols) {
+            row += 1;
+            col = 0;
+        }
+        if (i == cursor) at = .{ .row = row, .col = col };
+        if (newline) {
+            row += 1;
+            col = 0;
+        } else {
+            if (view) |v| if (row >= skip) {
+                _ = try v.text(col, row - skip, part, .{});
+            };
+            col += width;
+        }
+        i += len;
+    }
+    if (cursor >= text.len) at = .{ .row = row, .col = col };
+    return at;
+}
+
 fn containsIgnoreCase(text: []const u8, needle: []const u8) bool {
     if (needle.len > text.len) return false;
     for (0..text.len - needle.len + 1) |i|
@@ -911,6 +1385,97 @@ fn panelCommand(text: []const u8) ?enum { settings, login } {
 
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+test "Roles are added, given a model from any provider, edited and removed" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    try env.put("MCODE_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    var saved = try Settings.init(alloc, testing.io, &env);
+    var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
+    defer o.deinit();
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    const Do = struct {
+        fn press(over: *Overlay, code: tui.Code) !void {
+            try over.handle(.{ .key = .{ .code = code } });
+        }
+        fn shows(over: *Overlay, c: *tui.Canvas, a: Allocator, wanted: []const u8) !void {
+            for ([_]tui.Size{ .{ .cols = 14, .rows = 5 }, .{ .cols = 34, .rows = 9 }, .{ .cols = 90, .rows = 24 } }) |size|
+                _ = try over.draw(c, size);
+            var out: std.Io.Writer.Allocating = .init(a);
+            try c.write(&out.writer);
+            if (std.mem.find(u8, out.written(), wanted) == null) {
+                std.debug.print("missing {s} in:\n{s}\n", .{ wanted, out.written() });
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+
+    try o.openText("/settings roles");
+    try testing.expect(o.mode == .roles);
+    try Do.shows(&o, &canvas, alloc, "designer");
+    const shipped = saved.roles.items.len;
+    try Do.press(&o, .end);
+    try Do.shows(&o, &canvas, alloc, "+ Add a role");
+    try Do.press(&o, .enter);
+    try o.handle(.{ .paste = "bad name" });
+    try Do.press(&o, .enter);
+    try testing.expect(o.status_bad and o.field == .name);
+    try o.handle(.{ .key = .{ .code = .character, .char = 'u', .ctrl = true } });
+    try o.handle(.{ .paste = "audit" });
+    try Do.press(&o, .enter);
+    try Do.press(&o, .enter);
+    try testing.expect(o.status_bad and saved.roles.items.len == shipped);
+    try o.handle(.{ .paste = "finds bug" });
+    try Do.press(&o, .home);
+    try o.handle(.{ .paste = "really " });
+    try Do.shows(&o, &canvas, alloc, "really");
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .role and o.roles_changed);
+    try testing.expect(saved.roles.items[0].auto());
+    try testing.expectEqualStrings("really finds bug", saved.roles.items[0].description.?);
+
+    // The list spans providers; tabs and words narrow it.
+    o.mode = .models;
+    o.models_return = .role;
+    o.picking_role = true;
+    o.wanted_model = "auto";
+    try o.installModels("claude/opus-5\nclaude/haiku-5\nnvidia/z-ai/glm-5\n");
+    try testing.expectEqual(4, o.filtered.items.len);
+    try Do.shows(&o, &canvas, alloc, "nvidia");
+    try Do.press(&o, .right);
+    try testing.expectEqual(3, o.filtered.items.len);
+    try Do.press(&o, .enter);
+    try testing.expect(saved.roles.items[0].auto());
+    try testing.expectEqualStrings("claude", saved.roles.items[0].provider.?);
+    o.mode = .models;
+    try o.installModels("claude/opus-5\nclaude/haiku-5\nnvidia/z-ai/glm-5\n");
+    try o.handle(.{ .paste = "glm nvidia" });
+    try testing.expectEqual(1, o.filtered.items.len);
+    try Do.press(&o, .enter);
+    try testing.expectEqualStrings("z-ai/glm-5", saved.roles.items[0].model);
+    try testing.expectEqualStrings("nvidia", saved.roles.items[0].provider.?);
+    try testing.expectEqualStrings("really finds bug", saved.roles.items[0].description.?);
+
+    // Instructions keep their lines; removing takes a second Enter.
+    try Do.press(&o, .down);
+    try Do.press(&o, .down);
+    try Do.press(&o, .enter);
+    try o.handle(.{ .paste = "one\ntwo" });
+    try Do.shows(&o, &canvas, alloc, "two");
+    try Do.press(&o, .enter);
+    try testing.expectEqualStrings("one\ntwo", saved.roles.items[0].prompt.?);
+    try Do.press(&o, .end);
+    try Do.press(&o, .enter);
+    try testing.expectEqual(shipped + 1, saved.roles.items.len);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .roles and saved.roles.items.len == shipped);
 }
 
 test "Settings only logs in and chooses catalog models" {

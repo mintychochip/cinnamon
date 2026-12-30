@@ -28,7 +28,7 @@ pub const Definition = struct {
 pub const catalog = [_]Definition{
     .{ .id = "claude", .name = "Claude Pro/Max", .kind = .claude, .protocol = .anthropic, .base_url = "https://api.anthropic.com/v1", .default_model = "claude-sonnet-4-6" },
     .{ .id = "chatgpt", .name = "ChatGPT Plus/Pro (Codex)", .kind = .chatgpt, .protocol = .responses, .base_url = "https://chatgpt.com/backend-api", .default_model = "gpt-5.6-sol" },
-    .{ .id = "copilot", .name = "Muse", .kind = .copilot, .default_model = "gpt-5.6-sol" },
+    .{ .id = "copilot", .name = "GitHub Copilot", .kind = .copilot, .default_model = "gpt-5.6-sol" },
     .{ .id = "openrouter", .name = "OpenRouter", .kind = .openrouter, .base_url = "https://openrouter.ai/api/v1", .env_key = "OPENROUTER_API_KEY", .default_model = "openai/gpt-oss-120b" },
     .{ .id = "anthropic", .name = "Anthropic API", .kind = .api_key, .protocol = .anthropic, .base_url = "https://api.anthropic.com/v1", .env_key = "ANTHROPIC_API_KEY", .default_model = "claude-sonnet-4-6" },
     .{ .id = "openai", .name = "OpenAI API", .kind = .api_key, .base_url = "https://api.openai.com/v1", .env_key = "OPENAI_API_KEY", .default_model = "gpt-5.4-mini" },
@@ -57,6 +57,13 @@ pub const catalog = [_]Definition{
     .{ .id = "siliconflow", .name = "SiliconFlow", .kind = .api_key, .base_url = "https://api.siliconflow.com/v1", .env_key = "SILICONFLOW_API_KEY", .default_model = "Qwen/Qwen3.6-35B-A3B" },
     .{ .id = "venice", .name = "Venice", .kind = .api_key, .base_url = "https://api.venice.ai/api/v1", .env_key = "VENICE_API_KEY", .default_model = "openai-gpt-oss-120b" },
     .{ .id = "vercel", .name = "Vercel AI Gateway", .kind = .api_key, .base_url = "https://ai-gateway.vercel.sh/v1", .env_key = "AI_GATEWAY_API_KEY", .default_model = "openai/gpt-oss-120b" },
+    // Pay-as-you-go keys only: Meta limits Muse Code subscriptions to its
+    // own client and refuses their credential from any other.
+    .{ .id = "muse", .name = "Muse (Meta Model API)", .kind = .api_key, .base_url = "https://api.meta.ai/v1", .env_key = "META_API_KEY", .default_model = "muse-spark-1.3" },
+    // The base URL decides which of the two is billed, so each has its own
+    // key variable and neither can spend the other's balance by accident.
+    .{ .id = "stepfun", .name = "StepFun", .kind = .api_key, .base_url = "https://api.stepfun.ai/v1", .env_key = "STEP_API_KEY", .default_model = "step-5" },
+    .{ .id = "stepfun-plan", .name = "StepFun Step Plan", .kind = .api_key, .base_url = "https://api.stepfun.ai/step_plan/v1", .env_key = "STEP_PLAN_API_KEY", .default_model = "step-5" },
     .{ .id = "ollama", .name = "Ollama (local)", .kind = .local, .base_url = "http://localhost:11434/v1" },
     .{ .id = "lmstudio", .name = "LM Studio (local)", .kind = .local, .base_url = "http://localhost:1234/v1" },
     .{ .id = "llamacpp", .name = "llama.cpp (local)", .kind = .local, .base_url = "http://localhost:8080/v1" },
@@ -355,7 +362,7 @@ pub const Auth = struct {
             const account = (credential orelse return a.fail("run mcode login chatgpt", .{})).account_id orelse
                 return a.fail("the ChatGPT sign-in has no account id; log in again", .{});
             cfg.endpoint = try std.fmt.allocPrint(a.arena, "{s}/codex/responses", .{std.mem.trimEnd(u8, base, "/")});
-            cfg.models_url = try std.fmt.allocPrint(a.arena, "{s}/codex/models", .{std.mem.trimEnd(u8, base, "/")});
+            cfg.models_url = try std.fmt.allocPrint(a.arena, "{s}/codex/models?client_version=1.0.0", .{std.mem.trimEnd(u8, base, "/")});
             cfg.headers = try a.joinHeaders(cfg.headers, &.{
                 .{ .name = "chatgpt-account-id", .value = account },
                 .{ .name = "OpenAI-Beta", .value = "responses=experimental" },
@@ -933,7 +940,7 @@ test "authorization input in every shape" {
 }
 
 test "catalog ids are unique and complete" {
-    try std.testing.expectEqual(34, catalog.len);
+    try std.testing.expectEqual(37, catalog.len);
     for (catalog, 0..) |d, i| {
         try std.testing.expect(d.id.len > 0 and d.name.len > 0);
         if (d.kind != .copilot) try std.testing.expect(d.base_url.len > 0);
@@ -989,7 +996,7 @@ test "every catalog provider resolves credentials, model and endpoints" {
             .anthropic => "/messages",
             .responses => "/responses",
         }));
-        try std.testing.expect(std.mem.endsWith(u8, cfg.models_url, if (d.kind == .chatgpt) "/codex/models" else "/models"));
+        try std.testing.expect(std.mem.endsWith(u8, cfg.models_url, if (d.kind == .chatgpt) "/codex/models?client_version=1.0.0" else "/models"));
         const wanted = if (d.protocol == .anthropic and d.kind == .api_key) "x-api-key" else "Authorization";
         var found = false;
         for (cfg.headers) |header| if (std.mem.eql(u8, header.name, wanted)) {

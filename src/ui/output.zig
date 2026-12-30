@@ -238,9 +238,42 @@ pub const Output = struct {
         _ = linux.write(3, line.ptr, line.len);
     }
 
+    /// Puts a subagent's row up while its model is still being picked. The
+    /// agent's own start finds the row there and changes nothing.
+    pub fn agentChoosing(depth: u8, task: []const u8) void {
+        forward("start\t{d}\t{d}\t{s}\n", .{ linux.getpid(), depth, firstLine(std.mem.trim(u8, task, " \t\r\n"), 512) });
+        forward("tool\t{d}\tpicking a model\n", .{linux.getpid()});
+    }
+
     /// A subagent's context size after a reply, for its progress row.
     pub fn contextUsed(o: *Output, tokens: u64) void {
         if (o.mode == .agent) forward("context\t{d}\t{d}\n", .{ linux.getpid(), tokens });
+    }
+
+    /// What a subagent runs as, for the detail under its row: role, model,
+    /// what its system prompt is made of, and the start of the role prompt.
+    pub fn agentAbout(o: *Output, role: []const u8, model: []const u8, system: []const u8, prompt: []const u8) void {
+        if (o.mode != .agent) return;
+        var buf: [1024]u8 = undefined;
+        var w = Writer.fixed(&buf);
+        for ([_][]const u8{ role, model, system, prompt }, [_]usize{ 32, 160, 120, 600 }, 0..) |text, max, i| {
+            if (i > 0) w.writeByte('\t') catch return;
+            // Fields are tab-separated on one line, so whitespace folds.
+            var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+            var used: usize = 0;
+            while (words.next()) |word| {
+                const part = firstLine(word, max -| (used + 1));
+                if (used > 0) w.writeByte(' ') catch return;
+                w.writeAll(part) catch return;
+                used += part.len + 1;
+                if (part.len < word.len) {
+                    w.writeAll("…") catch return;
+                    break;
+                }
+            }
+        }
+        forward("about\t{d}\t{s}\n", .{ linux.getpid(), w.buffered() });
+        forward("tool\t{d}\t\n", .{linux.getpid()});
     }
 
     pub fn childProgress(ctx: *anyopaque, line: []const u8) Writer.Error!void {
@@ -282,6 +315,17 @@ pub const Output = struct {
         const entry = o.findActivity(.agent, id) orelse return;
         if (std.mem.eql(u8, "tool", kind)) {
             try o.setBuffer(&entry.step, fields.rest());
+            try o.prepare();
+            try o.renderActivities();
+            try o.showLive();
+        } else if (std.mem.eql(u8, "about", kind)) {
+            const about = fields.rest();
+            const role = about[0 .. std.mem.findScalar(u8, about, '\t') orelse return];
+            try o.setBuffer(&entry.about, about);
+            if (role.len > 0) {
+                try o.setBuffer(&entry.name, "subagent ");
+                entry.name.appendSlice(o.allocator, role) catch return error.WriteFailed;
+            }
             try o.prepare();
             try o.renderActivities();
             try o.showLive();
@@ -414,7 +458,36 @@ pub const Output = struct {
         return o.tty.todo.count;
     }
 
+    /// Tick off what a finished goal left open.
+    pub fn finishTodo(o: *Output) void {
+        _ = o.applyTodo("done", "");
+    }
+
+    /// Called once per round of tool calls. A list that has sat still for 2
+    /// rounds, then 4, 8 and so on, earns a line on a result the model is
+    /// about to read anyway, so keeping it current never costs a turn.
+    pub fn todoNudge(o: *Output, arena: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
+        const list = &o.tty.todo;
+        if (list.count == 0 or list.done) return null;
+        if (list.touched) {
+            list.touched = false;
+            list.idle = 0;
+            return null;
+        }
+        list.idle += 1;
+        if (list.idle < 2 or !std.math.isPowerOfTwo(list.idle)) return null;
+        return try std.fmt.allocPrint(arena, "\n[mcode: the task list still shows {d}/{d}, \"{s}\". If that step is finished, put m.todo N or m.todo done in your next script; don't spend a turn only on this.]", .{
+            list.current + 1, list.count, list.items[list.current].slice(),
+        });
+    }
+
     fn applyTodo(o: *Output, action: []const u8, rest: []const u8) bool {
+        const changed = o.changeTodo(action, rest);
+        if (changed) o.tty.todo.touched = true;
+        return changed;
+    }
+
+    fn changeTodo(o: *Output, action: []const u8, rest: []const u8) bool {
         const list = &o.tty.todo;
         if (std.mem.eql(u8, "set", action)) {
             var next: [max_todos]TodoItem = undefined;
@@ -1067,6 +1140,7 @@ pub const Output = struct {
         entry.started = o.tty.now;
         entry.context = 0;
         entry.step.clearRetainingCapacity();
+        entry.about.clearRetainingCapacity();
         // Event slices die with the call that produced them, and a tool
         // outlives that call, so its row owns copies in reused buffers.
         try o.setBuffer(&entry.id, id);
@@ -1132,22 +1206,26 @@ pub const Output = struct {
         const style: tui.Style = if (ok) .{ .fg = .green } else .{ .fg = .red };
         const x = @min(entry.indent, cols / 4);
         const raw = std.mem.trim(u8, entry.name.items, " \t\r\n");
-        const name_width = @min(16, @min(tui.textWidth(raw), cols -| (x + 2)));
+        const name_width = @min(nameRoom(entry, cols), @min(tui.textWidth(raw), cols -| (x + 2)));
         const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
         const detail_x = x + 2 + name_width + 2;
         const suffix_width = tui.textWidth(suffix);
         const room = if (cols > detail_x) cols - detail_x else 0;
+        var about_buf: [about_rows]AboutLine = undefined;
+        const about = aboutLines(entry, cols -| (x + 2), &about_buf);
         const fits_one = detail.len == 0 or room == 0 or
             tui.textWidth(detail) + (if (suffix.len > 0) suffix_width else 0) <= room;
         if (fits_one or room < 12) {
-            const view = try o.beginFrame(cols, top + 1);
+            const view = try o.beginFrame(cols, top + 1 + about.len);
+            try drawAbout(view, x + 2, top + 1, about);
             return drawActivity(view, cols, top, entry, icon, style, suffix, false);
         }
         var lines: [16][]const u8 = undefined;
         const count = wrapActivityDetail(detail, room, suffix_width, &lines);
-        const view = try o.beginFrame(cols, top + count);
+        const view = try o.beginFrame(cols, top + count + about.len);
+        try drawAbout(view, x + 2, top + count, about);
         _ = view.text(x, top, icon, style) catch return error.WriteFailed;
-        _ = tui.drawPreview(view.sub(x + 2, top, @min(16, cols -| (x + 2)), 1), raw, dim_style) catch return error.WriteFailed;
+        _ = tui.drawPreview(view.sub(x + 2, top, @min(nameRoom(entry, cols), cols -| (x + 2)), 1), raw, dim_style) catch return error.WriteFailed;
         for (lines[0..count], 0..) |line, i| {
             const is_last = i + 1 == count;
             if (is_last and suffix.len > 0 and room > suffix_width + 4) {
@@ -1171,8 +1249,10 @@ pub const Output = struct {
         try o.flushPending();
         o.endTextBlock();
         o.armActivityBlank();
-        const top: usize = @intFromBool(o.tty.activity_blank);
-        o.tty.activity_blank = false;
+        // A diff stands apart from the rows around it; bare reads stack.
+        const diff = !elided and report.lines.len > 0;
+        const top: usize = @intFromBool(o.tty.activity_blank or (diff and o.tty.last == .activity));
+        o.tty.activity_blank = diff;
         const text = if (elided) "" else line;
         try o.record(.{ .change = .{ .text = text, .top = top } });
         try o.drawChange(o.transcriptCols(), if (elided) null else report, top);
@@ -1196,23 +1276,37 @@ pub const Output = struct {
         const view = try o.beginFrame(cols, top + 1 + r.count() + @intFromBool(hidden > 0));
         defer o.shade(top, .ok);
 
-        var col = x;
-        if (r.depth > 0) col += view.text(col, top, "subagent ", dim_style) catch return error.WriteFailed;
-        col += view.text(col, top, @tagName(r.kind), dim_style) catch return error.WriteFailed;
-        col += 1;
+        // The bullet sits in the column the tool row's icon uses.
+        if (x >= 2) _ = view.text(x - 2, top, "●", if (r.kind == .read) dim_style else .{ .fg = .green }) catch return error.WriteFailed;
+        const verb = switch (r.kind) {
+            .read => "Read ",
+            .write => "Write ",
+            .edit => "Edit ",
+        };
+        var col = x + (view.text(x, top, verb, .{ .bold = true }) catch return error.WriteFailed);
         var buf: [64]u8 = undefined;
+        var removed_buf: [16]u8 = undefined;
+        // An edit's line numbers are already beside its lines.
         const where = switch (r.kind) {
             .read => if (r.end < r.line) " (empty)" else std.fmt.bufPrint(&buf, ":{d}-{d}", .{ r.line, r.end }) catch unreachable,
             .write => std.fmt.bufPrint(&buf, "  {d} line{s}", .{ r.added, if (r.added == 1) "" else "s" }) catch unreachable,
-            .edit => std.fmt.bufPrint(&buf, ":{d}  -{d} +{d}", .{ r.line, r.removed, r.added }) catch unreachable,
+            .edit => if (r.added == 0) " " else std.fmt.bufPrint(&buf, "  +{d}", .{r.added}) catch unreachable,
         };
-        col += try clipped(view, col, top, cols -| (col + tui.textWidth(where)), r.path, .{ .fg = .{ .indexed = 75 } });
-        _ = view.text(col, top, where, dim_style) catch return error.WriteFailed;
+        const removed = if (r.kind != .edit or r.removed == 0) "" else std.fmt.bufPrint(&removed_buf, " -{d}", .{r.removed}) catch unreachable;
+        const owner = if (r.depth > 0) "  subagent" else "";
+        col += try drawPath(view, col, top, cols -| (col + tui.textWidth(where) + removed.len + owner.len), r.path);
+        col += view.text(col, top, where, if (r.kind == .edit) .{ .fg = .green } else dim_style) catch return error.WriteFailed;
+        col += view.text(col, top, removed, .{ .fg = .red }) catch return error.WriteFailed;
+        _ = view.text(col, top, owner, dim_style) catch return error.WriteFailed;
 
         var it = r.iterator();
         var row = top + 1;
         var old = r.line;
         var new = r.line;
+        const lang: tui.highlight.Lang = .fromName(std.fs.path.basename(r.path));
+        // Each side is its own text, so what one leaves open stays there.
+        var old_state: tui.highlight.State = .{};
+        var new_state: tui.highlight.State = .{};
         while (it.next()) |text| : (row += 1) {
             const number = if (text[0] == '-') &old else &new;
             const label = std.fmt.bufPrint(&buf, "{d:>5} ", .{number.*}) catch unreachable;
@@ -1220,12 +1314,45 @@ pub const Output = struct {
             const style: tui.Style = .{ .fg = if (text[0] == '-') .red else .green };
             const at = x + (view.text(x, row, label, dim_style) catch return error.WriteFailed);
             _ = view.text(at, row, text[0..1], style) catch return error.WriteFailed;
-            _ = try clipped(view, at + 2, row, cols -| (at + 2), text[1..], style);
+            // The sign says which side a line is on; its code keeps its colours.
+            const state = if (text[0] == '-') &old_state else &new_state;
+            state.* = try drawSource(view, at + 2, row, cols -| (at + 2), text[1..], if (lang == .plain) style else .{}, lang, state.*);
         }
         if (hidden > 0) {
             const more = std.fmt.bufPrint(&buf, "… {d} more changed line{s}", .{ hidden, if (hidden == 1) "" else "s" }) catch unreachable;
             _ = view.text(@min(x + 6, cols -| 1), row, more, dim_style) catch return error.WriteFailed;
         }
+    }
+
+    /// The file name stands out from its directory, and leading
+    /// directories go first when the row is too narrow.
+    fn drawPath(view: tui.View, x: usize, y: usize, room: usize, path: []const u8) Writer.Error!usize {
+        const name = if (std.mem.findScalarLast(u8, path, '/')) |i| i + 1 else 0;
+        const name_style: tui.Style = .{ .fg = .{ .indexed = 75 } };
+        var from: usize = 0;
+        while (from < name and tui.textWidth(path[from..]) + @as(usize, if (from > 0) 2 else 0) > room)
+            from = 1 + (std.mem.findScalarPos(u8, path, from, '/') orelse unreachable);
+        var used: usize = 0;
+        if (from > 0 and tui.textWidth(path[from..]) + 2 <= room)
+            used += view.text(x, y, "…/", dim_style) catch return error.WriteFailed;
+        used += view.text(x + used, y, path[from..name], dim_style) catch return error.WriteFailed;
+        return used + try clipped(view, x + used, y, room - used, path[name..], name_style);
+    }
+
+    /// One row of source with its syntax coloured. Returns what the line
+    /// leaves open, even when the row was too narrow to show all of it.
+    fn drawSource(view: tui.View, x: usize, y: usize, room: usize, text: []const u8, style: tui.Style, lang: tui.highlight.Lang, state: tui.highlight.State) Writer.Error!tui.highlight.State {
+        const used = try clipped(view, x, y, room, text, style);
+        const shown = if (tui.textWidth(text) > room) used -| 1 else used;
+        var tokens: tui.highlight.Tokens = .{ .text = text, .lang = lang, .state = state };
+        var col: usize = 0;
+        while (tokens.next()) |token| {
+            const width = tui.textWidth(token.text);
+            if (col < shown and !std.meta.eql(token.style, tui.Style{}))
+                view.paint(x + col, y, @min(width, shown - col), token.style);
+            col += width;
+        }
+        return tokens.state;
     }
 
     /// One row of source as written, indentation included.
@@ -1519,6 +1646,8 @@ pub const Output = struct {
                     block.rows = md.image.render(b.source, .{ .cols = width, .rows = md.svg_rows }) catch return error.WriteFailed;
                 } else if (block.chart != null) {
                     block = (md.mermaidBlock(width, b.source) catch return error.WriteFailed) orelse return error.WriteFailed;
+                } else if (block.bar_chart != null) {
+                    block = (md.barBlock(width, b.source) catch return error.WriteFailed) orelse return error.WriteFailed;
                 } else if (!block.rule) {
                     block.x = @min(block.x, width - 1);
                     block.rows = tui.measureSpans(width - block.x, block.spans, .{ .wrap = block.wrap, .hanging = block.hanging });
@@ -1577,16 +1706,18 @@ const Journal = struct {
             .prompt => |*text| text.* = try a.dupe(u8, text.*),
             .spans => |*s| s.spans = try ownSpans(a, s.spans),
             .block => |*b| {
-                const drawn = b.block.image != null or b.block.chart != null;
+                const drawn = b.block.image != null or b.block.chart != null or b.block.bar_chart != null;
                 b.source = if (drawn) try a.dupe(u8, b.source) else "";
                 b.block.spans = if (drawn) &.{} else try ownSpans(a, b.block.spans);
             },
             .activity => |*v| {
                 const name = try a.dupe(u8, v.entry.name.items);
                 const detail = try a.dupe(u8, v.entry.detail.items);
+                const about = try a.dupe(u8, v.entry.about.items);
                 v.entry = .{ .kind = v.entry.kind, .indent = v.entry.indent, .depth = v.entry.depth };
                 v.entry.name = .fromOwnedSlice(name);
                 v.entry.detail = .fromOwnedSlice(detail);
+                v.entry.about = .fromOwnedSlice(about);
                 v.suffix = try a.dupe(u8, v.suffix);
             },
             .change => |*c| c.text = try a.dupe(u8, c.text),
@@ -1693,6 +1824,9 @@ const TodoList = struct {
     current: usize = 0,
     done: bool = false,
     visible: bool = true,
+    /// Updated during this round of tool calls, and rounds since then.
+    touched: bool = false,
+    idle: usize = 0,
 
     fn doneCount(self: *const TodoList) usize {
         return if (self.done) self.count else self.current;
@@ -1717,7 +1851,43 @@ const Activity = struct {
     id: std.ArrayList(u8) = .empty,
     name: std.ArrayList(u8) = .empty,
     detail: std.ArrayList(u8) = .empty,
+    /// A subagent's role, model, system prompt and role prompt, tab-separated.
+    about: std.ArrayList(u8) = .empty,
 };
+
+/// A role name shares the column with "subagent".
+fn nameRoom(entry: *const Activity, cols: usize) usize {
+    return if (entry.kind == .agent) @max(16, @min(41, cols / 3)) else 16;
+}
+
+const AboutLine = struct { label: []const u8, text: []const u8 };
+const about_label = 13;
+const about_rows = 9;
+
+/// The rows under a finished subagent, at most three for each field.
+fn aboutLines(entry: *const Activity, cols: usize, out: *[about_rows]AboutLine) []const AboutLine {
+    if (entry.about.items.len == 0 or cols < about_label + 12) return &.{};
+    var fields = std.mem.splitScalar(u8, entry.about.items, '\t');
+    _ = fields.first();
+    var count: usize = 0;
+    for ([_][]const u8{ "model", "system prompt", "role prompt" }) |label| {
+        const text = fields.next() orelse break;
+        var lines: [3][]const u8 = undefined;
+        for (lines[0..wrapActivityDetail(text, cols - about_label - 2, 0, &lines)], 0..) |line, i| {
+            out[count] = .{ .label = if (i == 0) label else "", .text = line };
+            count += 1;
+        }
+    }
+    return out[0..count];
+}
+
+fn drawAbout(view: tui.View, x: usize, top: usize, lines: []const AboutLine) Writer.Error!void {
+    for (lines, top..) |line, y| {
+        _ = view.text(x, y, line.label, dim_style) catch return error.WriteFailed;
+        const at = x + about_label + 2;
+        _ = tui.drawPreview(view.sub(at, y, view.cols -| at, 1), line.text, .{}) catch return error.WriteFailed;
+    }
+}
 
 /// Share of the model's context window, or plain tokens when the
 /// provider doesn't list a limit.
@@ -1863,6 +2033,7 @@ const Tty = struct {
             entry.name.deinit(allocator);
             entry.detail.deinit(allocator);
             entry.step.deinit(allocator);
+            entry.about.deinit(allocator);
         }
         t.activities.deinit(allocator);
     }
@@ -1988,7 +2159,7 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
     const name = if (running and std.mem.eql(u8, raw, "execute")) "Running" else raw;
     // The command is the news and the tool name is furniture, so the
     // emphasis follows the detail.
-    cursor += tui.drawPreview(view.sub(cursor, row, @min(16, cols - cursor), 1), name, dim_style) catch return error.WriteFailed;
+    cursor += tui.drawPreview(view.sub(cursor, row, @min(nameRoom(entry, cols), cols - cursor), 1), name, dim_style) catch return error.WriteFailed;
     const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
     if (detail.len > 0 and cols > cursor + 2) {
         cursor += 2;
@@ -2488,6 +2659,22 @@ test "todo panel respects row budgets across normal, short, tiny, resized, and h
     try expectPlain(crowded, "Tasks 7/12 · T8");
     try expectPlain(crowded, "Ask…");
 
+    // A list that sits still earns a nudge, less often each time.
+    {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try testing.expect(o.applyTodo("set", "First\tSecond"));
+        for ([_]bool{ false, false, true, false, true, false, false, false, true }) |wanted|
+            try testing.expectEqual(wanted, try o.todoNudge(a) != null);
+        try testing.expect(o.applyTodo("at", "2"));
+        try testing.expect(try o.todoNudge(a) == null);
+        try testing.expect(try o.todoNudge(a) == null);
+        try testing.expect(std.mem.find(u8, (try o.todoNudge(a)).?, "2/2, \"Second\"") != null);
+        o.finishTodo();
+        try testing.expect(o.tty.todo.done);
+        for (0..4) |_| try testing.expect(try o.todoNudge(a) == null);
+    }
     // clearTodo resets state for /new.
     o.clearTodo();
     try testing.expectEqual(@as(usize, 0), o.todoCount());
@@ -2748,6 +2935,39 @@ test "streamed SVG diagrams commit through the transcript" {
     try testing.expect(before < diagram and diagram < after);
     // The unfinished diagram wasn't swallowed; done flushed it as code.
     try expectPlain(rendered, "│ svg\n  │ <svg viewBox=\"0 0 1 1\">");
+}
+
+test "a streamed bar chart commits and its journal copy redraws narrower" {
+    const testing = std.testing;
+    var out_buf: [32768]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    var plain_buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var err = Writer.fixed(&err_buf);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 81, .rows = 24 };
+
+    try o.emit(.{ .text = "Results.\n\n```cha" });
+    try o.emit(.{ .text = "rt\ntitle: Parse time\nunit: ms\nbetter: lower\nbaseline: 142.0 ±3.1\nsimd scan: 98.2 ±1.5 kept\narena reuse: 141.0 dropped\n``" });
+    try o.emit(.{ .text = "`\n\nAfter it." });
+    try o.emit(.done);
+    const rendered = plainText(out.buffered(), &plain_buf);
+    try expectPlain(rendered, "Parse time  lower is better");
+    try expectPlain(rendered, "-30.8%");
+    try testing.expect(std.mem.find(u8, rendered, "better: lower") == null);
+    try testing.expect(std.mem.find(u8, rendered, "dropped").? < std.mem.find(u8, rendered, "After it.").?);
+
+    // The journal owns the source, so a chart outlives the stream.
+    var owned: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owned.deinit();
+    var md = tui.Markdown.init(testing.allocator);
+    defer md.deinit();
+    for ([_][]const u8{ "```chart", "a: 1", "b: 2" }) |line| _ = try md.push(60, line, false);
+    const block = (try md.push(60, "```", false)).?;
+    const item = try Journal.own(owned.allocator(), .{ .block = .{ .block = block, .source = md.source.items, .top = 0, .gutter = false } });
+    try testing.expectEqualStrings("a: 1\nb: 2\n", item.block.source);
+    try testing.expectEqual(@as(usize, 2), (try md.barBlock(30, item.block.source)).?.rows);
 }
 
 test "an execute Mermaid detail commits above its tool row" {
@@ -3283,6 +3503,30 @@ test "transcript blocks are shaded by kind and replies are not" {
     }
 }
 
+test "a finished subagent shows its role, model and prompts" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var plain: [16384]u8 = undefined;
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    try o.emit(.{ .tool_start = .{ .id = "a", .name = "execute", .arguments = "", .display = "delegate" } });
+    try Output.childProgress(&o, "about\t101\treview\tm\ts\tp");
+    try Output.childProgress(&o, "start\t101\t1\tcheck the diff");
+    try Output.childProgress(&o, "about\t101\treview\tbig-1\tmcode built-in, 9.0 KB\tBe strict.\x1b[2J " ++ @as([400]u8, @splat('w')));
+    out.clearRetainingCapacity();
+    try Output.childProgress(&o, "end\t101\t1\t1200");
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b[2J") == null);
+    const seen = plainText(out.written(), &plain);
+    for ([_][]const u8{ "✓ subagent review  check the diff · 1.2s", "model          big-1", "system prompt  mcode built-in, 9.0 KB", "role prompt    Be strict." }) |wanted|
+        try expectPlain(seen, wanted);
+    for ([_]usize{ 1, 8, 20, 40 }) |cols| for (o.tty.journal.entries.items) |*entry| switch (entry.item) {
+        .activity => |*a| try o.drawCommitted(cols, &a.entry, a.ok, a.suffix, a.top),
+        else => {},
+    };
+}
+
 test "file changes settle inline, bounded, and redraw at another width" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
@@ -3301,9 +3545,25 @@ test "file changes settle inline, bounded, and redraw at another width" {
     try Output.childProgress(&o, edit);
     try testing.expect(std.mem.find(u8, out.written(), "\x1b[2J") == null);
     const seen = plainText(out.written(), &plain);
-    for ([_][]const u8{ "edit src/a.zig:12  -1 +5", "12 -     old", "12 +     new", "… 4 more changed lines" }) |wanted|
+    for ([_][]const u8{ "● Edit src/a.zig  +5 -1", "12 -     old", "12 +     new", "… 4 more changed lines" }) |wanted|
         try expectPlain(seen, wanted);
     for ([_]usize{ 1, 2, 8, 20 }) |cols| try o.drawChange(cols, change.Report.parse(edit), 1);
+
+    // Code keeps its syntax colours, and an unknown file its diff colours.
+    out.clearRetainingCapacity();
+    try Output.childProgress(&o, "write\t7\t0\t1\t0\tsrc/b.zig\t0\t1\t+const x = 1;");
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b[35") != null);
+    try expectPlain(plainText(out.written(), &plain), "1 + const x = 1;");
+    out.clearRetainingCapacity();
+    try Output.childProgress(&o, "write\t7\t0\t1\t0\tnotes.unknown\t0\t1\t+const x = 1;");
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b[35") == null);
+
+    // The next diff gets a gap, and a narrow row keeps the file name.
+    o.tty.screen_override = .{ .cols = 34, .rows = 24 };
+    out.clearRetainingCapacity();
+    try Output.childProgress(&o, "edit\t7\t0\t3\t0\tvery/long/directory/names/b.zig\t0\t1\t+x");
+    try testing.expect(o.tty.activity_blank);
+    try expectPlain(plainText(out.written(), &plain), "\n  ● Edit …/names/b.zig  +1");
 
     for (0..max_changes + 20) |_| try Output.childProgress(&o, "read\t7\t0\t1\t9\tb.txt\t0\t0");
     try testing.expectEqual(max_changes + 1, o.tty.changes);

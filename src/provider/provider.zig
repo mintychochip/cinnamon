@@ -97,7 +97,8 @@ pub const Reply = struct {
             r.tokens.update(e.usage);
             try r.servedSpeed(arena, e.usage);
             if (e.delta) |d| {
-                if (d.stop_reason) |reason| r.truncated = std.mem.eql(u8, reason, "max_tokens");
+                if (d.stop_reason) |reason| r.truncated = std.mem.eql(u8, reason, "max_tokens") or
+                    std.mem.eql(u8, reason, "model_context_window_exceeded");
             }
         } else if (std.mem.eql(u8, e.type, "message_stop")) {
             r.finished = true;
@@ -166,7 +167,10 @@ pub const Reply = struct {
         }
         if (choice.finish_reason) |reason| {
             r.finished = true;
-            r.truncated = std.mem.eql(u8, reason, "length");
+            // Mistral and Z.AI have their own names for a full context.
+            r.truncated = for ([_][]const u8{ "length", "model_length", "model_context_window_exceeded" }) |name| {
+                if (std.mem.eql(u8, reason, name)) break true;
+            } else false;
         }
     }
 };
@@ -296,7 +300,6 @@ const TimingState = struct {
         return s.started.durationTo(std.Io.Clock.awake.now(s.io)).toMilliseconds();
     }
 };
-
 
 pub const Provider = struct {
     gpa: Allocator,

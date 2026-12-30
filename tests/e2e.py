@@ -401,7 +401,8 @@ def roles(*args, stdin=None):
 elsewhere = Mock()
 try:
     for args, stdin in ((("login", "groq", "--base-url", elsewhere.url, "--api-key", "-"), "groq-key\n"),
-                        (("settings", "role", "set", "fast", "mock-2", "--description", "simple lookups"), None),
+                        (("settings", "role", "set", "fast", "mock-2", "--description", "simple lookups",
+                          "--prompt", "Answer briefly.\nCite files."), None),
                         (("settings", "role", "set", "deep", "big-1", "--provider", "groq"), None)):
         r = roles(*args, stdin=stdin)
         assert r.returncode == 0, (args, r.stdout, r.stderr)
@@ -429,10 +430,59 @@ try:
           and [b["model"] for b, _ in elsewhere.requests] == ["big-1"]
           and elsewhere.requests[0][1].get("Authorization") == "Bearer groq-key",
           (r.returncode, r.stderr, mock.requests, elsewhere.requests))
+    systems = [b["messages"][0]["content"] for b, _ in mock.requests + elsewhere.requests]
+    check("a role prompt reaches only that role's subagent",
+          ["Answer briefly.\nCite files." in s for s in systems]
+          == [False, False, True, False, False, False], systems)
     check("only a role on another endpoint probes for usage again",
           "stream_options" not in mock.requests[2][0]
           and "stream_options" in elsewhere.requests[0][0],
           (mock.requests[2], elsewhere.requests))
+
+    r = roles("settings", "role", "set", "task", "--prompt", "Small edits only.")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    def deciding(answer, then):
+        mock.reset([execute("c1", "m.agent --role task 'look'\n"), *answer, *then])
+        elsewhere.reset([reply("picked answer")])
+        return run("-p", "delegate", environ=role_env)
+    r = deciding([reply("groq/made-up\n1. `groq/mock-2`\ncustom/mock-2")], [reply("Done.")])
+    asked = mock.requests[1][0]["messages"][-1]["content"]
+    check("a role without a model gets one picked from every provider's list",
+          r.returncode == 0 and len(mock.requests) == 3
+          and all(x in asked for x in ("Small edits only.", "custom/mock-1", "groq/mock-2"))
+          and [b["model"] for b, _ in elsewhere.requests] == ["mock-2"]
+          and "Small edits only." in elsewhere.requests[0][0]["messages"][0]["content"],
+          (r.stderr, mock.requests, elsewhere.requests))
+    r = deciding([], [reply("Done.")])
+    check("the ranking is reused without asking again",
+          r.returncode == 0 and len(mock.requests) == 2 and len(elsewhere.requests) == 1
+          and not mock.gets and not elsewhere.gets, (r.stderr, mock.requests, mock.gets))
+    roles("settings", "role", "set", "task", "--prompt", "Something else.")
+    r = deciding([reply("no idea")], [reply("parent answer"), reply("Done.")])
+    check("without a usable pick the subagent keeps its parent's model",
+          r.returncode == 0 and len(mock.requests) == 4 and not elsewhere.requests
+          and mock.requests[2][0]["model"] == "mock-1"
+          and "Something else." in mock.requests[2][0]["messages"][0]["content"], (r.stderr, mock.requests))
+    roles("settings", "role", "unset", "task")
+
+    mock.reset([execute("c1", "m.agent --provider groq --model other-1 'look'\nm.agent --model=mock-2 'look'\n"
+                              "m.agent --role fast --provider groq --model other-2 'look'\n"),
+                reply("here"), reply("Done.")])
+    elsewhere.reset([reply("there"), reply("with role")])
+    r = run("-p", "compare", environ=role_env)
+    check("a subagent can be given any provider and model for one run",
+          r.returncode == 0
+          and mock.requests[2][0]["messages"][3]["content"] == "there\nhere\nwith role\n"
+          and [b["model"] for b, _ in mock.requests] == ["mock-1", "mock-2", "mock-1"]
+          and [b["model"] for b, _ in elsewhere.requests] == ["other-1", "other-2"]
+          and elsewhere.requests[0][1].get("Authorization") == "Bearer groq-key"
+          and ["Answer briefly." in b["messages"][0]["content"] for b, _ in elsewhere.requests] == [False, True],
+          (r.stderr, mock.requests, elsewhere.requests))
+    mock.reset([execute("c1", "m.agent --provider groq 'look'\n"), reply("Seen.")])
+    r = run("-p", "compare", environ=role_env)
+    check("a provider without a model is refused before any request",
+          len(mock.requests) == 2 and "needs --model" in mock.requests[1][0]["messages"][3]["content"],
+          (r.stderr, mock.requests))
 
     mock.reset([execute("c1", "m.agent --role nope 'look'\ntouch after-role\n"), reply("Seen.")])
     r = run("-p", "delegate", environ=role_env)
@@ -444,8 +494,49 @@ finally:
     elsewhere.server.shutdown()
 mock.reset([reply("Plain.")])
 run("-p", "go")
-check("without roles the prompt doesn't mention them",
-      "--role" not in mock.requests[0][0]["messages"][0]["content"], mock.requests)
+check("the built-in roles are offered without any setup",
+      all(f"  {name} — model picked to suit it" in mock.requests[0][0]["messages"][0]["content"]
+          for name in ("task", "designer", "review", "scout"))
+      and "m.decide" not in mock.requests[0][0]["messages"][0]["content"], mock.requests)
+
+# A decision model answers typed questions for scripts over System One.
+def deciding_with(answer):
+    def step(handler):
+        decide_paths.append(handler.path)
+        data = json.dumps({"answers": {"q": answer}, "usage": {"input_tokens": 9}}).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+    return step
+decide_paths = []
+decide_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "decide-config"), "MCODE_API_KEY": "chat-key",
+              "MCODE_DECIDER_API_KEY": "decide-key"}
+r = subprocess.run([MCODE, "settings", "set", "decider", mock.url + "#tiny"], env=decide_env,
+                   capture_output=True, text=True, timeout=10)
+assert r.returncode == 0, r.stderr
+mock.reset([
+    execute("d1", "kind=$(m.decide 'What failed?' build='compile error' test <<<'x.c:1: error')\necho \"kind=$kind\"\n"
+                  "echo ok | m.decide 'Is it broken?'\n"
+                  "m.decide --min .9 'Sure?' a b <<<text || echo unsure\n"),
+    deciding_with({"type": "choice", "choice": "build", "probabilities": {"build": .8, "test": .2}}),
+    deciding_with({"type": "noul", "noul": .1}),
+    deciding_with({"type": "choice", "choice": "a", "probabilities": {"a": .6, "b": .4}}),
+    reply("Decided."),
+])
+r = run("-p", "go", environ=decide_env)
+asked = mock.requests[1][0]
+check("m.decide branches a script on a decision model's answer",
+      r.returncode == 0 and decide_paths == ["/v1/systemone"] * 3
+      and asked == {"state": "x.c:1: error\n", "model": "tiny", "questions": {"q": {
+          "type": "choice", "instructions": "What failed?",
+          "criteria": {"build": "compile error", "test": "test"}}}}
+      and mock.requests[1][1].get("Authorization") == "Bearer decide-key"
+      and "m.decide" in mock.requests[0][0]["messages"][0]["content"]
+      and all(x in mock.requests[4][0]["messages"][3]["content"]
+              for x in ("kind=build\nno\n", "unsure: a at 0.60", "\nunsure\n")),
+      (r.stderr, decide_paths, mock.requests))
 
 # --- AGENTS.md, piped stdin, malformed arguments ---------------------------
 (tmp / "AGENTS.md").write_text("Always frob the widget.")
@@ -462,6 +553,35 @@ check("AGENTS.md sits beside the system prompt, piped stdin included",
 check("malformed arguments not echoed back",
       mock.requests[1][0]["messages"][2]["tool_calls"][0]["function"]["arguments"] == "{}")
 (tmp / "AGENTS.md").unlink()
+
+# --- Plugins ----------------------------------------------------------------
+(tmp / "config" / "plugins" / "it's-not-valid").mkdir(parents=True)
+plugin = tmp / "config" / "plugins" / "shout"
+plugin.mkdir()
+(plugin / "shout.sh").write_text("#!/bin/sh\nprintf '%s|' \"$@\"; tr a-z A-Z\n")
+(plugin / "shout.sh").chmod(0o755)
+(plugin / "plugin.json").write_text(json.dumps({
+    "description": "Loud text", "instructions": "Shout sparingly.",
+    "tools": [{"name": "shout", "usage": "WORD", "description": "uppercases stdin",
+               "run": "shout.sh", "concepts": "loud"}],
+    "commands": [{"name": "louder", "description": "Say it louder", "prompt": "Louder: $ARGUMENTS!"}]}))
+mock.reset([execute("p1", "cd /\nm.parallel <<'JOBS'\nm.shout 'a b' c <<<hello\nJOBS"),
+            tool_call("p2", "search", json.dumps({"query": "loud"})), reply("Shouted.")])
+r = run("-p", "go")
+system = mock.requests[0][0]["messages"][0]["content"]
+check("a plugin tool runs from a script with its arguments and stdin",
+      r.returncode == 0 and "a b|c|HELLO" in mock.requests[1][0]["messages"][-1]["content"], (r.stderr, mock.requests))
+check("plugins reach the prompt and search",
+      "m.shout WORD — uppercases stdin" in system and "Shout sparingly." in system
+      and "m.shout WORD" in mock.requests[2][0]["messages"][-1]["content"], system)
+check("an invalid plugin is reported and skipped", "names are 1 to 32" in r.stderr, r.stderr)
+mock.reset([reply("Plain.")])
+r = run("--no-tools", "-p", "go")
+check("--no-tools leaves plugins out",
+      "shout" not in json.dumps(mock.requests[0][0]) and "plugin" not in r.stderr, r.stderr)
+r = subprocess.run([MCODE, "plugins"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
+check("mcode plugins lists them", r.returncode == 1 and "m.shout" in r.stdout and "/louder" in r.stdout, r)
+shutil.rmtree(tmp / "config" / "plugins")
 
 # --- JSONL ------------------------------------------------------------------
 mock.reset([[chunk({"reasoning": "hmm"}), text("Hi")] + tool_call("c1", "nope", "{}"),
@@ -1555,10 +1675,12 @@ read_until("double Ctrl-C exits")
 send("show the work\r")
 seen = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", read_until("Inline done."))
 check("reads and edits show inline, a subagent's edits included",
-      all(x in seen for x in (b"read inline.txt:1-3", b"edit inline.txt:2  -1 +1",
-                              b"2 - old line", b"2 + new line", b"write made.txt  1 line",
-                              b"1 + hello", b"subagent edit inline.txt:1", b"1 + 1st"))
-      and b"subagent read" not in seen, seen)
+      all(x in seen for x in ("● Read inline.txt:1-3".encode(), "● Edit inline.txt  +1 -1".encode(),
+                              b"2 - old line", b"2 + new line", "● Write made.txt  1 line".encode(),
+                              b"1 + hello", b"Edit inline.txt  +1 -1  subagent", b"1 + 1st"))
+      and seen.count(b"Read inline.txt") == 1, seen)
+check("a finished subagent shows its model and what its system prompt holds",
+      b"mock-1" in seen and b"system prompt  mcode built-in" in seen and b"role prompt" not in seen, seen)
 check("inline rendering leaves results and the script's own fd 3 alone",
       mock.requests[1][0]["messages"][-1]["content"]
       == "first\nold line\nlast\nedited inline.txt at line 2\nwrote 6 bytes to made.txt\nedited inline.txt at line 3\n"
@@ -1797,10 +1919,11 @@ expected_providers = [
     "fireworks", "nvidia", "huggingface", "moonshot", "zai", "baseten",
     "deepinfra", "inception", "minimax", "nebius", "novita", "ollama-cloud",
     "ovhcloud", "sambanova", "scaleway", "siliconflow", "venice", "vercel",
+    "muse", "stepfun", "stepfun-plan",
     "ollama", "lmstudio", "llamacpp",
 ]
-check("providers lists exactly 34 providers with auth methods",
-      provider_ids == expected_providers and len(set(provider_ids)) == 34
+check("providers lists exactly 37 providers with auth methods",
+      provider_ids == expected_providers and len(set(provider_ids)) == 37
       and "*  groq" in r.stdout and "key saved" in r.stdout
       and "oauth/key" in r.stdout and "local/key" in r.stdout
       and "NVIDIA_API_KEY" in r.stdout and "AI_GATEWAY_API_KEY" in r.stdout,
@@ -1920,7 +2043,7 @@ def run_usage(environ, *args):
 
 r = bare("modes")
 check("modes covers every provider",
-      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:35]] == expected_providers,
+      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:38]] == expected_providers,
       r.stdout)
 sent = {}
 for ident, mode, model in (
@@ -2257,6 +2380,43 @@ check("/settings only logs in and chooses live catalog models",
       and mock.gets[1][1].get("Authorization") == "Bearer new-secret",
       (seen, panel, catalog, login_output, mock.requests, mock.gets, saved))
 
+before_roles = settings_file.read_text()
+mock.reset([reply("Knows roles.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave, [MCODE], environ=settings_env)
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send("/settings roles\r")
+read_until("Add a role")
+send("a")
+read_until("A short name")
+send("audit\r")
+read_until("What is it for?")
+send("Finds real bugs\r")
+read_until("Added")
+send("\r")
+read_until("groq/mock-1")
+send("mock-1\r")
+read_until("Saved groq/mock-1")
+send(b"\x1b")
+read_until("Add a role")
+send(b"\x1b")
+read_until("Provider login")
+send(b"\x1b")
+read_until("Ask mcode…")
+send("hello\r")
+read_until("Knows roles.")
+send("/exit\r")
+proc.wait(timeout=5)
+check("the panel adds a role, picks its model, and tells the model about it",
+      json.loads(settings_file.read_text())["roles"]
+      == {"audit": {"provider": "groq", "model": "mock-1", "description": "Finds real bugs"}}
+      and "audit — mock-1: Finds real bugs" in mock.requests[0][0]["messages"][0]["content"],
+      (settings_file.read_text(), mock.requests))
+settings_file.write_text(before_roles)
+
 check("token stats show by the composer and turn off in place",
       stats_hidden and interactive_asked, (stats_hidden, mock.requests))
 configured("settings", "set", "stats", "on")
@@ -2393,39 +2553,41 @@ pump("Tiny answer.")
 send("/exit\r")
 check("the anchored session exits cleanly", proc.wait(timeout=5) == 0)
 
-# Truncated Anthropic tool_use must not retry in a blind loop.
-def anthropic_truncated_tool(handler):
-    handler.sse_head()
-    events = [
-        ("message_start", {"type": "message_start", "message": {"usage": {"input_tokens": 10}}}),
-        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_trunc", "name": "execute", "input": {}}}),
-        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 16384}}),
-        ("message_stop", {"type": "message_stop"}),
-    ]
-    for name, data in events:
-        handler.send_chunk(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
-    handler.send_chunk(b"")
+# A truncated Anthropic tool_use gets one recovery request, not a blind loop.
+def anthropic_truncated_tool(ident="toolu_trunc"):
+    def step(handler):
+        handler.sse_head()
+        events = [
+            ("message_start", {"type": "message_start", "message": {"usage": {"input_tokens": 10}}}),
+            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": ident, "name": "execute", "input": {}}}),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 16384}}),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        for name, data in events:
+            handler.send_chunk(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
+        handler.send_chunk(b"")
+    return step
 
-mock.reset([anthropic_truncated_tool])
+mock.reset([anthropic_truncated_tool("toolu_trunc_1"), anthropic_truncated_tool("toolu_trunc_2")])
 r_trunc = subprocess.run(
     [MCODE, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock", "--json", "-p", "go"],
     cwd=tmp, env=env, capture_output=True, text=True, timeout=15,
 )
 trunc_events = [json.loads(line) for line in r_trunc.stdout.splitlines() if line.strip()]
-check("truncated Anthropic tool_use stops after one request without UnexpectedEndOfInput",
+check("repeated truncated Anthropic tool_use stops after one recovery without UnexpectedEndOfInput",
       r_trunc.returncode == 0
-      and len(mock.requests) == 1
+      and len(mock.requests) == 2
       and any(e.get("type") == "notice" and "output limit" in e.get("message", "") for e in trunc_events)
-      and any(e.get("type") == "tool_end" and not e.get("ok") and "output limit" in e.get("output", "") for e in trunc_events)
+      and sum(e.get("type") == "tool_end" and not e.get("ok") and "output limit" in e.get("output", "") for e in trunc_events) == 2
       and "UnexpectedEndOfInput" not in r_trunc.stdout,
       (r_trunc.returncode, r_trunc.stdout, r_trunc.stderr, len(mock.requests)))
 
-# Steering queued during a truncated Anthropic tool_use is discarded (with
-# notice) rather than leaking into the next unrelated turn.
+# Steering queued during the final truncated Anthropic tool_use is discarded
+# (with notice) rather than leaking into the next unrelated turn.
 trunc_gate = threading.Event()
 def gated_anthropic_truncated_tool(handler):
     trunc_gate.wait(15)
-    anthropic_truncated_tool(handler)
+    anthropic_truncated_tool("toolu_trunc_final")(handler)
 def anthropic_text(message):
     def step(handler):
         handler.sse_head()
@@ -2440,7 +2602,7 @@ def anthropic_text(message):
             handler.send_chunk(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
         handler.send_chunk(b"")
     return step
-mock.reset([gated_anthropic_truncated_tool, anthropic_text("Second answer.")])
+mock.reset([anthropic_truncated_tool("toolu_trunc_first"), gated_anthropic_truncated_tool, anthropic_text("Second answer.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave, [MCODE, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
@@ -2448,7 +2610,7 @@ os.close(slave)
 screen = Screen(16, 80)
 pump("double Ctrl-C exits")
 send("first turn\r")
-pump("Waiting for model")
+wait_requests(2)
 send("stale guidance\r")
 pump("Queued")
 trunc_gate.set()
@@ -2456,15 +2618,120 @@ lines = pump("Queued guidance not sent")
 first_reqs = len(mock.requests)
 send("second turn\r")
 lines2 = pump("Second answer.")
-check("steering queued during a truncated tool call is discarded and does not leak",
-      first_reqs == 1
-      and len(mock.requests) == 2
+check("steering queued during the final truncated tool call is discarded and does not leak",
+      first_reqs == 2
+      and len(mock.requests) == 3
       and any("output limit" in x for x in screen.scrollback + lines)
       and any("Queued guidance not sent" in x for x in screen.scrollback + lines)
       and all("stale guidance" not in json.dumps(b) for b, _ in mock.requests),
       (first_reqs, len(mock.requests), lines, lines2, screen.scrollback, mock.requests))
 send("/exit\r")
 check("the truncated-steering session exits cleanly", proc.wait(timeout=5) == 0)
+
+# Claude can hit max_tokens before streaming even one byte of the next
+# script. A turn with work behind it should recover without replaying it.
+def anthropic_execute(ident, script):
+    return [
+        {"type": "content_block_start", "index": 0,
+         "content_block": {"type": "tool_use", "id": ident, "name": "execute"}},
+        {"type": "content_block_delta", "index": 0,
+         "delta": {"type": "input_json_delta", "partial_json": json.dumps({"script": script})}},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+        {"type": "message_stop"},
+    ]
+
+mock.reset([
+    anthropic_execute("before", "printf before >> recovery"),
+    anthropic_execute("probe", "exit 1"),
+    anthropic_truncated_tool(),
+    anthropic_execute("smaller", "printf after >> recovery"),
+    anthropic_text("Recovered."),
+])
+recovered = subprocess.run(base + ["--protocol", "anthropic", "-p", "continue the edits"],
+                           cwd=tmp, env=env, capture_output=True, text=True, timeout=15)
+check("an empty cutoff mid-turn asks for a smaller call and runs only the replacement",
+      recovered.returncode == 0 and recovered.stdout == "Recovered.\n"
+      and len(mock.requests) == 5 and (tmp / "recovery").read_text() == "beforeafter",
+      (recovered.stdout, recovered.stderr, len(mock.requests)))
+retry_history = mock.requests[3][0]["messages"]
+skipped = retry_history[-1]["content"][0]
+check("the retry pairs the empty tool_use with an actionable error",
+      retry_history[-2]["content"][0]["input"] == {}
+      and skipped["tool_use_id"] == "toolu_trunc" and skipped["is_error"]
+      and "not run" in skipped["content"] and "smaller" in skipped["content"], retry_history)
+
+# The cap has to leave room for a large script on models that allow one.
+for model, extra, cap in (("claude-opus-5-6", [], 128000),
+                          ("claude-mock", [], 16384),
+                          ("claude-opus-5-6", ["--max-tokens", "77"], 77)):
+    mock.reset([anthropic_text("Capped.")])
+    capped = subprocess.run(
+        [MCODE, "--base-url", mock.url, "--protocol", "anthropic", "--model", model, *extra, "-p", "go"],
+        cwd=tmp, env=env, capture_output=True, text=True, timeout=15)
+    check(f"{model} {' '.join(extra)} sends max_tokens {cap}",
+          capped.returncode == 0 and mock.requests[0][0]["max_tokens"] == cap,
+          (capped.stdout, capped.stderr, [b.get("max_tokens") for b, _ in mock.requests]))
+
+# Every keyed provider gets its own field name, with and without a flag.
+short = {"groq", "fireworks", "nvidia", "baseten", "inception", "novita", "siliconflow"}
+plain_name = {"google", "deepseek", "mistral", "together", "nvidia", "huggingface", "zai",
+              "deepinfra", "novita", "siliconflow", "lmstudio", "ollama", "ollama-cloud",
+              "stepfun", "stepfun-plan"}
+cap_names = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+def caps(body):
+    return {k: body[k] for k in cap_names if k in body}
+def capped_run(ident, *args):
+    return subprocess.run([MCODE, "--provider", ident, "--base-url", mock.url, "--model", "m", *args, "-p", "go"],
+                          cwd=tmp, env=cap_env, capture_output=True, text=True, timeout=15)
+cap_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "cap-config")}
+wrong = []
+for ident in expected_providers[3:]:
+    if ident == "anthropic":
+        continue
+    login = subprocess.run([MCODE, "login", ident, "--base-url", mock.url, "--model", "m", "--api-key", "-"],
+                           cwd=tmp, env=cap_env, input="k\n", capture_output=True, text=True, timeout=15)
+    name = "max_tokens" if ident in plain_name else "max_completion_tokens"
+    for args, wanted in (((), {name: 32768} if ident in short else {}), (("--max-tokens", "77"), {name: 77})):
+        mock.reset([reply("ok")])
+        r = capped_run(ident, *args)
+        got = [caps(b) for b, _ in mock.requests]
+        if r.returncode != 0 or got != [wanted]:
+            wrong.append((ident, args, got, login.stderr, r.stderr))
+check("every keyed provider sends its own cap field and default", not wrong, wrong)
+
+def cut_call(ident, tokens, reason="length"):
+    return [chunk({"tool_calls": [{"index": 0, "id": ident, "type": "function",
+                                   "function": {"name": "execute", "arguments": '{"scr'}}]}),
+            {**finish(reason), "usage": {"prompt_tokens": 5, "completion_tokens": tokens}}]
+def cap_case(ident, steps, *args):
+    mock.reset(steps)
+    r = capped_run(ident, *args)
+    return r.returncode, [caps(b).get("max_tokens", caps(b).get("max_completion_tokens")) for b, _ in mock.requests]
+too_big = (400, "max_completion_tokens must be less than or equal to 16384")
+for name, got, wanted in (
+        ("a cutoff raises the cap for the recovery request",
+         cap_case("cerebras", [cut_call("a", 16000), reply("ok")]), (0, [None, 65536])),
+        ("a refused raise steps down",
+         cap_case("cerebras", [cut_call("a", 16000), too_big, reply("ok")]), (0, [None, 65536, 32768])),
+        ("a cutoff above the raised cap doesn't lower it",
+         cap_case("xai", [cut_call("a", 128000), reply("ok")]), (0, [None, None])),
+        ("a refused default steps down and stays down",
+         cap_case("groq", [too_big, execute("a", "true"), reply("ok")]), (0, [32768, 16384, 16384])),
+        ("a size limit drops the cap",
+         cap_case("groq", [(413, "Request too large"), reply("ok")]), (0, [32768, None])),
+        ("a user's cap is neither raised nor lowered",
+         cap_case("groq", [cut_call("a", 77), too_big, too_big], "--max-tokens", "77"), (1, [77, 77, 77])),
+        ("Mistral's model_length is a cutoff",
+         cap_case("mistral", [cut_call("a", 9000, "model_length"), reply("ok")]), (0, [None, 65536])),
+        ("Z.AI's full context is a cutoff",
+         cap_case("zai", [cut_call("a", 9000, "model_context_window_exceeded"), reply("ok")]), (0, [None, 65536]))):
+    check(name, got == wanted, (got, wanted))
+# Anthropic can't go without a cap, so stepping down ends in the error.
+mock.reset([(400, "max_tokens: 16384 > 8192"), anthropic_text("ok")])
+r = subprocess.run(base + ["--protocol", "anthropic", "-p", "go"], cwd=tmp, env=env,
+                   capture_output=True, text=True, timeout=15)
+check("a refused Anthropic cap steps down",
+      r.returncode == 0 and [b["max_tokens"] for b, _ in mock.requests] == [16384, 8192], (r.stderr, mock.requests))
 
 # Live m.todo panel, /todo toggle mid-turn, resize compaction, persistence,
 # settling to a single line, and /new reset.
@@ -2843,6 +3110,33 @@ check("the footer counts down, keeps the composer live, and Ctrl-C cancels",
       proc.wait(timeout=5) == 0 and len(mock.requests) == 2
       and mock.requests[1][0]["messages"][-1]["content"] == "draft kept", mock.requests)
 
+# A stale list is nudged on a tool result, and a finished goal closes it.
+mock.reset([
+    execute("n1", "m.todo <<'LIST'\nWrite it\nCheck it\nLIST"),
+    execute("n2", "echo one"),
+    execute("n3", "echo two"),
+    reply("Half way."),
+    reply("All checked.\n\nGOAL: DONE"),
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+screen = Screen(30, 100)
+pump("double Ctrl-C exits")
+send("/goal tidy up\r")
+lines = pump("Goal done in 2 turns.")
+nudged = [json.dumps(b["messages"][-1]) for b, _ in mock.requests]
+check("a task list left still is nudged on the next tool result",
+      len(nudged) == 5 and ["the task list still shows" in m for m in nudged] == [False, False, False, True, False]
+      and "Write it" in nudged[3], nudged)
+shown = screen.scrollback + lines
+check("the nudge stays out of the terminal", not any("still shows" in x for x in shown), shown)
+check("only a finished goal closes the list",
+      sum("Tasks 0/2" in x or "Tasks 1/2" in x for x in shown) == 1 and any("✓ 2 tasks" in x for x in shown), shown)
+send("/exit\r")
+check("the nudge session exits cleanly", proc.wait(timeout=5) == 0)
+
 # /goal: turns follow each other until a verdict, and what the user types
 # goes ahead of the next one.
 goal_gate = threading.Event()
@@ -2956,6 +3250,32 @@ collect(.3)
 send("/quit\r")
 check("Ctrl-C pauses autoresearch and clear drops it",
       proc.wait(timeout=5) == 0 and len(mock.requests) == 5, len(mock.requests))
+
+# --- Plugin commands ----------------------------------------------------------
+plugin = tmp / "config" / "plugins" / "shout"
+plugin.mkdir(parents=True)
+(plugin / "plugin.json").write_text(json.dumps({
+    "commands": [{"name": "louder", "description": "Say it louder", "prompt": "Louder: $ARGUMENTS!"}]}))
+(plugin.parent / "broken").mkdir()
+mock.reset([reply("Heard you.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("plugin broken skipped")
+read_until("double Ctrl-C exits")
+send("/help\r")
+read_until("From plugins")
+read_until("Say it louder")
+send("/louder good morning\r")
+read_until("Heard you.")
+check("a plugin command sends its prompt",
+      len(mock.requests) == 1 and mock.requests[0][0]["messages"][-1]["content"] == "Louder: good morning!",
+      mock.requests)
+collect(.3)
+send("/quit\r")
+check("a session with plugins exits cleanly", proc.wait(timeout=5) == 0)
 
 mock.server.shutdown()
 print(f"\n{passed} checks passed")

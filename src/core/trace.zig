@@ -134,7 +134,6 @@ pub fn recordRequest(t: *Trace, arena: std.mem.Allocator, io: Io, config: *const
     t.request_sequence += 1;
 }
 
-
 pub fn record(t: *Trace, arena: std.mem.Allocator, io: Io, started: Started, config: *const provider.Config, depth: u8, call: *const provider.Call, result: Result) !void {
     if (t.failed) return;
     t.write(arena, io, started, config, depth, call, result) catch |err| {

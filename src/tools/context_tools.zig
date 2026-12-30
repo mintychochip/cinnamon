@@ -652,7 +652,7 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
         fn less(_: void, a: Hunk, b: Hunk) bool {
             if (a.start.line != b.start.line) return a.start.line < b.start.line;
             // insert_after goes after a replace/delete ending on the same line? Better: reject same-line conflict.
-            return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+            return @backingInt(a.kind) < @backingInt(b.kind);
         }
     }.less);
 
@@ -824,10 +824,10 @@ pub fn isDeclaration(line: []const u8) bool {
     const indent = line.len - trimmed.len;
     if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "//") or trimmed[0] == '#' or trimmed[0] == '*') return false;
     if (indent <= 8) for ([_][]const u8{
-        "pub fn ",      "fn ",             "pub async fn ", "async fn ", "def ",  "async def ",
-        "defp ",        "class ",          "test \"",       "test {",    "func ", "fun ",
-        "function ",    "local function ", "sub ",          "describe(", "it(",   "test(",
-        "pub const ",   "const ",          "export ",       "async function ",
+        "pub fn ",    "fn ",             "pub async fn ", "async fn ",       "def ",  "async def ",
+        "defp ",      "class ",          "test \"",       "test {",          "func ", "fun ",
+        "function ",  "local function ", "sub ",          "describe(",       "it(",   "test(",
+        "pub const ", "const ",          "export ",       "async function ",
     }) |prefix| {
         if (std.mem.startsWith(u8, trimmed, prefix)) {
             if (std.mem.eql(u8, prefix, "const ") or std.mem.eql(u8, prefix, "pub const ")) {
@@ -841,11 +841,11 @@ pub fn isDeclaration(line: []const u8) bool {
     };
     if (indent != 0) return false;
     for ([_][]const u8{
-        "pub var ",    "pub struct ", "pub enum ",  "pub trait ", "pub mod ",   "pub type ",
-        "type ",       "struct ",     "enum ",      "union ",     "interface ", "trait ",
-        "impl ",       "mod ",        "object ",    "data class ","sealed ",    "abstract ",
-        "namespace ",  "defmodule ",  "module ",    "protocol ",  "extension ", "record ",
-        "declare ",    "typedef ",    "public ",    "package ",
+        "pub var ",   "pub struct ", "pub enum ", "pub trait ",  "pub mod ",   "pub type ",
+        "type ",      "struct ",     "enum ",     "union ",      "interface ", "trait ",
+        "impl ",      "mod ",        "object ",   "data class ", "sealed ",    "abstract ",
+        "namespace ", "defmodule ",  "module ",   "protocol ",   "extension ", "record ",
+        "declare ",   "typedef ",    "public ",   "package ",
     }) |prefix| if (std.mem.startsWith(u8, trimmed, prefix)) return true;
     return false;
 }

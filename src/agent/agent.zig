@@ -5,6 +5,8 @@ const interrupt = @import("../core/interrupt.zig");
 const json = @import("../core/json.zig");
 const image = @import("../ui/image.zig");
 const script = @import("../tools/script.zig");
+const goal = @import("goal.zig");
+const plugins_mod = @import("../config/plugins.zig");
 const explore = @import("explore.zig");
 const tools = @import("../tools/tools.zig");
 const Trace = @import("../core/trace.zig");
@@ -15,6 +17,7 @@ const Provider = provider_mod.Provider;
 const Reply = provider_mod.Reply;
 const Config = @import("../provider/auth.zig").Config;
 const modes = @import("../provider/modes.zig");
+const limits = @import("../provider/limits.zig");
 
 const preamble =
     \\You are mcode, a coding agent working in the user's terminal.
@@ -62,6 +65,11 @@ pub const Agent = struct {
     json_object: bool = false,
     /// Optional output token cap (used for structured-JSON parity).
     max_tokens: ?u32 = null,
+    /// The cap sent when the user set none. It starts from the provider's
+    /// row in limits.zig, then follows what the endpoint cuts off or refuses.
+    cap: ?u32 = null,
+    /// What `cap` was before a cutoff raised it.
+    cap_floor: ?u32 = null,
     /// Disable reasoning/thinking on chat models that accept the toggle.
     disable_thinking: bool = false,
     /// Replaces mcode's built-in system prompt, cwd, and AGENTS.md.
@@ -82,9 +90,14 @@ pub const Agent = struct {
     roles: []const u8 = "",
     /// How to use a terminal or browser, when this machine has them.
     drivers: []const u8 = "",
+    plugins: plugins_mod.Set = .{},
+    role: Role = .{},
+    system_len: usize = 0,
     /// The reply that ended the last run normally, valid until the next
     /// request; null when the run was interrupted, refused or cut off.
     answer: ?[]const u8 = null,
+    /// A goal is set, so a verdict in the answer settles the task list too.
+    in_goal: bool = false,
 
     pub const Options = struct {
         harness: script.Harness = .a,
@@ -102,7 +115,12 @@ pub const Agent = struct {
         roles: []const u8 = "",
         /// How to use a terminal or browser, when this machine has them.
         drivers: []const u8 = "",
+        plugins: plugins_mod.Set = .{},
+        role: Role = .{},
     };
+
+    /// What a subagent was launched as; the name is empty without a role.
+    pub const Role = struct { name: []const u8 = "", prompt: []const u8 = "", model: []const u8 = "" };
 
     const suffix = "]}";
 
@@ -125,16 +143,21 @@ pub const Agent = struct {
             .no_tools = options.no_tools,
             .json_object = options.json_object,
             .max_tokens = options.max_tokens,
+            .cap = limits.initial(config.id, config.protocol, config.model),
             .disable_thinking = options.disable_thinking,
             .custom_system = options.system_prompt,
             .images_dir = options.images_dir,
             .roles = options.roles,
             .drivers = options.drivers,
+            .plugins = options.plugins,
+            .role = options.role,
             .harness = options.harness,
             .stats_id = std.fmt.bytesToHex(id, .lower),
         };
         errdefer a.deinit();
         try a.writeSystem();
+        if (a.max_tokens != null and limits.field(config.id, config.protocol) == null)
+            out.warn("{s} doesn't accept an output cap, so --max-tokens has no effect", .{config.id});
         return a;
     }
 
@@ -143,12 +166,24 @@ pub const Agent = struct {
     pub fn connect(a: *Agent, config: Config) !void {
         try a.provider.configure(config);
         a.config = config;
+        a.cap = limits.initial(config.id, config.protocol, config.model);
+        a.cap_floor = null;
         a.tier_noticed = false;
         a.measured = null;
         a.body.writer.end = 0;
         a.next_id = 0;
         a.explored = false;
         try a.writeSystem();
+    }
+
+    /// Puts changed roles in the system prompt. Only between conversations:
+    /// rewriting it under one would throw away the provider's cache.
+    pub fn setRoles(a: *Agent, roles: []const u8) !bool {
+        if (a.body.writer.end != a.prefix_len) return false;
+        a.roles = roles;
+        a.body.writer.end = 0;
+        try a.writeSystem();
+        return true;
     }
 
     /// Same provider and conversation in another inference mode. The body
@@ -200,13 +235,20 @@ pub const Agent = struct {
                 if (a.depth == 0 and a.out.mode == .tty) script.ask_prompt else "",
                 if (a.depth < script.max_depth) a.roles else "",
                 a.drivers,
+                try a.plugins.prompt(arena),
                 role,
+                if (a.role.prompt.len > 0) "\n\nInstructions the user wrote for your role, " else "",
+                if (a.role.prompt.len > 0) a.role.name else "",
+                if (a.role.prompt.len > 0) ":\n" else "",
+                a.role.prompt,
+                if (a.role.prompt.len > 0) "\n" else "",
                 "\nWorking directory: ",
                 cwd,
                 if (project.len > 0) "\n\nProject instructions (AGENTS.md):\n" else "",
                 project,
             });
         };
+        a.system_len = system.len;
         try a.writePrefix(system);
     }
 
@@ -227,7 +269,6 @@ pub const Agent = struct {
         switch (a.config.protocol) {
             .chat => {
                 try w.writeAll(",\"stream\":true");
-                if (a.max_tokens) |mt| try w.print(",\"max_completion_tokens\":{d}", .{mt});
                 if (a.disable_thinking) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
                 if (a.json_object) try w.writeAll(",\"response_format\":{\"type\":\"json_object\"}");
                 if (!a.no_tools) {
@@ -239,7 +280,7 @@ pub const Agent = struct {
                 try w.writeByte('}');
             },
             .anthropic => {
-                try w.print(",\"max_tokens\":{d},\"stream\":true,\"system\":", .{a.max_tokens orelse 16384});
+                try w.writeAll(",\"stream\":true,\"system\":");
                 if (a.config.oauth) {
                     // Claude subscription tokens expect the Claude Code identity first.
                     try w.writeAll("[{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":");
@@ -254,7 +295,6 @@ pub const Agent = struct {
             },
             .responses => {
                 try w.writeAll(",\"store\":false,\"stream\":true");
-                if (a.max_tokens) |mt| try w.print(",\"max_output_tokens\":{d}", .{mt});
                 if (!a.no_tools) {
                     try w.writeAll(",\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"tools\":");
                     try w.writeAll(script.schemasFor(.responses, a.harness));
@@ -325,13 +365,23 @@ pub const Agent = struct {
         const after_prompt = a.body.writer.end;
         // Steering that brought images, until a request carrying it works.
         var steered: ?struct { from: usize, to: usize } = null;
+        var recovering_truncated_calls = false;
         defer a.writeStats();
         // The child process itself owns this lifecycle, so provider
         // failures and nested children report through the same fd 3.
         const child = a.out.mode == .agent;
         const child_started = Io.Clock.awake.now(a.io).nanoseconds;
         var child_ok = false;
-        if (child) a.out.emit(.{ .agent_start = .{ .depth = a.depth, .label = prompt } }) catch {};
+        if (child) {
+            a.out.emit(.{ .agent_start = .{ .depth = a.depth, .label = prompt } }) catch {};
+            var buf: [96]u8 = undefined;
+            const system = std.fmt.bufPrint(&buf, "mcode built-in{s}{s}, {d:.1} KB", .{
+                if (a.role.prompt.len > 0) " + role prompt" else "",
+                if (a.project_len > 0) " + AGENTS.md" else "",
+                @as(f64, @floatFromInt(a.system_len)) / 1024,
+            }) catch unreachable;
+            a.out.agentAbout(a.role.name, a.role.model, system, a.role.prompt);
+        }
         defer if (child) a.out.emit(.{ .agent_end = .{
             .depth = a.depth,
             .ok = child_ok,
@@ -367,7 +417,15 @@ pub const Agent = struct {
                 if (std.mem.eql(u8, c.name.items, "search")) a.search_calls += 1;
             }
             try a.assistant(arena, &reply);
-            if (reply.truncated) try a.out.emit(.{ .notice = "the reply was cut off at the model's output limit" });
+            if (reply.truncated) {
+                try a.out.emit(.{ .notice = "the reply was cut off at the model's output limit" });
+                if (a.max_tokens == null) if (limits.afterCutoff(a.config.id, a.config.protocol, a.config.model, reply.tokens.output)) |cap| {
+                    if (a.cap == null or a.cap.? < cap) {
+                        a.cap_floor = a.cap;
+                        a.cap = cap;
+                    }
+                };
+            }
 
             if (a.no_tools) {
                 if (a.out.mode == .json) try a.out.emit(.{ .usage = .{
@@ -393,7 +451,7 @@ pub const Agent = struct {
                 const result: tools.Result = if (interrupt.requested())
                     .{ .ok = false, .text = "[interrupted by the user before it ran]" }
                 else if (truncated_calls)
-                    .{ .ok = false, .text = "[not run: the reply was cut off at the model's output limit; use smaller output or split large changes across separate calls]" }
+                    .{ .ok = false, .text = "[not run: the reply hit the model's output limit before this tool call finished; retry with a much smaller call and split large changes across separate calls]" }
                 else result: {
                     const call = try script.parseFor(arena, c.name.items, c.arguments.items, a.harness);
                     try a.out.emit(.{ .tool_start = .{ .id = c.id.items, .name = c.name.items, .arguments = c.arguments.items, .display = try call.display(arena), .diagram = call.diagram() } });
@@ -409,6 +467,7 @@ pub const Agent = struct {
                         .trace_parent = span_id,
                         .stream_options_rejected = a.stream_options_rejected,
                         .harness = a.harness,
+                        .plugins = a.plugins,
                     }, arena, a.io);
                 };
                 if (!result.ok) a.tool_failures += 1;
@@ -420,21 +479,32 @@ pub const Agent = struct {
                 try results.append(arena, result);
                 try a.out.emit(.{ .tool_end = .{ .id = c.id.items, .name = c.name.items, .ok = result.ok, .output = result.text } });
             }
+            // Only the model needs the nudge: the terminal and trace already
+            // have the result as it was.
+            if (results.items.len != 0 and !interrupt.requested()) if (try a.out.todoNudge(arena)) |nudge| {
+                const last = &results.items[results.items.len - 1];
+                last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
+            };
             if (results.items.len != 0) try a.toolResults(&reply, results.items);
             if (interrupt.requested()) return error.Interrupted;
-            // Don't retry truncated tool calls in a blind loop; keep history
-            // valid and return control to the user.
-            if (truncated_calls) {
+            // Send the error results back once, so the model can replace a
+            // call that never ran without losing the turn. A second
+            // consecutive cutoff means it didn't get smaller, so stop there
+            // rather than paying for a blind loop.
+            if (truncated_calls and recovering_truncated_calls) {
                 try a.out.dropSteering();
                 try a.out.emit(.done);
                 return;
             }
+            recovering_truncated_calls = truncated_calls;
 
             // Keep every tool result adjacent to its call. Multiple
             // submissions share the next request, even after a final answer.
             const guidance = try a.out.takeSteering();
             if (results.items.len == 0 and guidance.len == 0) {
                 a.answer = reply.text.items;
+                // Before `done`, which prints the list.
+                if (a.in_goal and goal.verdict(reply.text.items) == .done) a.out.finishTodo();
                 try a.out.emit(.done);
                 child_ok = true;
                 return;
@@ -483,26 +553,57 @@ pub const Agent = struct {
         // generic 400 or 422; retry that validation failure once without
         // it, rather than maintaining a provider allowlist that custom and
         // local endpoints wouldn't fit anyway.
-        const ask_usage = a.config.protocol == .chat and (a.trace != null or a.out.showsStats() or (a.no_tools and a.out.mode == .json)) and !a.stream_options_rejected;
+        var ask_usage = a.config.protocol == .chat and (a.trace != null or a.out.showsStats() or (a.no_tools and a.out.mode == .json)) and !a.stream_options_rejected;
+        const asked_usage = ask_usage;
+        var cap = a.cap;
         if (inject_cache) {
             w.end = end - 3;
             try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]}]");
         } else try w.writeByte(']');
-        // Mode fields follow the conversation, so changing mode leaves the
-        // cached prefix alone.
-        if (ask_usage) try w.writeAll(",\"stream_options\":{\"include_usage\":true}");
-        try w.writeAll(a.config.mode_fields);
-        try w.writeByte('}');
-        a.provider.stream(arena, w.buffered(), reply, a.out, sink) catch |err| {
-            const status = a.provider.status orelse 0;
-            if (!ask_usage or err != error.Provider or (status != 400 and status != 422)) return err;
-            w.end = end;
-            try w.print("]{s}}}", .{a.config.mode_fields});
-            try a.provider.stream(arena, w.buffered(), reply, a.out, sink);
-            // A context-length 400 fails both ways and shouldn't disable
-            // usage for the rest of an interactive session.
-            a.stream_options_rejected = true;
-        };
+        // Mode fields and the cap follow the conversation, so changing
+        // either leaves the cached prefix alone.
+        const fields = w.end;
+        while (true) {
+            w.end = fields;
+            if (limits.field(a.config.id, a.config.protocol)) |name| if (a.max_tokens orelse cap) |n|
+                try w.print(",\"{t}\":{d}", .{ name, n });
+            if (ask_usage) try w.writeAll(",\"stream_options\":{\"include_usage\":true}");
+            try w.writeAll(a.config.mode_fields);
+            try w.writeByte('}');
+            a.provider.stream(arena, w.buffered(), reply, a.out, sink) catch |err| {
+                if (err != error.Provider) return err;
+                const status = a.provider.status orelse 0;
+                // A cap the user chose is never changed behind their back.
+                const ours: ?u32 = if (a.max_tokens == null) cap else null;
+                if (ours) |n| if (status >= 400 and status < 500 and status != 429 and limits.blames(a.provider.message)) {
+                    const next = limits.lower(n, a.cap_floor);
+                    // Anthropic can't go without one.
+                    if (next == null and a.config.protocol == .anthropic) return err;
+                    cap = next;
+                    continue;
+                };
+                const invalid = status == 400 or status == 422;
+                if (ask_usage and invalid) {
+                    ask_usage = false;
+                    continue;
+                }
+                // A cap can also be refused without being named, or count
+                // toward a request size limit.
+                if (ours != null and ours != a.cap_floor and a.config.protocol != .anthropic and (invalid or status == 413)) {
+                    cap = a.cap_floor;
+                    continue;
+                }
+                return err;
+            };
+            break;
+        }
+        // Only a request that worked teaches anything: a context-length 400
+        // fails every way and shouldn't change the rest of the session.
+        if (asked_usage and !ask_usage) a.stream_options_rejected = true;
+        if (cap != a.cap) {
+            a.cap = cap;
+            a.cap_floor = null;
+        }
         if (a.config.mode_expect) |wanted| if (reply.tier) |served| if (!a.tier_noticed and !modes.matches(wanted, served)) {
             a.tier_noticed = true;
             a.out.warn("asked for {t} mode, but the provider reported {s}", .{ a.config.mode, served });

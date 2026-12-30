@@ -19,7 +19,7 @@ pub const Job = struct {
         defer child_env.deinit();
         for ([_][]const u8{ "MCODE_PROVIDER", "MCODE_BASE_URL", "MCODE_MODEL", "MCODE_MODE" }) |name|
             _ = child_env.swapRemove(name);
-        var argv: [5][]const u8 = undefined;
+        var argv: [16][]const u8 = undefined;
         argv[0] = "/proc/self/exe";
         @memcpy(argv[1..][0..args.len], args);
         return .{ .child = try std.process.spawn(io, .{

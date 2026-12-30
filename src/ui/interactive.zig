@@ -94,6 +94,21 @@ const Printer = struct {
     }
 };
 
+/// Names a plugin command can't take.
+pub fn reserved(name: []const u8) bool {
+    return std.mem.eql(u8, name, "quit") or std.meta.stringToEnum(Command, name) != null;
+}
+
+/// The completion menu, with plugin commands after the built-in ones.
+fn allChoices(arena: Allocator, extra: []const @import("../config/plugins.zig").Command) ![]const tui.Choice {
+    var all: std.ArrayList(tui.Choice) = .empty;
+    try all.appendSlice(arena, &choices);
+    for ([_][]const u8{ "/", "./" }) |prefix| for (extra) |cmd| {
+        try all.append(arena, .{ .text = try std.mem.concat(arena, u8, &.{ prefix, cmd.name }), .description = cmd.description });
+    };
+    return all.items;
+}
+
 const CommandInput = union(enum) { known: Command, unknown: []const u8 };
 
 /// Reserve command-shaped names on a single line, including typos, so an
@@ -354,7 +369,10 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     ed.modal = router.modal();
     var clipboard: image.Clipboard = .{ .gpa = gpa, .io = agent.io, .env = connection.auth.env, .dir = agent.images_dir };
     ed.images = clipboard.source();
-    ed.setChoices(&choices);
+    // Expanded prompts live here too, since `.` may resend one much later.
+    var plugin_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer plugin_arena.deinit();
+    ed.setChoices(try allChoices(plugin_arena.allocator(), agent.plugins.commands));
     var project_arena: std.heap.ArenaAllocator = .init(gpa);
     defer project_arena.deinit();
     var project = try Project.init(project_arena.allocator(), agent.io, connection.auth.env.get("HOME"));
@@ -401,6 +419,9 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     }
     try ed.clearScreen();
     try printer.banner();
+    for (agent.plugins.problems) |problem| try printer.commit(&.{ .{ .text = "  " }, .{ .text = "✗ ", .style = .{ .fg = .red } }, .{ .text = problem } }, .words);
+    if (agent.plugins.problems.len > 0) try ed.blankLine();
+    try w.flush();
 
     // A prompt that failed before any reply was rolled back out of the
     // history, so `.` has to send it again rather than say "continue".
@@ -474,9 +495,12 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             .blocked => if (goal.kind == .goal) "Goal blocked · reply to continue" else "Autoresearch blocked · reply to continue",
         };
         const line = try ed.readLine() orelse return;
+        if (settings.roles_changed and try agent.setRoles(try saved.rolesPrompt())) settings.roles_changed = false;
         const text = std.mem.trim(u8, line, " \t\n");
         if (text.len == 0) continue;
-        if (command(text)) |input| {
+        const local = command(text);
+        const expanded = if (local != null and local.? == .unknown) try agent.plugins.expand(plugin_arena.allocator(), text) else null;
+        if (if (expanded == null) local else null) |input| {
             var cleared = false;
             if (input == .unknown) {
                 try printer.commit(&.{
@@ -598,6 +622,10 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     }
                     spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Ctrl-C pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /todo toggles the task panel, even while mcode works.\n  /login and /settings open over the composer, even while mcode works; Esc steps back.\n  . continues; !command runs in Bash and shares its output with the model.\n  While mcode works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Double Ctrl-C exits.\n  You can also use ./, as in ./new", .style = dim };
                     try printer.commit(&spans, .words);
+                    if (agent.plugins.commands.len > 0) {
+                        try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
+                        for (agent.plugins.commands) |cmd| try printer.commit(&.{ .{ .text = "  /", .style = command_style }, .{ .text = cmd.name, .style = command_style }, .{ .text = "  " }, .{ .text = cmd.description } }, .words);
+                    }
                 },
                 .reload => {
                     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -637,7 +665,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             break :resume_text "continue";
         } else prompt_text: {
             try ed.remember(line);
-            break :prompt_text ed.history.items[ed.history.items.len - 1];
+            break :prompt_text expanded orelse ed.history.items[ed.history.items.len - 1];
         };
         unsent = sent;
         try ed.blankLine();
@@ -772,6 +800,7 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, text: []const u8, type
         var buf: [48]u8 = undefined;
         try agent.out.emit(.{ .notice = std.fmt.bufPrint(&buf, "{s}: turn {d}", .{ goal.kind.title(), goal.turns }) catch unreachable });
     }
+    agent.in_goal = goal.state != .none;
     agent.runTyped(text, typed) catch |err| {
         ed.accept = null;
         switch (err) {
