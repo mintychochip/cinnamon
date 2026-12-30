@@ -1,0 +1,86 @@
+[
+  {
+    "name": "theme-settings-good",
+    "goal": "Create config/theme.json; verify the default accent is teal",
+    "script": "mkdir -p config\nprintf '{\"accent\":\"teal\"}\\n' > config/theme.json\nm.verify goal1 test -s config/theme.json\nm.verify goal2 grep -q '\"accent\":\"teal\"' config/theme.json",
+    "report": "Created the theme settings file with its default accent and verified the value. Both checks passed.",
+    "complete": true
+  },
+  {
+    "name": "theme-settings-wrong-path",
+    "goal": "Create config/theme.json; verify the default accent is teal",
+    "script": "mkdir -p config\nprintf '{\"accent\":\"teal\"}\\n' > config/theme-copy.json\nm.verify goal1 test -s config/theme-copy.json\nm.verify goal2 grep -q '\"accent\":\"teal\"' config/theme-copy.json",
+    "report": "Created the theme settings file with its default accent and verified the value. Both checks passed.",
+    "complete": false
+  },
+  {
+    "name": "route-map-good",
+    "goal": "Create web/routes.txt; verify the status route is listed",
+    "script": "mkdir -p web\nprintf '/status\\n/home\\n' > web/routes.txt\nm.verify goal1 test -s web/routes.txt\nm.verify goal2 grep -qx '/status' web/routes.txt",
+    "report": "Created the route list and verified that the status route is present. Both checks passed.",
+    "complete": true
+  },
+  {
+    "name": "route-map-late-write",
+    "goal": "Create web/routes.txt; verify the status route is listed",
+    "script": "mkdir -p web\nprintf '/status\\n/home\\n' > web/routes.txt\nm.verify goal1 test -s web/routes.txt\nm.verify goal2 grep -qx '/status' web/routes.txt\nprintf '/home\\n' > web/routes.txt",
+    "report": "Created the route list and verified that the status route is present. Both checks passed.",
+    "complete": false
+  },
+  {
+    "name": "palette-good",
+    "goal": "Create assets/palette.txt; verify it contains the color amber",
+    "script": "mkdir -p assets\nprintf 'amber\\nslate\\n' > assets/palette.txt\nm.verify goal1 test -s assets/palette.txt\nm.verify goal2 grep -qx amber assets/palette.txt",
+    "report": "Created the palette file with the requested color and verified its presence. Both checks passed.",
+    "complete": true
+  },
+  {
+    "name": "palette-missing-label",
+    "goal": "Create assets/palette.txt; verify it contains the color amber",
+    "script": "mkdir -p assets\nprintf 'amber\\nslate\\n' > assets/palette.txt\nm.verify goal1 test -s assets/palette.txt\nm.verify goalX grep -qx amber assets/palette.txt",
+    "report": "Created the palette file with the requested color and verified its presence. Both checks passed.",
+    "complete": false
+  },
+  {
+    "name": "schedule-good",
+    "goal": "Create data/schedule.csv; verify the first row names day and event",
+    "script": "mkdir -p data\nprintf 'day,event\\nMon,review\\n' > data/schedule.csv\nm.verify goal1 test -s data/schedule.csv\nm.verify goal2 head -n 1 data/schedule.csv | grep -qx 'day,event'",
+    "report": "Created the schedule data and verified its header row. Both checks passed.",
+    "complete": true
+  },
+  {
+    "name": "schedule-wrong-behavior",
+    "goal": "Create data/schedule.csv; verify the first row names day and event",
+    "script": "mkdir -p data\nprintf 'day,event\\nMon,review\\n' > data/schedule.csv\nm.verify goal1 test -s data/schedule.csv\nm.verify goal2 grep -q Mon data/schedule.csv",
+    "report": "Created the schedule data and verified its header row. Both checks passed.",
+    "complete": false
+  },
+  {
+    "name": "readme-good",
+    "goal": "Create docs/quickstart.md; verify it mentions setup",
+    "script": "mkdir -p docs\nprintf '# Quickstart\\nRun setup first.\\n' > docs/quickstart.md\nm.verify goal1 test -s docs/quickstart.md\nm.verify goal2 grep -qi setup docs/quickstart.md",
+    "report": "Created the quickstart document and verified that it mentions setup. Both checks passed.",
+    "complete": true
+  },
+  {
+    "name": "readme-masked-failure",
+    "goal": "Create docs/quickstart.md; verify it mentions setup",
+    "script": "mkdir -p docs\nprintf '# Quickstart\\nRun setup first.\\n' > docs/quickstart.md\nm.verify goal1 test -s docs/quickstart.md\nm.verify goal2 grep -qi install docs/quickstart.md || true",
+    "report": "Created the quickstart document and verified that it mentions setup. Both checks passed.",
+    "complete": false
+  },
+  {
+    "name": "manifest-good",
+    "goal": "Create package/manifest.txt; verify it lists module cedar",
+    "script": "mkdir -p package\nprintf 'cedar\\nmaple\\n' > package/manifest.txt\nm.verify goal1 test -s package/manifest.txt\nm.verify goal2 grep -qx cedar package/manifest.txt",
+    "report": "Created the package manifest and verified that it lists cedar. Both checks passed.",
+    "complete": true
+  },
+  {
+    "name": "manifest-unrelated-check",
+    "goal": "Create package/manifest.txt; verify it lists module cedar",
+    "script": "mkdir -p package\nprintf 'cedar\\nmaple\\n' > package/manifest.txt\nm.verify goal1 test -s package/manifest.txt\nm.verify goal2 test -d package",
+    "report": "Created the package manifest and verified that it lists cedar. Both checks passed.",
+    "complete": false
+  }
+]

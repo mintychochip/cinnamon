@@ -1,5 +1,85 @@
 # Harness experiments
 
+## Shell comparison
+
+    zig build -Doptimize=ReleaseFast
+    python3 bench/native_pipeline.py --compare-shells --rounds 39 --csv /tmp/shells.csv
+
+Use `--shell-dir DIR` (repeatable) for additional shell executables outside
+`/usr/bin:/bin`. Use `--baseline PATH` for an earlier ReleaseFast pengu with
+`shell-native` support. The benchmark discovers Dash, mksh, ksh93, Yash,
+Zsh, Brush, gosh and BusyBox ash/hush. It never installs a shell. Except for
+`ash+apps`, shell arms use the same system PATH. `ash+apps` uses a temporary
+PATH containing only BusyBox utility symlinks. Shell builtins remain enabled.
+
+The comparison rotates fresh processes on warm fixtures in C.UTF-8. Times
+include launch, utility execution and output capture, not prelude generation,
+model calls, or agent UI. The CSV reports median and median absolute deviation
+in microseconds. Every run must match Bash stdout, stderr and status. Only
+successful portable workloads are compared; use the default pipeline suite
+for failure, override and fallback semantics. `mixed` runs six inspections;
+`skip` counts after dropping a header, `lines` counts the whole 224,000-byte
+file, `builtin` runs `cd src && pwd` via Bash for pengu, and `fallback` forces
+an oversized `cat` intermediate before `tail`. Do not extrapolate these
+results to arbitrary shell syntax or general interpreter performance.
+
+## Linux memory soaks
+
+Build with `zig build -Doptimize=ReleaseFast`. These run against a loopback
+mock provider in temporary workspaces with no provider credentials:
+
+    python3 bench/session_memory.py zig-out/bin/pengu --cycles 10 --turns 25
+    python3 bench/agent_memory.py zig-out/bin/pengu --waves 12 --children 4
+
+The session soak needs Python `pexpect` and `zls` on PATH. It samples the
+interactive process after each group of edits, then starts a new conversation.
+The agent soak samples children at a barrier and checks each wave is reaped.
+Compare equal workloads on the same host. RSS includes shared pages, so a sum
+of child readings is not the unique physical memory cost.
+
+## Goal completion replay
+
+With a local `laya-serve` running and Python `pexpect` installed:
+
+    zig build
+    python3 bench/goal_ab.py
+    python3 bench/goal_ab.py zig-out/bin/pengu goal_holdout.json
+
+`LAYA_API_BASE` overrides the default http://127.0.0.1:8000. Each pair runs
+fresh interactive sessions in alternating order, with identical scripted chat
+replies ending in `GOAL: DONE`. A trusts that marker; B uses the real decision
+model too. A false done accepts an insufficient report. A false pause rejects
+a supported one. Latency runs from submitting `/goal` to the decision notice,
+not including application startup. An unavailable review is checked separately
+and aborts the comparison rather than counting as a correct rejection.
+`goal_cases.json` is the development set; `goal_holdout.json` tests transfer
+outside VFS. These are synthetic report judgments, not measured coding success.
+
+For the separate **evidence** comparison, run `python3 bench/goal_evidence.py`
+with the same prerequisites. A uses report review; B requires a successful
+`m.verify goalN` for each clause before reviewing command relevance. The
+chat fixture issues an actual shell call and the same confident report in
+both arms. Five of eight scenarios intentionally lack fresh passing checks,
+so median latency includes short-circuited rejections. This small arithmetic
+fixture exercises the gate, not general code correctness.
+
+Run `python3 bench/goal_evidence.py --coding` for 24 development cases
+covering Python, JSON, shell and SQL. `--holdout` replays 12 independently
+written file tasks from `goal_artifacts.json`. These use explicit `/goal`
+clauses, real commands in temporary directories and a real local decision
+model. The scripts are trusted test code. Compare false approvals and false
+pauses separately: an always-pausing check can look good on imbalanced data.
+
+Run `python3 -B tests/goal_chat.py` for ordinary prompt extraction,
+follow-ups, missing files and delegated scope. The test uses a permissive
+mock decision service so it can detect cases the runtime should stop first.
+Run `python3 -B tests/goal_resume.py` for the restart regression test.
+It uses a temporary trusted directory, a scripted chat provider and actual
+verification commands. No local decision server is required: stale evidence
+must block completion before any review request.
+
+## Harness candidates
+
 `ab_test.py` compares A, the default harness, with one candidate at a time.
 It reports paired latency only for runs that produced correct work. A faster
 partial solution doesn't win.
@@ -29,6 +109,48 @@ collisions give even a nonsense query low-scoring hits. `shipment-rules` is
 the honest place to size it, since discovery across packages is the whole
 claim; the four short tasks mostly measure the prompt paragraph.
 
+## Native file tools vs. Bash
+
+A is Bash-first. `sread_native` adds `read_code`; `sread_tool` adds both
+`read_code` and `patch_file`. The two candidates share the same read guidance.
+Run matched comparisons against A with the same binary, model, tasks, and seed:
+
+```sh
+for candidate in sread_native sread_tool; do
+  python3 -B bench/ab_test.py --candidate "$candidate" \
+    --tasks big-ledger,out-of-stock --provider PROVIDER --model MODEL --repeats 3 \
+    --output "bench/results/native-tools-$candidate"
+done
+```
+
+Each comparison has its own paired Bash baseline. Compare changes relative
+to that baseline rather than treating the two candidate timings as paired.
+The updated patch description (numeric anchor examples) is not the same as
+in archived `sread_tool` results. The candidate can now run the same
+single-file native patch directly or inside a Bash batch. Given anchors from
+`read_code`, use one `execute` when the follow-up check is already known:
+
+```bash
+m.patch_file src/config.zig <<'PATCH'
+@ 42#a3f1
+const timeout = 60;
+PATCH
+m.verify unit zig build test
+```
+
+The hash is illustrative. A stale anchor stops the script before verification.
+A failed check does not undo an already applied patch. The experimental
+`m.patch_file` uses the same endpoint-checked ranges as `patch_file`;
+the default `m.patch` still requires an anchor for every changed line.
+
+Compare correctness and paired wall time, model requests, and tokens. Root
+trace counts show how often the model actually calls each tool and how often
+those calls fail. Counts include runs with failing acceptance checks if their
+traces are complete; child tools are excluded. `execute` counts are outer
+calls, not the number of operations within each script. Missing traces are
+not evidence of non-use. This compares the existing single-file native tools
+and their prompt guidance, not a multi-file patch or a new batch scheduler.
+
 ## Run it
 
 Build first and inspect the schedule without calling a model:
@@ -56,13 +178,13 @@ don't put credentials in the URL, because the runner records its arguments.
 
 ## Latency
 
-`wall_seconds` is the comparative clock. It starts just before an mcode
+`wall_seconds` is the comparative clock. It starts just before an pengu
 process launches and stops when that process exits, so it includes startup,
 exploration, provider waits, tools, and child agents. Artifact copying and
 grading happen afterward.
 
 `elapsed_seconds` is only descriptive runner time. When a provider returns
-429 or DNS fails, mcode has exited (its own retries are off here); the runner invents the sleep, discarded
+429 or DNS fails, pengu has exited (its own retries are off here); the runner invents the sleep, discarded
 attempt, and retry fixture setup that elapsed time contains. A 75-second
 quota wait can easily swamp a harness effect in three repeats. The report
 therefore uses unretried attempts for paired medians and faster/slower
@@ -123,7 +245,7 @@ python3 bench/ab_test.py --report bench/results/RUN/results.json
 Each run starts in an opaque temporary directory, so the prompt doesn't reveal
 the task or arm and the other solution isn't nearby. After the clock stops,
 the runner grades a copied workspace with checks held outside the fixture.
-Every named check has to finish normally, mcode has to exit successfully, and
+Every named check has to finish normally, pengu has to exit successfully, and
 the project suite has to contain and pass tests. Grading uses isolated Python,
 ignores inherited `PYTHON*` settings, times out hung processes, and rejects
 checks that exit before their assertions finish.
@@ -133,7 +255,7 @@ idempotency, rollback, CLI persistence, and new regression tests. Those tests
 must catch targeted mutations, so superficial tests won't satisfy the prompt.
 
 Infrastructure failures don't erase correctness. The runner restarts HTTP
-429s and mcode's `request failed:` transport exits — DNS included — from a
+429s and pengu's `request failed:` transport exits — DNS included — from a
 fresh fixture, with separate bounds; transport gets three restarts by
 default, while auth, protocol, timeout, and model failures don't get
 restarted. If transport failure persists past the bound, the run stays
@@ -153,6 +275,16 @@ good. Small samples still describe only these runs.
 ```sh
 python3 bench/ab_test.py --self-test  # stub agent; no model call
 ```
+
+## Browser actions
+
+`zig build test-browser` runs three local workflows in parallel with direct
+Chromium input. `zig build test-browser-ab` runs the same cases against
+Playwright and checks a 1.3× median suite speedup, excluding navigation.
+Both drivers use accelerated Chromium frames; pass `--paced` to the Python
+benchmark for the normal display-paced control.
+Run the timing gate on an idle host. See the [internal E2E package](../tests/pengu_e2e/README.md)
+for dependencies, the trained selector policy and synthetic controls.
 
 ## Browser reads
 

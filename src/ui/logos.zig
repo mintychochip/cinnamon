@@ -10,6 +10,7 @@ const sources = std.StaticStringMap([]const u8).initComptime(.{
     .{ "chatgpt", @embedFile("logos/openai.svg") },
     .{ "copilot", @embedFile("logos/copilot.svg") },
     .{ "muse-code", @embedFile("logos/muse.svg") },
+    .{ "antigravity", @embedFile("logos/antigravity.svg") },
     .{ "openrouter", @embedFile("logos/openrouter.svg") },
     .{ "anthropic", @embedFile("logos/anthropic.svg") },
     .{ "openai", @embedFile("logos/openai.svg") },
@@ -87,6 +88,7 @@ fn rgb(comptime hex: u24) [3]u8 {
 fn paint(provider: []const u8) ?Paint {
     const paints = [_]struct { []const u8, Paint }{
         .{ "anthropic", .{ .from = rgb(0xd97757) } },
+        .{ "antigravity", .{ .from = rgb(0x3186ff) } },
         .{ "baseten", .{ .from = rgb(0x19e76e) } },
         // Only Cerebras's black parts take this; its orange is in the source.
         .{ "cerebras", .{ .from = rgb(0x8a8a8a) } },

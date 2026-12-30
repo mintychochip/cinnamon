@@ -1,0 +1,437 @@
+//! Strict, workspace-local interpretation of LSP text edits.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Value = std.json.Value;
+const change = @import("change.zig");
+pub const open_version = 1;
+const max_file = 8 * 1024 * 1024;
+const max_workspace = 64 * 1024 * 1024;
+const max_files = 1024;
+const max_edits = 100_000;
+
+pub const Encoding = enum {
+    utf8,
+    utf16,
+    utf32,
+
+    pub fn parse(value: Value) ?Encoding {
+        if (value == .null) return .utf16;
+        if (value != .string) return null;
+        for ([_][]const u8{ "utf-8", "utf-16", "utf-32" }, [_]Encoding{ .utf8, .utf16, .utf32 }) |name, encoding|
+            if (std.mem.eql(u8, value.string, name)) return encoding;
+        return null;
+    }
+};
+
+const Position = struct {
+    bytes: usize = 0,
+    words: usize = 0,
+    points: usize = 0,
+
+    pub fn units(p: Position, encoding: Encoding) usize {
+        return switch (encoding) {
+            .utf8 => p.bytes,
+            .utf16 => p.words,
+            .utf32 => p.points,
+        };
+    }
+};
+
+// Unlike highlighting, never clamp a position or split a Unicode character.
+fn locate(line: []const u8, column: usize, encoding: Encoding) !Position {
+    var p: Position = .{};
+    while (p.units(encoding) < column and p.bytes < line.len) {
+        const len = std.unicode.utf8ByteSequenceLength(line[p.bytes]) catch return error.BadText;
+        p.bytes += len;
+        p.words += if (len == 4) @as(usize, 2) else 1;
+        p.points += 1;
+    }
+    if (p.units(encoding) != column) return error.BadPosition;
+    return p;
+}
+
+const Line = struct { from: usize, to: usize };
+const Lines = struct {
+    text: []const u8,
+    next: ?usize = 0,
+
+    fn take(it: *Lines) ?Line {
+        const from = it.next orelse return null;
+        const to = std.mem.findAnyPos(u8, it.text, from, "\r\n") orelse {
+            it.next = null;
+            return .{ .from = from, .to = it.text.len };
+        };
+        it.next = to + @as(usize, if (std.mem.startsWith(u8, it.text[to..], "\r\n")) 2 else 1);
+        return .{ .from = from, .to = to };
+    }
+};
+
+pub fn requestPosition(text: []const u8, line: usize, column: usize) !Position {
+    if (line == 0 or column == 0) return error.BadPosition;
+    var lines: Lines = .{ .text = text };
+    for (1..line) |_| _ = lines.take() orelse return error.BadPosition;
+    const row = lines.take() orelse return error.BadPosition;
+    return locate(text[row.from..row.to], column - 1, .utf8);
+}
+
+fn field(value: Value, name: []const u8) Value {
+    return if (value == .object) value.object.get(name) orelse .null else .null;
+}
+
+fn unsigned(value: Value) !usize {
+    if (value != .integer or value.integer > std.math.maxInt(i32)) return error.BadPosition;
+    return std.math.cast(usize, value.integer) orelse error.BadPosition;
+}
+
+fn uriPath(a: Allocator, uri: []const u8) ![]const u8 {
+    const rest = if (std.ascii.startsWithIgnoreCase(uri, "file://")) uri[7..] else return error.NotLocalUri;
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return error.NotLocalUri;
+    if (slash != 0 and !std.ascii.eqlIgnoreCase(rest[0..slash], "localhost")) return error.NotLocalUri;
+    const raw = rest[slash..];
+    const path = try a.alloc(u8, raw.len);
+    var from: usize = 0;
+    var to: usize = 0;
+    while (from < raw.len) : (to += 1) {
+        const c = raw[from];
+        if (c == '?' or c == '#') return error.NotLocalUri;
+        if (c == '%') {
+            if (raw.len - from < 3) return error.NotLocalUri;
+            const high = std.fmt.charToDigit(raw[from + 1], 16) catch return error.NotLocalUri;
+            const low = std.fmt.charToDigit(raw[from + 2], 16) catch return error.NotLocalUri;
+            path[to] = high * 16 + low;
+            from += 3;
+        } else {
+            path[to] = c;
+            from += 1;
+        }
+    }
+    return path[0..to];
+}
+
+const Snapshot = struct { path: []const u8, text: []const u8, stat: Io.File.Stat };
+const File = struct { orig: Snapshot, edits: []Edit, result: []const u8 };
+const Edit = struct {
+    from: Endpoint,
+    to: Endpoint,
+    text: []const u8,
+    order: usize,
+
+    const Endpoint = struct { line: usize, byte: usize, offset: usize };
+
+    fn endpoint(enc: Encoding, text: []const u8, lines: []const u32, p: Value, budget: *usize) !Endpoint {
+        const line = try unsigned(field(p, "line"));
+        if (line >= lines.len) return error.BadPosition;
+        const from: usize = lines[line];
+        var to: usize = text.len;
+        if (line + 1 < lines.len) {
+            to = lines[line + 1] - 1;
+            if (text[to] == '\n' and to > from and text[to - 1] == '\r') to -= 1;
+        }
+        const row = text[from..to];
+        const col = try unsigned(field(p, "character"));
+        if (col > row.len) return error.BadPosition;
+        const byte = if (enc == .utf8) utf8: {
+            if (col < row.len and row[col] & 0xc0 == 0x80) return error.BadPosition;
+            break :utf8 col;
+        } else convert: {
+            // Bound repeated scans of long lines (e.g. minified source).
+            if (col > budget.*) return error.WorkspaceTooLarge;
+            budget.* -= col;
+            break :convert (try locate(row, col, enc)).bytes;
+        };
+        return .{ .line = line + 1, .byte = byte + 1, .offset = from + byte };
+    }
+
+    fn less(_: void, a: Edit, b: Edit) bool {
+        if (a.from.offset != b.from.offset) return a.from.offset < b.from.offset;
+        return a.order < b.order;
+    }
+};
+
+const Parent = struct {
+    dir: Io.Dir,
+    leaf: []const u8,
+
+    fn close(p: Parent, io: Io) void {
+        if (p.dir.handle != Io.Dir.cwd().handle) p.dir.close(io);
+    }
+};
+
+pub const Plan = struct {
+    a: Allocator,
+    gpa: Allocator,
+    io: Io,
+    cwd: []const u8,
+    err: *Io.Writer,
+    encoding: Encoding = .utf16,
+    files: std.ArrayList(File) = .empty,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+    bytes: usize = 0,
+    edits: usize = 0,
+    scan_budget: usize = 128 * 1024 * 1024,
+
+    fn relative(p: Plan, raw: []const u8) ![]const u8 {
+        if (raw.len == 0 or raw[raw.len - 1] == '/' or std.mem.eql(u8, std.fs.path.basename(raw), ".") or
+            !std.unicode.utf8ValidateSlice(raw) or std.mem.findScalar(u8, raw, 0) != null) return error.BadPath;
+        // Do not normalize away a possible symlink traversal (link/../file).
+        var components = std.mem.tokenizeScalar(u8, raw, '/');
+        while (components.next()) |part| if (std.mem.eql(u8, part, "..")) return error.OutsideWorkspace;
+        const abs = try std.fs.path.resolve(p.a, &.{ p.cwd, raw });
+        if (std.mem.eql(u8, p.cwd, "/")) return if (abs.len > 1) abs[1..] else error.BadPath;
+        if (!std.mem.startsWith(u8, abs, p.cwd) or abs.len <= p.cwd.len + 1 or abs[p.cwd.len] != '/') return error.OutsideWorkspace;
+        return abs[p.cwd.len + 1 ..];
+    }
+
+    // Descend one component at a time and never dereference a symlink.
+    // Keep the resulting parent descriptor for the subsequent atomic rename.
+    fn parent(p: Plan, path: []const u8) !Parent {
+        var current: Parent = .{ .dir = .cwd(), .leaf = std.fs.path.basename(path) };
+        errdefer current.close(p.io);
+        if (std.fs.path.dirname(path)) |dirname| {
+            var parts = std.mem.tokenizeScalar(u8, dirname, '/');
+            while (parts.next()) |part| {
+                const child = current.dir.openDir(p.io, part, .{ .follow_symlinks = false }) catch |why| switch (why) {
+                    error.NotDir, error.SymLinkLoop => return error.UnsafePath,
+                    else => return why,
+                };
+                current.close(p.io);
+                current.dir = child;
+            }
+        }
+        return current;
+    }
+
+    fn regular(p: Plan, dir: Parent) !struct { Io.File, Io.File.Stat } {
+        const handle = try dir.dir.openFile(p.io, dir.leaf, .{ .follow_symlinks = false, .path_only = true });
+        errdefer handle.close(p.io);
+        const stat = try handle.stat(p.io);
+        if (stat.kind != .file) return error.UnsafePath;
+        return .{ handle, stat };
+    }
+
+    fn same(a: Io.File.Stat, b: Io.File.Stat) bool {
+        return a.inode == b.inode and a.size == b.size and
+            a.mtime.nanoseconds == b.mtime.nanoseconds and a.ctime.nanoseconds == b.ctime.nanoseconds;
+    }
+
+    fn snapshot(p: Plan, path: []const u8) !Snapshot {
+        const dir = try p.parent(path);
+        defer dir.close(p.io);
+        const handle, const stat = try p.regular(dir);
+        defer handle.close(p.io);
+        if (stat.size > max_file) return error.FileTooLarge;
+        // Reopen the verified regular file, not a potentially swapped path.
+        var proc: [64]u8 = undefined;
+        const file = try Io.Dir.cwd().openFile(p.io, try std.fmt.bufPrint(&proc, "/proc/self/fd/{d}", .{handle.handle}), .{});
+        defer file.close(p.io);
+        const text = try p.a.alloc(u8, @intCast(stat.size));
+        if (try file.readPositionalAll(p.io, text, 0) != text.len or !same(stat, try file.stat(p.io))) return error.FileChanged;
+        if (!std.unicode.utf8ValidateSlice(text)) return error.BadText;
+        return .{ .path = path, .text = text, .stat = stat };
+    }
+
+    pub fn target(p: Plan, raw: []const u8) !Snapshot {
+        return p.snapshot(try p.relative(raw));
+    }
+
+    fn unchanged(p: Plan, orig: Snapshot, dir: Parent) !void {
+        const file, const stat = try p.regular(dir);
+        defer file.close(p.io);
+        if (!same(orig.stat, stat)) return error.FileChanged;
+    }
+
+    fn stillCurrent(p: Plan, orig: Snapshot) !void {
+        const dir = try p.parent(orig.path);
+        defer dir.close(p.io);
+        try p.unchanged(orig, dir);
+    }
+
+    fn add(p: *Plan, opened: Snapshot, uri: Value, version: Value, edits: Value, annotations: Value) !void {
+        if (uri != .string or edits != .array) return error.BadWorkspaceEdit;
+        const path = try p.relative(try uriPath(p.a, uri.string));
+        if (p.seen.count() >= max_files or edits.array.items.len > max_edits - p.edits) return error.WorkspaceTooLarge;
+        const slot = try p.seen.getOrPut(p.a, path);
+        if (slot.found_existing) return error.DuplicateDocument;
+        const is_opened = std.mem.eql(u8, path, opened.path);
+        // gopls uses version 0 for an unopened, on-disk document.
+        const expected_version: i64 = if (is_opened) open_version else 0;
+        if (version != .null and (version != .integer or version.integer != expected_version)) return error.WrongVersion;
+        const orig = if (is_opened) opened else try p.snapshot(path);
+        if (orig.text.len > max_workspace - p.bytes) return error.WorkspaceTooLarge;
+        p.bytes += orig.text.len;
+        if (edits.array.items.len == 0) return;
+        var scratch = std.heap.ArenaAllocator.init(p.gpa);
+        defer scratch.deinit();
+        var table: std.ArrayList(u32) = .empty;
+        var lines: Lines = .{ .text = orig.text };
+        while (lines.take()) |line| try table.append(scratch.allocator(), @intCast(line.from));
+        const sorted = try p.a.alloc(Edit, edits.array.items.len);
+        for (edits.array.items, sorted, 0..) |edit, *dst, i| {
+            const new = field(edit, "newText");
+            if (new != .string or field(edit, "snippet") != .null) return error.UnsupportedTextEdit;
+            const id = field(edit, "annotationId");
+            if (id != .null) {
+                if (id != .string) return error.BadAnnotation;
+                const annotation = field(annotations, id.string);
+                if (field(annotation, "label") != .string) return error.BadAnnotation;
+                const confirmation = field(annotation, "needsConfirmation");
+                if (confirmation != .null and confirmation != .bool) return error.BadAnnotation;
+                if (confirmation == .bool and confirmation.bool) return error.AnnotatedEdit;
+            }
+            const range = field(edit, "range");
+            dst.* = .{
+                .from = try Edit.endpoint(p.encoding, orig.text, table.items, field(range, "start"), &p.scan_budget),
+                .to = try Edit.endpoint(p.encoding, orig.text, table.items, field(range, "end"), &p.scan_budget),
+                .text = new.string,
+                .order = i,
+            };
+            if (dst.to.offset < dst.from.offset) return error.BadPosition;
+        }
+        std.mem.sortUnstable(Edit, sorted, {}, Edit.less);
+        var cursor: usize = 0;
+        var new_len: usize = 0;
+        for (sorted) |edit| {
+            if (edit.from.offset < cursor) return error.OverlappingEdits;
+            new_len += edit.from.offset - cursor + edit.text.len;
+            if (new_len > max_workspace - p.bytes) return error.WorkspaceTooLarge;
+            cursor = edit.to.offset;
+        }
+        new_len += orig.text.len - cursor;
+        if (new_len > max_workspace - p.bytes) return error.WorkspaceTooLarge;
+        p.bytes += new_len;
+        const result = try p.a.alloc(u8, new_len);
+        var writer = Io.Writer.fixed(result);
+        cursor = 0;
+        for (sorted) |edit| {
+            try writer.writeAll(orig.text[cursor..edit.from.offset]);
+            try writer.writeAll(edit.text);
+            cursor = edit.to.offset;
+        }
+        try writer.writeAll(orig.text[cursor..]);
+        p.edits += sorted.len;
+        try p.files.append(p.a, .{ .orig = orig, .edits = sorted, .result = result });
+    }
+
+    pub fn collect(p: *Plan, opened: Snapshot, workspace: Value) !bool {
+        if (workspace != .object) return p.reject(.null, error.BadWorkspaceEdit);
+        const changes = field(workspace, "changes");
+        const documents = field(workspace, "documentChanges");
+        const annotations = field(workspace, "changeAnnotations");
+        if (annotations != .null and annotations != .object) return p.reject(.null, error.BadAnnotation);
+        if ((changes != .null and changes != .object) or (documents != .null and documents != .array)) return p.reject(.null, error.BadWorkspaceEdit);
+        if (changes == .object and changes.object.count() != 0 and documents == .array and documents.array.items.len != 0)
+            return p.reject(.null, error.MixedRepresentations);
+        if (changes == .object) {
+            var it = changes.object.iterator();
+            while (it.next()) |entry| {
+                const uri: Value = .{ .string = entry.key_ptr.* };
+                p.add(opened, uri, .null, entry.value_ptr.*, annotations) catch |why| return p.reject(uri, why);
+            }
+        }
+        if (documents == .array) for (documents.array.items) |entry| {
+            if (field(entry, "kind") != .null) return p.reject(field(entry, "uri"), error.ResourceOperation);
+            const doc = field(entry, "textDocument");
+            const uri = field(doc, "uri");
+            p.add(opened, uri, field(doc, "version"), field(entry, "edits"), annotations) catch |why| return p.reject(uri, why);
+        };
+        return true;
+    }
+
+    fn reject(p: Plan, uri: Value, why: anyerror) !bool {
+        _ = try p.failure(if (uri == .string) uri.string else "workspace edit", why);
+        return false;
+    }
+
+    pub fn failure(p: Plan, path: []const u8, why: anyerror) !u8 {
+        const hint: []const u8 = switch (why) {
+            error.NotLocalUri => "expected a local file URI",
+            error.BadPath => "expected a UTF-8 path to a file",
+            error.OutsideWorkspace => "path must stay inside the current directory and cannot contain '..'",
+            error.UnsafePath, error.SymLinkLoop => "expected a regular file reached without symlinks",
+            error.BadText => "expected UTF-8 text",
+            error.BadPosition => "server returned an invalid range or split a Unicode character",
+            error.OverlappingEdits => "server returned overlapping text edits",
+            error.UnsupportedTextEdit => "server returned a non-plain-text edit",
+            error.BadAnnotation => "server returned a malformed or undefined edit annotation",
+            error.AnnotatedEdit => "server requires separate confirmation for an edit; use an LSP client that supports it",
+            error.ResourceOperation => "server requested a file create, delete or move; only text edits are supported",
+            error.BadWorkspaceEdit => "server returned a malformed workspace edit",
+            error.MixedRepresentations => "server returned both changes and documentChanges; refusing an ambiguous edit",
+            error.DuplicateDocument => "server returned multiple entries for the same file",
+            error.WrongVersion => "server returned a version that cannot be verified against the open file",
+            error.FileChanged => "file changed during rename; retry with the current contents",
+            error.FileTooLarge => "file exceeds the 8 MiB rename limit",
+            error.WorkspaceTooLarge => "workspace edit exceeds rename limits; use the language server directly for large changes",
+            else => @errorName(why),
+        };
+        try p.err.writeAll("pengu: rename: ");
+        try std.json.Stringify.value(path, .{}, p.err);
+        try p.err.print(": {s}\n", .{hint});
+        try p.err.flush();
+        return 1;
+    }
+
+    fn replace(p: Plan, file: File) !bool {
+        const dir = try p.parent(file.orig.path);
+        defer dir.close(p.io);
+        try p.unchanged(file.orig, dir);
+        if (std.mem.eql(u8, file.orig.text, file.result)) return false;
+        var temp = try dir.dir.createFileAtomic(p.io, dir.leaf, .{ .replace = true, .permissions = .fromMode(0o600) });
+        defer temp.deinit(p.io);
+        try temp.file.writeStreamingAll(p.io, file.result);
+        // Creation permissions are subject to umask, so set the exact mode
+        // after writing (writes may also clear special mode bits).
+        try temp.file.setPermissions(p.io, file.orig.stat.permissions);
+        try p.unchanged(file.orig, dir);
+        try temp.replace(p.io);
+        return true;
+    }
+
+    pub fn finish(p: Plan, opened: Snapshot, env: *const std.process.Environ.Map, out: *Io.Writer, apply: bool) !u8 {
+        p.stillCurrent(opened) catch |why| return p.failure(opened.path, why);
+        for (p.files.items) |file| p.stillCurrent(file.orig) catch |why| return p.failure(file.orig.path, why);
+        if (apply) {
+            var replaced: usize = 0;
+            for (p.files.items) |file| {
+                if (p.replace(file)) |wrote| {
+                    if (wrote) {
+                        replaced += 1;
+                        const start = file.edits[0].from.offset;
+                        const old_len = file.edits[file.edits.len - 1].to.offset - start;
+                        const new_len = file.result.len - (file.orig.text.len - old_len);
+                        var scratch = std.heap.ArenaAllocator.init(p.gpa);
+                        defer scratch.deinit();
+                        change.send(scratch.allocator(), env, change.ofEdit(file.orig.path, file.orig.text, file.result, start, old_len, new_len));
+                    }
+                } else |why| {
+                    try p.err.print("pengu: rename: stopped after replacing {d} file(s)\n", .{replaced});
+                    return p.failure(file.orig.path, why);
+                }
+            }
+            try out.print("Applied rename: {d} text edit(s) in {d} file(s); {d} file(s) replaced.\n", .{ p.edits, p.files.items.len, replaced });
+        } else {
+            try out.print("Rename preview: {d} text edit(s) in {d} file(s) (not applied; rerun with --apply before PATH).\n", .{ p.edits, p.files.items.len });
+            for (p.files.items) |file| {
+                try std.json.Stringify.value(file.orig.path, .{}, out);
+                try out.writeByte('\n');
+                for (file.edits) |edit| {
+                    try out.print("  {d}:{d}-{d}:{d} ", .{ edit.from.line, edit.from.byte, edit.to.line, edit.to.byte });
+                    try previewText(out, file.orig.text[edit.from.offset..edit.to.offset]);
+                    try out.writeAll(" -> ");
+                    try previewText(out, edit.text);
+                    try out.writeByte('\n');
+                }
+            }
+        }
+        try out.flush();
+        return 0;
+    }
+};
+
+fn previewText(out: *Io.Writer, text: []const u8) !void {
+    var end = @min(text.len, 160);
+    while (end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+    try std.json.Stringify.value(text[0..end], .{}, out);
+    if (end < text.len) try out.print(" (+{d} bytes)", .{text.len - end});
+}

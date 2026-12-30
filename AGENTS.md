@@ -1,4 +1,4 @@
-# mcode
+# Pengu
 
 ## Latency first
 
@@ -22,3 +22,36 @@ the model has to choose something in between; everything else belongs in
 the script, the catalog, or a layer that arrives before the turn starts.
 Judge changes here by turns and wall time as well as correctness, and say
 so when a design trades one for the other.
+
+## Agent filesystem isolation
+
+Preserve the parent’s absolute project path, local edits and dependencies
+while isolating each child’s writes. `m.agent --vfs` requires a live Linux
+OverlayFS view via Bubblewrap. In Git this is preferred, with a detached
+worktree at HEAD as the fallback when overlay support is absent. Outside
+Git the default is shared. `--shared` writes directly to the caller’s files.
+
+Use `m.vfs list` and `m.vfs inspect ID` to find registered layers. Review
+with `m.vfs run ID COMMAND` from the original parent view. `m.vfs create`
+prints a reusable ID; `m.vfs destroy ID` discards edits. Layers live in
+`/tmp`, are locked during use and never merge automatically. Untouched files
+reflect live parent edits by default. For small trees, `m.agent --snapshot`
+or `m.vfs create --snapshot` copies a fixed baseline (512 MiB preflight,
+including ignored files; not atomic). `m.vfs diff ID` compares against that
+copy or the current live parent. For snapshots, preview a selective three-way
+merge with `m.vfs merge ID PATH...`; only `merge ID --apply PATH...` writes.
+It supports regular text edits, adds and deletes within existing directories.
+For large Git working trees use `--source` instead of `--snapshot` to omit
+Git metadata and ignored caches. `m.batch` runs disjoint source-snapshot
+patch tasks and previews integration unless started with `--apply`.
+Check names first: `-p` can show ignored file contents. No mode is a security sandbox.
+See `src/tools/vfs.zig`, `src/tools/{workspace,vfs}.bash` and
+`src/tools/script.zig`. After `zig build`, run `bash tests/vfs.bash`,
+`bash tests/vfs_registry.bash`, `bash tests/vfs_diff.bash` and
+`bash tests/vfs_merge.bash`, `bash tests/vfs_source.bash` and
+`python3 tests/batch.py` on a host with Bubblewrap overlay support.
+
+Target local [OVNFS](https://github.com/stencil-hq/ovnfs) parity first.
+Next: forks, rollback and file policies.
+Keep OverlayFS as the first backend. Defer remote and cross-platform work
+until the local workflow is reliable.

@@ -1,4 +1,4 @@
-//! Language servers, asked only for the colours of a file card.
+//! Language servers for file-card colours and explicit semantic renames.
 //!
 //! A server starts when a script first touches a file it understands and
 //! stays up for the session. Every wait is short and every failure means the
@@ -13,6 +13,7 @@ const linux = std.os.linux;
 const posix = std.posix;
 const tui = @import("tui");
 const change = @import("change.zig");
+const rename = @import("lsp_rename.zig");
 const Trace = @import("../core/trace.zig");
 
 const Def = struct {
@@ -134,13 +135,13 @@ pub const Pool = struct {
 
     fn ask(p: *Pool, arena: Allocator, i: usize, language: []const u8, report: *const change.Report) ![]const u8 {
         const reading = report.kind == .read;
-        if (p.servers[i] == null) try p.start(arena, i);
+        if (p.servers[i] == null) try p.start(arena, i, false, 0);
         const s = &p.servers[i].?;
         const now = nowMs();
         const resting = now < s.resting_until;
         if (!s.ready) {
             const wait: i64 = if (reading or resting) 0 else start_ms;
-            const reply = p.receive(arena, s, 1, now + wait) catch |err|
+            const reply = p.receive(TokenResult, arena, s, 1, now + wait, false) catch |err|
                 return if (err == error.Timeout and (reading or resting)) "" else err;
             try p.initialized(arena, s, reply);
         }
@@ -150,12 +151,13 @@ pub const Pool = struct {
         // comparing the lines below catches a file of the same name.
         const cwd = try workingDir(arena, p.io);
         const path = try std.fs.path.resolve(arena, &.{ cwd, report.path });
+        const uri = try fileUri(arena, path);
+        const open_version = s.open.getPtr(uri);
+        if (reading and open_version != null) return "";
         const text = Io.Dir.cwd().readFileAlloc(p.io, path, arena, .limited(max_source)) catch return "";
         if (!std.unicode.utf8ValidateSlice(text)) return "";
-        const uri = try fileUri(arena, path);
         const deadline = nowMs() + answer_ms;
-        if (s.open.getPtr(uri)) |version| {
-            if (reading) return "";
+        if (open_version) |version| {
             version.* += 1;
             try p.send(arena, s, .{ .method = "textDocument/didChange", .params = .{
                 .textDocument = .{ .uri = uri, .version = version.* },
@@ -172,13 +174,12 @@ pub const Pool = struct {
         const id = s.next_id;
         s.next_id += 1;
         try p.send(arena, s, .{ .id = id, .method = "textDocument/semanticTokens/full", .params = .{ .textDocument = .{ .uri = uri } } }, deadline);
-        const reply = try p.receive(arena, s, id, deadline);
-        const data = field(field(reply, "result"), "data");
-        if (data != .array) return "";
-        return lineMarks(arena, text, try classify(arena, text, data.array.items, s.legend, s.utf8), report);
+        const reply = try p.receive(TokenResult, arena, s, id, deadline, false);
+        const data = (reply.result orelse return "").data orelse return "";
+        return lineMarks(arena, text, try classify(arena, text, data, s.legend, s.utf8), report);
     }
 
-    fn start(p: *Pool, arena: Allocator, i: usize) !void {
+    fn start(p: *Pool, arena: Allocator, i: usize, comptime for_rename: bool, deadline: i64) !void {
         const argv = try arena.dupe([]const u8, defs[i].argv);
         argv[0] = try locate(arena, p.io, p.env, argv[0]) orelse return error.FileNotFound;
         var child = try std.process.spawn(p.io, .{
@@ -203,7 +204,11 @@ pub const Pool = struct {
             .rootUri = root,
             .workspaceFolders = .{.{ .uri = root, .name = "project" }},
             .initializationOptions = try std.json.parseFromSliceLeaky(Value, arena, defs[i].options, .{}),
-            .capabilities = .{
+            .capabilities = if (for_rename) .{
+                .general = .{ .positionEncodings = .{ "utf-8", "utf-16", "utf-32" } },
+                .workspace = .{ .configuration = true, .workspaceEdit = .{ .documentChanges = true } },
+                .textDocument = .{ .rename = .{ .prepareSupport = false } },
+            } else .{
                 .general = .{ .positionEncodings = .{ "utf-8", "utf-16" } },
                 .workspace = .{ .configuration = true },
                 .textDocument = .{ .semanticTokens = .{
@@ -213,11 +218,11 @@ pub const Pool = struct {
                     .formats = .{"relative"},
                 } },
             },
-        } }, nowMs() + start_ms);
+        } }, if (for_rename) deadline else nowMs() + start_ms);
     }
 
-    fn initialized(p: *Pool, arena: Allocator, s: *Server, reply: Value) !void {
-        const capabilities = field(field(reply, "result"), "capabilities");
+    fn initialized(p: *Pool, arena: Allocator, s: *Server, reply: Message(TokenResult)) !void {
+        const capabilities = (reply.result orelse return error.NoTokens).capabilities;
         const names = field(field(field(capabilities, "semanticTokensProvider"), "legend"), "tokenTypes");
         if (names != .array) return error.NoTokens;
         const legend = try s.arena.allocator().alloc(Class, names.array.items.len);
@@ -266,21 +271,33 @@ pub const Pool = struct {
 
     /// The reply to `id`. What the server asks meanwhile gets an answer, and
     /// its notifications and late replies are dropped.
-    fn receive(p: *Pool, arena: Allocator, s: *Server, id: i64, deadline: i64) !Value {
+    fn receive(p: *Pool, comptime Result: type, arena: Allocator, s: *Server, id: i64, deadline: i64, comptime for_rename: bool) !Message(Result) {
         while (true) {
-            while (try takeMessage(arena, p.gpa, &s.in)) |message| {
-                const its_id = field(message, "id");
-                if (field(message, "method") == .string) {
+            if (for_rename and nowMs() >= deadline) return error.Timeout;
+            while (try takeResult(Result, arena, p.gpa, &s.in)) |message| {
+                if (for_rename and nowMs() >= deadline) return error.Timeout;
+                const its_id = message.id;
+                if (message.method) |method| {
                     if (its_id == .null) continue;
-                    // A configuration request wants one value for each item.
-                    const items = field(field(message, "params"), "items");
-                    const nulls = try arena.alloc(?u8, if (items == .array) items.array.items.len else 0);
-                    @memset(nulls, null);
-                    const until = nowMs() + answer_ms;
-                    if (items == .array)
-                        try p.send(arena, s, .{ .id = its_id, .result = nulls }, until)
-                    else
+                    const items = field(message.params, "items");
+                    const until = if (for_rename) deadline else nowMs() + answer_ms;
+                    if (items == .array and (!for_rename or std.mem.eql(u8, method, "workspace/configuration"))) {
+                        const nulls = try arena.alloc(?u8, items.array.items.len);
+                        @memset(nulls, null);
+                        try p.send(arena, s, .{ .id = its_id, .result = nulls }, until);
+                    } else if (for_rename and std.mem.eql(u8, method, "workspace/applyEdit")) {
+                        try p.send(arena, s, .{ .id = its_id, .result = .{
+                            .applied = false,
+                            .failureReason = "Return the edits in the rename response instead",
+                        } }, until);
+                    } else if (for_rename and std.mem.eql(u8, method, "workspace/workspaceFolders")) {
+                        const root = try fileUri(arena, try workingDir(arena, p.io));
+                        try p.send(arena, s, .{ .id = its_id, .result = .{.{ .uri = root, .name = "project" }} }, until);
+                    } else if (for_rename) {
+                        try p.send(arena, s, .{ .id = its_id, .@"error" = .{ .code = -32601, .message = "Method not supported" } }, until);
+                    } else {
                         try p.send(arena, s, .{ .id = its_id, .result = @as(?u8, null) }, until);
+                    }
                 } else if (its_id == .integer and its_id.integer == id) return message;
             }
             var fds = [_]posix.pollfd{.{ .fd = s.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
@@ -290,7 +307,28 @@ pub const Pool = struct {
     }
 };
 
-fn takeMessage(arena: Allocator, gpa: Allocator, in: *std.ArrayList(u8)) !?Value {
+/// A full semantic response has five integers per token. Keep them compact
+/// rather than building a dynamic JSON value for each integer.
+const TokenResult = struct {
+    capabilities: Value = .null,
+    data: ?[]const u32 = null,
+};
+
+fn Message(comptime Result: type) type {
+    return struct {
+        id: Value = .null,
+        method: ?[]const u8 = null,
+        params: Value = .null,
+        result: ?Result = null,
+        @"error": Value = .null,
+    };
+}
+
+fn takeMessage(arena: Allocator, gpa: Allocator, in: *std.ArrayList(u8)) !?Message(TokenResult) {
+    return takeResult(TokenResult, arena, gpa, in);
+}
+
+fn takeResult(comptime Result: type, arena: Allocator, gpa: Allocator, in: *std.ArrayList(u8)) !?Message(Result) {
     const head = std.mem.find(u8, in.items, "\r\n\r\n") orelse return null;
     var len: ?usize = null;
     var lines = std.mem.splitSequence(u8, in.items[0..head], "\r\n");
@@ -302,9 +340,14 @@ fn takeMessage(arena: Allocator, gpa: Allocator, in: *std.ArrayList(u8)) !?Value
     const end = head + 4 + (len orelse return error.BadMessage);
     if (end > max_message) return error.TooLong;
     if (in.items.len < end) return null;
-    const body = try arena.dupe(u8, in.items[head + 4 .. end]);
+    // Own strings before compacting the input; the large numeric array needs
+    // no second copy of its wire representation.
+    const message = try std.json.parseFromSliceLeaky(Message(Result), arena, in.items[head + 4 .. end], .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
     try in.replaceRange(gpa, 0, end, &.{});
-    return try std.json.parseFromSliceLeaky(Value, arena, body, .{});
+    return message;
 }
 
 /// Null for anything that isn't there, so lookups chain.
@@ -349,14 +392,13 @@ fn advance(text: []const u8, from: usize, units: usize, utf8: bool) usize {
 }
 
 /// One class for each byte of `text`.
-fn classify(arena: Allocator, text: []const u8, data: []const Value, legend: []const Class, utf8: bool) ![]const u8 {
+fn classify(arena: Allocator, text: []const u8, data: []const u32, legend: []const Class, utf8: bool) ![]const u8 {
     const out = try arena.alloc(u8, text.len);
     @memset(out, 0);
     var at: usize = 0;
     var i: usize = 0;
     while (i + 5 <= data.len) : (i += 5) {
-        var n: [4]usize = undefined;
-        for (&n, data[i..][0..4]) |*to, v| to.* = if (v == .integer) std.math.cast(u32, v.integer) orelse return error.BadToken else return error.BadToken;
+        const n = data[i..][0..4];
         for (0..n[0]) |_| at = 1 + (std.mem.findScalarPos(u8, text, at, '\n') orelse return out);
         at = advance(text, at, n[1], utf8);
         const end = advance(text, at, n[2], utf8);
@@ -372,7 +414,11 @@ fn lineMarks(arena: Allocator, text: []const u8, all: []const u8, report: *const
     for (1..@max(1, report.line)) |_| at = 1 + (std.mem.findScalarPos(u8, text, at, '\n') orelse return "");
     var out: std.ArrayList(u8) = .empty;
     var it = report.iterator();
-    while (it.next()) |signed| {
+    var index: usize = 0;
+    while (it.next()) |signed| : (index += 1) {
+        if (index == report.gap()) for (0..report.hidden()) |_| {
+            at = 1 + (std.mem.findScalarPos(u8, text, at, '\n') orelse return "");
+        };
         if (signed[0] != '+') continue;
         const wanted = signed[1..];
         if (at > text.len) return "";
@@ -404,7 +450,7 @@ fn lineMarks(arena: Allocator, text: []const u8, all: []const u8, report: *const
 
 const bins = [_][]const u8{ "bin", "node_modules/.bin" };
 
-/// The user's own server first, then one `mcode lsp install` put here.
+/// The user's own server first, then one `pengu lsp install` put here.
 fn locate(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !?[]const u8 {
     var dirs = std.mem.tokenizeScalar(u8, env.get("PATH") orelse "", ':');
     while (dirs.next()) |dir| {
@@ -421,9 +467,102 @@ fn locate(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: [
     return null;
 }
 
-// -- mcode lsp --------------------------------------------------------------
+const rename_ms = 10_000;
 
-/// What each server is installed with. `$1` is mcode's own directory.
+fn renameFailure(err: *Io.Writer, step: []const u8, server: []const u8, why: anyerror) !u8 {
+    const hint: []const u8 = switch (why) {
+        error.Timeout, error.Stuck => "timed out after 10 seconds; retry after the project is ready",
+        error.Closed => "closed the connection; check that the server starts in this project",
+        error.FileNotFound => "not found; check PATH or run pengu lsp install",
+        error.NoRename => "server does not advertise rename support",
+        error.BadEncoding => "server selected an unsupported position encoding",
+        else => @errorName(why),
+    };
+    try err.print("pengu: rename: {s} ({s}): {s}\n", .{ step, server, hint });
+    try err.flush();
+    return 1;
+}
+
+fn serverRejection(err: *Io.Writer, server: []const u8, rejection: Value) !u8 {
+    try err.print("pengu: rename: {s} rejected the request: ", .{server});
+    try std.json.Stringify.value(if (field(rejection, "message") == .null) rejection else field(rejection, "message"), .{}, err);
+    try err.writeByte('\n');
+    try err.flush();
+    return 1;
+}
+
+/// One independent server session: rename does not require semantic tokens.
+pub fn runRename(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, args: []const []const u8) !u8 {
+    const apply = args.len > 0 and std.mem.eql(u8, args[0], "--apply");
+    const operands = args[@intFromBool(apply)..];
+    const line, const column = renameArgs(operands) orelse {
+        try err.writeAll("pengu: usage: lsp rename [--apply] PATH LINE COLUMN NEW_NAME (line and UTF-8 byte column are 1-based)\n");
+        try err.flush();
+        return 2;
+    };
+    const cwd = try workingDir(arena, io);
+    var plan: rename.Plan = .{ .a = arena, .gpa = gpa, .io = io, .cwd = cwd, .err = err };
+    const target = plan.target(operands[0]) catch |why| return plan.failure(operands[0], why);
+    const i, const language = serverFor(target.path) orelse {
+        try err.writeAll("pengu: rename: no language server configured for this file extension\n");
+        try err.flush();
+        return 1;
+    };
+    const position = rename.requestPosition(target.text, line, column) catch |why| {
+        try err.print("pengu: rename: line {d}, UTF-8 byte column {d} is not on a character boundary in the file ({t})\n", .{ line, column, why });
+        try err.flush();
+        return 2;
+    };
+    var pool: Pool = .{ .gpa = gpa, .io = io, .env = env };
+    defer pool.stop();
+    const deadline = nowMs() + rename_ms;
+    const server = defs[i].argv[0];
+    pool.start(arena, i, true, deadline) catch |why| return renameFailure(err, "starting language server", server, why);
+    const s = &pool.servers[i].?;
+    const hello = pool.receive(Value, arena, s, 1, deadline, true) catch |why| return renameFailure(err, "initializing", server, why);
+    if (hello.@"error" != .null) return serverRejection(err, server, hello.@"error");
+    const capabilities = field(hello.result orelse .null, "capabilities");
+    const provider = field(capabilities, "renameProvider");
+    if (!(provider == .bool and provider.bool) and provider != .object) return renameFailure(err, "initializing", server, error.NoRename);
+    const encoding = rename.Encoding.parse(field(capabilities, "positionEncoding")) orelse return renameFailure(err, "initializing", server, error.BadEncoding);
+    plan.encoding = encoding;
+    const uri = try fileUri(arena, try std.fs.path.join(arena, &.{ cwd, target.path }));
+    pool.send(arena, s, .{ .method = "initialized", .params = struct {}{} }, deadline) catch |why| return renameFailure(err, "notifying initialization", server, why);
+    pool.send(arena, s, .{ .method = "textDocument/didOpen", .params = .{
+        .textDocument = .{ .uri = uri, .languageId = language, .version = rename.open_version, .text = target.text },
+    } }, deadline) catch |why| return renameFailure(err, "opening file", server, why);
+    pool.send(arena, s, .{ .id = 2, .method = "textDocument/rename", .params = .{
+        .textDocument = .{ .uri = uri },
+        .position = .{ .line = line - 1, .character = position.units(encoding) },
+        .newName = operands[3],
+    } }, deadline) catch |why| return renameFailure(err, "requesting rename", server, why);
+    const reply = pool.receive(Value, arena, s, 2, deadline, true) catch |why| return renameFailure(err, "waiting for rename", server, why);
+    pool.stop();
+    if (reply.@"error" != .null) return serverRejection(err, server, reply.@"error");
+    const edit = reply.result orelse {
+        try err.print("pengu: rename: {s} returned no workspace edit; check that the position names a renamable symbol\n", .{server});
+        try err.flush();
+        return 1;
+    };
+    if (!try plan.collect(target, edit)) return 1;
+    return plan.finish(target, env, out, apply);
+}
+
+fn renameArgs(args: []const []const u8) ?struct { usize, usize } {
+    if (args.len != 4 or args[0].len == 0 or args[3].len == 0 or !std.unicode.utf8ValidateSlice(args[3])) return null;
+    for (args[3]) |c| if (std.ascii.isControl(c)) return null;
+    for (args[1..3]) |str| {
+        if (str.len == 0) return null;
+        for (str) |c| if (!std.ascii.isDigit(c)) return null;
+    }
+    const line = std.fmt.parseInt(usize, args[1], 10) catch return null;
+    const column = std.fmt.parseInt(usize, args[2], 10) catch return null;
+    return if (line == 0 or column == 0) null else .{ line, column };
+}
+
+// -- pengu lsp --------------------------------------------------------------
+
+/// What each server is installed with. `$1` is pengu's own directory.
 const Recipe = struct { needs: []const u8, script: []const u8 };
 const recipes = [defs.len]Recipe{
     .{ .needs = "zig", .script = "" }, // see installZls
@@ -463,7 +602,7 @@ const Cli = struct {
     fn sh(c: Cli, script: []const u8, args: []const []const u8) !void {
         try c.out.flush();
         var child = try std.process.spawn(c.io, .{
-            .argv = try std.mem.concat(c.arena, []const u8, &.{ &.{ "sh", "-ec", script, "mcode" }, args }),
+            .argv = try std.mem.concat(c.arena, []const u8, &.{ &.{ "sh", "-ec", script, "pengu" }, args }),
             .stdin = .ignore,
         });
         if (!(try child.wait(c.io)).success()) return error.CommandFailed;
@@ -512,7 +651,7 @@ const Cli = struct {
     }
 };
 
-/// `mcode lsp` lists the servers; `mcode lsp install [LANGUAGE...]` adds the
+/// `pengu lsp` lists the servers; `pengu lsp install [LANGUAGE...]` adds the
 /// missing ones.
 pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, args: []const []const u8) !u8 {
     const c: Cli = .{ .arena = arena, .io = io, .env = env, .out = out, .dir = try Trace.statePath(arena, env, "lsp") };
@@ -534,7 +673,7 @@ pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *
         } else known = false;
     }
     if (!known) {
-        try err.writeAll("mcode: usage: mcode lsp [install [zig|rust|go|typescript|python|c]...]\n");
+        try err.writeAll("pengu: usage: pengu lsp [install [zig|rust|go|typescript|python|c]...]\n");
         try err.flush();
         return 2;
     }
@@ -558,15 +697,18 @@ test "tokens land on the lines a card shows, in either encoding" {
     const report = change.Report.parse("write\t1\t0\t2\t0\ta.zig\t0\t1\t+    \"😀\" fn").?;
     // The emoji is two UTF-16 units and four bytes.
     for ([_][]const u8{ "[1,6,2,1,0]", "[1,8,2,1,0]" }, [_]bool{ false, true }) |json, utf8| {
-        const data = try std.json.parseFromSliceLeaky(Value, a, json, .{});
-        const all = try classify(a, text, data.array.items, &legend, utf8);
+        const data = try std.json.parseFromSliceLeaky([]const u32, a, json, .{});
+        const all = try classify(a, text, data, &legend, utf8);
         try testing.expectEqualSlices(u8, &(@as([11]u8, @splat(0)) ++ [_]u8{ 1, 1 }), try lineMarks(a, text, all, &report));
         // The file moved on since the report.
         try testing.expectEqualStrings("", try lineMarks(a, "x\nother line\n", all, &report));
     }
+    // A long write's last lines keep their marks past the gap.
+    const long = change.Report.parse("write\t1\t0\t1\t0\ta.zig\t0\t8\t+1\t+2\t+3\t+6\t+7\t+8").?;
+    try testing.expectEqualStrings("abcfgh", try lineMarks(a, "1\n2\n3\n4\n5\n6\n7\n8\n", "a.b.c.d.e.f.g.h.", &long));
     // Hostile positions stay inside the text.
-    const wild = try std.json.parseFromSliceLeaky(Value, a, "[0,99,99,1,0,1,4000000000,9,9,0,7,0,1,1,0]", .{});
-    _ = try classify(a, text, wild.array.items, &legend, false);
+    const wild = [_]u32{ 0, 99, 99, 1, 0, 1, 4000000000, 9, 9, 0, 7, 0, 1, 1, 0 };
+    _ = try classify(a, text, &wild, &legend, false);
 }
 
 test "messages are taken whole, in order" {
@@ -576,9 +718,33 @@ test "messages are taken whole, in order" {
     const a = arena_state.allocator();
     var in: std.ArrayList(u8) = .empty;
     try in.appendSlice(a, "Content-Length: 8\r\n\r\n{\"id\":1}content-length: 8\r\n\r\n{\"id\"");
-    try testing.expectEqual(1, field((try takeMessage(a, a, &in)).?, "id").integer);
+    try testing.expectEqual(1, (try takeMessage(a, a, &in)).?.id.integer);
     try testing.expect(try takeMessage(a, a, &in) == null);
     try in.appendSlice(a, ":2}");
-    try testing.expectEqual(2, field((try takeMessage(a, a, &in)).?, "id").integer);
+    try testing.expectEqual(2, (try takeMessage(a, a, &in)).?.id.integer);
     try testing.expectEqualStrings("file:///a%20b/c.zig", try fileUri(a, "/a b/c.zig"));
+}
+
+test "semantic replies fit a small scratch buffer and survive input reuse" {
+    var payload_buf: [11000]u8 = undefined;
+    var w = Io.Writer.fixed(&payload_buf);
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resultId\":\"a\",\"data\":[");
+    for (0..999) |_| try w.writeAll("0,1,2,3,0,");
+    try w.writeAll("0,1,2,3,0]}}");
+    const body = w.buffered();
+    var buf: [64 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buf);
+    const gpa = std.testing.allocator;
+    var in: std.ArrayList(u8) = .empty;
+    defer in.deinit(gpa);
+    const request = "{\"method\":\"workspace/configuration\",\"id\":\"abc\",\"params\":{\"items\":[{}]}}";
+    for ([_][]const u8{ request, body }) |payload|
+        try in.print(gpa, "Content-Length: {d}\r\n\r\n{s}", .{ payload.len, payload });
+    const req = (try takeMessage(fixed.allocator(), gpa, &in)).?;
+    try std.testing.expectEqualStrings("abc", req.id.string);
+    try std.testing.expectEqualStrings("workspace/configuration", req.method.?);
+    const reply = (try takeMessage(fixed.allocator(), gpa, &in)).?;
+    const data = reply.result.?.data.?;
+    try std.testing.expectEqual(5000, data.len);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 0 }, data[4995..]);
 }

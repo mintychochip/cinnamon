@@ -1,13 +1,13 @@
-//! Files in the user's mcode configuration directory.
+//! Files in the user's pengu configuration directory.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 pub fn path(arena: Allocator, env: *const std.process.Environ.Map, comptime name: []const u8) ![]const u8 {
-    if (env.get("MCODE_CONFIG_DIR")) |d| return std.fmt.allocPrint(arena, "{s}/" ++ name, .{d});
-    if (env.get("XDG_CONFIG_HOME")) |d| if (d.len > 0) return std.fmt.allocPrint(arena, "{s}/mcode/" ++ name, .{d});
+    if (env.get("PENGU_CONFIG_DIR")) |d| return std.fmt.allocPrint(arena, "{s}/" ++ name, .{d});
+    if (env.get("XDG_CONFIG_HOME")) |d| if (d.len > 0) return std.fmt.allocPrint(arena, "{s}/pengu/" ++ name, .{d});
     const home = env.get("HOME") orelse "/tmp";
-    return std.fmt.allocPrint(arena, "{s}/.config/mcode/" ++ name, .{home});
+    return std.fmt.allocPrint(arena, "{s}/.config/pengu/" ++ name, .{home});
 }
 
 const private: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600));

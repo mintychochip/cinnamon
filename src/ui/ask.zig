@@ -1,4 +1,4 @@
-//! `m.ask`: one question from a running script, answered in the composer.
+//! `m.ask`: one question or a batch, answered in the composer.
 //!
 //! The worker sends its question over the script's progress pipe (fd 3) and
 //! waits on a private FIFO for the reply, so the script never touches the
@@ -67,10 +67,41 @@ fn writeAll(fd: posix.fd_t, bytes: []const u8) bool {
     return true;
 }
 
-/// Runs in the script as `--pengu-tool ask`. Prints the answer, or fails:
-/// a cancelled question is an error the model reads, never an empty answer.
+const Answer = struct { question: []const u8, answer: ?[]const u8 };
+
 pub fn request(arena: Allocator, io: Io, args: []const []const u8) error{OutOfMemory}!tools.Result {
-    if (validate(args)) |reason| return tools.failure(arena, "{s}", .{reason});
+    if (args.len == 0 or !std.mem.eql(u8, args[0], "--batch")) {
+        if (validate(args)) |reason| return tools.failure(arena, "{s}", .{reason});
+        return askOne(arena, io, args, false);
+    }
+
+    // Prepare the entire batch before asking the user for any input.
+    const items = args[1..];
+    var groups: std.ArrayList([][]const u8) = .empty;
+    var start: usize = 0;
+    for (0..items.len + 1) |i| {
+        if (i < items.len and !std.mem.eql(u8, items[i], "--")) continue;
+        if (groups.items.len == max_queued) return tools.failure(arena, "m.ask accepts at most {d} questions per batch", .{max_queued});
+        const group = items[start..i];
+        if (validate(group)) |reason| return tools.failure(arena, "question {d}: {s}", .{ groups.items.len + 1, reason });
+        try groups.append(arena, try arena.dupe([]const u8, group));
+        start = i + 1;
+    }
+    const answers = try arena.alloc(Answer, groups.items.len);
+    for (groups.items, answers, 1..) |group, *result, n| {
+        result.* = .{ .question = std.mem.trim(u8, group[0], " "), .answer = null };
+        group[0] = try std.fmt.allocPrint(arena, "{d} of {d} — {s}", .{ n, answers.len, result.question });
+        if (validate(group)) |reason| return tools.failure(arena, "question {d} including numbering: {s}", .{ n, reason });
+    }
+    for (groups.items, answers) |group, *result| {
+        const reply = try askOne(arena, io, group, true);
+        if (!reply.ok) return reply;
+        if (reply.text.len != 0) result.answer = reply.text;
+    }
+    return .{ .ok = true, .text = try std.json.Stringify.valueAlloc(arena, answers, .{}) };
+}
+
+fn askOne(arena: Allocator, io: Io, args: []const []const u8, batch: bool) error{OutOfMemory}!tools.Result {
     if (posix.errno(linux.fcntl(3, linux.F.GETFD, 0)) != .SUCCESS)
         return tools.failure(arena, "m.ask requires an interactive parent session", .{});
 
@@ -96,6 +127,8 @@ pub fn request(arena: Allocator, io: Io, args: []const []const u8) error{OutOfMe
 
     var line: std.ArrayList(u8) = .empty;
     try line.print(arena, "ask\t{d}\t{s}", .{ linux.getpid(), path });
+    // An empty field before the nonempty question marks a skippable prompt.
+    if (batch) try line.append(arena, '\t');
     for (args) |arg| {
         try line.append(arena, '\t');
         try line.appendSlice(arena, std.mem.trim(u8, arg, " "));
@@ -117,8 +150,10 @@ pub fn request(arena: Allocator, io: Io, args: []const []const u8) error{OutOfMe
     const whole = reply.items[0..std.mem.findScalar(u8, reply.items, '\n').?];
     if (std.mem.startsWith(u8, whole, "ok\t"))
         return .{ .ok = true, .text = whole[3..] };
-    if (std.mem.eql(u8, whole, "cancel"))
+    if (std.mem.eql(u8, whole, "cancel")) {
+        if (batch) return .{ .ok = true, .text = "" };
         return tools.failure(arena, "the user cancelled the question; don't ask it again, make a reasonable choice or explain what you need", .{});
+    }
     const reason = if (std.mem.startsWith(u8, whole, "error\t")) whole[6..] else "the question didn't reach the user";
     return tools.failure(arena, "{s}", .{reason});
 }
@@ -129,6 +164,12 @@ const Request = struct {
     reply: []u8,
     question: []u8,
     options: [][]u8,
+    /// Asked by pengu itself for a client it drives, so the answer stays in
+    /// this process and only the listed choices count.
+    local: bool = false,
+    batch: bool = false,
+    /// The choice highlighted when it comes up.
+    start: usize = 0,
 
     fn deinit(r: *Request, gpa: Allocator) void {
         gpa.free(r.reply);
@@ -177,6 +218,45 @@ pub const Queue = struct {
     selected: usize = 0,
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
+    /// The last local question's answer, until `takeLocal`.
+    answered: ?Local = null,
+
+    pub const Local = union(enum) { chosen: usize, dismissed };
+
+    /// Asks with fixed choices. One at a time: the caller takes an answer
+    /// before asking again.
+    pub fn askLocal(q: *Queue, gpa: Allocator, question: []const u8, options: []const []const u8, start: usize) error{OutOfMemory}!void {
+        q.gpa = gpa;
+        q.answered = null;
+        try q.waiting.ensureUnusedCapacity(gpa, 1);
+        const owned = try gpa.alloc([]u8, options.len);
+        var made: usize = 0;
+        errdefer {
+            for (owned[0..made]) |option| gpa.free(option);
+            gpa.free(owned);
+        }
+        for (options) |option| {
+            owned[made] = try gpa.dupe(u8, option);
+            made += 1;
+        }
+        const entry: Request = .{ .reply = &.{}, .question = try gpa.dupe(u8, question), .options = owned, .local = true, .start = start };
+        if (q.current == null) {
+            q.current = entry;
+            q.resetInput();
+        } else q.waiting.appendAssumeCapacity(entry);
+    }
+
+    /// Null while the question is still up. One that went away without an
+    /// answer, as when the terminal closes, was dismissed.
+    pub fn takeLocal(q: *Queue) ?Local {
+        if (q.answered) |answer| {
+            q.answered = null;
+            return answer;
+        }
+        if (q.current) |r| if (r.local) return null;
+        for (q.waiting.items) |r| if (r.local) return null;
+        return .dismissed;
+    }
 
     pub fn deinit(q: *Queue) void {
         const gpa = q.gpa orelse return;
@@ -200,6 +280,8 @@ pub const Queue = struct {
         var fields = std.mem.splitScalar(u8, rest, '\t');
         const path = fields.next() orelse return false;
         if (!replyPathOk(path)) return false;
+        const batch = std.mem.startsWith(u8, fields.rest(), "\t");
+        if (batch) _ = fields.next();
         var args_buf: [max_options + 2][]const u8 = undefined;
         var count: usize = 0;
         while (fields.next()) |field| {
@@ -213,6 +295,7 @@ pub const Queue = struct {
             return false;
         }
         var entry: Request = .{
+            .batch = batch,
             .reply = gpa.dupe(u8, path) catch return false,
             .question = gpa.dupe(u8, args_buf[0]) catch return false,
             .options = gpa.alloc([]u8, count - 1) catch return false,
@@ -230,7 +313,7 @@ pub const Queue = struct {
     }
 
     fn resetInput(q: *Queue) void {
-        q.selected = 0;
+        q.selected = if (q.current) |r| r.start else 0;
         q.text.clearRetainingCapacity();
         q.cursor = 0;
     }
@@ -264,6 +347,12 @@ pub const Queue = struct {
         var entry = q.current.?;
         q.current = null;
         defer entry.deinit(gpa);
+        if (entry.local) {
+            q.answered = .dismissed;
+            if (answer) |text| for (entry.options, 0..) |option, i| if (std.mem.eql(u8, option, text)) {
+                q.answered = .{ .chosen = i };
+            };
+        }
         if (answer) |text| {
             var line: std.ArrayList(u8) = .empty;
             defer line.deinit(gpa);
@@ -274,7 +363,7 @@ pub const Queue = struct {
             else |_| {}
         } else {
             sendReply(entry.reply, "cancel\n");
-            if (std.fmt.allocPrint(gpa, "{s}\nCancelled.", .{entry.question})) |note|
+            if (std.fmt.allocPrint(gpa, "{s}\n{s}", .{ entry.question, if (entry.batch) "Skipped." else "Cancelled." })) |note|
                 q.settled.append(gpa, note) catch gpa.free(note)
             else |_| {}
         }
@@ -285,8 +374,14 @@ pub const Queue = struct {
         return q.selected >= q.current.?.options.len;
     }
 
+    /// The choices, and the typed answer where one is taken.
+    fn answers(q: *const Queue) usize {
+        const entry = &q.current.?;
+        return entry.options.len + @intFromBool(!entry.local);
+    }
+
     fn move(q: *Queue, down: bool) void {
-        const rows = q.current.?.options.len + 1;
+        const rows = q.answers();
         q.selected = if (down) (q.selected + 1) % rows else (q.selected + rows - 1) % rows;
     }
 
@@ -349,6 +444,7 @@ pub const Queue = struct {
         if (q.current == null) return;
         switch (ev) {
             .paste => |text| {
+                if (q.current.?.local) return;
                 q.selected = q.current.?.options.len;
                 q.cursor = q.text.items.len;
                 try q.insert(text);
@@ -373,7 +469,7 @@ pub const Queue = struct {
             .down => return q.move(true),
             .tab => return q.move(!pressed.shift),
             .page_up => q.selected = 0,
-            .page_down => q.selected = entry.options.len,
+            .page_down => q.selected = q.answers() - 1,
             else => {},
         }
         if (pressed.code == .character and pressed.ctrl) {
@@ -393,6 +489,7 @@ pub const Queue = struct {
                     if (at < entry.options.len) q.finish(entry.options[at]);
                     return;
                 }
+                if (entry.local) return;
                 q.selected = entry.options.len;
                 q.cursor = q.text.items.len;
             } else return;
@@ -463,7 +560,7 @@ pub const Queue = struct {
         }
         const content_cols = cols - 6;
         const question_rows = @max(1, tui.measureSpans(content_cols, &.{.{ .text = entry.question }}, .{}));
-        const rows_wanted = entry.options.len + 1;
+        const rows_wanted = q.answers();
         const height = @min(size.rows, 2 + question_rows + 1 + rows_wanted + 1 + 1);
         const frame = try canvas.begin(.{ .cols = cols, .rows = height });
         const inner = try (tui.Panel{ .border = .rounded, .style = border }).draw(frame);
@@ -504,7 +601,9 @@ pub const Queue = struct {
             }
         }
         if (footer > 0) {
-            const hints = if (entry.options.len > 0)
+            const hints = if (entry.batch)
+                (if (entry.options.len > 0) "↑↓ or 1-6 choose · Enter answer · Esc skip" else "Enter answer · Esc skip")
+            else if (entry.options.len > 0)
                 "↑↓ or 1-6 choose · Enter answer · Esc cancel"
             else
                 "Enter answer · Esc cancel";
@@ -535,6 +634,21 @@ fn testQueue(q: *Queue, rest: []const u8) void {
     _ = q.enqueue(testing.allocator, rest);
 }
 
+test "batch validates later questions before prompting and marks skips" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const invalid = try request(arena.allocator(), testing.io, &.{ "--batch", "First?", "--", "Second?", "only" });
+    try testing.expect(!invalid.ok);
+    try testing.expect(std.mem.find(u8, invalid.text, "question 2:") != null);
+
+    var q: Queue = .{};
+    defer q.deinit();
+    testQueue(&q, "/tmp/pengu-ask-0123456789abcdef0123456789abcdef/answer\t\t1 of 2 — First?\tyes\tno");
+    try testing.expect(q.current.?.batch);
+    try q.handle(.{ .key = .{ .code = .escape } });
+    try testing.expectEqualStrings("1 of 2 — First?\nSkipped.", q.settled.items[0]);
+}
+
 test "choices, typed answers, cancel and the queue keep their meanings" {
     var q: Queue = .{};
     defer q.deinit();
@@ -563,6 +677,31 @@ test "choices, typed answers, cancel and the queue keep their meanings" {
     try q.handle(.{ .key = .{ .code = .character, .char = 'z' } });
     try q.handle(.{ .key = .{ .code = .enter } });
     try testing.expect(std.mem.find(u8, q.settled.items[3], "› z") != null);
+}
+
+test "a local question takes only its own choices and starts where it's told" {
+    var q: Queue = .{};
+    defer q.deinit();
+    const options = [_][]const u8{ "Allow", "Deny" };
+    try q.askLocal(testing.allocator, "Run rm -rf build?", &options, 1);
+    try testing.expect(q.takeLocal() == null);
+    // Typing meant for the composer can't answer it.
+    try q.handle(.{ .paste = "yes" });
+    try q.handle(.{ .key = .{ .code = .character, .char = 'y' } });
+    try testing.expect(q.active() and q.takeLocal() == null);
+    try q.handle(.{ .key = .{ .code = .enter } });
+    try testing.expectEqual(Queue.Local{ .chosen = 1 }, q.takeLocal().?);
+    try q.askLocal(testing.allocator, "Again?", &options, 1);
+    try q.handle(.{ .key = .{ .code = .page_down } });
+    try q.handle(.{ .key = .{ .code = .down } }); // Around to the first; there's no typed row.
+    try q.handle(.{ .key = .{ .code = .enter } });
+    try testing.expectEqual(Queue.Local{ .chosen = 0 }, q.takeLocal().?);
+    try q.askLocal(testing.allocator, "Again?", &options, 1);
+    try q.handle(.{ .key = .{ .code = .escape } });
+    try testing.expectEqual(Queue.Local.dismissed, q.takeLocal().?);
+    try q.askLocal(testing.allocator, "Again?", &options, 1);
+    q.dropAll("gone");
+    try testing.expectEqual(Queue.Local.dismissed, q.takeLocal().?);
 }
 
 test "the question draws inside small and ordinary terminals" {

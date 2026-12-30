@@ -14,7 +14,7 @@ const modes = @import("modes.zig");
 const thinking = @import("thinking.zig");
 
 pub const Protocol = enum { chat, anthropic, responses };
-pub const Kind = enum { claude, chatgpt, copilot, muse_code, openrouter, api_key, local };
+pub const Kind = enum { claude, chatgpt, copilot, muse_code, antigravity, openrouter, api_key, local };
 
 pub const Definition = struct {
     id: []const u8,
@@ -32,6 +32,8 @@ pub const catalog = [_]Definition{
     .{ .id = "copilot", .name = "GitHub Copilot", .kind = .copilot, .default_model = "gpt-5.6-sol" },
     // Runs the installed `muse` command, which holds the sign-in.
     .{ .id = "muse-code", .name = "Muse Code (Meta plan)", .kind = .muse_code, .default_model = "muse-spark-1.3" },
+    // Runs the installed `agy` command, which holds the sign-in.
+    .{ .id = "antigravity", .name = "Antigravity (Google plan)", .kind = .antigravity, .default_model = "gemini-4-carbon" },
     .{ .id = "openrouter", .name = "OpenRouter", .kind = .openrouter, .base_url = "https://openrouter.ai/api/v1", .env_key = "OPENROUTER_API_KEY", .default_model = "openai/gpt-oss-120b" },
     .{ .id = "anthropic", .name = "Anthropic API", .kind = .api_key, .protocol = .anthropic, .base_url = "https://api.anthropic.com/v1", .env_key = "ANTHROPIC_API_KEY", .default_model = "claude-sonnet-4-6" },
     .{ .id = "openai", .name = "OpenAI API", .kind = .api_key, .base_url = "https://api.openai.com/v1", .env_key = "OPENAI_API_KEY", .default_model = "gpt-5.4-mini" },
@@ -179,7 +181,7 @@ pub const Config = struct {
     model: []const u8,
     headers: []const http.Header,
     oauth: bool = false,
-    user_agent: []const u8 = "mcode",
+    user_agent: []const u8 = "pengu",
     mode: modes.Mode = .none,
     /// The chosen model, before a mode swapped in a faster or cheaper
     /// variant. Empty until a mode has been applied.
@@ -279,9 +281,9 @@ pub const Auth = struct {
         /// Null when the launch didn't say, so a saved protocol can fill
         /// it in and chat stays the final fallback.
         protocol: ?Protocol = null,
-        /// Null falls through to MCODE_MODE; `none` is a decision.
+        /// Null falls through to PENGU_MODE; `none` is a decision.
         mode: ?modes.Mode = null,
-        /// Null falls through to MCODE_THINKING; `auto` is a decision.
+        /// Null falls through to PENGU_THINKING; `auto` is a decision.
         thinking: ?thinking.Level = null,
         /// Levels the provider published for this model when it was
         /// picked, so a level the table hasn't heard of yet still runs.
@@ -293,17 +295,17 @@ pub const Auth = struct {
     pub fn resolve(a: *Auth, choice: Choice) !Config {
         a.mode_rejected = false;
         a.thinking_rejected = false;
-        const mode = choice.mode orelse if (a.env.get("MCODE_MODE")) |text|
+        const mode = choice.mode orelse if (a.env.get("PENGU_MODE")) |text|
             modes.Mode.parse(text) orelse {
                 a.mode_rejected = true;
-                return a.fail("MCODE_MODE must be " ++ modes.names, .{});
+                return a.fail("PENGU_MODE must be " ++ modes.names, .{});
             }
         else
             .none;
-        const level = choice.thinking orelse if (a.env.get("MCODE_THINKING")) |text|
+        const level = choice.thinking orelse if (a.env.get("PENGU_THINKING")) |text|
             thinking.Level.parse(text) orelse {
                 a.thinking_rejected = true;
-                return a.fail("MCODE_THINKING must be " ++ thinking.names, .{});
+                return a.fail("PENGU_THINKING must be " ++ thinking.names, .{});
             }
         else
             .auto;
@@ -351,11 +353,11 @@ pub const Auth = struct {
             error.OutOfMemory => |e| return e,
             error.UnsupportedMode => {
                 a.mode_rejected = true;
-                return a.fail("{s} has no {t} mode; it offers: {s}", .{ cfg.id, mode, try modes.list(a.arena, cfg.id, anthropic) });
+                return a.fail("{s} has no {s} mode; it offers: {s}", .{ cfg.id, mode.name(), try modes.list(a.arena, cfg.id, anthropic) });
             },
             error.NoVariant => {
                 a.mode_rejected = true;
-                return a.fail("{s} can't run {s} in {t} mode; choose another model or mode", .{ cfg.id, model, mode });
+                return a.fail("{s} can't run {s} in {s} mode; choose another model or mode", .{ cfg.id, model, mode.name() });
             },
         };
         if (cfg.base_model.len == 0) cfg.base_headers = cfg.headers;
@@ -379,30 +381,30 @@ pub const Auth = struct {
     }
 
     fn resolveBase(a: *Auth, choice: Choice) !Config {
-        const wanted_model = choice.model orelse a.env.get("MCODE_MODEL");
-        if (choice.base_url orelse a.env.get("MCODE_BASE_URL")) |url| {
-            if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run mcode settings set model NAME", .{}), a.env.get("MCODE_API_KEY"), false);
+        const wanted_model = choice.model orelse a.env.get("PENGU_MODEL");
+        if (choice.base_url orelse a.env.get("PENGU_BASE_URL")) |url| {
+            if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run pengu settings set model NAME", .{}), a.env.get("PENGU_API_KEY"), false);
         }
         var def: *const Definition = undefined;
-        if (choice.provider orelse a.env.get("MCODE_PROVIDER")) |id| {
-            def = find(id) orelse return a.fail("unknown provider \"{s}\"; run mcode providers", .{id});
+        if (choice.provider orelse a.env.get("PENGU_PROVIDER")) |id| {
+            def = find(id) orelse return a.fail("unknown provider \"{s}\"; run pengu providers", .{id});
         } else if (a.store.default_provider) |id| {
             def = find(id) orelse return a.fail("saved default \"{s}\" is not a provider", .{id});
         } else {
             def = for (&catalog) |*d| {
                 if (d.env_key) |k| if (a.env.get(k) != null) break d;
-            } else return a.fail("no provider yet: run mcode login", .{});
+            } else return a.fail("no provider yet: run pengu login", .{});
         }
         return a.resolveDefinition(def, wanted_model, choice.base_url);
     }
 
     pub fn resolveDefinition(a: *Auth, def: *const Definition, wanted_model: ?[]const u8, base_override: ?[]const u8) !Config {
         var credential = a.store.get(def.id);
-        if (def.kind == .muse_code) return .{
+        if (def.kind == .muse_code or def.kind == .antigravity) return .{
             .id = def.id,
             .protocol = def.protocol,
             .base_url = "",
-            .endpoint = "http://muse-code.invalid",
+            .endpoint = if (def.kind == .muse_code) "http://muse-code.invalid" else "http://antigravity.invalid",
             .models_url = "",
             .model = wanted_model orelse (if (credential) |c| c.model else null) orelse def.default_model.?,
             .headers = &.{},
@@ -428,20 +430,20 @@ pub const Auth = struct {
         if (key == null and def.kind != .local) {
             if (def.env_key) |k| key = a.env.get(k);
         }
-        if (key == null and def.kind != .local) return a.fail("not signed in to {s}: run mcode login {s}", .{ def.name, def.id });
+        if (key == null and def.kind != .local) return a.fail("not signed in to {s}: run pengu login {s}", .{ def.name, def.id });
         _ = &credential;
         const model = wanted_model orelse (if (credential) |c| c.model else null) orelse def.default_model orelse
-            return a.fail("no model for {s}: pass --model, or run mcode models {s}", .{ def.id, def.id });
+            return a.fail("no model for {s}: pass --model, or run pengu models {s}", .{ def.id, def.id });
         var cfg = try a.config(def.id, def.protocol, std.mem.trimEnd(u8, base, "/"), model, key, oauth);
         if (def.kind == .chatgpt) {
-            const account = (credential orelse return a.fail("run mcode login chatgpt", .{})).account_id orelse
+            const account = (credential orelse return a.fail("run pengu login chatgpt", .{})).account_id orelse
                 return a.fail("the ChatGPT sign-in has no account id; log in again", .{});
             cfg.endpoint = try std.fmt.allocPrint(a.arena, "{s}/codex/responses", .{std.mem.trimEnd(u8, base, "/")});
             cfg.models_url = try std.fmt.allocPrint(a.arena, "{s}/codex/models?client_version=1.0.0", .{std.mem.trimEnd(u8, base, "/")});
             cfg.headers = try a.joinHeaders(cfg.headers, &.{
                 .{ .name = "chatgpt-account-id", .value = account },
                 .{ .name = "OpenAI-Beta", .value = "responses=experimental" },
-                .{ .name = "originator", .value = "mcode" },
+                .{ .name = "originator", .value = "pengu" },
             });
         } else if (def.kind == .copilot) {
             // Inference must present the same identity the token was issued to.
@@ -491,7 +493,7 @@ pub const Auth = struct {
         headers: []const http.Header = &.{},
         body: ?[]const u8 = null,
         content_type: []const u8 = "application/json",
-        user_agent: []const u8 = "mcode",
+        user_agent: []const u8 = "pengu",
         allow_error: bool = false,
     };
 
@@ -554,11 +556,11 @@ pub const Auth = struct {
         defer lock.close(a.io);
         try a.store.load(a.arena, a.io);
         const c = a.store.get(def.id) orelse
-            return a.fail("the {s} sign-in expired; run mcode login {s}", .{ def.id, def.id });
+            return a.fail("the {s} sign-in expired; run pengu login {s}", .{ def.id, def.id });
         if (!std.mem.eql(u8, c.type, "oauth") or c.expires == 0 or c.expires > a.now() + 60) return c;
-        const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run mcode login {s}", .{ def.id, def.id });
+        const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run pengu login {s}", .{ def.id, def.id });
         a.refreshTokens(def, c, refresh) catch |err| switch (err) {
-            error.Auth => return a.fail("couldn't refresh the {s} sign-in ({s}); run mcode login {s}", .{ def.id, a.message, def.id }),
+            error.Auth => return a.fail("couldn't refresh the {s} sign-in ({s}); run pengu login {s}", .{ def.id, a.message, def.id }),
             else => |e| return e,
         };
         try a.store.save(a.arena, a.io);
@@ -657,7 +659,7 @@ pub const Auth = struct {
             .{ "response_type", "code" },                        .{ "client_id", chatgpt_client },          .{ "redirect_uri", redirect },
             .{ "scope", "openid profile email offline_access" }, .{ "code_challenge", pkce.challenge },     .{ "code_challenge_method", "S256" },
             .{ "state", state },                                 .{ "id_token_add_organizations", "true" }, .{ "codex_cli_simplified_flow", "true" },
-            .{ "originator", "mcode" },
+            .{ "originator", "pengu" },
         })});
         const code = try a.authorize(ui, url, if (server) |*s| s else null, state);
         const v = try a.postForm("https://auth.openai.com/oauth/token", &.{
@@ -808,10 +810,10 @@ const Callback = struct {
             }
             const params = parseAuthorization(try arena.dupe(u8, target));
             if (params.code == null) {
-                respond(stream.socket.handle, "400 Bad Request", "No code in the redirect. Return to mcode and try again.");
+                respond(stream.socket.handle, "400 Bad Request", "No code in the redirect. Return to pengu and try again.");
                 return error.NoCode;
             }
-            respond(stream.socket.handle, "200 OK", "Signed in. You can close this tab and return to mcode.");
+            respond(stream.socket.handle, "200 OK", "Signed in. You can close this tab and return to pengu.");
             return .{ .code = params.code.?, .state = params.state };
         }
         return error.TimedOut;
@@ -918,7 +920,7 @@ fn copilotBase(arena: Allocator, token: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "https://api.{s}", .{api});
 }
 
-/// What the `--mcode-window` child needs to ask for one model's limit
+/// What the `--pengu-window` child needs to ask for one model's limit
 /// and the thinking levels its catalog publishes.
 pub const WindowQuery = struct {
     url: []const u8,
@@ -1032,10 +1034,10 @@ test "authorization input in every shape" {
 }
 
 test "catalog ids are unique and complete" {
-    try std.testing.expectEqual(38, catalog.len);
+    try std.testing.expectEqual(39, catalog.len);
     for (catalog, 0..) |d, i| {
         try std.testing.expect(d.id.len > 0 and d.name.len > 0);
-        if (d.kind != .copilot and d.kind != .muse_code) try std.testing.expect(d.base_url.len > 0);
+        if (d.kind != .copilot and d.kind != .muse_code and d.kind != .antigravity) try std.testing.expect(d.base_url.len > 0);
         // Bare startup can't strand a hosted provider without a model.
         // Local servers have no universal installed model to default to.
         if (d.kind == .local) try std.testing.expect(d.default_model == null) else try std.testing.expect(d.default_model.?.len > 0);
@@ -1055,7 +1057,7 @@ fn testAuth(arena: Allocator, env: *const std.process.Environ.Map) Auth {
         .io = std.testing.io,
         .env = env,
         .client = .{ .allocator = arena, .io = std.testing.io },
-        .store = .{ .path = "/tmp/mcode-test/auth.json" },
+        .store = .{ .path = "/tmp/pengu-test/auth.json" },
     };
 }
 
@@ -1078,12 +1080,12 @@ test "every catalog provider resolves credentials, model and endpoints" {
                 .refresh = "gh",
             }),
             .local => try a.store.put(alloc, d.id, .{ .key = "token", .model = "local-model" }),
-            .openrouter, .api_key, .muse_code => {},
+            .openrouter, .api_key, .muse_code, .antigravity => {},
         }
         const cfg = try a.resolveDefinition(d, null, null);
         try std.testing.expectEqualStrings(d.id, cfg.id);
         try std.testing.expectEqualStrings(d.default_model orelse "local-model", cfg.model);
-        if (d.kind == .muse_code) continue; // It has no endpoint.
+        if (d.kind == .muse_code or d.kind == .antigravity) continue; // Neither has an endpoint.
         try std.testing.expect(std.mem.endsWith(u8, cfg.endpoint, if (d.kind == .chatgpt) "/codex/responses" else switch (d.protocol) {
             .chat => "/chat/completions",
             .anthropic => "/messages",
@@ -1118,7 +1120,7 @@ test "every provider answers for its modes, and switching leaves nothing behind"
 
     try a.store.put(alloc, "claude", .{ .type = "oauth", .access = "token" });
     const base = try a.resolve(.{ .provider = "claude", .model = "claude-opus-5" });
-    const fast = try a.withMode(base, .fast);
+    const fast = try a.withMode(base, .{ .named = "fast" });
     for (fast.headers) |h| {
         if (std.mem.eql(u8, h.name, "anthropic-beta"))
             try std.testing.expectEqualStrings("claude-code-20250219,oauth-2025-04-20,fast-mode-2026-02-01", h.value);
@@ -1128,12 +1130,12 @@ test "every provider answers for its modes, and switching leaves nothing behind"
     try std.testing.expectEqual(base.headers.ptr, back.headers.ptr);
 
     try env.put("MOONSHOT_API_KEY", "token");
-    try env.put("MCODE_MODE", "fast");
+    try env.put("PENGU_MODE", "fast");
     const variant = try a.resolve(.{ .provider = "moonshot" });
     try std.testing.expectEqualStrings("kimi-k3.1-pro-highspeed", variant.model);
     try std.testing.expectEqualStrings("kimi-k3.1-pro", variant.chosenModel());
     try std.testing.expectEqualStrings("kimi-k3.1-pro", (try a.withMode(variant, .none)).model);
-    try std.testing.expectError(error.Auth, a.resolve(.{ .provider = "moonshot", .mode = .spot }));
+    try std.testing.expectError(error.Auth, a.resolve(.{ .provider = "moonshot", .mode = .{ .named = "spot" } }));
     try std.testing.expect(a.mode_rejected);
 }
 
@@ -1163,7 +1165,7 @@ test "every provider answers for its thinking, and a level in a gap is refused" 
     const published = try a.withPublishedLevels(deep, &.{ .low, .high });
     try std.testing.expectEqual(thinking.Level.max, published.thinking);
     try std.testing.expectEqual(@as(usize, 2), published.thinkingLevels().len);
-    try env.put("MCODE_THINKING", "sideways");
+    try env.put("PENGU_THINKING", "sideways");
     try std.testing.expectError(error.Auth, a.resolve(.{ .provider = "claude" }));
 }
 
@@ -1179,7 +1181,7 @@ test "NVIDIA model precedence" {
     try std.testing.expectEqualStrings("qwen/qwen4-35b-a3b", (try a.resolve(.{})).model);
     a.store.get("nvidia").?.model = "saved-model";
     try std.testing.expectEqualStrings("saved-model", (try a.resolve(.{})).model);
-    try env.put("MCODE_MODEL", "env-model");
+    try env.put("PENGU_MODEL", "env-model");
     try std.testing.expectEqualStrings("env-model", (try a.resolve(.{})).model);
     try std.testing.expectEqualStrings("explicit-model", (try a.resolve(.{ .model = "explicit-model" })).model);
 }

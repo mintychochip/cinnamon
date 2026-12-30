@@ -22,6 +22,7 @@ const Search = struct {
     invert: bool,
     anchor_start: bool,
     anchor_end: bool,
+    head_lines: ?usize = null,
 
     fn parse(args: []const []const u8) ?Search {
         var numbered = false;
@@ -141,7 +142,7 @@ const Search = struct {
         const limit = bytes.len - s.pattern.len;
         if (s.pattern.len == 1 and !s.ignore_case and !s.anchor_start and !s.anchor_end)
             return mem.findScalarPos(u8, bytes, from, s.pattern[0]);
-        if (s.pattern.len >= 2) if (comptime std.simd.suggestVectorLength(u8)) |n| {
+        if (comptime std.simd.suggestVectorLength(u8)) |n| {
             const Block = @Vector(n, u8);
             // Setting bit 5 folds case and a few punctuation pairs besides.
             // Extra candidates are fine; matchesAt verifies each one exactly.
@@ -164,50 +165,59 @@ const Search = struct {
                 }
                 i += n;
             }
-        };
+        }
         while (i <= limit) : (i += 1) if (s.matchesAt(bytes, i)) return i;
         return null;
     }
 
-    /// Matched line numbers, found by searching the whole input once. The
-    /// line walk below then only splits lines; it never searches one.
+    /// Advance past the entire matching line. Only count skipped newlines
+    /// when the caller needs line numbers or context boundaries.
     const Matches = struct {
         s: Search,
         bytes: []const u8,
         pos: usize = 0,
-        line: usize = 1,
-        line_pos: usize = 0,
+        line: usize = 0,
         found: usize = 0,
+        end: usize = 0,
 
-        fn next(m: *Matches) ?usize {
+        fn next(m: *Matches, numbered: bool) ?usize {
             const at = m.s.find(m.bytes, m.pos) orelse return null;
             m.found = at;
-            m.line += mem.countScalar(u8, m.bytes[m.line_pos..at], '\n');
-            const result = m.line;
-            if (mem.findScalarPos(u8, m.bytes, at, '\n')) |nl| {
-                m.pos = nl + 1;
-                m.line += 1;
-                m.line_pos = m.pos;
-            } else m.pos = m.bytes.len;
-            return result;
+            if (numbered) m.line += 1 + mem.countScalar(u8, m.bytes[m.pos..at], '\n');
+            m.end = mem.findScalarPos(u8, m.bytes, at + m.s.pattern.len, '\n') orelse m.bytes.len;
+            m.pos = @min(m.end + 1, m.bytes.len);
+            return m.line;
         }
     };
 
+    fn lineCount(bytes: []const u8) usize {
+        return mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n');
+    }
+
+    /// Quiet and listing modes need only the first selected line.
+    fn selectedCount(s: Search, bytes: []const u8) usize {
+        if (bytes.len == 0) return 0;
+        const any = s.quiet or s.listing != null;
+        if (s.pattern.len == 0) return if (s.invert) 0 else if (any) 1 else lineCount(bytes);
+        if (any and !s.invert) return @intFromBool(s.find(bytes, 0) != null);
+        var matches: Matches = .{ .s = s, .bytes = bytes };
+        if (any) {
+            // A newline before the next hit means we skipped a nonmatching line.
+            while (matches.pos < bytes.len) {
+                const start = matches.pos;
+                _ = matches.next(false) orelse return 1;
+                if (mem.findScalar(u8, bytes[start..matches.found], '\n') != null) return 1;
+            }
+            return 0;
+        }
+        var total: usize = 0;
+        while (matches.next(false) != null) total += 1;
+        return if (s.invert) lineCount(bytes) - total else total;
+    }
+
     fn scan(s: Search, bytes: []const u8, out: *Io.Writer) !u8 {
         if (s.quiet or s.counting or s.listing != null) {
-            var total: usize = 0;
-            if (bytes.len > 0) {
-                if (s.pattern.len == 0) {
-                    total = mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n');
-                } else {
-                    var found: Matches = .{ .s = s, .bytes = bytes };
-                    while (found.next()) |_| {
-                        total += 1;
-                        if (!s.invert and (s.quiet or s.listing != null)) break;
-                    }
-                }
-                if (s.invert) total = mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n') - total;
-            }
+            const total = s.selectedCount(bytes);
             if (s.quiet) return if (total > 0) 0 else 1;
             if (s.listing) |want_match| {
                 if ((total > 0) == want_match) {
@@ -227,19 +237,22 @@ const Search = struct {
         if (bytes.len == 0) return 1;
         var matches: Matches = .{ .s = s, .bytes = bytes };
         // A miss shouldn't pay to split every line.
-        var wanted: ?usize = if (s.pattern.len == 0) null else matches.next();
+        const need_numbers = s.numbered or s.context or s.invert;
+        var wanted: ?usize = if (s.pattern.len == 0) null else matches.next(need_numbers);
         if (s.pattern.len > 0 and wanted == null and !s.invert) return 1;
         if (s.pattern.len > 0 and !s.invert and s.before == 0 and s.after == 0) {
             // Without context there's no reason to split lines nobody asked for.
             var previous: usize = 0;
+            var emitted: usize = 0;
             while (wanted) |number| {
                 if (s.context and previous != 0 and number > previous + 1) try out.writeAll("--\n");
                 const at = matches.found;
                 const start = if (mem.findScalarLast(u8, bytes[0..at], '\n')) |nl| nl + 1 else 0;
-                const end = mem.findScalarPos(u8, bytes, at, '\n') orelse bytes.len;
-                try s.emit(out, number, bytes[start..end], true);
+                try s.emit(out, number, bytes[start..matches.end], true);
+                emitted += 1;
+                if (!s.context and s.head_lines == emitted) break;
                 previous = number;
-                wanted = matches.next();
+                wanted = matches.next(need_numbers);
             }
             try out.flush();
             return 0;
@@ -255,7 +268,7 @@ const Search = struct {
         while (lines.next()) |line| {
             number += 1;
             const found = s.pattern.len == 0 or wanted == number;
-            if (found and s.pattern.len > 0) wanted = matches.next();
+            if (found and s.pattern.len > 0) wanted = matches.next(true);
             const match = found != s.invert;
             if (!match and remaining == 0) {
                 if (number - first >= s.before) {
@@ -292,8 +305,28 @@ fn plainAscii(bytes: []const u8) bool {
     return true;
 }
 
+pub fn accepts(args: []const []const u8) bool {
+    return Search.parse(args) != null;
+}
+
 pub fn run(io: Io, env: *const std.process.Environ.Map, args: []const []const u8) u8 {
-    const search = Search.parse(args) orelse return fallback;
+    const stdout = Io.File.stdout();
+    var output_buf: [16 * 1024]u8 = undefined;
+    var writer = stdout.writerStreaming(io, &output_buf);
+    return execute(io, env, args, &writer.interface, null, stdout) catch {
+        return writeError(&writer);
+    };
+}
+
+/// Discard staged output on fallback, including a partially filled buffer.
+/// head_lines is a hint; the caller still applies head for complex modes.
+pub fn stage(io: Io, env: *const std.process.Environ.Map, args: []const []const u8, out: *Io.Writer, head_lines: ?usize) u8 {
+    return execute(io, env, args, out, head_lines, null) catch fallback;
+}
+
+fn execute(io: Io, env: *const std.process.Environ.Map, args: []const []const u8, out: *Io.Writer, head_lines: ?usize, stdout: ?Io.File) !u8 {
+    var search = Search.parse(args) orelse return fallback;
+    search.head_lines = head_lines;
     if (env.get("POSIXLY_CORRECT") != null) return fallback;
     const locale = env.get("LC_ALL") orelse env.get("LC_CTYPE") orelse env.get("LANG") orelse "C";
     const utf8 = mem.endsWith(u8, locale, ".UTF-8") or mem.endsWith(u8, locale, ".utf8");
@@ -310,9 +343,10 @@ pub fn run(io: Io, env: *const std.process.Environ.Map, args: []const []const u8
     // Don't open a FIFO, even briefly: the writer might have only one reader.
     const stat = cwd.statFile(io, search.path, .{}) catch return fallback;
     if (stat.kind != .file or stat.size > max_size) return fallback;
-    const stdout = Io.File.stdout();
-    const dest = stdout.stat(io) catch return fallback;
-    if (dest.kind == .file and dest.inode == stat.inode) return fallback;
+    if (stdout) |output| {
+        const dest = output.stat(io) catch return fallback;
+        if (dest.kind == .file and dest.inode == stat.inode) return fallback;
+    }
     const file = cwd.openFile(io, search.path, .{}) catch return fallback;
     defer file.close(io);
     var buf: [max_size + 1]u8 = undefined;
@@ -332,23 +366,23 @@ pub fn run(io: Io, env: *const std.process.Environ.Map, args: []const []const u8
         }
     }
 
-    var output_buf: [16 * 1024]u8 = undefined;
-    var writer = stdout.writerStreaming(io, &output_buf);
-    return search.scan(bytes, &writer.interface) catch {
-        const reason: []const u8 = if (writer.err) |e| blk: {
-            if (e == error.BrokenPipe) return 141;
-            break :blk switch (e) {
-                error.NoSpaceLeft => "No space left on device",
-                error.FileTooBig => "File too large",
-                error.DiskQuota => "Disk quota exceeded",
-                error.AccessDenied, error.PermissionDenied => "Permission denied",
-                error.NotOpenForWriting => "Bad file descriptor",
-                else => "Input/output error",
-            };
-        } else "Input/output error";
-        std.debug.print("grep: write error: {s}\n", .{reason});
-        return 2;
-    };
+    return search.scan(bytes, out);
+}
+
+fn writeError(writer: *Io.File.Writer) u8 {
+    const reason: []const u8 = if (writer.err) |e| blk: {
+        if (e == error.BrokenPipe) return 141;
+        break :blk switch (e) {
+            error.NoSpaceLeft => "No space left on device",
+            error.FileTooBig => "File too large",
+            error.DiskQuota => "Disk quota exceeded",
+            error.AccessDenied, error.PermissionDenied => "Permission denied",
+            error.NotOpenForWriting => "Bad file descriptor",
+            else => "Input/output error",
+        };
+    } else "Input/output error";
+    std.debug.print("grep: write error: {s}\n", .{reason});
+    return 2;
 }
 
 const testing = std.testing;
@@ -390,4 +424,53 @@ test "grep declines syntax and inputs it couldn't reproduce before output" {
     try testing.expect(Search.parse(&.{ "-A", "many", "hit", "f" }) == null);
     try testing.expect(Search.parse(&.{ "-Fn", "a.b", "f" }) != null);
     try testing.expect(Search.parse(&.{ "--", "-n", "f" }) != null);
+}
+
+test "summary modes count lines once and stop at the first inverted selection" {
+    var buf: [32]u8 = undefined;
+    const cases = [_]struct { flags: []const u8, bytes: []const u8, status: u8, output: []const u8 }{
+        .{ .flags = "-c", .bytes = "hithit\n\nhit", .status = 0, .output = "2\n" },
+        .{ .flags = "-vc", .bytes = "hithit\n\nhit", .status = 0, .output = "1\n" },
+        .{ .flags = "-vq", .bytes = "hit\nhit\n", .status = 1, .output = "" },
+        .{ .flags = "-vl", .bytes = "hit\n\nhit", .status = 0, .output = "f\n" },
+        .{ .flags = "-vL", .bytes = "hit\nhit", .status = 1, .output = "f\n" },
+        .{ .flags = "-vq", .bytes = "hit\nmiss", .status = 0, .output = "" },
+    };
+    for (cases) |case| {
+        var out = Io.Writer.fixed(&buf);
+        const search = Search.parse(&.{ case.flags, "hit", "f" }).?;
+        try testing.expectEqual(case.status, try search.scan(case.bytes, &out));
+        try testing.expectEqualStrings(case.output, out.buffered());
+    }
+}
+
+test "single-byte folded matches verify anchors and punctuation across vector blocks" {
+    var buf: [32]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const search = Search.parse(&.{ "-iC0", "^@$", "f" }).?;
+    try testing.expectEqual(@as(u8, 0), try search.scan("`\n@\n@@\n" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "\n@", &out));
+    try testing.expectEqualStrings("@\n--\n@\n", out.buffered());
+}
+
+test "staged grep stops before overflow and preserves grep status" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "skip\nhit\nskip\nhit2\nhit3" });
+    const path = try tmp.dir.realPathFileAlloc(io, "f", testing.allocator);
+    defer testing.allocator.free(path);
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var buf: [13]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try testing.expectEqual(1, stage(io, &env, &.{ "miss", path }, &out, 1));
+    try testing.expectEqual(fallback, stage(io, &env, &.{ "-r", "hit", path }, &out, null));
+    try testing.expectEqualStrings("", out.buffered());
+    try testing.expectEqual(0, stage(io, &env, &.{ "-n", "hit", path }, &out, 2));
+    try testing.expectEqualStrings("2:hit\n4:hit2\n", out.buffered());
+    out = Io.Writer.fixed(buf[0..4]);
+    try testing.expectEqual(0, stage(io, &env, &.{ "hit", path }, &out, 1));
+    try testing.expectEqualStrings("hit\n", out.buffered());
+    out = Io.Writer.fixed(&buf);
+    try testing.expectEqual(fallback, stage(io, &env, &.{ "hit", path }, &out, null));
 }

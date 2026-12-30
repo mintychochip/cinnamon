@@ -34,6 +34,11 @@ fn sniff(bytes: []const u8) ?Format {
     return if (meshes.sniff(bytes)) |kind| .{ .mesh = kind } else null;
 }
 
+/// Live exports must include the closing record before we replace a good preview.
+pub fn completeStep(bytes: []const u8) bool {
+    return step.sniff(bytes) and std.mem.endsWith(u8, std.mem.trimEnd(u8, bytes, " \t\r\n"), "END-ISO-10303-21;");
+}
+
 pub fn recognized(bytes: []const u8) bool {
     return sniff(bytes) != null;
 }

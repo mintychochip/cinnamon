@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the default mcode harness with one candidate on fresh fixtures.
+"""Compare the default pengu harness with one candidate on fresh fixtures.
 
 Measure elapsed time from the first launch through completion, including
 retries. Judge the final workspace separately, outside the latency clock.
@@ -46,7 +46,7 @@ class Task:
 
 @dataclass(frozen=True)
 class Config:
-    mcode: Path
+    pengu: Path
     output: Path
     repeats: int = 3
     timeout: float = 300
@@ -333,7 +333,7 @@ def hashes(workspace: Path) -> dict[str, str]:
 def _root_tool_calls(run_dir: Path) -> int | None:
     """Root tool calls recorded so far; None when a trace line is mid-write."""
     count = 0
-    for f in (run_dir / "state/mcode/traces").glob("*.jsonl"):
+    for f in (run_dir / "state/pengu/traces").glob("*.jsonl"):
         try:
             lines = f.read_text(errors="replace").splitlines()
         except OSError:
@@ -351,7 +351,7 @@ def _root_tool_calls(run_dir: Path) -> int | None:
 def _snapshotter(workspace: Path, run_dir: Path):
     """Copy the workspace at turn 0 and after each root tool call.
 
-    mcode flushes a trace line when a tool result lands, and the next
+    pengu flushes a trace line when a tool result lands, and the next
     script can't start until the model answers, so polling the trace
     catches the workspace between turns without touching the product.
     Several calls landing inside one poll keep only the latest turn
@@ -403,15 +403,15 @@ def grade_progress(task: Task, run_dir: Path) -> list[dict]:
 def run_agent(config: Config, task: Task, workspace: Path, run_dir: Path, arm: str):
     env = dict(os.environ)
     # An inherited child-agent identity would corrupt both depth and traces.
-    for name in ("MCODE_AGENT_DEPTH", "MCODE_TRACE_RUN", "MCODE_TRACE_PARENT"):
+    for name in ("PENGU_AGENT_DEPTH", "PENGU_TRACE_RUN", "PENGU_TRACE_PARENT"):
         env.pop(name, None)
     env.update(
-        MCODE_HARNESS=arm,
-        MCODE_RETRIES="0",  # waits inside mcode would count as wall time
-        MCODE_STATS_DIR=str(run_dir / "stats"),
+        PENGU_HARNESS=arm,
+        PENGU_RETRIES="0",  # waits inside pengu would count as wall time
+        PENGU_STATS_DIR=str(run_dir / "stats"),
         XDG_STATE_HOME=str(run_dir / "state"),
     )
-    command = [str(config.mcode), *config.provider_args, "-p", task.prompt]
+    command = [str(config.pengu), *config.provider_args, "-p", task.prompt]
     snapshotter = _snapshotter(workspace, run_dir) if config.progress else None
     started_ms = time.time() * 1000
     started = time.perf_counter()
@@ -483,6 +483,33 @@ def _trace_records(path: Path) -> list[dict]:
     return records
 
 
+def read_tool_usage(run_dir: Path, expected_root_calls: int) -> dict | None:
+    """Count completed root tool calls by name, never infer use from scripts."""
+    try:
+        records = _trace_records(run_dir / "state/pengu/traces")
+        root = [record for record in records if record["depth"] == 0]
+        if len(root) != expected_root_calls:
+            return None
+        counts = {}
+        for record in root:
+            name, ok = record["name"], record["ok"]
+            if not isinstance(name, str) or type(ok) is not bool:
+                return None
+            stats = counts.setdefault(name, {"calls": 0, "failed": 0})
+            stats["calls"] += 1
+            stats["failed"] += not ok
+        return counts
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def tool_usage_for_run(run_dir: Path, processes: list[dict]) -> dict | None:
+    root = [p for p in processes if p.get("depth") == 0]
+    if len(root) != 1:
+        return None
+    return read_tool_usage(run_dir, int(root[0]["tool_calls"]))
+
+
 def _interval(record: dict) -> tuple[int, int]:
     return record["started_ms"], record["started_ms"] + record["elapsed_ms"]
 
@@ -549,8 +576,8 @@ def read_timing(run_dir: Path, run: dict) -> dict:
     if not run["stats_complete"]:
         return {}
     try:
-        tools = _trace_records(run_dir / "state/mcode/traces")
-        requests = _trace_records(run_dir / "state/mcode/requests")
+        tools = _trace_records(run_dir / "state/pengu/traces")
+        requests = _trace_records(run_dir / "state/pengu/requests")
         if len(tools) != run["tool_calls"]:
             return {}
         root_tools = [r for r in tools if r["depth"] == 0]
@@ -660,7 +687,7 @@ def read_tokens(run_dir: Path, requests: int) -> dict:
     totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     count = 0
     try:
-        for path in (run_dir / "state/mcode/usage").glob("*.jsonl"):
+        for path in (run_dir / "state/pengu/usage").glob("*.jsonl"):
             with path.open() as stream:
                 for line in stream:
                     record = json.loads(line)
@@ -706,9 +733,9 @@ def grade(task: Task, workspace: Path) -> dict:
         # Require normal completion: importing a module that exits 0 early
         # must not silently skip the remaining assertions.
         program = ("import sys\nsys.path.insert(0, '.')\n" + code +
-                   "\nprint('mcode: check completed')\n")
+                   "\nprint('pengu: check completed')\n")
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("PYTHON", "MCODE_"))}
+               if not k.startswith(("PYTHON", "PENGU_"))}
         process = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", program], cwd=workspace, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -716,7 +743,7 @@ def grade(task: Task, workspace: Path) -> dict:
         )
         try:
             output, _ = process.communicate(timeout=30)
-            ok = process.returncode == 0 and output.rstrip().endswith(b"mcode: check completed")
+            ok = process.returncode == 0 and output.rstrip().endswith(b"pengu: check completed")
             detail = "" if ok else output[-2000:].decode(errors="replace") or "check exited early"
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
@@ -728,7 +755,7 @@ def grade(task: Task, workspace: Path) -> dict:
 
 def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
     run_dir = config.output / task.name / f"repeat-{repeat + 1}" / arm
-    # mcode puts the cwd in the system prompt, so the agent must never work
+    # pengu puts the cwd in the system prompt, so the agent must never work
     # under a path that names the task, repeat, or arm. The labelled results
     # tree would also leave the other arm's solution and this runner (with
     # its checks) a few directories away in an unsandboxed shell. Work in an
@@ -750,10 +777,10 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
             attempts.append(finished - started)
             stderr = (scratch / "stderr.txt").read_bytes()
             failed = not timed_out and exit_code != 0
-            throttled = failed and re.search(rb"(?m)^mcode: HTTP 429\b", stderr)
+            throttled = failed and re.search(rb"(?m)^pengu: HTTP 429\b", stderr)
             # provider.zig uses this exact prefix only for non-HTTP request
             # errors. Auth, protocol, and model failures don't get a restart.
-            transport = failed and re.search(rb"(?m)^mcode: request failed: [A-Za-z]+$", stderr)
+            transport = failed and re.search(rb"(?m)^pengu: request failed: [A-Za-z]+$", stderr)
             if throttled and rate_limit_retries < config.rate_limit_retries:
                 rate_limit_retries += 1
                 print(f"  rate limited; waiting {config.rate_limit_wait:g}s "
@@ -788,6 +815,7 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
         "wall_seconds": attempts[-1], "started_ms": started_ms,
         "exit_code": exit_code, "timed_out": timed_out,
         "stats_complete": stats_complete, "agent_processes": len(processes),
+        "root_tool_usage": tool_usage_for_run(run_dir, processes) if stats_complete else None,
         "rate_limit_retries": rate_limit_retries,
         "transport_retries": transport_retries,
         **stats,
@@ -802,6 +830,22 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
     return run
 
 
+def summarize_tool_usage(runs: list[dict]) -> dict:
+    known = [r["root_tool_usage"] for r in runs if r.get("root_tool_usage") is not None]
+    tools = {}
+    for usage in known:
+        for name, stats in usage.items():
+            totals = tools.setdefault(name, {"calls": 0, "failed": 0, "runs": 0})
+            totals["calls"] += stats["calls"]
+            totals["failed"] += stats["failed"]
+            totals["runs"] += 1
+    return {
+        "traced_runs": len(known),
+        "native_file_tool_runs": sum("read_code" in u or "patch_file" in u for u in known),
+        "tools": tools,
+    }
+
+
 def summarize(runs: list[dict], candidate: str) -> dict:
     arms = {}
     for arm in ("a", candidate):
@@ -812,6 +856,7 @@ def summarize(runs: list[dict], candidate: str) -> dict:
         arms[arm] = {
             "runs": len(own), "passed": len(passing),
             "complete_stats": sum(r["stats_complete"] for r in own),
+            "root_tool_usage": summarize_tool_usage(own),
             "median_elapsed_seconds_passing": median(r["elapsed_seconds"] for r in passing),
             "median_wall_seconds_passing": median(r["wall_seconds"] for r in unretried),
             "timed_runs": sum("root_tool_seconds" in r for r in unretried),
@@ -838,7 +883,7 @@ def summarize(runs: list[dict], candidate: str) -> dict:
         if a and b and all(r["passed"] and r["stats_complete"] for r in (a, b)):
             pairs.append((a, b))
     # The runner invents sleeps and restarts after 429s and transport
-    # failures; mcode itself had exited. Those failures don't erase a
+    # failures; pengu itself had exited. Those failures don't erase a
     # correct result, but they break the pair's timing conditions.
     latency_pairs = [(a, b) for a, b in pairs
                      if not any(r["rate_limit_retries"] or r["transport_retries"] for r in (a, b))]
@@ -896,12 +941,12 @@ def schedule(tasks, repeats: int, seed: int, candidate: str):
 def experiment(config: Config, tasks=TASKS, announce=print) -> dict:
     planned = schedule(tasks, config.repeats, config.seed, config.candidate)
     runs = []
-    binary_hash = sha256(config.mcode.read_bytes())
+    binary_hash = sha256(config.pengu.read_bytes())
 
     def save() -> dict:
         result = {
             "created_utc": datetime.now(timezone.utc).isoformat(),
-            "mcode": str(config.mcode), "mcode_sha256": binary_hash,
+            "pengu": str(config.pengu), "pengu_sha256": binary_hash,
             "provider_args": list(config.provider_args),
             "seed": config.seed, "repeats": config.repeats, "timeout": config.timeout,
             "planned_runs": len(planned), "complete": len(runs) == len(planned),
@@ -935,8 +980,13 @@ def saved_summary(path: Path) -> dict:
     if not result["complete"] or len(runs) != result["planned_runs"]:
         raise ValueError("incomplete benchmark schedule")
     for run in runs:
-        # Older schedules predate transport restarts and token summaries.
+        # Older schedules predate transport restarts, token and tool summaries.
         run.setdefault("transport_retries", 0)
+        if "root_tool_usage" not in run and run["stats_complete"]:
+            run_dir = path.parent / run["run_dir"]
+            _, processes, complete = read_stats(run_dir, run["timed_out"])
+            if complete:
+                run["root_tool_usage"] = tool_usage_for_run(run_dir, processes)
         if "startup_seconds" not in run:
             run.update(read_timing(path.parent / run["run_dir"], run))
         if "input_tokens" not in run:
@@ -992,6 +1042,14 @@ def show(summary: dict) -> None:
               f"(cache r/w {tokens(s.get('median_cache_read_tokens_passing'))}/{tokens(s.get('median_cache_write_tokens_passing'))}), "
               f"retries 429={s['rate_limit_retries']} transport={s['transport_retries']}")
         timing(s, "  ", f"Timing ({s['timed_runs']} runs)")
+        adoption = s["root_tool_usage"]
+        traced = adoption["traced_runs"]
+        print(f"  Root tool traces: {traced}/{s['runs']} runs; "
+              f"native file tools used in {adoption['native_file_tool_runs']}/{traced} traced runs"
+              if traced else "  Root tool traces: unavailable")
+        for name, stats in sorted(adoption["tools"].items()):
+            print(f"    {name}: {stats['calls']} calls, {stats['failed']} failed, "
+                  f"used in {stats['runs']}/{traced} traced runs")
     paired = summary["paired_candidate_minus_a"]
     print(f"\nCorrectness + stats gate: {'PASS' if summary['correctness_gate_passed'] else 'BLOCKED'} "
           f"({paired['correct_pairs']}/{summary['total_pairs']} correct pairs, "
@@ -1014,27 +1072,29 @@ def show(summary: dict) -> None:
 
 
 def self_test() -> None:
-    with tempfile.TemporaryDirectory(prefix="mcode-ab-self-test-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="pengu-ab-self-test-") as tmp:
         root = Path(tmp)
-        stub = root / "mcode"
+        stub = root / "pengu"
         stub.write_text(f'''#!{sys.executable}
 import json, os, sys, time
 from pathlib import Path
 marker = Path({str(root / "throttled-once")!r})
 if not marker.exists():
-    marker.touch(); print("mcode: HTTP 429: Too Many Requests", file=sys.stderr); raise SystemExit(1)
+    marker.touch(); print("pengu: HTTP 429: Too Many Requests", file=sys.stderr); raise SystemExit(1)
 transport = Path({str(root / "transport-once")!r})
 if not transport.exists():
-    transport.touch(); Path("partial.txt").write_text("discard me\\n"); print("mcode: request failed: NameServerFailure", file=sys.stderr); raise SystemExit(1)
+    transport.touch(); Path("partial.txt").write_text("discard me\\n"); print("pengu: request failed: NameServerFailure", file=sys.stderr); raise SystemExit(1)
 Path("result.txt").write_text("done\\n")
-state = Path(os.environ["XDG_STATE_HOME"]) / "mcode"
+state = Path(os.environ["XDG_STATE_HOME"]) / "pengu"
 traces = state / "traces"; traces.mkdir(parents=True)
 requests_dir = state / "requests"; requests_dir.mkdir()
 base = int(time.time() * 1000)
 def rec(depth, ident, start, elapsed, **extra):
     return dict(depth=depth, id=ident, run_id="root", started_ms=base + start,
                 elapsed_ms=elapsed, ok=True, **extra)
-tools = [rec(0, "root:1", 3, 5), rec(1, "child:1", 6, 1, parent_id="root:1")]
+name = "read_code" if os.environ["PENGU_HARNESS"] == "explore" else "execute"
+tools = [rec(0, "root:1", 3, 5, name=name),
+         rec(1, "child:1", 6, 1, name="patch_file", parent_id="root:1")]
 def req(depth, ident, start, number, **extra):
     return rec(depth, ident, start, 2, request=number, attempt=1, head_ms=1,
                first_event_ms=1, first_content_ms=1, finished_ms=2,
@@ -1044,9 +1104,9 @@ calls = [req(0, "root:r1", 0, 1), req(1, "child:r1", 4, 1, parent_id="root:1"),
 (traces / "root.jsonl").write_text("".join(json.dumps(x) + "\\n" for x in tools))
 (requests_dir / "root.jsonl").write_text("".join(json.dumps(x) + "\\n" for x in calls))
 time.sleep(.02)
-stats = Path(os.environ["MCODE_STATS_DIR"]); stats.mkdir(parents=True)
-usage = Path(os.environ["XDG_STATE_HOME"]) / "mcode/usage"; usage.mkdir(parents=True)
-input_tokens = 100 if os.environ["MCODE_HARNESS"] == "explore" else 200
+stats = Path(os.environ["PENGU_STATS_DIR"]); stats.mkdir(parents=True)
+usage = Path(os.environ["XDG_STATE_HOME"]) / "pengu/usage"; usage.mkdir(parents=True)
+input_tokens = 100 if os.environ["PENGU_HARNESS"] == "explore" else 200
 for name, depth, requests in (("root", 0, 2), ("child", 1, 1)):
     (stats / f"{{name}}.json").write_text(json.dumps({{
         "depth": depth, "model_requests": requests, "tool_calls": 1,
@@ -1073,6 +1133,22 @@ print(Path.cwd())
         assert all(r["input_tokens"] == (300 if r["arm"] == "explore" else 600)
                    and r["output_tokens"] == 30 for r in runs)
         assert len({r["run_dir"] for r in runs}) == 4
+        a_usage = result["summary"]["arms"]["a"]["root_tool_usage"]
+        b_usage = result["summary"]["arms"]["explore"]["root_tool_usage"]
+        assert a_usage == {"traced_runs": 2, "native_file_tool_runs": 0,
+                           "tools": {"execute": {"calls": 2, "failed": 0, "runs": 2}}}
+        assert b_usage == {"traced_runs": 2, "native_file_tool_runs": 2,
+                           "tools": {"read_code": {"calls": 2, "failed": 0, "runs": 2}}}
+        assert read_tool_usage(root / "missing", 1) is None
+        assert read_tool_usage(root / "out" / runs[0]["run_dir"], 2) is None
+        trace_dir = root / "tool-case/state/pengu/traces"
+        trace_dir.mkdir(parents=True)
+        trace_file = trace_dir / "root.jsonl"
+        trace_file.write_text(json.dumps(dict(depth=0, started_ms=1, elapsed_ms=0,
+                                              name="patch_file", ok=False)))
+        assert read_tool_usage(root / "tool-case", 1) == {"patch_file": {"calls": 1, "failed": 1}}
+        trace_file.write_text("{")
+        assert read_tool_usage(root / "tool-case", 1) is None
         for r in runs:
             saved = root / "out" / r["run_dir"]
             cwd = (saved / "stdout.txt").read_text()
@@ -1110,7 +1186,7 @@ print(Path.cwd())
         assert unreported["gate_passed"]
         assert unreported["paired_candidate_minus_a"]["median_input_tokens"] is None
         assert unreported["paired_candidate_minus_a"]["input_tokens_pairs"] == 0
-        usage_dir = root / "usage-case/state/mcode/usage"
+        usage_dir = root / "usage-case/state/pengu/usage"
         usage_dir.mkdir(parents=True)
         (usage_dir / "one.jsonl").write_text(
             json.dumps({"version": 1, "tokens": {"input": 10, "output": 2}}) + "\n" +
@@ -1124,7 +1200,7 @@ print(Path.cwd())
         assert read_tokens(root / "usage-case", 0) == {
             "input_tokens": None, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None,
         }
-        timing_dir = root / "timing-case/state/mcode"
+        timing_dir = root / "timing-case/state/pengu"
         (timing_dir / "traces").mkdir(parents=True)
         (timing_dir / "requests").mkdir()
         def trace(depth, ident, start, elapsed, **extra):
@@ -1221,7 +1297,7 @@ print(Path.cwd())
         assert sum(r["rate_limit_retries"] for r in runs) == 1
         assert sum(r["transport_retries"] for r in runs) == 1
         broken = root / "broken"
-        broken.write_text(f"#!{sys.executable}\nimport sys; print('mcode: request failed: NameServerFailure', file=sys.stderr); raise SystemExit(1)\n")
+        broken.write_text(f"#!{sys.executable}\nimport sys; print('pengu: request failed: NameServerFailure', file=sys.stderr); raise SystemExit(1)\n")
         broken.chmod(0o755)
         persistent = experiment(Config(broken, root / "broken-out", repeats=1, timeout=5,
                                        transport_wait=0, transport_retries=2, candidate="explore"),
@@ -1233,11 +1309,14 @@ print(Path.cwd())
         assert saved["complete"] and saved["planned_runs"] == 4
         for run in saved["runs"]:
             run.pop("input_tokens"); run.pop("output_tokens"); run.pop("transport_retries")
+            run.pop("root_tool_usage")
             for field in TIMING_FIELDS: run.pop(field, None)
         (root / "out/old.json").write_text(json.dumps(saved))
         old = saved_summary(root / "out/old.json")
         assert old["paired_candidate_minus_a"] == result["summary"]["paired_candidate_minus_a"]
         assert all(not arm["transport_retries"] for arm in old["arms"].values())
+        assert old["arms"]["a"]["root_tool_usage"] == a_usage
+        assert old["arms"]["explore"]["root_tool_usage"] == b_usage
         saved["complete"] = False
         (root / "out/incomplete.json").write_text(json.dumps(saved))
         try:
@@ -1251,7 +1330,7 @@ print(Path.cwd())
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mcode", default="zig-out/bin/mcode")
+    parser.add_argument("--pengu", default="zig-out/bin/pengu")
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--base-url", help="don't put credentials in this URL; it is recorded")
@@ -1267,7 +1346,7 @@ def main() -> int:
                         help="fresh restarts allowed after DNS or other transport failures")
     parser.add_argument("--progress", action="store_true",
                         help="snapshot the workspace after each root tool call and grade percent of checks passing per turn")
-    parser.add_argument("--candidate", choices=("b", "explore", "edit", "verify", "sread", "scontext", "cache", "compact", "sread_tool", "sread_slim", "quant"), default="b",
+    parser.add_argument("--candidate", choices=("b", "explore", "edit", "verify", "sread", "scontext", "cache", "compact", "sread_native", "sread_tool", "sread_slim", "quant"), default="b",
                         help="compare this variant against a (default: b)")
     parser.add_argument("--tasks", help="comma-separated names; default four short tasks; shipment-rules, ledger-service, big-ledger, and order-batch are opt-in")
     parser.add_argument("--output", type=Path)
@@ -1301,8 +1380,8 @@ def main() -> int:
             parser.error(f"unknown tasks {unknown}; choose from {sorted(known)}")
         tasks = tuple(known[name] for name in wanted)
 
-    found = shutil.which(args.mcode) if "/" not in args.mcode else args.mcode
-    mcode = Path(found or args.mcode).resolve()
+    found = shutil.which(args.pengu) if "/" not in args.pengu else args.pengu
+    pengu = Path(found or args.pengu).resolve()
     output = (args.output or Path("bench/results") /
               datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
     provider_args = []
@@ -1310,7 +1389,7 @@ def main() -> int:
                         ("--base-url", args.base_url), ("--protocol", args.protocol)):
         if value:
             provider_args += [flag, value]
-    config = Config(mcode, output, args.repeats, args.timeout, args.seed,
+    config = Config(pengu, output, args.repeats, args.timeout, args.seed,
                     tuple(provider_args), rate_limit_wait=args.rate_limit_wait,
                     rate_limit_retries=args.rate_limit_retries,
                     transport_retries=args.transport_retries, candidate=args.candidate,
@@ -1319,13 +1398,13 @@ def main() -> int:
     planned = schedule(tasks, args.repeats, args.seed, args.candidate)
     print(f"{len(planned)} unsandboxed model runs: {len(tasks)} tasks × "
           f"{args.repeats} repeats × 2 arms, timeout {args.timeout:g}s each.")
-    print(f"binary: {mcode}\noutput: {output}")
+    print(f"binary: {pengu}\noutput: {output}")
     if args.dry_run:
         for task, repeat, arm in planned:
             print(f"  {task.name} repeat {repeat + 1} arm {arm}")
         return 0
-    if not mcode.is_file() or not os.access(mcode, os.X_OK):
-        parser.error(f"mcode isn't executable: {mcode} (build it first)")
+    if not pengu.is_file() or not os.access(pengu, os.X_OK):
+        parser.error(f"pengu isn't executable: {pengu} (build it first)")
     if output.exists() and any(output.iterdir()):
         parser.error(f"output already has results: {output}")
     output.mkdir(parents=True, exist_ok=True)

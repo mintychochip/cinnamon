@@ -1473,7 +1473,7 @@ eng.post(JournalEntry("ADJ1", date(2026, 2, 28), "Accrued rev", (
 eng.post(JournalEntry("X1", date(2026, 2, 10), "Cloud", (
     PostingLine("5000", debit_cents=50_00), PostingLine("1000", credit_cents=50_00),
 )))
-eng.post(JournalEntry("X2", date(2026, 2, 12), "Cloud credit", (
+eng.post(JournalEntry("PENGU", date(2026, 2, 12), "Cloud credit", (
     PostingLine("1000", debit_cents=10_00), PostingLine("5000", credit_cents=10_00),
 )))
 eng.post(JournalEntry("X3", date(2026, 2, 15), "Vendor rebate", (

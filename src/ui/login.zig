@@ -5,6 +5,7 @@ const Io = std.Io;
 const auth = @import("../provider/auth.zig");
 const Auth = auth.Auth;
 const muse = @import("../provider/muse.zig");
+const antigravity = @import("../provider/antigravity.zig");
 const thinking = @import("../provider/thinking.zig");
 const Settings = @import("../config/settings.zig").Settings;
 
@@ -100,7 +101,7 @@ fn usage(ui: *Ui, text: []const u8) !u8 {
 
 pub fn status(store: *auth.Store, env: *const std.process.Environ.Map, d: *const auth.Definition) []const u8 {
     if (store.get(d.id)) |c| {
-        if (std.mem.eql(u8, c.type, "oauth") or d.kind == .muse_code) return "signed in";
+        if (std.mem.eql(u8, c.type, "oauth") or d.kind == .muse_code or d.kind == .antigravity) return "signed in";
         if (c.key != null) return "key saved";
     }
     if (d.kind == .local) return "local";
@@ -112,6 +113,7 @@ fn authMethod(kind: auth.Kind) []const u8 {
     return switch (kind) {
         .claude, .chatgpt, .copilot => "oauth",
         .muse_code => "muse cli",
+        .antigravity => "agy cli",
         .openrouter => "oauth/key",
         .api_key => "api key",
         .local => "local/key",
@@ -175,6 +177,13 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
             }
             credential = .{ .type = "muse" };
         },
+        .antigravity => {
+            if (wants_key) return usage(ui, "antigravity uses your Google account; for an API key, use pengu login google");
+            if (!try agySignedIn(a)) {
+                if (!try antigravity.login(a.io, options.manual) or !try agySignedIn(a)) return a.fail("Antigravity isn't signed in", .{});
+            }
+            credential = .{ .type = "agy" };
+        },
         .openrouter => credential = if (wants_key)
             .{ .key = try readKey(a, ui, options) }
         else
@@ -217,6 +226,20 @@ fn museSignedIn(a: *Auth) !bool {
     return result.term.success();
 }
 
+fn agySignedIn(a: *Auth) !bool {
+    return try antigravity.signedIn(a.arena, a.io) orelse a.fail(antigravity.not_installed, .{});
+}
+
+fn agyModels(a: *Auth, ui: *Ui, levels: bool) !u8 {
+    switch (try antigravity.models(a.arena, a.io, levels)) {
+        .missing => return a.fail(antigravity.not_installed, .{}),
+        .failed => |why| return a.fail("{s}", .{why}),
+        .listed => |text| try ui.out.writeAll(text),
+    }
+    try ui.out.flush();
+    return 0;
+}
+
 fn museModels(a: *Auth, ui: *Ui) !u8 {
     const result = try muse.capture(a.arena, a.io, &.{ "exec", "--list-models" }) orelse
         return a.fail("the muse command isn't installed", .{});
@@ -251,6 +274,7 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
         break :cfg try a.resolveDefinition(def, options.model orelse def.default_model orelse "placeholder", options.base_url);
     } else try a.resolve(saved.choose(.{ .model = options.model orelse "placeholder", .base_url = options.base_url, .mode = .none, .thinking = .auto }));
     if (std.mem.eql(u8, cfg.id, muse.id)) return museModels(a, ui);
+    if (std.mem.eql(u8, cfg.id, antigravity.id)) return agyModels(a, ui, options.levels);
     const value = try a.fetchJson(cfg.models_url, .{ .headers = cfg.headers, .user_agent = cfg.user_agent });
     var count: usize = 0;
     if (value == .object) {

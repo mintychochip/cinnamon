@@ -1,6 +1,6 @@
 //! Muse Code subscriptions, through the installed `muse` command. Meta only
 //! honors the subscription inside its own client, so that client does the
-//! work: it runs its own tools and keeps its own session, and mcode sends
+//! work: it runs its own tools and keeps its own session, and pengu sends
 //! prompts and shows what happens.
 
 const std = @import("std");
@@ -36,11 +36,20 @@ pub fn newSession(io: Io) [36]u8 {
 
 /// `muse` with its output captured, or null if it isn't installed.
 pub fn capture(arena: Allocator, io: Io, args: []const []const u8) !?std.process.RunResult {
+    return captureCommand(arena, io, try std.mem.concat(arena, []const u8, &.{ &command, args }));
+}
+
+/// Any client run through `env`, or null if it isn't installed.
+pub fn captureCommand(arena: Allocator, io: Io, argv: []const []const u8) !?std.process.RunResult {
+    return captureWithin(arena, io, argv, 30);
+}
+
+pub fn captureWithin(arena: Allocator, io: Io, argv: []const []const u8, seconds: i64) !?std.process.RunResult {
     const result = try std.process.run(arena, io, .{
-        .argv = try std.mem.concat(arena, []const u8, &.{ &command, args }),
+        .argv = argv,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(seconds), .clock = .awake } },
     });
     // What `env` reports for a command it can't find.
     return if (result.term == .exited and result.term.exited == 127) null else result;
@@ -78,12 +87,20 @@ pub const Result = struct {
     /// The chosen model is among those the usage report names.
     model_used: bool = false,
     completed: bool = false,
+    /// The conversation a client named itself; Muse is told its own.
+    session: ?[]const u8 = null,
+    /// The client no longer has the conversation it was asked to resume.
+    lost: bool = false,
+    /// Input tokens of the last request alone, where it's reported.
+    context: ?u64 = null,
+    /// How much the model can hold, where the client says.
+    window: ?u64 = null,
     failure: ?[]const u8 = null,
 };
 
 pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) !void {
     // A prompt can be larger than argv allows, and `muse` wants a real file.
-    const fd = try posix.memfd_create("mcode-muse", linux.MFD.CLOEXEC);
+    const fd = try posix.memfd_create("pengu-muse", linux.MFD.CLOEXEC);
     defer _ = linux.close(fd);
     const path = try std.fmt.allocPrint(arena, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = turn.prompt });
@@ -99,12 +116,43 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     try argv.appendSlice(arena, &.{ "exec", "--json", "--session-id", turn.session, "--model", turn.model, "--prompt-file", path });
     if (turn.effort) |effort| try argv.appendSlice(arena, &.{ "--reasoning-effort", effort });
     for (turn.images) |file| try argv.appendSlice(arena, &.{ "--image", file });
+    var stream: Stream = .{ .arena = arena, .model = turn.model, .out = out, .result = result, .io = io, .turn = turn };
+    const ended = try drive(arena, io, argv.items, null, turn.own_group, out, &stream);
+    if (result.completed) return;
+    if (ended.missing()) {
+        result.failure = "the muse command isn't installed; get Muse Code from Meta, then run pengu login muse-code";
+    } else if (result.failure == null) {
+        result.failure = ended.reason() orelse "muse stopped before the turn was complete";
+    }
+}
+
+/// How a client's process finished.
+pub const Ended = struct {
+    term: std.process.Child.Term,
+    errors: []const u8,
+
+    /// What `env` reports for a command it can't find.
+    pub fn missing(e: Ended) bool {
+        return e.term == .exited and e.term.exited == 127;
+    }
+
+    /// The last thing it said on stderr.
+    pub fn reason(e: Ended) ?[]const u8 {
+        const text = std.mem.trim(u8, e.errors, " \r\n");
+        const last = if (std.mem.findScalarLast(u8, text, '\n')) |i| text[i + 1 ..] else text;
+        return if (last.len > 0) last else null;
+    }
+};
+
+/// Runs a client that does a whole turn by itself, feeding its stdout to
+/// `stream` while the composer stays live and Ctrl-C still works.
+pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File, own_group: bool, out: *Output, stream: anytype) !Ended {
     var child = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .stdin = .ignore,
+        .argv = argv,
+        .stdin = if (stdin) |file| .{ .file = file } else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = if (turn.own_group) 0 else null,
+        .pgid = if (own_group) 0 else null,
     });
     const pid = child.id.?;
     defer interrupt.clearChild();
@@ -114,14 +162,13 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
         child.kill(io);
     };
 
-    var stream: Stream = .{ .arena = arena, .model = turn.model, .out = out, .result = result, .io = io, .turn = turn };
     var errors: std.ArrayList(u8) = .empty;
     var fds = [_]posix.pollfd{
         .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = child.stderr.?.handle, .events = posix.POLL.IN, .revents = 0 },
         undefined, // composer
     };
-    // `muse` stops its own tools on SIGINT, so it gets a moment to do that.
+    // It stops its own tools on SIGINT, so it gets a moment to do that.
     var stopping: ?i64 = null;
     while (fds[0].fd >= 0 or fds[1].fd >= 0) {
         if (interrupt.requested()) {
@@ -129,8 +176,8 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
             if (stopping == null) {
                 stopping = now;
                 _ = linux.kill(pid, .INT);
-                // A second Ctrl-C exits mcode, and mustn't leave this behind.
-                if (turn.own_group) interrupt.killChildNext(pid);
+                // A second Ctrl-C exits pengu, and mustn't leave this behind.
+                if (own_group) interrupt.killChildNext(pid);
             } else if (now - stopping.? > 4000) {
                 stopTree(arena, io, pid);
                 break;
@@ -154,14 +201,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     const term = try child.wait(io);
     reaped = true;
     if (interrupt.requested()) return error.Interrupted;
-    if (result.completed) return;
-    if (term == .exited and term.exited == 127) {
-        result.failure = "the muse command isn't installed; get Muse Code from Meta, then run mcode login muse-code";
-    } else if (result.failure == null) {
-        const text = std.mem.trim(u8, errors.items, " \r\n");
-        const last = if (std.mem.findScalarLast(u8, text, '\n')) |i| text[i + 1 ..] else text;
-        result.failure = if (last.len > 0) last else "muse stopped before the turn was complete";
-    }
+    return .{ .term = term, .errors = errors.items };
 }
 
 /// Reads `muse exec --json`: one event per line, most of them bookkeeping.
@@ -345,7 +385,7 @@ fn shellArguments(arena: Allocator, shell: std.json.Value, command_text: []const
 
 /// One bounded line, or null when there's no label in there. The text
 /// comes from another client, so controls and newlines don't survive it.
-fn cleanLabel(arena: Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
+pub fn cleanLabel(arena: Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var pending_space = false;
     for (text) |c| {
@@ -368,13 +408,13 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn member(v: std.json.Value, name: []const u8) ?std.json.Value {
+pub fn member(v: std.json.Value, name: []const u8) ?std.json.Value {
     if (v != .object) return null;
     const found = v.object.get(name) orelse return null;
     return if (found == .null) null else found;
 }
 
-fn string(v: std.json.Value, name: []const u8) ?[]const u8 {
+pub fn string(v: std.json.Value, name: []const u8) ?[]const u8 {
     const found = member(v, name) orelse return null;
     return if (found == .string) found.string else null;
 }

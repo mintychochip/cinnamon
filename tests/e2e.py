@@ -1185,6 +1185,57 @@ check("edit accepts one heredoc for an exact multiline replacement",
       and "m.check" not in mock.requests[0][0]["messages"][0]["content"],
       (r.returncode, r.stderr, mock.requests))
 
+# One patch body works directly and in a shell batch that checks the result.
+patch_path = tmp / "patch variant.txt"
+original = "first\nsecond\nthird\n"
+patch_path.write_text(original)
+anchors = subprocess.run([PENGU, "--pengu-tool", "read", "--hash", patch_path.name],
+                         cwd=tmp, env=env, capture_output=True, text=True, timeout=10, check=True)
+first, _, last = re.findall(r"^(\d+#[0-9a-f]{4})\|", anchors.stdout, re.M)
+patch_body = f"@ {first}-{last}\nafter\n"
+patch_script = f"""m.patch_file '{patch_path.name}' <<'PATCH'
+{patch_body}PATCH
+m.verify patch-check grep -qx after '{patch_path.name}'
+"""
+patch_state = tmp / "patch-variant-state"
+patch_env = {**env, "PENGU_HARNESS": "sread_tool", "XDG_STATE_HOME": str(patch_state)}
+mock.reset([
+    tool_call("direct-patch", "patch_file", json.dumps({"path": patch_path.name, "patch": patch_body})),
+    reply("Patched directly."),
+])
+r = run("-p", "patch it directly", environ=patch_env)
+check("native patch accepts an endpoint-checked range",
+      r.returncode == 0 and patch_path.read_text() == "after\n", (r.returncode, r.stderr))
+patch_path.write_text(original)
+mock.reset([execute("batched-patch", patch_script), reply("Patched and checked.")])
+r = run("-p", "patch and verify together", environ=patch_env)
+check("m.patch_file and m.verify finish in one execute call",
+      r.returncode == 0 and patch_path.read_text() == "after\n" and len(mock.requests) == 2,
+      (r.returncode, r.stderr))
+patch_path.write_text(original.replace("first", "stale"))
+mock.reset([execute("stale-patch", patch_script), reply("Stale anchor.")])
+r = run("-p", "try a stale patch", environ=patch_env)
+patch_traces = {record["call_id"]: record for path in (patch_state / "pengu/traces").glob("*.jsonl")
+                for record in map(json.loads, path.read_text().splitlines())}
+check("stale m.patch_file stops before verification and does not write",
+      r.returncode == 0 and patch_path.read_text() == "stale\nsecond\nthird\n"
+      and not patch_traces["stale-patch"]["ok"]
+      and "anchor mismatch" in patch_traces["stale-patch"]["output"]
+      and not patch_traces["stale-patch"].get("checks")
+      and not patch_traces["stale-patch"].get("edited_files"), patch_traces)
+check("direct and batched patch both record the edited file; only the batch records verification",
+      patch_traces["direct-patch"]["edited_files"] == [patch_path.name]
+      and not patch_traces["direct-patch"].get("checks")
+      and patch_traces["batched-patch"]["ok"]
+      and patch_traces["batched-patch"]["edited_files"] == [patch_path.name]
+      and patch_traces["batched-patch"]["checks"] == ["patch-check:exit=0"], patch_traces)
+no_patch = subprocess.run([PENGU, "--pengu-tool", "patch_file", patch_path.name],
+                          cwd=tmp, env={**env, "PENGU_HARNESS": "a"}, input=patch_body,
+                          capture_output=True, text=True, timeout=10)
+check("the default harness cannot invoke the experimental patch worker",
+      no_patch.returncode == 1 and "only available in the sread_tool experiment" in no_patch.stderr,
+      no_patch.stderr)
+
 (tmp / "tests").mkdir(exist_ok=True)
 (tmp / "tests/test_variant.py").write_text(
     "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n")
@@ -1910,6 +1961,80 @@ check("a compacted session exits 0", proc.wait(timeout=5) == 0)
 os.close(slave)
 archived = [p.read_text() for p in resume_dir.glob("*.json") if "(before compacting)" in p.read_text().split("\n")[0]]
 check("every compaction keeps the full conversation", len(archived) == 3 and any("2999" in a for a in archived), len(archived))
+
+# A handoff starts a separate session even when history is too small to compact.
+mock.reset([execute("h1", "echo RAW-ONLY"), reply("Original answer."),
+            execute("invalid", "echo not-a-summary"), reply("BRIEF-ONE"),
+            reply("Next answer."), reply("BRIEF-TWO"), reply("Continued work.")])
+proc = resume_tty()
+read_until("Ask pengu…")
+send("/handoff\r")
+read_until("Nothing to hand off yet.")
+check("empty handoff makes no request", not mock.requests)
+send("original handoff task\r")
+read_until("Original answer.")
+send("/handoff\r")
+read_until("the model didn't write a summary")
+send("/handoff test parser edge cases\r")
+read_until("Next answer.")
+check("failed handoff keeps the original; retry sends the next task",
+      mock.requests[2][0]["messages"][:-1] == mock.requests[3][0]["messages"][:-1]
+      and "test parser edge cases" in said_by(3)[-1])
+check("fresh turn carries only the brief, request and next task",
+      "BRIEF-ONE" in said_by(4)[0] and "original handoff task" in said_by(4)[0]
+      and said_by(4)[-1] == "test parser edge cases"
+      and "RAW-ONLY" not in json.dumps(mock.requests[4][0]["messages"][1:]))
+send("/handoff\r")
+read_until("Continued work.")
+check("bare handoff continues the latest real request",
+      "BRIEF-TWO" in said_by(6)[0] and "test parser edge cases" in said_by(6)[0]
+      and said_by(6)[-1] == "continue" and len(mock.requests) == 7)
+send("/quit\r")
+check("handoff session exits cleanly", proc.wait(timeout=5) == 0)
+os.close(slave)
+branches = [p.read_text() for p in resume_dir.glob("*.json")]
+check("original and both handoffs are saved separately",
+      any("RAW-ONLY" in b and "Original answer." in b and "BRIEF-ONE" not in b for b in branches)
+      and any("BRIEF-ONE" in b and "Next answer." in b and "BRIEF-TWO" not in b for b in branches)
+      and any("BRIEF-TWO" in b and "Continued work." in b for b in branches))
+
+proc = resume_tty("--continue")
+read_until("Resumed: Handoff: test parser edge cases")
+send("/quit\r")
+check("--continue reopens the latest handoff", proc.wait(timeout=5) == 0)
+os.close(slave)
+
+# The selector runs on demand below the threshold, and automatically at pressure.
+mock.reset([execute("a1", noisy), execute("a2", noisy), execute("a3", "echo third"),
+            reply("Ready for cleanup."), reply("NORMAL-BRIEF"),
+            execute("a4", noisy), reply("More numbers."), sized(reply("RAW-RECENT"), 190000),
+            sized(reply("PRESSURE-BRIEF"), 3000), reply("Kept working.")])
+proc = resume_tty()
+read_until("Ask pengu…")
+send("read some numbers\r")
+read_until("Ready for cleanup.")
+send("/compact auto\r")
+read_until("trimmed older tool output")
+check("on-demand auto trims locally first", len(mock.requests) == 4)
+send("/compact auto\r")
+read_until("compacted from about")
+check("auto uses an ordinary summary when nothing else can be trimmed",
+      len(mock.requests) == 5 and "about to be compacted" in said_by(4)[-1]
+      and "handoff to a fresh session" not in said_by(4)[-1])
+send("read more numbers\r")
+read_until("More numbers.")
+send("preserve this request\r")
+read_until("RAW-RECENT")
+collect(.5)
+send("finish now\r")
+read_until("Kept working.")
+check("critical auto uses one handoff brief and continues without replaying the tail",
+      len(mock.requests) == 10 and "handoff to a fresh session" in said_by(8)[-1]
+      and "PRESSURE-BRIEF" in said_by(9)[0] and "preserve this request" in said_by(9)[0]
+      and said_by(9)[-1] == "finish now" and "RAW-RECENT" not in json.dumps(mock.requests[9][0]))
+send("/quit\r")
+check("auto session exits cleanly", proc.wait(timeout=5) == 0)
+os.close(slave)
 
 # AGENTS.md from the repository root down, wherever in it pengu starts.
 nested = tmp / "above" / "repo"
@@ -3139,7 +3264,7 @@ for line in r.stdout.splitlines()[1:]:
     fields = line.split()
     provider_ids.append(fields[1] if fields[0] == "*" else fields[0])
 expected_providers = [
-    "claude", "chatgpt", "copilot", "muse-code", "openrouter", "anthropic", "openai",
+    "claude", "chatgpt", "copilot", "muse-code", "antigravity", "openrouter", "anthropic", "openai",
     "google", "xai", "deepseek", "mistral", "groq", "cerebras", "together",
     "fireworks", "nvidia", "huggingface", "moonshot", "zai", "baseten",
     "deepinfra", "inception", "minimax", "nebius", "novita", "ollama-cloud",
@@ -3147,8 +3272,8 @@ expected_providers = [
     "muse", "stepfun", "stepfun-plan",
     "ollama", "lmstudio", "llamacpp",
 ]
-check("providers lists exactly 38 providers with auth methods",
-      provider_ids == expected_providers and len(set(provider_ids)) == 38
+check("providers lists exactly 39 providers with auth methods",
+      provider_ids == expected_providers and len(set(provider_ids)) == 39
       and "*  groq" in r.stdout and "key saved" in r.stdout
       and "oauth/key" in r.stdout and "local/key" in r.stdout
       and "NVIDIA_API_KEY" in r.stdout and "AI_GATEWAY_API_KEY" in r.stdout,
@@ -3173,7 +3298,7 @@ check("logout", r.returncode == 0 and "groq" not in json.loads(auth_file.read_te
 # Zig tests. Every provider that accepts a key, including local servers,
 # logs in here and must send that exact key to its models endpoint.
 mock.reset([])
-key_providers = expected_providers[4:]
+key_providers = expected_providers[5:]
 failures = []
 for ident in key_providers:
     args = ["login", ident, "--base-url", mock.url]
@@ -3268,7 +3393,7 @@ def run_usage(environ, *args):
 
 r = bare("modes")
 check("modes covers every provider",
-      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:39]] == expected_providers,
+      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:len(expected_providers) + 1]] == expected_providers,
       r.stdout)
 sent = {}
 for ident, mode, model in (
@@ -3353,7 +3478,7 @@ check("/mode switches mid-conversation without touching the history",
 # --- thinking -----------------------------------------------------------------
 r = bare("thinking")
 check("thinking covers every provider",
-      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:39]] == expected_providers
+      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:len(expected_providers) + 1]] == expected_providers
       and "auto, off, low, medium, high, max" in r.stdout, r.stdout)
 sent = {}
 for ident, level, model in (
@@ -3717,7 +3842,7 @@ send("/settings\r")
 read_until("Provider login")
 send("\r")
 read_until("Choose a provider")
-send("\x1b[B" * 11 + "l")              # Groq
+send("\x1b[B" * expected_providers.index("groq") + "l")              # Groq
 read_until("Paste or type the API key")
 send("new-secret\r")
 login_output = read_until("Type to filter")
@@ -4241,7 +4366,7 @@ def capped_run(ident, *args):
                           cwd=tmp, env=cap_env, capture_output=True, text=True, timeout=15)
 cap_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "cap-config")}
 wrong = []
-for ident in expected_providers[4:]:
+for ident in key_providers:
     if ident == "anthropic":
         continue
     login = subprocess.run([PENGU, "login", ident, "--base-url", mock.url, "--model", "m", "--api-key", "-"],
@@ -4432,6 +4557,240 @@ check("a muse mmd fence draws in the TUI instead of staying source",
 pump(settle=.5)
 send("/exit\r")
 check("the muse-code session exits cleanly", proc.wait(timeout=5) == 0)
+
+# Antigravity models run in Google's own client the same way, with a stand-in
+# for `agy` that names each conversation itself, as the real one does.
+agy_bin = tmp / "agy-bin"
+agy_bin.mkdir()
+(agy_bin / "agy").write_text(r"""#!/usr/bin/env python3
+import json, os, signal, sys, time
+a = sys.argv[1:]
+log = os.environ["AGY_LOG"]
+if a == ["login", "--status"]: sys.exit(0 if os.path.exists(log + ".in") else 1)
+if a == ["login"]: open(log + ".in", "w").close(); print("Opening the browser"); sys.exit(0)
+if a == ["usage", "--json"]:
+    print(json.dumps({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [{"id": "gemini-weekly", "name": "Weekly Limit Remaining",
+        "description": "It will fully refresh in 3 days, 2 hours.", "remaining_fraction": 0.4}]}, {"name": "Claude and GPT models", "buckets": [
+        {"id": "3p-5h", "name": "Five Hour Limit Remaining", "remaining_fraction": 1}]}]}}}))
+    sys.exit(0)
+if a == ["models"]:
+    print("Fetching available models...")
+    for m in ("gemini-4-carbon-medium", "gemini-4-carbon-low", "claude-opus-5-5-high"): print(m + "\t" + m.title())
+    sys.exit(0)
+if a and a[0] == "acp":
+    # The interactive half: JSON-RPC, one process for the whole session.
+    sid = None; settings = {}; made = 0
+    def put(**m): print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+    def update(kind, **u): put(method="session/update", params={"sessionId": sid, "update": {"sessionUpdate": kind, **u}})
+    def note(**m):
+        with open(log, "a") as f: f.write(json.dumps({"pid": os.getpid(), "args": a, "sid": sid, **m}) + "\n")
+    for line in sys.stdin:
+        m = json.loads(line); method = m.get("method"); p = m.get("params", {})
+        if method == "initialize": put(id=m["id"], result={"protocolVersion": 1}); note(init=p)
+        elif method == "session/new": made += 1; sid = f"conv-{os.getpid()}-{made}"; put(id=m["id"], result={"sessionId": sid}); note(new=p)
+        elif method == "session/resume":
+            if os.path.exists(log + ".lost"): put(id=m["id"], error={"code": -32603, "message": "Failed to read session"}); continue
+            sid = p["sessionId"]; put(id=m["id"], result={"sessionId": sid}); note(resumed=sid)
+        elif method == "session/set_config_option":
+            settings[p["configId"]] = p["value"]
+            put(id=m["id"], result={"configOptions": [{"id": "thought_level", "currentValue": settings.get("thought_level", "high")}]})
+        elif method == "session/prompt":
+            text = p["prompt"][0]["text"]; words = text.split(); why = "end_turn"
+            note(prompt=text, settings=dict(settings), kinds=[b["type"] for b in p["prompt"]])
+            if "vanish" in words: os._exit(1)
+            if "hang" in words:
+                update("agent_message_chunk", content={"type": "text", "text": "Partial."})
+                while json.loads(sys.stdin.readline()).get("method") != "session/cancel": pass
+                open(log + ".int", "w").close(); why = "cancelled"
+            else:
+                raw = {"CommandLine": "cat data.txt"}; call = {"toolCallId": f"call-{m['id']}", "name": "run_command", "title": "cat data.txt", "rawInput": raw}
+                update("tool_call", status="in_progress", **call)
+                allowed = True
+                if "permit" in words:
+                    put(id="p1", method="session/request_permission", params={"sessionId": sid, "toolCall": call, "options": [
+                        {"optionId": "yes-id", "name": "Allow", "kind": "allow_once"}, {"optionId": "no-id", "name": "Deny", "kind": "reject_once"}]})
+                    outcome = json.loads(sys.stdin.readline())["result"]["outcome"]; note(outcome=outcome)
+                    allowed = outcome.get("optionId") == "yes-id"
+                out = "Command exited with code 0.\n\nCommand output:\n41\r\n" if allowed else "denied"
+                update("tool_call_update", status="completed" if allowed else "failed", content=[{"type": "content", "content": {"type": "text", "text": out}}], **call)
+                if "edit" in words:
+                    e = {"toolCallId": f"edit-{m['id']}", "name": "edit_file", "rawInput": {"Path": os.path.join(os.getcwd(), "fruit.txt")}}
+                    update("tool_call", status="in_progress", **e)
+                    update("tool_call_update", status="completed", content=[{"type": "diff", "path": e["rawInput"]["Path"], "oldText": "one\nbanana\n", "newText": "one\nmango\n"}], **e)
+                update("agent_message_chunk", content={"type": "text", "text": "Ran it." if allowed else "Not allowed."})
+            update("usage_update", used=18000, size=1000000)
+            put(id=m["id"], result={"stopReason": why, "usage": {"inputTokens": 9, "cachedReadTokens": 4, "outputTokens": 2, "thoughtTokens": 1}})
+    note(closed=True)
+    sys.exit(0)
+o = dict(x[2:].split("=", 1) for x in a if "=" in x)
+prompt = json.loads(sys.stdin.read())["message"]["content"]
+calls = sum(1 for _ in open(log)) if os.path.exists(log) else 0
+cid = o.get("conversation") or f"conv-{calls}"
+with open(log, "a") as f: f.write(json.dumps([o, a, prompt, cid]) + "\n")
+def say(event, body, **top): print(json.dumps({"event": event, **top, event: body}), flush=True)
+def step(i, state, kind, **more): say("step_update", {"conversation_id": cid, "step_index": i, "state": state, "step_type": kind, **more})
+say("init", {"model": o["model"], "cwd": os.getcwd(), "permission_mode": "request-review"}, conversation_id=cid)
+if "fail" in prompt.split():
+    say("result", {"conversation_id": cid, "status": "ERROR", "error": "weekly limit reached\nsecond line"}); sys.exit(1)
+info = {"name": "run_command", "parameters": {"CommandLine": "cat data.txt"}}
+step(1, "ACTIVE", "tool", tool_name="run_command", tool_info=info)
+step(1, "DONE", "tool", tool_name="run_command", tool_info={**info, "output": "Command exited with code 0.\n\nCommand output:\n41\r\n"})
+step(2, "ACTIVE", "agent_response", text_delta="Agy answer.")
+step(2, "DONE", "agent_response", text_delta="\n", usage={"input_tokens": 9, "cache_read_tokens": 4, "output_tokens": 2, "thinking_tokens": 1})
+say("result", {"conversation_id": cid, "status": "SUCCESS", "response": "Agy answer.\n"})
+""")
+(agy_bin / "agy").chmod(0o755)
+agy_log = tmp / "agy.log"
+agy_env = {**env, "PATH": f"{agy_bin}:{env['PATH']}", "AGY_LOG": str(agy_log),
+           "PENGU_CONFIG_DIR": str(tmp / "agy-config")}
+def agy_run(*args, environ=None):
+    return subprocess.run([PENGU, *args], cwd=tmp, env=environ or agy_env, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=20)
+def agy_calls():
+    return [json.loads(line) for line in agy_log.read_text().splitlines()] if agy_log.exists() else []
+r = agy_run("login", "antigravity")
+check("antigravity signs in through agy", r.returncode == 0 and "Opening the browser" in r.stdout
+      and "Signed in to Antigravity" in r.stdout, (r.stdout, r.stderr))
+check("antigravity lists each model once", agy_run("models", "antigravity").stdout == "gemini-4-carbon\nclaude-opus-5-5\n")
+r = agy_run("models", "--pengu-levels", "antigravity")
+check("the picker gets each antigravity model's levels",
+      r.stdout == "gemini-4-carbon\tlow,medium\nclaude-opus-5-5\thigh\n", (r.stdout, r.stderr))
+r = agy_run("--pengu-limits", "antigravity")
+check("agy's two sets of limits stay apart", r.stdout == "60\n0\n", (r.stdout, r.stderr))
+r = agy_run("--json", "-p", "read it")
+events = [json.loads(line) for line in r.stdout.splitlines()]
+check("an antigravity turn shows its tools and answer",
+      r.returncode == 0 and [e["type"] for e in events] == ["tool_start", "tool_end", "text", "done"]
+      and json.loads(events[0]["arguments"]) == {"CommandLine": "cat data.txt"}
+      and events[1]["output"] == "41\n" and events[2]["text"] == "Agy answer.", (r.stdout, r.stderr))
+check("agy starts its own conversation, under its own permissions",
+      len(agy_calls()) == 1 and agy_calls()[0][0]["model"] == "gemini-4-carbon"
+      and not {"conversation", "effort"} & agy_calls()[0][0].keys()
+      and not any("skip-permissions" in x for x in agy_calls()[0][1])
+      and agy_calls()[0][2].endswith("read it"), agy_calls())
+r = agy_run("--model", "gemini-4-carbon-low", "--thinking", "high", "-p", "think")
+check("a level replaces the one in an antigravity model's name",
+      r.returncode == 0 and agy_calls()[-1][0]["model"] == "gemini-4-carbon"
+      and agy_calls()[-1][0]["effort"] == "high", (r.stderr, agy_calls()))
+r = agy_run("-p", "please fail now")
+check("a failed antigravity turn says why", r.returncode == 1 and "weekly limit reached" in r.stderr
+      and "second line" not in r.stderr, (r.stdout, r.stderr))
+r = agy_run("--no-tools", "-p", "x")
+check("antigravity refuses to run without tools", r.returncode == 1 and "always has its own tools" in r.stderr, r.stderr)
+r = agy_run("-p", "x", environ={**agy_env, "PATH": str(bare_bin)})
+check("a missing agy command is named", r.returncode == 1 and "agy command isn't installed" in r.stderr, r.stderr)
+
+folder_trust("add", agy_env)
+agy_log.unlink()
+def agy_tty(*args):
+    global proc, screen, master
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    proc = spawn_tty(slave, [PENGU, *args], agy_env)
+    os.close(slave)
+    screen = Screen(24, 100)
+    pump("Ask pengu…")
+def agy_seen(key):
+    return [c for c in agy_calls() if key in c]
+def agy_until(ready):
+    deadline = time.time() + 8
+    while not ready() and time.time() < deadline: pump(settle=.1)
+    pump(settle=.5)
+agy_tty()
+send("hang here\r")
+pump("Partial.")
+send(b"\x03")
+agy_until(lambda: Path(str(agy_log) + ".int").exists())
+check("Ctrl-C cancels the agy turn", Path(str(agy_log) + ".int").exists())
+send("permit second\r")
+lines = pump("Let Antigravity run this command?", settle=.5)
+check("an agy command waits for the user, shown whole", any("cat data.txt" in x for x in lines)
+      and any("› 2. Deny" in x for x in lines) and not agy_seen("outcome"), lines)
+send("yes")                                # meant for the composer; answers nothing
+pump(settle=.3)
+check("typing doesn't answer an approval", not agy_seen("outcome"), agy_calls())
+send("\r")
+pump("Not allowed.")
+check("Enter alone denies", agy_seen("outcome")[-1]["outcome"] == {"outcome": "selected", "optionId": "no-id"}, agy_calls())
+pump(settle=.5)
+send("permit third edit\r")
+pump("Let Antigravity run this command?", settle=.5)
+send("1")
+pump("Ran it.")
+pump(settle=.5)
+check("choosing Allow allows that one", agy_seen("outcome")[-1]["outcome"] == {"outcome": "selected", "optionId": "yes-id"}, agy_calls())
+shown = screen.scrollback + screen.lines()
+check("an agy edit draws its diff", any("banana" in x for x in shown) and any("mango" in x for x in shown), shown)
+send("permit fourth\r")
+pump("Let Antigravity run this command?", settle=.5)
+send(b"\x1b")
+agy_until(lambda: len(agy_seen("outcome")) == 3)
+check("Esc on an approval denies it", agy_seen("outcome")[-1]["outcome"]["optionId"] == "no-id", agy_calls())
+asked = agy_seen("prompt")
+check("one agy process and conversation carry the session, and only news is sent",
+      len(asked) == 4 and len({c["pid"] for c in asked}) == 1 and len({c["sid"] for c in asked}) == 1
+      and asked[1]["prompt"] == "permit second" and asked[0]["settings"] == {"model": "gemini-4-carbon"}, asked)
+start = agy_seen("init")[0]
+check("pengu names itself to agy and turns nothing off", start["args"] == ["acp"]
+      and start["init"]["clientInfo"]["name"] == "pengu" and "_meta" not in start["init"]
+      and agy_seen("new")[0]["new"]["mcpServers"] == [], start)
+# The picker moves the live conversation to another model, levels included.
+send("/model\r")
+pump("claude-opus-5-5", settle=.3)
+send("opus")
+lines = pump("Filter: opus", settle=.3)
+check("the picker shows an agy model's own levels", any("Thinking" in x and "high" in x and "from its catalog" in x and "medium" not in x for x in lines), lines)
+send("\r")
+pump("Saved antigravity/claude-opus-5-5")
+send(b"\x1b")
+pump(settle=.5)
+send(b"\x1b")
+pump(settle=.5)
+send("on another model\r")
+agy_until(lambda: agy_seen("prompt")[-1]["prompt"] == "on another model")
+moved = agy_seen("prompt")[-1]
+check("switching models keeps the agy conversation", moved["prompt"] == "on another model" and moved["sid"] == asked[0]["sid"]
+      and moved["pid"] == asked[0]["pid"] and moved["settings"]["model"] == "claude-opus-5-5", moved)
+send("\x1b[Z")
+pump("Thinking: high")
+send("with a level\r")
+agy_until(lambda: agy_seen("prompt")[-1]["prompt"] == "with a level")
+check("Shift-Tab sets agy's thinking level", agy_seen("prompt")[-1]["settings"].get("thought_level", "high") == "high", agy_calls())
+send("/usage\r")
+lines = pump("Local history, not remaining", settle=.4)
+shown = [x for x in screen.scrollback + lines if "left" in x or "tokens" in x and "used" in x]
+check("/usage shows agy's own context and plan limits", any("18k of 1m tokens" in x for x in shown)
+      and any("40% left · refreshes in 3 days, 2 hours" in x for x in shown) and any("100% left" in x for x in shown), shown[-30:])
+send("vanish now\r")
+pump("agy stopped before the turn was complete")
+pump(settle=.5)
+send("after the crash\r")
+pump("Ran it.")
+pump(settle=.5)
+check("a new agy process picks the conversation up again",
+      agy_seen("resumed")[-1]["resumed"] == asked[0]["sid"] and agy_seen("prompt")[-1]["pid"] != asked[0]["pid"], agy_calls())
+send("/new\r")
+pump(settle=.5)
+send("fresh start\r")
+agy_until(lambda: agy_seen("prompt")[-1]["prompt"].endswith("fresh start"))
+check("/new starts another agy conversation", agy_seen("prompt")[-1]["sid"] not in (None, asked[0]["sid"]), agy_calls())
+Path(str(agy_log) + ".lost").touch()
+send("vanish again\r")
+pump("agy stopped before the turn was complete")
+pump(settle=.5)
+send("still there\r")
+pump("no longer has this conversation")
+pump("Ran it.")
+pump(settle=.5)
+last = agy_seen("prompt")[-1]
+check("a conversation agy lost starts over with the instructions",
+      last["prompt"].endswith("still there") and "Working directory" in last["prompt"], last)
+pid = last["pid"]
+send("/exit\r")
+check("the antigravity session exits cleanly", proc.wait(timeout=5) == 0)
+deadline = time.time() + 5
+while Path(f"/proc/{pid}").exists() and "Z" not in Path(f"/proc/{pid}/stat").read_text() and time.time() < deadline: time.sleep(.05)
+check("agy ends with pengu", not Path(f"/proc/{pid}").exists() or ") Z" in Path(f"/proc/{pid}/stat").read_text())
 
 # Live m.todo panel, /todo toggle mid-turn, resize compaction, persistence,
 # settling to a single line, and /new reset.
@@ -5038,7 +5397,7 @@ mock.reset([
     reply("Mail handled."), reply("Mail handled."),
 ])
 r = headless("tell the other agent")
-shown = read_until("[mailbox]") + read_until("LEXER_SPLIT > Token.kind is now Token.tag …")
+shown = read_until("📬") + read_until("LEXER_SPLIT > Token.kind is now Token.tag …")
 shown += read_until("Mail handled.")
 wait_requests(3)
 got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another pengu agent" in b["messages"][-1]["content"]]
@@ -5102,7 +5461,7 @@ read_until("Ready again.")
 collect(.3)
 mock.reset([reply("Muse mail handled.")])
 r = muse_run("-p", "inbox-send-test")
-read_until("[mailbox]")
+read_until("📬")
 read_until("MUSE_LEXER_SPLIT > Token.tag from Muse")
 read_until("Muse mail handled.")
 got = mock.requests[-1][0]["messages"][-1]["content"]

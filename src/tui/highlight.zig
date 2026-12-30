@@ -24,6 +24,12 @@ pub const warning_style: Style = .{ .fg = .yellow, .bold = true };
 pub const note_style: Style = .{ .fg = .cyan };
 pub const pass_style: Style = .{ .fg = .green };
 
+/// A fence's info string without the decorations around its name.
+pub fn fenceName(info: []const u8) []const u8 {
+    const bare = std.mem.trimStart(u8, info, "{.");
+    return bare[0 .. std.mem.findAny(u8, bare, ",{}:=") orelse bare.len];
+}
+
 pub const Lang = union(enum) {
     plain,
     /// Ordinary writing: only unmistakable file names.
@@ -43,8 +49,7 @@ pub const Lang = union(enum) {
     /// The language of a fence, whose name may carry decorations such as
     /// `rust,ignore`, `js{1,3}`, `{.python}`, `go:main.go` or `main.odin`.
     pub fn fromName(info: []const u8) Lang {
-        const bare = std.mem.trimStart(u8, info, "{.");
-        const name = bare[0 .. std.mem.findAny(u8, bare, ",{}:=") orelse bare.len];
+        const name = fenceName(info);
         if (named(name)) |lang| return lang;
         const dot = std.mem.findScalarLast(u8, name, '.') orelse return .plain;
         return named(name[dot + 1 ..]) orelse .plain;

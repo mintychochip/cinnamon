@@ -104,6 +104,9 @@ pub const TextOptions = struct {
     /// and an oversized indent leaves one cell of text. Alignment applies
     /// within what remains, so `.end` still reaches the right edge.
     hanging: usize = 0,
+    /// Unrevealed cells of the final word. Predict its break without
+    /// drawing those cells or changing the visible row width.
+    word_tail: usize = 0,
 };
 
 /// Draw text, honoring newlines. Word wrap breaks long words by cells.
@@ -251,7 +254,12 @@ const TextLayout = struct {
         // recorded even when the run itself runs past the edge.
         var break_at: ?struct { at: Cursor, width: usize } = null;
         while (true) switch (l.scan(cursor)) {
-            .end => |at| return l.finish(start, at, width, indent, at, false),
+            .end => |at| {
+                if (l.options.wrap == .words and !separator and l.options.word_tail > available - width) {
+                    if (break_at) |b| return l.wrapped(start, b.at, b.width, indent, l.skipSeparators(b.at));
+                }
+                return l.finish(start, at, width, indent, at, false);
+            },
             .newline => |at| return l.finish(start, at, width, indent, l.afterNewline(at), false),
             .glyph => |g| {
                 if (g.separator and !separator and content) break_at = .{ .at = g.start, .width = width };
@@ -921,6 +929,8 @@ fn expectSpans(c: *canvas.Canvas, cols: usize, rows: usize, spans: []const Span,
 test "spans wrap as one flow and styles do not leak" {
     var c = canvas.Canvas.init(std.testing.allocator);
     defer c.deinit();
+    try expectSpans(&c, 6, 2, &.{.{ .text = "abc d" }}, .{ .word_tail = 2, .hanging = 1 }, "abc\n d");
+    try expectSpans(&c, 6, 1, &.{.{ .text = "abc d" }}, .{ .word_tail = 1 }, "abc d");
     // A word split across spans doesn't break, and a separator in its
     // own span past the edge doesn't indent the continuation.
     try expectSpans(&c, 5, 2, &.{ .{ .text = "hel" }, .{ .text = "lo" }, .{ .text = " " }, .{ .text = "wor" }, .{ .text = "ld" } }, .{}, "hello\nworld");

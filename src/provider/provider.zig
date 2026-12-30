@@ -54,6 +54,8 @@ pub const Segment = struct {
 
 /// One assistant message, assembled from deltas. Lives in the caller's arena.
 pub const Reply = struct {
+    /// Collected without being shown, for requests the user didn't make.
+    silent: bool = false,
     text: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(Call) = .empty,
     segments: std.ArrayList(Segment) = .empty,
@@ -94,13 +96,13 @@ pub const Reply = struct {
         if (t.len == 0) return;
         r.content = true;
         try r.text.appendSlice(arena, t);
-        try out.emit(.{ .text = t });
+        if (!r.silent) try out.emit(.{ .text = t });
     }
 
     fn addReasoning(r: *Reply, t: []const u8, out: *Output) !void {
         if (t.len == 0) return;
         r.content = true;
-        try out.emit(.{ .reasoning = t });
+        if (!r.silent) try out.emit(.{ .reasoning = t });
     }
 
     /// The segment a block index names, started if this is the first
@@ -232,7 +234,7 @@ pub const Reply = struct {
                 // The finished item carries the encrypted content, and
                 // with store:false nothing else brings the reasoning
                 // back. It goes into the history exactly as it arrived,
-                // since mcode doesn't know which of its fields the
+                // since pengu doesn't know which of its fields the
                 // backend checks.
                 if (done) {
                     seg.text.clearRetainingCapacity();
@@ -334,13 +336,12 @@ pub const Reply = struct {
         };
         for (d.tool_calls orelse &.{}) |delta| {
             const call = try r.callFor(arena, delta);
-            // Ids and names arrive whole, and some servers repeat them.
-            if (delta.id) |id| if (call.id.items.len == 0) try call.id.appendSlice(arena, id);
+            if (delta.id) |id| try mergeDeltaText(arena, &call.id, id);
             if (delta.extra_content) |extra| if (extra == .object) {
                 call.extra = try std.json.Stringify.valueAlloc(arena, extra, .{});
             };
             const f = delta.function orelse continue;
-            if (f.name) |name| if (call.name.items.len == 0) try call.name.appendSlice(arena, name);
+            if (f.name) |name| try mergeDeltaText(arena, &call.name, name);
             if (f.arguments) |a| try call.arguments.appendSlice(arena, a);
         }
         if (choice.finish_reason) |reason| {
@@ -352,6 +353,16 @@ pub const Reply = struct {
         }
     }
 };
+
+/// Chat ids and names usually arrive whole, but a server may fragment
+/// either, repeat it, or resend everything it has sent so far.
+fn mergeDeltaText(arena: Allocator, text: *std.ArrayList(u8), delta: []const u8) !void {
+    if (std.mem.startsWith(u8, delta, text.items)) {
+        try text.appendSlice(arena, delta[text.items.len..]);
+    } else if (!std.mem.startsWith(u8, text.items, delta)) {
+        try text.appendSlice(arena, delta);
+    }
+}
 
 const Chunk = struct {
     choices: []const Choice = &.{},
@@ -430,6 +441,7 @@ const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 const InteractiveRead = struct {
     io: std.Io,
     out: *Output,
+    calls: ?CallHook = null,
 
     const vtable = blk: {
         var v = std.Io.failing.vtable.*;
@@ -443,7 +455,13 @@ const InteractiveRead = struct {
             .{ .fd = op.net_read.socket_handle, .events = std.posix.POLL.IN, .revents = 0 },
             undefined,
         };
-        while (fds[0].revents == 0) self.out.poll(&fds, -1) catch return error.Canceled;
+        while (fds[0].revents == 0) {
+            if (self.out.composer != null) {
+                self.out.poll(&fds, -1) catch return error.Canceled;
+            } else _ = std.posix.poll(fds[0..1], 80) catch return error.Canceled;
+            // A pause in the stream still earns the coalesced preview.
+            if (self.calls) |hook| hook.flush(hook.context, false) catch return error.Canceled;
+        }
         return self.io.operate(op);
     }
 };
@@ -463,6 +481,8 @@ pub const RequestTiming = struct {
     connection_reused: bool = false,
     stale_connection_retry: bool = false,
     request_bytes: usize,
+    /// Approximate shared body bytes with the previous timed attempt, not cache hits.
+    stable_prefix_bytes: ?usize = null,
     retry_delay_ms: ?u64 = null,
     tokens: Tokens = .{},
 };
@@ -472,18 +492,80 @@ pub const TimingSink = struct {
     record: *const fn (*anyopaque, RequestTiming) void,
 };
 
+/// Called for each tool call an event changed, in every protocol. The
+/// provider doesn't know the harness, so parsing the prefix for display
+/// belongs to the caller.
+pub const CallHook = struct {
+    context: *anyopaque,
+    update: *const fn (*anyopaque, usize, *const Call) anyerror!void,
+    /// Shows coalesced updates; socket waits call it unforced, and the
+    /// end of the stream forces whatever arrived last.
+    flush: *const fn (*anyopaque, bool) anyerror!void,
+};
+
+/// Retain only fingerprints for the first MiB. A mismatch rounds down
+/// to the block boundary; matching blocks after a mismatch do not count.
+const BodyPrefix = struct {
+    const block = 512;
+    const limit = 1024 * 1024;
+    hashes: [limit / block]u64 = undefined,
+    previous_len: ?usize = null,
+
+    fn observe(self: *BodyPrefix, body: []const u8) ?usize {
+        const previous = self.previous_len;
+        const len = @min(body.len, limit);
+        self.previous_len = len;
+        var shared: usize = 0;
+        var start: usize = 0;
+        while (start < len) : (start += block) {
+            const end = @min(start + block, len);
+            const hash = std.hash.Wyhash.hash(0, body[start..end]);
+            const slot = &self.hashes[start / block];
+            // A partial block can match only another block of the same length.
+            if (shared == start and end == @min(start + block, previous orelse 0) and slot.* == hash)
+                shared = end;
+            slot.* = hash;
+        }
+        return if (previous != null) shared else null;
+    }
+};
+
+test "request prefix counts only consecutive matching blocks from the last body" {
+    var prefix: BodyPrefix = .{};
+    var body: [BodyPrefix.block * 3 + 5]u8 = @splat(42);
+    try std.testing.expectEqual(@as(?usize, null), prefix.observe(&body));
+    try std.testing.expectEqual(body.len, prefix.observe(&body).?);
+    body[BodyPrefix.block + 1] = 0;
+    try std.testing.expectEqual(BodyPrefix.block, prefix.observe(&body).?);
+    try std.testing.expectEqual(body.len, prefix.observe(&body).?);
+    body[0] = 0;
+    try std.testing.expectEqual(0, prefix.observe(&body).?);
+    try std.testing.expectEqual(BodyPrefix.block, prefix.observe(body[0 .. BodyPrefix.block + 1]).?);
+    try std.testing.expectEqual(BodyPrefix.block, prefix.observe(&body).?);
+}
+
+test "request prefix stops at the fingerprint budget" {
+    var prefix: BodyPrefix = .{};
+    const body = try std.testing.allocator.alloc(u8, BodyPrefix.limit + 1);
+    defer std.testing.allocator.free(body);
+    @memset(body, 42);
+    _ = prefix.observe(body);
+    try std.testing.expectEqual(BodyPrefix.limit, prefix.observe(body).?);
+}
+
 const TimingState = struct {
     io: std.Io,
     started: std.Io.Timestamp,
     timing: RequestTiming,
 
-    fn init(io: std.Io, request_bytes: usize) TimingState {
+    fn init(io: std.Io, request_bytes: usize, stable_prefix_bytes: ?usize) TimingState {
         return .{
             .io = io,
             .started = std.Io.Clock.awake.now(io),
             .timing = .{
                 .started_ms = std.Io.Clock.real.now(io).toMilliseconds(),
                 .request_bytes = request_bytes,
+                .stable_prefix_bytes = stable_prefix_bytes,
             },
         };
     }
@@ -501,6 +583,7 @@ pub const Provider = struct {
     user_agent: []const u8,
     protocol: auth.Protocol,
     parser: sse.Parser,
+    prefix: BodyPrefix = .{},
     mode: @import("modes.zig").Mode = .none,
     thinking: @import("thinking.zig").Level = .auto,
     /// The model ID the mode swapped in, if it did.
@@ -512,6 +595,7 @@ pub const Provider = struct {
     status: ?u16 = null,
     /// How often one request may be resent after a rate limit or overload.
     retries: u8 = default_retries,
+    cache_key_refused: bool = false,
     retryable: bool = false,
     retry_after_ms: ?u64 = null,
 
@@ -559,7 +643,7 @@ pub const Provider = struct {
         var buf: [400]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         if (p.mode != .none) {
-            w.print(" in {t} mode", .{p.mode}) catch {};
+            w.print(" in {s} mode", .{p.mode.name()}) catch {};
             if (p.variant) |model| w.print(" as {s}", .{model}) catch {};
         }
         if (p.thinking != .auto) w.print(" with {t} thinking", .{p.thinking}) catch {};
@@ -574,17 +658,21 @@ pub const Provider = struct {
     }
 
     /// Sends `body` and fills `reply`, which keeps partial text on failure.
-    pub fn stream(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, sink: ?TimingSink) !void {
+    pub fn stream(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, sink: ?TimingSink, calls: ?CallHook) !void {
         var attempt: u8 = 0;
         var waited: u64 = 0;
         while (true) : (attempt += 1) {
             p.status = null;
             p.retryable = false;
+            p.cache_key_refused = false;
             p.retry_after_ms = null;
             if (out.composer != null) try out.beginRequest();
-            var state: ?TimingState = if (sink != null) TimingState.init(p.client.io, body.len) else null;
+            var state: ?TimingState = null;
+            if (sink != null) {
+                state = TimingState.init(p.client.io, body.len, p.prefix.observe(body));
+            } else p.prefix.previous_len = null;
             const timing: ?*TimingState = if (state) |*s| s else null;
-            p.streamInner(arena, body, reply, out, timing) catch |err| {
+            p.streamInner(arena, body, reply, out, timing, calls) catch |err| {
                 if (interrupt.requested()) {
                     p.recordTiming(sink, timing, reply, false);
                     return error.Interrupted;
@@ -655,10 +743,10 @@ pub const Provider = struct {
         if (interrupt.requested()) return error.Interrupted;
     }
 
-    fn streamInner(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, timing: ?*TimingState) !void {
+    fn streamInner(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, timing: ?*TimingState, calls: ?CallHook) !void {
         var req: http.Client.Request = undefined;
         var response: http.Client.Response = undefined;
-        var input: InteractiveRead = .{ .io = p.client.io, .out = out };
+        var input: InteractiveRead = .{ .io = p.client.io, .out = out, .calls = calls };
         while (true) {
             const reused = p.client.connection_pool.free.first != null;
             if (timing) |s| s.timing.connection_reused = reused;
@@ -674,7 +762,7 @@ pub const Provider = struct {
             });
             const socket_reader = &req.connection.?.stream_reader;
             interrupt.setSocket(socket_reader.stream.socket.handle);
-            if (out.composer != null) socket_reader.io = .{ .userdata = &input, .vtable = &InteractiveRead.vtable };
+            if (out.composer != null or calls != null) socket_reader.io = .{ .userdata = &input, .vtable = &InteractiveRead.vtable };
             response = exchange(&req, body) catch |err| {
                 socket_reader.io = input.io;
                 interrupt.clearSocket();
@@ -703,6 +791,7 @@ pub const Provider = struct {
         const reader = response.reader(&transfer_buf);
         if (status != .ok) {
             const text = reader.allocRemaining(arena, .limited(64 * 1024)) catch "";
+            p.cache_key_refused = cacheKeyRefused(p.status.?, text);
             // An exhausted balance is also a 429, but waiting won't refill it.
             p.retryable = switch (p.status.?) {
                 // 498 is Groq out of flex capacity; 408 is OpenAI timing
@@ -720,7 +809,7 @@ pub const Provider = struct {
         p.parser.partial.clearRetainingCapacity();
         // Reads past [DONE] to the end of the body so the connection is reused.
         var blocks: std.ArrayList(?usize) = .empty;
-        var call_bytes: usize = 0;
+        var call_bytes: std.ArrayList(usize) = .empty;
         while (try p.parser.next(reader)) |data| {
             if (timing) |s| if (data.len > 0 and s.timing.first_event_ms == null) {
                 s.timing.first_event_ms = s.elapsed();
@@ -754,13 +843,20 @@ pub const Provider = struct {
                 if (reply.finished and s.timing.finished_ms == null)
                     s.timing.finished_ms = s.elapsed();
             }
-            if (out.composer != null) {
-                var current = reply.calls.items.len;
-                for (reply.calls.items) |*call| current += call.id.items.len + call.name.items.len + call.arguments.items.len;
-                try out.modelProgress(current != call_bytes, reply.tokens.output);
-                call_bytes = current;
+            if (out.composer != null or calls != null) {
+                var preparing = false;
+                while (call_bytes.items.len < reply.calls.items.len) try call_bytes.append(arena, std.math.maxInt(usize));
+                for (reply.calls.items, 0..) |*call, i| {
+                    const current = call.id.items.len + call.name.items.len + call.arguments.items.len;
+                    if (current == call_bytes.items[i]) continue;
+                    call_bytes.items[i] = current;
+                    preparing = true;
+                    if (calls) |hook| try hook.update(hook.context, i, call);
+                }
+                if (out.composer != null) try out.modelProgress(preparing, reply.tokens.output);
             }
         }
+        if (calls) |hook| try hook.flush(hook.context, true);
         if (!reply.finished) return p.fail("the stream ended before the reply was complete", .{});
         reply.tokens.finish(p.protocol == .anthropic);
         if (out.composer != null) out.modelDone(reply.tokens.input);
@@ -830,6 +926,20 @@ test "retry waits honor the server and otherwise back off" {
     try std.testing.expectEqual(null, retryAfter(.init("HTTP/1.1 429 x\r\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\n\r\n")));
 }
 
+// Look at the raw validation response: the field can be named in `param`
+// or `loc` even when the human-readable message contains no parameter name.
+fn cacheKeyRefused(status: u16, text: []const u8) bool {
+    return (status == 400 or status == 422) and std.mem.find(u8, text, "prompt_cache_key") != null;
+}
+
+test "cache routing fallback only on explicit validation errors" {
+    try std.testing.expect(cacheKeyRefused(400, "Unknown parameter: prompt_cache_key"));
+    try std.testing.expect(cacheKeyRefused(422, "{\"param\":\"prompt_cache_key\"}"));
+    try std.testing.expect(!cacheKeyRefused(400, "context too long"));
+    for ([_]u16{ 200, 401, 403, 429, 503 }) |status|
+        try std.testing.expect(!cacheKeyRefused(status, "prompt_cache_key"));
+}
+
 /// Digs `error.message` out of an error body, or returns the body itself.
 fn errorMessage(arena: Allocator, text: []const u8) []const u8 {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return text;
@@ -871,6 +981,21 @@ test "interleaved tool-call deltas are joined by index" {
     try std.testing.expectEqualStrings("{\"p\":1}", reply.calls.items[0].arguments.items);
     try std.testing.expectEqualStrings("b", reply.calls.items[1].id.items);
     try std.testing.expectEqualStrings("{\"c\":2}", reply.calls.items[1].arguments.items);
+}
+
+test "fragmented, repeated and cumulative call names join once" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const reply = try testReply(arena.allocator(), &.{
+        \\{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"ca","function":{"name":"exe","arguments":""}}]}}]}
+        ,
+        \\{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"ll","function":{"name":"cute","arguments":"{"}}]}}]}
+        ,
+        \\{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"execute","arguments":"}"}}]}}]}
+        ,
+    });
+    try std.testing.expectEqualStrings("call", reply.calls.items[0].id.items);
+    try std.testing.expectEqualStrings("execute", reply.calls.items[0].name.items);
 }
 
 test "tool calls without an index are split by id" {

@@ -79,6 +79,8 @@ pub const Style = struct {
     italic: bool = false,
     underline: bool = false,
     reverse: bool = false,
+    /// Borrowed until drawn. The canvas validates and owns the OSC 8 target.
+    link_url: []const u8 = "",
 
     /// Emit this style as one SGR sequence, or nothing for the default
     /// style. The sequence only adds attributes: it does not reset first,
@@ -193,6 +195,8 @@ const Retention = struct {
 /// later draw overwrote stay orphaned until the next `begin`.
 pub const Canvas = struct {
     gpa: std.mem.Allocator,
+    links: std.heap.ArenaAllocator,
+    last_url: []const u8 = "",
     cells: std.ArrayList(Cell) = .empty,
     cell_usage: Retention = .{},
     byte_usage: Retention = .{},
@@ -222,10 +226,11 @@ pub const Canvas = struct {
     }
 
     pub fn init(gpa: std.mem.Allocator) Canvas {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .links = .init(gpa) };
     }
 
     pub fn deinit(self: *Canvas) void {
+        self.links.deinit();
         self.cells.deinit(self.gpa);
         self.bytes.deinit(self.gpa);
         self.setups.deinit(self.gpa);
@@ -242,6 +247,8 @@ pub const Canvas = struct {
         self.cell_usage.trim(Cell, &self.cells, self.gpa);
         self.byte_usage.trim(u8, &self.bytes, self.gpa);
         self.setup_usage.trim(u8, &self.setups, self.gpa);
+        self.last_url = "";
+        _ = self.links.reset(.{ .retain_with_limit = 16384 });
         self.cells.items.len = count;
         self.cols = size.cols;
         self.rows = size.rows;
@@ -255,6 +262,16 @@ pub const Canvas = struct {
             .cols = size.cols,
             .rows = size.rows,
         };
+    }
+
+    fn ownStyle(self: *Canvas, input: Style) !Style {
+        if (input.link_url.len == 0) return input;
+        var style = input;
+        if (!std.mem.eql(u8, self.last_url, input.link_url)) {
+            self.last_url = try self.links.allocator().dupe(u8, terminalUrl(input.link_url));
+        }
+        style.link_url = self.last_url;
+        return style;
     }
 
     /// Render the frame as rows separated by newlines, with no trailing
@@ -280,6 +297,10 @@ pub const Canvas = struct {
                 if (cell.tail) continue;
                 if (!std.meta.eql(cell.style, current)) {
                     try current.end(w);
+                    if (!std.mem.eql(u8, current.link_url, cell.style.link_url)) {
+                        if (current.link_url.len > 0) try w.writeAll(osc_close);
+                        if (cell.style.link_url.len > 0) try w.print("\x1b]8;;{s}\x1b\\", .{cell.style.link_url});
+                    }
                     try cell.style.start(w);
                     current = cell.style;
                 }
@@ -290,6 +311,7 @@ pub const Canvas = struct {
                 }
             }
             try current.end(w);
+            if (current.link_url.len > 0) try w.writeAll(osc_close);
         }
     }
 
@@ -347,9 +369,10 @@ pub const View = struct {
     /// Tabs draw as one space, matching the editor; other controls, invalid
     /// UTF-8 (including a bad scalar inside a joiner sequence), and
     /// standalone zero-width clusters are dropped rather than shown.
-    pub fn text(self: View, x: usize, y: usize, bytes: []const u8, style: Style) !usize {
+    pub fn text(self: View, x: usize, y: usize, bytes: []const u8, input: Style) !usize {
         if (x >= self.cols or y >= self.rows) return 0;
         const canvas = self.canvas;
+        const style = try canvas.ownStyle(input);
         const row = (self.y + y) * canvas.cols;
         const limit = self.x + self.cols;
         var col = self.x + x;
@@ -398,8 +421,9 @@ pub const View = struct {
 
     /// Fill the view with blanks in `style`. The default style erases it;
     /// a background survives rendering, trailing cells included.
-    pub fn fill(self: View, style: Style) !void {
+    pub fn fill(self: View, input: Style) !void {
         const canvas = self.canvas;
+        const style = try canvas.ownStyle(input);
         for (0..self.rows) |y| {
             const row = (self.y + y) * canvas.cols;
             canvas.clearOverlap(row, self.x, self.x + self.cols);
@@ -407,6 +431,30 @@ pub const View = struct {
         }
     }
 };
+
+const osc_close = "\x1b]8;;\x1b\\";
+
+/// OSC payloads must never contain terminal controls, including C1 and ST.
+fn terminalUrl(url: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, url, "file:///")) {
+        if (url.len <= 8 or url.len > 8192) return "";
+        for (url[8..]) |c| if (c <= 32 or c >= 127) return "";
+        return url;
+    }
+    return webUrl(url);
+}
+
+pub fn webUrl(url: []const u8) []const u8 {
+    const start: usize = if (std.mem.startsWith(u8, url, "https://")) 8 else if (std.mem.startsWith(u8, url, "http://")) 7 else return "";
+    if (url.len <= start or url.len > 8192 or std.mem.findScalar(u8, "/?#", url[start]) != null) return "";
+    var i = start;
+    while (i < url.len) {
+        const ch = scalar(url[i..]) orelse return "";
+        if (control(ch.cp) or ch.cp == ' ') return "";
+        i += ch.len;
+    }
+    return url;
+}
 
 fn control(cp: u21) bool {
     return cp < 0x20 or (cp >= 0x7f and cp <= 0x9f);

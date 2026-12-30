@@ -1,7 +1,7 @@
 .{
-    .name = .mcode,
+    .name = .pengu,
     .version = "0.0.1",
     .minimum_zig_version = "0.17.0",
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
-    .fingerprint = 0xf1d1ab655d9d81ad,
+    .fingerprint = 0x7b928e1a7c48e42e,
 }

@@ -1,9 +1,9 @@
 ---
-name: mcode-latency
-description: Use when optimizing mcode wall time, tuning its prompts or tool catalog to save model turns, or evaluating a harness change from traces or paired benchmarks.
+name: pengu-latency
+description: Use when optimizing pengu wall time, tuning its prompts or tool catalog to save model turns, or evaluating a harness change from traces or paired benchmarks.
 ---
 
-# Optimize mcode latency
+# Optimize pengu latency
 
 Minimize time to **correct, verified work**. A turn earns its cost when new evidence changes a decision. Apply that rule to your investigation too: batch independent reads and return only evidence that changes the next step.
 
@@ -15,7 +15,7 @@ From the repo root, replay a matching completed schedule first:
 python3 bench/ab_test.py --report "$run/results.json"
 ```
 
-Pick a task and repeat. In each arm's `run_dir` relative to `results.json`, order `state/mcode/{requests,traces}/*.jsonl` by `started_ms`. Start at depth 0. Group HTTP attempts by agent (ID prefix) and `request`; follow `run_id` and `parent_id` into slow tools. Keep script arguments and output private. For an ordinary session, use the same directories under `${XDG_STATE_HOME:-$HOME/.local/state}/mcode` and isolate one run ID.
+Pick a task and repeat. In each arm's `run_dir` relative to `results.json`, order `state/pengu/{requests,traces}/*.jsonl` by `started_ms`. Start at depth 0. Group HTTP attempts by agent (ID prefix) and `request`; follow `run_id` and `parent_id` into slow tools. Keep script arguments and output private. For an ordinary session, use the same directories under `${XDG_STATE_HOME:-$HOME/.local/state}/pengu` and isolate one run ID.
 
 For each expensive transition ask: **what did the next request learn that the previous script couldn't decide locally?** Name the evidence, the proposed change and the metric that should move before editing.
 
@@ -29,10 +29,10 @@ Archived outside-tool time cannot distinguish provider phases. Treat missing tra
 
 ## Test one change against A
 
-`bench/ab_test.py` runs **one binary** with `MCODE_HARNESS` set per arm. The `b` arm bundles changes; it cannot isolate wording. For a new experiment, start from A, add a distinct `Harness` variant in `src/tools/script.zig`, update `src/main.zig` diagnostics and the runner's candidate choices. Check both sides of the experiment before spending model calls:
+`bench/ab_test.py` runs **one binary** with `PENGU_HARNESS` set per arm. The `b` arm bundles changes; it cannot isolate wording. For a new experiment, start from A, add a distinct `Harness` variant in `src/tools/script.zig`, update `src/main.zig` diagnostics and the runner's candidate choices. Check both sides of the experiment before spending model calls:
 
 - **What the model sees:** follow `prompt`, `decision_prompt` and the catalog through `Agent.writeSystem` in `src/agent/agent.zig`. Editing shared entries changes A too. Fresh task directories don't inherit this repo's AGENTS.md.
-- **What actually runs:** audit every `harness` site, since exhaustive switches don't cover an `else` or equality check elsewhere. Gate candidate-only `m.*` helpers in `script.executeWith` (its default injects nothing, even if the prompt advertises one) and their `--mcode-tool` backend in `script.worker`. First-class tools need `schemasFor`, `parseFor` and `Invocation` execution to agree. Request and shell behavior belongs where it happens: `explore` inserts its snapshot in `src/agent/agent.zig`, while `compact` changes shell output in `executeWith`. Exercise the changed operation locally under both arms; a prompt advertising a missing tool, or A quietly gaining the change, invalidates the comparison.
+- **What actually runs:** audit every `harness` site, since exhaustive switches don't cover an `else` or equality check elsewhere. Gate candidate-only `m.*` helpers in `script.executeWith` (its default injects nothing, even if the prompt advertises one) and their `--pengu-tool` backend in `script.worker`. First-class tools need `schemasFor`, `parseFor` and `Invocation` execution to agree. Request and shell behavior belongs where it happens: `explore` inserts its snapshot in `src/agent/agent.zig`, while `compact` changes shell output in `executeWith`. Exercise the changed operation locally under both arms; a prompt advertising a missing tool, or A quietly gaining the change, invalidates the comparison.
 
 Choose the workload before seeing results: short defaults for turn costs, `shipment-rules` for discovery, `big-ledger` for large reads, `order-batch` for regressions. Run relevant correctness checks; use `python3 bench/ab_test.py --self-test` for runner changes. Build the binary and preview the schedule, e.g. for selective reads:
 

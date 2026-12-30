@@ -1,4 +1,4 @@
-//! `mcode watch`: a local page showing how roles get their models, what the
+//! `pengu watch`: a local page showing how roles get their models, what the
 //! subagents do, and what `m.decide` answers, as it happens.
 //!
 //! Agents send small JSON datagrams to a socket in the state directory. With
@@ -164,28 +164,34 @@ fn writeAll(to: i32, bytes: []const u8) bool {
     return true;
 }
 
+fn openBrowser(arena: Allocator, io: Io, url: []const u8) ?linux.pid_t {
+    const argv = @import("../core/optional_tool.zig").argv(arena, io, &.{ "xdg-open", url }) catch return null;
+    const child = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return null;
+    return child.id;
+}
+
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, open: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
     const path = Trace.statePath(arena, saved.env, "watch.sock") catch {
-        try err.writeAll("mcode: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
+        try err.writeAll("pengu: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
         try err.flush();
         return 1;
     };
     const un, const len = socketAddress(path) orelse {
-        try err.print("mcode: {s} is too long for a socket path\n", .{path});
+        try err.print("pengu: {s} is too long for a socket path\n", .{path});
         try err.flush();
         return 1;
     };
     try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
     const inbox = dgram() orelse return error.SocketFailed;
     if (linux.errno(linux.connect(inbox, @ptrCast(&un), len)) == .SUCCESS) {
-        try err.writeAll("mcode: another mcode watch is already running; use its page or stop it first\n");
+        try err.writeAll("pengu: another pengu watch is already running; use its page or stop it first\n");
         try err.flush();
         return 1;
     }
     // Whatever is there was left behind by a watcher that stopped.
     Io.Dir.cwd().deleteFile(io, path) catch {};
     if (linux.errno(linux.bind(inbox, @ptrCast(&un), len)) != .SUCCESS) {
-        try err.print("mcode: can't listen on {s}\n", .{path});
+        try err.print("pengu: can't listen on {s}\n", .{path});
         try err.flush();
         return 1;
     }
@@ -197,10 +203,9 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
     io.random(&id);
     var s: Server = .{ .gpa = gpa, .io = io, .token = std.fmt.bytesToHex(id, .lower) };
     const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}/", .{ listener.socket.address.getPort(), s.token });
-    try out.print("Watching at {s}\nRun mcode in another terminal. Ctrl-C stops watching.\n", .{url});
+    try out.print("Watching at {s}\nRun pengu in another terminal. Ctrl-C stops watching.\n", .{url});
     try out.flush();
-    // Not waited for: xdg-open can stay up as long as the browser does.
-    if (open) _ = std.process.spawn(io, .{ .argv = &.{ "xdg-open", url }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch {};
+    var opener = if (open) openBrowser(arena, io, url) else null;
 
     var fds: std.ArrayList(posix.pollfd) = .empty;
     defer fds.deinit(gpa);
@@ -216,6 +221,13 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
                 var buf: [96]u8 = undefined;
                 try s.publish(try std.fmt.bufPrint(&buf, "{{\"ev\":\"decider\",\"id\":0,\"data\":\"{s}\"}}", .{name}));
             }
+        }
+        // xdg-open can stay up as long as the browser does. Reap only
+        // our opener, and never block the event loop waiting for it.
+        if (opener) |pid| {
+            var status: i32 = undefined;
+            const rc = linux.waitpid(pid, &status, linux.W.NOHANG);
+            if (rc != 0 and linux.errno(rc) != .INTR) opener = null;
         }
         try s.reap();
         fds.clearRetainingCapacity();

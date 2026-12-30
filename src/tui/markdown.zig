@@ -9,6 +9,7 @@ const mermaid = @import("mermaid.zig");
 const plot = @import("plot.zig");
 const table = @import("table.zig");
 const picture = @import("picture.zig");
+const language_icons = @import("language_icons.zig");
 const dim_style: canvas.Style = .{ .dim = true };
 
 /// Reusable parser and layout buffers. A block borrows its input and the
@@ -21,6 +22,7 @@ pub const Markdown = struct {
     first: bool = true,
     blank_pending: bool = false,
     after_heading: bool = false,
+    timeline: bool = false,
     fence: ?Fence = null,
     code_prev: bool = false,
     /// A table still taking rows, held in `source` until a line ends it.
@@ -60,6 +62,7 @@ pub const Markdown = struct {
 
     pub fn reset(o: *Markdown) void {
         o.first = true;
+        o.timeline = false;
         o.blank_pending = false;
         o.after_heading = false;
         o.fence = null;
@@ -118,6 +121,7 @@ pub const Markdown = struct {
         o.held = null;
         var block = try o.tableBlock(cols, o.source.items, held.x, held.bars) orelse return null;
         block.blank_before = o.blank_pending;
+        if (o.timeline) block.timeline = .body;
         o.blank_pending = false;
         o.first = false;
         o.after_heading = false;
@@ -141,12 +145,17 @@ pub const Markdown = struct {
             defer o.source.items.len = kept;
             var block = try o.tableBlock(cols, o.source.items, held.x, held.bars) orelse return null;
             block.blank_before = o.blank_pending;
+            if (o.timeline) block.timeline = .body;
             return block;
         }
         var parsed = try o.parseLine(cols, raw, provisional);
         if (parsed.plan) |*p| {
             p.spans = o.spans.items;
             p.blank_before = o.blank_pending;
+            if (p.timeline == .node) {
+                if (!o.timeline) p.timeline = .start;
+            } else if (o.timeline and !parsed.heading and !p.rule) p.timeline = .body;
+            if (!provisional) o.timeline = p.timeline != .none;
         }
         if (!provisional) {
             if (parsed.plan != null) {
@@ -175,6 +184,7 @@ pub const Markdown = struct {
         var block = o.finishPlan(cols, code_plan) orelse return null;
         block.spans = o.spans.items;
         block.blank_before = o.blank_pending;
+        if (o.timeline) block.timeline = .body;
         o.blank_pending = false;
         o.first = false;
         return block;
@@ -374,6 +384,24 @@ pub const Markdown = struct {
         return .{ .fence = fence };
     }
 
+    /// The row that names a fence's language: its icon where the terminal
+    /// draws pictures, its name otherwise. A live partial stays text, so
+    /// `cpp` doesn't pass through the icon for `c` on its way in.
+    fn fenceLabel(o: *Markdown, cols: usize, info: []const u8, given: Block, provisional: bool) !?Block {
+        if (!provisional and cols >= given.x + 4) if (o.pictures) |store| if (language_icons.find(info)) |found| {
+            if (try store.icon(found.source)) |shown| {
+                try o.addSpan("   ", .{});
+                if (found.detailed) try o.addSpan(info, dim_style);
+                var plan = o.finishPlan(cols, given) orelse given;
+                plan.rows = @max(1, plan.rows);
+                plan.icon = shown;
+                return plan;
+            }
+        };
+        try o.addSpan(info, dim_style);
+        return o.finishPlan(cols, given);
+    }
+
     fn finishPlan(o: *Markdown, cols: usize, given: Block) ?Block {
         var plan = given;
         plan.x = @min(plan.x, cols -| 1);
@@ -468,8 +496,7 @@ pub const Markdown = struct {
         const ind = indentOf(line);
         if (ind.cols <= 3) if (opensFence(line[ind.bytes..])) |open| {
             outer.nested = .{ .marker = open.marker, .len = open.len, .indent = ind.cols, .lang = .fromName(open.info) };
-            try o.addSpan(open.info, dim_style);
-            parsed.plan = o.finishPlan(cols, nested_plan);
+            parsed.plan = try o.fenceLabel(cols, open.info, nested_plan, provisional);
             parsed.code_prev = true;
             return;
         };
@@ -521,10 +548,7 @@ pub const Markdown = struct {
                 if (!provisional) o.source.clearRetainingCapacity();
                 return;
             }
-            if (open.info.len > 0) {
-                try o.addSpan(open.info, dim_style);
-                parsed.plan = o.finishPlan(cols, code_plan);
-            }
+            parsed.plan = try o.fenceLabel(cols, open.info, code_plan, provisional);
             return;
         };
         if (ind.cols <= 3 and isRule(rest)) {
@@ -536,6 +560,11 @@ pub const Markdown = struct {
             try o.parseInline(h.text, .{ .style = .{ .bold = true } }, provisional, 0);
             parsed.plan = o.finishPlan(cols, .{ .x = ctx.base_x, .bars = ctx.bars });
             parsed.heading = parsed.plan != null;
+            if (!ctx.quoted) if (parseList(h.text)) |item| {
+                if (item.ordered) if (parsed.plan) |*p| {
+                    p.timeline = .node;
+                };
+            };
             return;
         };
         const item = parseList(line);
@@ -568,6 +597,9 @@ pub const Markdown = struct {
             const hanging = terminal.textWidth(marker) + 1;
             const x = ctx.base_x + level * 2;
             parsed.plan = o.finishPlan(cols, .{ .x = x, .bars = ctx.bars, .hanging = hanging });
+            if (it.ordered and level == 0 and !ctx.quoted) if (parsed.plan) |*p| {
+                p.timeline = .node;
+            };
             // Continuation lines land under the item's text.
             parsed.list_cont = x + hanging;
             return;
@@ -600,7 +632,9 @@ pub const Markdown = struct {
 
     fn addSpan(o: *Markdown, text: []const u8, style: canvas.Style) std.mem.Allocator.Error!void {
         if (text.len == 0) return;
-        try o.spans.append(o.allocator, .{ .text = text, .style = style });
+        var shown = style;
+        if (style.link_url.len == 0 and std.meta.eql(style.fg, highlight.path_style.fg) and highlight.isPath(text, .code)) shown.link_url = text;
+        try o.spans.append(o.allocator, .{ .text = text, .style = shown });
     }
 
     /// Highlight over a base style. A link keeps its one colour.
@@ -660,7 +694,8 @@ pub const Markdown = struct {
     /// where unclosed markers style what follows instead of printing
     /// themselves; a committed line keeps CommonMark's literal reading.
     fn parseInline(o: *Markdown, s: []const u8, st: InlineStyle, provisional: bool, depth: usize) std.mem.Allocator.Error!void {
-        if (depth > 16) return o.addStyled(s, st);
+        // Do not promote a URL inside a raw OSC payload to a Markdown link.
+        if (depth > 16 or std.mem.find(u8, s, "\x1b]") != null or std.mem.find(u8, s, "\u{9d}") != null) return o.addStyled(s, st);
         var i: usize = 0;
         var plain: usize = 0;
         while (i < s.len) {
@@ -713,6 +748,7 @@ pub const Markdown = struct {
                     link_style.style.fg = .cyan;
                     link_style.style.underline = true;
                     link_style.style.dim = false;
+                    link_style.style.link_url = if (highlight.isPath(link.url, .code)) link.url else webUrl(link.url);
                     if (link.text.len > 0) {
                         try o.parseInline(link.text, link_style, link.open, depth + 1);
                     } else try o.addStyled(link.url, link_style);
@@ -722,7 +758,9 @@ pub const Markdown = struct {
                         var dest = st;
                         dest.style.dim = true;
                         try o.addStyled(" (", dest);
+                        dest.style.link_url = link_style.style.link_url;
                         try o.addStyled(link.url, dest);
+                        dest.style.link_url = "";
                         try o.addStyled(")", dest);
                     }
                     i = link.end;
@@ -742,6 +780,7 @@ pub const Markdown = struct {
                     } else if (isAutolink(inside)) {
                         try o.addTokens(s[plain..i], .prose, st);
                         var link_style = st;
+                        link_style.style.link_url = webUrl(inside);
                         link_style.style.fg = .cyan;
                         link_style.style.underline = true;
                         link_style.style.dim = false;
@@ -814,6 +853,7 @@ pub const Markdown = struct {
                     link_style.style.fg = .cyan;
                     link_style.style.underline = true;
                     link_style.style.dim = false;
+                    link_style.style.link_url = webUrl(url);
                     try o.addStyled(url, link_style);
                     i += url.len;
                     plain = i;
@@ -869,14 +909,19 @@ pub const Block = struct {
     rows: usize = 0,
     hanging: usize = 0,
     wrap: widgets.Wrap = .words,
+    word_tail: usize = 0,
     bars: [2]?Bar = .{ null, null },
     rule: bool = false,
     blank_before: bool = false,
+    /// Optional transcript gutter decoration; never consumes content columns.
+    timeline: enum { none, start, node, body } = .none,
     spans: []const widgets.Span = &.{},
     image: ?*const Svg = null,
     /// A decoded picture, kept by the `Pictures` store rather than by
     /// this parser, so a block can outlive the stream that made it.
     picture: ?*picture.Picture = null,
+    /// A two-cell language icon over the blank start of `spans`.
+    icon: ?*picture.Picture = null,
     /// One dim row under a picture; empty means no caption row.
     caption: []const u8 = "",
     /// The height a picture or SVG was fitted to, for laying it out
@@ -906,7 +951,8 @@ pub const Block = struct {
         } else if (b.rule) {
             for (@min(b.x, view.cols)..view.cols) |x| _ = try view.text(x, 0, "─", dim_style);
         } else {
-            _ = try widgets.drawSpans(view.sub(b.x, 0, view.cols, rows), b.spans, .{ .wrap = b.wrap, .hanging = b.hanging });
+            _ = try widgets.drawSpans(view.sub(b.x, 0, view.cols, rows), b.spans, .{ .wrap = b.wrap, .hanging = b.hanging, .word_tail = b.word_tail });
+            if (b.icon) |shown| if (b.x + 2 <= view.cols) try shown.draw(view.sub(b.x, 0, 2, 1));
         }
     }
 };
@@ -1189,6 +1235,8 @@ fn parseEntity(s: []const u8) ?struct { text: []const u8, len: usize } {
     return null;
 }
 
+const webUrl = canvas.webUrl;
+
 fn bareUrl(s: []const u8, at: usize) ?[]const u8 {
     if (at > 0 and (isAlnum(s[at - 1]) or s[at - 1] == '/')) return null;
     if (!std.mem.startsWith(u8, s[at..], "http://") and !std.mem.startsWith(u8, s[at..], "https://")) return null;
@@ -1220,6 +1268,48 @@ fn renderedMarkdown(allocator: std.mem.Allocator, cols: usize, rows: usize, text
     return .{ .rows = used, .bytes = try out.toOwnedSlice() };
 }
 
+test "OSC 8 wraps each row independently and rejects unsafe destinations" {
+    const t = std.testing;
+    const url = "https://example.org/a?x=1&y=2";
+    const result = try renderedMarkdown(t.allocator, 10, 10, url);
+    defer t.allocator.free(result.bytes);
+    try t.expect(result.rows > 1);
+    var lines = std.mem.splitScalar(u8, result.bytes, 10);
+    for (0..result.rows) |_| {
+        const line = lines.next().?;
+        try t.expect(std.mem.startsWith(u8, line, "\x1b]8;;" ++ url ++ "\x1b\\"));
+        try t.expect(std.mem.endsWith(u8, line, "\x1b]8;;\x1b\\"));
+    }
+    for ([_][]const u8{ "file:///tmp", "https://x\x07", "https://x\x1b\\", "https://x\u{9c}", "https://x\xff" }) |unsafe| {
+        try t.expectEqualStrings("", webUrl(unsafe));
+    }
+}
+
+test "web links retain their targets across labels, wide cells and wrapping" {
+    const t = std.testing;
+    var md = Markdown.init(t.allocator);
+    defer md.deinit();
+    var surface = canvas.Canvas.init(t.allocator);
+    defer surface.deinit();
+    const url = "http://localhost:4321/path?q=a&b=2";
+    _ = try md.draw(try surface.begin(.{ .cols = 16, .rows = 12 }), "[蜂](" ++ url ++ ")\n" ++ url ++ ".\n<https://x.test>\n[bad](file:///tmp)");
+    var cells: usize = 0;
+    var auto = false;
+    for (surface.cells.items) |cell| {
+        const target = cell.style.link_url;
+        if (target.len == 0) continue;
+        if (std.mem.eql(u8, target, "https://x.test")) {
+            auto = true;
+        } else {
+            try t.expectEqualStrings(url, target);
+            cells += 1;
+        }
+    }
+    try t.expect(auto);
+    try t.expectEqual(2 + url.len * 2, cells);
+    try t.expectEqualStrings("", webUrl("https://a\x1b[0m"));
+}
+
 test "Markdown documents measure, wrap, and keep code literal" {
     const allocator = std.testing.allocator;
     const text = "# Title\n\nA **bold** [link](https://x.test) wraps here.\n\n- [x] done\n> quoted words\n\n```zig\nconst x = \"**not bold**\";\n```\n\x1b[31mhostile\x1b]8;;bad\x07";
@@ -1233,7 +1323,8 @@ test "Markdown documents measure, wrap, and keep code literal" {
     try std.testing.expect(std.mem.find(u8, result.bytes, "✓") != null);
     try std.testing.expect(std.mem.find(u8, result.bytes, "done") != null);
     try std.testing.expect(std.mem.find(u8, result.bytes, "**not bold**") != null);
-    try std.testing.expect(std.mem.find(u8, result.bytes, "\x1b]8") == null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "\x1b]8;;https://x.test\x1b\\") != null);
+    try std.testing.expect(std.mem.find(u8, result.bytes, "\x1b]8;;bad") == null);
     try std.testing.expect(std.mem.findScalar(u8, result.bytes, 0x07) == null);
 }
 
@@ -1267,6 +1358,43 @@ test "Markdown fences render, nest code and close" {
     try std.testing.expectEqual(@as(usize, 2), (try md.push(40, "still inside", false)).?.x);
     _ = try md.push(40, "```", false);
     try std.testing.expect(md.fence == null);
+}
+
+test "fence labels become icons where the terminal draws pictures" {
+    const t = std.testing;
+    const placeholder = "\u{10eeee}";
+    for ([_]bool{ true, false }) |graphics| {
+        var pictures = picture.Pictures.init(t.allocator, graphics);
+        defer pictures.deinit();
+        var md = Markdown.init(t.allocator);
+        defer md.deinit();
+        md.pictures = &pictures;
+        var surface = canvas.Canvas.init(t.allocator);
+        defer surface.deinit();
+        for ([_]struct { []const u8, usize, bool }{
+            .{ "```python\nx = 1\n```", 2, false },
+            .{ "```go:main.go\nx\n```", 2, true },
+            .{ "```md\n```java\nint x;\n```\n```", 3, false },
+        }) |case| {
+            const used = try md.draw(try surface.begin(.{ .cols = 40, .rows = 8 }), case[0]);
+            try t.expectEqual(case[1], used);
+            var out: std.Io.Writer.Allocating = .init(t.allocator);
+            defer out.deinit();
+            try surface.write(&out.writer);
+            try t.expectEqual(graphics, std.mem.find(u8, out.written(), placeholder) != null);
+            for ([_][]const u8{ "python", "java", "main.go" }) |name| if (std.mem.find(u8, case[0], name) != null)
+                try t.expectEqual(!graphics or case[2], std.mem.find(u8, out.written(), name) != null);
+        }
+        // Narrow panes and unfinished lines keep the name.
+        md.reset();
+        try t.expect((try md.push(5, "```java", false)).?.icon == null);
+        md.reset();
+        try t.expect((try md.push(40, "```java", true)).?.icon == null);
+        const block = (try md.push(40, "```java", false)).?;
+        try t.expectEqual(graphics, block.icon != null);
+        // The transcript measures a kept block again when it redraws.
+        try t.expectEqual(@as(usize, 1), widgets.measureSpans(38, block.spans, .{ .wrap = block.wrap }));
+    }
 }
 
 test "streaming previews don't advance Markdown state" {

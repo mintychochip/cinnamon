@@ -12,7 +12,7 @@
 // the block that directly holds it, never to its ancestors too, or a
 // paragraph would outvote the button beside it several times over.
 
-const mcodeTree = (() => {
+const penguTree = (() => {
   // Guesses the fixtures and the A/B runs get to tune. A page that fits
   // in SMALL comes back whole: narrowing it would save nothing worth a
   // turn. BUDGET caps a goal read or a skeleton, PINNED keeps a huge
@@ -103,12 +103,21 @@ const mcodeTree = (() => {
   }
 
   function search(nodes, query, limit = 8) {
+    return prepare(nodes)(query, limit);
+  }
+
+  // Callers holding an immutable snapshot can reuse its weighted vectors.
+  function prepare(nodes) {
     const tree = index(nodes);
     const docs = nodes.map(node => document(tree, node));
     const seen = new Map();
     for (const doc of docs) for (const word of doc.keys()) seen.set(word, (seen.get(word) ?? 0) + 1);
     const idf = word => 1 + Math.log((1 + nodes.length) / (1 + (seen.get(word) ?? 0)));
 
+    return (query, limit = 8) => rank(nodes, docs, idf, query, limit);
+  }
+
+  function rank(nodes, docs, idf, query, limit) {
     const wanted = new Map(), asked = new Set();
     for (const word of tokens(query)) {
       if (STOP.has(word)) continue;
@@ -331,7 +340,7 @@ const mcodeTree = (() => {
     return join(parts);
   }
 
-  return { SMALL, BUDGET, tokens, index, search, read, shortlists, skeleton: page => skeleton(index(page.nodes)), diff };
+  return { SMALL, BUDGET, tokens, index, prepare, search, read, shortlists, skeleton: page => skeleton(index(page.nodes)), diff };
 })();
 
-if (typeof module !== 'undefined') module.exports = mcodeTree;
+if (typeof module !== 'undefined') module.exports = penguTree;

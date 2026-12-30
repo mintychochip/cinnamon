@@ -1,11 +1,11 @@
 // Runs inside a driven page, in an isolated world the page can't touch.
 // `prefix` marks an embedded frame's controls: "2." makes [2.5 button].
-function mcodePage(prefix, op, target, value) {
+function penguPage(prefix, op, target, value) {
   const INTERACTIVE = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=combobox],[contenteditable=""],[contenteditable=true]';
   const BLOCK = /^(address|article|aside|blockquote|dd|div|dl|dt|fieldset|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tr|ul)$/;
-  const refs = globalThis.mcodeRefs ??= [];
-  const nodeRefs = globalThis.mcodeNodeRefs ??= [];
-  const prints = globalThis.mcodePrints ??= [];
+  const refs = globalThis.penguRefs ??= [];
+  const nodeRefs = globalThis.penguNodeRefs ??= [];
+  const prints = globalThis.penguPrints ??= [];
   const clean = s => (s ?? '').replace(/\s+/g, ' ').trim();
   const visible = el => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
 

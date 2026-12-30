@@ -1,7 +1,7 @@
 //! Unified web search tool (`m.web_search`), modeled after omp's web search
 //! provider chain.
 //!
-//! Resolves the first available provider across configured API keys, mcode's
+//! Resolves the first available provider across configured API keys, pengu's
 //! stored credentials (reusing `auth.Auth` so OAuth refresh stays locked and
 //! shared), and a credential-free DuckDuckGo HTML fallback. Parses Google-style
 //! query directives (`site:`, `-site:`, `inurl:`, `intitle:`, `filetype:`,
@@ -95,7 +95,7 @@ pub const Options = struct {
     query: []const u8,
     provider: ?ProviderId = null,
     /// True when `--provider` (including `--provider auto`) was passed explicitly,
-    /// so `MCODE_WEB_SEARCH_PROVIDER` doesn't override `--provider auto`.
+    /// so `PENGU_WEB_SEARCH_PROVIDER` doesn't override `--provider auto`.
     provider_set: bool = false,
     limit: usize = default_limit,
     recency: ?Recency = null,
@@ -264,11 +264,11 @@ pub fn resolveCliOptions(arena: Allocator, env: *const std.process.Environ.Map, 
         .err => |msg| return .{ .err = msg },
     };
     if (!opts.provider_set) {
-        if (env.get("MCODE_WEB_SEARCH_PROVIDER")) |p| {
+        if (env.get("PENGU_WEB_SEARCH_PROVIDER")) |p| {
             const trimmed = std.mem.trim(u8, p, " \t\r\n");
             if (trimmed.len > 0 and !std.mem.eql(u8, trimmed, "auto")) {
                 opts.provider = ProviderId.parse(trimmed) orelse
-                    return .{ .err = try std.fmt.allocPrint(arena, "error: unknown MCODE_WEB_SEARCH_PROVIDER \"{s}\"", .{trimmed}) };
+                    return .{ .err = try std.fmt.allocPrint(arena, "error: unknown PENGU_WEB_SEARCH_PROVIDER \"{s}\"", .{trimmed}) };
             }
         }
     }
@@ -409,9 +409,9 @@ fn isAvailable(e: *const Env, id: ProviderId, explicit: bool) bool {
 fn missingCredMessage(id: ProviderId) []const u8 {
     return switch (id) {
         .perplexity => "Set PERPLEXITY_API_KEY.",
-        .anthropic => "Sign in with `mcode login claude`, or set ANTHROPIC_SEARCH_API_KEY / ANTHROPIC_API_KEY.",
-        .codex => "Sign in with `mcode login chatgpt`.",
-        .xai => "Set XAI_API_KEY or run `mcode login xai`.",
+        .anthropic => "Sign in with `pengu login claude`, or set ANTHROPIC_SEARCH_API_KEY / ANTHROPIC_API_KEY.",
+        .codex => "Sign in with `pengu login chatgpt`.",
+        .xai => "Set XAI_API_KEY or run `pengu login xai`.",
         .exa => "Set EXA_API_KEY.",
         .tavily => "Set TAVILY_API_KEY.",
         .brave => "Set BRAVE_API_KEY.",
@@ -1156,7 +1156,7 @@ fn searchPerplexity(ctx: *Context, opts: Options, parsed: *const ParsedQuery) Se
     const bearer = try std.fmt.allocPrint(ctx.e.arena, "Bearer {s}", .{key});
     const resp = try httpRequest(ctx, .perplexity, .POST, ctx.e.endpoints.perplexity, &.{
         .{ .name = "Authorization", .value = bearer },
-    }, body, "application/json", "application/json", "mcode");
+    }, body, "application/json", "application/json", "pengu");
     if (resp.status != 200) return ctx.httpStatusError(.perplexity, resp.status, resp.body);
     return parsePerplexityResponse(ctx, try parseJson(ctx, .perplexity, resp.body), opts.limit);
 }
@@ -1296,7 +1296,7 @@ fn searchAnthropic(ctx: *Context, opts: Options, parsed: *const ParsedQuery) Sea
     }
 
     const body = try buildAnthropicBody(ctx.e.arena, model, oauth, parsed);
-    const resp = try httpRequest(ctx, .anthropic, .POST, url, headers.items, body, "application/json", "application/json", "mcode");
+    const resp = try httpRequest(ctx, .anthropic, .POST, url, headers.items, body, "application/json", "application/json", "pengu");
     if (resp.status != 200) return ctx.httpStatusError(.anthropic, resp.status, resp.body);
     return parseAnthropicResponse(ctx, try parseJson(ctx, .anthropic, resp.body), opts.limit);
 }
@@ -1381,7 +1381,7 @@ fn buildCodexBody(arena: Allocator, model: []const u8, query_text: []const u8) e
 
 fn searchCodex(ctx: *Context, opts: Options) SearchError!Response {
     const def = auth.find("chatgpt") orelse return ctx.fail(null, "ChatGPT provider not in catalog.", .{});
-    const model = envNonEmpty(ctx.e.env, "MCODE_CODEX_SEARCH_MODEL") orelse def.default_model orelse "gpt-5.6-sol";
+    const model = envNonEmpty(ctx.e.env, "PENGU_CODEX_SEARCH_MODEL") orelse def.default_model orelse "gpt-5.6-sol";
     const cfg = ctx.e.auth.resolveDefinition(def, model, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return ctx.fail(null, "{s}", .{ctx.e.auth.message}),
@@ -1391,7 +1391,7 @@ fn searchCodex(ctx: *Context, opts: Options) SearchError!Response {
     else
         ctx.e.endpoints.codex;
     const body = try buildCodexBody(ctx.e.arena, cfg.model, opts.query);
-    const resp = try httpRequest(ctx, .codex, .POST, url, cfg.headers, body, "application/json", "text/event-stream", "mcode");
+    const resp = try httpRequest(ctx, .codex, .POST, url, cfg.headers, body, "application/json", "text/event-stream", "pengu");
     if (resp.status != 200) return ctx.httpStatusError(.codex, resp.status, resp.body);
     return parseCodexSse(ctx, resp.body, cfg.model, opts.limit);
 }
@@ -1531,7 +1531,7 @@ fn xaiResponsesUrl(arena: Allocator, endpoint_override: []const u8, base_url: []
 
 fn searchXai(ctx: *Context, opts: Options, parsed: *const ParsedQuery) SearchError!Response {
     const def = auth.find("xai") orelse return ctx.fail(null, "xAI provider not in catalog.", .{});
-    const model = envNonEmpty(ctx.e.env, "MCODE_XAI_SEARCH_MODEL") orelse "grok-4.5";
+    const model = envNonEmpty(ctx.e.env, "PENGU_XAI_SEARCH_MODEL") orelse "grok-4.5";
     const cfg = ctx.e.auth.resolveDefinition(def, model, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return ctx.fail(null, "{s}", .{ctx.e.auth.message}),
@@ -1540,7 +1540,7 @@ fn searchXai(ctx: *Context, opts: Options, parsed: *const ParsedQuery) SearchErr
     // `/chat/completions`; web search uses the Responses API endpoint instead.
     const url = try xaiResponsesUrl(ctx.e.arena, ctx.e.endpoints.xai, cfg.base_url);
     const body = try buildXaiBody(ctx.e.arena, cfg.model, parsed);
-    const resp = try httpRequest(ctx, .xai, .POST, url, cfg.headers, body, "application/json", "application/json", "mcode");
+    const resp = try httpRequest(ctx, .xai, .POST, url, cfg.headers, body, "application/json", "application/json", "pengu");
     if (resp.status != 200) return ctx.httpStatusError(.xai, resp.status, resp.body);
     return parseXaiResponse(ctx, try parseJson(ctx, .xai, resp.body), opts.limit);
 }
@@ -1631,7 +1631,7 @@ fn searchExaApi(ctx: *Context, key: []const u8, opts: Options, parsed: *const Pa
     const body = try buildExaApiBody(ctx.e.arena, opts, parsed);
     const resp = try httpRequest(ctx, .exa, .POST, ctx.e.endpoints.exa, &.{
         .{ .name = "x-api-key", .value = key },
-    }, body, "application/json", "application/json", "mcode");
+    }, body, "application/json", "application/json", "pengu");
     if (resp.status != 200) return ctx.httpStatusError(.exa, resp.status, resp.body);
     return parseExaJson(ctx, try parseJson(ctx, .exa, resp.body), opts.limit);
 }
@@ -1639,7 +1639,7 @@ fn searchExaApi(ctx: *Context, key: []const u8, opts: Options, parsed: *const Pa
 fn buildExaMcpBody(arena: Allocator, opts: Options) error{WriteFailed}![]const u8 {
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":\"mcode-1\",\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":");
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":\"pengu-1\",\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":");
     try json.string(w, opts.query);
     try w.print(",\"numResults\":{d}", .{opts.limit});
     try w.writeAll("}}}");
@@ -1649,8 +1649,8 @@ fn buildExaMcpBody(arena: Allocator, opts: Options) error{WriteFailed}![]const u
 fn searchExaMcp(ctx: *Context, opts: Options) SearchError!Response {
     const body = try buildExaMcpBody(ctx.e.arena, opts);
     const resp = try httpRequest(ctx, .exa, .POST, ctx.e.endpoints.exa_mcp, &.{
-        .{ .name = "x-exa-source", .value = "mcode" },
-    }, body, "application/json", "application/json, text/event-stream", "mcode");
+        .{ .name = "x-exa-source", .value = "pengu" },
+    }, body, "application/json", "application/json, text/event-stream", "pengu");
     if (resp.status != 200) {
         if (resp.status == 429) {
             return ctx.fail(429, "Exa MCP rate limit reached (429); set EXA_API_KEY for higher limits.", .{});
@@ -1831,7 +1831,7 @@ fn searchTavily(ctx: *Context, opts: Options, parsed: *const ParsedQuery) Search
     const bearer = try std.fmt.allocPrint(ctx.e.arena, "Bearer {s}", .{key});
     const resp = try httpRequest(ctx, .tavily, .POST, ctx.e.endpoints.tavily, &.{
         .{ .name = "Authorization", .value = bearer },
-    }, body, "application/json", "application/json", "mcode");
+    }, body, "application/json", "application/json", "pengu");
     if (resp.status != 200) return ctx.httpStatusError(.tavily, resp.status, resp.body);
     return parseTavilyResponse(ctx, try parseJson(ctx, .tavily, resp.body), opts.limit);
 }
@@ -1878,7 +1878,7 @@ fn searchBrave(ctx: *Context, opts: Options, parsed: *const ParsedQuery) SearchE
     const url = try std.fmt.allocPrint(ctx.e.arena, "{s}?{s}", .{ ctx.e.endpoints.brave, try auth.query(ctx.e.arena, params.items) });
     const resp = try httpRequest(ctx, .brave, .GET, url, &.{
         .{ .name = "X-Subscription-Token", .value = key },
-    }, null, null, "application/json", "mcode");
+    }, null, null, "application/json", "pengu");
     if (resp.status != 200) return ctx.httpStatusError(.brave, resp.status, resp.body);
     return parseBraveResponse(ctx, try parseJson(ctx, .brave, resp.body), opts.limit);
 }
@@ -1919,7 +1919,7 @@ fn searchSearxng(ctx: *Context, opts: Options, parsed: *const ParsedQuery) Searc
     if (envNonEmpty(ctx.e.env, "SEARXNG_TOKEN")) |tok| {
         try headers.append(ctx.e.arena, .{ .name = "Authorization", .value = try std.fmt.allocPrint(ctx.e.arena, "Bearer {s}", .{tok}) });
     }
-    const resp = try httpRequest(ctx, .searxng, .GET, url, headers.items, null, null, "application/json", "mcode");
+    const resp = try httpRequest(ctx, .searxng, .GET, url, headers.items, null, null, "application/json", "pengu");
     if (resp.status != 200) return ctx.httpStatusError(.searxng, resp.status, resp.body);
     return parseSearxngResponse(ctx, try parseJson(ctx, .searxng, resp.body), opts.limit);
 }
@@ -2335,7 +2335,7 @@ test "response parsers cover anthropic, codex SSE, xai, exa MCP, perplexity, bra
         .io = testing.io,
         .env = &env_map,
         .client = .{ .allocator = a, .io = testing.io },
-        .store = .{ .path = "/tmp/mcode-test/auth.json" },
+        .store = .{ .path = "/tmp/pengu-test/auth.json" },
     };
     defer au.deinit();
     const e: Env = .{ .gpa = a, .arena = a, .io = testing.io, .env = &env_map, .auth = &au };
@@ -2444,7 +2444,7 @@ test "auto chain falls back past failing provider to next available one" {
         .io = testing.io,
         .env = &env_map,
         .client = .{ .allocator = a, .io = testing.io },
-        .store = .{ .path = "/tmp/mcode-test/auth.json" },
+        .store = .{ .path = "/tmp/pengu-test/auth.json" },
     };
     defer au.deinit();
     const e: Env = .{
@@ -2520,7 +2520,7 @@ test "parseAnthropicResponse preserves whitespace across split citation text blo
         .io = testing.io,
         .env = &env_map,
         .client = .{ .allocator = a, .io = testing.io },
-        .store = .{ .path = "/tmp/mcode-test/auth.json" },
+        .store = .{ .path = "/tmp/pengu-test/auth.json" },
     };
     defer au.deinit();
     const e: Env = .{ .gpa = a, .arena = a, .io = testing.io, .env = &env_map, .auth = &au };
@@ -2557,7 +2557,7 @@ test "formatForLlm renders relaxed notes and explicit unavailable provider error
         .io = testing.io,
         .env = &env_map,
         .client = .{ .allocator = a, .io = testing.io },
-        .store = .{ .path = "/tmp/mcode-test/auth.json" },
+        .store = .{ .path = "/tmp/pengu-test/auth.json" },
     };
     defer au.deinit();
     const e: Env = .{ .gpa = a, .arena = a, .io = testing.io, .env = &env_map, .auth = &au };
@@ -2565,10 +2565,10 @@ test "formatForLlm renders relaxed notes and explicit unavailable provider error
     try testing.expect(!unavailable.ok);
     try testing.expect(std.mem.find(u8, unavailable.text, "TAVILY_API_KEY") != null);
 
-    try env_map.put("MCODE_WEB_SEARCH_PROVIDER", "bogus");
+    try env_map.put("PENGU_WEB_SEARCH_PROVIDER", "bogus");
     const bad_env = try runCli(a, a, testing.io, &env_map, &.{"zig"});
     try testing.expect(!bad_env.ok);
-    try testing.expect(std.mem.find(u8, bad_env.text, "MCODE_WEB_SEARCH_PROVIDER") != null);
+    try testing.expect(std.mem.find(u8, bad_env.text, "PENGU_WEB_SEARCH_PROVIDER") != null);
 }
 
 fn readHttpRequest(arena: Allocator, fd: std.posix.fd_t) ![]const u8 {
@@ -2726,7 +2726,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
         .io = testing.io,
         .env = &env_map,
         .client = .{ .allocator = a, .io = testing.io },
-        .store = .{ .path = "/tmp/mcode-test/auth.json" },
+        .store = .{ .path = "/tmp/pengu-test/auth.json" },
     };
     defer au.deinit();
     // Use stored base_urls for codex and xai with default Endpoints so the test
@@ -2807,7 +2807,7 @@ test "hung provider times out and auto chain falls back to next provider" {
         .io = testing.io,
         .env = &env_map,
         .client = .{ .allocator = a, .io = testing.io },
-        .store = .{ .path = "/tmp/mcode-test/auth.json" },
+        .store = .{ .path = "/tmp/pengu-test/auth.json" },
     };
     defer au.deinit();
     const e: Env = .{
@@ -2833,7 +2833,7 @@ test "hung provider times out and auto chain falls back to next provider" {
     try testing.expect(elapsed < 1200);
 }
 
-test "explicit --provider auto overrides MCODE_WEB_SEARCH_PROVIDER" {
+test "explicit --provider auto overrides PENGU_WEB_SEARCH_PROVIDER" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2856,11 +2856,11 @@ test "explicit --provider auto overrides MCODE_WEB_SEARCH_PROVIDER" {
     try testing.expect(!parsed_default.provider_set);
 
     var env_map = std.process.Environ.Map.init(a);
-    try env_map.put("MCODE_WEB_SEARCH_PROVIDER", "bogus");
+    try env_map.put("PENGU_WEB_SEARCH_PROVIDER", "bogus");
     // Without --provider, invalid env var is rejected.
     const from_env = try resolveCliOptions(a, &env_map, &.{"zig"});
     try testing.expect(from_env == .err);
-    try testing.expect(std.mem.find(u8, from_env.err, "MCODE_WEB_SEARCH_PROVIDER") != null);
+    try testing.expect(std.mem.find(u8, from_env.err, "PENGU_WEB_SEARCH_PROVIDER") != null);
 
     // With --provider auto, env var must not override or fail validation.
     const explicit_auto = (try resolveCliOptions(a, &env_map, &.{ "--provider", "auto", "zig" })).ok;
@@ -2868,7 +2868,7 @@ test "explicit --provider auto overrides MCODE_WEB_SEARCH_PROVIDER" {
     try testing.expect(explicit_auto.provider_set);
 
     // With valid env provider, --provider auto still wins (stays null = auto).
-    try env_map.put("MCODE_WEB_SEARCH_PROVIDER", "tavily");
+    try env_map.put("PENGU_WEB_SEARCH_PROVIDER", "tavily");
     const env_tavily = (try resolveCliOptions(a, &env_map, &.{"zig"})).ok;
     try testing.expectEqual(ProviderId.tavily, env_tavily.provider.?);
     const auto_beats_env = (try resolveCliOptions(a, &env_map, &.{ "--provider", "auto", "zig" })).ok;

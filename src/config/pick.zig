@@ -12,6 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const antigravity = @import("../provider/antigravity.zig");
 const auth = @import("../provider/auth.zig");
 const config_file = @import("config.zig");
 const settings = @import("settings.zig");
@@ -41,7 +42,8 @@ const Word = struct { word: []const u8, strong: bool };
 /// strong at 1, and `by` repeats it when that settled the matter. Otherwise
 /// `words` are the ones that did.
 const Judged = struct { kind: Kind = .strong, by: []const u8 = "", asked: []const u8 = "", score: ?f64 = null, words: []const Word = &.{} };
-const Limit = struct { provider: []const u8, used: u8 };
+/// `others` marks the limit Antigravity's non-Gemini models share.
+const Limit = struct { provider: []const u8, used: u8, others: bool = false };
 const Limits = struct { at: i64 = 0, limits: []const Limit = &.{} };
 
 const Picker = struct {
@@ -52,7 +54,7 @@ const Picker = struct {
     saved: *settings.Settings,
     store: *auth.Store,
     parent: auth.Auth.Choice,
-    /// Where `--mcode-catalog` writes each provider's models as soon as
+    /// Where `--pengu-catalog` writes each provider's models as soon as
     /// that provider answers, and whose command is which.
     stream: ?*Io.Writer = null,
     stream_ids: []const []const u8 = &.{},
@@ -61,7 +63,7 @@ const Picker = struct {
         return Io.Clock.real.now(p.io).toMilliseconds();
     }
 
-    /// Runs mcode commands side by side; one that fails or is still going
+    /// Runs pengu commands side by side; one that fails or is still going
     /// at the deadline gives null.
     fn commands(p: *Picker, list: []const []const []const u8, input: ?[]const u8, seconds: i64) ![]const ?[]const u8 {
         const results = try p.arena.alloc(?[]const u8, list.len);
@@ -117,9 +119,9 @@ const Picker = struct {
     fn candidates(p: *Picker, ids: []const []const u8) ![]const Pick {
         const list = try p.arena.alloc([]const []const u8, ids.len);
         for (ids, list) |id, *args| args.* = if (std.mem.eql(u8, id, "custom"))
-            try p.arena.dupe([]const u8, &.{ "models", "--mcode-levels", "--base-url", p.parent.base_url orelse "" })
+            try p.arena.dupe([]const u8, &.{ "models", "--pengu-levels", "--base-url", p.parent.base_url orelse "" })
         else
-            try p.arena.dupe([]const u8, &.{ "models", "--mcode-levels", id });
+            try p.arena.dupe([]const u8, &.{ "models", "--pengu-levels", id });
         var out: std.ArrayList(Pick) = .empty;
         p.stream_ids = ids;
         for (ids, try p.commands(list, null, 10)) |id, result| {
@@ -154,7 +156,7 @@ const Picker = struct {
     fn kind(p: *Picker, role: settings.Role) !Judged {
         const text = role.description orelse role.prompt orelse role.name;
         var judged: Judged = .{};
-        if ((try p.commands(&.{&.{"--mcode-kind"}}, text, 5))[0]) |answer| {
+        if ((try p.commands(&.{&.{"--pengu-kind"}}, text, 5))[0]) |answer| {
             var words = std.mem.tokenizeAny(u8, answer, " \n");
             const said = std.meta.stringToEnum(Kind, words.next() orelse "");
             judged.asked = words.next() orelse "";
@@ -245,15 +247,18 @@ const Picker = struct {
         if (p.fresh(kept.at, limits_ms)) return kept.limits;
         var ids: std.ArrayList([]const u8) = .empty;
         var list: std.ArrayList([]const []const u8) = .empty;
-        for ([_][]const u8{ "claude", "chatgpt" }) |id| if (p.store.get(id) != null) {
+        for ([_][]const u8{ "claude", "chatgpt", antigravity.id }) |id| if (p.store.get(id) != null) {
             try ids.append(p.arena, id);
-            try list.append(p.arena, try p.arena.dupe([]const u8, &.{ "--mcode-limits", id }));
+            try list.append(p.arena, try p.arena.dupe([]const u8, &.{ "--pengu-limits", id }));
         };
         if (ids.items.len == 0) return &.{};
         var out: std.ArrayList(Limit) = .empty;
         for (ids.items, try p.commands(list.items, null, 5)) |id, result| {
-            const text = std.mem.trim(u8, result orelse continue, " \n");
-            try out.append(p.arena, .{ .provider = id, .used = std.fmt.parseInt(u8, text, 10) catch continue });
+            // One line, or a second for the models with their own limit.
+            var lines = std.mem.tokenizeScalar(u8, result orelse continue, '\n');
+            var others = false;
+            while (lines.next()) |line| : (others = true)
+                try out.append(p.arena, .{ .provider = id, .others = others, .used = std.fmt.parseInt(u8, std.mem.trim(u8, line, " "), 10) catch continue });
         }
         p.keep(path, Limits{ .at = p.now(), .limits = out.items });
         return out.items;
@@ -280,7 +285,7 @@ pub fn run(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, role: setti
     return .{ .role = result, .note = note };
 }
 
-/// `--mcode-catalog`: every signed-in provider's models for the settings
+/// `--pengu-catalog`: every signed-in provider's models for the settings
 /// panel, one `provider<TAB>model<TAB>levels` a line, levels being what the catalog published. Providers that listed none are
 /// named on stderr.
 pub fn printCatalog(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, out: *Io.Writer, err: *Io.Writer) !u8 {
@@ -306,7 +311,8 @@ pub fn printCatalog(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, ou
 }
 
 fn usedOf(pick: Pick, limits: []const Limit) u8 {
-    for (limits) |limit| if (std.mem.eql(u8, limit.provider, pick.provider)) return limit.used;
+    const others = std.mem.eql(u8, pick.provider, antigravity.id) and antigravity.spendsOthers(pick.model);
+    for (limits) |limit| if (limit.others == others and std.mem.eql(u8, limit.provider, pick.provider)) return limit.used;
     return 0;
 }
 
@@ -493,9 +499,15 @@ fn rank(arena: Allocator, kind: Kind, all: []const Pick, parent: auth.Auth.Choic
     return picks;
 }
 
-/// `--mcode-limits ID`: the fullest window of a subscription, in percent.
+/// `--pengu-limits ID`: the fullest window of a subscription, in percent.
 pub fn printLimit(a: *auth.Auth, id: []const u8, out: *Io.Writer) !u8 {
     const def = auth.find(id) orelse return 2;
+    if (def.kind == .antigravity) {
+        const all = antigravity.limits(a.arena, a.io, 5);
+        try out.print("{d}\n{d}\n", .{ antigravity.fullest(all, false) orelse return 1, antigravity.fullest(all, true) orelse 0 });
+        try out.flush();
+        return 0;
+    }
     const cfg = a.resolveDefinition(def, "placeholder", null) catch return 1;
     if (!cfg.oauth) return 1;
     const url = switch (def.kind) {
@@ -535,6 +547,11 @@ test "a nearly spent plan gives way" {
     try testing.expectEqual(0, available(picks, &.{.{ .provider = "claude", .used = 79 }}));
     try testing.expectEqual(1, available(picks, &.{.{ .provider = "claude", .used = 80 }}));
     try testing.expectEqual(1, available(picks[0..2], &.{ .{ .provider = "claude", .used = 99 }, .{ .provider = "groq", .used = 90 } }));
+
+    // A spent Claude limit on Antigravity leaves its Gemini models open.
+    const agy = &[_]Pick{ .{ .provider = "antigravity", .model = "claude-opus-5-5" }, .{ .provider = "antigravity", .model = "gemini-4-carbon" } };
+    try testing.expectEqual(1, available(agy, &.{ .{ .provider = "antigravity", .used = 5 }, .{ .provider = "antigravity", .others = true, .used = 99 } }));
+    try testing.expectEqual(0, available(agy, &.{ .{ .provider = "antigravity", .used = 99 }, .{ .provider = "antigravity", .others = true, .used = 5 } }));
 
     for ([_]struct { []const u8, ?u8 }{
         .{ "{\"five_hour\":{\"utilization\":12.5},\"seven_day\":{\"utilization\":83},\"seven_day_opus\":null}", 83 },

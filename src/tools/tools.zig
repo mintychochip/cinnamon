@@ -20,8 +20,8 @@ pub const natives = [_]struct {
     concepts: []const u8,
 }{
     .{
-        .usage = "m.read PATH [OFFSET [LIMIT]]",
-        .contract = "text from 1-based OFFSET; up to 2000 lines/50KB, continuation offset if more",
+        .usage = "m.read [--hash] PATH [OFFSET [LIMIT]]",
+        .contract = "text from 1-based OFFSET; up to 2000 lines/50KB; --hash adds LINE#hhhh anchors for m.patch",
         .example = "m.read README.md 1 20",
         .concepts = "inspect view show display open peek preview contents examine fetch load cat head tail lines page",
         .tool = .{ .name = "read", .description = "Read a text file. Returns at most 2000 lines or 50KB; continue with offset.", .parameters =
@@ -338,6 +338,7 @@ pub const Progress = struct {
 };
 
 pub const ShellUi = struct {
+    evidence: ?*@import("../core/evidence.zig") = null,
     progress: ?Progress = null,
     output: ?*@import("../ui/output.zig").Output = null,
     compact: bool = false,
@@ -347,15 +348,19 @@ pub const ShellUi = struct {
 /// take the whole tree at once. A subagent's script stays in that group for
 /// the same reason; its own timeout sweeps only its descendants.
 pub fn shell(arena: Allocator, io: Io, prelude: []const u8, command: []const u8, timeout: ?u31, own_group: bool, ui: ?ShellUi) !Result {
+    return shellWithWorker(arena, io, prelude, command, timeout, own_group, ui, null);
+}
+
+pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: []const u8, timeout: ?u31, own_group: bool, ui: ?ShellUi, worker: ?[]const u8) !Result {
     if (std.mem.findScalar(u8, command, 0) != null) return failure(arena, "Bash scripts cannot contain NUL bytes", .{});
     const hooks = ui orelse ShellUi{};
     // Fd 3 keeps the stderr pipe for progress before stderr joins the result.
     // On its own line so that a syntax error in the command is captured too.
     // A composer means a user is there, which is the whole licence `m.ask`
     // needs; headless and subagent scripts never get the flag.
-    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null) "__mcode_interactive=1\n" else "", prelude, command });
+    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null) "__pengu_interactive=1\n" else "", prelude, command });
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "bash", "-c", script },
+        .argv = if (worker) |exe| &.{ exe, "--pengu-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -386,7 +391,7 @@ pub fn shell(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
     var deadline = nowMs() + seconds * 1000;
     var tail: Tail = .{ .arena = arena };
     var compact_out: CompactOutput = .{ .arena = arena, .limit = max_bytes, .preserve_head = false };
-    var lines: Lines = .{ .arena = arena, .progress = hooks.progress };
+    var lines: Lines = .{ .arena = arena, .progress = hooks.progress, .evidence = hooks.evidence };
     var timed_out = false;
     var paused_at: ?i64 = null;
     while (true) {
@@ -454,6 +459,7 @@ pub fn shell(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
 /// ordinary output.
 const Lines = struct {
     arena: Allocator,
+    evidence: ?*@import("../core/evidence.zig") = null,
     progress: ?Progress,
     list: std.ArrayList(u8) = .empty,
     dropping: bool = false,
@@ -475,7 +481,8 @@ const Lines = struct {
                 break;
             };
             try l.append(rest[0..at]);
-            if (!l.dropping) if (l.progress) |p| try p.line(p.ctx, l.list.items);
+            if (!l.dropping) if (l.evidence) |e| e.observe(l.list.items);
+            if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "merged\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
             l.list.shrinkRetainingCapacity(0);
             l.dropping = false;
             rest = rest[at + 1 ..];

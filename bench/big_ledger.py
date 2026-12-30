@@ -1,8 +1,8 @@
 """A ~165 KB multi-module scale-up of `ledger-service` across 14 files (~4,100 lines).
 
-Because `cat ledger/*.py` exceeds mcode's 50 KB output cap by >3x, brute-force
+Because `cat ledger/*.py` exceeds pengu's 50 KB output cap by >3x, brute-force
 whole-repo reading truncates early files and forces extra turns — matching real
-medium/large codebases like mcode's own `self-50` benchmark.
+medium/large codebases like pengu's own `self-50` benchmark.
 """
 
 if __package__:

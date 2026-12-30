@@ -2,9 +2,9 @@
 //! - `m.read` selective modes: numbered lines (`LINE|` or `LINE#hhhh|`), `--outline`,
 //!   `--symbol NAME`, `--match PAT [-C N] [-i]`, and `--ranges A-B,C-D`
 //! - `m.grep`: bounded recursive repo search skipping noise/binary dirs, exiting 0
-//! - `m.patch`: endpoint-checked optimistic line-range editor (verifies required 16-bit
-//!   line/endpoint hashes and hunk non-overlap before atomic temp+rename replacement;
-//!   does not hash interior lines between unchanged range endpoints)
+//! - `m.patch`: optimistic line editor. The default requires an anchor for every
+//!   replaced/deleted line; the experimental harness can still check just endpoints.
+//!   Hunks must not overlap, and replacement is atomic per file.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -42,12 +42,16 @@ pub fn lineHash(line: []const u8) [4]u8 {
 }
 
 fn splitLines(arena: Allocator, text: []const u8) ![]const []const u8 {
+    return splitLinesMode(arena, text, true);
+}
+
+fn splitLinesMode(arena: Allocator, text: []const u8, trim_cr: bool) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     if (text.len == 0) return list.items;
     var pos: usize = 0;
     while (pos < text.len) {
         const nl = std.mem.findScalarPos(u8, text, pos, '\n') orelse text.len;
-        try list.append(arena, std.mem.trimEnd(u8, text[pos..nl], "\r"));
+        try list.append(arena, if (trim_cr) std.mem.trimEnd(u8, text[pos..nl], "\r") else text[pos..nl]);
         if (nl == text.len) break;
         pos = nl + 1;
     }
@@ -181,7 +185,11 @@ fn readLines(arena: Allocator, io: Io, pos: []const []const u8, raw: bool, with_
     if (shown_end < lines.len) {
         try out.print(arena, "[more follows ({d}/{d} lines); continue with offset={d}]\n", .{ shown_end, lines.len, shown_end + 1 });
     }
-    return .{ .ok = true, .text = out.items };
+    return .{
+        .ok = true,
+        .text = out.items,
+        .change = if (with_hash and shown_end >= offset) .{ .kind = .read, .path = path, .line = offset, .end = shown_end } else null,
+    };
 }
 
 fn readOutline(arena: Allocator, io: Io, paths: []const []const u8) !tools.Result {
@@ -608,30 +616,38 @@ const Hunk = struct {
     kind: HunkKind,
     start: Anchor,
     end: Anchor,
+    middle: []const Anchor = &.{},
     body: []const []const u8,
 };
 
 pub fn runPatch(arena: Allocator, io: Io, args: []const []const u8, content: []const u8) error{OutOfMemory}!tools.Result {
-    return tools.asResult(arena, runPatchImpl(arena, io, args, content));
+    return runPatchMode(arena, io, args, content, false);
 }
 
-fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []const u8) !tools.Result {
+pub fn runPatchMode(arena: Allocator, io: Io, args: []const []const u8, content: []const u8, check_every_line: bool) error{OutOfMemory}!tools.Result {
+    return tools.asResult(arena, runPatchImpl(arena, io, args, content, check_every_line));
+}
+
+fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []const u8, check_every_line: bool) !tools.Result {
     if (args.len != 1)
-        return tools.failure(arena, "usage: m.patch PATH <<'PATCH'\\n@ START#hhhh-END#hhhh\\nreplacement...\\nPATCH", .{});
+        return tools.failure(arena, "usage: m.patch PATH <<'PATCH'\\n@ LINE#hhhh[,LINE#hhhh...]\\nreplacement...\\nPATCH", .{});
     const path = args[0];
 
     const hunks = parsePatch(arena, content) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EmptyPatch => return tools.failure(arena, "m.patch received no @ hunks", .{}),
         error.MissingHash => return tools.failure(arena, "every line anchor >= 1 requires a #hhhh hash from m.read (e.g. @ 42#a3f1 or @ 42#a3f1-48#0e2b)", .{}),
-        error.BadHeader => return tools.failure(arena, "invalid @ hunk header; use @ START#hhhh-END#hhhh, @ LINE#hhhh, @ +LINE#hhhh, or @ -START#hhhh-END#hhhh", .{}),
+        error.BadHeader => return tools.failure(arena, "invalid @ hunk header; copy actual line numbers and hashes, e.g. @ 12#a3f1, @ 12#a3f1-16#0e2b, @ +12#a3f1, @ +0, or @ -12#a3f1 (no body)", .{}),
         error.DeleteHasBody => return tools.failure(arena, "delete hunk (@ -...) must not include replacement lines", .{}),
     };
 
-    const existing_stat = try Io.Dir.cwd().statFile(io, path, .{});
+    const existing_stat = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (existing_stat.kind != .file) return tools.failure(arena, "m.patch needs a regular file: {s}", .{path});
     const raw_file = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_file_bytes));
     const trailing_nl = raw_file.len == 0 or raw_file[raw_file.len - 1] == '\n';
-    const lines = try splitLines(arena, raw_file);
+    const lines = try splitLinesMode(arena, raw_file, false);
+    const first_lf = std.mem.findScalar(u8, raw_file, '\n') orelse 0;
+    const crlf = first_lf > 0 and raw_file[first_lf - 1] == '\r';
 
     // Validate all anchors before mutating anything.
     for (hunks) |h| {
@@ -640,8 +656,11 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
             return tools.failure(arena, "line {d} is out of range for {s} ({d} lines)", .{ h.start.line, path, lines.len });
         if (h.end.line < h.start.line or h.end.line > lines.len)
             return tools.failure(arena, "range {d}-{d} is out of range for {s} ({d} lines)", .{ h.start.line, h.end.line, path, lines.len });
+        if (check_every_line and h.end.line - h.start.line > h.middle.len + 1)
+            return tools.failure(arena, "every changed line needs its own LINE#hhhh anchor; list lines {d}-{d} separated by commas", .{ h.start.line, h.end.line });
         if (try checkAnchor(arena, path, lines, h.start)) |err_res| return err_res;
-        if (h.end.line != h.start.line) {
+        for (h.middle) |middle| if (try checkAnchor(arena, path, lines, middle)) |err_res| return err_res;
+        if (h.end.line != h.start.line or !std.meta.eql(h.end.hash, h.start.hash)) {
             if (try checkAnchor(arena, path, lines, h.end)) |err_res| return err_res;
         }
     }
@@ -669,7 +688,8 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
     }
 
     // Build updated file in one pass.
-    var out_lines: std.ArrayList([]const u8) = .empty;
+    const OutputLine = struct { text: []const u8, original: bool = true };
+    var out_lines: std.ArrayList(OutputLine) = .empty;
     var cursor: usize = 1; // 1-based next original line to copy
     var added: usize = 0;
     var removed: usize = 0;
@@ -677,41 +697,61 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
     for (sorted) |h| {
         if (h.kind == .insert_after) {
             while (cursor <= h.start.line) : (cursor += 1) {
-                try out_lines.append(arena, lines[cursor - 1]);
+                try out_lines.append(arena, .{ .text = lines[cursor - 1] });
             }
             for (h.body) |b| {
-                try out_lines.append(arena, b);
+                try out_lines.append(arena, .{ .text = b, .original = false });
                 added += 1;
             }
         } else {
             while (cursor < h.start.line) : (cursor += 1) {
-                try out_lines.append(arena, lines[cursor - 1]);
+                try out_lines.append(arena, .{ .text = lines[cursor - 1] });
             }
             removed += (h.end.line - h.start.line + 1);
             cursor = h.end.line + 1;
             if (h.kind == .replace) {
                 for (h.body) |b| {
-                    try out_lines.append(arena, b);
+                    try out_lines.append(arena, .{ .text = b, .original = false });
                     added += 1;
                 }
             }
         }
     }
     while (cursor <= lines.len) : (cursor += 1) {
-        try out_lines.append(arena, lines[cursor - 1]);
+        try out_lines.append(arena, .{ .text = lines[cursor - 1] });
     }
 
     var buf: std.ArrayList(u8) = .empty;
     for (out_lines.items, 0..) |l, idx| {
-        try buf.appendSlice(arena, l);
-        if (idx + 1 < out_lines.items.len or trailing_nl) try buf.append(arena, '\n');
+        const newline = idx + 1 < out_lines.items.len or trailing_nl;
+        // If a deletion leaves an earlier CRLF line at EOF in a file
+        // without a final newline, drop that line ending altogether.
+        const strip_cr = !newline and l.original and std.mem.endsWith(u8, l.text, "\r") and l.text.ptr != lines[lines.len - 1].ptr;
+        try buf.appendSlice(arena, if (strip_cr) l.text[0 .. l.text.len - 1] else l.text);
+        if (newline) {
+            const new_ending = !l.original or (!trailing_nl and l.text.ptr == lines[lines.len - 1].ptr);
+            if (new_ending and crlf) try buf.append(arena, '\r');
+            try buf.append(arena, '\n');
+        }
     }
-    var atomic = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = existing_stat.permissions });
+    if (std.mem.eql(u8, raw_file, buf.items)) return .{ .ok = true, .text = try std.fmt.allocPrint(arena, "no changes to {s}", .{path}) };
+    var atomic = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = .fromMode(0o600) });
     defer atomic.deinit(io);
     try atomic.file.writeStreamingAll(io, buf.items);
-    try atomic.replace(io);
-    return .{
+    try atomic.file.setPermissions(io, existing_stat.permissions);
+    const current_stat = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (current_stat.kind != .file or current_stat.inode != existing_stat.inode or
+        current_stat.ctime.nanoseconds != existing_stat.ctime.nanoseconds or
+        !std.mem.eql(u8, raw_file, try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_file_bytes))))
+        return tools.failure(arena, "{s} changed while preparing the patch; reread and retry", .{path});
+    // Report the smallest contiguous changed block in the transcript.
+    var first: usize = 0;
+    while (first < @min(raw_file.len, buf.items.len) and raw_file[first] == buf.items[first]) : (first += 1) {}
+    var suffix: usize = 0;
+    while (suffix < @min(raw_file.len, buf.items.len) - first and raw_file[raw_file.len - 1 - suffix] == buf.items[buf.items.len - 1 - suffix]) : (suffix += 1) {}
+    const result: tools.Result = .{
         .ok = true,
+        .change = @import("change.zig").ofEdit(path, raw_file, buf.items, first, raw_file.len - first - suffix, buf.items.len - first - suffix),
         .text = try std.fmt.allocPrint(arena, "patched {s} ({d} hunk{s}, +{d}/-{d} lines, now {d} lines)", .{
             path,
             sorted.len,
@@ -721,6 +761,8 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
             out_lines.items.len,
         }),
     };
+    try atomic.replace(io);
+    return result;
 }
 
 fn checkAnchor(arena: Allocator, path: []const u8, lines: []const []const u8, anchor: Anchor) !?tools.Result {
@@ -735,23 +777,23 @@ fn checkAnchor(arena: Allocator, path: []const u8, lines: []const []const u8, an
     });
     const lo = (anchor.line - 1) -| 2;
     const hi = @min(lines.len, anchor.line + 2);
-    for (lo..hi) |idx| try appendNumberedLine(&out, arena, idx + 1, lines[idx], true);
+    for (lo..hi) |idx| try appendNumberedLine(&out, arena, idx + 1, std.mem.trimEnd(u8, lines[idx], "\r"), true);
     return .{ .ok = false, .text = out.items };
 }
 
 fn parsePatch(arena: Allocator, content: []const u8) ![]Hunk {
     const lines = try splitLines(arena, content);
     var hunks: std.ArrayList(Hunk) = .empty;
-    var cur: ?struct { kind: HunkKind, start: Anchor, end: Anchor, body: std.ArrayList([]const u8) } = null;
+    var cur: ?struct { header: HunkHeader, body: std.ArrayList([]const u8) } = null;
 
     for (lines) |line| {
         if (std.mem.startsWith(u8, line, "@ ")) {
             if (cur) |*c| {
-                if (c.kind == .delete and c.body.items.len > 0) return error.DeleteHasBody;
-                try hunks.append(arena, .{ .kind = c.kind, .start = c.start, .end = c.end, .body = c.body.items });
+                if (c.header.kind == .delete and c.body.items.len > 0) return error.DeleteHasBody;
+                try hunks.append(arena, .{ .kind = c.header.kind, .start = c.header.start, .end = c.header.end, .middle = c.header.middle, .body = c.body.items });
             }
-            const header = try parseHunkHeader(std.mem.trim(u8, line[2..], " \t"));
-            cur = .{ .kind = header.kind, .start = header.start, .end = header.end, .body = .empty };
+            const header = try parseHunkHeader(arena, std.mem.trim(u8, line[2..], " \t"));
+            cur = .{ .header = header, .body = .empty };
         } else if (cur) |*c| {
             try c.body.append(arena, line);
         } else if (std.mem.trim(u8, line, " \t").len > 0) {
@@ -759,14 +801,16 @@ fn parsePatch(arena: Allocator, content: []const u8) ![]Hunk {
         }
     }
     if (cur) |*c| {
-        if (c.kind == .delete and c.body.items.len > 0) return error.DeleteHasBody;
-        try hunks.append(arena, .{ .kind = c.kind, .start = c.start, .end = c.end, .body = c.body.items });
+        if (c.header.kind == .delete and c.body.items.len > 0) return error.DeleteHasBody;
+        try hunks.append(arena, .{ .kind = c.header.kind, .start = c.header.start, .end = c.header.end, .middle = c.header.middle, .body = c.body.items });
     }
     if (hunks.items.len == 0) return error.EmptyPatch;
     return hunks.items;
 }
 
-fn parseHunkHeader(spec: []const u8) !struct { kind: HunkKind, start: Anchor, end: Anchor } {
+const HunkHeader = struct { kind: HunkKind, start: Anchor, end: Anchor, middle: []const Anchor = &.{} };
+
+fn parseHunkHeader(arena: Allocator, spec: []const u8) !HunkHeader {
     if (spec.len == 0) return error.BadHeader;
     var kind: HunkKind = .replace;
     var rest = spec;
@@ -779,6 +823,18 @@ fn parseHunkHeader(spec: []const u8) !struct { kind: HunkKind, start: Anchor, en
     if (rest[0] == '-') {
         kind = .delete;
         rest = rest[1..];
+    }
+    if (std.mem.findScalar(u8, rest, ',') != null) {
+        var anchors: std.ArrayList(Anchor) = .empty;
+        var items = std.mem.splitScalar(u8, rest, ',');
+        while (items.next()) |item| {
+            const anchor = try parseAnchor(item, false);
+            if (anchors.items.len > 0 and anchor.line - 1 != anchors.items[anchors.items.len - 1].line)
+                return error.BadHeader;
+            try anchors.append(arena, anchor);
+        }
+        const list = anchors.items;
+        return .{ .kind = kind, .start = list[0], .end = list[list.len - 1], .middle = list[1 .. list.len - 1] };
     }
     if (std.mem.findScalar(u8, rest, '-')) |dash| {
         const s = try parseAnchor(rest[0..dash], false);
@@ -1129,6 +1185,36 @@ test "m.patch validates hashes, rejects stale edits with fresh context, and appl
     try testing.expect(prepend.ok);
     const with_hdr = try Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(4096));
     try testing.expect(std.mem.startsWith(u8, with_hdr, "# header\na = 1\n"));
+}
+
+test "checked patches verify interior lines and preserve line endings" {
+    var t: Tmp = .init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const path = try t.path("code.txt");
+    const initial = "first\r\nsecond\r\nthird\nlast";
+    try t.dir.dir.writeFile(testing.io, .{ .sub_path = "code.txt", .data = initial });
+
+    const h1 = lineHash("first");
+    const h2 = lineHash("second");
+    const h3 = lineHash("third");
+    const range = try std.fmt.allocPrint(a, "@ 1#{s}-3#{s}\nreplacement\n", .{ &h1, &h3 });
+    const missing = try runPatchMode(a, testing.io, &.{path}, range, true);
+    try testing.expect(!missing.ok);
+    try testing.expect(std.mem.find(u8, missing.text, "every changed line") != null);
+
+    const patch = try std.fmt.allocPrint(a, "@ 1#{s},2#{s},3#{s}\nreplacement\n", .{ &h1, &h2, &h3 });
+    const changed = "first\r\nupdated\r\nthird\nlast";
+    try t.dir.dir.writeFile(testing.io, .{ .sub_path = "code.txt", .data = changed });
+    const stale = try runPatchMode(a, testing.io, &.{path}, patch, true);
+    try testing.expect(!stale.ok);
+    try testing.expect(std.mem.find(u8, stale.text, "anchor mismatch") != null);
+    try testing.expectEqualStrings(changed, try Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(4096)));
+
+    try t.dir.dir.writeFile(testing.io, .{ .sub_path = "code.txt", .data = initial });
+    const applied = try runPatchMode(a, testing.io, &.{path}, patch, true);
+    try testing.expect(applied.ok and applied.change != null);
+    try testing.expectEqualStrings("replacement\r\nlast", try Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(4096)));
 }
 
 test "m.grep skips noise dirs, bounds output, and exits ok on zero matches" {

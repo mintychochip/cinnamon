@@ -30,6 +30,7 @@ pub const Session = struct {
     input: ?terminal.Input = null,
     paste_on: bool = false,
     mouse_on: bool = false,
+    link_pointer: bool = false,
     mouse_lent: bool = false,
     /// When a lent mouse comes back by itself.
     mouse_due: i64 = 0,
@@ -74,6 +75,7 @@ pub const Session = struct {
     /// bracketed paste would wrap whatever is pasted next.
     pub fn restore(s: *const Session) void {
         if (frames.interrupted()) _ = std.os.linux.write(1, frames.end_mark, frames.end_mark.len);
+        if (s.link_pointer) _ = std.os.linux.write(1, text_pointer, text_pointer.len);
         if (s.mouse_on) _ = std.os.linux.write(1, mouse_off, mouse_off.len);
         if (s.focus_on) _ = std.os.linux.write(1, focus_off, focus_off.len);
         if (s.paste_on) _ = std.os.linux.write(1, paste_off, paste_off.len);
@@ -132,6 +134,16 @@ pub const Session = struct {
         s.focus_on = false;
     }
 
+    const text_pointer = "\x1b]22;text\x1b\\";
+
+    /// OSC 22 changes the mouse shape, not the text insertion cursor.
+    pub fn linkPointer(s: *Session, on: bool) !void {
+        if (on == s.link_pointer or !s.mouse_on) return;
+        try s.w.writeAll(if (on) "\x1b]22;pointer\x1b\\" else text_pointer);
+        try s.w.flush();
+        s.link_pointer = on;
+    }
+
     const mouse_off = "\x1b[?1006l\x1b[?1003l\x1b[?1002l";
 
     /// Does nothing while the mouse is lent out.
@@ -145,6 +157,7 @@ pub const Session = struct {
     /// Stop reporting until `start` or `beginOutput` next runs.
     pub fn pauseMouse(s: *Session) void {
         if (!s.mouse_on) return;
+        s.linkPointer(false) catch {};
         s.w.writeAll(mouse_off) catch {};
         s.w.flush() catch {};
         s.mouse_on = false;

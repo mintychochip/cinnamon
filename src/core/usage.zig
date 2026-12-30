@@ -1,4 +1,4 @@
-//! Provider-reported token counts and the `mcode usage` report.
+//! Provider-reported token counts and the `pengu usage` report.
 //!
 //! Input includes cache reads and writes, and output includes reasoning
 //! where the provider reports those subsets. A missing count stays null:
@@ -246,7 +246,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.W
         readDir(gpa, arena, io, dir, now, &report) catch |e| switch (e) {
             error.OutOfMemory => return e,
             else => {
-                try err.print("{s}mcode: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
+                try err.print("{s}pengu: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
                 try err.flush();
                 return 1;
             },
@@ -254,7 +254,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.W
     } else |e| switch (e) {
         error.FileNotFound => {},
         else => {
-            try err.print("{s}mcode: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
+            try err.print("{s}pengu: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
             try err.flush();
             return 1;
         },
@@ -346,17 +346,17 @@ fn writeText(arena: Allocator, w: *Io.Writer, path: []const u8, report: *const R
         try w.writeAll(
             \\No usage recorded yet.
             \\
-            \\mcode records provider-reported token counts after completed model
+            \\pengu records provider-reported token counts after completed model
             \\responses. Complete a model response first; earlier work isn't
             \\backfilled, and
-            \\MCODE_TRACE=0 or trace off in settings disables recording.
+            \\PENGU_TRACE=0 or trace off in settings disables recording.
             \\
         );
         try notes(arena, w, path, report, false);
         return;
     }
 
-    try w.writeAll("Token usage recorded by mcode\n\n");
+    try w.writeAll("Token usage recorded by pengu\n\n");
     try table(arena, w, "", &.{
         .{ .label = "last 24 hours", .all = &report.last_day },
         .{ .label = "last 7 days", .all = &report.last_week },
@@ -467,6 +467,36 @@ fn squares(weights: [8]u64, cells: usize) [8]usize {
     }
     out[largest] = out[largest] + cells - used;
     return out;
+}
+
+/// `/usage` for a session agy runs: its own count of the context, since
+/// what fills it isn't ours to see, and what's left of the plan.
+pub fn writeAgy(arena: Allocator, w: *Io.Writer, used: u64, window: ?u64, limits: []const @import("../provider/antigravity.zig").Limit) !void {
+    try w.writeAll(title_ink ++ "  Context window" ++ plain_ink);
+    if (used == 0)
+        try w.writeAll("  reported after the next reply\n")
+    else if (window) |whole|
+        try w.print("  {s} of {s} tokens · {s} used\n", .{ try compact(arena, used), try compact(arena, whole), try percent(arena, used, @max(1, whole)) })
+    else
+        try w.print("  {s} tokens used\n", .{try compact(arena, used)});
+    try w.writeAll(dim_ink ++ "  Antigravity manages it and doesn't say what fills it.\n\n" ++ plain_ink);
+    try w.writeAll(title_ink ++ "  Antigravity plan" ++ plain_ink);
+    if (limits.len == 0) return w.writeAll("  agy didn't report its limits\n\n");
+    try w.writeByte('\n');
+    var group: []const u8 = "";
+    for (limits) |limit| {
+        if (!std.mem.eql(u8, group, limit.group)) {
+            group = limit.group;
+            try w.print("  {s}\n", .{try clean(arena, group)});
+        }
+        try w.writeAll("    ");
+        try left(w, try clean(arena, limit.name), 18);
+        try right(w, try std.fmt.allocPrint(arena, "{d}%", .{100 - limit.used}), 5);
+        try w.writeAll(" left");
+        if (limit.refresh.len > 0) try w.print(dim_ink ++ " · refreshes in {s}" ++ plain_ink, .{try clean(arena, limit.refresh)});
+        try w.writeByte('\n');
+    }
+    try w.writeByte('\n');
 }
 
 /// The live conversation, for `/usage`: the context window as one grid of
@@ -722,7 +752,7 @@ fn notes(arena: Allocator, w: *Io.Writer, path: []const u8, report: *const Repor
         try w.print("Skipped {d} incomplete or malformed record(s).\n", .{report.skipped});
     if (report.unreadable > 0)
         try w.print("Couldn't read {d} usage file(s).\n", .{report.unreadable});
-    try w.print("Local history: {s}\nThis is mcode's recorded token use, not a provider's remaining quota.\n", .{try clean(arena, path)});
+    try w.print("Local history: {s}\nThis is pengu's recorded token use, not a provider's remaining quota.\n", .{try clean(arena, path)});
 }
 
 fn table(arena: Allocator, w: *Io.Writer, label_header: []const u8, rows: []const Row) !void {

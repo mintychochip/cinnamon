@@ -72,9 +72,11 @@ pub const Picture = struct {
     raster: Raster,
     id: u24,
     graphics: bool,
+    /// Already sampled for half-block output (two pixels per cell).
+    cell_pixels: bool = false,
     transmission: ?[]u8 = null,
 
-    fn deinit(p: *Picture) void {
+    pub fn deinit(p: *Picture) void {
         p.gpa.free(p.raster.rgba);
         if (p.transmission) |t| p.gpa.free(t);
     }
@@ -90,7 +92,7 @@ pub const Picture = struct {
         if (cols == 0 or max_rows == 0) return .{ .cols = 0, .rows = 0 };
         const w = p.raster.width;
         const h = p.raster.height;
-        var c = @min(cols, @min(diacritics.len, @max(16, (w + 7) / 8)));
+        var c = @min(cols, @min(diacritics.len, if (p.cell_pixels) w else @max(16, (w + 7) / 8)));
         var r = @max(1, (c * h + w) / (2 * w));
         if (r > max_rows) {
             r = @min(max_rows, diacritics.len);
@@ -219,15 +221,15 @@ pub const Picture = struct {
 /// this library lays out. The full table runs to 297 entries; a wider
 /// placement than this wouldn't fit a transcript worth reading.
 const diacritics = [_]u21{
-    0x305, 0x30d, 0x30e, 0x310, 0x312, 0x33d, 0x33e, 0x33f, 0x346, 0x34a, 0x34b, 0x34c, 0x350, 0x351, 0x352, 0x357,
-    0x35b, 0x363, 0x364, 0x365, 0x366, 0x367, 0x368, 0x369, 0x36a, 0x36b, 0x36c, 0x36d, 0x36e, 0x36f, 0x483, 0x484,
-    0x485, 0x486, 0x487, 0x592, 0x593, 0x594, 0x595, 0x597, 0x598, 0x599, 0x59c, 0x59d, 0x59e, 0x59f, 0x5a0, 0x5a1,
-    0x5a8, 0x5a9, 0x5ab, 0x5ac, 0x5af, 0x5c4, 0x610, 0x611, 0x612, 0x613, 0x614, 0x615, 0x616, 0x617, 0x657, 0x658,
-    0x659, 0x65a, 0x65b, 0x65d, 0x65e, 0x6d6, 0x6d7, 0x6d8, 0x6d9, 0x6da, 0x6db, 0x6dc, 0x6df, 0x6e0, 0x6e1, 0x6e2,
-    0x6e4, 0x6e7, 0x6e8, 0x6eb, 0x6ec, 0x730, 0x732, 0x733, 0x735, 0x736, 0x73a, 0x73d, 0x73f, 0x740, 0x741, 0x743,
-    0x745, 0x747, 0x749, 0x74a, 0x7eb, 0x7ec, 0x7ed, 0x7ee, 0x7ef, 0x7f0, 0x7f1, 0x7f3, 0x816, 0x817, 0x818, 0x819,
-    0x81b, 0x81c, 0x81d, 0x81e, 0x81f, 0x820, 0x821, 0x822, 0x823, 0x825, 0x826, 0x827, 0x829, 0x82a, 0x82b, 0x82c,
-    0x82d, 0x951, 0x953, 0x954, 0xf82, 0xf83, 0xf86, 0xf87, 0x135d, 0x135e, 0x135f, 0x17dd, 0x193a, 0x1a17, 0x1a75, 0x1a76,
+    0x305,  0x30d,  0x30e,  0x310,  0x312,  0x33d,  0x33e,  0x33f,  0x346,  0x34a,  0x34b,  0x34c,  0x350,  0x351,  0x352,  0x357,
+    0x35b,  0x363,  0x364,  0x365,  0x366,  0x367,  0x368,  0x369,  0x36a,  0x36b,  0x36c,  0x36d,  0x36e,  0x36f,  0x483,  0x484,
+    0x485,  0x486,  0x487,  0x592,  0x593,  0x594,  0x595,  0x597,  0x598,  0x599,  0x59c,  0x59d,  0x59e,  0x59f,  0x5a0,  0x5a1,
+    0x5a8,  0x5a9,  0x5ab,  0x5ac,  0x5af,  0x5c4,  0x610,  0x611,  0x612,  0x613,  0x614,  0x615,  0x616,  0x617,  0x657,  0x658,
+    0x659,  0x65a,  0x65b,  0x65d,  0x65e,  0x6d6,  0x6d7,  0x6d8,  0x6d9,  0x6da,  0x6db,  0x6dc,  0x6df,  0x6e0,  0x6e1,  0x6e2,
+    0x6e4,  0x6e7,  0x6e8,  0x6eb,  0x6ec,  0x730,  0x732,  0x733,  0x735,  0x736,  0x73a,  0x73d,  0x73f,  0x740,  0x741,  0x743,
+    0x745,  0x747,  0x749,  0x74a,  0x7eb,  0x7ec,  0x7ed,  0x7ee,  0x7ef,  0x7f0,  0x7f1,  0x7f3,  0x816,  0x817,  0x818,  0x819,
+    0x81b,  0x81c,  0x81d,  0x81e,  0x81f,  0x820,  0x821,  0x822,  0x823,  0x825,  0x826,  0x827,  0x829,  0x82a,  0x82b,  0x82c,
+    0x82d,  0x951,  0x953,  0x954,  0xf82,  0xf83,  0xf86,  0xf87,  0x135d, 0x135e, 0x135f, 0x17dd, 0x193a, 0x1a17, 0x1a75, 0x1a76,
     0x1a77, 0x1a78, 0x1a79, 0x1a7a, 0x1a7b, 0x1a7c, 0x1b6b, 0x1b6d, 0x1b6e, 0x1b6f, 0x1b70, 0x1b71, 0x1b72, 0x1b73, 0x1cd0, 0x1cd1,
     0x1cd2, 0x1cda, 0x1cdb, 0x1ce0, 0x1dc0, 0x1dc1, 0x1dc3, 0x1dc4, 0x1dc5, 0x1dc6, 0x1dc7, 0x1dc8, 0x1dc9, 0x1dcb, 0x1dcc, 0x1dd1,
 };
@@ -248,6 +250,7 @@ pub const Pictures = struct {
     graphics: bool,
     loader: ?Loader = null,
     items: std.ArrayList(Entry) = .empty,
+    icons: std.ArrayList(struct { source: []const u8, picture: *Picture }) = .empty,
 
     const Entry = struct { hash: u64, len: usize, picture: *Picture };
 
@@ -287,6 +290,11 @@ pub const Pictures = struct {
             s.gpa.destroy(entry.picture);
         }
         s.items.deinit(s.gpa);
+        for (s.icons.items) |entry| {
+            entry.picture.deinit();
+            s.gpa.destroy(entry.picture);
+        }
+        s.icons.deinit(s.gpa);
     }
 
     /// The picture at `path`, or null where there isn't a readable one.
@@ -350,6 +358,30 @@ pub const Pictures = struct {
             return null;
         };
         return try s.add(source, trimmed);
+    }
+
+    /// An embedded SVG as a square two-cell icon, or null without
+    /// graphics: one row of half-blocks is too coarse to recognize.
+    /// `source` must be static, since its address is the key.
+    pub fn icon(s: *Pictures, source: []const u8) Allocator.Error!?*Picture {
+        if (!s.graphics) return null;
+        for (s.icons.items) |entry| if (entry.source.ptr == source.ptr) return entry.picture;
+        const side = 64;
+        var renderer = Svg.init(s.gpa);
+        defer renderer.deinit();
+        _ = renderer.render(source, .{ .cols = side, .rows = side / 2 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const raster = (try renderer.toRaster(s.gpa)) orelse return null;
+        defer s.gpa.free(raster.rgba);
+        const square = try letterbox(s.gpa, .{ .width = raster.width, .height = raster.height, .rgba = raster.rgba }, side, side);
+        errdefer s.gpa.free(square.rgba);
+        const p = try s.gpa.create(Picture);
+        errdefer s.gpa.destroy(p);
+        p.* = .{ .gpa = s.gpa, .raster = square, .id = imageId(), .graphics = true };
+        try s.icons.append(s.gpa, .{ .source = source, .picture = p });
+        return p;
     }
 
     fn cached(s: *Pictures, bytes: []const u8) ?*Picture {
@@ -453,6 +485,27 @@ fn downscale(gpa: Allocator, raster: Raster, max_w: usize, max_h: usize) Allocat
         );
     };
     return .{ .width = w, .height = h, .rgba = rgba };
+}
+
+/// Fit an image into an exact transparent canvas, without stretching it.
+/// The source stays owned by the caller.
+pub fn letterbox(gpa: Allocator, raster: Raster, width: usize, height: usize) Allocator.Error!Raster {
+    const w = @max(1, @min(width, raster.width * height / raster.height));
+    const h = @max(1, @min(height, raster.height * width / raster.width));
+    const rgba = try gpa.alloc(u8, width * height * 4);
+    @memset(rgba, 0);
+    const x0 = (width - w) / 2;
+    const y0 = (height - h) / 2;
+    for (0..h) |y| for (0..w) |x| {
+        rgba[((y + y0) * width + x + x0) * 4 ..][0..4].* = average(
+            raster,
+            x * raster.width / w,
+            @max(x * raster.width / w + 1, (x + 1) * raster.width / w),
+            y * raster.height / h,
+            @max(y * raster.height / h + 1, (y + 1) * raster.height / h),
+        );
+    };
+    return .{ .width = width, .height = height, .rgba = rgba };
 }
 
 /// The picture without its fully transparent border, or null where
@@ -695,7 +748,7 @@ fn pngPixel(p: Png, line: []const u8, i: usize) Error![4]u8 {
             const at = @as(usize, samples[0]) * 3;
             if (at + 3 > p.palette.len) return error.InvalidImage;
             break :blk .{
-                p.palette[at], p.palette[at + 1], p.palette[at + 2],
+                p.palette[at],                                  p.palette[at + 1], p.palette[at + 2],
                 if (samples[0] < t.len) t[samples[0]] else 255,
             };
         },

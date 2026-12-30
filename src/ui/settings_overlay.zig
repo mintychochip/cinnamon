@@ -2,7 +2,7 @@
 //! two homes. `/model` opens straight on the picker for `default`, the
 //! saved selection pengu starts on, listing every signed-in provider
 //! together, and Tab reaches the roles behind it. `/settings` is the
-//! shorter list — logins, the decision model, themes, isolation, token
+//! shorter list — logins, the decision model, themes, isolation, compaction, token
 //! stats, notifications and Christmas mode —
 //! and typing there searches those settings rather than models, which
 //! is the whole reason the two split. `/login` opens the same panel at
@@ -33,8 +33,9 @@ const dim: tui.Style = .{ .dim = true };
 const bad: tui.Style = .{ .fg = .red };
 const good: tui.Style = .{ .fg = .green };
 
-const Mode = enum { browse, providers, key, login, models, roles, role, field, themes, isolation, stats, christmas };
+const Mode = enum { browse, providers, key, login, models, roles, role, field, themes, isolation, compaction, stats, christmas };
 const christmas_choices = std.enums.values(settings_mod.Christmas);
+const compaction_modes = std.enums.values(settings_mod.Compaction);
 const isolation_modes = std.enums.values(settings_mod.Isolation);
 const stats_rows = [_]struct { key: settings_mod.Key, label: []const u8 }{
     .{ .key = .stats, .label = "Token stats" },
@@ -67,6 +68,7 @@ const browse_rows = [_]BrowseRow{
     .{ .name = "Token stats", .search = "token stats usage in out tok/s rate footer" },
     .{ .name = "Notifications", .search = "notifications notify desktop alert bell away unfocused done" },
     .{ .name = "Christmas mode", .search = "christmas snow snowball festive seasonal december" },
+    .{ .name = "Compaction", .search = "context cleanup auto shake compact handoff off summary" },
 };
 const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Thinking", "Mode", "Remove" };
 /// Default isn't delegated work, so it has no description or instructions
@@ -179,6 +181,7 @@ pub const Overlay = struct {
     /// previews for real, so Esc has to know where to go back to.
     theme_index: usize = 0,
     theme_home: usize = 0,
+    compaction_index: usize = 0,
     isolation_index: usize = 0,
     christmas_index: usize = 0,
     christmas_changed: bool = false,
@@ -285,6 +288,7 @@ pub const Overlay = struct {
                 return o.beginRoles();
             }
             if ((eql(word, "theme") or eql(word, "themes")) and !extra) return o.beginThemes();
+            if (eql(word, "compaction") and !extra) return o.beginCompaction();
             if (eql(word, "isolation") and !extra) return o.beginIsolation();
             if (eql(word, "christmas") and !extra) return o.beginChristmas();
             const bare = (eql(word, "list") or eql(word, "help") or eql(word, "--help")) and !extra;
@@ -711,6 +715,7 @@ pub const Overlay = struct {
             .providers => &o.provider,
             .models => &o.model_index,
             .stats => &o.stats_index,
+            .compaction => &o.compaction_index,
             .isolation => &o.isolation_index,
             .christmas => &o.christmas_index,
             else => return,
@@ -764,6 +769,7 @@ pub const Overlay = struct {
                     .role => try o.editingRole(pressed),
                     .field => try o.editingField(pressed),
                     .themes => try o.pickingTheme(pressed),
+                    .compaction => try o.pickingCompaction(pressed),
                     .isolation => try o.pickingIsolation(pressed),
                     .stats => try o.pickingStats(pressed),
                     .christmas => try o.pickingChristmas(pressed),
@@ -806,7 +812,7 @@ pub const Overlay = struct {
                 theme.use(themeAt(o.theme_home));
                 o.mode = .browse;
             },
-            .isolation, .stats, .christmas => o.mode = .browse,
+            .isolation, .compaction, .stats, .christmas => o.mode = .browse,
             .role => o.mode = .roles,
             .field => {
                 o.clearInput();
@@ -832,6 +838,7 @@ pub const Overlay = struct {
                 4 => if (o.saved.statsEnabled()) "on" else "off",
                 5 => if (o.saved.notifyEnabled()) "on" else "off",
                 6 => @tagName(o.saved.christmas),
+                7 => @tagName(o.saved.compaction orelse .auto),
                 else => unreachable,
             };
             const extra: []const u8 = switch (i) {
@@ -897,6 +904,7 @@ pub const Overlay = struct {
             },
             5 => try o.toggleNotify(),
             6 => o.beginChristmas(),
+            7 => o.beginCompaction(),
             else => unreachable,
         }
     }
@@ -916,6 +924,21 @@ pub const Overlay = struct {
         try o.setStatus(false, "Saved · applies to the next subagent");
     }
 
+    fn beginCompaction(o: *Overlay) void {
+        o.mode = .compaction;
+        o.status.clearRetainingCapacity();
+        o.compaction_index = @backingInt(o.saved.compaction orelse .auto);
+    }
+
+    fn pickingCompaction(o: *Overlay, pressed: tui.Key) !void {
+        if (move(&o.compaction_index, compaction_modes.len, pressed)) return;
+        if (pressed.code != .enter) return;
+        const choice = compaction_modes[o.compaction_index];
+        _ = o.saved.setText(.compaction, @tagName(choice)) catch return o.setStatus(true, o.saved.message);
+        o.mode = .browse;
+        try o.setStatus(false, "Saved · applies at the next context check");
+    }
+
     /// Steps through what the selected provider can run with this model.
     fn nextMode(o: *Overlay) !void {
         const def = o.currentProvider();
@@ -924,23 +947,24 @@ pub const Overlay = struct {
         const anthropic = (if (def) |d| d.protocol else o.saved.protocol orelse .chat) == .anthropic;
         const next = try o.modeAfter(id, anthropic, o.currentModel() orelse "", o.saved.mode orelse .none) orelse
             return o.setStatus(false, "This provider has no inference modes");
-        _ = o.saved.setText(.mode, @tagName(next)) catch return o.setStatus(true, o.saved.message);
+        _ = o.saved.setText(.mode, next.name()) catch return o.setStatus(true, o.saved.message);
         o.draft = o.defaultRole();
         o.status.clearRetainingCapacity();
         o.status_bad = false;
-        try o.status.print(o.gpa, "Mode {t} from the next start · /mode {t} for this session", .{ next, next });
+        try o.status.print(o.gpa, "Mode {s} from the next start · /mode {s} for this session", .{ next.name(), next.name() });
     }
 
     fn modeAfter(o: *Overlay, id: []const u8, anthropic: bool, model: []const u8, now: modes.Mode) !?modes.Mode {
         const offers = modes.offered(id, anthropic);
         if (offers.len == 0) return null;
         var at: usize = for (offers, 1..) |e, i| {
-            if (e.mode == now) break i;
+            if (std.mem.eql(u8, e.name, now.name())) break i;
         } else 0;
         while (true) {
             at = (at + 1) % (offers.len + 1);
             if (at == 0) return .none;
-            if (try modes.fits(o.saved.arena, id, anthropic, model, offers[at - 1].mode)) return offers[at - 1].mode;
+            const next = offers[at - 1].choice();
+            if (try modes.fits(o.saved.arena, id, anthropic, model, next)) return next;
         }
     }
 
@@ -1721,6 +1745,7 @@ pub const Overlay = struct {
         errdefer o.mouse_list = null;
         const wanted_height: usize = switch (o.mode) {
             .browse => 8 + browse_rows.len,
+            .compaction => 7 + compaction_modes.len,
             .isolation => 7 + isolation_modes.len,
             .stats => 7 + stats_rows.len,
             .christmas => 8 + christmas_choices.len,
@@ -1749,6 +1774,7 @@ pub const Overlay = struct {
             var buf: [256]u8 = undefined;
             const text: []const u8 = switch (o.mode) {
                 .browse => "Type to search · /model picks models and roles",
+                .compaction => "Context compaction at 80%",
                 .isolation => "Isolation for subagents",
                 .stats => "Token stats · choose what appears and where",
                 .christmas => "Christmas mode · festive greeting and snow",
@@ -1777,7 +1803,8 @@ pub const Overlay = struct {
             .role => cursor = try o.drawRole(body, x, y),
             .field => cursor = try o.drawField(body, x, y),
             .themes => cursor = try o.drawThemes(body, x, y),
-            .isolation => cursor = try o.drawIsolation(body, x, y),
+            .compaction => cursor = try o.drawPolicy(body, x, y, true),
+            .isolation => cursor = try o.drawPolicy(body, x, y, false),
             .stats => cursor = try o.drawStats(body, x, y),
             .christmas => cursor = try o.drawChristmas(body, x, y),
         }
@@ -1796,7 +1823,7 @@ pub const Overlay = struct {
             .login => if (o.awaiting_code) "Enter continue · Esc cancel" else "Waiting for sign-in · Esc cancels it",
             .roles => if (o.roles_return == .models) "↑↓ move · Enter open · A add · Tab picker · Esc picker" else "↑↓ move · Enter open · A add · Esc close",
             .themes => "↑↓ preview · Enter keep · Esc back without keeping it",
-            .isolation, .christmas => "↑↓ move · Enter save · Esc back",
+            .isolation, .compaction, .christmas => "↑↓ move · Enter save · Esc back",
             .stats => "↑↓ move · Space/Enter toggle · Esc back",
             .role => "↑↓ move · Enter change · Esc back",
             .field => if (o.field == .prompt) "Enter save · Ctrl-J new line · Ctrl-U clear · Esc cancel" else if (o.adding) "Enter continue · Esc cancel" else "Enter save · Esc cancel",
@@ -1895,6 +1922,9 @@ pub const Overlay = struct {
             } else if (i == 4) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.statsEnabled()) "On" else "Off", .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "↑ in ↓ out · tok/s", dim);
+            } else if (i == 7) {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.compaction orelse .auto), .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "context cleanup at 80%", dim);
             } else if (i == 6) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), christmasLabel(o.saved.christmas), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "festive greeting and snow", dim);
@@ -1906,26 +1936,35 @@ pub const Overlay = struct {
         return cursor;
     }
 
-    fn drawIsolation(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
-        const first = firstRow(o.isolation_index, isolation_modes.len, body.rows);
-        o.trackList(body, isolation_modes.len, first);
-        for (isolation_modes[first..@min(isolation_modes.len, first + body.rows)], 0..) |mode, row| {
-            const selected = first + row == o.isolation_index;
+    fn drawPolicy(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize, comptime context: bool) !tui.Position {
+        const options = if (context) compaction_modes else isolation_modes;
+        const index = if (context) o.compaction_index else o.isolation_index;
+        const current = if (context) o.saved.compaction orelse .auto else o.saved.isolation orelse .auto;
+        const first = firstRow(index, options.len, body.rows);
+        o.trackList(body, options.len, first);
+        for (options[first..@min(options.len, first + body.rows)], 0..) |mode, row| {
+            const selected = first + row == index;
             if (selected) _ = try body.text(0, row, "›", accent);
             _ = try tui.drawPreview(body.sub(2, row, body.cols - 2, 1), @tagName(mode), if (selected) accent else .{});
             if (body.cols <= 12) continue;
-            if (mode == (o.saved.isolation orelse .auto)) _ = try body.text(11, row, "✓", good);
+            if (mode == current) _ = try body.text(11, row, "✓", good);
             if (body.cols <= 14) continue;
-            const description: []const u8 = switch (mode) {
+            const description: []const u8 = if (context) switch (mode) {
+                .auto => "Trim first, then summarize if needed",
+                .shake => "Trim old tool output only · no model call",
+                .compact => "Summarize and keep recent turns",
+                .handoff => "Summarize without recent turns",
+                .off => "Manual commands only",
+            } else switch (mode) {
                 .auto => "Git: vfs or worktree · elsewhere: shared",
                 .worktree => "Detached Git checkout at HEAD",
                 .vfs => "Private writes over live project files",
                 .snapshot => "Private writes over a fixed copy",
                 .shared => if (body.cols < 43) "Direct writes" else "Writes directly to your files",
             };
-            _ = try tui.drawPreview(body.sub(14, row, body.cols - 14, 1), description, if (mode == .shared) bad else dim);
+            _ = try tui.drawPreview(body.sub(14, row, body.cols - 14, 1), description, if (!context and mode == .shared) bad else dim);
         }
-        return .{ .row = 1 + body_y + o.isolation_index - first, .col = panel_x + 3 };
+        return .{ .row = 1 + body_y + index - first, .col = panel_x + 3 };
     }
 
     fn drawThemes(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
@@ -2258,13 +2297,13 @@ pub const Overlay = struct {
             const value: ?[]const u8 = if (o.onDefault()) switch (i) {
                 0 => o.roleModel(&buf, o.draft),
                 1 => o.thinkingValue(&buf),
-                else => @tagName(o.draft.mode orelse .none),
+                else => if (o.draft.mode) |mode| mode.name() else "none",
             } else switch (i) {
                 0 => o.roleModel(&buf, o.draft),
                 1 => o.draft.description,
                 2 => o.draft.prompt,
                 3 => o.thinkingValue(&buf),
-                4 => @tagName(o.draft.mode orelse .none),
+                4 => if (o.draft.mode) |mode| mode.name() else "none",
                 else => "",
             };
             _ = try tui.drawPreview(body.sub(18, row, body.cols - 18, 1), value orelse "None", if (value == null) dim else .{});
@@ -2603,6 +2642,7 @@ test "Settings only logs in and chooses catalog models" {
     // Notifications toggle in place; stats has its own page.
     try overlay.handle(key(.up));
     try overlay.handle(key(.up));
+    try overlay.handle(key(.up));
     try overlay.handle(key(.enter));
     try std.testing.expect(overlay.mode == .browse and !saved.notifyEnabled() and saved.statsEnabled());
     try overlay.handle(key(.enter));
@@ -2630,9 +2670,9 @@ test "Settings only logs in and chooses catalog models" {
     try std.testing.expectEqual(thinking.Level.off, saved.thinking.?);
     try overlay.handle(key(.down));
     try overlay.handle(key(.enter));
-    try std.testing.expectEqual(modes.Mode.standard, saved.mode.?);
+    try std.testing.expect(saved.mode.? == .standard);
     for (0..3) |_| try overlay.handle(key(.enter));
-    try std.testing.expectEqual(modes.Mode.none, saved.mode.?);
+    try std.testing.expect(saved.mode.? == .none);
     try overlay.handle(key(.escape));
     try overlay.handle(key(.escape));
     try std.testing.expect(!overlay.open);
@@ -2869,7 +2909,7 @@ test "Default is the first model role, and its picker spans providers without au
 
     // Settings has no model row at all now, and says where they went.
     try o.openText("/settings");
-    try testing.expectEqual(7, browse_rows.len);
+    try testing.expectEqual(8, browse_rows.len);
     for (browse_rows) |row| try testing.expect(!eql(row.name, "Model") and !eql(row.name, "Mode") and !eql(row.name, "Model roles"));
     try Do.shows(&o, &canvas, alloc, "/model picks models and roles");
     try o.openText("/model roles");
@@ -2885,7 +2925,7 @@ test "Default is the first model role, and its picker spans providers without au
     try Do.press(&o, .end);
     try testing.expectEqual(2, o.role_row);
     try Do.press(&o, .enter);
-    try testing.expectEqual(modes.Mode.standard, saved.mode.?);
+    try testing.expect(saved.mode.? == .standard);
     try Do.press(&o, .home);
 
     // The same picker as the other roles, apart from auto. A model pengu
@@ -2908,7 +2948,7 @@ test "Default is the first model role, and its picker spans providers without au
     try testing.expect(o.mode == .role and o.changed);
     try testing.expectEqualStrings("mock-2", saved.model.?);
     try testing.expect(saved.base_url != null and saved.protocol == .anthropic and saved.trace == false);
-    try testing.expectEqual(modes.Mode.standard, saved.mode.?);
+    try testing.expect(saved.mode.? == .standard);
 
     // Choosing across providers moves the whole saved selection, exactly
     // as signing in does, rather than sending a new provider the old
@@ -3082,6 +3122,22 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try Do.press(&o, .home);
     try Do.press(&o, .enter);
     try testing.expect((saved.isolation orelse .auto) == .auto);
+    try Do.press(&o, .escape);
+
+    try o.openText("./settings");
+    try Do.typed(&o, "context");
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .compaction and o.compaction_index == 0);
+    const methods = try Do.shown(&o, &canvas, alloc);
+    for (compaction_modes) |method| try testing.expect(std.mem.find(u8, methods, @tagName(method)) != null);
+    try Do.press(&o, .end);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .browse and saved.compaction == .off);
+    try o.openText("./settings compaction");
+    try testing.expect(o.mode == .compaction and compaction_modes[o.compaction_index] == .off);
+    try Do.press(&o, .home);
+    try Do.press(&o, .escape);
+    try testing.expect(saved.compaction == .off);
     try Do.press(&o, .escape);
 
     // The picker as /model opens it: default first, every provider

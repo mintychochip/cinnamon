@@ -331,6 +331,12 @@ pub const Transcript = struct {
     /// `Region.rewind` to write rows again at another height.
     pointer: ?*const fn (*anyopaque, Size, Pointer) anyerror!void = null,
 
+    /// Journal-backed clients can scroll without losing mouse coordinates.
+    scroll: ?*const fn (*anyopaque, Size, usize, Transcript.Scroll) anyerror!void = null,
+    /// Snapshot of permanent rows at the current scroll offset.
+    snapshot: ?*const fn (*anyopaque, Size, usize) anyerror!Page = null,
+    pub const Scroll = union(enum) { up: usize, down: usize, live };
+
     pub const Pointer = struct {
         /// Permanent rows from the pointer's to the newest, inclusive, so
         /// 1 is the newest. Null when it's over anything else.
@@ -340,6 +346,9 @@ pub const Transcript = struct {
         visible: usize,
         /// A left click that began and ended on this row.
         click: bool = false,
+        /// Exact left click, not a horizontal drag across the same row.
+        click_col: ?usize = null,
+        hover_col: ?usize = null,
     };
 
     /// `full` when older rows were left out for lack of room.
@@ -400,13 +409,21 @@ pub const Editor = struct {
     modal: ?Modal = null,
     cycle: ?Cycle = null,
     splash: ?Splash = null,
+    /// An app-owned live panel that also needs to present at the idle prompt.
+    idle_panel: ?IdlePanel = null,
+
     images: ?ImageSource = null,
     /// Why the last image paste failed, in the footer until the next key.
     notice: ?[]const u8 = null,
     notice_bad: bool = true,
     transcript: ?Transcript = null,
-    /// The screen row a left button went down on.
+    selection: ?@import("tui/selection.zig") = null,
+    /// The journal is showing older rows instead of the live tail.
+    browsing: bool = false,
+    transcript_pending: bool = false,
     pressed: ?usize = null,
+    pressed_col: ?usize = null,
+    moved_col: bool = false,
     pending: std.ArrayList([]const u8) = .empty,
     /// Prompts for after the current turn, one turn each, oldest first.
     /// These own their storage: they can outlive edits to history.
@@ -485,6 +502,7 @@ pub const Editor = struct {
     }
 
     fn freeAllocations(e: *Editor) void {
+        e.discardSelection();
         e.deinitHistory();
         e.paths.clear(e.gpa);
         e.palette.query.deinit(e.gpa);
@@ -511,12 +529,8 @@ pub const Editor = struct {
     /// Switches to the mode used while the caller produces output. Echo
     /// stays off, so keys typed ahead wait for the next prompt, but Ctrl-C
     /// raises a signal again.
-    /// Report the pointer to `transcript`. Inline, the terminal's wheel
-    /// and drag selection matter more, so either one lends the mouse back
-    /// until the next key or a moment later. It has to return unasked:
-    /// people scroll through a long card and then click its last row.
-    /// Nothing says whether the terminal is still scrolled up by then, so
-    /// a click up there may land on the row it would be at the bottom.
+    /// Report the pointer to `transcript`. Without a journal-backed scroll
+    /// callback, the terminal still handles the wheel itself.
     pub fn mouse(e: *Editor, on: bool) void {
         if (!on) e.term.pauseMouse();
         e.term.options.mouse = on;
@@ -527,7 +541,92 @@ pub const Editor = struct {
         e.snow = if (on) .{} else null;
     }
 
+    fn scrollTranscript(e: *Editor, direction: Transcript.Scroll) !void {
+        const t = e.transcript orelse return;
+        const scroll = t.scroll orelse return;
+        const anchor = e.term.region.anchor orelse return;
+        const screen = terminal.size();
+        if (e.screen_dirty or e.anchorStale(screen) or (e.drawn_cols != 0 and e.drawn_cols != screen.cols)) return;
+        try scroll(t.ctx, screen, anchor.screen - anchor.span, direction);
+    }
+
+    pub fn holdingView(e: *const Editor) bool {
+        return !e.modalActive() and (e.browsing or e.selection != null or e.pressed != null or e.term.mouse_lent);
+    }
+
+    fn discardSelection(e: *Editor) void {
+        if (e.selection) |*s| s.deinit();
+        e.selection = null;
+        e.pressed = null;
+        e.pressed_col = null;
+    }
+
+    pub fn clearSelection(e: *Editor) !void {
+        if (e.selection) |*s| {
+            defer e.discardSelection();
+            if (!e.screen_dirty and !e.anchorStale(terminal.size())) try s.paint(e.w, null);
+        }
+    }
+
+    fn drag(e: *Editor, m: Mouse) !bool {
+        const row = e.pressed orelse return false;
+        const col = e.pressed_col orelse return false;
+        if (m.action == .press or (m.action == .motion and m.button != .left)) return false;
+        const screen = terminal.size();
+        if (e.screen_dirty or e.anchorStale(screen) or (e.drawn_cols != 0 and e.drawn_cols != screen.cols)) return false;
+        if (e.selection == null) {
+            if (row == m.row and col == m.col) return false;
+            const t = e.transcript orelse return false;
+            const snapshot = t.snapshot orelse return false;
+            const a = e.term.region.anchor orelse return false;
+            const top = a.screen - a.span;
+            try e.point(null, false, null);
+            const page = try snapshot(t.ctx, screen, top);
+            const live = if (e.term.region.height == 0) "" else e.term.region.previous.written();
+            e.selection = try @import("tui/selection.zig").init(e.gpa, screen, .{ .row = row, .col = col }, top, top -| page.rows, page.bytes, live);
+        }
+        const s = &e.selection.?;
+        try s.paint(e.w, .{ .row = @min(screen.rows - 1, m.row), .col = m.col });
+        if (m.action == .release) {
+            e.pressed = null;
+            e.pressed_col = null;
+            try s.copy(e.w);
+        }
+        return true;
+    }
+
+    // Only consume complete wheel reports already in this read. A reversal
+    // must clamp against the edge reached by the previous burst first.
+    fn wheelBurst(e: *Editor, button: Mouse.Button) !Transcript.Scroll {
+        var count: usize = 1;
+        var peek: Decoder = .{};
+        defer peek.deinit(e.gpa);
+        burst: while (std.mem.startsWith(u8, e.term.bytes[e.term.head..e.term.tail], "\x1b[<")) {
+            for (e.term.bytes[e.term.head..e.term.tail], e.term.head..) |byte, i| {
+                if (try peek.feed(e.gpa, byte)) |event| {
+                    if (event != .mouse or event.mouse.action != .press or event.mouse.button != button) break;
+                    e.term.head = i + 1;
+                    count += 1;
+                    continue :burst;
+                }
+                if (peek.state == .ground) break;
+            }
+            break;
+        }
+        return if (button == .wheel_up) .{ .up = count } else .{ .down = count };
+    }
+
     fn handleMouse(e: *Editor, m: Mouse) !void {
+        if (e.term.mouse_lent) return; // reports queued before the handoff
+        // Trackpad momentum can keep delivering wheel presses after the
+        // button goes down. Never move the anchor under a drag.
+        if (e.pressed != null and (m.button == .wheel_up or m.button == .wheel_down)) return;
+        if (m.action == .press or e.modalActive()) try e.clearSelection();
+        if (!e.modalActive() and try e.drag(m)) return;
+        if (e.selection != null) {
+            if (m.action == .motion and m.button == .none) e.pressed = null;
+            return;
+        }
         // The live region can include padding and tool output above the
         // panel. Only its last frame.rows rows belong to the panel.
         if (e.modalActive() and m.action == .press and e.term.options.mouse and
@@ -555,10 +654,19 @@ pub const Editor = struct {
                 return;
             }
         }
+        if (m.button == .wheel_up or m.button == .wheel_down) {
+            if (e.transcript != null and e.transcript.?.scroll != null and !e.modalActive()) {
+                e.pressed = null;
+                e.pressed_col = null;
+                if (m.action == .press) try e.scrollTranscript(try e.wheelBurst(m.button));
+                return;
+            }
+        }
+        const horizontal = if (e.pressed_col) |col| @max(col, m.col) - @min(col, m.col) > 1 else false;
         const lend = switch (m.action) {
             .press => m.button != .left,
-            // A drag along one row may only be an unsteady click.
-            .motion => m.button != .none and e.pressed != m.row,
+            // Allow one cell of click jitter, but lend same-line drags too.
+            .motion => m.button != .none and (e.pressed != m.row or horizontal),
             .release => false,
         };
         if (lend) {
@@ -569,21 +677,34 @@ pub const Editor = struct {
                 .wheel_up, .wheel_down, .wheel_left, .wheel_right => 1000,
                 else => 5000,
             });
-            return e.point(null, false);
+            e.pressed_col = null;
+            if (m.button != .left) try e.point(null, false, null);
+            return; // Do not patch the row under a native selection.
         }
         switch (m.action) {
-            .press => e.pressed = m.row,
+            .press => {
+                e.pressed = m.row;
+                e.pressed_col = m.col;
+                e.moved_col = false;
+            },
             .release => {
                 const click = e.pressed == m.row;
                 e.pressed = null;
-                if (click) try e.point(m.row, true);
+                if (e.moved_col or m.col != e.pressed_col) e.pressed_col = null;
+                if (click) try e.point(m.row, true, null);
             },
-            .motion => if (m.button == .none) try e.point(m.row, false),
+            .motion => {
+                if (m.col != e.pressed_col) e.moved_col = true;
+                if (m.button == .none) {
+                    e.pressed = null; // release may have happened outside the window
+                    try e.point(m.row, false, m.col);
+                }
+            },
         }
     }
 
     /// Screen rows mean something only while the anchor matches the screen.
-    fn point(e: *Editor, row: ?usize, click: bool) !void {
+    fn point(e: *Editor, row: ?usize, click: bool, hover_col: ?usize) !void {
         const t = e.transcript orelse return;
         const f = t.pointer orelse return;
         const anchor = e.term.region.anchor orelse return;
@@ -591,7 +712,7 @@ pub const Editor = struct {
         if (e.screen_dirty or e.anchorStale(screen) or (e.drawn_cols != 0 and e.drawn_cols != screen.cols)) return;
         const visible = anchor.screen - anchor.span;
         const above = if (row) |r| if (r < visible and !e.modalActive()) visible - r else null else null;
-        try f(t.ctx, screen, .{ .above = above, .visible = visible, .click = click });
+        try f(t.ctx, screen, .{ .above = above, .visible = visible, .click = click, .click_col = if (click) e.pressed_col else null, .hover_col = hover_col });
     }
 
     pub fn beginOutput(e: *Editor) !void {
@@ -605,6 +726,7 @@ pub const Editor = struct {
     }
 
     pub fn clearScreenAt(e: *Editor, screen: Size) !void {
+        e.discardSelection();
         try e.term.clearAt(screen);
         e.icon_sent = null; // `2J` deletes the terminal's images
         e.screen_dirty = false;
@@ -614,6 +736,7 @@ pub const Editor = struct {
 
     /// Start over at a new size, with the transcript laid out for it.
     pub fn resized(e: *Editor, screen: Size) !void {
+        e.discardSelection();
         const t = e.transcript orelse return e.clearScreenAt(screen);
         const page = try t.compose(t.ctx, screen);
         const region_ = &e.term.region;
@@ -743,12 +866,13 @@ pub const Editor = struct {
                 if (!e.term.woken) {
                     // One draw per burst of input, not per pasted byte. Resize
                     // wakes the same wait; it doesn't need a key or a timer.
+                    const mouse_wait = try e.term.mouseWait();
                     if (!e.term.buffered()) try e.draw(false);
                     var timeout: i32 = if (e.modal) |modal|
                         if (modal.active(modal.ctx) and modal.polling(modal.ctx)) 50 else e.idleInterval()
                     else
                         e.idleInterval();
-                    if (try e.term.mouseWait()) |left| {
+                    if (mouse_wait) |left| {
                         if (timeout < 0 or timeout > left) timeout = left;
                     }
                     // A modal keeps the screen, so the caller hears afterwards.
@@ -870,6 +994,8 @@ pub const Editor = struct {
             // Never input: not to the draft, and not to a modal either.
             .focus => |on| {
                 e.term.focused = on;
+                if (!on) e.pressed = null;
+                if (!on and e.term.link_pointer) try e.point(null, false, null);
                 if (!on) if (e.snow) |*snow| snow.leave();
                 return null;
             },
@@ -877,7 +1003,15 @@ pub const Editor = struct {
                 try e.handleMouse(m);
                 return null;
             },
-            .key, .paste => try e.term.reclaimMouse(),
+            .key, .paste => {
+                const dismiss = e.selection != null and event == .key and event.key.code == .escape;
+                try e.clearSelection();
+                if (dismiss) return null;
+                e.pressed = null;
+                if (e.term.link_pointer) try e.point(null, false, null);
+                try e.scrollTranscript(.live);
+                try e.term.reclaimMouse();
+            },
             else => {},
         }
         if (e.modal) |modal| if (modal.active(modal.ctx)) {
@@ -968,7 +1102,11 @@ pub const Editor = struct {
     }
 
     fn idleInterval(e: *const Editor) i32 {
-        const splash = if (e.splashActive() and e.splash.?.interval_ms > 0) e.splash.?.interval_ms else -1;
+        var splash = if (e.splashActive() and e.splash.?.interval_ms > 0) e.splash.?.interval_ms else -1;
+        if (!e.modalActive()) if (e.idle_panel) |panel| {
+            const next = panel.interval(panel.ctx);
+            if (next > 0) splash = if (splash < 0) next else @min(splash, next);
+        };
         if (e.snow) |*snow| if (snow.field != null and e.term.focused != false) {
             const next = snow.interval(session.milliseconds());
             return if (splash < 0) next else @min(splash, next);
@@ -1102,6 +1240,12 @@ pub const Editor = struct {
 
     /// A composed draft waiting in the editor's canvas.
     pub const Draft = struct { rows: usize, cursor: Position, status_shown: bool = false };
+
+    pub const IdlePanel = struct {
+        ctx: *anyopaque,
+        interval: *const fn (*anyopaque) i32,
+        draw: *const fn (*anyopaque, Size) anyerror!void,
+    };
 
     /// Compose the draft for a terminal `screen.cols` wide, in at most
     /// `screen.rows` rows, so a caller can stack its own live rows above
@@ -1578,10 +1722,15 @@ pub const Editor = struct {
             (e.term.region.height > 0 and ((e.drawn_cols != 0 and e.drawn_cols != screen.cols) or
                 (e.drawn_rows != 0 and e.drawn_rows != screen.rows))))
             try e.resized(screen);
+        if (!full and e.holdingView()) return;
+        if (e.transcript_pending) try e.scrollTranscript(.live);
         // After a resize, which may have cleared the images away.
         if (!full) try e.sendIcon();
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
+        if (!full and !e.modalActive()) if (e.idle_panel) |panel| {
+            if (panel.interval(panel.ctx) > 0) return panel.draw(panel.ctx, screen);
+        };
         const cursor = try e.renderFrame(screen, full, !full);
         // Padding above the composer, inside the region, holds its last
         // row at the bottom. Differential presentation retransmits only
@@ -2194,6 +2343,27 @@ fn frameText(e: *Editor) ![]u8 {
     return std.testing.allocator.dupe(u8, out.written());
 }
 
+test "transcript wheel bursts stop before reversals, keys and split reports" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    const up = "\x1b[<64;5;8M";
+    const down = "\x1b[<65;5;8M";
+    const input = up ++ up ++ down ++ down ++ "x\x1b[<64;";
+    @memcpy(e.term.bytes[0..input.len], input);
+    e.term.tail = input.len;
+    // The first press has already been decoded by the caller.
+    try std.testing.expectEqual(3, (try e.wheelBurst(.wheel_up)).up);
+    try std.testing.expectEqual(2 * up.len, e.term.head);
+    e.term.head += down.len;
+    try std.testing.expectEqual(2, (try e.wheelBurst(.wheel_down)).down);
+    try std.testing.expectEqualStrings("x\x1b[<64;", e.term.bytes[e.term.head..e.term.tail]);
+    e.term.head += 1;
+    try std.testing.expectEqual(1, (try e.wheelBurst(.wheel_up)).up);
+    try std.testing.expectEqualStrings("\x1b[<64;", e.term.bytes[e.term.head..e.term.tail]);
+}
+
 test "the pointer reaches permanent rows, and scrolling or dragging lends it back" {
     const testing = std.testing;
     const Fake = struct {
@@ -2222,12 +2392,17 @@ test "the pointer reaches permanent rows, and scrolling or dragging lends it bac
 
     // The row touching the composer, then the composer itself.
     _ = try e.applyEvent(.{ .mouse = .{ .button = .none, .action = .motion, .col = 0, .row = rows - 5 } });
-    try testing.expectEqual(Transcript.Pointer{ .above = 1, .visible = rows - 4 }, fake.last.?);
+    try testing.expectEqual(Transcript.Pointer{ .above = 1, .visible = rows - 4, .hover_col = 0 }, fake.last.?);
     _ = try e.applyEvent(.{ .mouse = .{ .button = .none, .action = .motion, .col = 0, .row = rows - 4 } });
     try testing.expectEqual(null, fake.last.?.above);
     _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .press, .col = 3, .row = 0 } });
     _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .release, .col = 4, .row = 0 } });
     try testing.expect(fake.last.?.click and fake.last.?.above.? == rows - 4);
+    try testing.expect(fake.last.?.click_col == null);
+    for ([_]Mouse.Action{ .press, .release }) |action| {
+        _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = action, .ctrl = true, .col = 4, .row = 0 } });
+    }
+    try testing.expectEqual(@as(?usize, 4), fake.last.?.click_col);
 
     _ = try e.applyEvent(.{ .mouse = .{ .button = .wheel_up, .action = .press, .col = 0, .row = 0 } });
     try testing.expect(!e.term.mouse_on and fake.last.?.above == null);
@@ -2242,6 +2417,13 @@ test "the pointer reaches permanent rows, and scrolling or dragging lends it bac
     _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .press, .col = 0, .row = 1 } });
     _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .motion, .col = 0, .row = 2 } });
     try testing.expect(!e.term.mouse_on);
+    try e.term.reclaimMouse();
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .press, .col = 1, .row = 1 } });
+    try testing.expect(e.holdingView());
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .motion, .col = 5, .row = 1 } });
+    try testing.expect(e.term.mouse_lent and e.holdingView());
+    _ = try e.applyEvent(.{ .key = .{ .code = .character, .char = 120 } });
+    try testing.expect(!e.holdingView());
 }
 
 test "recalled prompts can move between pooled and large storage" {

@@ -8,7 +8,7 @@
 //! `/models` reply where one publishes it. A published set always wins
 //! over both, because it's the only list that can't go stale.
 //!
-//! `auto` is mcode's name for sending nothing, not a value any provider
+//! `auto` is pengu's name for sending nothing, not a value any provider
 //! accepts. That isn't always a middle setting: Claude 4.6 and Mistral
 //! Small don't think at all without a field, while GLM and Kimi default
 //! to their top level. The notes in the table say so where it matters.
@@ -68,9 +68,10 @@ const Row = struct {
 /// the providers' own documentation, December 2026.
 pub const table = [_]Row{
     .{ .id = "claude", .levels = &.{ .off, .low, .medium, .high, .xhigh, .max }, .note = "adaptive thinking plus effort; 4.6 doesn't think on auto, 5+ always does" },
-    .{ .id = "chatgpt", .levels = five, .note = "the Codex catalog names each model's levels; ultra is a client mode, so mcode stops at max" },
+    .{ .id = "chatgpt", .levels = five, .note = "the Codex catalog names each model's levels; ultra is a client mode, so pengu stops at max" },
     .{ .id = "copilot", .levels = &.{ .low, .medium, .high, .xhigh, .max }, .note = "the catalog names each model's levels" },
     .{ .id = "muse-code", .levels = &.{ .off, .minimal, .low, .medium, .high, .xhigh, .max, .ultra }, .note = "Muse Code's own --reasoning-effort" },
+    .{ .id = "antigravity", .levels = &.{ .low, .medium, .high, .xhigh }, .note = "agy's own --effort; its model list names each model's levels" },
     .{ .id = "openrouter", .note = "one reasoning object for every upstream; the catalog names each model's levels" },
     .{ .id = "anthropic", .levels = &.{ .off, .low, .medium, .high, .xhigh, .max }, .note = "adaptive thinking plus effort; older models take a token budget" },
     .{ .id = "openai", .note = "levels follow the model generation; non-reasoning models refuse the field" },
@@ -164,12 +165,16 @@ pub fn list(arena: Allocator, levels: []const L) error{OutOfMemory}![]const u8 {
 // -- Model rules ----------------------------------------------------------
 //
 // Only families a provider documents. An unknown model keeps the
-// provider's row, because keeping a list of models is a job mcode
+// provider's row, because keeping a list of models is a job pengu
 // doesn't do anywhere else, and a refusal names the level.
 
 fn modelLevels(id: []const u8, wire: Wire, model: []const u8) ?[]const L {
     if (wire.anthropic) return claudeLevels(model);
     if (eql(id, "muse-code")) return null;
+    if (eql(id, "antigravity")) {
+        if (has(model, "orchestrator")) return none_offered;
+        return if (has(model, "claude") or has(model, "carbon")) oss else null;
+    }
     if (eql(id, "chatgpt") or eql(id, "openai") or eql(id, "copilot")) return gptLevels(id, model);
     if (eql(id, "google")) return geminiLevels(model);
     if (eql(id, "xai")) return grokLevels(model);
@@ -380,8 +385,9 @@ fn effort(level: L) []const u8 {
 pub fn fields(arena: Allocator, id: []const u8, wire: Wire, model: []const u8, levels: []const L, level: L) error{ OutOfMemory, Unsupported }![]const u8 {
     if (level == .auto) return "";
     if (!supports(levels, level)) return error.Unsupported;
-    // Muse Code takes a flag, not a request field; muse.zig adds it.
-    if (eql(id, "muse-code")) return "";
+    // These clients take a flag, not a request field; muse.zig and
+    // antigravity.zig add it.
+    if (eql(id, "muse-code") or eql(id, "antigravity")) return "";
     if (wire.anthropic) {
         if (level == .off) return ",\"thinking\":{\"type\":\"disabled\"}";
         if (!claudeAdaptive(model)) {
@@ -445,7 +451,7 @@ pub fn fields(arena: Allocator, id: []const u8, wire: Wire, model: []const u8, l
 }
 
 /// What Muse Code's client is told, or null to leave it to its own
-/// saved tier. Its spellings are mcode's except for off.
+/// saved tier. Its spellings are pengu's except for off.
 pub fn museEffort(level: L) ?[]const u8 {
     return switch (level) {
         .auto => null,
@@ -485,7 +491,7 @@ pub fn replay(id: []const u8) Replay {
     return .none;
 }
 
-/// `mcode thinking [provider]`.
+/// `pengu thinking [provider]`.
 pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []const []const u8) !void {
     try w.print("{s:<14} {s:<44} {s}\n", .{ "provider", "levels for its default model", "notes" });
     for (&table, models) |*r, model| {
@@ -496,7 +502,7 @@ pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []
         };
         try w.print("{s:<14} {s:<44} {s}\n", .{ r.id, try list(arena, offered(r.id, wire, model)), r.note });
     }
-    try w.writeAll("\nLevels follow the model, and a provider that publishes them per model\nwins over this table. Use one with --thinking, MCODE_THINKING, /thinking,\nShift-Tab in the composer or /model, or mcode settings set thinking.\n");
+    try w.writeAll("\nLevels follow the model, and a provider that publishes them per model\nwins over this table. Use one with --thinking, PENGU_THINKING, /thinking,\nShift-Tab in the composer or /model, or pengu settings set thinking.\n");
     try w.flush();
 }
 
@@ -506,7 +512,7 @@ pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []
 // Hugging Face, Vercel and Venice all name a model's levels in their
 // model list, each in its own shape. That list is the only one that
 // can't go stale when a model gains xhigh overnight, so it wins over
-// the table wherever mcode has it: in /model, and in a session once
+// the table wherever pengu has it: in /model, and in a session once
 // the context-window lookup has fetched the same reply.
 
 fn member(v: std.json.Value, name: []const u8) ?std.json.Value {
@@ -702,6 +708,8 @@ test "levels follow the provider and the model, gaps included" {
         .{ "ovhcloud", .{}, "gpt-oss-120b", none_offered },
         .{ "lmstudio", .{}, "anything", none_offered },
         .{ "muse", .{}, "muse-spark-1.3", &.{ .minimal, .low, .medium, .high, .xhigh, .max } },
+        .{ "antigravity", .{}, "gemini-4-carbon", oss },
+        .{ "antigravity", .{}, "gemini-4-neon", &.{ .low, .medium, .high, .xhigh } },
         .{ "muse", .{}, "muse-spark-1.2", &.{ .minimal, .low, .medium, .high, .xhigh } },
         .{ "stepfun", .{}, "step-5", five },
         // An unknown model keeps its provider's row, and a custom
@@ -746,6 +754,7 @@ test "each provider gets its own form of a level" {
         .{ "siliconflow", .{}, "deepseek-ai/DeepSeek-V4-Flash", .max, ",\"reasoning_effort\":\"max\"" },
         .{ "together", .{}, "Qwen/Qwen3.5", .off, ",\"reasoning\":{\"enabled\":false}" },
         .{ "muse-code", .{}, "muse-spark-1.3", .ultra, "" },
+        .{ "antigravity", .{}, "gemini-4-neon", .xhigh, "" },
         .{ "groq", .{}, "openai/gpt-oss-120b", .auto, "" },
     }) |case| {
         const levels = offered(case[0], case[1], case[2]);

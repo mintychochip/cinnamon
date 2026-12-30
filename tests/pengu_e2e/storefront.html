@@ -1,0 +1,54 @@
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#fcfbf6;color:#172f2a;font:17px/1.45 'Open Sans',sans-serif;--muted:#51675f;--accent:#c34d23}
+header,main{width:min(1120px,90vw);margin:auto}
+header,.brand,.bag,.line,.rate,.total,button{display:flex;align-items:center}
+header{height:86px;justify-content:space-between;border-bottom:1px solid #d8ded5}
+.brand{font:700 26px Montserrat,sans-serif;letter-spacing:-1.3px;gap:10px}
+.bag{gap:10px;font-weight:600;font-size:15px}.count{background:#1a4036;color:white;border-radius:50%;font-size:14px;width:24px;text-align:center;line-height:24px}
+main{display:grid;grid-template-columns:54% 39%;justify-content:space-between;align-items:center;padding:40px 0}
+figure{height:548px;position:relative;margin:0;border-radius:24px;overflow:hidden;background:linear-gradient(#a7c6c9,#f7edce 67%,#becbb4)}
+figure svg{width:100%;height:100%;position:absolute;inset:0}
+figure img{position:absolute;height:79%;left:50%;top:8%;transform:translateX(-50%) rotate(-6deg);filter:drop-shadow(4px 18px 10px #11221e50);transition:transform .65s ease}
+figcaption{position:absolute;left:26px;bottom:22px;color:white;font:600 13px monospace;letter-spacing:1.6px}
+small{display:block;color:var(--accent);font:bold 13px Montserrat,sans-serif;letter-spacing:2px;text-transform:uppercase}
+h1,h2{font:700 44px/1.12 Montserrat,sans-serif;letter-spacing:-1.8px;margin:15px 0}h2{font-size:36px}
+p{color:var(--muted);line-height:1.6;margin:16px 0}.rate{gap:12px;font-size:15px}.stars{color:#c05529;letter-spacing:2px;font-size:20px}
+.line{margin:26px 0;gap:11px;font-size:15px}.swatch{width:22px;height:22px;border-radius:50%;background:#c7521c;border:3px solid #fcfbf6;outline:1px solid #b24f27}
+.total{justify-content:space-between;margin:22px 0 16px;padding-top:18px;border-top:1px solid #d8ded5;font-weight:600}.total strong{font-size:24px;letter-spacing:-.7px}
+button{width:100%;font:600 18px 'Open Sans',sans-serif;cursor:pointer;color:white;background:#174638;padding:0 24px;justify-content:space-between;height:59px;border:0;border-radius:12px;transition:background .15s}
+button:after{content:'→';font:28px sans-serif}button:hover{background:#26604d}button:active{background:#11382c}
+#items{font-size:16px;margin:14px 0 25px}label{display:block;margin:14px 0;font-size:15px;font-weight:600}
+input{display:block;width:100%;height:54px;background:#fff;padding:0 16px;margin-top:7px;border:1px solid #b1bfb5;border-radius:10px;color:inherit;font:19px 'Open Sans',sans-serif}
+input:focus{outline:3px solid #26725629;border-color:#236750}
+#cart:not([hidden]),#receipt:not([hidden]){animation:arrive .36s ease-out both}
+@keyframes arrive{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+#receipt svg{display:block;margin-bottom:32px}#receipt p{overflow-wrap:anywhere}#out{font-size:18px}
+[hidden]{display:none!important}
+@media(max-width:850px){main{display:block;padding:24px 0}figure{height:300px;margin-bottom:30px}h1{font-size:34px}header{height:65px}}
+</style>
+<header><div class="brand"><svg width="43" height="36" viewBox="0 0 43 36" fill="#174638"><path d="M0 33 17 3 23 14 12 33Z"/><path d="M17 33 30 10 43 33Z"/><circle cx="35" cy="5" r="4" fill="#d8612b"/></svg>Ridgeline</div>
+<div class="bag"><svg viewBox="0 0 24 24" width="22" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16l1 15H3zM8 10V6a4 4 0 0 1 8 0v4"/></svg>Cart <span class="count">0</span></div></header>
+<main>
+<figure>
+<svg viewBox="0 0 600 550" preserveAspectRatio="xMidYMid slice">
+<circle cx="466" cy="124" r="71" fill="#fff3cc"/>
+<path fill="#91aca9" d="M0 249 65 193 98 213 152 153 252 244 369 221 481 154 505 177 528 157 600 224V550H0"/>
+<path fill="#fff9e4" d="m87 225 65-72 43 39-23-8 8 13-28-18-18 22 2-16zm340-38 54-33 24 23 23-20 46 43-43-22-10 6-11-4-15 9-13-20z"/>
+<path fill="#688d88" d="M0 225 107 284 205 222 337 287 447 250 600 211V550H0"/>
+<path fill="#466e66" d="M0 285Q65 305 137 347L330 388 526 292 600 264V550H0"/>
+<path fill="#294f47" d="M0 329Q203 437 336 401T600 324V550H0"/>
+<g id="treeline"></g>
+<path fill="#183d36" d="M0 414Q120 385 255 425T600 410V550H0"/>
+<ellipse cx="310" cy="467" rx="159" ry="17" fill="#10251f" opacity=".52"/>
+</svg>
+<img alt="Burnt orange expedition backpack" src="PACK_SRC"><figcaption>TRAIL SERIES &nbsp; / &nbsp; 65 L</figcaption>
+</figure>
+<div>
+<article id="product"><small>Expedition packs</small><h1></h1>
+<div class="rate"><span class="stars">★★★★☆</span> 4.0 &nbsp;·&nbsp; In stock</div>
+<p>A roomy trail pack for multi-day routes, with an adjustable harness and easy-access pockets.</p>
+<div class="line"><span class="swatch"></span>Burnt orange</div>
+<div class="total"><strong>$213.00</strong>Free shipping</div></article>
+<section id="receipt" hidden><svg width="72" height="72" viewBox="0 0 72 72"><circle cx="36" cy="36" r="36" fill="#dcebdc"/><path d="m20 36 11 11 21-23" fill="none" stroke="#18573e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg><small>Order confirmed</small><h2>Thanks, Ada!</h2></section>
+</div></main>

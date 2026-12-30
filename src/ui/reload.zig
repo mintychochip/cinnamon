@@ -96,7 +96,7 @@ pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Aut
     if (launch.model) |v| try argv.appendSlice(arena, &.{ "--model", v });
     if (launch.base_url) |v| try argv.appendSlice(arena, &.{ "--base-url", v });
     if (launch.protocol) |v| try argv.appendSlice(arena, &.{ "--protocol", @tagName(v) });
-    if (launch.mode) |v| try argv.appendSlice(arena, &.{ "--mode", @tagName(v) });
+    if (launch.mode) |v| try argv.appendSlice(arena, &.{ "--mode", v.name() });
     if (launch.thinking) |v| try argv.appendSlice(arena, &.{ "--thinking", @tagName(v) });
     return std.process.replace(io, .{ .argv = argv.items });
 }
@@ -111,7 +111,7 @@ test "reload state survives the trip, whatever bytes it holds" {
     for (2..10) |turn| recent.remember(&.{"kept"}, turn);
     const fd = try store(arena, testing.io, .{
         .recent_edits = recent,
-        .pinned = .{ .model = "m", .base_url = "http://x", .protocol = .anthropic },
+        .pinned = .{ .model = "m", .base_url = "http://x", .protocol = .anthropic, .mode = .{ .named = "fast" } },
         .history = ",{\"role\":\"user\"}",
         .next_id = 7,
         .inputs = &.{ "one\ntwo", "bad \xff byte" },
@@ -120,6 +120,7 @@ test "reload state survives the trip, whatever bytes it holds" {
     const state = try load(arena, testing.io, fd);
     try testing.expectEqualStrings(try recent.mail(arena, "ping"), try state.recent_edits.mail(arena, "ping"));
     try testing.expectEqual(auth.Protocol.anthropic, state.pinned.?.protocol.?);
+    try testing.expectEqualStrings("fast", state.pinned.?.mode.?.name());
     try testing.expectEqualStrings(",{\"role\":\"user\"}", state.history);
     try testing.expectEqual(@as(usize, 7), state.next_id);
     try testing.expectEqualStrings("bad \xff byte", state.inputs[1]);

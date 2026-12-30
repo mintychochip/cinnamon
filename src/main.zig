@@ -1,4 +1,5 @@
 const std = @import("std");
+const tui = @import("tui");
 const Io = std.Io;
 const auth = @import("provider/auth.zig");
 const interrupt = @import("core/interrupt.zig");
@@ -8,6 +9,7 @@ const script = @import("tools/script.zig");
 const plugins_mod = @import("config/plugins.zig");
 const Trace = @import("core/trace.zig");
 const usage_mod = @import("core/usage.zig");
+const analyze = @import("core/analyze.zig");
 const settings_mod = @import("config/settings.zig");
 const Settings = settings_mod.Settings;
 const Agent = @import("agent/agent.zig").Agent;
@@ -15,6 +17,7 @@ const Output = @import("ui/output.zig").Output;
 const theme = @import("ui/theme.zig");
 const session = @import("ui/interactive.zig");
 const reload = @import("ui/reload.zig");
+const sessions = @import("ui/sessions.zig");
 const modes = @import("provider/modes.zig");
 const thinking = @import("provider/thinking.zig");
 const pick = @import("config/pick.zig");
@@ -25,27 +28,33 @@ const browser_install = @import("browser/browser_install.zig");
 const term = @import("tools/term.zig");
 const inbox_mod = @import("agent/inbox.zig");
 const watch = @import("ui/watch.zig");
+const snapshot = @import("core/snapshot.zig");
+
+pub const panic = std.debug.FullPanic(interrupt.panic);
 
 const usage =
-    \\usage: mcode [options] [prompt...]
-    \\       mcode login [provider] [--manual] [--model NAME]
-    \\       mcode login <provider> --api-key - | --api-key-env VAR
-    \\       mcode logout <provider> | providers | models [provider]
-    \\       mcode usage [--json]
-    \\       mcode modes [provider] | thinking [provider]
-    \\       mcode plugins
-    \\       mcode watch [--no-open]
-    \\       mcode browser install | uninstall
-    \\       mcode lsp [install [language...]]
-    \\       mcode terminal [name]
-    \\       mcode inbox [list] | send NAME|ID [TEXT]
-    \\       mcode settings [list] | get <key> | set <key> <value> | unset <key>
-    \\       mcode settings trust [list|add|remove]
-    \\       mcode settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
+    \\usage: pengu [options] [prompt...]
+    \\       pengu login [provider] [--manual] [--model NAME]
+    \\       pengu login <provider> --api-key - | --api-key-env VAR
+    \\       pengu logout <provider> | providers | models [provider]
+    \\       pengu usage [--json]
+    \\       pengu trace analyze [--last N] [--json]
+    \\       pengu modes [provider] | thinking [provider]
+    \\       pengu plugins
+    \\       pengu watch [--no-open]
+    \\       pengu browser install | uninstall
+    \\       pengu lsp [install [language...]]
+    \\       pengu lsp rename [--apply] PATH LINE COLUMN NEW_NAME
+    \\       pengu terminal [name]
+    \\       pengu inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]
+    \\       pengu settings [list] | get <key> | set <key> <value> | unset <key>
+    \\       pengu settings trust [list|add|remove]
+    \\       pengu settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
     \\
     \\Opens an interactive session, or answers one prompt and exits when -p or
     \\--json is given or when stdin or stdout is not a terminal.
     \\
+    \\  -c, --continue         reopen the last conversation from this directory
     \\  -p, --print            answer on stdout, tool activity on stderr
     \\      --json             one JSON event per line on stdout
     \\      --no-tools         disable all tools and AGENTS.md context (single turn)
@@ -54,26 +63,27 @@ const usage =
     \\      --max-tokens N     cap output tokens (e.g. 4096)
     \\      --no-thinking      the same as --thinking off
     \\      --serve            persistent headless JSONL mode on stdin/stdout (implies --no-tools --json)
-    \\      --provider ID      claude, chatgpt, copilot, groq, … (mcode providers)
-    \\  -m, --model NAME       model to use (MCODE_MODEL)
-    \\      --mode MODE        none, standard, auto, flex, spot, priority, fast or
-    \\                         ultrafast, where offered (mcode modes, MCODE_MODE)
+    \\      --provider ID      claude, chatgpt, copilot, groq, … (pengu providers)
+    \\  -m, --model NAME       model to use (PENGU_MODEL)
+    \\      --mode MODE        none, standard, or a provider mode
+    \\                         (pengu modes [provider], PENGU_MODE)
     \\      --thinking LEVEL   auto, off, low, medium, high, xhigh, max and the
-    \\                         rest, as the model offers them (mcode thinking)
-    \\      --base-url URL     custom endpoint (MCODE_BASE_URL, key in MCODE_API_KEY)
+    \\                         rest, as the model offers them (pengu thinking)
+    \\      --base-url URL     custom endpoint (PENGU_BASE_URL, key in PENGU_API_KEY)
     \\      --protocol P       chat, anthropic or responses, for a custom endpoint
     \\  -V, --version          show version and exit
     \\  -h, --help             show this help
     \\
-    \\Run mcode providers for sign-in methods and key variables. Claude,
+    \\Run pengu providers for sign-in methods and key variables. Claude,
     \\ChatGPT, Copilot and OpenRouter support account sign-in. Hosted providers
     \\have default models. For local servers, choose a model; keys are optional.
-    \\Signing in makes a provider the default. mcode settings saves provider,
-    \\model, custom endpoint, protocol, and tracing defaults; flags and
+    \\Signing in makes a provider the default. pengu settings saves provider,
+    \\model, endpoint, protocol, isolation and tracing defaults; flags and
     \\environment variables win for one run, and credentials aren't settings.
-    \\mcode usage reports provider-reported token counts recorded locally; it
-    \\doesn't show a provider's remaining quota. MCODE_TRACE=0 or trace off
-    \\in settings turns recording off.
+    \\pengu usage reports provider-reported token counts recorded locally; it
+    \\doesn't show a provider's remaining quota. PENGU_TRACE=0 or trace off
+    \\in settings turns recording off. Trace analysis shows the 20 most recently
+    \\active tasks by default; use --last N to select up to 1000.
     \\
     \\Commands the model runs are not sandboxed and are not confirmed.
     \\
@@ -81,7 +91,7 @@ const usage =
     \\
 ;
 
-const version_string = "mcode 0.0.1\n";
+const version_string = "pengu 0.0.1\n";
 
 const Options = struct {
     print: bool = false,
@@ -106,6 +116,8 @@ const Options = struct {
     prompt: []const u8 = "",
     /// Set by `/reload`: a descriptor holding the session, or `check`.
     reload: ?[]const u8 = null,
+    /// Reopen the latest saved conversation from this directory.
+    resume_last: bool = false,
 };
 
 const commands = [_][]const u8{ "login", "logout", "providers", "models" };
@@ -122,21 +134,27 @@ pub fn main(init: std.process.Init) !u8 {
 
     // The experiment arm travels in the environment, so tool workers and
     // child agents can't drift into the other arm halfway through a run.
-    const harness_name = init.environ_map.get("MCODE_HARNESS") orelse "a";
+    const harness_name = init.environ_map.get("PENGU_HARNESS") orelse "a";
     const harness = std.meta.stringToEnum(script.Harness, harness_name) orelse
-        return usageError(err, "MCODE_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_tool, sread_slim, quant, web_vector, web_decide), not {s}", .{harness_name});
+        return usageError(err, "PENGU_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_native, sread_tool, sread_slim, quant, web_vector, web_decide), not {s}", .{harness_name});
 
     var args = init.minimal.args.iterate();
     _ = args.skip();
     const first = args.next();
     // A script's m.read and friends, before auth gets a chance to slow them down.
-    if (first) |word| if (eql(word, "--mcode-tool")) {
+    if (first) |word| if (eql(word, "--pengu-tool")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
         return script.worker(init.gpa, arena, io, init.environ_map, out, err, rest.items, harness);
     };
 
-    if (first) |word| if (eql(word, "--mcode-browser-host"))
+    if (first) |word| if (eql(word, "--pengu-snapshot")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |arg| try rest.append(arena, arg);
+        return snapshot.worker(arena, io, init.environ_map, out, rest.items);
+    };
+
+    if (first) |word| if (eql(word, "--pengu-browser-host"))
         return browser.host(init.gpa, arena, io, args.next() orelse return 2);
 
     if (first) |word| if (eql(word, "browser"))
@@ -144,6 +162,8 @@ pub fn main(init: std.process.Init) !u8 {
     if (first) |word| if (eql(word, "lsp")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
+        if (rest.items.len > 0 and eql(rest.items[0], "rename"))
+            return lsp.runRename(init.gpa, arena, io, init.environ_map, out, err, rest.items[1..]);
         return lsp.run(arena, io, init.environ_map, out, err, rest.items);
     };
     if (first) |word| if (eql(word, "terminal")) return term.attach(arena, io, init.environ_map, args.next() orelse "shared") catch |e| {
@@ -152,7 +172,7 @@ pub fn main(init: std.process.Init) !u8 {
             error.InvalidName => "a terminal name is 1 to 32 letters, digits, - or _",
             else => @errorName(e),
         };
-        try err.print("mcode: can't open the terminal: {s}\n", .{why});
+        try err.print("pengu: can't open the terminal: {s}\n", .{why});
         try err.flush();
         return 1;
     };
@@ -164,7 +184,21 @@ pub fn main(init: std.process.Init) !u8 {
         return script.worker(init.gpa, arena, io, init.environ_map, out, err, rest.items, harness);
     };
 
-    // Usage is a local report. It shouldn't load credentials or read stdin.
+    // Local reports do not load credentials or read stdin.
+    if (first) |word| if (eql(word, "trace")) {
+        if (!eql(args.next() orelse "", "analyze")) return usageError(err, "expected trace analyze [--last N] [--json]", .{});
+        var last: usize = 20;
+        var as_json = false;
+        while (args.next()) |arg| {
+            if (eql(arg, "--json")) {
+                as_json = true;
+            } else if (eql(arg, "--last")) {
+                last = std.fmt.parseInt(usize, args.next() orelse "", 10) catch 0;
+                if (last == 0 or last > analyze.max_tasks) return usageError(err, "--last needs a number from 1 to {d}", .{analyze.max_tasks});
+            } else return usageError(err, "unexpected argument {s}", .{arg});
+        }
+        return analyze.run(init.gpa, arena, io, init.environ_map, out, err, last, as_json);
+    };
     if (first) |word| if (eql(word, "usage")) {
         var as_json = false;
         while (args.next()) |arg| {
@@ -172,7 +206,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
         const path = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
             error.NoStateDirectory => {
-                try err.writeAll("mcode: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
+                try err.writeAll("pengu: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
                 try err.flush();
                 return 1;
             },
@@ -223,7 +257,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var a = auth.Auth.init(init.gpa, arena, io, init.environ_map) catch |e| switch (e) {
         error.InvalidAuthFile => {
-            try err.writeAll("mcode: the credential file isn't valid JSON; fix or remove it\n");
+            try err.writeAll("pengu: the credential file isn't valid JSON; fix or remove it\n");
             try err.flush();
             return 1;
         },
@@ -232,7 +266,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer a.deinit();
 
     // `/usage` asks for the model's context limit in a child it can abandon.
-    if (first) |word| if (eql(word, "--mcode-window")) {
+    if (first) |word| if (eql(word, "--pengu-window")) {
         var in_buf: [4096]u8 = undefined;
         var in = Io.File.stdin().readerStreaming(io, &in_buf);
         const text = try in.interface.allocRemaining(arena, .limited(64 * 1024));
@@ -253,18 +287,23 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     };
 
-    if (first) |word| if (eql(word, "--mcode-catalog")) {
+    if (first) |word| if (eql(word, "--pengu-catalog")) {
         if (!try loadSettings(&saved, err)) return 1;
         return pick.printCatalog(init.gpa, &a, &saved, out, err);
     };
 
-    if (first) |word| if (eql(word, "--mcode-kind")) {
+    if (first) |word| if (eql(word, "--pengu-goal-review") or eql(word, "--pengu-goal-checks")) {
+        if (!try loadSettings(&saved, err)) return 1;
+        return decide.printGoalReview(&a, &saved, out, eql(word, "--pengu-goal-checks"));
+    };
+
+    if (first) |word| if (eql(word, "--pengu-kind")) {
         if (!try loadSettings(&saved, err)) return 1;
         return decide.printKind(&a, &saved, out);
     };
 
     // A subscription's use, asked for by a picker that can stop waiting.
-    if (first) |word| if (eql(word, "--mcode-limits")) return pick.printLimit(&a, args.next() orelse return 2, out);
+    if (first) |word| if (eql(word, "--pengu-limits")) return pick.printLimit(&a, args.next() orelse return 2, out);
 
     if (first) |word| for (commands) |command| if (eql(word, command)) {
         var ui: login.Ui = .{ .out = out, .err = err, .io = io, .arena = arena };
@@ -277,7 +316,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (!try loadSettings(&saved, err)) return 1;
         return login.run(&a, &ui, command, options, &saved) catch |e| switch (e) {
             error.Auth => {
-                try err.print("mcode: {s}\n", .{a.message});
+                try err.print("pengu: {s}\n", .{a.message});
                 try err.flush();
                 return 1;
             },
@@ -306,13 +345,13 @@ pub fn main(init: std.process.Init) !u8 {
     var role_note: []const u8 = "";
     var undecided: ?settings_mod.Role = null;
     if (options.role) |name| {
-        if (!options.agent) return usageError(err, "--mcode-role is internal; use m.agent --role", .{});
+        if (!options.agent) return usageError(err, "--pengu-role is internal; use m.agent --role", .{});
         // Default is the parent's own selection, which the flags already
         // carried here, so naming it changes nothing.
         if (!eql(name, settings_mod.default_role)) {
             const role = saved.findRole(name) catch |e| switch (e) {
                 error.Settings => {
-                    try err.print("mcode: {s}\n", .{saved.message});
+                    try err.print("pengu: {s}\n", .{saved.message});
                     try err.flush();
                     return 1;
                 },
@@ -332,10 +371,10 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     if (options.agent_model orelse options.agent_provider) |_| {
-        if (!options.agent) return usageError(err, "--mcode-model is internal; use --model", .{});
+        if (!options.agent) return usageError(err, "--pengu-model is internal; use --model", .{});
         const model = options.agent_model orelse "";
         if (model.len == 0) {
-            try err.writeAll("mcode: m.agent --provider needs --model NAME; list them with \"$__mcode_exe\" models ID\n");
+            try err.writeAll("pengu: m.agent --provider needs --model NAME; list them with \"$__pengu_exe\" models ID\n");
             try err.flush();
             return 1;
         }
@@ -352,30 +391,59 @@ pub fn main(init: std.process.Init) !u8 {
             try out.flush();
             return 0;
         }
-        const fd = std.fmt.parseInt(i32, arg, 10) catch return usageError(err, "--mcode-reload is internal; use /reload", .{});
-        carried = reload.load(arena, io, fd) catch return usageError(err, "--mcode-reload is internal; use /reload", .{});
+        const fd = std.fmt.parseInt(i32, arg, 10) catch return usageError(err, "--pengu-reload is internal; use /reload", .{});
+        carried = reload.load(arena, io, fd) catch return usageError(err, "--pengu-reload is internal; use /reload", .{});
     }
 
     const stdin_tty = try Io.File.stdin().isTty(io);
     const interactive = !options.print and !options.json and !options.agent and !options.no_tools and !options.serve and stdin_tty and try Io.File.stdout().isTty(io);
-    const cwd = if (interactive) try std.process.currentPathAlloc(io, arena) else "";
+    var frames: tui.Frames = .init(init.gpa, out);
+    defer frames.deinit();
+    const screen = if (interactive) &frames.writer else out;
+    var store: sessions.Store = .{
+        .gpa = init.gpa,
+        .io = io,
+        .dir = if (!interactive) null else Trace.statePath(arena, init.environ_map, "sessions") catch |e| switch (e) {
+            error.NoStateDirectory => null,
+            else => return e,
+        },
+        .cwd = if (interactive) try std.process.currentPathAlloc(io, arena) else "",
+    };
+    defer store.deinit();
     const shading = theme.Shading.detect(init.environ_map.get("NO_COLOR"), init.environ_map.get("COLORTERM"));
     if (interactive) {
         theme.setShading(shading);
         theme.use(if (saved.theme) |id| theme.find(id) else null);
     }
-    if (interactive and !saved.trusts(cwd)) {
-        if (!try @import("ui/trust.zig").confirm(init.gpa, out, cwd)) return 1;
-        saved.setTrust(cwd, true) catch |e| {
-            try err.print("mcode: {s}\n", .{if (e == error.Settings) saved.message else @errorName(e)});
+    if (interactive and !saved.trusts(store.cwd)) {
+        if (!try @import("ui/trust.zig").confirm(init.gpa, screen, store.cwd)) return 1;
+        saved.setTrust(store.cwd, true) catch |e| {
+            try err.print("pengu: {s}\n", .{if (e == error.Settings) saved.message else @errorName(e)});
             try err.flush();
             return 1;
         };
     }
+    if (options.resume_last) {
+        if (!interactive) return usageError(err, "--continue needs an interactive session", .{});
+        const c = options.choice;
+        if (c.provider != null or c.model != null or c.base_url != null or c.protocol != null or c.mode != null or c.thinking != null)
+            return usageError(err, "--continue keeps the conversation's own model; change it with /model once it's open", .{});
+        const latest = store.openLatest(arena) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            try err.print("pengu: can't list the saved conversations in {s} ({t})\n", .{ store.dir.?, e });
+            try err.flush();
+            return 1;
+        };
+        carried = latest orelse {
+            try err.writeAll("pengu: no saved conversation to continue in this directory\n");
+            try err.flush();
+            return 1;
+        };
+    } else if (interactive) if (carried) |state| store.rejoin(state.session);
     var system_prompt: ?[]const u8 = null;
     if (options.system_file) |sf| {
         system_prompt = Io.Dir.cwd().readFileAlloc(io, sf, arena, .limited(1024 * 1024)) catch |e| {
-            try err.print("mcode: cannot read system file {s}: {t}\n", .{ sf, e });
+            try err.print("pengu: cannot read system file {s}: {t}\n", .{ sf, e });
             try err.flush();
             return 1;
         };
@@ -399,7 +467,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (undecided) |role| {
         // The first launch of a role can take a few seconds to decide, so
         // its row goes up before that.
-        Output.agentChoosing(std.fmt.parseInt(u8, init.environ_map.get("MCODE_AGENT_DEPTH") orelse "1", 10) catch 1, prompt);
+        Output.agentChoosing(std.fmt.parseInt(u8, init.environ_map.get("PENGU_AGENT_DEPTH") orelse "1", 10) catch 1, prompt);
         const outcome = try pick.run(init.gpa, &a, &saved, role, options.choice);
         role_note = outcome.note;
         if (outcome.role) |ready| {
@@ -409,7 +477,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (options.agent_thinking) |level| {
-        if (!options.agent) return usageError(err, "--mcode-thinking is internal; use m.agent --thinking", .{});
+        if (!options.agent) return usageError(err, "--pengu-thinking is internal; use m.agent --thinking", .{});
         options.choice.thinking = level;
     }
 
@@ -421,11 +489,11 @@ pub fn main(init: std.process.Init) !u8 {
             problem = a.message;
             break :signed_out auth.Config.signed_out;
         } else {
-            try err.print("mcode: {s}\n", .{a.message});
-            if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("MCODE_MODE") == null)
-                try err.writeAll("The mode is saved; clear it with mcode settings unset mode.\n");
-            if (a.thinking_rejected and options.choice.thinking == null and init.environ_map.get("MCODE_THINKING") == null)
-                try err.writeAll("The level is saved; clear it with mcode settings unset thinking.\n");
+            try err.print("pengu: {s}\n", .{a.message});
+            if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("PENGU_MODE") == null)
+                try err.writeAll("The mode is saved; clear it with pengu settings unset mode.\n");
+            if (a.thinking_rejected and options.choice.thinking == null and init.environ_map.get("PENGU_THINKING") == null)
+                try err.writeAll("The level is saved; clear it with pengu settings unset thinking.\n");
             try err.flush();
             return 1;
         },
@@ -437,19 +505,20 @@ pub fn main(init: std.process.Init) !u8 {
     var output: Output = .{
         .mode = if (interactive) .tty else if (options.agent) .agent else if (options.json or options.serve) .json else .text,
         .buffer_json = options.serve,
-        .out = out,
+        .out = screen,
         .err = err,
-        .allocator = arena,
+        // Output frees per-change scratch and evicted transcript entries out of order.
+        .allocator = init.gpa,
     };
     defer output.deinit();
     var servers: lsp.Pool = .{ .gpa = init.gpa, .io = io, .env = init.environ_map };
     defer servers.stop();
-    if (interactive and !eql(init.environ_map.get("MCODE_LSP") orelse "", "0")) output.servers = &servers;
+    if (interactive and !eql(init.environ_map.get("PENGU_LSP") orelse "", "0")) output.servers = &servers;
     output.shading = shading;
-    if (init.environ_map.get("MCODE_RETRIES")) |text|
+    if (init.environ_map.get("PENGU_RETRIES")) |text|
         provider.retries = std.fmt.parseInt(u8, text, 10) catch
-            return usageError(err, "MCODE_RETRIES must be a number from 0 to 255, not {s}", .{text});
-    const depth = if (init.environ_map.get("MCODE_AGENT_DEPTH")) |text|
+            return usageError(err, "PENGU_RETRIES must be a number from 0 to 255, not {s}", .{text});
+    const depth = if (init.environ_map.get("PENGU_AGENT_DEPTH")) |text|
         std.fmt.parseInt(u8, text, 10) catch 0
     else
         0;
@@ -460,25 +529,28 @@ pub fn main(init: std.process.Init) !u8 {
     // A session shows these itself, and a subagent's parent already has.
     if (!interactive and !options.agent) try plugins_mod.warn(plugins, err);
     // Messages are an extra: without a state directory the agent still works.
-    var inbox: ?inbox_mod.Inbox = if (no_tools) null else inbox_mod.Inbox.open(init.gpa, arena, io, init.environ_map, options.agent, carried != null) catch null;
+    var inbox: ?inbox_mod.Inbox = if (no_tools) null else inbox_mod.Inbox.open(init.gpa, arena, io, init.environ_map, options.agent, options.reload != null) catch null;
     defer if (inbox) |*box| box.deinit();
-    var agent: Agent = try .init(init.gpa, io, &provider, &output, config, depth, .{
+    var agent = Agent.init(init.gpa, io, &provider, &output, config, depth, .{
         .harness = harness,
-        .stats_dir = init.environ_map.get("MCODE_STATS_DIR"),
+        .stats_dir = init.environ_map.get("PENGU_STATS_DIR"),
+        .prompt_cache_routing = eql(init.environ_map.get("PENGU_PROMPT_CACHE_KEY") orelse "", "1"),
         .trace = if (trace) |*t| t else null,
         // Internal child state, like trace correlation: a root invocation
         // must probe the endpoint it actually resolved, and so must a role
         // that left its parent's.
-        .stream_options_rejected = options.agent and !moved and eql(init.environ_map.get("MCODE_STREAM_OPTIONS_REJECTED") orelse "", "1"),
+        .stream_options_rejected = options.agent and !moved and eql(init.environ_map.get("PENGU_STREAM_OPTIONS_REJECTED") orelse "", "1"),
         .no_tools = no_tools,
         .json_object = options.json_object,
         .max_tokens = options.max_tokens,
         .system_prompt = system_prompt,
+        .orientation = if (no_tools) "" else @import("agent/orientation.zig").build(arena, io, init.environ_map) catch "",
         .isolation = saved.isolation orelse .auto,
         .roles = try saved.rolesPrompt(),
         .plugins = plugins,
         .drivers = try script.driversPrompt(arena, harness, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), decide.resolve(&saved) != null, inbox != null),
         .inbox = if (inbox) |*box| box else null,
+        .trust = saved.trust(),
         .role = .{
             .name = options.role orelse "",
             .prompt = role_prompt,
@@ -494,8 +566,15 @@ pub fn main(init: std.process.Init) !u8 {
             error.NoStateDirectory => null,
             else => return e,
         },
-    });
+    }) catch |e| switch (e) {
+        error.BadRules => return 1,
+        else => return e,
+    };
     defer agent.deinit();
+    if (!interactive and !options.agent) if (agent.takeRulesNote()) |note| {
+        try err.print("pengu: {s}\n", .{note});
+        try err.flush();
+    };
 
     interrupt.install();
     if (interactive) {
@@ -509,7 +588,9 @@ pub fn main(init: std.process.Init) !u8 {
             error.NoStateDirectory => null,
             else => return e,
         };
-        try session.run(init.gpa, &agent, out, &connection, prompt, &saved, usage_path, carried);
+        // Someone who turned local recording off doesn't expect this either.
+        store.saving = trace != null;
+        try session.run(init.gpa, &agent, screen, &connection, prompt, &saved, usage_path, carried, &store, options.resume_last);
         return 0;
     }
     if (options.serve) {
@@ -533,8 +614,8 @@ pub fn main(init: std.process.Init) !u8 {
 /// Signing in can't repair a launch that names an unknown provider or a
 /// custom endpoint without a model; those are still errors in the shell.
 fn fixableInside(launch: auth.Auth.Choice, env: *const std.process.Environ.Map) bool {
-    if (launch.provider orelse env.get("MCODE_PROVIDER")) |id| return auth.find(id) != null;
-    return launch.base_url == null and env.get("MCODE_BASE_URL") == null;
+    if (launch.provider orelse env.get("PENGU_PROVIDER")) |id| return auth.find(id) != null;
+    return launch.base_url == null and env.get("PENGU_BASE_URL") == null;
 }
 
 const ServeRequest = struct {
@@ -613,7 +694,7 @@ fn serveLoop(gpa: std.mem.Allocator, io: Io, agent: *Agent, provider: *provider_
 fn loadSettings(saved: *Settings, err: *Io.Writer) !bool {
     saved.load() catch |e| switch (e) {
         error.Settings => {
-            try err.print("mcode: {s}\n", .{saved.message});
+            try err.print("pengu: {s}\n", .{saved.message});
             try err.flush();
             return false;
         },
@@ -657,17 +738,19 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
         } else if (eql(arg, "--system-file")) {
             options.system_file = it.next() orelse return missing(err, arg);
             options.no_tools = true;
-        } else if (eql(arg, "--mcode-reload")) {
+        } else if (eql(arg, "-c") or eql(arg, "--continue")) {
+            options.resume_last = true;
+        } else if (eql(arg, "--pengu-reload")) {
             options.reload = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--mcode-agent")) {
+        } else if (eql(arg, "--pengu-agent")) {
             options.agent = true;
-        } else if (eql(arg, "--mcode-role")) {
+        } else if (eql(arg, "--pengu-role")) {
             options.role = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--mcode-model")) {
+        } else if (eql(arg, "--pengu-model")) {
             options.agent_model = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--mcode-provider")) {
+        } else if (eql(arg, "--pengu-provider")) {
             options.agent_provider = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--mcode-thinking")) {
+        } else if (eql(arg, "--pengu-thinking")) {
             const value = it.next() orelse return missing(err, arg);
             options.agent_thinking = thinking.Level.parse(value) orelse {
                 _ = try usageError(err, "unknown thinking level {s}; use " ++ thinking.names, .{value});
@@ -715,7 +798,7 @@ fn parseLogin(it: *std.process.Args.Iterator, err: *Io.Writer) !login.Options {
     while (it.next()) |arg| {
         if (eql(arg, "--manual") or eql(arg, "--no-browser")) {
             options.manual = true;
-        } else if (eql(arg, "--mcode-levels")) {
+        } else if (eql(arg, "--pengu-levels")) {
             options.levels = true;
         } else if (eql(arg, "--model") or eql(arg, "-m")) {
             options.model = it.next() orelse return missingLogin(err, arg);
@@ -754,7 +837,7 @@ fn missingLogin(err: *Io.Writer, arg: []const u8) !login.Options {
 }
 
 fn usageError(err: *Io.Writer, comptime fmt: []const u8, args: anytype) !u8 {
-    try err.print("mcode: " ++ fmt ++ "\nTry mcode --help.\n", args);
+    try err.print("pengu: " ++ fmt ++ "\nTry pengu --help.\n", args);
     try err.flush();
     return 2;
 }
@@ -763,22 +846,34 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+test "panics go through the handler that restores the terminal" {
+    try std.testing.expect(panic == std.debug.FullPanic(interrupt.panic));
+}
+
 test {
+    _ = interrupt;
     _ = @import("core/json.zig");
     _ = @import("agent/goal.zig");
+    _ = @import("agent/rules.zig");
     _ = @import("agent/plan.zig");
+    _ = @import("agent/compact.zig");
     _ = inbox_mod;
     _ = @import("ui/project.zig");
+    _ = @import("ui/output.zig");
     _ = @import("provider/limits.zig");
     _ = @import("provider/muse.zig");
+    _ = @import("provider/antigravity.zig");
+    _ = @import("provider/agy_acp.zig");
     _ = @import("provider/muse_diff.zig");
     _ = @import("ui/image.zig");
     _ = @import("ui/logos.zig");
     _ = @import("ui/model_name.zig");
+    _ = @import("ui/notify.zig");
     _ = @import("provider/sse.zig");
     _ = @import("tools/tools.zig");
     _ = @import("tools/change.zig");
     _ = @import("tools/term.zig");
+    _ = @import("tools/job.zig");
     _ = lsp;
     _ = @import("browser/browser_install.zig");
     _ = script;
@@ -786,12 +881,16 @@ test {
     _ = auth;
     _ = session;
     _ = reload;
+    _ = sessions;
     _ = modes;
     _ = thinking;
     _ = pick;
     _ = decide;
     _ = watch;
+    _ = snapshot;
+    _ = @import("ui/undo.zig");
     _ = usage_mod;
+    _ = analyze;
     _ = settings_mod;
     _ = @import("ui/settings_overlay.zig");
     _ = @import("tools/web_search.zig");

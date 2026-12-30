@@ -200,7 +200,7 @@ fn plain(text: []const u8) bool {
     return true;
 }
 
-/// `mcode plugins`
+/// `pengu plugins`
 pub fn report(set: Set, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (set.plugins.len == 0 and set.problems.len == 0) try out.print("No plugins in {s}\n", .{set.path});
     for (set.plugins) |plugin| {
@@ -215,7 +215,7 @@ pub fn report(set: Set, out: *Io.Writer, err: *Io.Writer) !u8 {
 }
 
 pub fn warn(set: Set, err: *Io.Writer) !void {
-    for (set.problems) |problem| try err.print("mcode: {s}\n", .{problem});
+    for (set.problems) |problem| try err.print("pengu: {s}\n", .{problem});
     try err.flush();
 }
 
@@ -263,7 +263,7 @@ test "no plugin directory means nothing in the prompt" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const set = try loadFrom(a, testing.io, "/nonexistent/mcode/plugins");
+    const set = try loadFrom(a, testing.io, "/nonexistent/pengu/plugins");
     try testing.expectEqual(0, set.problems.len);
     try testing.expectEqualStrings("", try set.prompt(a));
 }

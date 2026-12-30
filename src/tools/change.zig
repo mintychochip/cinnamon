@@ -28,6 +28,10 @@ const max_report = 3500;
 const max_line = 160;
 const max_removed = 16;
 const max_added = 24;
+/// A longer write shows this many lines from each end, around a gap.
+const write_edge = 3;
+/// Lines of a write worth keeping to unfold later.
+const max_whole = 2000;
 
 /// The replaced text widened to whole lines on both sides.
 pub fn ofEdit(path: []const u8, before: []const u8, after: []const u8, at: usize, old_len: usize, new_len: usize) Change {
@@ -50,9 +54,15 @@ fn split(arena: Allocator, text: []const u8) ![]const []const u8 {
     return out.items;
 }
 
-/// Tabs separate fields, so content trades them for spaces.
+/// Tabs separate fields, so content trades them for spaces. `max` bounds
+/// the bytes that come out, before the ellipsis.
 fn appendField(out: *std.ArrayList(u8), arena: Allocator, text: []const u8, max: usize) !void {
-    var end = @min(text.len, max);
+    var end: usize = 0;
+    var size: usize = 0;
+    while (end < text.len) : (end += 1) {
+        size += if (text[end] == '\t') 4 else 1;
+        if (size > max) break;
+    }
     while (end > 0 and end < text.len and text[end] & 0xC0 == 0x80) end -= 1;
     for (text[0..end]) |c| switch (c) {
         '\t' => try out.appendSlice(arena, "    "),
@@ -101,13 +111,35 @@ pub fn encode(arena: Allocator, change: Change, depth: u8) ![]const u8 {
     try appendField(&out, arena, change.path, 300);
     try out.print(arena, "\t{d}\t{d}", .{ old.len, new.len });
     try appendLines(&out, arena, '-', old[0..@min(old.len, max_removed)], max_report / 2);
-    try appendLines(&out, arena, '+', new[0..@min(new.len, max_added)], max_report);
+    // A gap that hid a single line would take the row it saved.
+    if (change.kind == .write and new.len > 2 * write_edge + 1) {
+        try appendLines(&out, arena, '+', new[0..write_edge], max_report);
+        try appendLines(&out, arena, '+', new[new.len - write_edge ..], max_report);
+    } else try appendLines(&out, arena, '+', new[0..@min(new.len, max_added)], max_report);
     return out.items;
+}
+
+/// One hunk of a diff, for `/diff`. What it shows is how `full` begins, so
+/// a long one can unfold in place.
+pub fn hunk(arena: Allocator, path: []const u8, line: usize, old: []const []const u8, new: []const []const u8) !struct { text: []const u8, full: []const u8 } {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "edit\t0\t0\t{d}\t0\t", .{line});
+    try appendField(&out, arena, path, 300);
+    try out.print(arena, "\t{d}\t{d}", .{ old.len, new.len });
+    const all = std.math.maxInt(usize);
+    try appendLines(&out, arena, '-', old[0..@min(old.len, max_removed)], all);
+    if (old.len <= max_removed) try appendLines(&out, arena, '+', new[0..@min(new.len, max_added)], all);
+    var full: std.ArrayList(u8) = .empty;
+    if ((old.len > max_removed or new.len > max_added) and old.len + new.len <= max_whole) {
+        try appendLines(&full, arena, '-', old, all);
+        try appendLines(&full, arena, '+', new, all);
+    }
+    return .{ .text = out.items, .full = if (full.items.len > 0) full.items[1..] else "" };
 }
 
 /// Subagents report what they change, but not everything they read.
 pub fn send(arena: Allocator, env: *const std.process.Environ.Map, change: Change) void {
-    const depth = std.fmt.parseInt(u8, env.get("MCODE_AGENT_DEPTH") orelse "0", 10) catch 0;
+    const depth = std.fmt.parseInt(u8, env.get("PENGU_AGENT_DEPTH") orelse "0", 10) catch 0;
     if (depth > 0 and change.kind == .read) return;
     // The script may have pointed fd 3 at a file of its own.
     const get_pipe_size = 1032;
@@ -177,6 +209,50 @@ pub const Report = struct {
     pub fn count(r: *const Report) usize {
         return if (r.lines.len == 0) 0 else 1 + std.mem.countScalar(u8, r.lines, '\t');
     }
+
+    /// The same write with every line in it, from the file's text. Null
+    /// when nothing is hidden, it's too long to keep, or the text isn't
+    /// what the report describes any more.
+    pub fn whole(r: *const Report, arena: Allocator, text: []const u8) !?Report {
+        if (r.kind != .write or r.removed != 0 or r.hidden() == 0 or r.added > max_whole) return null;
+        const lines = try split(arena, if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text);
+        if (lines.len != r.added) return null;
+        var out: std.ArrayList(u8) = .empty;
+        try appendLines(&out, arena, '+', lines, std.math.maxInt(usize));
+        var full = r.*;
+        full.lines = out.items[1..];
+        const head, const tail = r.ends();
+        if (!std.mem.startsWith(u8, full.lines, head) or full.lines[head.len] != '\t' or !std.mem.endsWith(u8, full.lines, tail)) return null;
+        return full;
+    }
+
+    /// The lines on either side of the gap; the second keeps its tab.
+    fn ends(r: *const Report) struct { []const u8, []const u8 } {
+        var at: usize = 0;
+        for (0..r.gap()) |i| at = std.mem.findScalarPos(u8, r.lines, at + @intFromBool(i > 0), '\t') orelse r.lines.len;
+        return .{ r.lines[0..at], r.lines[at..] };
+    }
+
+    /// This report's share of `whole`'s marks, one per byte of its lines.
+    pub fn endMarks(r: *const Report, arena: Allocator, marks: []const u8) ![]const u8 {
+        const head, const tail = r.ends();
+        // Every line has a sign, and a tab beside all but the first.
+        const before = head.len + 1 -| 2 * r.gap();
+        const after = tail.len -| 2 * (r.count() - r.gap());
+        if (marks.len < before + after) return "";
+        return std.mem.concat(arena, u8, &.{ marks[0..before], marks[marks.len - after ..] });
+    }
+
+    /// Changed lines the report leaves out.
+    pub fn hidden(r: *const Report) usize {
+        return r.removed + r.added - r.count();
+    }
+
+    /// How many shown lines come before the hidden ones: a write's lines
+    /// go on after them, and an edit's stop there.
+    pub fn gap(r: *const Report) usize {
+        return if (r.kind == .write) @min(write_edge, r.count()) else r.count();
+    }
 };
 
 test "an edit reports only the lines that changed, bounded and parseable" {
@@ -200,8 +276,42 @@ test "an edit reports only the lines that changed, bounded and parseable" {
     const text = try encode(a, .{ .kind = .write, .path = "big", .new = big }, 0);
     try testing.expect(text.len <= max_report);
     const wrote = Report.parse(text).?;
-    try testing.expect(wrote.added == 200 and wrote.count() > 10 and wrote.count() < 200);
+    try testing.expect(wrote.added == 200 and wrote.count() == 6 and wrote.gap() == 3 and wrote.hidden() == 194);
+
+    // Both ends of a write, and all of it when the gap would save nothing.
+    const long = Report.parse(try encode(a, .{ .kind = .write, .path = "a", .new = "1\n2\n3\n4\n5\n6\n7\n8\n" }, 0)).?;
+    try testing.expectEqualStrings("+1\t+2\t+3\t+6\t+7\t+8", long.lines);
+    const whole = (try long.whole(a, "1\n2\n3\n4\n5\n6\n7\n8\n")).?;
+    try testing.expectEqualStrings("+1\t+2\t+3\t+4\t+5\t+6\t+7\t+8", whole.lines);
+    try testing.expectEqual(0, whole.hidden());
+    try testing.expectEqualStrings("abcfgh", try long.endMarks(a, "abcdefgh"));
+    for ([_][]const u8{ "", "1\n2\n3\n", "1\n2\n3\n4\n5\n6\n7\nnew\n", "1\n2\n30\n4\n5\n6\n7\n8\n" }) |moved|
+        try testing.expectEqual(null, try long.whole(a, moved));
+    const short = Report.parse(try encode(a, .{ .kind = .write, .path = "a", .new = "1\n2\n3\n4\n5\n6\n7\n" }, 0)).?;
+    try testing.expect(short.count() == 7 and short.hidden() == 0);
+    // Tabs widen, and the last lines still have to fit.
+    const tabs = try a.alloc(u8, 10_000);
+    for (tabs, 0..) |*c, i| c.* = if (i % 500 == 499) '\n' else '\t';
+    try testing.expectEqual(6, Report.parse(try encode(a, .{ .kind = .write, .path = "a", .new = tabs }, 0)).?.count());
 
     for ([_][]const u8{ "", "edit\t1", "edit\t1\t9\t1\t0\tp\t0\t0", "edit\t1\t0\t1\t0\tp\t0\t0\t+x", "edit\t1\t0\t1\t0\tp\t1\t1\t?x" }) |bad|
         try testing.expect(Report.parse(bad) == null);
+}
+
+test "a diff's hunk shows how it begins and unfolds to all of it" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const added = Report.parse((try hunk(a, "a", 3, &.{}, &.{ "x", "" })).text).?;
+    try testing.expect(added.removed == 0 and added.line == 3);
+    try testing.expectEqualStrings("+x\t+", added.lines);
+    const olds: [64][]const u8 = @splat("old");
+    const news: [64][]const u8 = @splat("new");
+    for ([_][2]usize{ .{ 20, 5 }, .{ 2, 40 } }) |size| {
+        const card = try hunk(a, "a", 1, olds[0..size[0]], news[0..size[1]]);
+        const report = Report.parse(card.text).?;
+        try testing.expect(report.hidden() > 0 and std.mem.startsWith(u8, card.full, report.lines));
+        try testing.expectEqual(size[0] + size[1], 1 + std.mem.countScalar(u8, card.full, '\t'));
+    }
 }

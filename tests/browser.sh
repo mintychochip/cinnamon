@@ -2,10 +2,10 @@
 # Installs the extension into a real browser and drives a page with it.
 # Nothing outside a temporary directory changes: bubblewrap covers the
 # system extension folders, and a stand-in for pkexec writes to the cover.
-# Usage: tests/browser.sh [google-chrome|chromium|brave-browser] [mcode]
+# Usage: tests/browser.sh [google-chrome|chromium|brave-browser] [pengu]
 set -euo pipefail
-browser=${1:-google-chrome} mcode=$(realpath "${2:-zig-out/bin/mcode}")
-if [[ -z ${MCODE_BROWSER_TEST-} ]]; then
+browser=${1:-google-chrome} pengu=$(realpath "${2:-zig-out/bin/pengu}")
+if [[ -z ${PENGU_BROWSER_TEST-} ]]; then
   d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
   mkdir -p "$d"/{home,bin,chrome,chromium}
   ln -s "$(command -v "$browser")" "$d/bin/$browser"
@@ -14,14 +14,14 @@ if [[ -z ${MCODE_BROWSER_TEST-} ]]; then
   [[ -d /usr/share/google-chrome/extensions ]] && binds+=(--bind "$d/chrome" /usr/share/google-chrome/extensions)
   [[ -d /usr/share/chromium/extensions ]] && binds+=(--bind "$d/chromium" /usr/share/chromium/extensions)
   bwrap --dev-bind / / "${binds[@]}" --unshare-pid --proc /proc --die-with-parent \
-    env MCODE_BROWSER_TEST="$d" HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" XDG_STATE_HOME="$d/home/state" \
-    PATH="$d/bin:/usr/bin:/bin" bash "$0" "$browser" "$mcode"
+    env PENGU_BROWSER_TEST="$d" HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" XDG_STATE_HOME="$d/home/state" \
+    PATH="$d/bin:/usr/bin:/bin" bash "$0" "$browser" "$pengu"
   exit
 fi
-d=$MCODE_BROWSER_TEST
-b() { "$mcode" --mcode-tool browser "$@"; }
+d=$PENGU_BROWSER_TEST
+b() { "$pengu" --pengu-tool browser "$@"; }
 has() { [[ $1 == *"$2"* ]] || { printf 'FAILED: wanted %s in:\n%s\n' "$2" "$1" >&2; exit 1; }; echo "ok $2"; }
-"$mcode" browser install; "$mcode" browser install >/dev/null
+"$pengu" browser install; "$pengu" browser install >/dev/null
 [[ $(wc -l <"$d/asked") == 1 ]] && echo 'ok one password prompt, none when nothing changed'
 mkdir "$d/www"
 cat >"$d/www/index.html" <<'H'
@@ -76,7 +76,7 @@ python3 -m http.server -d "$d/www" --bind 127.0.0.1 8931 >/dev/null 2>&1 &
 # its default profile. This one uses the host manifest install just wrote.
 case $browser in google-chrome*) p=google-chrome ;; brave*) p=BraveSoftware/Brave-Browser ;; *) p=chromium ;; esac
 mkdir "$d/profile"; ln -s "$XDG_CONFIG_HOME/$p/NativeMessagingHosts" "$d/profile/NativeMessagingHosts"
-python3 "$d/browser.py" "$(cat "$XDG_STATE_HOME/mcode/browser/id")" "$browser" --user-data-dir="$d/profile" --remote-debugging-pipe --enable-unsafe-extension-debugging --no-sandbox --ozone-platform=headless --ozone-override-screen-size=1600,1200 --window-size=1280,900 --no-first-run --no-default-browser-check http://127.0.0.1:8931/two.html >"$d/log" 2>&1 &
+python3 "$d/browser.py" "$(cat "$XDG_STATE_HOME/pengu/browser/id")" "$browser" --user-data-dir="$d/profile" --remote-debugging-pipe --enable-unsafe-extension-debugging --no-sandbox --ozone-platform=headless --ozone-override-screen-size=1600,1200 --window-size=1280,900 --no-first-run --no-default-browser-check http://127.0.0.1:8931/two.html >"$d/log" 2>&1 &
 driver=$!
 for _ in $(seq 60); do b tabs >/dev/null 2>&1 && break; sleep .5; done
 has "$(b tabs)" 'no tabs'
@@ -126,16 +126,16 @@ P
 b open http://127.0.0.1:8931/big.html >/dev/null
 page=$(b read); [[ ${#page} -gt 10000 ]] && echo "ok control read is the whole page (${#page} bytes)"
 has "$(b changes 2>&1 || true)" 'usage:'
-page=$(MCODE_HARNESS=web_vector b read 'delete invoice 42 Acme')
+page=$(PENGU_HARNESS=web_vector b read 'delete invoice 42 Acme')
 has "$page" 'Invoice 42'; has "$page" 'Cookies'
 [[ $page != *'Invoice 99'* && ${#page} -lt 7000 ]] && echo "ok goal read is narrow (${#page} bytes)"
-has "$(MCODE_HARNESS=web_vector b read)" 'outline'
-has "$(MCODE_HARNESS=web_vector b read 'quantum chromodynamics')" 'Nothing on the page matched'
+has "$(PENGU_HARNESS=web_vector b read)" 'outline'
+has "$(PENGU_HARNESS=web_vector b read 'quantum chromodynamics')" 'Nothing on the page matched'
 number=$(printf '%s' "$page" | grep -o '\[[0-9]* button "Delete"\]' | head -1 | grep -o '[0-9]*')
-MCODE_HARNESS=web_vector b read 'delete invoice 42 Acme' >/dev/null
+PENGU_HARNESS=web_vector b read 'delete invoice 42 Acme' >/dev/null
 b eval "document.querySelectorAll('tr')[41].remove();out.textContent='Invoice 42 was deleted.'" >/dev/null
-changed=$(MCODE_HARNESS=web_vector b changes)
+changed=$(PENGU_HARNESS=web_vector b changes)
 has "$changed" 'went away:'; [[ ${#changed} -lt 4000 ]] && echo "ok changes is a diff (${#changed} bytes)"
 [[ -n $number ]] && echo "ok goal read numbers its controls ($number)"
-"$mcode" browser uninstall
+"$pengu" browser uninstall
 [[ -z $(ls "$d/chrome" "$d/chromium" | grep json || true) ]] && echo 'ok uninstall removes registration'

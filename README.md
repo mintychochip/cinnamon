@@ -74,7 +74,9 @@ own prompt would otherwise have it hand-draw boxes in a text fence. A `chart` fe
 nested code fences highlighted. Code fences colour keywords, types, strings
 and comments for the common languages, from Go, Odin, Zig, Rust and C to
 Python, TypeScript, SQL and HTML; `src/tui/languages.zig` has the whole list, and
-a new language is one entry there. A tool call runs
+a new language is one entry there. In Ghostty and Kitty the fence's label is
+the language's colour icon, from `src/tui/language_icons.zig`; other terminals
+and languages without an icon show the name. A tool call runs
 as one live line and settles in place with its outcome; successful output
 doesn't enter scrollback, and failures keep their diagnostic tail. A shell
 row says what the work was rather than repeating the shell that did it.
@@ -94,10 +96,15 @@ script runs, each `m.read` shows its file and line range, and each `m.edit`
 and `m.write` shows the lines it changed, up to 24 added and 16 removed.
 A write longer than 7 lines folds to its first and last three. Hover its
 header or fold row and click to open it in place, and click again to close it.
-Clicks need mouse reporting, which the terminal's own wheel and drag selection
-can't share, so scrolling hands the mouse to the terminal for a second and
-dragging for five, or until your next key. The notch or drag that starts it is
-spent on that, and clicks on cards do nothing meanwhile.
+Click a web link in a reply to open it in your default browser. Ctrl-click
+also works when the terminal forwards it. Dragging does not open links.
+The wheel scrolls recent transcript rows while links and cards stay clickable.
+While you’re scrolled up, new output waits without moving the rows you’re
+reading. Scroll back to the bottom or type to catch up. Drag to highlight
+visible text. Release to copy it in terminals that allow OSC 52 clipboard
+writes. The highlight holds the view still until you click, scroll, press
+Esc or type. In Ghostty, use Shift-drag for native selection and Shift-wheel
+for older terminal scrollback.
 `PENGU_MOUSE=0` leaves the mouse alone, and cards stay folded.
 Subagents show their edits and writes but not their reads. This is only for
 you: the model gets the same results as before, headless tool lines use the
@@ -163,15 +170,60 @@ seen straight on. Everything is read natively, so no CAD program is needed.
 Models can be up to 64 MB. A file that can't be drawn, DWG and SolidWorks
 or other native CAD files included, stays a link.
 
+For an export that changes while the agent works, use `/pin path/to/part.step`
+(or have the agent call `m.pin path/to/part.step` in an interactive script).
+One fixed image area above the composer follows saves at that path, even
+between turns. Only the image changes: updates add no captions, revision
+labels or transcript entries. Ghostty and kitty draw real pixels; other
+terminals use half-block cells. Pin before exporting if you like. Missing or
+incomplete saves leave the last good image in place.
+`/unpin` or `m.pin --clear` removes it. A pin follows files visible to this
+terminal, not unmerged edits in an isolated subagent workspace. Use ordinary
+image Markdown for a snapshot you want in the transcript.
+
+You can also pin a changing PNG, JPEG or BMP, or play a local video with
+`/pin demo.mp4` (also WebM, MOV, MKV, AVI, TS, M4V and animated GIF).
+For a live feed, type `/pin http://localhost:8080/live.m3u8` with a direct
+HTTP(S) media URL, not a web page. Only the slash command accepts URLs;
+`m.pin` stays local. Video needs `ffmpeg` on PATH and plays silently at
+8 frames per second. Outside tmux, Kitty and Ghostty get 384×192 pixel frames; other
+terminals use up to 80×40 half-block pixels, depending on window size.
+The final frame stays visible.
+Pin again to replay or reconnect, or `/unpin` to stop.
+
+To try it, pin `/pin /tmp/bracket.step` and run
+`python3 examples/live-step/revisions.py bracket /tmp/bracket.step` from another
+shell. The same demo also accepts `enclosure` and `knob`.
+
 - `/clear` clears the screen without resetting the conversation (Ctrl-L).
+- `/handoff [next task]` starts a fresh conversation and immediately
+  continues the work. For example, `/handoff test the parser on empty files`
+  asks for a summary focused on that task, then sends the task as your next
+  prompt. Without a task, pengu sends `continue`. The new conversation gets
+  the summary and the last request (up to 8 KiB), not raw tool results or
+  old turns. The files and working directory stay the same. This costs one
+  summary request plus the normal work turn. The original stays in `/resume`;
+  if it cannot be saved or the summary fails, pengu does not switch.
+- `/shake` trims older tool output locally, without a model request. It keeps
+  the two newest batches intact. For older results of at least 4 KiB, it
+  keeps the beginning and end, marking the gap. Prompts, replies and tool
+  calls stay intact. This can invalidate the prompt cache. As with `/compact`,
+  pengu tries to save the full conversation for `/resume` first.
 - `/compact` has the model summarize the older part of the conversation to
   free context. Add what matters most after it, as in
   `/compact keep the API decisions`. The latest request stays word for word,
-  and so do recent turns when they're small. pengu also does this by itself
-  at 80% of the model's context window, between turns or in the middle of one,
-  when the provider reports the window's size. Each time costs one request
-  and a prompt cache miss, and a summary can lose details, so the full
-  conversation is saved first and `/resume` lists it. If that save fails,
+  unless it exceeds 8 KiB. Small recent turns also stay intact.
+- `/compact auto` chooses a method now. With a known context window, the
+  same selector runs by default at 80% usage, between turns or mid-turn.
+  It tries `/shake` first. If trimming would bring usage to 70% or less,
+  no model request is needed. Otherwise it summarizes the original context:
+  below 90% it keeps small recent turns, and at 90% or above it uses a
+  handoff brief without replaying old turns. Unlike `/handoff`, this does
+  not launch a new task. Without a known window, `/compact auto` trims if
+  possible and otherwise uses a normal summary.
+  Each summary costs one request and a prompt cache miss. A summary can
+  lose details, so pengu saves the full conversation first and lists it
+  in `/resume`. If that save fails,
   pengu says so, and an earlier one stays as it was. If the summary fails,
   the conversation stays as it was.
 - `/goal TEXT` works toward a goal across as many turns as it takes. When
@@ -234,6 +286,11 @@ or other native CAD files included, stays a link.
   50-turn pause work the same, and only one of the two can be active. Without a target
   or limit in TEXT it keeps experimenting until it pauses. These rules are
   instructions to the model, not a sandbox, and every turn uses tokens.
+- `/wpm` shows the reply speed. Set it for this session with `/wpm 180`
+  (30–600 words per minute), or use `/wpm 0` for instant output. Set
+  `PENGU_WPM` to change the startup default of 180. Interactive replies
+  pause at punctuation and catch up on long bursts. Tools and piped output
+  do not wait for playback.
 - `/model` opens the model picker itself, for the model pengu starts on.
   Every signed-in provider sits under its own heading, typing filters, and
   Tab reaches the model roles. The highlighted model's thinking levels sit
@@ -253,7 +310,8 @@ or other native CAD files included, stays a link.
   roles live in `/model` instead. Choosing the default model there moves
   this session to it, mid-turn from the next prompt, and keeps the
   conversation. A model on a different API (say Anthropic to OpenAI), or a
-  move to or from Muse Code, can't read it, so that one starts with `/new`.
+  move to or from Muse Code or Antigravity, can't read it, so that one
+  starts with `/new`.
 - `/resume` lists the other conversations saved from this directory, and
   Enter reopens one with its model and your prompts. Type to filter by title,
   use ↑/↓ or Page Up/Down to choose, and Ctrl-U to clear the filter. `pengu --continue` (`-c`)
@@ -369,6 +427,30 @@ pengu's tools, `m.agent` and `--no-tools` don't apply, and a message sent
 mid-turn waits for the turn to end. `pengu login muse-code` uses the sign-in
 `muse` already has, or starts one.
 
+`antigravity` works the same way for a Google Antigravity plan, through the
+installed and unmodified `agy` command. A session keeps one `agy acp` process
+open and talks to it over the Agent Client Protocol. When agy wants to run or
+change something its own settings don't already allow, pengu shows the request
+with Deny selected, so Enter alone never approves. `-p`, `--json` and
+subagents use agy's headless mode instead, where agy refuses whatever would
+need approval; add rules under `permissions.allow` in agy's settings for
+those. `pengu login antigravity` uses the sign-in `agy` already has, or
+starts one, and `pengu models antigravity` lists each model once, since
+`--thinking` picks the level. `/model` offers the same list with each
+model's levels, and moving between them keeps the conversation. `/usage`
+shows agy's own count of the context and what's left of the plan; Gemini
+models and the others have separate limits, and a role set to `auto` treats
+them that way.
+
+[Google's terms](https://antigravity.google/terms), as read in December 2026,
+permit wrapping the unmodified harness in another interface over ACP, headless
+mode, and calling it as a subagent. They forbid using Antigravity credentials
+outside agy, bypassing agy, using it as a raw model behind another agent loop,
+and sharing an account. So agy runs its own loop, tools and prompt; pengu
+never reads its credentials, never passes `--dangerously-skip-permissions`,
+and doesn't offer `--no-tools` or `--serve` with it. For Gemini models with
+pengu's own tools, use `google` with an API key.
+
 `muse` reaches the same models with pengu's own tools, through Meta's
 pay-as-you-go Model API and a key from dev.meta.ai.
 
@@ -447,7 +529,7 @@ setting: Claude 4.6 and Mistral Small don't think at all without a field,
 while GLM, Kimi and MiniMax default to their top level. Underneath, pengu
 sends each provider its own form — adaptive thinking plus effort on
 Anthropic, `reasoning.effort` on Responses, a toggle on Novita, a token
-budget on SiliconFlow, Muse Code's own `--reasoning-effort` — and it
+budget on SiliconFlow, Muse Code's own `--reasoning-effort`, agy's `--effort` — and it
 carries the reasoning back where the provider wants it. That last part is
 what keeps a tool loop thinking instead of starting over at every call:
 Claude's signed blocks, Responses' encrypted items, DeepSeek's
@@ -534,8 +616,8 @@ var put it somewhere else. You never have to know or enter a model ID.
 The list opens at once and fills in as each provider answers; you can
 filter and choose while the rest are loading.
 
-`/settings` has seven rows: provider login, decision model, theme, isolation,
-token stats, notifications, and Christmas mode. Typing searches those settings by name, by the words kept for
+`/settings` has eight rows: provider login, decision model, theme, isolation,
+token stats, notifications, Christmas mode, and compaction. Typing searches those settings by name, by the words kept for
 them, and by what they currently say, so `decider`, `api key`, `token` and
 a theme's own name all land on the right row. Arrows and Tab move through
 the matches, Enter opens one, Esc clears a query before a second Esc
@@ -545,6 +627,15 @@ local server — then fetches that provider's catalog as a shortcut to
 default. `L` signs in to a provider again, and Esc steps back without
 changing the model. Login and catalog requests don't block a running
 turn, whose output keeps landing above the panel.
+
+Open **Compaction** with `./settings compaction` or search for `context`
+in `/settings`. Choose a method with ↑/↓ and press Enter to save. At 80%
+of a known context window, `auto` (default) chooses a method, `shake` only
+trims old tool output, `compact` summarizes with recent turns, and `handoff`
+uses a brief without recent turns. `off` disables background cleanup. With
+`shake` or `off`, the window can fill up. Manual commands still work.
+The choice applies at the next context check and persists across sessions.
+From a shell, use `pengu settings set compaction auto`.
 
 The Theme row (or `/settings theme`) lists Terminal, Catppuccin Mocha,
 Dracula, Tokyo Night, Nord, Rosé Pine, Gruvbox Dark, One Dark, Solarized
@@ -620,7 +711,7 @@ each one came from:
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
 `anthropic`, or `responses`, for a custom endpoint), `mode`, `thinking`, `trace` (`on`
-or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `isolation`, `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
+or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `isolation`, `compaction`, `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and
@@ -1080,6 +1171,14 @@ keyboard.
 
     target=$(m.ask 'Which release should I prepare?' stable preview)
     printf 'Selected: %s\n' "$target"
+
+For a questionnaire, use one call with `--` between questions:
+
+    m.ask --batch "Which release?" stable preview -- "Branch name?" -- "Deploy?" yes no
+
+The composer numbers up to 16 questions and shows one at a time. Esc skips
+just that question. After the last prompt the script receives one ordered
+JSON array of `{question, answer}` objects, with `null` for skipped answers.
 
 `m.inbox` lets the pengu agents you're running, in any directory, leave each
 other messages. An agent is named after its first prompt, such as

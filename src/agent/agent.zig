@@ -6,7 +6,10 @@ const json = @import("../core/json.zig");
 const image = @import("../ui/image.zig");
 const script = @import("../tools/script.zig");
 const goal = @import("goal.zig");
+const rules_mod = @import("rules.zig");
 const plan_mod = @import("plan.zig");
+const compaction = @import("compact.zig");
+const Compaction = @import("../config/settings.zig").Compaction;
 const inbox_mod = @import("inbox.zig");
 const Inbox = inbox_mod.Inbox;
 const plugins_mod = @import("../config/plugins.zig");
@@ -23,9 +26,11 @@ const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
 const limits = @import("../provider/limits.zig");
 const muse = @import("../provider/muse.zig");
+const antigravity = @import("../provider/antigravity.zig");
+const agy_acp = @import("../provider/agy_acp.zig");
 
 const preamble =
-    \\You are mcode, a coding agent working in the user's terminal.
+    \\You are pengu, a coding agent working in the user's terminal.
     \\Look at the relevant code before changing it. Prefer m.edit over m.write for existing files. Check your work when a quick check exists.
 ;
 const tail = "\nBe concise. Say what you did and anything that failed.";
@@ -36,6 +41,7 @@ const verify_system_prompt = preamble ++ script.verify_prompt ++ tail;
 const sread_system_prompt = preamble ++ script.sread_prompt ++ tail;
 const scontext_system_prompt = preamble ++ script.scontext_prompt ++ tail;
 const sread_tool_system_prompt = preamble ++ script.sread_tool_prompt ++ tail;
+const sread_native_system_prompt = preamble ++ script.sread_native_prompt ++ tail;
 const sread_slim_system_prompt = preamble ++ script.sread_slim_prompt ++ tail;
 const quant_system_prompt = preamble ++ script.quant_prompt ++ tail;
 
@@ -48,8 +54,21 @@ pub const Agent = struct {
     /// appends to the same system and tool prefix.
     body: Io.Writer.Allocating,
     prefix_len: usize,
-    /// Bytes of AGENTS.md inside the system prompt.
+    prompt_cache_routing: bool,
+    prompt_cache_key: ?[32]u8 = null,
+    prompt_cache_rejected: bool = false,
+    /// Bytes of AGENTS.md inside the system prompt, from every directory.
     project_len: usize = 0,
+    /// What the system prompt says about this directory. A session outlives
+    /// a bad edit to AGENTS.md, so it keeps the last version it could read.
+    project: ?Project = null,
+    /// Decides whether AGENTS.md in a folder further up may be read.
+    trust: ?rules_mod.Trust = null,
+    /// Says which AGENTS.md files aren't in the prompt and why, or that an
+    /// earlier version is; empty when there's nothing to say. `takeRulesNote`
+    /// gives each one out once.
+    rules_note: []const u8 = "",
+    rules_told: bool = false,
     /// The last reported input count and the body size it covered.
     measured: ?struct { tokens: u64, bytes: usize } = null,
     /// Holds one model reply and its tool results.
@@ -58,6 +77,7 @@ pub const Agent = struct {
     depth: u8,
     /// Set by main when tracing is enabled; null costs the loop nothing.
     trace: ?*Trace = null,
+    recent_edits: @import("../core/evidence.zig").Recent = .{},
     /// Set only when a chat endpoint rejects the optional usage field and
     /// the same request then succeeds without it.
     stream_options_rejected: bool = false,
@@ -82,7 +102,7 @@ pub const Agent = struct {
     /// switched under their own reasoning.
     pending_thinking: ?Config = null,
     in_turn: bool = false,
-    /// Replaces mcode's built-in system prompt, cwd, and AGENTS.md.
+    /// Replaces pengu's built-in system prompt, cwd, and AGENTS.md.
     custom_system: ?[]const u8 = null,
     harness: script.Harness = .a,
     explored: bool = false,
@@ -97,11 +117,18 @@ pub const Agent = struct {
 
     images_dir: ?[]const u8 = null,
     muse_sessions: ?[]const u8 = null,
+    /// The `agy` an interactive Antigravity session keeps running.
+    agy: agy_acp.Link = .{},
+    /// What agy last said its context holds, and can hold. Its history is
+    /// its own, so the size of ours says nothing about either.
+    agy_context: u64 = 0,
+    agy_window: ?u64 = null,
     isolation: @import("../config/settings.zig").Isolation = .auto,
     /// The settings roles, as system prompt text; empty without any.
     roles: []const u8 = "",
     /// How to use a terminal or browser, when this machine has them.
     drivers: []const u8 = "",
+    orientation: []const u8 = "",
     plugins: plugins_mod.Set = .{},
     role: Role = .{},
     system_len: usize = 0,
@@ -109,7 +136,8 @@ pub const Agent = struct {
     /// request; null when the run was interrupted, refused or cut off.
     answer: ?[]const u8 = null,
     /// A goal is set, so a verdict in the answer settles the task list too.
-    in_goal: bool = false,
+    current_goal: ?*goal.Goal = null,
+    review_env: ?*const std.process.Environ.Map = null,
     /// The plan the model offered for this work, if it offered one, and
     /// how this turn is going against it.
     planning: plan_mod.Session = .{},
@@ -117,16 +145,28 @@ pub const Agent = struct {
     inbox: ?*const Inbox = null,
     /// Turns in a row that a message started rather than the user.
     mail_rounds: usize = 0,
+    /// Told before compaction replaces the history, to save the full one.
+    /// True when it did.
+    archive: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) bool } = null,
+    /// Runs before anything that could change files, on every tool call.
+    before_tools: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
+    /// No automatic compaction below this many tokens: the last one failed
+    /// or freed too little, and trying every step would only cost more.
+    compact_from: u64 = 0,
+    /// Borrowed while the settings overlay is live, including during a turn.
+    compact_setting: ?*const ?Compaction = null,
+    last_method: Compaction = .auto,
 
     pub const Options = struct {
         harness: script.Harness = .a,
+        prompt_cache_routing: bool = false,
         stats_dir: ?[]const u8 = null,
         trace: ?*Trace = null,
         stream_options_rejected: bool = false,
         no_tools: bool = false,
         json_object: bool = false,
         max_tokens: ?u32 = null,
-        /// Replaces mcode's built-in system prompt, cwd, and AGENTS.md.
+        /// Replaces pengu's built-in system prompt, cwd, and AGENTS.md.
         system_prompt: ?[]const u8 = null,
         /// Where pasted images live; null leaves their markers as text.
         images_dir: ?[]const u8 = null,
@@ -135,16 +175,21 @@ pub const Agent = struct {
         roles: []const u8 = "",
         /// How to use a terminal or browser, when this machine has them.
         drivers: []const u8 = "",
+        orientation: []const u8 = "",
         plugins: plugins_mod.Set = .{},
         role: Role = .{},
         inbox: ?*const Inbox = null,
+        trust: ?rules_mod.Trust = null,
     };
 
     /// What a subagent was launched as; the name is empty without a role.
     pub const Role = struct { name: []const u8 = "", prompt: []const u8 = "", model: []const u8 = "", shown: []const u8 = "" };
 
+    const Project = struct { arena: std.heap.ArenaAllocator, cwd: []const u8, rules: rules_mod.Rules };
+
     const suffix = "]}";
 
+    /// `error.BadRules` is already explained on stderr.
     pub fn init(gpa: Allocator, io: Io, provider: *Provider, out: *Output, config: Config, depth: u8, options: Options) !Agent {
         var id: [8]u8 = undefined;
         if (options.stats_dir != null) io.random(&id) else id = @splat(0);
@@ -155,6 +200,7 @@ pub const Agent = struct {
             .out = out,
             .body = .init(gpa),
             .prefix_len = 0,
+            .prompt_cache_routing = options.prompt_cache_routing,
             .scratch = .init(gpa),
             .config = config,
             .depth = depth,
@@ -166,6 +212,7 @@ pub const Agent = struct {
             .max_tokens = options.max_tokens,
             .cap = limits.initial(config.id, config.protocol, config.model),
             .custom_system = options.system_prompt,
+            .orientation = options.orientation,
             .images_dir = options.images_dir,
             .muse_sessions = options.muse_sessions,
             .isolation = options.isolation,
@@ -174,10 +221,12 @@ pub const Agent = struct {
             .plugins = options.plugins,
             .role = options.role,
             .inbox = options.inbox,
+            .trust = options.trust,
             .harness = options.harness,
             .stats_id = std.fmt.bytesToHex(id, .lower),
         };
         errdefer a.deinit();
+        try a.loadProject();
         try a.writeSystem();
         if (a.max_tokens != null and limits.field(config.id, config.protocol) == null)
             out.warn("{s} doesn't accept an output cap, so --max-tokens has no effect", .{config.id});
@@ -187,30 +236,40 @@ pub const Agent = struct {
     /// Switches to another provider and starts an empty conversation, since
     /// the serialized history is specific to one protocol and model.
     pub fn connect(a: *Agent, config: Config) !void {
+        // Before anything is reset, so a failure leaves the session whole.
+        try a.loadProject();
         try a.provider.configure(config);
         a.config = config;
+        if (!a.usesAgy()) a.agy.close(a.gpa, a.io);
+        a.agy_context = 0;
+        a.agy_window = null;
+        a.prompt_cache_key = null;
+        a.prompt_cache_rejected = false;
         a.pending_thinking = null;
         a.cap = limits.initial(config.id, config.protocol, config.model);
         a.cap_floor = null;
         a.tier_noticed = false;
         a.measured = null;
+        a.compact_from = 0;
         a.body.writer.end = 0;
         a.next_id = 0;
         a.explored = false;
+        a.recent_edits = .{};
+        a.publishEdits();
         a.planning.clear(a.gpa);
         try a.writeSystem();
     }
 
     /// Moves the session to another model, keeping the conversation. False,
     /// with nothing changed, when the new one couldn't read the history:
-    /// each protocol writes its own, and Muse Code keeps its own session.
+    /// each protocol writes its own, and Muse Code and agy keep their own.
     pub fn switchModel(a: *Agent, config: Config) !bool {
         if (a.empty()) {
             try a.connect(config);
             return true;
         }
-        const muse_moves = (a.usesMuse() or std.mem.eql(u8, config.id, muse.id)) and !std.mem.eql(u8, config.id, a.config.id);
-        if (config.protocol != a.config.protocol or muse_moves) return false;
+        const client_moves = (a.usesClient() or isClient(config.id)) and !std.mem.eql(u8, config.id, a.config.id);
+        if (config.protocol != a.config.protocol or client_moves) return false;
         // Reasoning is signed to whoever produced it. Another provider
         // gets the conversation without it, rather than fields it never
         // sent and may refuse outright.
@@ -220,8 +279,16 @@ pub const Agent = struct {
             stripReasoning(a.gpa, a.history()) catch try a.gpa.dupe(u8, a.history());
         defer a.gpa.free(kept);
         const next_id = a.next_id;
+        const recent = a.recent_edits;
+        // Compatible histories can move between endpoints; routing IDs cannot.
+        const same_route = std.mem.eql(u8, config.id, a.config.id) and config.oauth == a.config.oauth and
+            std.mem.eql(u8, config.endpoint, a.config.endpoint);
+        const cache_key = if (same_route) a.prompt_cache_key else null;
         try a.connect(config);
         try a.restore(kept, next_id);
+        a.prompt_cache_key = cache_key;
+        a.recent_edits = recent;
+        a.publishEdits();
         return true;
     }
 
@@ -229,6 +296,7 @@ pub const Agent = struct {
     /// rewriting it under one would throw away the provider's cache.
     pub fn setRoles(a: *Agent, roles: []const u8) !bool {
         if (a.body.writer.end != a.prefix_len) return false;
+        try a.loadProject();
         a.roles = roles;
         a.body.writer.end = 0;
         try a.writeSystem();
@@ -286,17 +354,70 @@ pub const Agent = struct {
         return if (a.pending_thinking) |c| c.thinking else a.config.thinking;
     }
 
+    /// Reads AGENTS.md again. Only the first time can it fail for want of a
+    /// readable file: later there's a conversation to lose.
+    fn loadProject(a: *Agent) !void {
+        if (a.custom_system != null or a.no_tools) return;
+        var arena_state: std.heap.ArenaAllocator = .init(a.gpa);
+        errdefer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var failed: []const u8 = "the working directory";
+        const cwd, const rules = readProject(a.io, arena, a.trust, &failed) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const why = rules_mod.reason(err);
+            if (a.project == null) {
+                try a.out.err.print("pengu: can't read {s}: {s}\n", .{ failed, why });
+                try a.out.err.flush();
+                return error.BadRules;
+            }
+            try a.setRulesNote(try std.fmt.allocPrint(arena, "Can't read {s} ({s}), so this session keeps the instructions it had.", .{ failed, why }));
+            arena_state.deinit();
+            return;
+        };
+        var notes: std.ArrayList([]const u8) = .empty;
+        if (rules.left_out.len > 0)
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, too much with the nearer AGENTS.md files: {s}", .{try std.mem.join(arena, ", ", rules.left_out)}));
+        if (rules.unread.len > 0)
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, can't be read: {s}", .{try std.mem.join(arena, ", ", rules.unread)}));
+        if (rules.untrusted.len > 0)
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run pengu settings trust add in its folder, then start pengu again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
+        try a.setRulesNote(try std.mem.join(arena, ". ", notes.items));
+        if (a.project) |*old| old.arena.deinit();
+        a.project = .{ .arena = arena_state, .cwd = cwd, .rules = rules };
+    }
+
+    fn readProject(io: Io, arena: Allocator, trust: ?rules_mod.Trust, failed: *[]const u8) !struct { []const u8, rules_mod.Rules } {
+        const cwd = try std.process.currentPathAlloc(io, arena);
+        return .{ cwd, try rules_mod.load(arena, io, Io.Dir.cwd(), cwd, trust, failed) };
+    }
+
+    /// The same trouble on every reconnect is worth saying once.
+    fn setRulesNote(a: *Agent, text: []const u8) !void {
+        if (std.mem.eql(u8, a.rules_note, text)) return;
+        const copy = try a.gpa.dupe(u8, text);
+        a.gpa.free(a.rules_note);
+        a.rules_note = copy;
+        a.rules_told = false;
+    }
+
+    pub fn rulesNoteWaiting(a: *const Agent) bool {
+        return a.rules_note.len > 0 and !a.rules_told;
+    }
+
+    /// Valid until AGENTS.md is read again.
+    pub fn takeRulesNote(a: *Agent) ?[]const u8 {
+        if (!a.rulesNoteWaiting()) return null;
+        a.rules_told = true;
+        return a.rules_note;
+    }
+
     fn writeSystem(a: *Agent) !void {
         defer _ = a.scratch.reset(.free_all);
         const arena = a.scratch.allocator();
         a.project_len = 0;
         const system = if (a.custom_system) |custom| custom else if (a.no_tools) "You are a concise assistant. No tools are available." else sys: {
-            const cwd = try std.process.currentPathAlloc(a.io, arena);
-            const project: []const u8 = Io.Dir.cwd().readFileAlloc(a.io, "AGENTS.md", arena, .limited(256 * 1024)) catch |err| switch (err) {
-                error.FileNotFound => "",
-                else => |e| return e,
-            };
-            a.project_len = project.len;
+            const project = &a.project.?;
+            a.project_len = project.rules.text.len;
             const role = if (a.depth == 0) "" else try std.fmt.allocPrint(arena, "\nYou are a subagent at depth {d} of {d}. The prompt is your complete task and there is no user to ask, so finish it with the tools and return a self-contained answer for your parent: what you found or changed, the files involved, and anything that failed.", .{ a.depth, script.max_depth });
             const selected = switch (a.harness) {
                 .b => decision_system_prompt,
@@ -305,21 +426,25 @@ pub const Agent = struct {
                 .sread => sread_system_prompt,
                 .scontext => scontext_system_prompt,
                 .sread_tool => sread_tool_system_prompt,
+                .sread_native => sread_native_system_prompt,
                 .sread_slim => sread_slim_system_prompt,
                 .quant => quant_system_prompt,
                 .a, .explore, .cache, .compact, .web_vector, .web_decide => system_prompt,
             };
-            // Muse Code has its own prompt and tools, so mcode's would only
+            // Muse Code has its own prompt and tools, so pengu's would only
             // describe things it can't call. The transcript is still
-            // mcode's, though, and nothing in Muse's prompt knows it draws
+            // pengu's, though, and nothing in Muse's prompt knows it draws
             // Mermaid; left alone, it hand-draws the diagram in text.
-            const own = !a.usesMuse();
+            const own = !a.usesClient();
             break :sys try std.mem.concat(arena, u8, &.{
                 if (own) selected else "",
-                if (own and a.depth == 0 and a.out.mode == .tty) script.ask_prompt else "",
+                if (own and a.depth == 0 and a.out.mode == .tty) script.interactive_prompt else "",
                 if (own and a.depth < script.max_depth) a.roles else "",
                 if (own) a.drivers else "",
-                if (!own and a.inbox != null) inbox_mod.shell_prompt else "",
+                // agy would tack this onto commands the user has to approve,
+                // and its allow rules wouldn't match them any more. A message
+                // that arrives still says how to answer it.
+                if (!own and !a.usesAgy() and a.inbox != null) inbox_mod.shell_prompt else "",
                 if (!own) "\n" ++ script.mermaid_prompt else "",
                 if (own) try a.plugins.prompt(arena) else "",
                 role,
@@ -329,9 +454,11 @@ pub const Agent = struct {
                 a.role.prompt,
                 if (a.role.prompt.len > 0) "\n" else "",
                 "\nWorking directory: ",
-                cwd,
-                if (project.len > 0) "\n\nProject instructions (AGENTS.md):\n" else "",
-                project,
+                project.cwd,
+                if (own and a.orientation.len > 0) "\n" else "",
+                if (own) a.orientation else "",
+                project.rules.heading,
+                project.rules.text,
             });
         };
         a.system_len = system.len;
@@ -341,6 +468,7 @@ pub const Agent = struct {
     /// Rewrites the request prefix with a new system prompt while keeping the
     /// Provider's HTTP/TLS connection pool alive.
     pub fn resetSystem(a: *Agent, system: []const u8) !void {
+        a.prompt_cache_key = null;
         a.body.writer.end = 0;
         a.next_id = 0;
         a.explored = false;
@@ -357,7 +485,7 @@ pub const Agent = struct {
             .chat => {
                 try w.writeAll(",\"stream\":true");
                 if (a.json_object) try w.writeAll(",\"response_format\":{\"type\":\"json_object\"}");
-                if (!a.no_tools and !a.usesMuse()) {
+                if (!a.no_tools and !a.usesClient()) {
                     try w.writeAll(",\"tools\":");
                     try w.writeAll(script.schemasFor(.chat, a.harness));
                 }
@@ -391,18 +519,59 @@ pub const Agent = struct {
             },
         }
         a.prefix_len = w.end;
+        a.clearAnswer();
+        a.trimBody();
+    }
+
+    fn saveAnswer(a: *Agent, text: []const u8) !void {
+        std.debug.assert(a.answer == null);
+        a.answer = try a.gpa.dupe(u8, text);
+    }
+
+    fn clearAnswer(a: *Agent) void {
+        if (a.answer) |answer| a.gpa.free(answer);
+        a.answer = null;
     }
 
     pub fn deinit(a: *Agent) void {
+        a.clearAnswer();
+        a.agy.close(a.gpa, a.io);
+        a.gpa.free(a.rules_note);
+        if (a.project) |*project| project.arena.deinit();
         a.planning.deinit(a.gpa);
         a.body.deinit();
         a.scratch.deinit();
     }
 
+    // Keep normal writer growth slack. Only return large, mostly unused
+    // buffers, and only once any rollback or borrowed input is finished.
+    fn trimBody(a: *Agent) void {
+        const w = &a.body.writer;
+        if (w.buffer.len <= 64 * 1024 or w.end > w.buffer.len / 2) return;
+        var bytes = a.body.toArrayList();
+        bytes.shrinkAndFree(a.gpa, bytes.items.len);
+        a.body = .fromArrayList(a.gpa, &bytes);
+    }
+
+    pub fn publishEdits(a: *const Agent) void {
+        if (a.trace != null) if (a.inbox) |box| box.setRecent(&a.recent_edits) catch {};
+    }
+
     pub fn newConversation(a: *Agent) void {
+        a.agy_context = 0;
+        a.clearConversation();
+        a.clearAnswer();
+        a.trimBody();
+    }
+
+    fn clearConversation(a: *Agent) void {
+        a.prompt_cache_key = null;
         a.body.writer.end = a.prefix_len;
+        a.compact_from = 0;
         a.next_id = 0;
         a.explored = false;
+        a.recent_edits = .{};
+        a.publishEdits();
         a.planning.clear(a.gpa);
     }
 
@@ -413,12 +582,17 @@ pub const Agent = struct {
 
     /// Puts saved history from the same protocol behind this prefix.
     pub fn restore(a: *Agent, saved: []const u8, next_id: usize) !void {
-        a.newConversation();
+        a.clearConversation();
+        defer a.clearAnswer();
+        defer a.trimBody();
         if (saved.len == 0) return;
         const w = &a.body.writer;
         // Same rule as `separator`: only an empty array takes a bare item.
         if ((w.buffered()[w.end - 1] == '[') == (saved[0] == ',')) return error.HistoryMismatch;
-        try w.writeAll(saved);
+        // A caller can restore a slice of this very history. In that case
+        // capacity already suffices, but the source and destination overlap.
+        try a.body.ensureUnusedCapacity(saved.len);
+        @memmove(try w.writableSlice(saved.len), saved);
         a.next_id = next_id;
         a.explored = true;
     }
@@ -429,12 +603,15 @@ pub const Agent = struct {
 
     /// Adds to the conversation without a request; the next prompt carries it.
     pub fn addContext(a: *Agent, text: []const u8) !void {
-        try a.message("user", text);
+        const marked = try std.mem.concat(a.gpa, u8, &.{ compaction.context_mark, text });
+        defer a.gpa.free(marked);
+        try a.message("user", marked);
     }
 
     /// Runs until an answer has neither tool calls nor pending guidance.
     /// History is left in a state the next prompt can follow.
     pub fn run(a: *Agent, prompt: []const u8) !void {
+        if (a.trace) |t| t.beginTask(a.io, "user", false);
         return a.runTyped(prompt, prompt);
     }
 
@@ -447,7 +624,13 @@ pub const Agent = struct {
         }
         a.in_turn = true;
         defer a.in_turn = false;
+        // Goal settlement reads the owned answer after this returns; the
+        // rest of the last round can go even on errors and interrupts.
+        defer _ = a.scratch.reset(.free_all);
+        // The caller may be feeding the previous answer back as the prompt.
+        const previous = a.answer;
         a.answer = null;
+        defer if (previous) |text| a.gpa.free(text);
         a.planning.beginTurn();
         const before_prompt = a.body.writer.end;
         // A planning suggestion judged here, from the prompt alone, so it
@@ -455,11 +638,11 @@ pub const Agent = struct {
         // subagent's task was already scoped by its parent, though it
         // can still plan that task on its own judgment. Muse Code and a
         // caller-written system prompt don't know `m.plan` at all.
-        const suggestion: []const u8 = if (a.depth == 0 and !a.no_tools and a.custom_system == null and !a.usesMuse())
+        const suggestion: []const u8 = if (a.depth == 0 and !a.no_tools and a.custom_system == null and !a.usesClient())
             a.planning.suggestionFor(prompt) orelse ""
         else
             "";
-        const add_snapshot = a.harness == .explore and !a.explored and !a.usesMuse();
+        const add_snapshot = a.harness == .explore and !a.explored and !a.usesClient();
         if (add_snapshot) {
             _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const arena = a.scratch.allocator();
@@ -470,8 +653,8 @@ pub const Agent = struct {
             const joined = try std.mem.concat(a.gpa, u8, &.{ prompt, suggestion });
             defer a.gpa.free(joined);
             _ = try a.userMessage(joined, typed);
-        } else _ = try a.userMessage(prompt, if (a.usesMuse()) "" else typed);
-        const after_prompt = a.body.writer.end;
+        } else _ = try a.userMessage(prompt, if (a.usesClient()) "" else typed);
+        var after_prompt = a.body.writer.end;
         // Steering that brought images, until a request carrying it works.
         var steered: ?struct { from: usize, to: usize } = null;
         var recovering_truncated_calls = false;
@@ -502,10 +685,12 @@ pub const Agent = struct {
         const waiting = try a.takeMail(a.scratch.allocator(), false);
         for (waiting) |text| try a.message("user", text);
 
-        if (a.usesMuse()) {
+        if (a.usesClient()) {
+            // It runs its own tools, whenever it likes.
+            if (a.before_tools) |hook| hook.run(hook.ctx);
             // Mail can't be read twice, so a Muse turn that fails before
             // doing anything keeps it in the history and resends it.
-            try a.runMuse(typed, if (waiting.len > 0) a.body.writer.end else before_prompt);
+            try a.runClient(typed, if (waiting.len > 0) a.body.writer.end else before_prompt);
             child_ok = true;
             return;
         }
@@ -567,7 +752,15 @@ pub const Agent = struct {
             const truncated_calls = reply.truncated and reply.calls.items.len > 0;
             var results: std.ArrayList(tools.Result) = .empty;
             var failed_scripts: usize = 0;
+            var checklist_closed = false;
+            if (reply.calls.items.len > 0) if (a.before_tools) |hook| hook.run(hook.ctx);
             for (reply.calls.items) |*c| {
+                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth };
+                if (a.current_goal) |g| {
+                    if (g.state == .active) if (g.checks) |*checks| {
+                        evidence.goal_checks = checks;
+                    };
+                }
                 const started: ?Trace.Started = if (a.trace != null) Trace.begin(a.io) else null;
                 const span_id = if (a.trace) |t| t.spanId(arena) catch null else null;
                 const result: tools.Result = if (interrupt.requested())
@@ -592,6 +785,7 @@ pub const Agent = struct {
                         .plan => |plan| {
                             const revision = try a.planning.accept(a.gpa, plan);
                             plan_accepted = true;
+                            evidence.plan_done = false;
                             if (a.planning.current) |*kept| try a.out.emit(.{ .plan = .{ .plan = kept, .revision = revision } });
                         },
                     };
@@ -608,6 +802,8 @@ pub const Agent = struct {
                         .output = a.out,
                         .trace_run = if (span_id != null) a.trace.?.runId() else null,
                         .trace_parent = span_id,
+                        .trace_task = if (a.trace) |t| if (t.task_active) &t.task_id else null else null,
+                        .evidence = &evidence,
                         .isolation = a.isolation,
                         .stream_options_rejected = a.stream_options_rejected,
                         .harness = a.harness,
@@ -615,15 +811,24 @@ pub const Agent = struct {
                         .plan_accepted = plan_accepted,
                     }, arena, a.io);
                 };
+                if (a.current_goal) |g| {
+                    if (g.state != .active and evidence.edited_files.items.len > 0) if (g.checks) |*checks| checks.invalidate();
+                }
                 if (!result.ok) {
+                    if (evidence.goal_checks) |checks| checks.invalidate();
                     a.tool_failures += 1;
                     if (!truncated_calls and std.mem.eql(u8, c.name.items, "execute")) failed_scripts += 1;
                 }
                 // Persistence is observational: a broken state directory gets
                 // one warning, and the recorded result still goes to the
                 // model untouched.
-                if (a.trace) |t| t.record(arena, a.io, started.?, &a.config, a.depth, c, result) catch |err|
+                if (a.trace) |t| t.record(arena, a.io, started.?, &a.config, a.depth, c, result, &evidence) catch |err|
                     a.out.warn("tool trace not saved ({t})", .{err});
+                if (a.trace) |t| if (evidence.edited_files.items.len > 0) {
+                    a.recent_edits.remember(evidence.edited_files.items, t.turn);
+                    a.publishEdits();
+                };
+                if (evidence.plan_done) |done| checklist_closed = done;
                 try results.append(arena, result);
                 try a.out.emit(.{ .tool_end = .{ .id = c.id.items, .name = c.name.items, .ok = result.ok, .output = result.text } });
             }
@@ -631,6 +836,9 @@ pub const Agent = struct {
             // have the result as it was.
             if (results.items.len != 0 and !interrupt.requested()) {
                 const last = &results.items[results.items.len - 1];
+                if (checklist_closed and a.planning.plans_this_turn > 0) if (a.planning.current) |plan| {
+                    if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[pengu: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
+                };
                 if (try a.out.todoNudge(arena)) |nudge|
                     last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
                 // Repeated failures suggest planning, or replanning, on
@@ -658,9 +866,12 @@ pub const Agent = struct {
             const guidance = try a.out.takeSteering();
             const mail = try a.takeMail(arena, results.items.len == 0);
             if (results.items.len == 0 and guidance.len == 0 and mail.len == 0) {
-                a.answer = reply.text.items;
+                try a.saveAnswer(reply.text.items);
                 // Before `done`, which prints the list.
-                if (a.in_goal and goal.verdict(reply.text.items) == .done) a.out.finishTodo();
+                if (a.current_goal) |g| {
+                    g.checkCompletion(a.io, a.review_env, reply.text.items);
+                    if (g.accepts(reply.text.items) and !interrupt.requested()) a.out.finishTodo();
+                }
                 try a.out.emit(.done);
                 child_ok = true;
                 return;
@@ -672,7 +883,166 @@ pub const Agent = struct {
                 if (try a.userMessage(line, line)) images = true;
             }
             if (images) steered = .{ .from = from, .to = a.body.writer.end };
+            // One turn can fill the window by itself, so this is checked
+            // here as well as between turns.
+            if (try a.autoCompact(true)) {
+                after_prompt = std.math.maxInt(usize);
+                steered = null;
+            }
         }
+    }
+
+    /// Compacts when the context is nearly full, and says so. True when the
+    /// history changed. It needs a known window, so only a session asks.
+    pub fn autoCompact(a: *Agent, working: bool) !bool {
+        if (a.usesClient() or a.no_tools or a.empty()) return false;
+        const method = if (a.compact_setting) |setting| setting.* orelse Compaction.auto else Compaction.auto;
+        if (a.last_method != method) {
+            a.compact_from = 0;
+            a.last_method = method;
+        }
+        if (method == .off) return false;
+        const source = a.out.window orelse return false;
+        const window = source.get(source.ctx) orelse return false;
+        const tokens = a.contextTokens();
+        if (!compaction.due(tokens, window) or tokens < a.compact_from) return false;
+        const result = switch (method) {
+            .auto => a.routeCompaction(working, window),
+            .compact => a.compact("", working),
+            .handoff => a.summarize("", working, .brief),
+            .shake => return a.shake(null),
+            .off => unreachable,
+        };
+        result catch |err| {
+            a.compact_from = tokens +| tokens / 20;
+            switch (err) {
+                error.Provider => a.out.warn("couldn't compact: {s}", .{a.provider.message[0..@min(a.provider.message.len, 180)]}),
+                error.TooShort => a.out.warn("compacting wouldn't free enough space; /new starts fresh", .{}),
+                else => |e| return e,
+            }
+            return false;
+        };
+        const after = a.contextTokens();
+        if (compaction.due(after, window)) a.compact_from = after +| after / 5;
+        return true;
+    }
+
+    /// Explicit auto bypasses the background trigger and retry cooldown.
+    pub fn compactAutoNow(a: *Agent) !void {
+        const window = if (a.out.window) |source| source.get(source.ctx) orelse 0 else 0;
+        try a.routeCompaction(false, window);
+    }
+
+    fn routeCompaction(a: *Agent, working: bool, window: u64) !void {
+        const route = compaction.route(a.contextTokens(), window);
+        if (try a.shake(route.shake_limit)) return;
+        if (a.history().len < compaction.min_history) return error.TooShort;
+        try a.out.emit(.{ .notice = if (route.handoff)
+            "auto: using a handoff summary without recent turns"
+        else
+            "auto: compacting the conversation" });
+        try a.summarize("", working, if (route.handoff) .brief else .normal);
+    }
+
+    /// Trim old tool output locally. A manual shake has no token target.
+    pub fn shake(a: *Agent, target: ?u64) !bool {
+        var state: std.heap.ArenaAllocator = .init(a.gpa);
+        defer state.deinit();
+        const trimmed = try compaction.shake(state.allocator(), a.history()) orelse return false;
+        const after = a.tokensForBytes(a.prefix_len + trimmed.len);
+        if (target) |limit| if (after > limit) return false;
+        const freed = a.contextTokens() -| after;
+        const saved = if (a.archive) |hook| hook.run(hook.ctx) else false;
+        var buf: [160]u8 = undefined;
+        try a.out.emit(.{ .notice = std.fmt.bufPrint(&buf, "trimmed older tool output; freed about {d} tokens{s}", .{
+            freed, if (saved) "; /resume has the full conversation" else "",
+        }) catch unreachable });
+        const w = &a.body.writer;
+        w.end = a.prefix_len + trimmed.len;
+        @memcpy(w.buffer[a.prefix_len..w.end], trimmed);
+        a.compact_from = 0;
+        a.trimBody();
+        return true;
+    }
+
+    /// Replaces older history with the model's summary of it. On any error
+    /// the conversation is as it was. `working` means a turn is waiting on
+    /// the next request, rather than on the user.
+    pub fn compact(a: *Agent, focus: []const u8, working: bool) !void {
+        return a.summarize(focus, working, .normal);
+    }
+
+    /// The session loop saves the original before asking for a handoff.
+    /// Unlike compaction this works even on short conversations.
+    pub fn handoff(a: *Agent, next: []const u8) !void {
+        return a.summarize(next, false, .fresh);
+    }
+
+    // Brief borrows the handoff format but keeps compaction safeguards,
+    // including archiving, checking savings and continuing the active turn.
+    const SummaryMode = enum { normal, brief, fresh };
+
+    fn summarize(a: *Agent, focus: []const u8, working: bool, mode: SummaryMode) !void {
+        const fresh = mode == .fresh;
+        const w = &a.body.writer;
+        if (a.empty() or (!fresh and a.history().len < compaction.min_history)) return error.TooShort;
+        var arena_state: std.heap.ArenaAllocator = .init(a.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const before = a.contextTokens();
+        const end = w.end;
+        var reply: Reply = .{ .silent = true };
+        {
+            // Asked on top of the conversation, so the cached prefix pays
+            // for most of it.
+            defer w.end = end;
+            try a.message("user", if (mode != .normal) try compaction.handoffPrompt(arena, focus) else try compaction.prompt(arena, focus));
+            try a.request(arena, &reply);
+        }
+        if (reply.truncated) return a.provider.fail("the summary was cut off", .{});
+        if (reply.calls.items.len > 0 or std.mem.trim(u8, reply.text.items, " \t\r\n").len == 0)
+            return a.provider.fail("the model didn't write a summary", .{});
+        const old = try arena.dupe(u8, a.history());
+        const kept = if (mode != .normal) try compaction.cutWithBudget(arena, old, 0) else try compaction.cut(arena, old);
+        if (!fresh and reply.text.items.len + kept.request.len + kept.tail.len + compaction.overhead >= old.len) return error.TooShort;
+        const saved = if (fresh) false else if (a.archive) |hook| hook.run(hook.ctx) else false;
+
+        errdefer {
+            w.end = end;
+            @memcpy(w.buffer[a.prefix_len..end], old);
+        }
+        const waiting = working and kept.tail.len == 0;
+        const opening = try compaction.opening(arena, reply.text.items, kept.request, waiting);
+        w.end = a.prefix_len;
+        try a.message("user", opening);
+        // Some chat templates insist that roles alternate. Endpoints that
+        // want reasoning back would refuse an answer that has none.
+        // Quotes inside strings are escaped, so these only match real fields.
+        const reasons = a.config.protocol == .chat and thinking.replay(a.config.id) != .none and
+            (std.mem.find(u8, old, "\"reasoning") != null or std.mem.find(u8, old, "\"type\":\"thinking\"") != null);
+        if (!waiting and !reasons)
+            try a.message("assistant", compaction.acknowledgement);
+        if (kept.tail.len > 0) {
+            try a.separator();
+            try w.writeAll(kept.tail);
+        }
+        if (fresh) {
+            try a.out.emit(.{ .notice = "handoff ready; continuing in a fresh conversation. /resume has the original" });
+            a.prompt_cache_key = null;
+            a.measured = null;
+            a.compact_from = 0;
+            a.trimBody();
+            return;
+        }
+        a.compact_from = 0;
+        var buf: [160]u8 = undefined;
+        try a.out.emit(.{ .notice = std.fmt.bufPrint(&buf, "compacted from about {d}k to {d}k tokens{s}", .{
+            (before + 500) / 1000,
+            (a.contextTokens() + 500) / 1000,
+            if (saved) "; /resume has the full conversation" else "",
+        }) catch unreachable });
+        // The errdefer above needs room for the original until emit succeeds.
+        a.trimBody();
     }
 
     /// Messages for the next request. After a final answer an interactive
@@ -686,22 +1056,42 @@ pub const Agent = struct {
         const texts = try arena.alloc([]const u8, messages.len);
         for (messages, texts, 0..) |m, *text, i| {
             text.* = try m.prompt(arena, a.inboxCommand());
+            if (i == 0) text.* = try a.recent_edits.mail(arena, text.*);
             try a.out.mail(m.sender(), m.text, answered and i == 0);
         }
         return texts;
     }
 
     /// Muse Code runs its own tools, so it gets the inbox as a shell
-    /// command rather than one of mcode's functions.
+    /// command rather than one of pengu's functions.
     pub fn inboxCommand(a: *const Agent) []const u8 {
-        return if (a.usesMuse()) inbox_mod.shell_command else "m.inbox";
+        return if (a.usesClient()) inbox_mod.shell_command else "m.inbox";
     }
 
-    fn usesMuse(a: *const Agent) bool {
-        return std.mem.eql(u8, a.config.id, muse.id);
+    /// Muse Code and Antigravity run whole turns in their own clients,
+    /// with their own prompt, tools and conversation.
+    fn usesClient(a: *const Agent) bool {
+        return isClient(a.config.id);
     }
 
-    const session_mark = "muse session ";
+    fn isClient(id: []const u8) bool {
+        return std.mem.eql(u8, id, muse.id) or std.mem.eql(u8, id, antigravity.id);
+    }
+
+    pub fn usesAgy(a: *const Agent) bool {
+        return std.mem.eql(u8, a.config.id, antigravity.id);
+    }
+
+    fn sessionMark(a: *const Agent) []const u8 {
+        return if (a.usesAgy()) "antigravity conversation " else "muse session ";
+    }
+
+    /// agy names a conversation once it starts, and only then can the
+    /// history say where it lives.
+    fn keepSession(a: *Agent, arena: Allocator, known: ?[]const u8, started: ?[]const u8) !void {
+        if (known != null) return;
+        try a.message("system", try std.mem.concat(arena, u8, &.{ a.sessionMark(), started orelse return }));
+    }
 
     const Pasted = struct { bytes: []u8, kind: image.Kind };
 
@@ -724,12 +1114,12 @@ pub const Agent = struct {
         return .{ .bytes = bytes, .kind = kind };
     }
 
-    /// Image paths for `muse --image`. Muse refuses the whole turn over
+    /// Image paths for a client, as in `muse --image`. Muse refuses the whole turn over
     /// a file it can't read, so only markers that pass the same check
     /// the other providers use go on its command line. It reads the
     /// file itself; loading it here is just the check, and it's cheap
     /// next to the turn a bad path would waste.
-    fn museImages(a: *Agent, arena: Allocator, text: []const u8) ![]const []const u8 {
+    fn clientImages(a: *Agent, arena: Allocator, text: []const u8) ![]const []const u8 {
         var images: std.ArrayList([]const u8) = .empty;
         const dir = a.images_dir orelse return images.items;
         var markers: image.Markers = .{ .text = text };
@@ -741,14 +1131,14 @@ pub const Agent = struct {
         return images.items;
     }
 
-    /// A turn for Muse Code, which runs its own tools and remembers its own
+    /// A turn for a client that runs its own tools and remembers its own
     /// conversation. The history here only mirrors it, and holds the session
     /// id so that `/reload` finds the conversation again.
-    fn runMuse(a: *Agent, typed: []const u8, rewind: usize) !void {
+    fn runClient(a: *Agent, typed: []const u8, rewind: usize) !void {
         a.provider.status = null;
         if (a.no_tools) {
             a.body.writer.end = rewind;
-            return a.provider.fail("muse-code always has its own tools, so it can't be used without them; choose another provider, such as muse", .{});
+            return a.provider.fail("{s} always has its own tools, so it can't be used without them; choose another provider, such as {s}", .{ a.config.id, if (a.usesAgy()) "google" else "muse" });
         }
         var start = rewind;
         var shown = typed;
@@ -758,41 +1148,42 @@ pub const Agent = struct {
             defer a.gpa.free(text);
             _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const arena = a.scratch.allocator();
-            const images = try a.museImages(arena, text);
-            const session, const prompt = try a.unsentMuse(arena);
+            const images = try a.clientImages(arena, text);
+            var session, var prompt = try a.unsentPrompt(arena, false);
             a.model_requests += 1;
             if (a.out.composer != null) try a.out.beginRequest();
             var result: muse.Result = .{};
-            muse.run(arena, a.io, .{
-                .session = session,
-                .model = a.config.model,
-                .prompt = prompt,
-                .images = images,
-                .own_group = a.depth == 0,
-                .sessions = a.muse_sessions,
-                .effort = thinking.museEffort(a.config.thinking),
-                .agent_id = if (a.inbox) |box| box.id else "",
-            }, a.out, &result) catch |err| switch (err) {
-                error.Interrupted => {
-                    try a.message("assistant", try std.mem.concat(arena, u8, &.{ result.text.items, "\n[interrupted by the user]" }));
-                    return err;
-                },
-                error.OutOfMemory, error.WriteFailed => |e| return e,
-                else => result.failure = try std.fmt.allocPrint(arena, "couldn't run muse ({t})", .{err}),
-            };
+            for (0..2) |_| {
+                a.askClient(arena, session, prompt, images, &result) catch |err| switch (err) {
+                    error.Interrupted => {
+                        try a.keepSession(arena, session, result.session);
+                        try a.message("assistant", try std.mem.concat(arena, u8, &.{ result.text.items, "\n[interrupted by the user]" }));
+                        return err;
+                    },
+                    error.OutOfMemory, error.WriteFailed => |e| return e,
+                    else => result.failure = try std.fmt.allocPrint(arena, "couldn't run {s} ({t})", .{ if (a.usesAgy()) "agy" else "muse", err }),
+                };
+                if (!result.lost) break;
+                try a.out.emit(.{ .notice = "agy no longer has this conversation, so it starts a new one without the earlier context" });
+                session, prompt = try a.unsentPrompt(arena, true);
+                result = .{};
+            }
+            try a.keepSession(arena, session, result.session);
             a.tool_calls += result.tool_calls;
+            if (result.context) |used| a.agy_context = used;
+            if (result.window) |size| a.agy_window = size;
             if (result.tokens.input != null) if (a.trace) |t| t.recordUsage(arena, a.io, &a.config, result.tokens, null) catch |err|
                 a.out.warn("usage not saved ({t})", .{err});
             if (!result.completed) {
                 // Without work behind it, the prompt can simply be resent.
                 if (result.tool_calls == 0) a.body.writer.end = start else try a.message("assistant", try std.mem.concat(arena, u8, &.{ result.text.items, "\n[stopped by an error]" }));
-                return a.provider.fail("{s}", .{result.failure orelse "muse stopped without an answer"});
+                return a.provider.fail("{s}", .{result.failure orelse "the client stopped without an answer"});
             }
             try a.message("assistant", result.text.items);
-            if (!result.model_used) a.out.warn("muse didn't report using {s}; mcode models muse-code lists its models", .{a.config.model});
+            if (!a.usesAgy() and !result.model_used) a.out.warn("muse didn't report using {s}; pengu models muse-code lists its models", .{a.config.model});
             if (a.out.composer != null) {
                 try a.out.modelProgress(false, result.tokens.output);
-                a.out.modelDone(result.tokens.input);
+                a.out.modelDone(result.context orelse result.tokens.input);
             }
             // It can't be steered mid-turn, so guidance is the next turn,
             // and waiting mail rides along with it. Without guidance a
@@ -801,7 +1192,7 @@ pub const Agent = struct {
             const guidance = try a.out.takeSteering();
             const mail = try a.takeMail(arena, guidance.len == 0);
             if (guidance.len == 0 and mail.len == 0) {
-                a.answer = result.text.items;
+                try a.saveAnswer(result.text.items);
                 return a.out.emit(.done);
             }
             start = a.body.writer.end;
@@ -812,9 +1203,37 @@ pub const Agent = struct {
         }
     }
 
+    fn askClient(a: *Agent, arena: Allocator, session: ?[]const u8, prompt: []const u8, images: []const []const u8, result: *muse.Result) !void {
+        const agent_id = if (a.inbox) |box| box.id else "";
+        if (!a.usesAgy()) return muse.run(arena, a.io, .{
+            .session = session.?,
+            .model = a.config.model,
+            .prompt = prompt,
+            .images = images,
+            .own_group = a.depth == 0,
+            .sessions = a.muse_sessions,
+            .effort = thinking.museEffort(a.config.thinking),
+            .agent_id = agent_id,
+        }, a.out, result);
+        const turn: antigravity.Turn = .{
+            .conversation = session,
+            .model = a.config.model,
+            .prompt = prompt,
+            .images = images,
+            .own_group = a.depth == 0,
+            .agent_id = agent_id,
+            .level = a.config.thinking,
+        };
+        // agy asks permission over ACP, which takes someone to answer.
+        if (a.depth == 0 and a.out.mode == .tty and a.out.composer != null)
+            return a.agy.run(a.gpa, arena, a.io, turn, a.out, result);
+        return antigravity.run(arena, a.io, turn, a.out, result);
+    }
+
     /// The session and everything the user said that it hasn't seen. A new
-    /// session starts with the instructions Muse Code wouldn't know about.
-    fn unsentMuse(a: *Agent, arena: Allocator) !struct { []const u8, []const u8 } {
+    /// session starts with the instructions the client wouldn't know about,
+    /// and has no name yet when the client is the one that picks it.
+    fn unsentPrompt(a: *Agent, arena: Allocator, afresh: bool) !struct { ?[]const u8, []const u8 } {
         const body = try std.mem.concat(arena, u8, &.{ a.body.writer.buffered(), suffix });
         const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
         const items = root.object.get("messages").?.array.items;
@@ -823,17 +1242,21 @@ pub const Agent = struct {
         for (items[1..]) |item| {
             const text = item.object.get("content").?.string;
             switch (item.object.get("role").?.string[0]) {
-                's' => session = std.mem.cutPrefix(u8, text, session_mark) orelse session,
-                'a' => parts.clearRetainingCapacity(),
+                's' => session = std.mem.cutPrefix(u8, text, a.sessionMark()) orelse session,
+                // Stopped before there was a session, so nothing was heard.
+                'a' => if (session != null) parts.clearRetainingCapacity(),
                 else => try parts.append(arena, text),
             }
         }
+        if (afresh) session = null;
         if (session == null) {
-            session = try arena.dupe(u8, &muse.newSession(a.io));
-            try a.message("system", try std.mem.concat(arena, u8, &.{ session_mark, session.? }));
+            if (!a.usesAgy()) {
+                session = try arena.dupe(u8, &muse.newSession(a.io));
+                try a.message("system", try std.mem.concat(arena, u8, &.{ a.sessionMark(), session.? }));
+            }
             try parts.insert(arena, 0, std.mem.trim(u8, items[0].object.get("content").?.string, "\n"));
         }
-        return .{ session.?, try std.mem.join(arena, "\n\n", parts.items) };
+        return .{ session, try std.mem.join(arena, "\n\n", parts.items) };
     }
 
     const RequestTrace = struct {
@@ -841,15 +1264,78 @@ pub const Agent = struct {
         arena: Allocator,
         request: usize,
         attempt: usize = 0,
+        routed: bool = false,
 
         fn record(context: *anyopaque, timing: provider_mod.RequestTiming) void {
             const self: *RequestTrace = @ptrCast(@alignCast(context));
             self.attempt += 1;
             const a = self.agent;
-            a.trace.?.recordRequest(self.arena, a.io, &a.config, a.depth, self.request, self.attempt, timing) catch |err|
+            a.trace.?.recordRequest(self.arena, a.io, &a.config, a.depth, self.request, self.attempt, timing, self.routed) catch |err|
                 a.out.warn("request trace not saved ({t})", .{err});
         }
     };
+
+    /// Parses changed call prefixes with this agent's harness, at most
+    /// every 80 ms. Summarizing is linear in the script, so doing it for
+    /// every token of a long call would cost real CPU; the socket wait
+    /// flushes a trailing update, so coalescing can't leave it stale.
+    const CallPreview = struct {
+        agent: *Agent,
+        reply: *Reply,
+        pending: std.ArrayList(bool) = .empty,
+        shown_at: i64 = 0,
+
+        fn update(context: *anyopaque, index: usize, call: *const provider_mod.Call) anyerror!void {
+            _ = call;
+            const self: *CallPreview = @ptrCast(@alignCast(context));
+            while (self.pending.items.len <= index) try self.pending.append(self.agent.gpa, false);
+            self.pending.items[index] = true;
+            try self.show(false);
+        }
+
+        fn flush(context: *anyopaque, force: bool) anyerror!void {
+            const self: *CallPreview = @ptrCast(@alignCast(context));
+            try self.show(force);
+        }
+
+        fn show(self: *CallPreview, force: bool) !void {
+            if (std.mem.indexOfScalar(bool, self.pending.items, true) == null) return;
+            const a = self.agent;
+            const now: i64 = @intCast(@divTrunc(Io.Clock.awake.now(a.io).nanoseconds, std.time.ns_per_ms));
+            if (!force and self.shown_at != 0 and now - self.shown_at < 80) return;
+            self.shown_at = now;
+            for (self.pending.items, 0..) |*pending, index| {
+                if (!pending.*) continue;
+                pending.* = false;
+                const call = &self.reply.calls.items[index];
+                var scratch: std.heap.ArenaAllocator = .init(a.gpa);
+                defer scratch.deinit();
+                const display = try script.previewDisplay(scratch.allocator(), call.name.items, call.arguments.items, a.harness);
+                if (call.name.items.len == 0 and display.len == 0) continue;
+                try a.out.updateToolPreview(index, call.id.items, call.name.items, display);
+            }
+        }
+    };
+
+    // Request-only: never persist the routing key in saved history.
+    fn writePromptCacheKey(a: *Agent, w: *Io.Writer) !void {
+        if (!a.prompt_cache_routing or a.prompt_cache_rejected) return;
+        const endpoint: []const u8 = if (a.config.oauth) codex: {
+            if (a.config.protocol != .responses or !std.mem.eql(u8, a.config.id, "chatgpt")) return;
+            break :codex "https://chatgpt.com/backend-api/codex/responses";
+        } else if (!std.mem.eql(u8, a.config.id, "openai")) return else switch (a.config.protocol) {
+            .chat => "https://api.openai.com/v1/chat/completions",
+            .responses => "https://api.openai.com/v1/responses",
+            else => return,
+        };
+        if (!std.mem.eql(u8, a.config.endpoint, endpoint)) return;
+        if (a.prompt_cache_key == null) {
+            var bytes: [16]u8 = undefined;
+            a.io.random(&bytes);
+            a.prompt_cache_key = std.fmt.bytesToHex(bytes, .lower);
+        }
+        try w.print(",\"prompt_cache_key\":\"{s}\"", .{a.prompt_cache_key.?});
+    }
 
     fn request(a: *Agent, arena: Allocator, reply: *Reply) !void {
         const w = &a.body.writer;
@@ -866,6 +1352,15 @@ pub const Agent = struct {
             .{ .context = &request_trace, .record = RequestTrace.record }
         else
             null;
+        // Headless and JSON keep completed events only; a terminal and a
+        // subagent's parent can both show the call while it arrives.
+        var preview: CallPreview = .{ .agent = a, .reply = reply };
+        defer preview.pending.deinit(a.gpa);
+        const calls: ?provider_mod.CallHook = if (!reply.silent and !a.no_tools and
+            (a.out.mode == .agent or (a.out.mode == .tty and a.out.composer != null)))
+            .{ .context = &preview, .update = CallPreview.update, .flush = CallPreview.flush }
+        else
+            null;
         // Usage is optional, so it stays out of the cached conversation
         // prefix. Strict chat endpoints can reject unknown fields with a
         // generic 400 or 422; retry that validation failure once without
@@ -878,20 +1373,29 @@ pub const Agent = struct {
             w.end = end - 3;
             try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]}]");
         } else try w.writeByte(']');
+        var omit_key = false;
         // Mode and thinking fields and the cap follow the conversation,
         // so changing any of them leaves the cached prefix alone.
         const fields = w.end;
         while (true) {
             w.end = fields;
+            if (!omit_key) try a.writePromptCacheKey(w);
+            request_trace.routed = w.end != fields;
             if (limits.field(a.config.id, a.config.protocol)) |name| if (a.max_tokens orelse cap) |n|
                 try w.print(",\"{t}\":{d}", .{ name, n });
             if (ask_usage) try w.writeAll(",\"stream_options\":{\"include_usage\":true}");
             try w.writeAll(a.config.mode_fields);
             try w.writeAll(a.config.thinking_fields);
             try w.writeByte('}');
-            a.provider.stream(arena, w.buffered(), reply, a.out, sink) catch |err| {
+            a.provider.stream(arena, w.buffered(), reply, a.out, sink, calls) catch |err| {
                 if (err != error.Provider) return err;
                 const status = a.provider.status orelse 0;
+                // Retry only a pre-stream validation refusal naming this field.
+                // Do not drop usage or alter the output cap on its behalf.
+                if (request_trace.routed and a.provider.cache_key_refused) {
+                    omit_key = true;
+                    continue;
+                }
                 // A cap the user chose is never changed behind their back.
                 const ours: ?u32 = if (a.max_tokens == null) cap else null;
                 if (ours) |n| if (status >= 400 and status < 500 and status != 429 and limits.blames(a.provider.message)) {
@@ -918,14 +1422,18 @@ pub const Agent = struct {
         }
         // Only a request that worked teaches anything: a context-length 400
         // fails every way and shouldn't change the rest of the session.
+        if (omit_key) {
+            a.prompt_cache_rejected = true;
+            a.out.warn("provider rejected prompt_cache_key; continuing without cache routing", .{});
+        }
         if (asked_usage and !ask_usage) a.stream_options_rejected = true;
         if (cap != a.cap) {
             a.cap = cap;
             a.cap_floor = null;
         }
-        if (a.config.mode_expect) |wanted| if (reply.tier) |served| if (!a.tier_noticed and !modes.matches(wanted, served)) {
+        if (a.config.mode_expect) |wanted| if (reply.tier) |served| if (!a.tier_noticed and !modes.matches(a.config.id, wanted, served)) {
             a.tier_noticed = true;
-            a.out.warn("asked for {t} mode, but the provider reported {s}", .{ a.config.mode, served });
+            a.out.warn("asked for {s} mode, but the provider reported {s}", .{ a.config.mode.name(), served });
         };
         if (reply.tokens.input) |n| if (n > 0) {
             a.measured = .{ .tokens = n, .bytes = end };
@@ -955,11 +1463,16 @@ pub const Agent = struct {
     /// `contextUse` splits the same total by source, but parsing the
     /// request back for a number that redraws isn't worth it.
     pub fn contextTokens(a: *const Agent) u64 {
+        if (a.usesAgy()) return a.agy_context;
+        return a.tokensForBytes(a.body.writer.end);
+    }
+
+    fn tokensForBytes(a: *const Agent, bytes: usize) u64 {
         if (a.measured) |m| {
             const scale = @as(f64, @floatFromInt(m.tokens)) / @as(f64, @floatFromInt(m.bytes));
-            return @intFromFloat(@round(scale * @as(f64, @floatFromInt(a.body.writer.end))));
+            return @intFromFloat(@round(scale * @as(f64, @floatFromInt(bytes))));
         }
-        return (@as(u64, @intCast(a.body.writer.end)) + 3) / 4;
+        return (@as(u64, @intCast(bytes)) + 3) / 4;
     }
 
     /// Sizes the conversation by source. It reads the serialized request
@@ -1472,7 +1985,7 @@ test "default Anthropic arm emits valid JSON with bounded cache_control breakpoi
         .protocol = .anthropic,
         .oauth = true,
         .headers = &.{},
-        .user_agent = "mcode-test",
+        .user_agent = "pengu-test",
     };
 
     var a_agent = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, oauth_cfg, 0, .{ .harness = .a });
@@ -1559,6 +2072,97 @@ test "context attributes content to its source in every protocol" {
     }
 }
 
+test "automatic shake only commits when it buys headroom, without a model request" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var buf: [128]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&buf);
+    var window: u64 = 100000;
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator, .window = .{ .ctx = &window, .get = struct {
+        fn get(ctx: *anyopaque) ?u64 {
+            return @as(*u64, @ptrCast(@alignCast(ctx))).*;
+        }
+    }.get } };
+    var provider: Provider = undefined;
+    const large = try arena.alloc(u8, 100000);
+    @memset(large, 120);
+    for ([_]@FieldType(Config, "protocol"){ .chat, .anthropic, .responses }) |protocol| {
+        var a = try Agent.init(testing.allocator, testing.io, &provider, &out, .{
+            .id = "test",
+            .model = "mock",
+            .endpoint = "",
+            .models_url = "",
+            .base_url = "",
+            .protocol = protocol,
+            .oauth = false,
+            .headers = &.{},
+            .user_agent = "test",
+        }, 0, .{});
+        defer a.deinit();
+        try a.message("user", "keep me");
+        for (0..3) |i| {
+            var reply: Reply = .{};
+            try reply.calls.append(arena, .{});
+            try reply.calls.items[0].name.appendSlice(arena, "execute");
+            try reply.calls.items[0].arguments.appendSlice(arena, "{}");
+            try a.assistant(arena, &reply);
+            try a.toolResults(&reply, &.{.{ .ok = true, .text = if (i == 0) large else "recent" }});
+        }
+        a.measured = .{ .tokens = 82000, .bytes = a.body.writer.end };
+        const old = try arena.dupe(u8, a.history());
+        try testing.expect(!try a.shake(1));
+        try testing.expectEqualStrings(old, a.history());
+        var setting: ?Compaction = .off;
+        a.compact_setting = &setting;
+        try testing.expect(!try a.autoCompact(true));
+        try testing.expectEqualStrings(old, a.history());
+        setting = .auto;
+        try testing.expect(try a.autoCompact(true));
+        try testing.expect(a.contextTokens() <= 70000);
+        try testing.expectEqual(2, std.mem.count(u8, a.history(), "recent"));
+        setting = .shake;
+        a.measured = .{ .tokens = 97000, .bytes = a.body.writer.end };
+        try testing.expect(!try a.autoCompact(true));
+        try testing.expectEqual(0, a.model_requests);
+        _ = try a.contextUse(arena);
+    }
+}
+
+test "added context never becomes the request a compaction carries" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sink_buf: [64]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
+    var dummy_provider: Provider = undefined;
+    const filler: [400]u8 = comptime @splat('x');
+    for ([_]@FieldType(Config, "protocol"){ .chat, .anthropic, .responses }) |protocol| {
+        var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
+            .id = "test",
+            .model = "mock",
+            .endpoint = "",
+            .models_url = "",
+            .base_url = "",
+            .protocol = protocol,
+            .oauth = false,
+            .headers = &.{},
+            .user_agent = "test",
+        }, 0, .{});
+        defer a.deinit();
+        try a.message("user", "fix the parser");
+        try a.message("assistant", "On it.");
+        try a.addContext("I ran this command in the terminal:\nls\n\nOutput:\n" ++ filler);
+        for ([_]inbox_mod.Message{ .{ .text = "hi" }, .{ .job = "build", .text = "ended" }, .{ .id = "ab", .name = "scout", .text = "found it" } }) |mail|
+            try a.message("user", try mail.prompt(arena, "m.inbox"));
+        try a.message("assistant", &filler);
+        try testing.expectEqualStrings("fix the parser", (try compaction.cut(arena, a.history())).request);
+    }
+}
+
 test "pasted images go out ahead of the text in every protocol" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1632,13 +2236,131 @@ test "muse only gets pasted images that can be read" {
     // example, quoted back in a pasted transcript. Real markers keep
     // their order and their repeats; the rest warn and drop out, the
     // way they already did for every other provider.
-    const images = try a.museImages(arena, "see [Image 0123456789abcdef.png] [Image " ++ real ++
+    const images = try a.clientImages(arena, "see [Image 0123456789abcdef.png] [Image " ++ real ++
         "] [Image " ++ corrupt ++ "] [Image " ++ real ++ "]");
     const path = try std.fs.path.join(arena, &.{ dir, real });
     try testing.expectEqual(2, images.len);
     for (images) |given| try testing.expectEqualStrings(path, given);
     try testing.expect(std.mem.find(u8, written.written(), "image 0123456789abcdef.png not sent (FileNotFound)") != null);
     try testing.expect(std.mem.find(u8, written.written(), "image " ++ corrupt ++ " not sent (not a supported image)") != null);
+}
+
+test "idle agent releases scratch and oversized body without losing live bytes" {
+    const testing = std.testing;
+    var sink_buf: [64]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
+    var provider: Provider = undefined;
+    var a = try Agent.init(testing.allocator, testing.io, &provider, &out, .{
+        .id = muse.id,
+        .model = "mock",
+        .endpoint = "",
+        .models_url = "",
+        .base_url = "",
+        .protocol = .chat,
+        .oauth = false,
+        .headers = &.{},
+        .user_agent = "test",
+    }, 0, .{ .no_tools = true });
+    defer a.deinit();
+    const prefix = try testing.allocator.dupe(u8, a.body.written());
+    defer testing.allocator.free(prefix);
+    try a.saveAnswer(try a.scratch.allocator().dupe(u8, "final verdict"));
+    _ = a.scratch.reset(.free_all);
+    try testing.expectEqualStrings("final verdict", a.answer.?);
+
+    // Muse rejects no-tools locally, without a network request or process.
+    _ = try a.scratch.allocator().alloc(u8, 256 * 1024);
+    try testing.expectError(error.Provider, a.run(a.answer.?));
+    try testing.expectEqual(0, a.scratch.queryCapacity());
+    try testing.expect(a.answer == null);
+    try a.addContext("keep me");
+    const saved = try testing.allocator.dupe(u8, a.history());
+    defer testing.allocator.free(saved);
+    try a.body.ensureUnusedCapacity(256 * 1024);
+    try a.restore(a.history(), 7);
+    try testing.expectEqualStrings(saved, a.history());
+    try testing.expectEqual(a.body.writer.end, a.body.writer.buffer.len);
+    try a.body.writer.splatByteAll(32, 256 * 1024);
+    a.newConversation();
+    try testing.expectEqualStrings(prefix, a.body.written());
+    try testing.expectEqual(prefix.len, a.body.writer.buffer.len);
+    try a.addContext("keep me");
+    try testing.expectEqualStrings(saved, a.history());
+}
+
+test "prompt cache routing is opt-in, stable per conversation and restricted to official endpoints" {
+    const testing = std.testing;
+    var provider: Provider = undefined;
+    var out: Output = undefined;
+    const chat = "https://api.openai.com/v1/chat/completions";
+    const responses = "https://api.openai.com/v1/responses";
+    var a = try Agent.init(testing.allocator, testing.io, &provider, &out, .{
+        .id = "openai",
+        .model = "one",
+        .endpoint = chat,
+        .models_url = "",
+        .base_url = "https://api.openai.com/v1",
+        .protocol = .chat,
+        .headers = &.{},
+    }, 0, .{ .system_prompt = "test", .no_tools = true });
+    defer a.deinit();
+    var buf: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try a.writePromptCacheKey(&w);
+    try testing.expectEqual(0, w.end);
+    a.prompt_cache_routing = true;
+    try a.message("user", "first");
+    try a.writePromptCacheKey(&w);
+    const first = a.prompt_cache_key.?;
+    const expected = ",\"prompt_cache_key\":\"" ++ first ++ "\"";
+    try testing.expectEqualStrings(expected, w.buffered());
+    w.end = 0;
+    try a.message("user", "second");
+    try a.writePromptCacheKey(&w);
+    try testing.expectEqualStrings(expected, w.buffered());
+    w.end = 0;
+    a.newConversation();
+    try a.message("user", "first");
+    try a.writePromptCacheKey(&w);
+    try testing.expect(!std.mem.eql(u8, expected, w.buffered()));
+    w.end = 0;
+    for ([_][]const u8{ "http://api.openai.com/v1/chat/completions", chat ++ "/extra", "https://api.openai.com.example/v1/chat/completions", responses }) |endpoint| {
+        a.config.endpoint = endpoint;
+        try a.writePromptCacheKey(&w);
+    }
+    a.config.endpoint = responses;
+    a.config.protocol = .responses;
+    for ([_][]const u8{ "custom", "chatgpt" }) |id| {
+        a.config.id = id;
+        try a.writePromptCacheKey(&w);
+    }
+    a.config.id = "openai";
+    a.config.oauth = true;
+    try a.writePromptCacheKey(&w);
+    try testing.expectEqual(0, w.end);
+    a.config.oauth = false;
+    try a.writePromptCacheKey(&w);
+    try testing.expectEqual(expected.len, w.end);
+    w.end = 0;
+    const codex = "https://chatgpt.com/backend-api/codex/responses";
+    a.config.id = "chatgpt";
+    a.config.endpoint = codex;
+    try a.writePromptCacheKey(&w); // missing OAuth
+    a.config.oauth = true;
+    a.config.protocol = .chat;
+    try a.writePromptCacheKey(&w);
+    a.config.protocol = .responses;
+    a.config.endpoint = codex ++ "?proxy=1";
+    try a.writePromptCacheKey(&w);
+    a.config.endpoint = codex;
+    a.config.id = "custom";
+    try a.writePromptCacheKey(&w);
+    try testing.expectEqual(0, w.end);
+    a.config.id = "chatgpt";
+    try a.writePromptCacheKey(&w);
+    try testing.expectEqual(expected.len, w.end);
+    try testing.expect(std.mem.find(u8, a.history(), &a.prompt_cache_key.?) == null);
 }
 
 test "switching models keeps a conversation the new one can read" {
@@ -1661,10 +2383,12 @@ test "switching models keeps a conversation the new one can read" {
     var a = try Agent.init(testing.allocator, testing.io, &provider, &out, config, 0, .{});
     defer a.deinit();
     try a.message("user", "remember me");
+    a.recent_edits.remember(&.{"example.zig"}, 1);
     config.model = "two";
     try testing.expect(try a.switchModel(config));
     try testing.expect(std.mem.startsWith(u8, a.body.writer.buffered(), "{\"model\":\"two\""));
     try testing.expect(std.mem.find(u8, a.history(), "remember me") != null);
+    try testing.expectEqual(1, a.recent_edits.count);
     config.protocol = .anthropic;
     config.model = "three";
     try testing.expect(!try a.switchModel(config));
@@ -1777,7 +2501,7 @@ test "a muse agent learns the transcript draws mermaid" {
     var sink: Io.Writer.Discarding = .init(&sink_buf);
     var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
     var dummy_provider: Provider = undefined;
-    // Muse Code skips mcode's prompt, and its own tells it to draw with
+    // Muse Code skips pengu's prompt, and its own tells it to draw with
     // text characters. Without this piece it hand-draws the architecture
     // in a text fence, which is exactly what the user kept seeing.
     var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
@@ -1795,7 +2519,94 @@ test "a muse agent learns the transcript draws mermaid" {
     const system = a.body.writer.buffered();
     try testing.expect(std.mem.find(u8, system, "```mmd works too") != null);
     try testing.expect(std.mem.find(u8, system, "Don't hand-draw") != null);
-    // Not the rest of mcode's prompt: those tools aren't Muse's to call.
+    // Not the rest of pengu's prompt: those tools aren't Muse's to call.
     try testing.expect(std.mem.find(u8, system, "execute's optional mmd") == null);
     try testing.expect(std.mem.find(u8, system, "m.parallel") == null);
+}
+
+test "ChatGPT cache refusal retries unkeyed once and records only routing flags" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    // The agent sees the production config. Only the transport is pointed at
+    // loopback; there is no way for a custom endpoint to opt itself in.
+    const config: Config = .{
+        .id = "chatgpt",
+        .model = "mock",
+        .protocol = .responses,
+        .oauth = true,
+        .base_url = "https://chatgpt.com/backend-api",
+        .models_url = "",
+        .headers = &.{},
+        .endpoint = "https://chatgpt.com/backend-api/codex/responses",
+    };
+    var mock = try std.process.spawn(t.io, .{ .stdout = .pipe, .argv = &.{
+        "python3", "-I", "-c",
+        \\import http.server, json
+        \\class Handler(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self,*args): pass
+        \\    def do_POST(self):
+        \\        data = json.loads(self.rfile.read(int(self.headers['content-length'])))
+        \\        key = data.pop('prompt_cache_key', None)
+        \\        if server.count == 0:
+        \\            assert len(key) == 32
+        \\            server.initial = data
+        \\            self.send_response(422)
+        \\            payload = b'{"error":{"param":"prompt_cache_key","message":"Unknown field"}}'
+        \\        else:
+        \\            assert key is None
+        \\            if server.count == 1: assert data == server.initial
+        \\            self.send_response(200)
+        \\            payload = b'data: {"type":"response.completed"}\n\n'
+        \\        server.count += 1
+        \\        self.send_header('Content-Length',str(len(payload)))
+        \\        self.end_headers()
+        \\        self.wfile.write(payload)
+        \\server = http.server.HTTPServer(('127.0.0.1',0),Handler)
+        \\server.count = 0
+        \\print(server.server_port,flush=True)
+        \\while server.count < 3: server.handle_request()
+    } });
+    defer mock.kill(t.io);
+    var port_buf: [64]u8 = undefined;
+    var ports = mock.stdout.?.readerStreaming(t.io, &port_buf);
+    const port = (try ports.interface.takeDelimiter('\n')) orelse return error.NoMockPort;
+    var local = config;
+    local.endpoint = try std.fmt.allocPrint(arena, "http://127.0.0.1:{s}/", .{port});
+    var provider = try Provider.init(t.allocator, arena, t.io, local);
+    defer provider.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("XDG_STATE_HOME", try tmp.dir.realPathFileAlloc(t.io, ".", arena));
+    var trace = Trace.init(t.io, &env, false).?;
+    defer trace.deinit(t.io);
+    var discard_buf: [512]u8 = undefined;
+    var discard: Io.Writer.Discarding = .init(&discard_buf);
+    var out: Output = .{ .mode = .text, .out = &discard.writer, .err = &discard.writer, .allocator = arena };
+    var a = try Agent.init(t.allocator, t.io, &provider, &out, config, 0, .{ .no_tools = true, .prompt_cache_routing = true, .trace = &trace });
+    defer a.deinit();
+    for ([_][]const u8{ "one", "two" }) |text| {
+        try a.message("user", text);
+        var reply: Reply = .{};
+        try a.request(arena, &reply);
+        try t.expect(a.prompt_cache_rejected);
+    }
+    const record = try tmp.dir.readFileAlloc(t.io, "pengu/requests/" ++ trace.agent_id ++ ".jsonl", arena, .limited(16384));
+    try t.expectEqual(1, std.mem.count(u8, record, "\"prompt_cache_routed\":true"));
+    try t.expectEqual(2, std.mem.count(u8, record, "\"prompt_cache_routed\":false"));
+    try t.expect(std.mem.find(u8, record, &a.prompt_cache_key.?) == null);
+
+    const first = a.prompt_cache_key.?;
+    var next = config;
+    next.model = "other";
+    try t.expect(try a.switchModel(next));
+    try t.expectEqualStrings(&first, &a.prompt_cache_key.?);
+    next.id = "openai";
+    next.oauth = false;
+    next.endpoint = "https://api.openai.com/v1/responses";
+    try t.expect(try a.switchModel(next));
+    try t.expect(a.prompt_cache_key == null);
+    try t.expect(!a.prompt_cache_rejected);
 }

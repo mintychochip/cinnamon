@@ -19,19 +19,28 @@ pub fn build(b: *std.Build) void {
         .strip = optimize != .debug,
         .single_threaded = true,
     });
-    const exe = b.addExecutable(.{ .name = "mcode", .root_module = mod });
+    const exe = b.addExecutable(.{ .name = "pengu", .root_module = mod });
     b.installArtifact(exe);
 
-    const vfs_mod = b.createModule(.{ .root_source_file = b.path("src/mcode_vfs.zig"), .target = target, .optimize = optimize });
-    const vfs_exe = b.addExecutable(.{ .name = "mcode-vfs", .root_module = vfs_mod });
+    const vfs_mod = b.createModule(.{ .root_source_file = b.path("src/pengu_vfs.zig"), .target = target, .optimize = optimize });
+    const vfs_exe = b.addExecutable(.{ .name = "pengu-vfs", .root_module = vfs_mod });
     b.installArtifact(vfs_exe);
 
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
-    b.step("run", "Run mcode").dependOn(&run.step);
+    b.step("run", "Run pengu").dependOn(&run.step);
+
+    // Explicit opt-in: browser tests need local Chromium, not the Zig toolchain alone.
+    const browser_suite = b.addSystemCommand(&.{ "python3", "-B", "-m", "pengu_e2e.suite" });
+    browser_suite.setCwd(b.path("tests"));
+    b.step("test-browser", "Run trusted Chromium E2E workflows").dependOn(&browser_suite.step);
+
+    const browser_ab = b.addSystemCommand(&.{ "python3", "-B", "-m", "pengu_e2e.benchmark", "--min-speedup", "1.3" });
+    browser_ab.setCwd(b.path("tests"));
+    b.step("test-browser-ab", "Check trusted E2E latency against Playwright").dependOn(&browser_ab.step);
 
     const tests = b.addTest(.{
-        .name = "mcode-test",
+        .name = "pengu-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .imports = imports,

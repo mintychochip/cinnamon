@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 400 500" width="400" height="500">
+<defs>
+  <linearGradient id="shell">
+    <stop stop-color="#431b16"/><stop offset=".07" stop-color="#9e371c"/><stop offset=".16" stop-color="#e26930"/><stop offset=".34" stop-color="#c4491b"/><stop offset=".75" stop-color="#ac3919"/><stop offset=".88" stop-color="#8a2813"/><stop offset="1" stop-color="#391b18"/>
+  </linearGradient>
+  <radialGradient id="lid" cx=".34" cy=".22" r=".76">
+    <stop stop-color="#ff9750"/><stop offset=".33" stop-color="#ed702d"/><stop offset=".73" stop-color="#c64415"/><stop offset=".92" stop-color="#972b11"/><stop offset="1" stop-color="#742313"/>
+  </radialGradient>
+  <linearGradient id="panel" x2=".24" y2="1">
+    <stop stop-color="#732411"/><stop offset=".2" stop-color="#c84719"/><stop offset=".36" stop-color="#f17633"/><stop offset=".48" stop-color="#d9571d"/><stop offset=".87" stop-color="#b43916"/><stop offset="1" stop-color="#752518"/>
+  </linearGradient>
+  <linearGradient id="nylon">
+    <stop stop-color="#1b2021"/><stop offset=".08" stop-color="#3a4041"/><stop offset=".22" stop-color="#53575a"/><stop offset=".46" stop-color="#373a3c"/><stop offset=".83" stop-color="#24282b"/><stop offset="1" stop-color="#101215"/>
+  </linearGradient>
+  <linearGradient id="hardware" x2=".12" y2="1">
+    <stop stop-color="#919493"/><stop offset=".09" stop-color="#4c5050"/><stop offset=".45" stop-color="#25292b"/><stop offset=".8" stop-color="#191d20"/><stop offset="1" stop-color="#424645"/>
+  </linearGradient>
+  <pattern id="rip" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(7)">
+    <path d="M0 6V0H6" fill="none" stroke="#ffd6a0" stroke-opacity=".26" stroke-width=".8"/>
+    <path d="M0 3H6M3 0V6" stroke="#45201b" stroke-width=".45" stroke-opacity=".25"/>
+  </pattern>
+  <pattern id="mesh" width="7" height="9" patternUnits="userSpaceOnUse">
+    <path d="M0 4.5 3.5 0 7 4.5 3.5 9Z" fill="#14181b" stroke="#8c908c" stroke-width=".7"/>
+  </pattern>
+  <pattern id="rib" width="5" height="3" patternUnits="userSpaceOnUse"><path d="M0 1H5" stroke="#a6aaa3" stroke-opacity=".27"/></pattern>
+  <g id="shoulder">
+    <path d="M151 75Q106 17 67 51C29 84 41 187 49 245L74 261 95 119Z" fill="url(#nylon)" stroke="#1b1b1c" stroke-width="5"/>
+    <path d="M52 212Q30 19 117 53" fill="none" stroke="#777873" stroke-width="2"/>
+    <path d="M62 87Q23 72 28 113L39 191 59 183" fill="none" stroke="#202225" stroke-width="11"/>
+    <path d="M66 373Q21 399 10 435L14 458Q39 475 102 451" fill="url(#nylon)" stroke="#181a1c" stroke-width="4"/>
+    <path d="M13 434Q42 449 85 423" fill="none" stroke="#121417" stroke-width="16"/>
+    <path d="M13 428Q42 443 85 417" fill="none" stroke="#676969" stroke-width="1.5"/>
+  </g>
+  <g id="flank">
+    <path d="M51 227 95 274 96 423Q55 448 39 427Q21 355 30 294Z" fill="url(#nylon)" stroke="#161718" stroke-width="3"/>
+    <path d="M31 289Q62 298 96 265L96 419Q63 442 42 426Q27 371 31 289Z" fill="url(#mesh)" opacity=".68"/>
+    <path d="M29 287Q62 298 97 264" fill="none" stroke="#222628" stroke-width="14"/>
+    <path d="M29 282Q62 293 97 259" fill="none" stroke="#656867" stroke-width="2"/>
+    <path d="M42 146 105 181 100 202 36 165Z" fill="url(#hardware)" stroke="#15171a" stroke-width="2"/>
+    <path d="M40 150 101 184M39 160 99 194" stroke="#878784" stroke-dasharray="3 3"/>
+    <g transform="rotate(24 50 163)">
+      <rect x="38" y="147" width="24" height="32" rx="5" fill="url(#hardware)" stroke="#101414" stroke-width="3"/>
+      <path d="M45 153V173M55 153V173" stroke="#101415" stroke-width="5"/>
+      <path d="M46 160Q68 205 48 247" fill="none" stroke="#1b1f22" stroke-width="13"/>
+      <path d="M41 160Q63 205 43 247" fill="none" stroke="#575859" stroke-width="2"/>
+      <path d="M45 238 57 243" stroke="#d46932" stroke-width="3"/>
+    </g>
+    <path d="M31 370 97 348 99 370 34 390Z" fill="url(#hardware)" stroke="#181a1d" stroke-width="2"/>
+    <path d="M35 373 94 354M36 384 96 365" stroke="#91908a" stroke-dasharray="3 3"/>
+    <rect x="50" y="359" width="21" height="29" rx="4" transform="rotate(-17 50 359)" fill="none" stroke="#121517" stroke-width="5"/>
+  </g>
+  <g id="clip">
+    <path d="M-12 0H14L19 125 0 146 -17 126Z" fill="#46190f" opacity=".54" transform="translate(4 5)"/>
+    <path id="belt" d="M-11 0H11V109H-11Z" fill="url(#nylon)" stroke="#17181a" stroke-width="2"/>
+    <use xlink:href="#belt" fill="url(#rib)" style="opacity:.3"/>
+    <path d="M-10 0H10V107H-10Z" fill="url(#rib)"/>
+    <path d="M-8 7H8V31H-8ZM-8 7 8 31M8 7-8 31" stroke="#b8aa91" stroke-dasharray="2 2" fill="none"/>
+    <path d="M-17 95 0 85 17 95 15 125 0 138 -15 125Z" fill="#842c15" stroke="#591e12" stroke-width="2"/>
+    <path d="M-13 101V124L0 134 13 124V101" stroke="#ec7841" stroke-dasharray="3 2" fill="none"/>
+    <rect x="-11" y="82" width="22" height="41" fill="url(#nylon)"/>
+    <rect x="-11" y="82" width="22" height="41" fill="url(#rib)"/>
+    <path d="M-10 116H10M-10 119H10" stroke="#b8aa91"/>
+    <rect x="-17" y="49" width="34" height="49" rx="6" fill="#101215"/>
+    <rect x="-15" y="50" width="30" height="12" rx="3" fill="url(#hardware)"/>
+    <path d="M-11 56H11M-11 93H11" stroke="#0a0c0d" stroke-width="4"/>
+    <path d="M-16 63H16V69Q8 76 16 83V90H-16V83Q-8 76-16 69Z" fill="url(#hardware)" stroke="#101315"/>
+    <path d="M-13 65H12M-15 71V81M15 71V81" stroke="#777b79" stroke-width="2"/>
+    <path d="M-5 75 0 71 5 75M-5 80 0 76 5 80" stroke="#93938b" stroke-width="1.5" fill="none"/>
+  </g>
+  <path id="body" d="M58 117Q62 60 120 54L268 50Q336 62 342 122L351 224 342 247Q363 342 333 440Q318 485 202 478Q74 484 65 442Q42 378 55 255L47 227Z"/>
+  <path id="front" d="M82 145Q95 188 88 233C73 283 71 364 90 418Q194 453 311 418Q330 338 312 233L317 145Z"/>
+  <path id="top" d="M52 121Q49 85 80 62Q117 31 201 35Q310 29 339 96L348 128Q353 148 333 156Q272 176 196 175Q101 171 62 151Q48 141 52 121Z"/>
+  <path id="zip" d="M84 319Q195 289 316 316"/>
+  <g id="pull">
+    <rect x="-6" y="-6" width="12" height="18" rx="4" fill="url(#hardware)" stroke="#121417" stroke-width="2"/>
+    <path d="M0 6C-1 14-13 45-1 47S4 17 0 6Z" fill="none" stroke="#1d2020" stroke-width="4"/>
+    <rect x="-7" y="33" width="13" height="19" rx="4" fill="#252a2a" stroke="#171717"/>
+    <path d="M-4 39H3M-4 43H3M-4 47H3" stroke="#f5aa56" stroke-width="2"/>
+  </g>
+</defs>
+<use xlink:href="#shoulder"/><use xlink:href="#shoulder" transform="translate(400) scale(-1 1)"/>
+<path d="M151 57Q157 13 195 13Q240 9 250 56" stroke="#1a1e20" stroke-width="18" fill="none"/>
+<path d="M151 51Q160 7 195 8Q239 4 249 52" stroke="#616261" stroke-width="3" fill="none"/>
+<use xlink:href="#body" fill="url(#shell)" stroke="#461e16" stroke-width="3"/>
+<use xlink:href="#body" fill="url(#rip)"/>
+<use xlink:href="#flank"/><use xlink:href="#flank" transform="translate(400) scale(-1 1)"/>
+<path d="M64 400Q192 427 337 400L334 442Q327 473 295 480Q205 498 102 479Q66 474 64 435Z" fill="url(#nylon)" stroke="#1d1d1f" stroke-width="3"/>
+<path d="M75 433Q187 473 325 435L312 465Q205 495 88 466Z" fill="#161819" opacity=".55"/>
+<path d="M75 451Q188 494 323 453" fill="none" stroke="#827d73" stroke-dasharray="4 3"/>
+<use xlink:href="#front" fill="url(#panel)" stroke="#531d13" stroke-width="5"/>
+<use xlink:href="#front" fill="url(#rip)"/>
+<path d="M96 237Q73 316 96 413Q200 446 304 413Q322 323 305 235" fill="none" stroke="#ffae6d" stroke-width="1.4" stroke-dasharray="4 3" opacity=".75"/>
+<path d="M89 396 148 412 103 405 123 420 91 413ZM310 388 265 412 297 405 272 423 309 417ZM91 240 127 257 94 249 90 278ZM310 239 270 263 305 250 312 283Z" fill="#722316" opacity=".45"/>
+<path d="M93 393 147 410 104 400ZM304 387 264 411 294 392ZM92 260 140 279 95 268Z" fill="#ffa159" opacity=".45"/>
+<path d="M80 327Q198 294 321 323" stroke="#802414" stroke-width="12" fill="none"/>
+<g fill="none"><use xlink:href="#zip" stroke="#272427" stroke-width="13"/><use xlink:href="#zip" stroke="#77726b" stroke-width="4" stroke-dasharray="1 2"/><use xlink:href="#zip" transform="translate(0 -8)" stroke="#ffac62" stroke-width="2"/><use xlink:href="#zip" transform="translate(0 11)" stroke="#f98a4f" stroke-dasharray="4 3"/></g>
+<use xlink:href="#pull" transform="translate(284 311) rotate(-12)"/>
+<path d="M174 419Q199 451 226 419" fill="none" stroke="#181b1c" stroke-width="9"/>
+<path d="M188 333H212V425H188Z" fill="url(#nylon)" stroke="#562212" stroke-width="2"/>
+<path d="M188 333H212V425H188Z" fill="url(#rib)"/>
+<path d="M188 343H212M188 369H212M188 395H212M188 419H212" stroke="#171b1d" stroke-width="7"/>
+<path d="M189 342H211M189 368H211M189 394H211M189 418H211" stroke="#c99061" stroke-dasharray="2 1" stroke-width="2"/>
+<use xlink:href="#top" transform="translate(0 18)" fill="#481b13" opacity=".35"/>
+<use xlink:href="#top" transform="translate(0 8)" fill="#441a12"/>
+<use xlink:href="#top" fill="url(#lid)" stroke="#612414" stroke-width="3"/>
+<use xlink:href="#top" fill="url(#rip)"/>
+<path d="M60 106Q77 30 213 40Q286 40 314 69Q252 42 171 50Q94 54 60 106Z" fill="#ffbd79" opacity=".5"/>
+<path d="M56 117Q191 39 340 110" fill="none" stroke="#712316" stroke-width="9"/>
+<path d="M56 116Q191 38 340 109" fill="none" stroke="#292524" stroke-width="6"/>
+<path d="M57 116Q191 38 340 109" fill="none" stroke="#a69b83" stroke-dasharray="1 2" stroke-width="2"/>
+<path d="M56 110Q191 32 339 103M58 135Q97 164 200 166Q294 167 340 142" fill="none" stroke="#ffb76e" stroke-width="1.5" stroke-dasharray="4 3"/>
+<use xlink:href="#pull" transform="translate(78 105) rotate(16) scale(.85)"/>
+<g transform="translate(200 125)">
+  <path d="M-32-16 0-27 32-16V14L0 28-32 14Z" fill="#292c2b" stroke="#682415" stroke-width="3"/>
+  <path d="M-29-14 0-24 29-14V12L0 24-29 12Z" fill="none" stroke="#d39961" stroke-dasharray="2 2"/>
+  <path d="M-23 8-7-11 0-3 7-13 23 8 8-5 0 6-7-4Z" fill="#ffdb9c"/>
+  <path d="M-15 10Q-7 5 1 10T16 10M-10 14Q-5 11 0 14T10 14" stroke="#dfa363" fill="none" stroke-width="1.5"/>
+</g>
+<use xlink:href="#clip" transform="translate(119 133) rotate(-5)"/>
+<use xlink:href="#clip" transform="translate(281 133) rotate(5)"/>
+</svg>

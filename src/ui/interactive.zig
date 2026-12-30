@@ -32,18 +32,24 @@ const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = 
 const command_style: tui.Style = .{ .fg = .{ .indexed = 79 } };
 const dim: tui.Style = .{ .dim = true };
 
-const Command = enum { new, @"resume", undo, diff, compact, clear, goal, autoresearch, todo, model, mode, thinking, usage, login, settings, christmas, reload, help, exit };
+const Typing = @import("typing.zig");
+const Command = enum { new, @"resume", undo, diff, compact, shake, handoff, clear, goal, autoresearch, todo, pin, unpin, model, mode, wpm, thinking, usage, login, settings, christmas, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .@"resume", .description = "Reopen a saved conversation" },
     .{ .action = .undo, .description = "Undo the last turn's file changes" },
     .{ .action = .diff, .description = "Show files changed this session" },
-    .{ .action = .compact, .description = "Summarize older context to free space" },
+    .{ .action = .shake, .description = "Trim old tool output without a model request" },
+    .{ .action = .handoff, .description = "Continue in a fresh conversation: /handoff [next task]" },
+    .{ .action = .compact, .description = "Summarize older context or choose a method: /compact auto" },
     .{ .action = .clear, .description = "Clear screen, keep context" },
     .{ .action = .goal, .description = "Work until a goal is met" },
     .{ .action = .autoresearch, .description = "Improve a metric by experiments" },
     .{ .action = .todo, .description = "Hide or show the task panel" },
+    .{ .action = .pin, .description = "Pin STEP, image or video: /pin PATH or stream URL" },
+    .{ .action = .unpin, .description = "Remove the live preview and stop playback" },
     .{ .action = .model, .description = "Pick a model and edit model roles" },
+    .{ .action = .wpm, .description = "Reply speed: " ++ Typing.range },
     .{ .action = .mode, .description = "Show or switch inference mode" },
     .{ .action = .thinking, .description = "Show or switch thinking level (Shift-Tab)" },
     .{ .action = .usage, .description = "Show context and tokens" },
@@ -131,6 +137,20 @@ fn command(text: []const u8) ?CommandInput {
         if (std.mem.eql(u8, name, @tagName(cmd.action))) return .{ .known = cmd.action };
     }
     return .{ .unknown = text[0 .. text.len - rest.len + name.len] };
+}
+
+fn localPin(out: *@import("output.zig").Output, ed: *tui.Editor, text: []const u8) !bool {
+    const input = command(text) orelse return false;
+    if (input != .known or (input.known != .pin and input.known != .unpin)) return false;
+    const end = std.mem.findAny(u8, text, " \t") orelse text.len;
+    const path = std.mem.trim(u8, text[end..], " \t");
+    if (input.known == .unpin and path.len == 0) {
+        try out.unpin();
+    } else if (input.known != .pin or !try out.pinFile(path)) {
+        ed.notice = if (input.known == .pin) "Usage: /pin PATH or /pin https://… (video stream)" else "Usage: /unpin";
+        ed.notice_bad = true;
+    }
+    return true;
 }
 
 /// `.` alone picks the conversation back up without typing a prompt.
@@ -228,6 +248,7 @@ const ModalRouter = struct {
             self.ed.christmas(self.ed.snow == null);
             return true;
         };
+        if (try localPin(self.out, self.ed, trimmed)) return true;
         if (self.ed.accept != null) {
             if (std.mem.eql(u8, trimmed, "/todo") or std.mem.eql(u8, trimmed, "./todo")) {
                 _ = self.out.toggleTodo();
@@ -422,12 +443,14 @@ pub const Connection = struct {
     /// child does the request, so a silent endpoint costs a bounded wait
     /// rather than the session; a failed lookup is tried again next time.
     fn contextWindow(c: *Connection, gpa: Allocator, agent: *Agent) ?u64 {
+        if (agent.usesAgy()) return agent.agy_window;
         if (c.window_known or c.problem != null) return c.window;
         c.lookUpWindow(gpa, agent) catch {};
         return c.window;
     }
 
     fn pollWindow(c: *Connection, gpa: Allocator, agent: *Agent) ?u64 {
+        if (agent.usesAgy()) return agent.agy_window;
         if (c.window_known or c.problem != null) return c.window;
         if (!c.window_tried) {
             c.window_tried = true;
@@ -626,8 +649,11 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     try footer.apply(&ed, connection, agent);
     interrupt.editor = &ed;
     agent.out.composer = &ed;
+    agent.out.tty.typing.wpm = Typing.parse(connection.auth.env.get("PENGU_WPM") orelse "") orelse Typing.default_wpm;
     ed.transcript = agent.out.transcript();
     ed.splash = agent.out.splash();
+    ed.idle_panel = agent.out.idlePanel();
+    agent.out.pin_io = agent.io;
     // Writes unfold on a click. Costs the terminal's wheel and selection
     // until one of them is used, so it can be turned off.
     if (!std.mem.eql(u8, connection.auth.env.get("PENGU_MOUSE") orelse "", "0")) {
@@ -635,6 +661,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         agent.out.io = agent.io;
     }
     var window_poll: WindowPoll = .{ .gpa = gpa, .connection = connection, .agent = agent };
+    agent.compact_setting = &saved.compaction;
+    defer agent.compact_setting = null;
     agent.out.window = .{ .ctx = &window_poll, .get = WindowPoll.get };
     agent.out.context = .{ .ctx = &window_poll, .get = WindowPoll.context };
     agent.out.setStats(saved.statsDisplay());
@@ -643,6 +671,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     agent.out.notifier = &notifier;
     interrupt.idle.store(true, .seq_cst);
     defer {
+        agent.out.unpin() catch {};
+        agent.out.pin_io = null;
         agent.out.composer = null;
         agent.out.notifier = null;
         agent.out.pictures = null;
@@ -660,6 +690,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer exe_arena.deinit();
     // Read now: once a rebuild replaces the file, Linux only has a guess.
     const exe = try reload.installedPath(exe_arena.allocator(), agent.io);
+    agent.out.file_links = .init(agent.io, connection.auth.env.get("HOME"), exe);
+    defer agent.out.file_links = null;
     try ed.beginOutput();
     if (carried != null and !continued) {
         // Clearing loses what's on screen in some terminals, so the old
@@ -834,20 +866,49 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     .{ .text = input.unknown },
                 }, .none);
                 try printer.commit(&.{.{ .text = "    Type /help to list commands.", .style = dim }}, .words);
+            } else if (try localPin(agent.out, &ed, text)) {
+                cleared = true;
             } else if (input.known == .settings or input.known == .login or input.known == .model) {
                 // The editor normally claims these at Enter, before they can
                 // reach scrollback. This keeps any other route an overlay.
                 settings.active_label = connection.label;
                 try settings.openText(text);
                 cleared = true;
+            } else if (input.known == .wpm) {
+                const speed = &agent.out.tty.typing.wpm;
+                var words = std.mem.tokenizeAny(u8, text, " \t");
+                _ = words.next();
+                const value = if (words.next()) |arg| Typing.parse(arg) else speed.*;
+                var buf: [64]u8 = undefined;
+                const note = if (value == null or words.next() != null) "  Usage: /wpm · " ++ Typing.range else blk: {
+                    speed.* = value.?;
+                    if (speed.* == 0) break :blk "  Reply speed: instant";
+                    break :blk std.fmt.bufPrint(&buf, "  Reply speed: {d} WPM", .{speed.*}) catch unreachable;
+                };
+                try printer.commit(&.{.{ .text = note, .style = dim }}, .words);
             } else if (input.known == .mode) {
                 try switchMode(connection, agent, saved, &printer, text);
                 try footer.apply(&ed, connection, agent);
             } else if (input.known == .thinking) {
                 try switchThinking(connection, agent, saved, &printer, text);
                 try footer.apply(&ed, connection, agent);
-            } else if (input.known == .compact) {
-                try compactNow(agent, &ed, connection, &printer, std.mem.trim(u8, text[std.mem.findScalar(u8, text, '/').? + 1 + "compact".len ..], " \t"));
+            } else if (input.known == .shake or input.known == .compact or input.known == .handoff) {
+                const start = std.mem.findAny(u8, text, " \t") orelse text.len;
+                const focus = std.mem.trim(u8, text[start..], " \t");
+                const ready = try compactNow(agent, &ed, connection, &printer, input.known, focus, store, &goal);
+                if (ready and input.known == .handoff) {
+                    try ed.remember(if (focus.len == 0) "continue" else focus);
+                    const sent = ed.history.items[ed.history.items.len - 1];
+                    const prefix = "Handoff: ";
+                    const topic = if (focus.len == 0) store.title() else sent;
+                    const title = try std.mem.concat(gpa, u8, &.{ if (std.mem.startsWith(u8, topic, prefix)) "" else prefix, topic });
+                    defer gpa.free(title);
+                    store.reset();
+                    store.entitle(title);
+                    agent.mail_rounds = 0;
+                    unsent = sent;
+                    if (try turn(agent, &ed, &goal, &history, sent)) unsent = null;
+                }
                 cleared = true;
             } else if (input.known == .goal or input.known == .autoresearch) {
                 // One loop with two sets of instructions, so either name
@@ -900,7 +961,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (std.mem.findAny(u8, text, " \t") != null) {
                 try printer.commit(&.{ .{ .text = "  Usage: /" }, .{ .text = @tagName(input.known) } }, .none);
             } else switch (input.known) {
-                .settings, .login, .model, .mode, .thinking, .compact, .goal, .autoresearch => unreachable,
+                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .autoresearch, .pin, .unpin => unreachable,
                 .@"resume" => if (picker.show(store)) |any| {
                     if (!any) try printer.commit(&.{.{ .text = "  No other saved conversations from this directory.", .style = dim }}, .words);
                 } else |err| {
@@ -960,9 +1021,14 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     var captured: Writer.Allocating = .init(gpa);
                     defer captured.deinit();
                     const width = size.usable();
-                    var context = try agent.contextUse(arena.allocator());
-                    context.window = connection.contextWindow(gpa, agent);
-                    try usage.writeContext(arena.allocator(), &captured.writer, context, width);
+                    if (agent.usesAgy()) {
+                        const agy = @import("../provider/antigravity.zig");
+                        try usage.writeAgy(arena.allocator(), &captured.writer, agent.agy_context, agent.agy_window, agy.limits(arena.allocator(), agent.io, 5));
+                    } else {
+                        var context = try agent.contextUse(arena.allocator());
+                        context.window = connection.contextWindow(gpa, agent);
+                        try usage.writeContext(arena.allocator(), &captured.writer, context, width);
+                    }
                     if (usage_path) |path| {
                         _ = try usage.run(gpa, arena.allocator(), agent.io, &captured.writer, &captured.writer, path, .{ .transcript = width });
                     } else try captured.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
@@ -979,7 +1045,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         spans[2 + i * 2] = .{ .text = std.fmt.bufPrint(&names[i], "{s}  {s:<10} ", .{ if (i > 0) "\n" else "", item.text }) catch unreachable, .style = command_style };
                         spans[3 + i * 2] = .{ .text = item.description };
                     }
-                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while pengu works.\n  /model, /login and /settings open over the composer, even while pengu works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While pengu works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.", .style = dim };
+                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while pengu works.\n  /model, /login and /settings open over the composer, even while pengu works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While pengu works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.", .style = dim };
                     try printer.commit(&spans, .words);
                     if (agent.plugins.commands.len > 0) {
                         try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
@@ -1166,20 +1232,25 @@ const Archiver = struct {
     }
 };
 
-/// `/compact`, with what to keep after it if the user said. It runs like a
-/// turn, so Esc stops it and typing ahead works.
-fn compactNow(agent: *Agent, ed: *tui.Editor, connection: *Connection, printer: *Printer, focus: []const u8) !void {
+/// Runs like a turn so Esc stops it and typing ahead works. Return true
+/// only when the requested context change succeeded.
+fn compactNow(agent: *Agent, ed: *tui.Editor, connection: *Connection, printer: *Printer, action: Command, focus: []const u8, store: *sessions.Store, goal: *const Goal) !bool {
     const refusal: ?[]const u8 = if (connection.problem != null or agent.empty())
-        "  Nothing to compact yet."
+        if (action == .handoff) "  Nothing to hand off yet." else "  Nothing to compact yet."
+    else if (action == .handoff and (!store.saving or store.dir == null))
+        "  Handoff needs session saving so the original can be resumed."
     else if (std.mem.eql(u8, agent.config.id, @import("../provider/muse.zig").id))
         "  Muse Code manages its own context."
+    else if (std.mem.eql(u8, agent.config.id, @import("../provider/antigravity.zig").id))
+        "  Antigravity manages its own context."
     else
         null;
     try ed.blankLine();
     if (refusal) |text| {
         try printer.commit(&.{.{ .text = text, .style = dim }}, .words);
         try ed.blankLine();
-        return printer.w.flush();
+        try printer.w.flush();
+        return false;
     }
     interrupt.reset();
     interrupt.idle.store(false, .seq_cst);
@@ -1190,12 +1261,33 @@ fn compactNow(agent: *Agent, ed: *tui.Editor, connection: *Connection, printer: 
     ed.interrupt = interrupt.cancel;
     defer ed.interrupt = null;
     try agent.out.beginTurn();
-    agent.compact(focus, false) catch |err| switch (err) {
-        error.Interrupted => try agent.out.emit(.{ .notice = "interrupted; the conversation is unchanged" }),
-        error.Provider => try agent.out.emit(.{ .@"error" = agent.provider.message }),
-        error.TooShort => try agent.out.emit(.{ .notice = "the conversation is too short to gain from compacting" }),
-        else => |e| return e,
+    if (action == .shake) {
+        if (try agent.shake(null)) return true;
+        try agent.out.emit(.{ .notice = "no large older tool results to trim" });
+        return false;
+    }
+    if (action == .handoff) {
+        store.save(snapshot(agent, ed, goal)) catch |err| {
+            agent.out.warn("handoff canceled: could not save the original ({t})", .{err});
+            return false;
+        };
+    }
+    const result = if (action == .handoff)
+        agent.handoff(focus)
+    else if (std.mem.eql(u8, focus, "auto"))
+        agent.compactAutoNow()
+    else
+        agent.compact(focus, false);
+    result catch |err| {
+        switch (err) {
+            error.Interrupted => try agent.out.emit(.{ .notice = "interrupted; the conversation is unchanged" }),
+            error.Provider => try agent.out.emit(.{ .@"error" = agent.provider.message }),
+            error.TooShort => try agent.out.emit(.{ .notice = "the conversation is too short to gain from compacting" }),
+            else => |e| return e,
+        }
+        return false;
     };
+    return true;
 }
 
 fn resumedNote(buf: []u8, store: *const sessions.Store) []const u8 {
@@ -1296,7 +1388,7 @@ fn suffix(arena: Allocator, name: []const u8, config: *const @import("../provide
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, name);
     if (config.thinkingLevels().len > 0) try out.print(arena, " · {t}", .{level});
-    if (config.mode != .none) try out.print(arena, " · {t}", .{config.mode});
+    if (config.mode != .none) try out.print(arena, " · {s}", .{config.mode.name()});
     return out.items;
 }
 
@@ -1372,7 +1464,7 @@ fn switchMode(c: *Connection, agent: *Agent, saved: *Settings, printer: *Printer
     _ = words.next();
     const offers = try modes.list(arena, config.id, config.protocol == .anthropic);
     const word = words.next() orelse {
-        const note = try std.fmt.allocPrint(arena, "  Mode: {t}. {s} offers: {s}", .{ config.mode, config.id, offers });
+        const note = try std.fmt.allocPrint(arena, "  Mode: {s}. {s} offers: {s}", .{ config.mode.name(), config.id, offers });
         return printer.commit(&.{.{ .text = note }}, .words);
     };
     const wanted = modes.Mode.parse(word);
@@ -1507,7 +1599,7 @@ test "a lone dot continues and a bang runs Bash, neither steers" {
     try testing.expectEqualStrings("echo a\necho b", shellCommand("!echo a\necho b").?);
     try testing.expectEqualStrings("", shellCommand("!").?);
     try testing.expectEqual(@as(?[]const u8, null), shellCommand("wow!"));
-    for ([_][]const u8{ ".", "!ls", "/new", "/compact", "/undo", "/diff", "/goal pause", "/goal fix it\nand test" }) |text| try testing.expect(!steerable(text));
+    for ([_][]const u8{ ".", "!ls", "/new", "/compact", "/shake", "/handoff next task", "/undo", "/diff", "/goal pause", "/goal fix it\nand test" }) |text| try testing.expect(!steerable(text));
     try testing.expect(steerable("use .gitignore!"));
 }
 

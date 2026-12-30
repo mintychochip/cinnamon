@@ -234,7 +234,7 @@ fn send(a: *auth.Auth, target: Target, request: []const u8) !std.json.Value {
         },
         .url => {
             url = try endpoint(arena, target.url);
-            key = a.env.get("MCODE_DECIDER_API_KEY");
+            key = a.env.get("PENGU_DECIDER_API_KEY");
         },
         .openrouter => {
             const cfg = try a.resolveDefinition(auth.find("openrouter").?, target.model, null);
@@ -246,7 +246,130 @@ fn send(a: *auth.Auth, target: Target, request: []const u8) !std.json.Value {
     return a.fetchJson(url, .{ .method = .POST, .headers = headers, .body = request });
 }
 
-/// `--mcode-kind`: whether the work described on stdin is light or strong,
+const GoalChecks = @import("../core/goal_checks.zig");
+
+// Unlike the report-only arm, command arguments must never be routed to
+// an external decision service. Accept only loopback HTTP Laya endpoints.
+fn localReview(env: *const std.process.Environ.Map) bool {
+    const uri = std.Uri.parse(layaBase(env)) catch return false;
+    var buf: [256]u8 = undefined;
+    const host = (uri.host orelse return false).toRaw(&buf) catch return false;
+    return eql(uri.scheme, "http") and (eql(host, "127.0.0.1") or eql(host, "localhost"));
+}
+
+fn reviewChecks(a: *auth.Auth, target: Target, state: []const u8) !?bool {
+    if (target.host != .laya or !localReview(a.env)) return null;
+    const entries = try std.json.parseFromSliceLeaky([]const GoalChecks.Entry, a.arena, state, .{});
+    if (entries.len == 0 or entries.len > GoalChecks.limit) return null;
+    var request: Io.Writer.Allocating = .init(a.arena);
+    const w = &request.writer;
+    try w.writeAll("{\"state\":");
+    try json.string(w, try std.fmt.allocPrint(a.arena, "Each command exited successfully. Assess only the matching command for each criterion, in order: {s}", .{state}));
+    if (target.model.len > 0) try json.field(w, "model", target.model);
+    try w.writeAll(",\"questions\":{");
+    const ordinals = [_][]const u8{ "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth" };
+    var required: u8 = 0;
+    for (entries, 0..) |entry, i| {
+        // For a direct path check the parent has independently checked the
+        // requested transition and compared the tested and current bytes.
+        if (entry.direct()) continue;
+        if (required != 0) try w.writeByte(',');
+        required |= @as(u8, 1) << @intCast(i);
+        // One pass, two views of each pair: its position within the task
+        // and the actual command. Positional references alone proved noisy.
+        try w.print("\"goal{d}\":{{\"type\":\"noul\",\"instructions\":", .{i + 1});
+        try json.string(w, try std.fmt.allocPrint(a.arena, "Does the {s} command test {s}?", .{ ordinals[i], entry.criterion }));
+        try w.print("}},\"match{d}\":{{\"type\":\"noul\",\"instructions\":", .{i + 1});
+        try json.string(w, try std.fmt.allocPrint(a.arena, "Does this passing command test the requirement \"{s}\"? Command: {s}", .{ entry.criterion, entry.command }));
+        try w.writeByte('}');
+    }
+    if (required == 0) return null; // Pure file checks are settled in the parent.
+    try w.writeAll("}}");
+    return checksCovered(try send(a, target, request.written()), required);
+}
+
+fn checksCovered(reply: std.json.Value, required: u8) ?bool {
+    const info = child(reply, "usage") orelse return null;
+    const cut = child(info, "truncated") orelse return null;
+    if (cut != .bool or cut.bool) return null;
+    if (child(info, "truncated_questions")) |qs| if (qs != .array or qs.array.items.len != 0) return null;
+    const answers = child(reply, "answers") orelse return null;
+    var covered = true;
+    for (0..GoalChecks.limit) |i| {
+        if (required & (@as(u8, 1) << @intCast(i)) == 0) continue;
+        var total: f64 = 0;
+        for ([_][]const u8{ "goal", "match" }) |prefix| {
+            var key: [16]u8 = undefined;
+            const name = std.fmt.bufPrint(&key, "{s}{d}", .{ prefix, i + 1 }) catch return null;
+            const score = number(child(child(answers, name) orelse return null, "noul")) orelse return null;
+            if (!(score >= 0 and score <= 1)) return null;
+            total += score;
+        }
+        if (total / 2 < 0.7) covered = false;
+    }
+    return covered;
+}
+
+/// A report review, not a check of the underlying files. Never approve
+/// based on a truncated report: the omitted tail may qualify the claim.
+pub fn printGoalReview(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer, evidence: bool) !u8 {
+    const target = resolve(saved) orelse return 1;
+    var buf: [4096]u8 = undefined;
+    var reader = Io.File.stdin().readerStreaming(a.io, &buf);
+    const state = try reader.interface.allocRemaining(a.arena, .limited(4096));
+    if (evidence) {
+        const accepted = try reviewChecks(a, target, state) orelse return 1;
+        try out.writeAll(if (accepted) "complete\n" else "partial\n");
+        try out.flush();
+        return 0;
+    }
+    var request: Io.Writer.Allocating = .init(a.arena);
+    const w = &request.writer;
+    try w.writeAll("{\"state\":");
+    try json.string(w, state);
+    if (target.model.len > 0) try json.field(w, "model", target.model);
+    try w.writeAll(
+        \\,"questions":{"gap":{"type":"noul","instructions":"Is any requested work still incomplete or unverified?"},"coverage":{"type":"noul","instructions":"Does the report show successful completion of the entire objective?"}}}
+    );
+    const accepted = goalCovered(try send(a, target, request.written())) orelse return 1;
+    try out.writeAll(if (accepted) "complete\n" else "partial\n");
+    try out.flush();
+    return 0;
+}
+
+fn goalCovered(reply: std.json.Value) ?bool {
+    const cut = child(child(reply, "usage") orelse return null, "truncated") orelse return null;
+    if (cut != .bool or cut.bool) return null;
+    const answers = child(reply, "answers") orelse return null;
+    const gap = number(child(child(answers, "gap") orelse return null, "noul")) orelse return null;
+    const coverage = number(child(child(answers, "coverage") orelse return null, "noul")) orelse return null;
+    if (!(gap >= 0 and gap <= 1 and coverage >= 0 and coverage <= 1)) return null;
+    // Experimental operating point on bench/goal_cases.json, not a
+    // calibrated probability. Both questions must support completion.
+    return gap < 0.4 and coverage >= 0.7;
+}
+
+test "goal review requires both answers and full input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        \\{"usage":{"truncated":false},"answers":{"gap":{"noul":0.2},"coverage":{"noul":0.8}}}
+        ,
+        \\{"usage":{"truncated":false},"answers":{"gap":{"noul":0.6},"coverage":{"noul":0.9}}}
+        ,
+        \\{"usage":{"truncated":false},"answers":{"gap":{"noul":0.1},"coverage":{"noul":0.5}}}
+        ,
+        \\{"usage":{"truncated":true},"answers":{"gap":{"noul":0.1},"coverage":{"noul":0.9}}}
+        ,
+        \\{"usage":{"truncated":false},"answers":{}}
+        ,
+    }, [_]?bool{ true, false, false, null, null }) |text, expected| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
+        try std.testing.expectEqual(expected, goalCovered(value));
+    }
+}
+
+/// `--pengu-kind`: whether the work described on stdin is light or strong,
 /// then who said so. Two wordings of one question, averaged, held up better
 /// on Laya than either alone.
 pub fn printKind(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer) !u8 {
@@ -284,7 +407,7 @@ fn child(value: std.json.Value, name: []const u8) ?std.json.Value {
 
 pub const Choice = struct { key: []const u8, meaning: []const u8 };
 
-/// One choice question for a caller inside mcode, rather than a script.
+/// One choice question for a caller inside pengu, rather than a script.
 /// Local deciders only: the caller here is the browser, and a page the
 /// user is logged into shouldn't leave the machine because a harness
 /// experiment wanted a shortlist ranked. Null covers every way this can
@@ -324,7 +447,7 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     var saved = try settings.Settings.init(arena, io, env);
     saved.load() catch return .{ .ok = false, .text = saved.message };
     const target = resolve(&saved) orelse
-        return .{ .ok = false, .text = "no decision model is running; decide this yourself. The user can start laya-serve, or name another with mcode settings set decider" };
+        return .{ .ok = false, .text = "no decision model is running; decide this yourself. The user can start laya-serve, or name another with pengu settings set decider" };
 
     const stdin = Io.File.stdin();
     if (try stdin.isTty(io)) return .{ .ok = false, .text = "pipe in the text to decide about" };
@@ -418,4 +541,19 @@ test "deciders parse, and only answers the question allows count" {
         try testing.expectEqual(case[1], result.ok);
         try testing.expect(std.mem.find(u8, result.text, case[2]) != null);
     }
+}
+
+test "evidence review needs every criterion, rejects invalid and truncated responses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const sample = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"usage":{"truncated":false},"answers":{"goal1":{"noul":0.85},"match1":{"noul":0.8},"goal2":{"noul":0.3},"match2":{"noul":0.8},"goal3":{"noul":2}}}
+    , .{});
+    try std.testing.expectEqual(@as(?bool, true), checksCovered(sample, 1));
+    try std.testing.expectEqual(@as(?bool, false), checksCovered(sample, 2));
+    try std.testing.expectEqual(@as(?bool, null), checksCovered(sample, 7));
+    const cut = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"usage":{"truncated":false,"truncated_questions":["goal1"]},"answers":{"goal1":{"noul":1}}}
+    , .{});
+    try std.testing.expectEqual(@as(?bool, null), checksCovered(cut, 1));
 }
