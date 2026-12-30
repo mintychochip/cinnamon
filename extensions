@@ -1,5 +1,5 @@
 #!/bin/sh
-# Use the same build as this checkout, not a legacy mcode on PATH.
+# Use this checkout's build, not whatever is on PATH.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if [ ! -x "$root/zig-out/bin/cinnamon" ]; then

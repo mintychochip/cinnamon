@@ -71,7 +71,7 @@ test "local file targets encode paths and remove line numbers" {
     try dir.dir.createDirPath(t.io, "src");
     try dir.dir.writeFile(t.io, .{ .sub_path = "src/example-test.zig", .data = "" });
     const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
-    const links = Links.init(t.io, root, try std.fs.path.join(a, &.{ root, "zig-out/bin/mcode" }));
+    const links = Links.init(t.io, root, try std.fs.path.join(a, &.{ root, "zig-out/bin/cinnamon" }));
     try t.expectEqualStrings("file:///a%20b/%23test.zig", try uri(a, "/a b/#test.zig"));
     try t.expectEqualStrings(links.resolve(a, "~/src/example-test.zig").?, links.resolve(a, "src/example-test.zig:12:9").?);
     for ([_][]const u8{ "src/no-file.xyz", "file:///tmp/test.zig", "src/", "src/../test.zig" }) |bad| try t.expect(links.resolve(a, bad) == null);

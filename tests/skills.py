@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-skills-") as tmp:
             "notify": False, "christmas": "off", "trusted_folders": {str(project): True}}
     settings.write_text(json.dumps(base))
     settings.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "PENGU_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CINNAMON_")}
     env.update(HOME=str(tmp / "home"), CINNAMON_CONFIG_DIR=str(config), XDG_STATE_HOME=str(tmp / "state"),
                TERM="xterm-256color")
 

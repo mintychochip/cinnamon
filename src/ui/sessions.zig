@@ -33,16 +33,18 @@ pub const Entry = struct { id: Id, title: []const u8, updated_ms: i64 };
 const format = std.mem.trimEnd(u8, reload.handshake, "\n");
 
 fn compatible(saved: []const u8) bool {
-    if (std.mem.eql(u8, saved, format)) return true;
-    // The project used to be called noah; its conversations still open. V6
-    // lacks artifact baselines and V4/5 goal state. Defaults are conservative.
-    const number = std.mem.cutPrefix(u8, saved, "cinnamon-reload ") orelse std.mem.cutPrefix(u8, saved, "noah-reload ") orelse return false;
-    return number.len == 1 and number[0] >= '4' and number[0] <= '7';
+    // Only the number says what the state means, so a conversation outlives
+    // a change of name. V6 lacks artifact baselines and V4/5 goal state.
+    // Defaults are conservative.
+    const mark = "-reload ";
+    const at = std.mem.find(u8, saved, mark) orelse return false;
+    const number = saved[at + mark.len ..];
+    return at > 0 and number.len == 1 and number[0] >= '4' and number[0] <= format[format.len - 1];
 }
 
-test "conversations saved under the old name still open" {
-    for ([_][]const u8{ "noah-reload 4", "noah-reload 7", "cinnamon-reload 6" }) |saved| try std.testing.expect(compatible(saved));
-    for ([_][]const u8{ "noah-reload 3", "noah-reload 77", "other-reload 7", "" }) |saved| try std.testing.expect(!compatible(saved));
+test "the number decides which saved conversations open" {
+    for ([_][]const u8{ "cinnamon-reload 4", "cinnamon-reload 7", "other-reload 6" }) |saved| try std.testing.expect(compatible(saved));
+    for ([_][]const u8{ "cinnamon-reload 3", "cinnamon-reload 8", "cinnamon-reload 77", "-reload 7", "" }) |saved| try std.testing.expect(!compatible(saved));
 }
 
 pub const Store = struct {

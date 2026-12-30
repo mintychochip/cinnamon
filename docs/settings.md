@@ -275,17 +275,3 @@ Keys never go in that file or in argv: the panel sends a hidden key
 straight to the existing login command over stdin. Writes are
 locked and atomic, unknown keys survive them, and a malformed file
 produces an error naming the problem rather than getting overwritten.
-
-## Upgrading from x2, mcode, pengu or noah
-
-The command is now `cmn`, short for `cinnamon`, with a `cinnamon-vfs` helper. Update shell aliases and
-scripts, and rename any `X2_*`, `MCODE_*`, `PENGU_*` or `NOAH_*` environment variables to
-`CINNAMON_*`.
-
-To keep your logins, settings, and sessions, exit the old harness. Back up its
-`x2`, `mcode`, `pengu` or `noah` directories under `${XDG_CONFIG_HOME:-$HOME/.config}` and
-`${XDG_STATE_HOME:-$HOME/.local/state}`, then move them to `cinnamon` in those same
-locations. Do not replace an existing `cinnamon` directory. If you use a custom
-config directory, point `CINNAMON_CONFIG_DIR` at it instead. If you installed the
-browser extension, run `x2 browser uninstall` (or the `mcode`, `pengu` or `noah` equivalent)
-before moving the data, then run `cmn browser install` after upgrading.

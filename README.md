@@ -34,8 +34,8 @@ of the files, so nothing they change reaches yours until it's merged.
 You need Linux and Zig 0.17 to build it.
 
 ```sh
-git clone https://github.com/mintychochip/noah
-cd noah
+git clone https://github.com/mintychochip/cinnamon
+cd cinnamon
 zig build --release=small
 export PATH="$PWD/zig-out/bin:$PATH"
 cmn login

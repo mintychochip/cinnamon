@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HERE = ROOT / "docs"
-REPO = "https://github.com/mintychochip/noah/blob/main/"
+REPO = "https://github.com/mintychochip/cinnamon/blob/main/"
 
 # Sidebar order, by heading, with an optional shorter page title.
 # A section missing here still gets a page, under "More"; --check reports it.
@@ -30,7 +30,6 @@ NAV = [
         ("Cinnamon", "Overview"),
         ("Providers", None),
         ("Inside Paseo and other clients", "Paseo and other clients"),
-        ("Upgrading from x2, mcode or pengu", "Upgrading"),
     ]),
     ("Everyday use", [
         ("Using the terminal", "Conversations"),
@@ -300,7 +299,7 @@ def read_commands():
 
 def read_help():
     source = (ROOT / "src/main.zig").read_text()
-    found = re.search(r"(?:^ *\\\\.*\n)*^ *\\\\usage: cinnamon \[options\].*\n(?:^ *\\\\.*\n)*", source, re.M)
+    found = re.search(r"(?:^ *\\\\.*\n)*^ *\\\\usage: cmn \[options\].*\n(?:^ *\\\\.*\n)*", source, re.M)
     if not found:
         problems.append("no help text found in src/main.zig")
         return []
