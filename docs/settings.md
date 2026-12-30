@@ -39,8 +39,8 @@ var put it somewhere else. You never have to know or enter a model ID.
 The list opens at once and fills in as each provider answers; you can
 filter and choose while the rest are loading.
 
-`/settings` has nine rows: provider login, decision model, theme, isolation,
-token stats, notifications, Christmas mode, compaction, and skills. Typing searches those settings by name, by the words kept for
+`/settings` has ten rows: provider login, decision model, theme, isolation,
+token stats, notifications, Christmas mode, compaction, skills, and hidden secrets. Typing searches those settings by name, by the words kept for
 them, and by what they currently say, so `decider`, `api key`, `token` and
 a theme's own name all land on the right row. Arrows and Tab move through
 the matches, Enter opens one, Esc clears a query before a second Esc
@@ -138,7 +138,7 @@ each one came from:
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
 `anthropic`, or `responses`, for a custom endpoint), `mode`, `thinking`, `trace` (`on`
-or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `isolation`, `skills` (`project`, `all`, or `off`), `compaction`, `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
+or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `isolation`, `skills` (`project`, `all`, or `off`), `compaction`, `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and

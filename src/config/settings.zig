@@ -60,6 +60,8 @@ pub const Key = enum {
     stats_context,
     /// Desktop notifications when the user is away. Interactive only.
     notify,
+    /// Swap keys in the composer for markers. Interactive only.
+    secrets,
     /// The decision model behind `m.decide`.
     decider,
     /// A predefined colour scheme for the chat. Interactive only.
@@ -104,7 +106,7 @@ pub const Key = enum {
 };
 
 const stats_option_keys = [_]Key{ .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context };
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .isolation, .skills, .compaction, .decider, .theme, .christmas, .pet };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .secrets, .isolation, .skills, .compaction, .decider, .theme, .christmas, .pet };
 
 const Value = union(enum) {
     text: []const u8,
@@ -117,6 +119,7 @@ const Value = union(enum) {
     isolation: Isolation,
     skills: Skills,
     notify: bool,
+    secrets: bool,
     christmas: Christmas,
     pet: bool,
 
@@ -130,7 +133,7 @@ const Value = union(enum) {
             .skills => |choice| @tagName(choice),
             .thinking => |level| @tagName(level),
             .christmas => |choice| @tagName(choice),
-            .trace, .stats, .notify, .pet => |on| if (on) "on" else "off",
+            .trace, .stats, .notify, .secrets, .pet => |on| if (on) "on" else "off",
         };
     }
 };
@@ -226,6 +229,7 @@ pub const Settings = struct {
     isolation: ?Isolation = null,
     skills: ?Skills = null,
     notify: ?bool = null,
+    secrets: ?bool = null,
     decider: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     christmas: Christmas = .auto,
@@ -278,6 +282,7 @@ pub const Settings = struct {
         s.isolation = null;
         s.skills = null;
         s.notify = null;
+        s.secrets = null;
         s.decider = null;
         s.theme = null;
         s.christmas = .auto;
@@ -310,7 +315,7 @@ pub const Settings = struct {
             seen[@backingInt(key)] = true;
             const value = entry.value_ptr.*;
             if (value == .null) continue;
-            if (key == .trace or key == .stats or key == .notify or key == .pet or key.statsOption() != null) {
+            if (key == .trace or key == .stats or key == .notify or key == .secrets or key == .pet or key.statsOption() != null) {
                 if (value != .bool) return s.invalid("{s} must be true or false", .{key.name()});
                 s.assign(key, switchValue(key, value.bool));
                 continue;
@@ -551,6 +556,7 @@ pub const Settings = struct {
             if (s.stats_options.get(key.statsOption().?)) |value| try object.put(s.arena, @tagName(key), .{ .bool = value });
         }
         if (s.notify) |value| try object.put(s.arena, "notify", .{ .bool = value });
+        if (s.secrets) |value| try object.put(s.arena, "secrets", .{ .bool = value });
         if (s.decider) |value| try object.put(s.arena, "decider", .{ .string = value });
         if (s.theme) |value| try object.put(s.arena, "theme", .{ .string = value });
         if (s.christmas != .auto) try object.put(s.arena, "christmas", .{ .string = @tagName(s.christmas) });
@@ -580,6 +586,7 @@ pub const Settings = struct {
             .isolation => s.isolation = value.isolation,
             .skills => s.skills = value.skills,
             .notify => s.notify = value.notify,
+            .secrets => s.secrets = value.secrets,
             .decider => s.decider = value.text,
             .theme => s.theme = value.text,
             .christmas => s.christmas = value.christmas,
@@ -602,6 +609,7 @@ pub const Settings = struct {
             .isolation => s.isolation != null,
             .skills => s.skills != null,
             .notify => s.notify != null,
+            .secrets => s.secrets != null,
             .decider => s.decider != null,
             .theme => s.theme != null,
             .christmas => s.christmas != .auto,
@@ -621,6 +629,7 @@ pub const Settings = struct {
             .isolation => s.isolation = null,
             .skills => s.skills = null,
             .notify => s.notify = null,
+            .secrets => s.secrets = null,
             .decider => s.decider = null,
             .theme => s.theme = null,
             .christmas => s.christmas = .auto,
@@ -634,6 +643,7 @@ pub const Settings = struct {
             .trace => .{ .trace = on },
             .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => .{ .stats = on },
             .notify => .{ .notify = on },
+            .secrets => .{ .secrets = on },
             .pet => .{ .pet = on },
             else => unreachable,
         };
@@ -680,7 +690,7 @@ pub const Settings = struct {
                 return s.fail("isolation must be auto, worktree, vfs, snapshot, or shared", .{}) },
             .skills => return .{ .skills = std.meta.stringToEnum(Skills, text) orelse
                 return s.fail("skills must be project, all, or off", .{}) },
-            .trace, .stats, .notify, .pet, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
+            .trace, .stats, .notify, .secrets, .pet, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
                 const on = parseSwitch(text) orelse return s.fail("{s} must be on or off", .{key.name()});
                 return switchValue(key, on);
             },
@@ -723,6 +733,7 @@ pub const Settings = struct {
             .stats => if (s.stats) |on| if (on) "on" else "off" else null,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => if (s.stats_options.get(key.statsOption().?)) |on| if (on) "on" else "off" else null,
             .notify => if (s.notify) |on| if (on) "on" else "off" else null,
+            .secrets => if (s.secrets) |on| if (on) "on" else "off" else null,
             .decider => s.decider,
             .theme => s.theme,
             .christmas => if (s.christmas == .auto) null else @tagName(s.christmas),
@@ -753,6 +764,10 @@ pub const Settings = struct {
 
     pub fn skillsChoice(s: *const Settings) Skills {
         return s.skillsOverride() orelse s.skills orelse .project;
+    }
+
+    pub fn secretsHidden(s: *const Settings) bool {
+        return s.secrets orelse true;
     }
 
     pub fn petEnabled(s: *const Settings) bool {
@@ -854,6 +869,10 @@ pub const Settings = struct {
                 .value = if (s.christmasEnabled()) "on" else "off",
                 .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "CINNAMON_CHRISTMAS" else "default · December only",
             },
+            .secrets => .{
+                .value = if (s.secretsHidden()) "on" else "off",
+                .source = if (s.secrets != null) "saved · chat only" else "default · chat only",
+            },
             .pet => .{
                 .value = if (s.petEnabled()) "on" else "off",
                 .source = if (s.pet != null) "saved · chat only" else "default · chat only",
@@ -893,7 +912,7 @@ pub const Settings = struct {
             .thinking => if (s.env.get("CINNAMON_THINKING") != null) "CINNAMON_THINKING" else selection,
             .trace => if (s.env.get("CINNAMON_TRACE") != null) "CINNAMON_TRACE" else null,
             .skills => if (s.skillsOverride() != null) "CINNAMON_SKILLS" else null,
-            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .isolation, .compaction, .decider, .theme, .christmas, .pet => null,
+            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .isolation, .compaction, .decider, .theme, .christmas, .pet => null,
         };
     }
 
@@ -1302,7 +1321,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, isolation, skills, compaction, decider, theme, christmas, or pet", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, secrets, isolation, skills, compaction, decider, theme, christmas, or pet", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -1346,6 +1365,7 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  stats-input, stats-output, stats-rate      on or off: individual metrics
         \\  stats-headers, stats-footer, stats-context on or off: display locations
         \\  notify     on or off: desktop notifications while the terminal is unfocused
+        \\  secrets    on or off: hide keys and passwords entered in the composer
         \\  christmas  auto (December only), on, or off: festive greeting and snow
         \\  pet        on or off: a pixel person above the prompt
         \\  decider    decision model: auto, off, laya, typesafe,
@@ -1499,6 +1519,10 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     _ = try again.setText(.christmas, "on");
     try again.load();
     try std.testing.expect(again.christmasEnabled());
+    _ = try again.setText(.secrets, "off");
+    try again.load();
+    try std.testing.expect(!again.secretsHidden());
+    try std.testing.expect((try again.unset(.secrets)).existed and again.secretsHidden());
     // Saved as a boolean, so it has to load as one too.
     _ = try again.setText(.pet, "on");
     try again.load();

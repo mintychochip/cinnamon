@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
+const secrets = @import("../ui/secrets.zig");
 const interrupt = @import("../core/interrupt.zig");
 const change_mod = @import("change.zig");
 
@@ -364,6 +365,7 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", prelude, command });
     var child = try std.process.spawn(io, .{
         .argv = if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
+        .environ_map = secrets.environment(),
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -453,9 +455,9 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     } else if (!term.success()) {
         try out.print(arena, "[{f}]", .{term});
     } else {
-        return .{ .ok = true, .text = if (out.items.len == 0) "[no output]" else out.items };
+        return .{ .ok = true, .text = if (out.items.len == 0) "[no output]" else try secrets.scrub(arena, out.items) };
     }
-    return .{ .ok = false, .text = out.items };
+    return .{ .ok = false, .text = try secrets.scrub(arena, out.items) };
 }
 
 /// Complete progress lines, with an overlong one dropped rather than

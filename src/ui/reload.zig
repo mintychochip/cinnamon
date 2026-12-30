@@ -10,7 +10,7 @@ const auth = @import("../provider/auth.zig");
 /// What a binary prints when it can take over a session. Bump the number
 /// whenever `State` or the serialized history changes meaning, so an older
 /// or newer build is refused while the conversation is still safe.
-pub const handshake = "cinnamon-reload 7\n";
+pub const handshake = "cinnamon-reload 8\n";
 /// Shared with saved sessions, which use the same format.
 pub const max_state_bytes = 1 << 30;
 const max_check_output = 4096;
@@ -30,6 +30,9 @@ pub const State = struct {
     /// Prompts for Up, oldest first.
     inputs: []const []const u8 = &.{},
     unsent: ?[]const u8 = null,
+    /// Keys hidden from the conversation, which only a reload may carry:
+    /// this file never touches a disk, and saved sessions leave them out.
+    secrets: []const @import("secrets.zig").Secret = &.{},
     /// Raw terminal bytes typed after `/reload`.
     typed: []const u8 = "",
     /// The saved conversation this one is, once it has been saved.

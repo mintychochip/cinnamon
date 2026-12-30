@@ -23,6 +23,7 @@ const SettingsOverlay = @import("settings_overlay.zig").Overlay;
 const theme = @import("theme.zig");
 const usage = @import("../core/usage.zig");
 const notify = @import("notify.zig");
+const secrets = @import("secrets.zig");
 const image = @import("image.zig");
 const logos = @import("logos.zig");
 const model_name = @import("model_name.zig");
@@ -642,6 +643,10 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     ed.cycle = .{ .ctx = &thinking_cycle, .run = ThinkingCycle.run };
     var clipboard: image.Clipboard = .{ .gpa = gpa, .io = agent.io, .env = connection.auth.env, .dir = agent.images_dir };
     ed.images = clipboard.source();
+    var hidden: secrets.Store = .{ .gpa = gpa, .io = agent.io, .base = connection.auth.env, .setting = &saved.secrets };
+    defer hidden.deinit();
+    secrets.active = &hidden;
+    ed.secrets = hidden.filter();
     // Pictures for the transcript, in real pixels where the footer
     // logo already earns them and half-blocks everywhere else. The
     // store outlives every turn, because the journal's blocks point
@@ -740,6 +745,11 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     var unsent: ?[]const u8 = null;
     agent.review_env = connection.auth.env;
     if (carried) |state| {
+        // Not from a saved session: those hold none, and one that did could
+        // set any variable it liked.
+        if (!continued) for (state.secrets) |secret| {
+            _ = try hidden.add(secret);
+        };
         for (state.inputs) |line| try ed.remember(line);
         try ed.deferred.appendSlice(gpa, state.typed);
         unsent = state.unsent;
@@ -748,6 +758,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         var note: []const u8 = if (continued) resumedNote(&note_buf, store) else "  Reloaded. The conversation continues.";
         if (connection.problem != null) {
             if (state.pinned != null) connection.carried = state;
+            if (connection.carried) |*kept| kept.secrets = &.{};
         } else restoreConversation(agent, state) catch |err| switch (err) {
             error.HistoryMismatch => {
                 // What's saved stays as it was; this is another conversation.
@@ -1432,6 +1443,7 @@ fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connec
         .recent_edits = agent.recent_edits,
     };
     if (state.pinned) |*pinned| pinned.thinking = agent.thinkingLevel();
+    if (secrets.active) |hidden| state.secrets = hidden.items.items;
     state.inputs = ed.history.items;
     state.unsent = unsent;
     state.session = session;
@@ -1584,7 +1596,7 @@ fn runShell(gpa: Allocator, agent: *Agent, ed: *tui.Editor, history: *undo_mod.H
     defer ed.chrome.?.footer_right = footer;
     history.close();
     try agent.out.beginCommand(cmd);
-    const result = try tools.asResult(arena, tools.shell(arena, agent.io, "", cmd, std.math.maxInt(u31), true, .{ .output = agent.out, .compact = true }));
+    const result = try tools.asResult(arena, tools.shell(arena, agent.io, "", try secrets.reveal(arena, cmd), std.math.maxInt(u31), true, .{ .output = agent.out, .compact = true }));
     try agent.addContext(try std.fmt.allocPrint(arena, "I ran this command in the terminal:\n{s}\n\nOutput:\n{s}", .{ cmd, result.text }));
     ed.chrome.?.footer_right = footer;
     try agent.out.endCommand(result.text);

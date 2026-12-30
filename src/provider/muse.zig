@@ -153,6 +153,7 @@ pub const Ended = struct {
 pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File, own_group: bool, out: *Output, stream: anytype) !Ended {
     var child = try std.process.spawn(io, .{
         .argv = argv,
+        .environ_map = @import("../ui/secrets.zig").environment(),
         .stdin = if (stdin) |file| .{ .file = file } else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,

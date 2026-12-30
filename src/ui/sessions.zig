@@ -43,8 +43,8 @@ fn compatible(saved: []const u8) bool {
 }
 
 test "the number decides which saved conversations open" {
-    for ([_][]const u8{ "cinnamon-reload 4", "cinnamon-reload 7", "other-reload 6" }) |saved| try std.testing.expect(compatible(saved));
-    for ([_][]const u8{ "cinnamon-reload 3", "cinnamon-reload 8", "cinnamon-reload 77", "-reload 7", "" }) |saved| try std.testing.expect(!compatible(saved));
+    for ([_][]const u8{ "cinnamon-reload 4", "cinnamon-reload 8", "other-reload 6" }) |saved| try std.testing.expect(compatible(saved));
+    for ([_][]const u8{ "cinnamon-reload 3", "cinnamon-reload 9", "cinnamon-reload 77", "-reload 7", "" }) |saved| try std.testing.expect(!compatible(saved));
 }
 
 pub const Store = struct {

@@ -446,3 +446,33 @@ start at zero, a chart holds up to 40, and all share one unit. Narrow
 terminals drop the notes, then the changes. A chart that still
 doesn't fit, or doesn't parse, stays as source. Headless output keeps the
 source too.
+
+## Keys and passwords in the composer
+
+Paste an API key into the composer and it shows as a lock with the kind of key,
+such as `🔒 GitHub token`. The model gets a marker instead of the value:
+
+    [Secret GitHub token, hidden; scripts can use $SECRET_7F3A2C]
+
+Scripts find the real value in that variable, so "put this key in `.env`" still
+works. If a value turns up in a script's output, it's swapped for the marker
+before the model sees it. Backspace removes a lock in one step. A key you type is
+hidden when you press Enter, and a `!` command runs with the real value.
+
+cinnamon recognizes the key formats of common services, private key blocks, JSON
+web tokens, passwords in URLs, and values assigned to names like `API_KEY` or
+`password`. It can miss a secret that looks like an ordinary word, so check for the
+lock before you press Enter.
+
+Values stay in memory. They aren't in prompt history, saved conversations or
+traces. `/reload` keeps them, but once cinnamon exits you need to paste the key
+again, even after `/resume`.
+
+This guards against accidents. It isn't a sandbox: scripts and subagents have the
+real value, and one that encodes it or sends it somewhere isn't stopped. It covers
+the composer, not `-p`, piped input or prompts from other clients. Muse Code gets
+the variables but runs its own tools, so their output isn't checked. Antigravity
+may not get the variables at all.
+
+Turn it off with **Hide secrets** in `/settings`, or
+`cmn settings set secrets off`.

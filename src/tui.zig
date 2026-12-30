@@ -283,6 +283,50 @@ pub const ImageSource = struct {
     pub const Result = union(enum) { marker: []const u8, problem: []const u8 };
 };
 
+/// Swaps the secrets in text on its way into the draft for markers. Null
+/// means there were none; otherwise the caller owns the result.
+pub const SecretFilter = struct {
+    ctx: *anyopaque,
+    run: *const fn (*anyopaque, Allocator, []const u8) anyerror!?[]u8,
+};
+
+/// A secret marker is `[Secret LABEL, hidden; scripts can use $SECRET_7F3A2C]`:
+/// plain words, since the model reads it too.
+pub const secret_open = "[Secret ";
+pub const secret_middle = ", hidden; scripts can use $";
+const secret_icon = "🔒 ";
+const secret_icon_width = 3;
+
+/// Length of the secret marker `text` starts with, or zero.
+pub fn secretMarker(text: []const u8) usize {
+    if (!std.mem.startsWith(u8, text, secret_open)) return 0;
+    const label = secretLabel(text);
+    if (label.len == 0) return 0;
+    var i = secret_open.len + label.len;
+    if (!std.mem.startsWith(u8, text[i..], secret_middle ++ "SECRET_")) return 0;
+    i += secret_middle.len + "SECRET_".len;
+    if (text.len < i + 7 or text[i + 6] != ']') return 0;
+    for (text[i..][0..6]) |c| if (!std.ascii.isDigit(c) and (c < 'A' or c > 'F')) return 0;
+    return i + 7;
+}
+
+fn secretLabel(text: []const u8) []const u8 {
+    const rest = text[secret_open.len..];
+    var n: usize = 0;
+    while (n < rest.len and n < 40 and (std.ascii.isAlphanumeric(rest[n]) or rest[n] == ' ')) n += 1;
+    return rest[0..n];
+}
+
+/// Length of the image or secret marker `text` starts with, or zero.
+fn markerLen(text: []const u8) usize {
+    return if (text.len == 0 or text[0] != '[') 0 else @max(imageMarker(text), secretMarker(text));
+}
+
+/// Cells a marker takes on screen.
+fn markerWidth(text: []const u8) usize {
+    return if (secretMarker(text) > 0) secret_icon_width + secretLabel(text).len else 2;
+}
+
 /// What an image marker looks like on screen: Font Awesome's image icon,
 /// from the Nerd Fonts range. It takes two cells, and the blank second one
 /// lets terminals draw the icon at full size.
@@ -301,15 +345,18 @@ fn imageMarker(text: []const u8) usize {
     return 0;
 }
 
-/// `text` with every image marker shown as its icon. The caller owns it.
+/// `text` with every image and secret marker shown as its icon. The caller owns it.
 pub fn withImageIcons(gpa: Allocator, text: []const u8) ![]u8 {
     var shown: std.ArrayList(u8) = .empty;
     errdefer shown.deinit(gpa);
     var i: usize = 0;
     while (i < text.len) {
-        const marker = imageMarker(text[i..]);
+        const marker = markerLen(text[i..]);
         if (marker > 0) {
-            try shown.appendSlice(gpa, image_icon);
+            if (secretMarker(text[i..]) > 0) {
+                try shown.appendSlice(gpa, secret_icon);
+                try shown.appendSlice(gpa, secretLabel(text[i..]));
+            } else try shown.appendSlice(gpa, image_icon);
             i += marker;
         } else {
             try shown.append(gpa, text[i]);
@@ -418,6 +465,7 @@ pub const Editor = struct {
     idle_panel: ?IdlePanel = null,
 
     images: ?ImageSource = null,
+    secrets: ?SecretFilter = null,
     /// Why the last image paste failed, in the footer until the next key.
     notice: ?[]const u8 = null,
     notice_bad: bool = true,
@@ -1066,12 +1114,14 @@ pub const Editor = struct {
                 e.notice = null;
                 // Some terminals send an empty paste when the clipboard
                 // holds only a picture.
-                if (text.len > 0) try e.insert(text) else try e.pasteImage();
+                if (text.len > 0) try e.insertPasted(text) else try e.pasteImage();
             },
             .key => |key| {
                 e.notice = null;
                 const action = try e.handleKey(key);
                 if (action == .submit and try e.completeChoice()) return null;
+                // A key that was typed, or split across pastes, is whole now.
+                if (action == .submit) try e.hideSecrets();
                 // A command queued behind a turn waits, even one that could
                 // open over it.
                 const waits = e.queue_mode and e.accept != null;
@@ -1409,11 +1459,30 @@ pub const Editor = struct {
         }
     }
 
+    fn insertPasted(e: *Editor, text: []const u8) !void {
+        const secrets = e.secrets orelse return e.insert(text);
+        const hidden = try secrets.run(secrets.ctx, e.gpa, text) orelse return e.insert(text);
+        defer e.gpa.free(hidden);
+        try e.insert(hidden);
+        e.notice = "Secret hidden from the model · scripts can still use it";
+        e.notice_bad = false;
+    }
+
+    fn hideSecrets(e: *Editor) !void {
+        const secrets = e.secrets orelse return;
+        const hidden = try secrets.run(secrets.ctx, e.gpa, e.text.items) orelse return;
+        defer e.gpa.free(hidden);
+        std.crypto.secureZero(u8, e.text.items);
+        e.text.clearRetainingCapacity();
+        try e.text.appendSlice(e.gpa, hidden);
+        e.cursor = e.text.items.len;
+    }
+
     /// The draft moves, wraps and deletes by these: a glyph, or a whole
-    /// image marker, since part of one no longer names a picture.
+    /// marker, since part of one no longer names a picture or a secret.
     fn unit(text: []const u8) struct { len: usize, width: usize } {
-        const marker = imageMarker(text);
-        if (marker > 0) return .{ .len = marker, .width = 2 };
+        const marker = markerLen(text);
+        if (marker > 0) return .{ .len = marker, .width = markerWidth(text) };
         const glyph = terminal.glyph(text);
         return .{ .len = glyph.len, .width = glyph.width };
     }
@@ -1426,14 +1495,20 @@ pub const Editor = struct {
             var to = from;
             var marker: usize = 0;
             while (to < text.len) : (to += 1) {
-                marker = imageMarker(text[to..]);
+                marker = markerLen(text[to..]);
                 if (marker > 0) break;
             }
             if (view) |v| {
                 _ = try v.text(col, y, text[from..to], .{});
-                if (marker > 0) _ = try v.text(col + textWidth(text[from..to]), y, image_icon, .{});
+                if (marker > 0) {
+                    const at = col + textWidth(text[from..to]);
+                    if (secretMarker(text[to..]) > 0) {
+                        _ = try v.text(at, y, secret_icon, .{});
+                        _ = try v.text(at + secret_icon_width, y, secretLabel(text[to..]), .{ .fg = .yellow });
+                    } else _ = try v.text(at, y, image_icon, .{});
+                }
             }
-            col += textWidth(text[from..to]) + if (marker > 0) @as(usize, 2) else 0;
+            col += textWidth(text[from..to]) + if (marker > 0) markerWidth(text[to..]) else 0;
             from = to + marker;
         }
         return col - x;
@@ -1443,18 +1518,18 @@ pub const Editor = struct {
         return drawRow(null, 0, 0, text) catch unreachable; // nothing drawn, nothing to fail
     }
 
-    /// Start of an image marker ending at `end`.
+    /// Start of a marker ending at `end`.
     fn markerBefore(e: *const Editor, end: usize) ?usize {
-        const start = std.mem.findLast(u8, e.text.items[0..end], image_open) orelse return null;
-        const len = imageMarker(e.text.items[start..]);
+        const start = std.mem.findScalarLast(u8, e.text.items[0..end], '[') orelse return null;
+        const len = markerLen(e.text.items[start..]);
         return if (len > 0 and start + len == end) start else null;
     }
 
     /// An edit can complete a marker around the cursor, which then belongs
     /// after it.
     fn leaveMarker(e: *Editor) void {
-        const start = std.mem.findLast(u8, e.text.items[0..e.cursor], image_open) orelse return;
-        e.cursor = @max(e.cursor, start + imageMarker(e.text.items[start..]));
+        const start = std.mem.findScalarLast(u8, e.text.items[0..e.cursor], '[') orelse return;
+        e.cursor = @max(e.cursor, start + markerLen(e.text.items[start..]));
     }
 
     fn insert(e: *Editor, bytes: []const u8) !void {
@@ -1609,9 +1684,9 @@ pub const Editor = struct {
         const s = e.text.items;
         var p = e.cursor;
         while (p < s.len and std.ascii.isWhitespace(s[p])) p += 1;
-        const marker = imageMarker(s[p..]);
+        const marker = markerLen(s[p..]);
         if (marker > 0) return p + marker;
-        while (p < s.len and !std.ascii.isWhitespace(s[p]) and imageMarker(s[p..]) == 0) p += 1;
+        while (p < s.len and !std.ascii.isWhitespace(s[p]) and markerLen(s[p..]) == 0) p += 1;
         return p;
     }
 
@@ -2321,6 +2396,41 @@ test "Ctrl-V inserts an image marker that Backspace removes whole" {
     try std.testing.expectEqualStrings("nothing there", e.notice.?);
     _ = try e.applyEvent(.{ .key = .{ .code = .left } });
     try std.testing.expect(e.notice == null);
+}
+
+test "a secret shows as a lock, whether it's pasted or typed, and deletes whole" {
+    const marker = "[Secret API key, hidden; scripts can use $SECRET_7F3A2C]";
+    const Fake = struct {
+        fn run(_: *anyopaque, gpa: Allocator, text: []const u8) anyerror!?[]u8 {
+            if (std.mem.find(u8, text, "hunter2") == null) return null;
+            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", marker);
+        }
+    };
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    var ctx: u8 = 0;
+    e.secrets = .{ .ctx = &ctx, .run = Fake.run };
+    try setText(&e, "use ");
+    _ = try e.applyEvent(.{ .paste = "hunter2" });
+    try std.testing.expectEqualStrings("use " ++ marker, e.text.items);
+    try std.testing.expect(e.notice != null and !e.notice_bad);
+    try std.testing.expectEqual(@as(usize, secret_icon_width), textWidth(secret_icon));
+    _ = try e.render(.{ .cols = 60, .rows = 5 }, false);
+    const shown = try frameText(&e);
+    defer std.testing.allocator.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "🔒") != null and std.mem.find(u8, shown, "API key") != null and std.mem.find(u8, shown, "SECRET_") == null);
+    _ = try e.applyEvent(.{ .key = .{ .code = .left } });
+    try std.testing.expectEqual(@as(usize, 4), e.cursor);
+    _ = try e.applyEvent(.{ .key = .{ .code = .right } });
+    _ = try e.applyEvent(.{ .key = .{ .code = .backspace } });
+    try std.testing.expectEqualStrings("use ", e.text.items);
+    for ("hunter2") |c| _ = try e.applyEvent(.{ .key = .{ .code = .character, .char = c } });
+    try std.testing.expectEqual(Editor.Action.submit, (try e.applyEvent(.{ .key = .{ .code = .enter } })).?);
+    try std.testing.expectEqualStrings("use " ++ marker, e.text.items);
+    for ([_][]const u8{ "[Secret ]", "[Secret x, hidden; scripts can use $SECRET_7f3a2c]", "[Secret x, hidden; scripts can use $HOME]", "[Secret" }) |text|
+        try std.testing.expectEqual(0, secretMarker(text));
 }
 
 test "Shift-Tab cycles a setting, and the completion menu keeps it while it's up" {

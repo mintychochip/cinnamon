@@ -33,6 +33,7 @@ NAV = [
     ]),
     ("Everyday use", [
         ("Using the terminal", "Conversations"),
+        ("Keys and passwords in the composer", "Keys and passwords"),
         ("The prompt", None),
         ("Slash commands", None),
         ("The transcript", None),

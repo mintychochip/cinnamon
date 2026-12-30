@@ -3672,7 +3672,7 @@ r = configured("settings", environ={
     "CINNAMON_BASE_URL": "https://user:url-secret@example.com/v1?key=query-secret"})
 check("settings list never prints environment credentials",
       r.returncode == 0 and "<private or invalid URL>" in r.stdout
-      and "secret" not in r.stdout + r.stderr, (r.stdout, r.stderr))
+      and "-secret" not in r.stdout + r.stderr, (r.stdout, r.stderr))
 
 configured("settings", "set", "protocol", "responses")
 mock.reset([[{"type": "response.output_text.delta", "delta": "Responses saved."},
@@ -3772,7 +3772,7 @@ bad = [configured("settings", *args) for args in (
 )]
 check("invalid settings are usage errors and don't touch the file",
       all(r.returncode == 2 for r in bad)
-      and "secret" not in "".join(r.stdout + r.stderr for r in bad)
+      and "-secret" not in "".join(r.stdout + r.stderr for r in bad)
       and settings_file.read_text() == before,
       [(r.returncode, r.stdout, r.stderr) for r in bad])
 data = json.loads(before)

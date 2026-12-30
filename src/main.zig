@@ -10,6 +10,7 @@ const plugins_mod = @import("config/plugins.zig");
 const Trace = @import("core/trace.zig");
 const usage_mod = @import("core/usage.zig");
 const analyze = @import("core/analyze.zig");
+const secrets = @import("ui/secrets.zig");
 const settings_mod = @import("config/settings.zig");
 const Settings = settings_mod.Settings;
 const Agent = @import("agent/agent.zig").Agent;
@@ -598,6 +599,13 @@ pub fn main(init: std.process.Init) !u8 {
         try err.flush();
     };
 
+    var inherited: secrets.Store = .{ .gpa = init.gpa, .io = io, .base = init.environ_map };
+    defer inherited.deinit();
+    if (options.agent) {
+        try inherited.adopt();
+        secrets.active = &inherited;
+    }
+
     interrupt.install();
     if (interactive) {
         var connection: session.Connection = .{
@@ -909,6 +917,7 @@ test {
     _ = @import("agent/compact.zig");
     _ = inbox_mod;
     _ = @import("ui/project.zig");
+    _ = secrets;
     _ = @import("ui/output.zig");
     _ = @import("provider/limits.zig");
     _ = @import("provider/muse.zig");
