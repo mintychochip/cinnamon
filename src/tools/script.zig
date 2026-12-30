@@ -311,7 +311,7 @@ pub const verify_prompt = prompt ++
 /// reading a collision as an answer.
 pub const quant_prompt = prompt ++
     "\nWhen you don't know where something lives yet, " ++ quant.usage ++
-    " ranks source chunks in the current directory for plain-word queries, all of them against one index build, and prints each hit's best lines with its path:line and score. Ask every question you already have in one call, in the words the code would use, because identifiers match and synonyms don't; keep grep for exact symbols. cd first to narrow a big tree, and treat low scores as leads to read rather than answers, since the hashed buckets collide.\n";
+    " ranks source chunks in the current directory for plain-word queries, all of them against one index build, and prints one row per hit: cosine score, path:line, matching identifier (- if none). Ask every question you already have in one call, in the words the code would use, because identifiers match and synonyms don't; keep grep for exact symbols. cd first to narrow a big tree, and treat low scores as leads to read rather than answers, since the hashed buckets collide.\n";
 
 pub const max_depth = 2;
 
@@ -747,11 +747,11 @@ fn collectScriptItems(arena: Allocator, text: []const u8, summary: *ScriptSummar
                 }
                 if (query.len > 0) {
                     try summary.items.append(arena, if (count > 1)
-                        try std.fmt.allocPrint(arena, "find \"{s}\" +{d} more", .{ try compactClip(arena, query, 64), count - 1 })
+                        try std.fmt.allocPrint(arena, "Find \"{s}\" +{d} more", .{ try compactClip(arena, query, 64), count - 1 })
                     else
-                        try std.fmt.allocPrint(arena, "find \"{s}\"", .{try compactClip(arena, query, 80)}));
+                        try std.fmt.allocPrint(arena, "Find \"{s}\"", .{try compactClip(arena, query, 80)}));
                 } else {
-                    try summary.items.append(arena, "find");
+                    try summary.items.append(arena, "Find");
                 }
                 if (heredoc != null) break;
                 continue;
@@ -2832,6 +2832,6 @@ test "quant adds m.find and nothing else, and arm A can't reach it" {
     const plain = try executeWith(.{}, a, testing.io, "/bin/false", "declare -F m.find || echo no-find", null);
     try testing.expect(std.mem.find(u8, plain.text, "no-find") != null);
 
-    try testing.expectEqualStrings("find \"refresh session token\" +1 more", try summarizeScript(a, "m.find -k 3 'refresh session token' 'rotate logs'"));
-    try testing.expectEqualStrings("find \"refresh token\"", try summarizeScript(a, "m.find 'refresh token'"));
+    try testing.expectEqualStrings("Find \"refresh session token\" +1 more", try summarizeScript(a, "m.find -k 3 'refresh session token' 'rotate logs'"));
+    try testing.expectEqualStrings("Find \"refresh token\"", try summarizeScript(a, "m.find 'refresh token'"));
 }

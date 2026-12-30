@@ -1220,9 +1220,11 @@ check("quant answers every query from one index build",
       and "m.find [-k N]" in mock.requests[0][0]["messages"][0]["content"]
       and "m.grep" not in mock.requests[0][0]["messages"][0]["content"]
       and found.count("[quant: ") == 1
-      and "## refresh session token\nsrc/auth.py:1 (" in found
-      and "1| def refresh_session_token" in found
-      and "## rotate logs archive\nsrc/logs.py:1 (" in found
+      and found.startswith('Find "refresh session token"\n  0.')
+      and "  src/auth.py:1  refresh_session_token\n" in found
+      and 'Find "rotate logs archive"\n  0.' in found
+      and "  src/logs.py:1  rotate_logs\n" in found
+      and "def refresh_session_token" not in found
       and "hunter2" not in found,
       (r.returncode, r.stderr, mock.requests))
 mock.reset([execute("c1", "declare -F m.find || echo no-find\n"

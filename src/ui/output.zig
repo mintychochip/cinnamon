@@ -1864,6 +1864,90 @@ pub const Output = struct {
         return used + (view.text(x + used, y, "…", dim_style) catch return error.WriteFailed);
     }
 
+    fn findScore(line: []const u8) ?f64 {
+        if (!std.mem.startsWith(u8, line, "  ")) return null;
+        const end = std.mem.findScalarPos(u8, line, 2, ' ') orelse return null;
+        if (end != 6 and end != 7) return null;
+        const value = std.fmt.parseFloat(f64, line[2..end]) catch return null;
+        return if (value >= 0 and value <= 1) value else null;
+    }
+
+    // Average percentile for ties. Interpolate within each quartile so
+    // neighboring ranks shade smoothly from coral through gold to green.
+    fn findTint(scores: []const f64, score: f64) tui.Color {
+        if (scores.len < 2) return .cyan;
+        var rank: usize = 0;
+        for (scores) |s| {
+            if (s < score) rank += 2 else if (s == score) rank += 1;
+        }
+        const stops = [_][3]u8{ .{ 239, 82, 92 }, .{ 255, 130, 99 }, .{ 245, 206, 88 }, .{ 143, 211, 103 }, .{ 48, 205, 139 } };
+        const scale = scores.len - 1;
+        const pos = (rank -| 1) * 2;
+        const index: usize = @min(pos / scale, stops.len - 2);
+        const mix = @min(pos - index * scale, scale);
+        var rgb: [3]u8 = undefined;
+        for (&rgb, stops[index], stops[index + 1]) |*channel, a, b|
+            channel.* = @intCast((a * (scale - mix) + b * mix) / scale);
+        return .{ .rgb = rgb };
+    }
+
+    // Stretch just this displayed query across the track. Leave one
+    // colored cell for the weakest hit, even in a tightly packed group.
+    fn findFill(scores: []const f64, score: f64, width: usize) usize {
+        var low = score;
+        var high = score;
+        for (scores) |s| {
+            low = @min(low, s);
+            high = @max(high, s);
+        }
+        if (high == low) return width;
+        const fraction = (score - low) / (high - low);
+        return 1 + @as(usize, @intFromFloat(@round(fraction * @as(f64, @floatFromInt(width - 1)))));
+    }
+
+    // Keep meters in the transcript, not in the tool response or trace.
+    fn findDetails(o: *Output, cols: usize, output: []const u8) Writer.Error!void {
+        const track = "───────";
+        var lines = std.mem.splitScalar(u8, output, '\n');
+        var scores: [20]f64 = undefined; // m.find caps each query at 20 hits.
+        var n: usize = 0;
+        var first = true;
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "Find \"")) {
+                var ahead = lines;
+                n = 0;
+                while (n < scores.len) : (n += 1)
+                    scores[n] = findScore(ahead.next() orelse break) orelse break;
+                if (first) {
+                    first = false;
+                    continue; // The activity already names the first query.
+                }
+            }
+            if (std.mem.startsWith(u8, line, "[quant: ")) break;
+            var row: [5]tui.Span = undefined;
+            row[0] = .{ .text = "      " };
+            var count: usize = 2;
+            if (std.mem.startsWith(u8, line, "Find \"") or std.mem.startsWith(u8, line, "  [no hits]") or std.mem.startsWith(u8, line, "[")) {
+                row[1] = .{ .text = line, .style = dim_style };
+            } else {
+                const score = findScore(line) orelse continue;
+                const end = std.mem.findScalarPos(u8, line, 2, ' ').?;
+                const tint = findTint(scores[0..n], score);
+                const filled = findFill(scores[0..n], score, track.len / "─".len);
+                const cut = filled * "─".len;
+                row[1] = .{ .text = track[0..cut], .style = .{ .fg = tint, .bold = true } };
+                row[2] = .{ .text = track[cut..], .style = dim_style };
+                row[3] = .{ .text = line[1..end], .style = .{ .fg = tint } };
+                row[4] = .{ .text = line[end..] };
+                count = 5;
+            }
+            const item: Journal.Item = .{ .spans = .{ .spans = row[0..count], .wrap = .words } };
+            try o.record(item);
+            try o.drawItem(cols, item);
+            try o.commitFrame();
+        }
+    }
+
     fn toolEnd(o: *Output, id: []const u8, name: []const u8, ok: bool, output: []const u8) Writer.Error!void {
         o.tty.changes = 0;
         try o.flushPending();
@@ -1904,6 +1988,9 @@ pub const Output = struct {
         const cols = o.transcriptCols();
         try o.commitActivity(cols, entry, ok, "");
         if (!ok) try o.failureTail(cols, entry.depth, trimmed);
+        if (ok and std.mem.startsWith(u8, entry.detail.items, "Find \"") and
+            std.mem.startsWith(u8, trimmed, "Find \"") and std.mem.find(u8, trimmed, "\n[quant: ") != null)
+            try o.findDetails(cols, trimmed);
         o.tty.last = .activity;
         try o.renderActivities();
     }
@@ -4004,6 +4091,36 @@ test "tool labels title-case everywhere a person reads them" {
     o.mode = .json;
     try o.emit(.{ .tool_start = .{ .id = "4", .name = "read_file", .arguments = "{}", .display = "src/a.zig" } });
     try testing.expect(std.mem.find(u8, out.buffered(), "\"name\":\"read_file\"") != null);
+}
+
+test "quant meters interpolate by percentile and share colors for ties" {
+    const scores = [_]f64{ 0.35, 0.34, 0.33, 0.32, 0.31, 0.30, 0.29, 0.28, 0.27 };
+    try std.testing.expectEqual([3]u8{ 48, 205, 139 }, Output.findTint(&scores, 0.35).rgb);
+    try std.testing.expectEqual([3]u8{ 95, 208, 121 }, Output.findTint(&scores, 0.34).rgb);
+    try std.testing.expectEqual([3]u8{ 239, 82, 92 }, Output.findTint(&scores, 0.27).rgb);
+    try std.testing.expectEqual([3]u8{ 245, 206, 88 }, Output.findTint(&.{ 0.2, 0.2 }, 0.2).rgb);
+}
+
+test "quant meter length uses only the displayed query range" {
+    const scores = [_]f64{ 0.35, 0.34, 0.33 };
+    try std.testing.expectEqual(7, Output.findFill(&scores, 0.35, 7));
+    try std.testing.expectEqual(4, Output.findFill(&scores, 0.34, 7));
+    try std.testing.expectEqual(1, Output.findFill(&scores, 0.33, 7));
+    try std.testing.expectEqual(7, Output.findFill(scores[1..], 0.34, 7));
+    try std.testing.expectEqual(7, Output.findFill(&.{ 0.2, 0.2 }, 0.2, 7));
+}
+
+test "quant terminal details show thin meters under Find" {
+    var buf: [16384]u8 = undefined;
+    var plain: [16384]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = std.testing.allocator };
+    defer o.deinit();
+    try o.emit(.{ .tool_start = .{ .id = "1", .name = "execute", .arguments = "{}", .display = "Find \"token\"" } });
+    try o.emit(.{ .tool_end = .{ .id = "1", .name = "execute", .ok = true, .output = "Find \"token\"\n  0.46   auth.zig:1  token\n  0.342  app.zig:2  token\n[quant: 2 chunks from 2 files]\n" } });
+    const rendered = plainText(out.buffered(), &plain);
+    try expectPlain(rendered, "─────── 0.46   auth.zig:1");
+    try expectPlain(rendered, "─────── 0.342  app.zig:2");
 }
 
 test "the terminal keeps the conversation and failure tails, not machinery" {

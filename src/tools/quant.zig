@@ -56,7 +56,7 @@ const max_queries: usize = 8;
 const max_k: usize = 20;
 const default_k: usize = 6;
 const max_output_bytes: usize = 24 * 1024;
-const max_line_bytes: usize = 200;
+const max_name_bytes: usize = 80;
 
 // -- The vector index (quant's index.go and vector.go, flat) ----------------
 
@@ -655,11 +655,6 @@ fn runAt(arena: Allocator, io: Io, root: []const u8, args: []const []const u8) e
 
     var out: std.ArrayList(u8) = .empty;
     const truncated = corpus.truncated or snapshot.truncated;
-    try out.print(arena, "[quant: {d} chunks from {d} files{s}]\n", .{
-        snapshot.chunks.len,
-        snapshot.fileCount(),
-        if (truncated) "; the corpus was truncated, so cd to narrow the tree" else "",
-    });
     var omitted: usize = 0;
     for (queries.items) |query| {
         const hits = snapshot.search(arena, query, k) catch |err| switch (err) {
@@ -667,18 +662,18 @@ fn runAt(arena: Allocator, io: Io, root: []const u8, args: []const []const u8) e
             else => return tools.failure(arena, "m.find couldn't search: {t}", .{err}),
         };
         var head: std.ArrayList(u8) = .empty;
-        try head.print(arena, "## {s}\n", .{query});
-        if (hits.len == 0) try head.appendSlice(arena, "[no hits]\n");
-        if (out.items.len + head.items.len > max_output_bytes) {
+        try head.print(arena, "Find \"{f}\"\n", .{std.zig.fmtString(query)});
+        if (hits.len == 0) try head.appendSlice(arena, "  [no hits]\n");
+        if (out.items.len + head.items.len > max_output_bytes - 192) {
             omitted += hits.len;
             continue;
         }
         try out.appendSlice(arena, head.items);
         const query_terms = try termList(arena, query);
-        for (hits) |hit| {
+        for (hits, 0..) |hit, idx| {
             var shown: std.ArrayList(u8) = .empty;
-            try appendHit(arena, &shown, hit, query_terms);
-            if (out.items.len + shown.items.len > max_output_bytes - 128) {
+            try appendHit(arena, &shown, hit, query_terms, needsThirdDigit(hits, idx));
+            if (out.items.len + shown.items.len > max_output_bytes - 192) {
                 omitted += 1;
                 continue;
             }
@@ -687,6 +682,11 @@ fn runAt(arena: Allocator, io: Io, root: []const u8, args: []const []const u8) e
     }
     if (omitted > 0)
         try out.print(arena, "[{d} hits omitted for size; ask fewer queries or lower -k]\n", .{omitted});
+    try out.print(arena, "[quant: {d} chunks from {d} files{s}]\n", .{
+        snapshot.chunks.len,
+        snapshot.fileCount(),
+        if (truncated) "; the corpus was truncated, so cd to narrow the tree" else "",
+    });
     return .{ .ok = true, .text = out.items };
 }
 
@@ -702,45 +702,72 @@ fn termList(arena: Allocator, text: []const u8) ![]const []const u8 {
     return list.items;
 }
 
-/// A hit is only useful in the same turn if it shows the lines that
-/// earned the rank. Quant's CLI prints the chunk's first line, which is
-/// often a closing brace, so this prints the line holding the most query
-/// terms — matched as whole terms, the way the vectorizer split them —
-/// with two lines either side. A collision-only hit has no such line and
-/// shows its opening, which is itself a sign to distrust it.
-fn appendHit(arena: Allocator, out: *std.ArrayList(u8), hit: Hit, query_terms: []const []const u8) !void {
-    try out.print(arena, "{s}:{d} ({d:.3})\n", .{ hit.path, hit.line, hit.score });
-    var lines: std.ArrayList([]const u8) = .empty;
-    var pos: usize = 0;
-    while (pos < hit.text.len) {
-        const nl = std.mem.findScalarPos(u8, hit.text, pos, '\n') orelse hit.text.len;
-        try lines.append(arena, std.mem.trimEnd(u8, hit.text[pos..nl], "\r"));
-        if (nl == hit.text.len) break;
-        pos = nl + 1;
+fn needsThirdDigit(hits: []const Hit, i: usize) bool {
+    // Compare the actual formatted values so halfway
+    // cases round exactly as they do in the displayed result.
+    var buf: [16]u8 = undefined;
+    const score = hits[i].score;
+    const short = std.fmt.bufPrint(&buf, "{d:.2}", .{score}) catch unreachable;
+    for (hits) |other| {
+        if (score == other.score) continue;
+        var tmp: [16]u8 = undefined;
+        const neighbor = std.fmt.bufPrint(&tmp, "{d:.2}", .{other.score}) catch unreachable;
+        if (std.mem.eql(u8, short, neighbor)) return true;
     }
-    if (lines.items.len == 0) return;
+    return false;
+}
+
+test "quant only expands scores that collide at two decimals" {
+    var hits: [5]Hit = undefined;
+    for (&hits, [_]f64{ 0.461, 0.344, 0.341, 0.21, 0.21 }) |*h, score|
+        h.* = .{ .score = score, .path = "", .text = "", .line = 1 };
+    for ([_]bool{ false, true, true, false, false }, 0..) |want, i|
+        try std.testing.expectEqual(want, needsThirdDigit(&hits, i));
+}
+
+/// Label the chunk with the identifier matching the most query terms.
+/// Prefer calls/declarations on ties. A path-only or collision hit has no
+/// matching name, so leave it at the chunk start rather than inventing one.
+fn appendHit(arena: Allocator, out: *std.ArrayList(u8), hit: Hit, query_terms: []const []const u8, precise: bool) !void {
+    var name: []const u8 = "-";
+    var line = hit.line;
     var best: usize = 0;
-    var best_score: usize = 0;
-    for (lines.items, 0..) |line, idx| {
-        var score: usize = 0;
-        for (query_terms) |want| {
-            var terms: Terms = .{ .text = line };
-            while (terms.next()) |term| {
-                if (sameTerm(term, want)) {
-                    score += 1;
-                    break;
+    var lines = std.mem.splitScalar(u8, hit.text, '\n');
+    var number = hit.line;
+    while (lines.next()) |text| : (number += 1) {
+        var at: usize = 0;
+        while (at < text.len) {
+            const start = at;
+            while (at < text.len) {
+                const r = decode(text, at);
+                if (r.class == .other and text[at] != '_') break;
+                at += r.len;
+            }
+            const word = text[start..at];
+            const callable = at < text.len and text[at] == '(';
+            if (at < text.len) at += decode(text, at).len;
+            if (word.len == 0 or word.len > max_name_bytes) continue;
+            var score: usize = 0;
+            for (query_terms) |want| {
+                var terms: Terms = .{ .text = word };
+                while (terms.next()) |term| {
+                    if (sameTerm(term, want)) {
+                        score += 2;
+                        break;
+                    }
                 }
             }
-        }
-        if (score > best_score) {
-            best = idx;
-            best_score = score;
+            if (score == 0) continue;
+            if (callable) score += 1;
+            if (score > best) {
+                best = score;
+                name = word;
+                line = number;
+            }
         }
     }
-    const lo = best -| 2;
-    const hi = @min(lines.items.len, best + 3);
-    for (lo..hi) |idx|
-        try out.print(arena, "  {d}| {s}\n", .{ hit.line + idx, clipLine(lines.items[idx]) });
+    if (precise) try out.print(arena, "  {d:.3}  ", .{hit.score}) else try out.print(arena, "  {d:.2}   ", .{hit.score});
+    try out.print(arena, "{s}:{d}  {s}\n", .{ hit.path, line, name });
 }
 
 fn sameTerm(a: []const u8, b: []const u8) bool {
@@ -754,13 +781,6 @@ fn sameTerm(a: []const u8, b: []const u8) bool {
         y += s.len;
     }
     return x == a.len and y == b.len;
-}
-
-fn clipLine(line: []const u8) []const u8 {
-    if (line.len <= max_line_bytes) return line;
-    var end = max_line_bytes;
-    while (end > 0 and line[end] & 0xC0 == 0x80) end -= 1;
-    return line[0..end];
 }
 
 const testing = std.testing;
@@ -948,7 +968,7 @@ test "m.find answers every query from one build and keeps secrets out" {
         }
     }.file;
     // The relevant line sits deep in its chunk, past a closing brace,
-    // so the excerpt has to go and find it.
+    // so the compact label has to go and find it.
     var auth: std.ArrayList(u8) = .empty;
     try auth.appendSlice(a, "}\n");
     for (0..30) |i| try auth.print(a, "const filler_{d} = {d};\n", .{ i, i });
@@ -965,10 +985,12 @@ test "m.find answers every query from one build and keeps secrets out" {
 
     const r = try runAt(a, testing.io, root, &.{ "-k", "3", "refresh session token credential", "rotate logs archive" });
     try testing.expect(r.ok);
-    try testing.expect(std.mem.startsWith(u8, r.text, "[quant: "));
-    try testing.expect(std.mem.find(u8, r.text, "## refresh session token credential\nsrc/auth.zig:1 (") != null);
-    try testing.expect(std.mem.find(u8, r.text, "32| fn refreshSessionToken") != null);
-    try testing.expect(std.mem.find(u8, r.text, "## rotate logs archive\nsrc/logs.zig:1 (") != null);
+    try testing.expect(std.mem.startsWith(u8, r.text, "Find "));
+    try testing.expect(std.mem.find(u8, r.text, "Find \"refresh session token credential\"\n  0.") != null);
+    try testing.expect(std.mem.find(u8, r.text, "  src/auth.zig:32  refreshSessionToken\n") != null);
+    try testing.expect(std.mem.find(u8, r.text, "Find \"rotate logs archive\"\n  0.") != null);
+    try testing.expect(std.mem.find(u8, r.text, "  src/logs.zig:1  rotateLogs\n") != null);
+    try testing.expect(std.mem.find(u8, r.text, "fn refreshSessionToken") == null);
     try testing.expect(std.mem.find(u8, r.text, "hunter2") == null);
     try testing.expect(std.mem.find(u8, r.text, "node_modules") == null);
     try testing.expect(std.mem.find(u8, r.text, "logo.svg") == null);
@@ -1028,17 +1050,17 @@ test "in a repository, Git keeps ignored trees out of the corpus" {
     const r = try runAt(a, testing.io, root, &.{ "-k", "5", "refresh session token credential" });
     try testing.expect(r.ok);
     try testing.expect(std.mem.find(u8, r.text, "from 2 files") != null);
-    try testing.expect(std.mem.find(u8, r.text, "src/auth.py:1 (") != null);
+    try testing.expect(std.mem.find(u8, r.text, "src/auth.py:1  refresh_session_token") != null);
     try testing.expect(std.mem.find(u8, r.text, "results/") == null);
 
     // The same respect from a subdirectory, where .git isn't in sight.
     const sub = try runAt(a, testing.io, try std.fmt.allocPrint(a, "{s}/src", .{root}), &.{"refresh session token"});
     try testing.expect(sub.ok);
-    try testing.expect(std.mem.find(u8, sub.text, "auth.py:1 (") != null);
+    try testing.expect(std.mem.find(u8, sub.text, "auth.py:1  refresh_session_token") != null);
 
     // A tree Git has nothing to say about still searches when the script
     // cd'd into it on purpose.
     const ignored = try runAt(a, testing.io, try std.fmt.allocPrint(a, "{s}/results", .{root}), &.{"refresh session token"});
     try testing.expect(ignored.ok);
-    try testing.expect(std.mem.find(u8, ignored.text, "run-1/auth.py:1 (") != null);
+    try testing.expect(std.mem.find(u8, ignored.text, "run-1/auth.py:1  refresh") != null);
 }
