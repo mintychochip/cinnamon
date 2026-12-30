@@ -310,7 +310,7 @@ pub const Settings = struct {
             seen[@backingInt(key)] = true;
             const value = entry.value_ptr.*;
             if (value == .null) continue;
-            if (key == .trace or key == .stats or key == .notify or key.statsOption() != null) {
+            if (key == .trace or key == .stats or key == .notify or key == .pet or key.statsOption() != null) {
                 if (value != .bool) return s.invalid("{s} must be true or false", .{key.name()});
                 s.assign(key, switchValue(key, value.bool));
                 continue;
@@ -1499,6 +1499,11 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     _ = try again.setText(.christmas, "on");
     try again.load();
     try std.testing.expect(again.christmasEnabled());
+    // Saved as a boolean, so it has to load as one too.
+    _ = try again.setText(.pet, "on");
+    try again.load();
+    try std.testing.expect(again.petEnabled());
+    try std.testing.expect((try again.unset(.pet)).existed and !again.petEnabled());
     _ = try again.setText(.christmas, "auto");
     try again.load();
     try std.testing.expect(again.savedValue(.christmas) == null and !again.christmasEnabled());

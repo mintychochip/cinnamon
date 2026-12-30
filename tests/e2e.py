@@ -4035,7 +4035,15 @@ class Screen:
     def lines(self):
         return ["".join(x).rstrip() for x in self.grid]
     def feed(self, data):
-        s = data.decode("utf-8", "replace")
+        # A read can end inside an escape or a character; keep that part.
+        data = getattr(self, "partial", b"") + data
+        cut = re.search(rb"(?:\x1b(?:\[[?0-9;]*)?|[\xc0-\xff][\x80-\xbf]*)$", data)
+        if cut:
+            try: data[cut.start():].decode(); whole = data[cut.start()] != 0x1b
+            except UnicodeDecodeError: whole = False
+            if whole: cut = None
+        self.partial = data[cut.start():] if cut else b""
+        s = data[:cut.start() if cut else None].decode("utf-8", "replace")
         i = 0
         while i < len(s):
             if s[i] == "\x1b":
@@ -4064,7 +4072,7 @@ class Screen:
                 else: self.r += 1
             elif ch >= " ":
                 w = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
-                if self.c + w > self.cols: self.feed("\r\n")
+                if self.c + w > self.cols: self.feed(b"\r\n")
                 self.grid[self.r][self.c] = ch
                 for c in range(self.c + 1, min(self.c + w, self.cols)): self.grid[self.r][c] = ""
                 self.c = min(self.cols - 1, self.c + w) if self.c + w == self.cols else self.c + w
