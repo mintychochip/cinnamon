@@ -465,6 +465,7 @@ pub fn main(init: std.process.Init) !u8 {
         .json_object = options.json_object,
         .max_tokens = options.max_tokens,
         .system_prompt = system_prompt,
+        .isolation = saved.isolation orelse .auto,
         .roles = try saved.rolesPrompt(),
         .plugins = plugins,
         .drivers = try script.driversPrompt(arena, harness, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), decide.resolve(&saved) != null, inbox != null),

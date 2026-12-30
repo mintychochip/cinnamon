@@ -637,6 +637,75 @@ stay in the parent script. Delegation stops two levels deep, and a child
 shares the script's timeout and process group, so cancelling the parent
 doesn't leave its work running.
 
+Choose **Isolation** in `/settings` (or open `/settings isolation`) to set the
+workspace for new subagents. This does not move the
+main session. From the terminal, use `mcode settings set isolation worktree`.
+The choices are `auto` (default), `worktree`, `vfs`, `snapshot`, and `shared`.
+An explicit `m.agent` workspace flag overrides this choice for one launch.
+`shared` writes directly into your files. In `auto`, non-Git directories are
+shared; Git projects fall back to a detached worktree when overlay support
+is not advertised.
+
+In Git, `auto` prefers a **live copy-on-write workspace** when Bubblewrap
+advertises `--overlay`. Each child sees the same absolute project path,
+current directory, local edits, untracked files and ignored dependencies.
+Linux OverlayFS redirects writes and deletions into a private layer without
+copying the checkout. Parallel agents get independent layers. A nested agent
+starts from its parent's view. Unchanged files still reflect live parent
+edits; this default mode is not a frozen snapshot.
+
+- `m.agent --vfs 'test local edits'` requires this mode. Outside Git it
+  overlays the current directory. Requires Bubblewrap with `--overlay`,
+  user namespaces and kernel OverlayFS support. A failed mount stops the
+  launch; it never retries the task in a shared directory.
+- `m.agent --snapshot 'review local edits'` captures a private starting tree
+  before launching the agent. `m.vfs create --snapshot` does the same for a
+  reusable workspace. This copies **everything**, including ignored files,
+  caches and `.git`, with GNU `cp -a --reflink=auto`. A preflight check rejects
+  trees over 512 MiB apparent size rather than silently switching to live mode.
+  Pause other writers during capture: copying is not atomic. After capture,
+  edits in the original tree no longer change the workspace. External symlink
+  targets and linked-worktree Git metadata are still outside the copy.
+- `m.agent --worktree 'review HEAD'` uses a detached Git worktree without
+  local edits. This is the Git default without Bubblewrap overlay support.
+  Changed worktrees are retained; review with `git -C PATH status` and
+  `git -C PATH diff BASE`, then `git worktree remove PATH` after saving work.
+- `m.agent --shared 'edit directly'` writes to the caller's files. This
+  remains the default outside Git.
+
+Empty agent layers are removed. After writes, even on failure, the result
+includes a workspace ID and its `/tmp/mcode-vfs.*` path. The registry reads
+metadata from each layer, so IDs survive session restarts, not `/tmp` cleanup.
+
+    m.vfs list                 # this OS user’s layers across projects
+    m.vfs inspect ID           # root, creator agent, parent ID, creation time
+    m.vfs diff ID              # added, deleted and modified files
+    m.vfs diff ID -p           # patch for review, including ignored files
+    m.vfs run ID git status    # run at the original project root
+    m.vfs ID cat src/main.zig  # shorthand for run; full layer paths also work
+    m.vfs destroy ID           # permanently discard all private changes
+
+The separate `mcode-vfs` binary installed by `zig build` manages these same
+layers from a terminal. Replace `m.vfs` with `mcode-vfs` in the commands above;
+for example, `mcode-vfs diff ID` works without starting a chat.
+
+Check the mode with `m.vfs list`. `diff` compares the merged tree to the
+captured copy in snapshot mode, or to the **current** parent in live mode.
+It uses `git diff --no-index` with pathspec support (tested on Git 2.53),
+even outside repositories. It scans the tree, including ignored files but
+excluding `.git`. Check names before requesting patches: ignored files may
+contain secrets. Git does not report empty directories or all file metadata.
+
+To create a reusable layer without launching an agent, run `id=$(m.vfs create)`
+from the project. It uses the Git root or, outside Git, the current directory.
+`m.vfs run "$id" COMMAND` opens the layer for writing. `flock` prevents a
+second run or destruction while busy. Reopen nested layers from their parent
+view: the parent ID records provenance, not a saved copy of the lower files.
+Save wanted changes explicitly before destruction. Nothing merges automatically;
+never copy `upper/` wholesale because it contains OverlayFS deletion markers.
+
+This is project isolation, not a security sandbox.
+
 `m.todo` updates a read-only task panel shown between live tool rows and the
 composer during multi-step work (up to 12 short items). Pass one task per
 line on stdin to set or replace the list, a 1-based number to mark earlier

@@ -111,7 +111,7 @@ const catalog = blk: {
     entries[tools.natives.len + 1] = .{
         .name = "agent",
         .description = "Run a fresh copy of mcode on the task in stdin, or in the argument if you give one. It uses the same provider and model unless --role NAME picks one of the user's model roles, which the system prompt lists when there are any, or --model NAME names a model for this run. Add --provider ID to run that model on another provider; --role can be combined with them to keep its instructions. --thinking LEVEL sets how hard it reasons (auto, off, low, medium, high, xhigh or max, as its model offers them), which is worth raising for a hard review and lowering for a sweep. To see what can be used, run \"$__mcode_exe\" providers, then \"$__mcode_exe\" models ID. It starts with the system prompt and AGENTS.md rather than this conversation, and returns only its final answer. Give it the whole task, including the files and what done means. It shares execute's timeout, so raise that for substantial work, and subagents stop two levels deep.",
-        .usage = "m.agent [--provider ID] [--model NAME] [--thinking LEVEL] <<'TASK' … TASK",
+        .usage = "m.agent [--vfs|--snapshot|--worktree|--shared] [--provider ID] [--model NAME] [--thinking LEVEL] <<'TASK' … TASK",
         .contract = "fresh agent, shared workspace and timeout, final answer only; depth limit 2",
         .example = "m.parallel <<'JOBS'\nm.agent <<'TASK'\nReview src/auth.zig for credential leaks. Report file and line for each.\nTASK\n---\nm.agent <<'TASK'\nReview src/tools.zig for unbounded output. Report file and line for each.\nTASK\nJOBS",
         .concepts = "compare models model provider providers different delegate delegation subagent worker spawn child separate fresh context investigate research review task tasks agent agents hand off",
@@ -231,7 +231,7 @@ pub const prompt = blk: {
     var text: []const u8 = intro;
     for (catalog) |entry| text = text ++ "  " ++ entry.usage ++ "\n";
     break :blk text ++
-        "Batch independent reads, edits and commands into one m.parallel: the jobs start together, their output returns in the order written, and a failed job stops the script, so dependent work belongs after the block. Jobs see earlier variables but can't pass any back. Use m.agent for sizable independent tasks that deserve fresh context, several at once in m.parallel; give each the complete task and raise execute's timeout when the work needs it. It returns only the final answer, two levels deep at most, so simple reads and commands stay in this script. Capture output you don't need to see and print only what decides the next step. When a result needs your judgment, stop there — out=$(cmd 2>&1) || m.guide <<<\"$out\" — instead of guessing the rest. For work with 3+ steps, keep m.todo current as you go: start each step's script with m.todo N, and put m.todo done after the last check in the script that finishes the work. Never spend a turn just updating it. Plan when the work earns it — several parts, real risk, or an approach you had to choose — and skip routine changes. Explore read-only first if you need facts, then put m.plan first in the first script that changes anything: goal:, approach:, 2-12 steps as '1. Short title — what changes and where', verify:, optional risks:. mcode shows it and makes the steps the tasks before anything runs, and the work follows in that same script with m.todo N against those steps, without spending a turn on planning alone. Revise with a new m.plan when evidence changes the approach. mcode may suggest planning for multi-part or risky prompts, or after repeated failures; the call stays yours." ++ failures ++ diagrams;
+        "Batch independent reads, edits and commands into one m.parallel: the jobs start together, their output returns in the order written, and a failed job stops the script, so dependent work belongs after the block. Jobs see earlier variables but can't pass any back. Respect the user’s isolation setting unless asked to override it. Use m.agent for sizable independent tasks that deserve fresh context, several at once in m.parallel; give each the complete task and raise execute's timeout when the work needs it. It returns only the final answer, two levels deep at most, so simple reads and commands stay in this script. Capture output you don't need to see and print only what decides the next step. When a result needs your judgment, stop there — out=$(cmd 2>&1) || m.guide <<<\"$out\" — instead of guessing the rest. For work with 3+ steps, keep m.todo current as you go: start each step's script with m.todo N, and put m.todo done after the last check in the script that finishes the work. Never spend a turn just updating it. Plan when the work earns it — several parts, real risk, or an approach you had to choose — and skip routine changes. Explore read-only first if you need facts, then put m.plan first in the first script that changes anything: goal:, approach:, 2-12 steps as '1. Short title — what changes and where', verify:, optional risks:. mcode shows it and makes the steps the tasks before anything runs, and the work follows in that same script with m.todo N against those steps, without spending a turn on planning alone. Revise with a new m.plan when evidence changes the approach. mcode may suggest planning for multi-part or risky prompts, or after repeated failures; the call stays yours." ++ failures ++ diagrams;
 };
 
 pub const decision_prompt = blk: {
@@ -333,6 +333,7 @@ pub const Context = struct {
     trace_run: ?[]const u8 = null,
     trace_parent: ?[]const u8 = null,
     /// The parent already learned this from the endpoint its children share.
+    isolation: @import("../config/settings.zig").Isolation = .auto,
     stream_options_rejected: bool = false,
     harness: Harness = .a,
     plugins: plugins_mod.Set = .{},
@@ -1742,7 +1743,7 @@ fn executeWith(context: Context, arena: Allocator, io: Io, exe: []const u8, scri
         .quant => "m.find() { \"$__mcode_exe\" --mcode-tool find \"$@\"; }\n",
         else => "",
     };
-    const prelude = try std.mem.concat(arena, u8, &.{ try header(arena, context, exe), prelude_body, helper, try pluginFunctions(arena, context.plugins) });
+    const prelude = try std.mem.concat(arena, u8, &.{ try header(arena, context, exe), prelude_body, @embedFile("vfs.bash"), @embedFile("workspace.bash"), @embedFile("delegate.bash"), helper, try pluginFunctions(arena, context.plugins) });
     // Headless output keeps its old contract entirely. The TUI consumes
     // child reports, while a child forwards reports from its own script.
     const ui: ?tools.ShellUi = if (context.output) |out|
@@ -1780,6 +1781,7 @@ fn header(arena: Allocator, context: Context, exe: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "readonly __mcode_exe=");
     try appendQuoted(arena, &out, exe);
+    try out.print(arena, "\nreadonly __mcode_isolation={s}", .{@tagName(context.isolation)});
     if (context.trace_run) |run_id| {
         try out.appendSlice(arena, "\nreadonly MCODE_TRACE_RUN=");
         try appendQuoted(arena, &out, run_id);
@@ -1899,33 +1901,6 @@ const prelude_body =
     \\    return 1
     \\  fi
     \\  "$__mcode_exe" --mcode-tool ask "$@"
-    \\}
-    \\m.agent() {
-    \\  if (( __mcode_depth >= __mcode_max_depth )); then
-    \\    printf 'error: subagents stop at depth %d; do this work here or return it to your parent\n' "$__mcode_max_depth" >&2
-    \\    return 1
-    \\  fi
-    \\  local err status=0
-    \\  local -a role=()
-    \\  while (( $# )); do
-    \\    case $1 in
-    \\      --role|--model|--provider|--thinking) role+=("--mcode-${1#--}" "${2-}"); shift; if (( $# )); then shift; fi ;;
-    \\      --role=*) role+=(--mcode-role "${1#*=}"); shift ;;
-    \\      --model=*) role+=(--mcode-model "${1#*=}"); shift ;;
-    \\      --provider=*) role+=(--mcode-provider "${1#*=}"); shift ;;
-    \\      --thinking=*) role+=(--mcode-thinking "${1#*=}"); shift ;;
-    \\      *) break ;;
-    \\    esac
-    \\  done
-    \\  err=$(mktemp) || return 1
-    \\  if (( $# )); then
-    \\    MCODE_AGENT_DEPTH=$((__mcode_depth + 1)) "$__mcode_exe" --mcode-agent "${__mcode_agent_args[@]}" "${role[@]}" -p -- "$*" 2>"$err" || status=$?
-    \\  else
-    \\    MCODE_AGENT_DEPTH=$((__mcode_depth + 1)) "$__mcode_exe" --mcode-agent "${__mcode_agent_args[@]}" "${role[@]}" -p 2>"$err" || status=$?
-    \\  fi
-    \\  if (( status != 0 )); then tail -c 8192 "$err" >&2; fi
-    \\  rm -f "$err"
-    \\  return "$status"
     \\}
     \\m.parallel() {
     \\  local __mcode_parallel=1
@@ -2081,6 +2056,7 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         try err.flush();
         return 1;
     }
+    if (std.mem.eql(u8, args[0], "vfs")) return @import("vfs.zig").run(arena, io, env, out, err, args[1..]);
     if (std.mem.eql(u8, args[0], "shell-grep")) return fast_grep.run(io, env, args[1..]);
     if (std.mem.eql(u8, args[0], "waterfill")) {
         const result = try context_tools.runWaterfill(arena, io, args[1..]);
@@ -2460,6 +2436,57 @@ test "a subagent inherits the provider, and depth is a hard stop" {
     , null);
     try testing.expect(!r.ok);
     try testing.expect(std.mem.find(u8, r.text, "subagents stop at depth 2") != null);
+}
+
+test "include native VFS registry tests" {
+    _ = @import("vfs.zig");
+}
+
+test "agent workspaces isolate parallel edits and retain failed work" {
+    var t: TestArena = .init();
+    defer t.arena.deinit();
+    const r = try executeWith(.{ .isolation = .worktree }, t.allocator(), testing.io, "fake_child",
+        \\repo=$(mktemp -d)
+        \\cd "$repo"
+        \\git init -q
+        \\mkdir 'sub dir'; cd 'sub dir'
+        \\echo base > file
+        \\git add file
+        \\git -c user.name=test -c user.email=test@example.org commit -qm base
+        \\echo local > file
+        \\fake_child() {
+        \\  [[ $MCODE_AGENT_DEPTH == 1 ]] || return 2
+        \\  case ${!#} in
+        \\    shared) cat file ;;
+        \\    clean) cat file; cat ;;
+        \\    *) [[ $(cat file) == base ]] || return 3
+        \\       echo "${!#}" > file
+        \\       [[ ${!#} != fail ]] ;;
+        \\  esac
+        \\}
+        \\m.agent --shared shared
+        \\m.agent clean </dev/null
+        \\git worktree list --porcelain | grep -c '^worktree '
+        \\m.parallel <<'JOBS'
+        \\m.agent --worktree left
+        \\---
+        \\m.agent --worktree right
+        \\JOBS
+        \\if m.agent --worktree fail; then exit 4; fi
+        \\cat file
+        \\git worktree list --porcelain | while read -r key path; do
+        \\  if [[ $key == worktree && $path == /tmp/mcode-agent.* ]]; then
+        \\    cat "$path/sub dir/file"
+        \\    git worktree remove --force "$path"
+        \\  fi
+        \\done | sort
+        \\cd /; rm -rf "$repo"
+    , 15);
+    if (!r.ok) std.debug.print("{s}\n", .{r.text});
+    try testing.expect(r.ok);
+    try testing.expect(std.mem.startsWith(u8, r.text, "local\nbase\n1\n"));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, r.text, "kept worktree:"));
+    try testing.expect(std.mem.endsWith(u8, r.text, "local\nfail\nleft\nright\n"));
 }
 
 test "a script can't recurse into the model-visible tools" {

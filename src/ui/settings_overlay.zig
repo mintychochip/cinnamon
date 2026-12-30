@@ -2,7 +2,7 @@
 //! two homes. `/model` opens straight on the picker for `default`, the
 //! saved selection mcode starts on, listing every signed-in provider
 //! together, and Tab reaches the roles behind it. `/settings` is the
-//! shorter list — logins, the decision model, themes and token stats —
+//! shorter list — logins, the decision model, themes, isolation and token stats —
 //! and typing there searches those settings rather than models, which
 //! is the whole reason the two split. `/login` opens the same panel at
 //! the sign-in step.
@@ -32,7 +32,8 @@ const dim: tui.Style = .{ .dim = true };
 const bad: tui.Style = .{ .fg = .red };
 const good: tui.Style = .{ .fg = .green };
 
-const Mode = enum { browse, providers, key, login, models, roles, role, field, themes };
+const Mode = enum { browse, providers, key, login, models, roles, role, field, themes, isolation };
+const isolation_modes = std.enums.values(settings_mod.Isolation);
 
 /// Narrower panels keep their columns for text instead of a logo.
 const logo_min_cols = 50;
@@ -51,6 +52,7 @@ const browse_rows = [_]BrowseRow{
     .{ .name = "Provider login", .search = "provider login sign in account credential api key endpoint custom" },
     .{ .name = "Decision model", .search = "decision decider m.decide quick yes/no sorting judge auto laya" },
     .{ .name = "Theme", .search = "theme colours colors appearance chat dark light" },
+    .{ .name = "Isolation", .search = "subagent workspace m.agent git auto worktree vfs overlay snapshot shared" },
     .{ .name = "Token stats", .search = "token stats usage in out tok/s rate footer" },
 };
 const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Thinking", "Mode", "Remove" };
@@ -150,6 +152,7 @@ pub const Overlay = struct {
     /// previews for real, so Esc has to know where to go back to.
     theme_index: usize = 0,
     theme_home: usize = 0,
+    isolation_index: usize = 0,
     /// A theme was kept or previewed while work may have landed behind
     /// the panel; the session clears this once it has repainted the
     /// visible transcript in the saved one.
@@ -251,6 +254,7 @@ pub const Overlay = struct {
                 return o.beginRoles();
             }
             if ((eql(word, "theme") or eql(word, "themes")) and !extra) return o.beginThemes();
+            if (eql(word, "isolation") and !extra) return o.beginIsolation();
             const bare = (eql(word, "list") or eql(word, "help") or eql(word, "--help")) and !extra;
             if (!bare) try o.setStatus(true, "Type to search settings here · /model picks models and roles");
         }
@@ -687,6 +691,7 @@ pub const Overlay = struct {
                     .role => try o.editingRole(pressed),
                     .field => try o.editingField(pressed),
                     .themes => try o.pickingTheme(pressed),
+                    .isolation => try o.pickingIsolation(pressed),
                 }
             },
             else => {},
@@ -726,6 +731,7 @@ pub const Overlay = struct {
                 theme.use(themeAt(o.theme_home));
                 o.mode = .browse;
             },
+            .isolation => o.mode = .browse,
             .role => o.mode = .roles,
             .field => {
                 o.clearInput();
@@ -747,6 +753,7 @@ pub const Overlay = struct {
                 0 => if (o.saved.base_url) |base| base else if (o.currentProvider()) |def| def.name else "not signed in",
                 1 => o.saved.decider orelse "auto quick yes/no and sorting",
                 2 => theme.nameOf(o.saved.theme),
+                3 => @tagName(o.saved.isolation orelse .auto),
                 else => if (o.saved.statsEnabled()) "on" else "off",
             };
             const extra: []const u8 = switch (i) {
@@ -804,8 +811,24 @@ pub const Overlay = struct {
                 try o.beginField(.decider);
             },
             2 => o.beginThemes(),
+            3 => o.beginIsolation(),
             else => try o.toggleStats(),
         }
+    }
+
+    fn beginIsolation(o: *Overlay) void {
+        o.mode = .isolation;
+        o.status.clearRetainingCapacity();
+        o.isolation_index = @backingInt(o.saved.isolation orelse .auto);
+    }
+
+    fn pickingIsolation(o: *Overlay, pressed: tui.Key) !void {
+        if (move(&o.isolation_index, isolation_modes.len, pressed)) return;
+        if (pressed.code != .enter) return;
+        const choice = isolation_modes[o.isolation_index];
+        _ = o.saved.setText(.isolation, @tagName(choice)) catch return o.setStatus(true, o.saved.message);
+        o.mode = .browse;
+        try o.setStatus(false, "Saved · applies to the next subagent");
     }
 
     /// Steps through what the selected provider can run with this model.
@@ -1537,7 +1560,8 @@ pub const Overlay = struct {
 
     fn draw(o: *Overlay, canvas: *tui.Canvas, size: tui.Size) !tui.Position {
         const wanted_height: usize = switch (o.mode) {
-            .browse => 12,
+            .browse => 8 + browse_rows.len,
+            .isolation => 7 + isolation_modes.len,
             .key => if (size.cols >= logo_min_cols + 6) 18 else 11,
             // Room for the providers above a whole logo.
             .models => 22,
@@ -1562,7 +1586,8 @@ pub const Overlay = struct {
         if (subtitle > 0) {
             var buf: [256]u8 = undefined;
             const text: []const u8 = switch (o.mode) {
-                .browse => "Logins, theme and stats · /model picks models and roles",
+                .browse => "Type to search · /model picks models and roles",
+                .isolation => "Isolation for subagents",
                 .providers => if (o.signing_in) "Choose a provider to sign in to" else "Choose a provider · Enter signs in when needed",
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
                 .roles => "Default is what mcode starts on · the rest are for subagents",
@@ -1588,6 +1613,7 @@ pub const Overlay = struct {
             .role => cursor = try o.drawRole(body, x, y),
             .field => cursor = try o.drawField(body, x, y),
             .themes => cursor = try o.drawThemes(body, x, y),
+            .isolation => cursor = try o.drawIsolation(body, x, y),
         }
         y += body_rows + gap;
         if (status_rows > 0) {
@@ -1604,6 +1630,7 @@ pub const Overlay = struct {
             .login => if (o.awaiting_code) "Enter continue · Esc cancel" else "Waiting for sign-in · Esc cancels it",
             .roles => if (o.roles_return == .models) "↑↓ move · Enter open · A add · Tab picker · Esc picker" else "↑↓ move · Enter open · A add · Esc close",
             .themes => "↑↓ preview · Enter keep · Esc back without keeping it",
+            .isolation => "↑↓ move · Enter save · Esc back",
             .role => "↑↓ move · Enter change · Esc back",
             .field => if (o.field == .prompt) "Enter save · Ctrl-J new line · Ctrl-U clear · Esc cancel" else if (o.adding) "Enter continue · Esc cancel" else "Enter save · Esc cancel",
             .models => if (o.job != null and o.models.items.len == 0)
@@ -1694,12 +1721,36 @@ pub const Overlay = struct {
             } else if (i == 2) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), theme.nameOf(o.saved.theme), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "colours for the chat", dim);
+            } else if (i == 3) {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.isolation orelse .auto), .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "subagent workspace", dim);
             } else {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.statsEnabled()) "On" else "Off", .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "↑ in ↓ out · tok/s", dim);
             }
         }
         return cursor;
+    }
+
+    fn drawIsolation(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        const first = firstRow(o.isolation_index, isolation_modes.len, body.rows);
+        for (isolation_modes[first..@min(isolation_modes.len, first + body.rows)], 0..) |mode, row| {
+            const selected = first + row == o.isolation_index;
+            if (selected) _ = try body.text(0, row, "›", accent);
+            _ = try tui.drawPreview(body.sub(2, row, body.cols - 2, 1), @tagName(mode), if (selected) accent else .{});
+            if (body.cols <= 12) continue;
+            if (mode == (o.saved.isolation orelse .auto)) _ = try body.text(11, row, "✓", good);
+            if (body.cols <= 14) continue;
+            const description: []const u8 = switch (mode) {
+                .auto => "Git: vfs or worktree · elsewhere: shared",
+                .worktree => "Detached Git checkout at HEAD",
+                .vfs => "Private writes over live project files",
+                .snapshot => "Private writes over a fixed copy",
+                .shared => if (body.cols < 43) "Direct writes" else "Writes directly to your files",
+            };
+            _ = try tui.drawPreview(body.sub(14, row, body.cols - 14, 1), description, if (mode == .shared) bad else dim);
+        }
+        return .{ .row = 1 + body_y + o.isolation_index - first, .col = panel_x + 3 };
     }
 
     fn drawThemes(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
@@ -2559,7 +2610,7 @@ test "Default is the first model role, and its picker spans providers without au
 
     // Settings has no model row at all now, and says where they went.
     try o.openText("/settings");
-    try testing.expectEqual(4, browse_rows.len);
+    try testing.expectEqual(5, browse_rows.len);
     for (browse_rows) |row| try testing.expect(!eql(row.name, "Model") and !eql(row.name, "Mode") and !eql(row.name, "Model roles"));
     try Do.shows(&o, &canvas, alloc, "/model picks models and roles");
     try o.openText("/model roles");
@@ -2705,8 +2756,9 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "theme"));
     try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "colours"));
     try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "dracula"));
-    try testing.expectEqualSlices(usize, &.{3}, try Do.matches(&o, "token"));
-    try testing.expectEqualSlices(usize, &.{ 0, 1, 3 }, try Do.matches(&o, "in"));
+    try testing.expectEqualSlices(usize, &.{3}, try Do.matches(&o, "subagent vfs"));
+    try testing.expectEqualSlices(usize, &.{4}, try Do.matches(&o, "token"));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 4 }, try Do.matches(&o, "in"));
     try testing.expectEqualSlices(usize, &.{}, try Do.matches(&o, "roles"));
     const no_match = try Do.shown(&o, &canvas, alloc);
     try testing.expect(std.mem.find(u8, no_match, "Nothing here matches that · /model picks") != null);
@@ -2742,6 +2794,31 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try testing.expect(o.open and o.browse_filter.items.len == 0);
     try Do.press(&o, .escape);
     try testing.expect(!o.open);
+
+    // Searching and the direct shortcut share the same picker. Esc
+    // leaves the file alone, while Enter saves the highlighted mode.
+    try o.openText("/settings");
+    try Do.typed(&o, "isolation");
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .isolation and o.isolation_index == 0);
+    try Do.press(&o, .end);
+    _ = try o.draw(&canvas, .{ .cols = 14, .rows = 5 });
+    _ = try o.draw(&canvas, .{ .cols = 34, .rows = 9 });
+    const choices = try Do.shown(&o, &canvas, alloc);
+    for (isolation_modes) |mode| try testing.expect(std.mem.find(u8, choices, @tagName(mode)) != null);
+    try testing.expect(std.mem.find(u8, choices, "Writes directly to your files") != null);
+    try Do.press(&o, .escape);
+    try testing.expect(o.mode == .browse and saved.isolation == null);
+    try Do.press(&o, .enter);
+    try Do.press(&o, .down);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .browse and saved.isolation == .worktree);
+    try o.openText("/settings isolation");
+    try testing.expect(o.mode == .isolation and isolation_modes[o.isolation_index] == .worktree);
+    try Do.press(&o, .home);
+    try Do.press(&o, .enter);
+    try testing.expect((saved.isolation orelse .auto) == .auto);
+    try Do.press(&o, .escape);
 
     // The picker as /model opens it: default first, every provider
     // under its own heading, and the exact session model in the

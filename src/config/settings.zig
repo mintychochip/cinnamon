@@ -11,7 +11,10 @@ const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
 const themes = @import("../ui/theme.zig");
 
+pub const Isolation = enum { auto, worktree, vfs, snapshot, shared };
+
 pub const Key = enum {
+    isolation,
     provider,
     model,
     base_url,
@@ -38,7 +41,7 @@ pub const Key = enum {
     }
 };
 
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats, .decider, .theme };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats, .isolation, .decider, .theme };
 
 const Value = union(enum) {
     text: []const u8,
@@ -47,12 +50,14 @@ const Value = union(enum) {
     thinking: thinking.Level,
     trace: bool,
     stats: bool,
+    isolation: Isolation,
 
     fn display(value: Value) []const u8 {
         return switch (value) {
             .text => |text| text,
             .protocol => |protocol| @tagName(protocol),
             .mode => |mode| @tagName(mode),
+            .isolation => |mode| @tagName(mode),
             .thinking => |level| @tagName(level),
             .trace, .stats => |on| if (on) "on" else "off",
         };
@@ -145,6 +150,7 @@ pub const Settings = struct {
     thinking_levels: ?[]const thinking.Level = null,
     trace: ?bool = null,
     stats: ?bool = null,
+    isolation: ?Isolation = null,
     decider: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     /// Keys this version doesn't know, kept intact across writes so a
@@ -190,6 +196,7 @@ pub const Settings = struct {
         s.thinking_levels = null;
         s.trace = null;
         s.stats = null;
+        s.isolation = null;
         s.decider = null;
         s.theme = null;
         s.extra = .empty;
@@ -417,6 +424,7 @@ pub const Settings = struct {
         if (s.thinking) |value| try object.put(s.arena, "thinking", .{ .string = @tagName(value) });
         if (s.thinking_levels) |levels| try object.put(s.arena, "thinking_levels", .{ .string = try thinking.encode(s.arena, levels) });
         if (s.trace) |value| try object.put(s.arena, "trace", .{ .bool = value });
+        if (s.isolation) |value| try object.put(s.arena, "isolation", .{ .string = @tagName(value) });
         if (s.stats) |value| try object.put(s.arena, "stats", .{ .bool = value });
         if (s.decider) |value| try object.put(s.arena, "decider", .{ .string = value });
         if (s.theme) |value| try object.put(s.arena, "theme", .{ .string = value });
@@ -440,6 +448,7 @@ pub const Settings = struct {
             .thinking => s.thinking = value.thinking,
             .trace => s.trace = value.trace,
             .stats => s.stats = value.stats,
+            .isolation => s.isolation = value.isolation,
             .decider => s.decider = value.text,
             .theme => s.theme = value.text,
         }
@@ -455,6 +464,7 @@ pub const Settings = struct {
             .thinking => s.thinking != null,
             .trace => s.trace != null,
             .stats => s.stats != null,
+            .isolation => s.isolation != null,
             .decider => s.decider != null,
             .theme => s.theme != null,
         };
@@ -467,6 +477,7 @@ pub const Settings = struct {
             .thinking => s.thinking = null,
             .trace => s.trace = null,
             .stats => s.stats = null,
+            .isolation => s.isolation = null,
             .decider => s.decider = null,
             .theme => s.theme = null,
         }
@@ -506,6 +517,8 @@ pub const Settings = struct {
                     return s.fail("theme must be " ++ themes.ids, .{});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
+            .isolation => return .{ .isolation = std.meta.stringToEnum(Isolation, text) orelse
+                return s.fail("isolation must be auto, worktree, vfs, snapshot, or shared", .{}) },
             .trace, .stats => {
                 const on = parseSwitch(text) orelse return s.fail("{s} must be on or off", .{key.name()});
                 return if (key == .trace) .{ .trace = on } else .{ .stats = on };
@@ -543,6 +556,7 @@ pub const Settings = struct {
             .mode => if (s.mode) |value| @tagName(value) else null,
             .thinking => if (s.thinking) |value| @tagName(value) else null,
             .trace => if (s.trace) |on| if (on) "on" else "off" else null,
+            .isolation => if (s.isolation) |mode| @tagName(mode) else null,
             .stats => if (s.stats) |on| if (on) "on" else "off" else null,
             .decider => s.decider,
             .theme => s.theme,
@@ -614,6 +628,7 @@ pub const Settings = struct {
                 .{ .value = if (on) "on" else "off", .source = "saved" }
             else
                 .{ .value = "on", .source = "default" },
+            .isolation => .{ .value = @tagName(s.isolation orelse .auto), .source = if (s.isolation != null) "saved" else "default" },
             .stats => .{
                 .value = if (s.statsEnabled()) "on" else "off",
                 .source = if (s.stats != null) "saved · chat only" else "default · chat only",
@@ -653,7 +668,7 @@ pub const Settings = struct {
             .mode => if (s.env.get("MCODE_MODE") != null) "MCODE_MODE" else selection,
             .thinking => if (s.env.get("MCODE_THINKING") != null) "MCODE_THINKING" else selection,
             .trace => if (s.env.get("MCODE_TRACE") != null) "MCODE_TRACE" else null,
-            .stats, .decider, .theme => null,
+            .stats, .isolation, .decider, .theme => null,
         };
     }
 
@@ -1044,7 +1059,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats, decider, or theme", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats, isolation, decider, or theme", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -1080,6 +1095,7 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  mode       inference mode for the current provider (mcode modes)
         \\  thinking   how hard the saved model reasons (mcode thinking)
         \\  trace      on or off
+        \\  isolation  subagents: auto, worktree, vfs, snapshot, or shared (direct writes)
         \\  stats      on or off: token counts and tok/s by the chat composer
         \\  decider    decision model: auto, off, laya, typesafe,
         \\             openrouter/MODEL, or URL#MODEL
@@ -1171,6 +1187,15 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     try std.testing.expectError(error.Settings, again.parseValue(.protocol, "grpc"));
     try std.testing.expectError(error.Settings, again.parseValue(.trace, "maybe"));
     try std.testing.expectError(error.Settings, again.parseValue(.stats, "maybe"));
+    try std.testing.expectEqualStrings("auto", again.effective(.isolation).value.?);
+    try std.testing.expectError(error.Settings, again.setText(.isolation, "unknown"));
+    inline for (std.enums.values(Isolation)) |mode| {
+        _ = try again.setText(.isolation, @tagName(mode));
+        try again.load();
+        try std.testing.expectEqual(mode, again.isolation.?);
+    }
+    _ = try again.unset(.isolation);
+    try std.testing.expect(again.isolation == null);
     try std.testing.expect(again.statsEnabled());
     _ = try again.setText(.stats, "off");
     try again.load();

@@ -720,6 +720,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         };
         const line = try ed.readLine() orelse return;
         if (try connection.switchPicked(agent, saved) == .switched) try footer.apply(&ed, connection, agent);
+        agent.isolation = saved.isolation orelse .auto;
         if (settings.roles_changed and try agent.setRoles(try saved.rolesPrompt())) settings.roles_changed = false;
         const text = std.mem.trim(u8, line, " \t\n");
         if (text.len == 0) continue;

@@ -97,6 +97,7 @@ pub const Agent = struct {
 
     images_dir: ?[]const u8 = null,
     muse_sessions: ?[]const u8 = null,
+    isolation: @import("../config/settings.zig").Isolation = .auto,
     /// The settings roles, as system prompt text; empty without any.
     roles: []const u8 = "",
     /// How to use a terminal or browser, when this machine has them.
@@ -130,6 +131,7 @@ pub const Agent = struct {
         /// Where pasted images live; null leaves their markers as text.
         images_dir: ?[]const u8 = null,
         muse_sessions: ?[]const u8 = null,
+        isolation: @import("../config/settings.zig").Isolation = .auto,
         roles: []const u8 = "",
         /// How to use a terminal or browser, when this machine has them.
         drivers: []const u8 = "",
@@ -166,6 +168,7 @@ pub const Agent = struct {
             .custom_system = options.system_prompt,
             .images_dir = options.images_dir,
             .muse_sessions = options.muse_sessions,
+            .isolation = options.isolation,
             .roles = options.roles,
             .drivers = options.drivers,
             .plugins = options.plugins,
@@ -605,6 +608,7 @@ pub const Agent = struct {
                         .output = a.out,
                         .trace_run = if (span_id != null) a.trace.?.runId() else null,
                         .trace_parent = span_id,
+                        .isolation = a.isolation,
                         .stream_options_rejected = a.stream_options_rejected,
                         .harness = a.harness,
                         .plugins = a.plugins,

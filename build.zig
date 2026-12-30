@@ -22,6 +22,10 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "mcode", .root_module = mod });
     b.installArtifact(exe);
 
+    const vfs_mod = b.createModule(.{ .root_source_file = b.path("src/mcode_vfs.zig"), .target = target, .optimize = optimize });
+    const vfs_exe = b.addExecutable(.{ .name = "mcode-vfs", .root_module = vfs_mod });
+    b.installArtifact(vfs_exe);
+
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run mcode").dependOn(&run.step);
