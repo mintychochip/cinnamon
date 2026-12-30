@@ -92,6 +92,7 @@ pub fn recordUsage(t: *Trace, arena: std.mem.Allocator, io: Io, config: *const p
     try json.field(w, "provider", config.id);
     try json.field(w, "model", config.model);
     if (config.mode != .none) try json.field(w, "mode", @tagName(config.mode));
+    if (config.thinking != .auto) try json.field(w, "thinking", @tagName(config.thinking));
     // Only a tier other than the one asked for: that's what gets billed.
     if (config.mode_expect) |wanted| if (tier) |served| if (!modes.matches(wanted, served))
         try json.field(w, "served", served);
@@ -116,6 +117,7 @@ pub fn recordRequest(t: *Trace, arena: std.mem.Allocator, io: Io, config: *const
     try json.field(w, "provider", config.id);
     try json.field(w, "model", config.model);
     if (config.mode != .none) try json.field(w, "mode", @tagName(config.mode));
+    if (config.thinking != .auto) try json.field(w, "thinking", @tagName(config.thinking));
     try w.print(",\"request\":{d},\"attempt\":{d}", .{ request, attempt });
     inline for (.{
         .{ "head_ms", timing.head_ms },
@@ -155,6 +157,7 @@ fn write(t: *Trace, arena: std.mem.Allocator, io: Io, started: Started, config: 
     try json.field(w, "provider", config.id);
     try json.field(w, "model", config.model);
     if (config.mode != .none) try json.field(w, "mode", @tagName(config.mode));
+    if (config.thinking != .auto) try json.field(w, "thinking", @tagName(config.thinking));
     try json.field(w, "call_id", call.id.items);
     try json.field(w, "name", call.name.items);
     // Preserve malformed arguments too: these calls have useful error results.

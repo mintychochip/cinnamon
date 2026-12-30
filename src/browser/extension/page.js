@@ -4,6 +4,8 @@ function mcodePage(prefix, op, target, value) {
   const INTERACTIVE = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=combobox],[contenteditable=""],[contenteditable=true]';
   const BLOCK = /^(address|article|aside|blockquote|dd|div|dl|dt|fieldset|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tr|ul)$/;
   const refs = globalThis.mcodeRefs ??= [];
+  const nodeRefs = globalThis.mcodeNodeRefs ??= [];
+  const prints = globalThis.mcodePrints ??= [];
   const clean = s => (s ?? '').replace(/\s+/g, ' ').trim();
   const visible = el => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
 
@@ -14,13 +16,26 @@ function mcodePage(prefix, op, target, value) {
       (el.matches('input,select,textarea') ? '' : el.innerText) ||
       el.placeholder || el.title || el.querySelector?.('img[alt]')?.alt || el.name).slice(0, 120);
   }
+  function context(el) {
+    const near = el.closest?.('tr,li') || el.closest?.('form,fieldset,article,section');
+    return clean(near?.innerText).slice(0, 200);
+  }
   function ref(el) {
-    const at = refs.findIndex(r => r.deref() === el);
-    return at >= 0 ? at + 1 : refs.push(new WeakRef(el));
+    const found = refs.findIndex(r => r.deref() === el);
+    const at = found >= 0 ? found : refs.push(new WeakRef(el)) - 1;
+    prints[at] = { kind: controlKind(el), name: name(el), context: context(el) };
+    return at + 1;
+  }
+  function nodeRef(el) {
+    const at = nodeRefs.findIndex(r => r.deref() === el);
+    return 'r' + (at >= 0 ? at + 1 : nodeRefs.push(new WeakRef(el)));
+  }
+  function controlKind(el) {
+    return el.getAttribute('role') || { A: 'link', SELECT: 'select', TEXTAREA: 'text' }[el.tagName] ||
+      (el.tagName === 'INPUT' ? el.type : el.isContentEditable ? 'text' : 'button');
   }
   function describe(el) {
-    const kind = el.getAttribute('role') || { A: 'link', SELECT: 'select', TEXTAREA: 'text' }[el.tagName] ||
-      (el.tagName === 'INPUT' ? el.type : el.isContentEditable ? 'text' : 'button');
+    const kind = controlKind(el);
     let state = '';
     if (el.type === 'password') state = el.value ? ' (filled)' : '';
     else if (el.type === 'checkbox' || el.type === 'radio') state = el.checked ? ' (checked)' : '';
@@ -58,10 +73,89 @@ function mcodePage(prefix, op, target, value) {
     return `${document.title}\n${location.href}\n\n${text}${out.length > 40000 ? '\n[the page continues; it was cut here]' : ''}`;
   }
 
+  // The page as nodes for tree.js. Regions collapse the div soup, a
+  // block owns only the text directly inside it, and controls keep the
+  // numbers and labels read has always given them. Visibility uses the
+  // same checks as read(), so the two can't disagree about the page.
+  function snapshot() {
+    const REGION = /^(header|nav|main|aside|footer|form|table|ul|ol|dl|section|article|dialog|fieldset|figure|search)$/;
+    const ROLES = /^(banner|navigation|main|complementary|contentinfo|form|dialog|alertdialog|table|grid|list|tablist|toolbar|search|region)$/;
+    const TEXT = /^(h[1-6]|p|li|tr|blockquote|pre|dt|dd|figcaption|caption|legend)$/;
+    const nodes = [];
+    const pinned = el => el.tagName === 'DIALOG' || /^(alert|alertdialog|dialog|status)$/.test(el.getAttribute('role') || '') ||
+      el.hasAttribute('aria-live') ||
+      /(^|[-_\s])(error|alert|toast|cookie|modal|popup|banner)([-_\s]|$)/i.test(`${el.className} ${el.id}`);
+    (function walk(node, parent) {
+      if (nodes.length > 8000) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (parent && clean(node.data))
+          parent.text = (parent.text + ' ' + clean(node.data)).trim().slice(0, 600);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|svg)$/.test(node.tagName)) return;
+      if (getComputedStyle(node).display !== 'contents' && !visible(node)) return;
+      if (node.tagName === 'BR') return;
+      const tag = node.tagName.toLowerCase(), role = node.getAttribute('role') || '';
+      if (node.tagName === 'IFRAME') {
+        nodes.push({ id: nodeRef(node), parent: parent?.id ?? '', kind: 'block', role: 'frame',
+          name: clean(node.title || node.name), text: `[embedded frame ${JSON.stringify(clean(node.title || node.name))}]`,
+          label: '', pinned: false, order: nodes.length });
+        return;
+      }
+      if (node.matches(INTERACTIVE)) {
+        nodes.push({ id: String(ref(node)), parent: parent?.id ?? '', kind: 'control',
+          role: controlKind(node), name: name(node), text: '', label: describe(node),
+          pinned: false, order: nodes.length });
+        return;
+      }
+      let here = parent;
+      const direct = [...node.childNodes].some(c => c.nodeType === Node.TEXT_NODE && clean(c.data));
+      if (REGION.test(tag) || ROLES.test(role) || pinned(node)) {
+        here = { id: nodeRef(node), parent: parent?.id ?? '', kind: 'region', role: role || tag,
+          name: clean(node.getAttribute('aria-label') || node.title).slice(0, 120), text: '',
+          label: '', pinned: pinned(node), order: nodes.length };
+        nodes.push(here);
+      } else if (TEXT.test(tag) || (tag === 'div' && direct)) {
+        here = { id: nodeRef(node), parent: parent?.id ?? '', kind: 'block', role: role || tag,
+          name: '', text: '', label: '', pinned: pinned(node), order: nodes.length };
+        nodes.push(here);
+      }
+      for (const child of (node.shadowRoot ?? node).childNodes) walk(child, here);
+      if (tag === 'slot') node.assignedNodes().forEach(child => walk(child, here));
+    })(document.body ?? document.documentElement, null);
+    // A region usually says what it is in its first heading.
+    for (const node of nodes) {
+      if (node.kind !== 'region' || node.name) continue;
+      const heading = nodes.find(at => /^h[1-6]$/.test(at.role) && at.text &&
+        (at.parent === node.id || nodes.find(p => p.id === at.parent)?.parent === node.id));
+      if (heading) node.name = clean(heading.text).slice(0, 120);
+    }
+    return { title: document.title, url: location.href,
+      nodes: nodes.filter(n => n.kind === 'control' || n.text || n.name ||
+        nodes.some(at => at.parent === n.id)) };
+  }
+
   function find() {
     const el = refs[target - 1]?.deref();
-    if (!el?.isConnected) throw `element ${prefix}${target} is gone; read the page again`;
-    return el;
+    if (el?.isConnected) return el;
+    // Frameworks re-render and replace elements under their numbers.
+    // Rebind only when exactly one control still matches what that
+    // number meant, context included; guessing is worse than re-reading.
+    const print = prints[target - 1];
+    if (print) {
+      const all = [];
+      (function collect(root) {
+        for (const at of root.querySelectorAll('*')) {
+          if (at.matches(INTERACTIVE) && visible(at)) all.push(at);
+          if (at.shadowRoot) collect(at.shadowRoot);
+        }
+      })(document);
+      const same = all.filter(at => controlKind(at) === print.kind && name(at) === print.name &&
+        context(at) === print.context);
+      if (same.length === 1) { refs[target - 1] = new WeakRef(same[0]); return same[0]; }
+    }
+    throw `element ${prefix}${target} is gone; read the page again`;
   }
   function match() {
     const all = [];
@@ -78,6 +172,7 @@ function mcodePage(prefix, op, target, value) {
 
   try {
     if (op === 'read') return { value: read() };
+    if (op === 'snapshot') return { value: snapshot() };
     if (op === 'has') return { value: (document.body?.innerText ?? '').includes(target) };
     if (op === 'match') return { value: match() };
     if (op === 'covered') {

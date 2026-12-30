@@ -9,6 +9,7 @@ const tools = @import("../tools/tools.zig");
 const reload = @import("reload.zig");
 const Project = @import("project.zig").Project;
 const modes = @import("../provider/modes.zig");
+const thinking = @import("../provider/thinking.zig");
 const goal_mod = @import("../agent/goal.zig");
 const Goal = goal_mod.Goal;
 const inbox = @import("../agent/inbox.zig");
@@ -27,18 +28,19 @@ const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = 
 const command_style: tui.Style = .{ .fg = .{ .indexed = 79 } };
 const dim: tui.Style = .{ .dim = true };
 
-const Command = enum { new, clear, goal, autoresearch, todo, model, mode, usage, login, settings, reload, help, exit };
+const Command = enum { new, clear, goal, autoresearch, todo, model, mode, thinking, usage, login, settings, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .clear, .description = "Clear screen, keep context" },
     .{ .action = .goal, .description = "Work until a goal is met" },
     .{ .action = .autoresearch, .description = "Improve a metric by experiments" },
     .{ .action = .todo, .description = "Hide or show the task panel" },
-    .{ .action = .model, .description = "Show provider and model" },
+    .{ .action = .model, .description = "Pick a model and edit model roles" },
     .{ .action = .mode, .description = "Show or switch inference mode" },
+    .{ .action = .thinking, .description = "Show or switch thinking level (Shift-Tab)" },
     .{ .action = .usage, .description = "Show context and tokens" },
     .{ .action = .login, .description = "Sign in to a provider" },
-    .{ .action = .settings, .description = "Log in to providers and choose a model" },
+    .{ .action = .settings, .description = "Logins, theme and token stats" },
     .{ .action = .reload, .description = "Restart into the build on disk" },
     .{ .action = .help, .description = "List commands" },
     .{ .action = .exit, .description = "Exit mcode (also /quit)" },
@@ -62,10 +64,6 @@ const choices = blk: {
     break :blk items;
 };
 
-/// The transcript's measure. The prompt frame, replies and activity all
-/// stop here, so a wide terminal doesn't stretch the conversation out.
-const max_cols = 104;
-
 /// Permanent rows between prompts. The composer's anchor only means
 /// anything if every write outside its region advances by a known number
 /// of physical rows, so command output goes through a canvas like the
@@ -78,8 +76,10 @@ const Printer = struct {
     canvas: tui.Canvas,
 
     fn commit(p: *Printer, spans: []const tui.Span, wrap: tui.Wrap) !void {
+        // Permanent rows settle the live banner above them first.
+        try p.out.commitSplash();
         const size = try p.ed.syncedScreen();
-        const cols = @min(max_cols, size.usable());
+        const cols = size.usable();
         const rows = tui.measureSpans(cols, spans, .{ .wrap = wrap });
         if (rows == 0) return;
         const view = try p.canvas.begin(.{ .cols = cols, .rows = rows });
@@ -147,8 +147,8 @@ fn shellCommand(text: []const u8) ?[]const u8 {
 /// terminal can draw it, the provider's logo stands in for its name
 /// and the model reads as a name rather than an ID; everywhere else —
 /// another terminal, tmux, a custom endpoint, signed out — the footer
-/// keeps the exact `provider/model`. `/model` always prints that exact
-/// form, and the parsed name is cached by the label it came from, so a
+/// keeps the exact `provider/model`. `/model` always shows that exact
+/// form in its picker, and the parsed name is cached by the label it came from, so a
 /// prompt doesn't re-parse or re-rasterize anything.
 const Footer = struct {
     icon: ?logos.Icon,
@@ -180,10 +180,7 @@ const Footer = struct {
                 f.shown = shown;
                 const arena = connection.auth.arena;
                 const name = try model_name.display(arena, agent.config.model);
-                f.text = if (agent.config.mode == .none)
-                    name
-                else
-                    try std.fmt.allocPrint(arena, "{s} · {t}", .{ name, agent.config.mode });
+                f.text = try suffix(arena, name, &agent.config, agent.thinkingLevel());
             };
         }
         chrome.footer_left = f.text;
@@ -227,6 +224,7 @@ const ModalRouter = struct {
                 return true;
             }
         }
+        self.overlay.active_label = self.connection.label;
         const before = theme.current();
         const claimed = try self.settings.submit(self.settings.ctx, text);
         try self.themeMoved(before);
@@ -248,8 +246,6 @@ const ModalRouter = struct {
         const closing = self.overlay.theme_changed and !self.overlay.open;
         if (closing) self.overlay.theme_changed = false;
         if (theme.current() == before and !closing) return;
-        // The submitted prompt's shade was captured at startup.
-        if (self.ed.chrome) |*chrome| chrome.sent = self.out.shadeOf(.user);
         // Compose what's about to sit under the transcript first. The
         // page reserves the frame's rows, so a stale panel height would
         // leave a blank gap where the freed rows should have brought
@@ -275,14 +271,33 @@ const ModalRouter = struct {
         return self.out.questions.handle(ev);
     }
 
-    /// Only a session that hasn't sent a prompt moves to the new choice;
-    /// a conversation under way keeps its provider and model.
+    /// A picked model moves the session, at once when it's idle and before
+    /// the next prompt otherwise. A login alone only connects a session
+    /// that had no provider.
     fn settingsChanged(self: *ModalRouter) !void {
         const o = self.overlay;
         if (!o.changed) return;
         o.changed = false;
+        if (o.picked) {
+            o.picked = false;
+            self.connection.pending = true;
+            self.connection.told = false;
+            if (!interrupt.idle.load(.seq_cst)) return o.note(" · from the next prompt");
+            switch (try self.connection.switchPicked(self.agent, o.saved)) {
+                .none => {},
+                .switched => try o.note(" · in use now"),
+                .waits => try o.note(" · starts with /new (this chat uses another API)"),
+                .failed => {
+                    try o.note(" · this session couldn't switch to it");
+                    if (self.connection.problem) |why| if (!o.open) try o.reopen(why);
+                },
+            }
+            o.active_label = self.connection.label;
+            return self.footer.apply(self.ed, self.connection, self.agent);
+        }
         if (!o.signed_out) return;
         const connected = try self.connection.connect(self.agent, o.saved);
+        o.active_label = self.connection.label;
         try self.footer.apply(self.ed, self.connection, self.agent);
         if (!connected and !o.open) try o.reopen(self.connection.problem.?);
     }
@@ -316,6 +331,55 @@ pub const Connection = struct {
     /// Until then nothing else connects, or the history would be dropped
     /// without a word; `/new` lets go of it.
     carried: ?reload.State = null,
+    /// A model picked in `/model` that the session hasn't moved to yet.
+    pending: bool = false,
+    /// Whether the transcript already says why it's still waiting.
+    told: bool = false,
+
+    /// Moves to the saved selection. It was picked here, so it outranks
+    /// the flags and variables the session was launched with.
+    fn switchPicked(c: *Connection, agent: *Agent, saved: *Settings) !enum { none, switched, waits, failed } {
+        if (!c.pending) return .none;
+        saved.load() catch return .failed;
+        c.auth.store.load(c.auth.arena, c.auth.io) catch return .failed;
+        const choice: Auth.Choice = .{
+            .provider = saved.provider,
+            .base_url = saved.base_url,
+            .model = saved.model,
+            .protocol = if (saved.base_url != null) saved.protocol else null,
+            .mode = saved.mode,
+            .thinking = saved.thinking,
+            .thinking_levels = saved.thinking_levels,
+        };
+        if (c.problem != null) {
+            c.pending = false;
+            c.choice = choice;
+            return if (try c.connect(agent, saved)) .switched else .failed;
+        }
+        const config = c.auth.resolve(choice) catch |err| switch (err) {
+            error.Auth => {
+                c.pending = false;
+                return .failed;
+            },
+            else => |e| return e,
+        };
+        const moved = agent.switchModel(config) catch |err| switch (err) {
+            error.UnexpectedCharacter, error.InvalidFormat, error.InvalidPort => {
+                c.pending = false;
+                return .failed;
+            },
+            else => |e| return e,
+        };
+        if (!moved) return .waits;
+        c.pending = false;
+        c.choice = choice;
+        c.label = try label(c.auth.arena, &config);
+        c.window = null;
+        c.window_known = false;
+        c.dropWindowJob(agent.gpa, agent);
+        c.window_tried = false;
+        return .switched;
+    }
 
     /// Asks the provider's model list the first time `/usage` needs it. A
     /// child does the request, so a silent endpoint costs a bounded wait
@@ -336,7 +400,7 @@ pub const Connection = struct {
         if (c.window_job) |*job| {
             const finished = job.poll(gpa, agent.io) catch false;
             if (finished) |ok| {
-                if (ok) c.keepWindow(job);
+                if (ok) c.keepWindow(job, agent);
                 c.dropWindowJob(gpa, agent);
             } else if (tui.session.milliseconds() >= c.window_deadline) c.dropWindowJob(gpa, agent);
         }
@@ -348,9 +412,18 @@ pub const Connection = struct {
         c.window_job = null;
     }
 
-    fn keepWindow(c: *Connection, job: *const Job) void {
-        c.window = std.fmt.parseInt(u64, std.mem.trim(u8, job.output.items, " \n"), 10) catch null;
+    fn keepWindow(c: *Connection, job: *const Job, agent: *Agent) void {
+        var lines = std.mem.splitScalar(u8, job.output.items, '\n');
+        c.window = std.fmt.parseInt(u64, std.mem.trim(u8, lines.next() orelse "", " "), 10) catch null;
         c.window_known = true;
+        // The same catalog reply may have named this model's thinking
+        // levels. The cycle takes them over at once, since they're the
+        // only list that can't be out of date.
+        const published = thinking.decode(c.auth.arena, std.mem.trim(u8, lines.next() orelse "", " \r")) catch null;
+        if (published) |levels| {
+            agent.config.thinking_levels = levels;
+            if (agent.pending_thinking) |*pending| pending.thinking_levels = levels;
+        }
     }
 
     fn startWindowJob(c: *Connection, gpa: Allocator, agent: *Agent) !Job {
@@ -365,18 +438,26 @@ pub const Connection = struct {
     }
 
     fn lookUpWindow(c: *Connection, gpa: Allocator, agent: *Agent) !void {
-        var job = try c.startWindowJob(gpa, agent);
-        defer job.deinit(gpa, agent.io);
+        // The composer's meter may already have this running. Waiting on
+        // that child keeps `/usage` to the one request it always made,
+        // rather than asking the same endpoint twice at once.
+        if (c.window_job == null) {
+            c.window_tried = true;
+            c.window_deadline = tui.session.milliseconds() + 10_000;
+            c.window_job = try c.startWindowJob(gpa, agent);
+        }
         const deadline = tui.session.milliseconds() + 1500;
         while (tui.session.milliseconds() < deadline and !interrupt.requested()) {
-            if (try job.poll(gpa, agent.io)) |ok| {
-                if (!ok) return;
-                c.keepWindow(&job);
+            if (try c.window_job.?.poll(gpa, agent.io)) |ok| {
+                if (ok) c.keepWindow(&c.window_job.?, agent);
+                c.dropWindowJob(gpa, agent);
                 return;
             }
             var none: [0]std.posix.pollfd = .{};
             _ = try std.posix.poll(&none, 10);
         }
+        // A silent endpoint keeps its child: the meter's poll collects it
+        // if it ever answers, and drops it at its own deadline.
     }
 
     fn connect(c: *Connection, agent: *Agent, saved: *Settings) !bool {
@@ -433,18 +514,27 @@ const WindowPoll = struct {
         const p: *WindowPoll = @ptrCast(@alignCast(ctx));
         return p.connection.pollWindow(p.gpa, p.agent);
     }
+
+    /// Signed out there isn't a conversation to measure, so the meter
+    /// stays off rather than sizing a placeholder.
+    fn context(ctx: *anyopaque) ?u64 {
+        const p: *WindowPoll = @ptrCast(@alignCast(ctx));
+        return if (p.connection.problem != null) null else p.agent.contextTokens();
+    }
 };
 
 pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, first: []const u8, saved: *Settings, usage_path: ?[]const u8, carried: ?reload.State) !void {
     var ed = try tui.Editor.init(gpa, w, prompt);
     // The overlay lives in the editor, so it opens from the same input
     // poll that runs during a turn. Work behind it never waits.
-    var settings: SettingsOverlay = .{ .gpa = gpa, .saved = saved, .signed_out = connection.problem != null };
+    var settings: SettingsOverlay = .{ .gpa = gpa, .saved = saved, .signed_out = connection.problem != null, .active_label = connection.label };
     defer settings.deinit();
     var footer = Footer.init(gpa, connection.auth.env);
     defer footer.deinit();
     var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .ed = &ed, .out = agent.out, .footer = &footer };
     ed.modal = router.modal();
+    var thinking_cycle: ThinkingCycle = .{ .connection = connection, .agent = agent, .ed = &ed, .footer = &footer };
+    ed.cycle = .{ .ctx = &thinking_cycle, .run = ThinkingCycle.run };
     var clipboard: image.Clipboard = .{ .gpa = gpa, .io = agent.io, .env = connection.auth.env, .dir = agent.images_dir };
     ed.images = clipboard.source();
     // Pictures for the transcript, in real pixels where the footer
@@ -470,24 +560,24 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         .branch = project.branch(),
         .border_style = .{ .fg = .{ .indexed = 141 } },
         .footer_left = connection.label,
-        .footer_right = "/help · double Ctrl-C exits",
-        .max_cols = max_cols,
         .shell_style = .{ .fg = .{ .indexed = 212 } },
         .queue_style = .{ .fg = .{ .indexed = 221 }, .bold = true },
-        .sent = agent.out.shadeOf(.user),
     };
     try footer.apply(&ed, connection, agent);
     interrupt.editor = &ed;
     agent.out.composer = &ed;
     ed.transcript = agent.out.transcript();
+    ed.splash = agent.out.splash();
     var window_poll: WindowPoll = .{ .gpa = gpa, .connection = connection, .agent = agent };
     agent.out.window = .{ .ctx = &window_poll, .get = WindowPoll.get };
+    agent.out.context = .{ .ctx = &window_poll, .get = WindowPoll.context };
     agent.out.setStats(saved.statsEnabled());
     interrupt.idle.store(true, .seq_cst);
     defer {
         agent.out.composer = null;
         agent.out.pictures = null;
         agent.out.window = null;
+        agent.out.context = null;
         connection.dropWindowJob(gpa, agent);
         ed.deinit();
         interrupt.editor = null;
@@ -508,6 +598,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         try w.splatByteAll('\n', rows);
     }
     try ed.clearScreen();
+    try agent.out.banner();
     for (agent.plugins.problems) |problem| try printer.commit(&.{ .{ .text = "  " }, .{ .text = "✗ ", .style = .{ .fg = .red } }, .{ .text = problem } }, .words);
     if (agent.plugins.problems.len > 0) try ed.blankLine();
     try w.flush();
@@ -518,7 +609,6 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     var unsent: ?[]const u8 = null;
     var goal: Goal = .{ .gpa = gpa };
     defer goal.deinit();
-    const idle_footer = ed.chrome.?.footer_right;
     if (carried) |state| {
         for (state.inputs) |line| try ed.remember(line);
         try ed.deferred.appendSlice(gpa, state.typed);
@@ -544,12 +634,29 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         if (!try turn(agent, &ed, &goal, first)) unsent = first;
     }
     while (true) {
+        // A pick made during the last turn lands here, and says so if it
+        // couldn't.
+        const unmoved: ?[]const u8 = switch (try connection.switchPicked(agent, saved)) {
+            .none => null,
+            .switched => switched: {
+                try footer.apply(&ed, connection, agent);
+                break :switched null;
+            },
+            .waits => if (connection.told) null else "  The model you picked uses another API; /new starts it.",
+            .failed => "  Couldn't switch to the model you picked; /model tries again.",
+        };
+        if (unmoved) |text| {
+            connection.told = true;
+            try printer.commit(&.{.{ .text = text, .style = dim }}, .words);
+            try ed.blankLine();
+            try w.flush();
+        }
         // The last turn or a `!` command may have switched branches.
         ed.chrome.?.branch = project.branch();
         // A Ctrl-C in a turn's tail may cancel nothing; it still counts.
         if (interrupt.requested()) {
+            if (!interrupt.byKey()) ed.noteCtrlC();
             interrupt.reset();
-            ed.noteCtrlC();
             if (goal.state == .active) goal.state = .paused;
             if (try ed.dropPending()) {
                 try ed.region().erase(w);
@@ -578,8 +685,11 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                 continue;
             }
         }
+        // The meter isn't tracked as the conversation grows, so this is
+        // where a turn, `!` output or a reload reaches it.
+        agent.out.refreshContext();
         ed.chrome.?.footer_right = switch (goal.state) {
-            .none, .active => idle_footer,
+            .none, .active => "",
             .paused => if (goal.kind == .goal) "Goal paused · /goal resume" else "Autoresearch paused · /autoresearch resume",
             .blocked => if (goal.kind == .goal) "Goal blocked · reply to continue" else "Autoresearch blocked · reply to continue",
         };
@@ -605,6 +715,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             }
         };
         const line = try ed.readLine() orelse return;
+        if (try connection.switchPicked(agent, saved) == .switched) try footer.apply(&ed, connection, agent);
         if (settings.roles_changed and try agent.setRoles(try saved.rolesPrompt())) settings.roles_changed = false;
         const text = std.mem.trim(u8, line, " \t\n");
         if (text.len == 0) continue;
@@ -620,13 +731,17 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     .{ .text = input.unknown },
                 }, .none);
                 try printer.commit(&.{.{ .text = "    Type /help to list commands.", .style = dim }}, .words);
-            } else if (input.known == .settings or input.known == .login) {
+            } else if (input.known == .settings or input.known == .login or input.known == .model) {
                 // The editor normally claims these at Enter, before they can
                 // reach scrollback. This keeps any other route an overlay.
+                settings.active_label = connection.label;
                 try settings.openText(text);
                 cleared = true;
             } else if (input.known == .mode) {
                 try switchMode(connection, agent, saved, &printer, text);
+                try footer.apply(&ed, connection, agent);
+            } else if (input.known == .thinking) {
+                try switchThinking(connection, agent, saved, &printer, text);
                 try footer.apply(&ed, connection, agent);
             } else if (input.known == .goal or input.known == .autoresearch) {
                 // One loop with two sets of instructions, so either name
@@ -672,15 +787,17 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (std.mem.findAny(u8, text, " \t") != null) {
                 try printer.commit(&.{ .{ .text = "  Usage: /" }, .{ .text = @tagName(input.known) } }, .none);
             } else switch (input.known) {
-                .settings, .login, .mode, .goal, .autoresearch => unreachable,
+                .settings, .login, .model, .mode, .thinking, .goal, .autoresearch => unreachable,
                 .new => {
                     agent.newConversation();
                     unsent = null;
                     goal.clear();
                     connection.carried = null;
+                    if (try connection.switchPicked(agent, saved) == .switched) try footer.apply(&ed, connection, agent);
                     agent.out.clearTodo();
                     agent.out.clearStats();
                     try ed.clearScreen();
+                    try agent.out.banner();
                     cleared = true;
                 },
                 .clear => {
@@ -695,11 +812,6 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         "  Task panel hidden.";
                     try printer.commit(&.{.{ .text = note, .style = dim }}, .none);
                 },
-                .model => {
-                    if (connection.problem != null and try connection.connect(agent, saved))
-                        try footer.apply(&ed, connection, agent);
-                    try printer.commit(&.{ .{ .text = "  " }, .{ .text = connection.label } }, .none);
-                },
                 .usage => {
                     // Captured, then wrapped as one canvas: the report
                     // shapes itself to the width, but its error lines and
@@ -709,7 +821,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     const size = try ed.syncedScreen();
                     var captured: Writer.Allocating = .init(gpa);
                     defer captured.deinit();
-                    const width = @min(max_cols, size.usable());
+                    const width = size.usable();
                     var context = try agent.contextUse(arena.allocator());
                     context.window = connection.contextWindow(gpa, agent);
                     try usage.writeContext(arena.allocator(), &captured.writer, context, width);
@@ -729,7 +841,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         spans[2 + i * 2] = .{ .text = std.fmt.bufPrint(&names[i], "{s}  {s:<10} ", .{ if (i > 0) "\n" else "", item.text }) catch unreachable, .style = command_style };
                         spans[3 + i * 2] = .{ .text = item.description };
                     }
-                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Ctrl-C pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /todo toggles the task panel, even while mcode works.\n  /login and /settings open over the composer, even while mcode works; Esc steps back.\n  . continues; !command runs in Bash and shares its output with the model.\n  While mcode works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Double Ctrl-C exits.\n  You can also use ./, as in ./new", .style = dim };
+                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /todo toggles the task panel, even while mcode works.\n  /model, /login and /settings open over the composer, even while mcode works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While mcode works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  You can also use ./, as in ./new", .style = dim };
                     try printer.commit(&spans, .words);
                     if (agent.plugins.commands.len > 0) {
                         try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
@@ -803,6 +915,7 @@ fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connec
         .history = agent.history(),
         .next_id = agent.next_id,
     };
+    if (state.pinned) |*pinned| pinned.thinking = agent.thinkingLevel();
     state.inputs = ed.history.items;
     state.unsent = unsent;
     state.typed = try std.mem.concat(arena, u8, &.{ ed.term.bytes[ed.term.head..ed.term.tail], ed.deferred.items[ed.deferred_at..] });
@@ -821,8 +934,84 @@ fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connec
 }
 
 pub fn label(arena: Allocator, config: *const @import("../provider/auth.zig").Config) ![]const u8 {
-    if (config.mode == .none) return std.fmt.allocPrint(arena, "{s}/{s}", .{ config.id, config.model });
-    return std.fmt.allocPrint(arena, "{s}/{s} · {t}", .{ config.id, config.model, config.mode });
+    return labelLevel(arena, config, config.thinking);
+}
+
+fn labelLevel(arena: Allocator, config: *const @import("../provider/auth.zig").Config, level: thinking.Level) ![]const u8 {
+    return suffix(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ config.id, config.model }), config, level);
+}
+
+/// The level always shows where there is one to choose, auto included:
+/// a key that cycles something invisible isn't much use, and auto means
+/// different things on different providers.
+fn suffix(arena: Allocator, name: []const u8, config: *const @import("../provider/auth.zig").Config, level: thinking.Level) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, name);
+    if (config.thinkingLevels().len > 0) try out.print(arena, " · {t}", .{level});
+    if (config.mode != .none) try out.print(arena, " · {t}", .{config.mode});
+    return out.items;
+}
+
+/// Shift-Tab in the composer. The draft doesn't move, the footer says
+/// where the level landed, and a turn already running keeps the level
+/// it started with.
+const ThinkingCycle = struct {
+    connection: *Connection,
+    agent: *Agent,
+    ed: *tui.Editor,
+    footer: *Footer,
+    notice_buf: [192]u8 = undefined,
+
+    fn run(ctx: *anyopaque, back: bool) ?[]const u8 {
+        const self: *ThinkingCycle = @ptrCast(@alignCast(ctx));
+        const c = self.connection;
+        if (c.problem != null) return "Sign in first; thinking belongs to a model";
+        const levels = self.agent.config.thinkingLevels();
+        if (levels.len == 0)
+            return std.fmt.bufPrint(&self.notice_buf, "{s} documents no thinking control for {s}", .{ self.agent.config.id, self.agent.config.chosenModel() }) catch "No thinking control here";
+        const level = thinking.cycle(levels, self.agent.thinkingLevel(), back);
+        const next = c.auth.withThinking(self.agent.config, level) catch return c.auth.message;
+        const now = self.agent.setThinking(next) catch return "Couldn't switch thinking";
+        c.choice.thinking = level;
+        c.label = labelLevel(c.auth.arena, &self.agent.config, level) catch c.label;
+        self.footer.apply(self.ed, c, self.agent) catch {};
+        return std.fmt.bufPrint(&self.notice_buf, "Thinking: {t}{s} · Shift-Tab cycles, /model saves it", .{
+            level,
+            if (now) "" else " from the next turn",
+        }) catch "Thinking changed";
+    }
+};
+
+/// `/thinking` reports, `/thinking LEVEL` switches this session, and
+/// Shift-Tab does the same thing without leaving the draft.
+fn switchThinking(c: *Connection, agent: *Agent, saved: *Settings, printer: *Printer, text: []const u8) !void {
+    if (c.problem != null and !try c.connect(agent, saved)) return c.explain(printer);
+    const arena = c.auth.arena;
+    const config = &agent.config;
+    var words = std.mem.tokenizeAny(u8, text, " \t");
+    _ = words.next();
+    const levels = config.thinkingLevels();
+    const offers = try thinking.list(arena, levels);
+    const word = words.next() orelse {
+        const note = if (levels.len == 0)
+            try std.fmt.allocPrint(arena, "  {s} documents no thinking control for {s}.", .{ config.id, config.chosenModel() })
+        else
+            try std.fmt.allocPrint(arena, "  Thinking: {t}. {s}/{s} offers: {s}. Shift-Tab cycles it in the composer; /model saves a level.", .{ agent.thinkingLevel(), config.id, config.chosenModel(), offers });
+        return printer.commit(&.{.{ .text = note }}, .words);
+    };
+    const wanted = thinking.Level.parse(word);
+    if (wanted == null or words.next() != null) {
+        const note = try std.fmt.allocPrint(arena, "  Usage: /thinking [level] · offered here: {s}", .{offers});
+        return printer.commit(&.{.{ .text = note }}, .words);
+    }
+    const next = c.auth.withThinking(config.*, wanted.?) catch |err| switch (err) {
+        error.Auth => return printer.commit(&.{ .{ .text = "  " }, .{ .text = "✗ ", .style = .{ .fg = .red } }, .{ .text = c.auth.message } }, .words),
+        else => |e| return e,
+    };
+    _ = try agent.setThinking(next);
+    c.choice.thinking = next.thinking;
+    c.label = try labelLevel(arena, &agent.config, next.thinking);
+    try printer.commit(&.{ .{ .text = "  " }, .{ .text = c.label } }, .none);
 }
 
 /// `/mode` reports, `/mode NAME` switches this session from the next
@@ -870,7 +1059,9 @@ fn runShell(gpa: Allocator, agent: *Agent, ed: *tui.Editor, cmd: []const u8) !vo
     defer interrupt.idle.store(true, .seq_cst);
     try ed.beginOutput();
     const footer = ed.chrome.?.footer_right;
-    ed.chrome.?.footer_right = "Ctrl-C cancels";
+    ed.chrome.?.footer_right = "Esc cancels";
+    ed.interrupt = interrupt.cancel;
+    defer ed.interrupt = null;
     defer ed.chrome.?.footer_right = footer;
     try agent.out.beginCommand(cmd);
     const result = try tools.asResult(arena, tools.shell(arena, agent.io, "", cmd, std.math.maxInt(u31), true, .{ .output = agent.out, .compact = true }));
@@ -915,6 +1106,8 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, text: []const u8, type
     try ed.beginOutput();
     ed.accept = steerable;
     defer ed.accept = null;
+    ed.interrupt = interrupt.cancel;
+    defer ed.interrupt = null;
     try agent.out.beginTurn();
     if (origin == .mail) for (origin.mail) |m| try agent.out.mail(m.sender(), m.text, false);
     if (origin == .goal and goal.turns > 1) {

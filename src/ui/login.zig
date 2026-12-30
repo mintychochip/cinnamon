@@ -5,6 +5,7 @@ const Io = std.Io;
 const auth = @import("../provider/auth.zig");
 const Auth = auth.Auth;
 const muse = @import("../provider/muse.zig");
+const thinking = @import("../provider/thinking.zig");
 const Settings = @import("../config/settings.zig").Settings;
 
 pub const Ui = struct {
@@ -60,6 +61,9 @@ pub const Options = struct {
     api_key_stdin: bool = false,
     api_key_env: ?[]const u8 = null,
     manual: bool = false,
+    /// Internal: each model followed by the thinking levels its
+    /// catalog publishes, for the picker.
+    levels: bool = false,
 };
 
 pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Settings) !u8 {
@@ -245,7 +249,7 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
         };
         // A model isn't needed to list models, so supply a placeholder.
         break :cfg try a.resolveDefinition(def, options.model orelse def.default_model orelse "placeholder", options.base_url);
-    } else try a.resolve(saved.choose(.{ .model = options.model orelse "placeholder", .base_url = options.base_url, .mode = .none }));
+    } else try a.resolve(saved.choose(.{ .model = options.model orelse "placeholder", .base_url = options.base_url, .mode = .none, .thinking = .auto }));
     if (std.mem.eql(u8, cfg.id, muse.id)) return museModels(a, ui);
     const value = try a.fetchJson(cfg.models_url, .{ .headers = cfg.headers, .user_agent = cfg.user_agent });
     var count: usize = 0;
@@ -255,7 +259,10 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
             if (list != .array) continue;
             for (list.array.items) |item| {
                 const id = auth.getString(item, "id") orelse auth.getString(item, "slug") orelse auth.getString(item, "name") orelse continue;
-                try ui.out.print("{s}\n", .{id});
+                if (options.levels) {
+                    const published = try thinking.metadata(ui.arena, cfg.id, item);
+                    try ui.out.print("{s}\t{s}\n", .{ id, if (published) |levels| try thinking.encode(ui.arena, levels) else "" });
+                } else try ui.out.print("{s}\n", .{id});
                 count += 1;
             }
         }

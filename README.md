@@ -15,22 +15,31 @@ Without arguments on a terminal it opens an interactive session. With
     git diff | mcode -p "review this"        # piped stdin joins the prompt
     mcode "start with this prompt"           # interactive, prompt runs first
 
-At the interactive prompt, type `/help` to list commands. Both `/new` and
+A fresh session opens with the wordmark centred above the composer, and a
+pastel rainbow drifts diagonally through the letters while the session is
+still empty. Submitting anything settles the banner into scrollback on its
+first frame, so the animation costs nothing once work starts; `NO_COLOR`
+keeps it still from the beginning. Narrow terminals get a smaller cut of the
+same lettering, then one line, and a resize or a theme preview centres it
+again rather than keeping the old width's padding. At the
+interactive prompt, type `/help` to list commands. Both `/new` and
 `./new` start a fresh conversation with the same model and project
 instructions, clearing the screen and any active task list. `/todo` hides or
 shows the live task panel, even while a turn is running. Prompts are still
 available with Up, but the model no longer sees the previous turns.
 
-Transcript blocks carry a quiet shade, and replies have none. Finished tools,
-subagents and `!` output share one neutral that barely lifts off the
-background, since their icons already say how they went. Running work sits a
-little higher because it's live, and colour is left for your prompts,
-failures, notices and questions. Without `COLORTERM=truecolor` an unthemed
-chat shares greys across most kinds, a themed one takes the nearest 256-colour
-entry, and `NO_COLOR` turns the shading off either way.
+The transcript paints no backgrounds of its own, so everything sits on
+your terminal's. Your prompts keep a rail in the composer's frame colour
+down their left edge, which is what makes a turn findable once it has
+scrolled away, and everything else leans on its marker: a spinner while
+work runs, a check or a red rail when it ends, an `[mailbox]` tag for mail,
+and syntax colours in code and commands. The theme picker's preview is
+the one exception, since a scheme should be judged on the terminal it
+asks for. Without `COLORTERM=truecolor` colours take the nearest
+256-colour entry.
 
 The transcript keeps the conversation in front. Replies render as Markdown
-in a gutter at a readable measure, wrapped by words as they stream, while
+in a gutter across the terminal's width, wrapped by words as they stream, while
 reasoning appears only as `thinking…` in the composer footer. A `mermaid` or
 `mmd` fence becomes a terminal flowchart when it closes, and `execute` can
 carry the same source in its optional `mmd` detail when the branches belong
@@ -42,13 +51,26 @@ and comments for the common languages, from Go, Odin, Zig, Rust and C to
 Python, TypeScript, SQL and HTML; `src/tui/languages.zig` has the whole list, and
 a new language is one entry there. A tool call runs
 as one live line and settles in place with its outcome; successful output
-doesn't enter scrollback, and failures keep their diagnostic tail. While a
+doesn't enter scrollback, and failures keep their diagnostic tail. A shell
+row says what the work was rather than repeating the shell that did it.
+Muse Code already sends the model's short label with each Bash result, so
+that row settles as `Inspect footer metrics`, while mcode's own scripts
+and any call without a usable label become actions such as `read
+src/tui.zig:2002–2145 · search "metrics" in src · zig build test`. Section
+markers, output caps and chatter redirections don't reach the row, an
+inline program gives the file it names and its size instead of its body,
+and a long batch counts what it left out while keeping the check it ended
+with. Changes aren't paraphrased, because the flags are the news: `sed
+-i`, `rm -rf` and `git reset --hard` stay exact, a redirection names its
+file, and a failed labelled call names its actions too, since a label
+alone can't be debugged. Muse only reports the label with the result, so
+a Bash row stays generic while it's still running. While a
 script runs, each `m.read` shows its file and line range, and each `m.edit`
 and `m.write` shows the lines it changed, up to 24 added and 16 removed.
 Subagents show their edits and writes but not their reads. This is only for
-you: the model gets the same results as before, and headless output doesn't
-change.
-`--json` still carries every full event.
+you: the model gets the same results as before, headless tool lines use the
+same readable display, and `--json` still carries every full event, exact
+command included in the arguments.
 
 The prompt is a small inline editor. Alt- or Shift-Enter adds a line, the
 arrows move within a multiline draft before they reach history, and going
@@ -62,7 +84,7 @@ queue it instead: the arrow leaves the text, the frame changes color and says
 so, and Backspace at the start of the draft turns it off again, leaving the `-` for
 the next Backspace. Waiting tasks
 are listed above the frame, and each queued task starts its own turn, in order, once the
-current run finishes. Ctrl-C or a failed run drops the queue, and Up recalls
+current run finishes. Esc, Ctrl-C or a failed run drops the queue, and Up recalls
 what it held. The composer stays fixed at the bottom
 of the terminal, idle and during turns alike, and its footer carries the
 spinner: the current phase or command, elapsed time, and the provider's
@@ -70,16 +92,19 @@ token rate when reported. Tools and subagents keep their own live rows above
 it, and the gap that holds the composer down never reaches scrollback. The top
 edge of the frame names the project directory and its git branch. An unsent draft
 stays in place when the run ends. Local commands wait until the run finishes,
-except `/login` and `/settings`, which open over the composer right away.
+except `/model`, `/login` and `/settings`, which open over the composer right
+away.
 
-While the session is idle, that footer names the connection. Ghostty and
+While the session is idle, that footer names the connection on the left and
+its bottom edge shows how full the context is. Ghostty and
 kitty can draw real images, so there the provider's logo, in its own
 colours, stands in for its name and the model reads as a name rather than an ID: `claude-opus-5-6`
 becomes `Claude Opus 5.6`, and `accounts/fireworks/models/glm-5p3-flash`
 becomes `GLM-5.3 Flash`. An ID that doesn't have a plain shape — a snapshot
 date, a routing variant, an internal codename — stays exactly as the
 provider spelled it. Other terminals, tmux included, and custom endpoints
-keep the exact `provider/model`, which is also what `/model` always prints.
+keep the exact `provider/model`, which `/model` also always shows in its
+picker.
 
 Ctrl-V pastes an image from the clipboard, using `wl-paste` on Wayland or
 `xclip` on X11. It shows as a small picture icon in your text, and
@@ -93,7 +118,7 @@ paste shortcut still pastes text.
 - `/clear` clears the screen without resetting the conversation (Ctrl-L).
 - `/goal TEXT` works toward a goal across as many turns as it takes. When
   the model stops without saying the goal is done or blocked, mcode starts
-  the next turn. Steer it as usual by typing. Ctrl-C pauses it right away;
+  the next turn. Steer it as usual by typing. Esc or Ctrl-C pauses it right away;
   `/goal pause` waits for the current turn. `/goal resume` or `.` continues,
   `/goal` shows the goal, and `/goal clear` drops it. If the model is blocked
   on you, your next prompt continues the goal. It also pauses after a
@@ -106,31 +131,38 @@ paste shortcut still pastes text.
   time, keeping only changes that beat the noise and pass the checks. It's told
   to work on an `autoresearch/` branch in its own git worktree, and to log
   every result, failures included, in `autoresearch.md` there. It runs on the
-  `/goal` loop, so steering, `pause`, `resume`, `clear`, Ctrl-C and the
+  `/goal` loop, so steering, `pause`, `resume`, `clear`, Esc and the
   50-turn pause work the same, and only one of the two can be active. Without a target
   or limit in TEXT it keeps experimenting until it pauses. These rules are
   instructions to the model, not a sandbox, and every turn uses tokens.
-- `/model` shows the active provider and model.
+- `/model` opens the model picker itself, for the model mcode starts on.
+  Every signed-in provider sits under its own heading, typing filters, and
+  Tab reaches the model roles. The highlighted model's thinking levels sit
+  under the list, and Shift-Tab cycles them. `/model roles` starts at that list, and
+  `/model review` starts at that role's picker.
 - `/usage` shows what fills the current context, then recorded token use,
   including responses from the current session.
 - `/login` picks a provider to sign in to, and `/login claude` goes straight
-  to that provider's sign-in. Both use the `/settings` panel. If a saved
+  to that provider's sign-in. Both use the same panel as `/settings`. If a saved
   sign-in has expired or been revoked, mcode still opens and says so; sign
   in with `/login` and the session connects right away. The highlighted
   provider's logo shows beside the list and its sign-in when the panel is
   wide enough.
 - `/settings` opens a panel over the composer, even while mcode is
-  working. It contains provider logins, model roles picked from live
-  catalogs, themes, and the token stats switch. The first role is
-  `default`, the model mcode starts on. The conversation you're in keeps
-  its current model; changes apply the next time mcode starts.
+  working. It contains provider logins, the decision model, themes, and
+  the token stats switch, and typing searches those settings. Models and
+  roles live in `/model` instead. Choosing the default model there moves
+  this session to it, mid-turn from the next prompt, and keeps the
+  conversation. A model on a different API (say Anthropic to OpenAI), or a
+  move to or from Muse Code, can't read it, so that one starts with `/new`.
 - `/reload` restarts into the mcode binary now on disk, in the same terminal
   and with the conversation, its model, and your prompt history intact. When
   working on mcode itself, run `!zig build --release=small`, then `/reload`.
   The system prompt, tools and `AGENTS.md` are read fresh, so the next
   request misses the provider's prompt cache once. If the new build doesn't
   start, the running session stays as it was. The task panel isn't carried.
-- `/exit` or `/quit` closes mcode. Double Ctrl-C also exits.
+- `/exit` or `/quit` closes mcode. Esc or Ctrl-C stops the current turn;
+  double Ctrl-C also exits.
 
 Two shortcuts work without a slash:
 
@@ -138,7 +170,7 @@ Two shortcuts work without a slash:
   before any reply, it sends that prompt again.
 - `!command` runs in Bash without a model turn. Its output appears in the
   transcript and joins the conversation, so your next prompt can refer to
-  it. There's no timeout; Ctrl-C cancels it. Each command starts in mcode's
+  it. There's no timeout; Esc or Ctrl-C cancels it. Each command starts in mcode's
   directory with no stdin, so `cd` doesn't persist and full-screen programs
   won't work.
 
@@ -170,7 +202,7 @@ makes that provider the default, settings included.
   `nebius`, `novita`, `ollama-cloud`, `ovhcloud`, `sambanova`, `scaleway`,
   `siliconflow`, `venice`, `vercel`, `muse`, `stepfun`, `stepfun-plan`. Enter a key at the hidden prompt or
   set the variable shown by `mcode providers`.
-- **Local:** `ollama`, `lmstudio`, `llamacpp`. `/settings` lists the
+- **Local:** `ollama`, `lmstudio`, `llamacpp`. `/model` lists the
   models the server actually has. For a server that requires a bearer
   token, use `mcode login <provider> --api-key-env VAR` or `--api-key -`.
 
@@ -230,13 +262,62 @@ dearer one. Subagents and `/reload` keep the mode; switching provider clears
 a saved one. A mode that changes the model ID starts a new prompt cache.
 Batch APIs aren't modes here, since an agent needs each reply to continue.
 
+### Thinking
+
+Shift-Tab in the composer cycles how hard the model thinks, without
+touching your draft, and the footer always shows where it landed:
+`claude/claude-sonnet-4-6 · high`. Alt-T does the same and Alt-Shift-T goes
+back, which matters while a completion menu is up, because then Shift-Tab
+still moves the choice. `/thinking` says what this model offers, and
+`/thinking xhigh` sets it by name.
+
+    mcode thinking                    # what each provider's default model takes
+    mcode --thinking xhigh -p "..."   # one run; MCODE_THINKING does the same
+    mcode settings set thinking high  # saved for the current model
+    m.agent --thinking low '...'      # one subagent, whatever its role says
+
+The levels follow the provider *and* the model, gaps and all. Claude 4.6
+has `max` and no `xhigh`, GLM-5.3 and Kimi K3 can't turn thinking off,
+Mercury starts at `instant`, Novita only switches it on or off, and
+OVHcloud and LM Studio document no control at all. Where a catalog
+publishes a model's levels — Anthropic, ChatGPT, Copilot, DeepSeek,
+Mistral, OpenRouter, Hugging Face, Vercel and Venice do — the published
+set wins over mcode's table, in `/model` and in the session, so a model
+that gains a level overnight offers it that morning. A level a model
+doesn't have is an error before any request, and it lists the ones it does.
+
+`auto`, the default, sends nothing, and that isn't always a middle
+setting: Claude 4.6 and Mistral Small don't think at all without a field,
+while GLM, Kimi and MiniMax default to their top level. Underneath, mcode
+sends each provider its own form — adaptive thinking plus effort on
+Anthropic, `reasoning.effort` on Responses, a toggle on Novita, a token
+budget on SiliconFlow, Muse Code's own `--reasoning-effort` — and it
+carries the reasoning back where the provider wants it. That last part is
+what keeps a tool loop thinking instead of starting over at every call:
+Claude's signed blocks, Responses' encrypted items, DeepSeek's
+`reasoning_content` (which it demands), Mistral's thinking chunks and
+Gemini's thought signatures all return in their own shape, and they leave
+the conversation when you switch provider, since only whoever produced
+them can read them.
+
+In `/model`, the highlighted model's levels sit under the list, Shift-Tab
+cycles them, and Enter saves the level beside the model. Each role has a
+Thinking row too, so `review` can think at `max` while `scout` stays low.
+A level chosen mid-turn waits for the next turn, because a tool loop's
+history is signed against the thinking that produced it. Subagents keep
+their parent's level unless a role or `--thinking` gives them their own,
+auto roles get theirs per run, and `/reload` carries it. Usage rows split
+by level, so `mcode usage` shows what `xhigh` actually costs you. ChatGPT's
+`ultra` isn't offered, since it's a delegation mode in OpenAI's own client
+rather than a depth; Muse Code's is real, so it's there.
+
 ### Rate limits
 
 A request refused with HTTP 408, 429, 498, 503 or 529 is sent again, up to five times.
 mcode waits as long as `Retry-After` asks, or backs off from one second,
 doubling each time; a little jitter keeps parallel subagents from returning
 together. The composer footer counts down, headless runs say so on stderr, and
-Ctrl-C cancels the wait. It gives up at once when the total wait would pass two
+Esc or Ctrl-C cancels the wait. It gives up at once when the total wait would pass two
 minutes or OpenAI reports an exhausted quota. A reply that has started
 streaming is never resent. A subagent's waits still count against its script's
 timeout. `MCODE_RETRIES` changes the limit, and `0` turns retries off.
@@ -262,17 +343,28 @@ sends the request again. `--max-tokens N` turns all of this off and sends
 
 ## Settings
 
-At the chat prompt, `/settings` has five rows: provider login, model
-roles, decision model, theme, and token stats. There's no Model row,
-because the model mcode starts on is already a role: `default`, first in
-Model roles, with its inference mode beside it. The Model roles row still
-shows default's model, and its picker lists every signed-in provider and
-any custom endpoint together, so switching providers is picking a model
-rather than going back through login. Enter on a provider signs in when
-needed — account sign-in, a hidden API key, or a local server — then
-fetches that provider's catalog as a shortcut to default. Arrows choose
-from a catalog and typing filters it; you never have to know or enter a
-model ID. `L` signs in to a provider again, and Esc steps back without
+At the chat prompt, `/model` opens straight on the picker for `default`,
+the model mcode starts on, and `/settings` covers everything else. The
+picker lists every signed-in provider and any custom endpoint together,
+each under its own heading in All, so switching providers is picking a
+model rather than going back through login. `←→` moves between All and one
+provider whenever there's more than one, typing filters by words in any
+order, and Tab switches to the model roles and back without losing the
+catalog or the filter. The subtitle keeps the exact saved
+`provider/model`, plus this session's exact model when a flag or an env
+var put it somewhere else. You never have to know or enter a model ID.
+The list opens at once and fills in as each provider answers; you can
+filter and choose while the rest are loading.
+
+`/settings` has four rows: provider login, decision model, theme, and
+token stats. Typing searches those settings by name, by the words kept for
+them, and by what they currently say, so `decider`, `api key`, `token` and
+a theme's own name all land on the right row. Arrows and Tab move through
+the matches, Enter opens one, Esc clears a query before a second Esc
+closes, and the panel keeps its height while the list shrinks. Enter on a
+provider signs in when needed — account sign-in, a hidden API key, or a
+local server — then fetches that provider's catalog as a shortcut to
+default. `L` signs in to a provider again, and Esc steps back without
 changing the model. Login and catalog requests don't block a running
 turn, whose output keeps landing above the panel.
 
@@ -288,8 +380,8 @@ the terminal. Terminal is the default and leaves the colours to your terminal,
 as before.
 
 A theme is a palette rather than a coat of paint, so the composer, syntax,
-links, diffs, usage charts, and the shaded transcript blocks all move
-together, while replies keep your terminal's own foreground and background.
+links, diffs, usage charts, and the rail beside your prompts all move
+together, while the transcript keeps your terminal's own background.
 That's why the two light schemes want a light terminal, and why provider
 logos and diagrams keep their own colours. `mcode settings set theme dracula`
 does the same from the shell, `terminal` hands the colours back, and headless
@@ -298,7 +390,19 @@ text and JSON don't change by a byte.
 Token stats sit in the footer under the composer: `↑` input tokens, `↓`
 output tokens and tok/s for the latest response, as the provider reports
 them. The rate covers the whole request, including the wait for the first
-token. Enter on the row turns them on or off right away, and
+token. The composer's bottom edge fills up as the context does, heavy
+dashes in the frame's colour with the thin ones showing what's left, and
+no label on it. That size comes from the last reported input count,
+scaled by how the conversation has grown since — the same total `/usage`
+splits by source, without parsing the request back to get it. The model's
+limit is looked up in the background after the first reply, once per
+connection, so a session that never sends a prompt never asks for it and
+the fill may appear a prompt after a very short first turn. If the
+provider lists no limit, the edge stays bare rather than guessing. Task
+progress shares that edge in cyan, and the end of the context fill stays
+as a tick in the frame's colour, so a list two thirds done doesn't hide a
+context a third full. Enter on the row turns the stats on or off right
+away, fill included, and
 `mcode settings set stats off` does the same from the shell. They're on
 by default and exist only in the interactive session.
 
@@ -318,7 +422,7 @@ each one came from:
     mcode settings set trace off
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
-`anthropic`, or `responses`, for a custom endpoint), `mode`, `trace` (`on`
+`anthropic`, or `responses`, for a custom endpoint), `mode`, `thinking`, `trace` (`on`
 or `off`), `stats` (`on` or `off`), and `theme`. A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
@@ -328,7 +432,7 @@ endpoint still never receives a catalog credential; its key, when it
 needs one, comes from `MCODE_API_KEY`.
 
 Flags win over settings, and so do `MCODE_PROVIDER`, `MCODE_MODEL`,
-`MCODE_BASE_URL`, and `MCODE_TRACE`, each for a single run. Choosing a
+`MCODE_BASE_URL`, `MCODE_MODE`, `MCODE_THINKING` and `MCODE_TRACE`, each for a single run. Choosing a
 provider or endpoint for one run inherits nothing saved, model
 included, which is also why subagents keep their parent's exact
 provider and model unless a role says otherwise.
@@ -352,16 +456,16 @@ finding things in the code. Saving a role under the same name replaces one,
     mcode settings role unset fast
 
 Default isn't stored beside those roles, and `role set default` says so.
-The `provider` or `base-url`, `model` and `mode` keys above are default,
+The `provider` or `base-url`, `model`, `mode` and `thinking` keys above are default,
 because startup has to move them as one choice; a second copy could send
 a model to an endpoint it doesn't belong to. Naming it in
 `m.agent --role default` works and changes nothing, since a subagent
 without a role already keeps its parent's exact selection.
 
-In a session, `/settings roles` (or the Model roles row) does the same.
-Default opens first and edits only its model and mode, since delegation
-text and removal don't apply to it. Add another role by giving it a name
-and saying what it's for, then change its model, instructions or mode, or
+In a session, Tab in `/model` does the same, as do `/model roles` and the
+old `/settings roles` address. Default comes first and edits only its
+model, thinking and mode, since delegation text and removal don't apply to it. Add another role by giving it a name
+and saying what it's for, then change its model, instructions, thinking or mode, or
 remove it. Every role gets the same model picker, which lists every
 signed-in provider's catalog together: `←→` switches provider, typing
 filters by words in any order, and the names of roles already using a
@@ -402,16 +506,16 @@ and the start of the role prompt.
 
 The system prompt lists your roles with their descriptions, and the model
 picks one with `m.agent --role review`. Without `--role` a subagent keeps
-its parent's provider, model and mode. A role without `--provider` runs on
+its parent's provider, model, mode and thinking. A role without `--provider` runs on
 its parent's endpoint, so its model has to exist there; one with a provider
-uses that provider's own sign-in. A role uses its own `--mode` or none, never
+uses that provider's own sign-in. A role uses its own `--mode` and `--thinking` or neither, never
 its parent's. Subagents started by a role's subagent stay on that role's
 model unless they name another. An unknown role fails before any request.
 To try a model once without saving a role, ask for it: the model runs
 `m.agent --provider chatgpt --model NAME`, and several in one `m.parallel`
 compare providers on the same task. `--model` alone stays on the current
 provider, or the role's when combined with `--role`, which keeps the role's
-instructions.
+instructions. `m.agent --thinking LEVEL` sets one subagent's level over any of that, which is also how an auto role gets one, since a saved level needs a model of its own.
 New roles reach the prompt the next time mcode starts. With every other
 role turned off, the prompt doesn't mention them.
 
@@ -537,10 +641,14 @@ composer during multi-step work (up to 12 short items). Pass one task per
 line on stdin to set or replace the list, a 1-based number to mark earlier
 items done and make that item current, or `done` when finished. Completed
 lists settle to a single summary line at turn end; unfinished lists print in
-full and persist until finished or cleared with `/new`. If the list sits still
-for two rounds of tool calls, the model gets a one-line reminder with its next
-result, and again less often after that. When a `/goal` finishes, whatever is
-still open is ticked off. Subagents' `m.todo`
+full and persist until finished or cleared with `/new`. The composer's
+bottom edge doubles as the progress line, filling in heavy dashes from
+`0/3 · 0%` to a green `3/3 · 100%`, so it costs no row and stays put when
+`/todo` hides the panel or an unfinished list outlives its turn. A request
+with no list gets no line, because its percentage would be invented. If the
+list sits still for two rounds of tool calls, the model gets a one-line
+reminder with its next result, and again less often after that. When a
+`/goal` finishes, whatever is still open is ticked off. Subagents' `m.todo`
 calls are ignored so they cannot overwrite the parent list.
 
     m.todo <<'LIST'
@@ -551,6 +659,51 @@ calls are ignored so they cannot overwrite the parent list.
     m.todo 2
     zig build test
     m.todo done
+
+Planning isn't a mode you enter, so there's no `/plan`. The model puts
+`m.plan` at the top of a script when it judges the work complex, risky or
+ambiguous enough to need an approach first, and mcode suggests one in the
+cases it can see locally: a prompt that looks multi-part or risky, or says
+outright that you want a plan before execution, plus two failing scripts in
+a turn that had no plan. The suggestion rides the prompt or a tool result
+the model already has to read, and the call stays the model's, since a word
+list can't know the change is really one file. Questions, reviews, routine
+fixes and asking for a plan alone don't get one.
+
+If the model needs facts, its first script is read-only exploration. The
+plan then tops the first script that changes anything, and mcode reads it
+out of that script before the script runs: a sound plan appears in the
+transcript and its steps become the task list, while one missing an
+approach, real steps or a way to check the result runs nothing that
+followed it. The work itself carries on in that same script, tracked with
+`m.todo N` against the plan's steps. A separate planning turn would add a
+round trip without adding any evidence for the model to choose from, since
+exploration already happened; the trade is that you don't get an approval
+stop, so a plan that turns up a choice only you can make uses `m.ask` after
+it instead. When evidence changes the approach, a revised `m.plan` tops a
+later script rather than the work drifting away from the old one, and two
+failures since the plan earn a reminder to do exactly that.
+
+    m.plan <<'PLAN'
+    goal: refresh tokens without logging anyone out
+    approach: rotate on the provider path that owns credentials
+    1. Rotate in the provider — src/provider/auth.zig checks expiry
+    2. Keep old sessions working — read the previous shape
+    verify: zig build test and the e2e refresh case
+    risks: a racing refresh could spend the token twice
+    PLAN
+    m.edit src/provider/auth.zig 'old' 'new'
+    m.todo 2
+
+A plan holds a goal, an approach, two to twelve steps as a short title and
+what changes where, how the result gets checked, and risks when something
+could go wrong. The plan outlives its turn, so a goal's next turn or your
+"keep going" continues it, and `/new` drops it with the conversation.
+Subagents can plan their own task without showing it to you or touching
+your task list, headless runs print the plan on stderr so stdout stays the
+answer, and `--json` carries a structured `plan` event before the tool call
+it gates. None of this is a sandbox: nothing forces the model to plan, and
+the gate covers the plan it's offered rather than what Bash can do.
 
 `m.ask` pauses an interactive script for one decision only you can make, and
 the same script carries on with your answer, so a question doesn't cost a
@@ -580,9 +733,9 @@ draft. After 10 such turns in a row, new messages wait, and then they ride
 your next prompt's first request rather than starting a turn of their own, so
 two agents can't keep each other going. The model is told that a message
 isn't from you and can't approve anything, but nothing enforces that. The
-transcript shows one row a message, `✉ from lexer-split: Token.kind is now
-Token.tag …`, so agents are asked to lead with the point; the model still
-gets the whole text.
+transcript shows one row a message, `[mailbox] LEXER_SPLIT > Token.kind is
+now Token.tag …`, so agents are asked to lead with the point; the model
+still gets the whole text.
 
 Each agent listens on a private Unix socket in `$XDG_RUNTIME_DIR/mcode/agents`,
 or in mcode's state directory without one; there's no background service. Unread messages are
@@ -715,7 +868,7 @@ keeps only its last 50KB however long the command
 runs, and a scratch arena holding one reply and its tool results is reset
 each round trip.
 
-Ctrl-C during a turn shuts down the live socket and kills the running
+Esc or Ctrl-C during a turn shuts down the live socket and kills the running
 command's process group from the signal handler, because the standard
 library retries reads that a signal interrupted. The history is then
 left in a state the next prompt can follow: partial replies are marked

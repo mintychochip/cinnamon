@@ -1,16 +1,16 @@
-//! The predefined themes, and the transcript shading they colour.
+//! The predefined themes.
 //!
 //! A theme is a palette, not a coat of paint over the terminal. The
 //! canvas resolves mcode's named and indexed colours through it at
 //! write time, so the composer, syntax, links, usage charts and this
 //! picker all move together, and a transcript kept for resize comes
-//! back in the new scheme. Replies keep the terminal's own foreground
-//! and background, because mcode lives in scrollback rather than on a
-//! screen of its own; a light theme therefore wants a light terminal,
-//! and the picker says which is which. Block backgrounds are the one
-//! surface mcode does own, so each theme derives them from its base:
-//! routine work barely lifts off it, and only prompts and trouble
-//! keep a hue.
+//! back in the new scheme. The transcript keeps the terminal's own
+//! foreground and background, because mcode lives in scrollback rather
+//! than on a screen of its own; a light theme therefore wants a light
+//! terminal, and the picker says which is which. The transcript paints
+//! no backgrounds of its own: icons, rails and syntax already say what
+//! each row is, and shading them too turned the whole session into
+//! slabs, worse when the terminal's background wasn't the theme's base.
 //!
 //! No theme is the default, and it isn't a scheme with the colours
 //! filled in: the terminal keeps deciding, exactly as it did before
@@ -19,10 +19,10 @@
 const std = @import("std");
 const tui = @import("tui");
 
-/// How transcript blocks get their backgrounds. `NO_COLOR` turns the
-/// shading off; a terminal that doesn't claim truecolor gets the
-/// nearest entry in the 256-colour cube instead of a colour it may
-/// only approximate or drop.
+/// How much colour the terminal claimed. A terminal that doesn't
+/// claim truecolor gets the nearest entry in the 256-colour cube
+/// instead of a colour it may only approximate or drop, and
+/// `NO_COLOR` stills the banner and drops the preview's page.
 pub const Shading = enum {
     none,
     indexed,
@@ -35,68 +35,6 @@ pub const Shading = enum {
     }
 };
 
-/// What a transcript block is, which picks its background. Replies
-/// have none, so prose sits on the terminal's own.
-pub const Block = enum {
-    user,
-    running,
-    ok,
-    agent,
-    failed,
-    notice,
-    question,
-    shell,
-
-    /// The unthemed backgrounds, in the same hierarchy `themed`
-    /// builds. A check mark already says a tool succeeded, so the
-    /// shade under it doesn't repeat that in green across the whole
-    /// transcript; finished work shares one quiet neutral, and
-    /// colour is left for the blocks worth finding again.
-    pub fn rgb(c: Block) [3]u8 {
-        return switch (c) {
-            .user => .{ 38, 35, 48 },
-            .running => .{ 30, 32, 38 },
-            .ok, .agent, .shell => .{ 26, 29, 30 },
-            .failed => .{ 46, 29, 33 },
-            .notice => .{ 44, 37, 25 },
-            .question => .{ 25, 38, 40 },
-        };
-    }
-
-    /// The 256-colour cube has few dark tints, so most kinds share
-    /// greys there and lean on their icons.
-    fn indexed(c: Block) u8 {
-        return switch (c) {
-            .user, .notice, .question => 236,
-            .failed => 52,
-            .running => 235,
-            .ok, .agent, .shell => 234,
-        };
-    }
-
-    /// This kind's background under a theme, derived from the base
-    /// rather than the surface. Published surfaces suit small panels;
-    /// a block runs the full transcript width and consecutive tools
-    /// stack into one slab, so starting there and tinting toward a
-    /// pastel made routine work the brightest thing on screen.
-    /// Finished work takes a little of the surface and no hue at all,
-    /// running work takes more because it's live, and prompts and
-    /// trouble lean toward their colour. Yellow and cyan are already
-    /// light, so they need less of it than red does.
-    fn themed(c: Block, t: *const Theme) [3]u8 {
-        const routine = blend(channels(t.base), channels(t.surface), 38);
-        const live = blend(channels(t.base), channels(t.surface), 62);
-        return switch (c) {
-            .user => blend(live, channels(t.purple), 8),
-            .running => live,
-            .ok, .agent, .shell => routine,
-            .failed => blend(routine, channels(t.red), 14),
-            .notice => blend(routine, channels(t.yellow), 8),
-            .question => blend(routine, channels(t.cyan), 10),
-        };
-    }
-};
-
 pub const Theme = struct {
     /// What settings stores, so it stays put when a name is reworded.
     id: []const u8,
@@ -105,7 +43,7 @@ pub const Theme = struct {
     /// The theme's own background. Only the picker's preview paints
     /// it; the real transcript leaves that to the terminal.
     base: u24,
-    /// The raised surface transcript shades lean toward.
+    /// The scheme's raised surface, which the palette uses for black.
     surface: u24,
     text: u24,
     muted: u24,
@@ -122,7 +60,7 @@ pub const Theme = struct {
 };
 
 pub const terminal_id = "terminal";
-pub const terminal_about = "Your terminal decides · mcode only shades the blocks";
+pub const terminal_about = "Your terminal decides · mcode paints no backgrounds";
 
 /// The schemes people already have in their editors, with their own
 /// published colours. A few run short of hues — Nord has no pink,
@@ -210,7 +148,7 @@ fn palette(t: *const Theme) tui.Palette {
         .{ 78, t.green }, // a usage chart part
         .{ 79, t.teal }, // commands, constants, cache
         .{ 110, t.lavender }, // properties
-        .{ 141, t.lavender }, // composer frame, reply bullet
+        .{ 141, t.lavender }, // frames, prompt rail, reply bullet
         .{ 180, t.orange }, // parameters
         .{ 203, t.red }, // a usage chart part
         .{ 209, t.orange }, // a usage chart part
@@ -218,7 +156,6 @@ fn palette(t: *const Theme) tui.Palette {
         .{ 215, t.orange }, // running subagents, output tokens
         .{ 221, t.yellow }, // queued tasks, a usage chart part
         .{ 240, t.muted }, // free context
-        .{ 253, t.text }, // text on a shaded block
     };
     inline for (entries) |entry| p.indexed[entry[0]] = ink(entry[1]);
     return p;
@@ -229,23 +166,33 @@ pub fn ink(color: u24) tui.Color {
     return colorAt(channels(color), depth);
 }
 
+/// One colour of the banner's rainbow. The hue is the caller's, since
+/// the wave's shape belongs to the lettering; the theme decides how
+/// light a pastel can be and still read, because the same colour that
+/// glows on a dark base washes out on Latte. Terminals without
+/// truecolor get the nearest cube entry, which bands the wave a little
+/// rather than stopping it.
+pub fn bannerInk(hue: i64) tui.Color {
+    const light = if (active) |t| blk: {
+        const base = channels(t.base);
+        break :blk @as(u16, base[0]) + base[1] + base[2] > 384;
+    } else false;
+    // HSL with the saturation and lightness fixed: every channel is
+    // the same triangle wave, a third of a turn apart.
+    const turns: f64 = @as(f64, @floatFromInt(@mod(hue, 360))) / 360;
+    const saturation: f64 = if (light) 0.68 else 0.72;
+    const lightness: f64 = if (light) 0.42 else 0.72;
+    const swing = (1 - @abs(2 * lightness - 1)) * saturation;
+    var rgb: [3]u8 = undefined;
+    for (0..3) |k| {
+        const at = @mod(turns * 12 + @as(f64, @floatFromInt(([_]usize{ 0, 8, 4 })[k])), 12);
+        const v = lightness - swing / 2 * @max(-1, @min(@min(at - 3, 9 - at), 1));
+        rgb[k] = @intFromFloat(@round(v * 255));
+    }
+    return colorAt(rgb, depth);
+}
 fn colorAt(rgb: [3]u8, shading_: Shading) tui.Color {
     return if (shading_ == .rgb) .{ .rgb = rgb } else .{ .indexed = nearest(rgb) };
-}
-
-/// The background for one kind of block under the theme in force.
-pub fn shade(block: Block) ?tui.Shade {
-    return shadeAt(block, depth);
-}
-
-pub fn shadeAt(block: Block, shading_: Shading) ?tui.Shade {
-    if (shading_ == .none) return null;
-    const t = active orelse return switch (shading_) {
-        .none => unreachable,
-        .indexed => .{ .bg = .{ .indexed = block.indexed() }, .fg = .{ .indexed = 253 } },
-        .rgb => .{ .bg = .{ .rgb = block.rgb() }, .fg = .{ .rgb = .{ 222, 222, 228 } } },
-    };
-    return .{ .bg = colorAt(block.themed(t), shading_), .fg = colorAt(channels(t.text), shading_) };
 }
 
 /// The theme's own background and text, for the picker's preview. The
@@ -260,12 +207,6 @@ pub fn page(t: ?*const Theme) ?tui.Shade {
 
 fn channels(color: u24) [3]u8 {
     return .{ @intCast(color >> 16), @truncate(color >> 8), @truncate(color) };
-}
-
-fn blend(a: [3]u8, b: [3]u8, percent: u16) [3]u8 {
-    var out: [3]u8 = undefined;
-    for (0..3) |i| out[i] = @intCast((@as(u16, a[i]) * (100 - percent) + @as(u16, b[i]) * percent + 50) / 100);
-    return out;
 }
 
 /// The closest entry in the 256-colour cube or its grey ramp. The
@@ -294,7 +235,7 @@ fn nearest(rgb: [3]u8) u8 {
     return best;
 }
 
-test "themes are findable, readable on their blocks, and leave the terminal alone" {
+test "themes are findable, readable in the preview, and leave the terminal alone" {
     const testing = std.testing;
     defer use(null);
     defer setShading(.indexed);
@@ -308,17 +249,13 @@ test "themes are findable, readable on their blocks, and leave the terminal alon
     try testing.expect(known(terminal_id) and !known("chartreuse"));
     try testing.expectEqualStrings("Terminal", nameOf(null));
 
-    // Unthemed shading keeps the same hierarchy, at both depths.
+    // No theme means no page either: the terminal is already showing
+    // the answer.
     use(null);
-    try testing.expectEqual(tui.Shade{ .bg = .{ .rgb = .{ 38, 35, 48 } }, .fg = .{ .rgb = .{ 222, 222, 228 } } }, shadeAt(.user, .rgb).?);
-    try testing.expectEqual(shadeAt(.ok, .rgb).?.bg, shadeAt(.agent, .rgb).?.bg);
-    try testing.expectEqual(shadeAt(.ok, .rgb).?.bg, shadeAt(.shell, .rgb).?.bg);
-    try testing.expectEqual(tui.Shade{ .bg = .{ .indexed = 52 }, .fg = .{ .indexed = 253 } }, shadeAt(.failed, .indexed).?);
-    try testing.expect(shadeAt(.user, .none) == null and page(find("dracula")) != null);
+    try testing.expect(page(null) == null and page(find("dracula")) != null);
 
     // The schemes don't all clear a document standard — Solarized is
-    // low contrast on purpose — but text on a block has to stay
-    // readable, which is what keeps a tint from creeping up later.
+    // low contrast on purpose — but the preview still has to read.
     const luminance = struct {
         fn of(rgb: [3]u8) f64 {
             var total: f64 = 0;
@@ -338,35 +275,20 @@ test "themes are findable, readable on their blocks, and leave the terminal alon
     for (&themes) |*t| {
         use(t);
         try testing.expectEqual(t, current().?);
-        var seen: [8][3]u8 = undefined;
-        for (std.enums.values(Block), 0..) |block, i| {
-            const s = shade(block).?;
-            seen[i] = s.bg.rgb;
-            try testing.expectEqual(channels(t.text), s.fg.rgb);
-            if (luminance(s.fg.rgb, s.bg.rgb) < 3.4) {
-                std.debug.print("{s}: {t} text contrast {d:.2}\n", .{ t.id, block, luminance(s.fg.rgb, s.bg.rgb) });
-                return error.TestUnexpectedResult;
-            }
-        }
-        // Routine work shares one neutral that stays close to the
-        // base, however bright the scheme's own surface is, while
-        // prompts and trouble stand farther off it. This is the
-        // check that keeps a slab of finished tools from becoming
-        // the loudest thing in the transcript again.
-        try testing.expectEqual(seen[2], seen[3]);
-        try testing.expectEqual(seen[2], seen[7]);
-        const base = channels(t.base);
-        const routine = luminance(seen[2], base);
-        if (routine > 1.2) {
-            std.debug.print("{s}: routine shade {d:.2} from base\n", .{ t.id, routine });
+        const s = page(t).?;
+        try testing.expectEqual(channels(t.base), s.bg.rgb);
+        try testing.expectEqual(channels(t.text), s.fg.rgb);
+        if (luminance(s.fg.rgb, s.bg.rgb) < 3.4) {
+            std.debug.print("{s}: preview contrast {d:.2}\n", .{ t.id, luminance(s.fg.rgb, s.bg.rgb) });
             return error.TestUnexpectedResult;
         }
-        for ([_][3]u8{ seen[0], seen[1], seen[4], seen[5], seen[6] }) |bg|
-            try testing.expect(luminance(bg, base) > routine);
-        // Without truecolor everything lands in the cube, and
-        // NO_COLOR still means no shading at all.
-        try testing.expect(shadeAt(.user, .indexed).?.bg == .indexed);
-        try testing.expect(shadeAt(.user, .none) == null);
+        // Without truecolor the page lands in the cube, and NO_COLOR
+        // drops it altogether.
+        setShading(.indexed);
+        try testing.expect(page(t).?.bg == .indexed);
+        setShading(.none);
+        try testing.expect(page(t) == null);
+        setShading(.rgb);
     }
 
     // A colour the cube holds exactly finds itself, never the

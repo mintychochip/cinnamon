@@ -11,6 +11,7 @@ const http = std.http;
 const json = @import("../core/json.zig");
 const config_file = @import("../config/config.zig");
 const modes = @import("modes.zig");
+const thinking = @import("thinking.zig");
 
 pub const Protocol = enum { chat, anthropic, responses };
 pub const Kind = enum { claude, chatgpt, copilot, muse_code, openrouter, api_key, local };
@@ -189,9 +190,26 @@ pub const Config = struct {
     mode_fields: []const u8 = "",
     /// The tier a reply should report, if it reports one.
     mode_expect: ?[]const u8 = null,
+    thinking: thinking.Level = .auto,
+    /// Request fields the level adds after the conversation.
+    thinking_fields: []const u8 = "",
+    /// Levels this provider published for this model, once a catalog
+    /// reply has said. Null leaves the documented table in charge.
+    thinking_levels: ?[]const thinking.Level = null,
 
     pub fn chosenModel(c: *const Config) []const u8 {
         return if (c.base_model.len > 0) c.base_model else c.model;
+    }
+
+    pub fn wire(c: *const Config) thinking.Wire {
+        return .{ .anthropic = c.protocol == .anthropic, .responses = c.protocol == .responses };
+    }
+
+    /// The levels to offer for the chosen model, `auto` excluded. A
+    /// mode's variant thinks like the model it came from, so the chosen
+    /// name decides rather than the swapped-in one.
+    pub fn thinkingLevels(c: *const Config) []const thinking.Level {
+        return c.thinking_levels orelse thinking.offered(c.id, c.wire(), c.chosenModel());
     }
 
     /// Stands in while an interactive session has no working provider.
@@ -226,6 +244,7 @@ pub const Auth = struct {
     message: []const u8 = "",
     /// The last failure was the mode, which signing in can't fix.
     mode_rejected: bool = false,
+    thinking_rejected: bool = false,
 
     pub fn init(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map) !Auth {
         var a: Auth = .{
@@ -262,12 +281,18 @@ pub const Auth = struct {
         protocol: ?Protocol = null,
         /// Null falls through to MCODE_MODE; `none` is a decision.
         mode: ?modes.Mode = null,
+        /// Null falls through to MCODE_THINKING; `auto` is a decision.
+        thinking: ?thinking.Level = null,
+        /// Levels the provider published for this model when it was
+        /// picked, so a level the table hasn't heard of yet still runs.
+        thinking_levels: ?[]const thinking.Level = null,
     };
 
     /// Explicit provider, then the saved default, then an environment key.
     /// A custom URL never receives a catalog credential.
     pub fn resolve(a: *Auth, choice: Choice) !Config {
         a.mode_rejected = false;
+        a.thinking_rejected = false;
         const mode = choice.mode orelse if (a.env.get("MCODE_MODE")) |text|
             modes.Mode.parse(text) orelse {
                 a.mode_rejected = true;
@@ -275,7 +300,46 @@ pub const Auth = struct {
             }
         else
             .none;
-        return a.withMode(try a.resolveBase(choice), mode);
+        const level = choice.thinking orelse if (a.env.get("MCODE_THINKING")) |text|
+            thinking.Level.parse(text) orelse {
+                a.thinking_rejected = true;
+                return a.fail("MCODE_THINKING must be " ++ thinking.names, .{});
+            }
+        else
+            .auto;
+        var cfg = try a.withMode(try a.resolveBase(choice), mode);
+        if (choice.thinking_levels) |levels| cfg.thinking_levels = levels;
+        return a.withThinking(cfg, level);
+    }
+
+    /// Applies a thinking level to a resolved provider, replacing any
+    /// earlier one. The conversation doesn't move: the fields follow it
+    /// in every request, so this is a switch rather than a reconnect.
+    pub fn withThinking(a: *Auth, resolved: Config, level: thinking.Level) !Config {
+        var cfg = resolved;
+        const levels = cfg.thinkingLevels();
+        cfg.thinking_fields = thinking.fields(a.arena, cfg.id, cfg.wire(), cfg.chosenModel(), levels, level) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.Unsupported => {
+                a.thinking_rejected = true;
+                if (levels.len == 0)
+                    return a.fail("{s} documents no thinking control for {s}", .{ cfg.id, cfg.chosenModel() });
+                return a.fail("{s} {s} has no {t} thinking; it offers: {s}", .{ cfg.id, cfg.chosenModel(), level, try thinking.list(a.arena, levels) });
+            },
+        };
+        cfg.thinking = level;
+        return cfg;
+    }
+
+    /// Takes in the levels a catalog published for this model. A level
+    /// already chosen stays chosen even when the catalog doesn't list
+    /// it: the user asked for it, the wire form is still the provider's,
+    /// and a refusal will name it. Only the cycle changes.
+    pub fn withPublishedLevels(a: *Auth, resolved: Config, levels: []const thinking.Level) !Config {
+        _ = a;
+        var cfg = resolved;
+        cfg.thinking_levels = levels;
+        return cfg;
     }
 
     /// Applies a mode to a resolved provider, replacing any earlier one.
@@ -854,9 +918,11 @@ fn copilotBase(arena: Allocator, token: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "https://api.{s}", .{api});
 }
 
-/// What the `--mcode-window` child needs to ask for one model's limit.
+/// What the `--mcode-window` child needs to ask for one model's limit
+/// and the thinking levels its catalog publishes.
 pub const WindowQuery = struct {
     url: []const u8,
+    provider: []const u8 = "",
     model: []const u8,
     /// The model a mode's variant came from. Catalogs often leave variants
     /// out, and both have the same limit.
@@ -865,7 +931,7 @@ pub const WindowQuery = struct {
     headers: []const http.Header,
 
     pub fn from(c: Config) WindowQuery {
-        return .{ .url = c.models_url, .model = c.model, .base_model = c.chosenModel(), .user_agent = c.user_agent, .headers = c.headers };
+        return .{ .url = c.models_url, .provider = c.id, .model = c.model, .base_model = c.chosenModel(), .user_agent = c.user_agent, .headers = c.headers };
     }
 };
 
@@ -885,6 +951,21 @@ pub fn contextWindow(value: std.json.Value, model: []const u8) ?u64 {
             if (item.object.get("capabilities")) |caps| if (caps == .object) if (caps.object.get("limits")) |limits|
                 if (windowField(limits)) |n| return n;
             if (item.object.get("meta")) |meta| if (windowField(meta)) |n| return n;
+        }
+    }
+    return null;
+}
+
+/// One model's entry in a `/models` reply, however the provider names it.
+pub fn modelEntry(value: std.json.Value, model: []const u8) ?std.json.Value {
+    if (value != .object) return null;
+    for ([_][]const u8{ "data", "models" }) |field| {
+        const list = value.object.get(field) orelse continue;
+        if (list != .array) continue;
+        for (list.array.items) |item| {
+            const id = getString(item, "id") orelse getString(item, "slug") orelse getString(item, "name") orelse continue;
+            const bare = if (std.mem.startsWith(u8, id, "models/")) id["models/".len..] else id;
+            if (std.mem.eql(u8, id, model) or std.mem.eql(u8, bare, model)) return item;
         }
     }
     return null;
@@ -1054,6 +1135,36 @@ test "every provider answers for its modes, and switching leaves nothing behind"
     try std.testing.expectEqualStrings("kimi-k3.1-pro", (try a.withMode(variant, .none)).model);
     try std.testing.expectError(error.Auth, a.resolve(.{ .provider = "moonshot", .mode = .spot }));
     try std.testing.expect(a.mode_rejected);
+}
+
+test "every provider answers for its thinking, and a level in a gap is refused" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    var a = testAuth(alloc, &env);
+    defer a.deinit();
+    try std.testing.expectEqual(catalog.len, thinking.table.len);
+    for (&catalog, &thinking.table) |*d, *r| try std.testing.expectEqualStrings(d.id, r.id);
+
+    try a.store.put(alloc, "claude", .{ .type = "oauth", .access = "token" });
+    const base = try a.resolve(.{ .provider = "claude", .model = "claude-sonnet-4-6" });
+    try std.testing.expectEqual(thinking.Level.auto, base.thinking);
+    try std.testing.expectEqualStrings("", base.thinking_fields);
+    const deep = try a.withThinking(base, .max);
+    try std.testing.expect(std.mem.find(u8, deep.thinking_fields, "\"effort\":\"max\"") != null);
+    // A mode switch doesn't lose the level, and auto clears it cleanly.
+    try std.testing.expectEqual(thinking.Level.max, (try a.withMode(deep, .none)).thinking);
+    try std.testing.expectEqualStrings("", (try a.withThinking(deep, .auto)).thinking_fields);
+    try std.testing.expectError(error.Auth, a.withThinking(base, .xhigh));
+    try std.testing.expect(a.thinking_rejected);
+    try std.testing.expect(std.mem.find(u8, a.message, "auto, off, low, medium, high, max") != null);
+    // Published levels change the cycle without unchoosing a level.
+    const published = try a.withPublishedLevels(deep, &.{ .low, .high });
+    try std.testing.expectEqual(thinking.Level.max, published.thinking);
+    try std.testing.expectEqual(@as(usize, 2), published.thinkingLevels().len);
+    try env.put("MCODE_THINKING", "sideways");
+    try std.testing.expectError(error.Auth, a.resolve(.{ .provider = "claude" }));
 }
 
 test "NVIDIA model precedence" {

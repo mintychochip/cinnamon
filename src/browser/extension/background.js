@@ -2,9 +2,9 @@
 // ever in `driven`: ones mcode opened, and ones the user shared with the
 // toolbar button. Chrome shows its debugging bar while any is attached, and
 // Cancel there releases them.
-importScripts('page.js');
+importScripts('page.js', 'tree.js');
 
-// tab id -> { worlds: frame -> context, sessions: child -> parent, numbers: frame -> number, focus, note }
+// tab id -> { worlds: frame -> context, sessions: child -> parent, numbers: frame -> number, focus, note, baseline }
 const driven = new Map();
 let port, current, windowId;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -163,7 +163,38 @@ function webURL(value) {
 }
 
 const KEYS = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, PageUp: 33, PageDown: 34, Home: 36, End: 35 };
-const COUNT = { open: 1, tabs: 0, read: 0, click: 1, type: 2, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
+const COUNT = { open: 1, tabs: 0, read: 0, nread: 0, shortlist: 1, changes: 0, click: 1, type: 2, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
+
+// Every frame's nodes as one page, with today's full rendering beside
+// them. Scoring here rather than in the page gives the selector one
+// vocabulary for the whole tab: a small embedded checkout would
+// otherwise outrank the main page just for being small.
+async function wholePage(tabId) {
+  const { list } = await frames(tabId);
+  const parts = await Promise.all(list.map(async frame => {
+    const snap = await page(tabId, frame, 'snapshot').catch(e => { if (!frame.prefix) throw e; return null; });
+    if (!snap) return null;
+    return { frame, snap, full: await page(tabId, frame, 'read').catch(() => '') };
+  }));
+  const nodes = [];
+  let full = '', order = 0;
+  for (const part of parts.filter(Boolean)) {
+    const { frame, snap } = part;
+    if (!frame.prefix) full = part.full;
+    else if (full.length + part.full.length <= 45000)
+      full += `\n\n--- embedded frame ${frame.prefix.slice(0, -1)} ---\n${part.full}`;
+    else if (!full.includes('[more embedded frames')) full += '\n\n[more embedded frames; not shown]';
+    const root = frame.prefix ? `${frame.prefix}frame` : '';
+    if (root) nodes.push({ id: root, parent: '', kind: 'region', role: 'embedded frame',
+      name: snap.title, text: '', label: '', pinned: false, order: order++ });
+    for (const node of snap.nodes) nodes.push({ ...node,
+      id: frame.prefix + node.id,
+      parent: node.parent ? frame.prefix + node.parent : root,
+      order: order++ });
+  }
+  const main = parts[0].snap;
+  return { title: main.title, url: main.url, nodes, full };
+}
 
 async function run(args) {
   let tabId = current;
@@ -202,6 +233,25 @@ async function run(args) {
     const note = tab.note;
     tab.note = undefined;
     return { text: note ? `${text}\n\n${note}` : text };
+  }
+  case 'nread': case 'shortlist': case 'changes': {
+    // The node arms. A read sets the baseline an action doesn't, so
+    // changes compares against the page as the model last saw it.
+    const tab = driven.get(tabId), whole = await wholePage(tabId);
+    const note = tab.note;
+    tab.note = undefined;
+    if (op === 'shortlist') {
+      tab.baseline = whole;
+      return { text: JSON.stringify({ ...mcodeTree.shortlists(whole, args.slice(1)), note }) };
+    }
+    let text;
+    if (op === 'nread') text = mcodeTree.read(whole, args.slice(1));
+    else if (!tab.baseline) text = mcodeTree.read(whole, []);
+    else if (tab.baseline.url !== whole.url)
+      text = `The page moved from ${tab.baseline.url}, so this is the new page rather than a diff.\n\n${mcodeTree.read(whole, [])}`;
+    else text = mcodeTree.diff(tab.baseline, whole);
+    tab.baseline = whole;
+    return { text: note ? `${text}\n${note}` : text };
   }
   case 'click': {
     const { all, frame, ref } = await locate(tabId, a);

@@ -15,6 +15,7 @@ const files = [_]struct { name: []const u8, data: []const u8 }{
     .{ .name = "manifest.json", .data = @embedFile("extension/manifest.json") },
     .{ .name = "background.js", .data = @embedFile("extension/background.js") },
     .{ .name = "page.js", .data = @embedFile("extension/page.js") },
+    .{ .name = "tree.js", .data = @embedFile("extension/tree.js") },
 };
 
 const Browser = struct { name: []const u8, binaries: []const []const u8, system: []const u8, profile: []const u8 };

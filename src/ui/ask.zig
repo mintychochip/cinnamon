@@ -164,7 +164,8 @@ fn replyPathOk(path: []const u8) bool {
 }
 
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
-const border: tui.Style = .{ .fg = .cyan };
+// The composer's frame colour; cyan stays for the chosen answer.
+const border: tui.Style = .{ .fg = .{ .indexed = 141 } };
 const dim: tui.Style = .{ .dim = true };
 
 pub const Queue = struct {

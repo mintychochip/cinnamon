@@ -13,6 +13,7 @@ var child: std.atomic.Value(i32) = .init(0);
 /// When the first Ctrl-C of a turn landed, in nanoseconds. A plain word the
 /// handler and `reset` exchange; the value only gates the exit window.
 var cancel_at: usize = 0;
+var by_key = false;
 
 /// Terminal state to put back if the process dies inside the handler.
 pub var editor: ?*const tui.Editor = null;
@@ -31,7 +32,9 @@ pub fn install() void {
 }
 
 fn handler(_: posix.SIG) callconv(.c) void {
-    const again = flag.swap(true, .seq_cst);
+    // A Ctrl-C after Esc is still the first one, not a request to exit.
+    const again = flag.swap(true, .seq_cst) and !by_key;
+    by_key = false;
     killChild();
     const idle_now = idle.load(.seq_cst);
     if (again and !idle_now and quicklyAgain()) {
@@ -66,6 +69,19 @@ fn killChild() void {
     if (pid > 0) _ = linux.kill(-pid, .KILL);
 }
 
+/// Esc: cancels like Ctrl-C but never exits, so pressing it again is harmless.
+pub fn cancel() void {
+    if (flag.swap(true, .seq_cst)) return;
+    by_key = true;
+    killChild();
+    shutdownSocket();
+}
+
+/// Whether the pending cancel was Esc, which doesn't arm the exit window.
+pub fn byKey() bool {
+    return by_key;
+}
+
 pub fn requested() bool {
     return flag.load(.seq_cst);
 }
@@ -73,6 +89,7 @@ pub fn requested() bool {
 pub fn reset() void {
     flag.store(false, .seq_cst);
     cancel_at = 0;
+    by_key = false;
 }
 
 /// Registers the socket; a signal that landed just before still takes effect.

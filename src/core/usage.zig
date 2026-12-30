@@ -154,16 +154,29 @@ const Aggregate = struct {
 const Model = struct {
     provider: []const u8,
     model: []const u8,
-    /// Modes bill differently, so each gets its own row.
+    /// Modes bill differently, so each gets its own row, and a level
+    /// is worth comparing against the one below it.
     mode: []const u8,
+    thinking: []const u8,
     served: []const u8,
     all: Aggregate = .{},
 
     fn label(m: *const Model, arena: Allocator) ![]const u8 {
-        const name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.provider, m.model });
-        if (m.mode.len == 0) return clean(arena, name);
-        if (m.served.len == 0) return clean(arena, try std.fmt.allocPrint(arena, "{s} [{s}]", .{ name, m.mode }));
-        return clean(arena, try std.fmt.allocPrint(arena, "{s} [{s}, served {s}]", .{ name, m.mode, m.served }));
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "{s}/{s}", .{ m.provider, m.model });
+        var parts: std.ArrayList([]const u8) = .empty;
+        if (m.mode.len > 0) try parts.append(arena, m.mode);
+        if (m.thinking.len > 0) try parts.append(arena, try std.fmt.allocPrint(arena, "{s} thinking", .{m.thinking}));
+        if (m.served.len > 0) try parts.append(arena, try std.fmt.allocPrint(arena, "served {s}", .{m.served}));
+        if (parts.items.len > 0) {
+            try out.appendSlice(arena, " [");
+            for (parts.items, 0..) |part, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try out.appendSlice(arena, part);
+            }
+            try out.append(arena, ']');
+        }
+        return clean(arena, out.items);
     }
 };
 
@@ -173,6 +186,7 @@ const Record = struct {
     provider: []const u8 = "",
     model: []const u8 = "",
     mode: []const u8 = "",
+    thinking: []const u8 = "",
     served: []const u8 = "",
     tokens: Tokens = .{},
 };
@@ -195,7 +209,7 @@ const Report = struct {
         if (dayIndex(now, record.timestamp_ms)) |i| r.days[i].add(record.tokens);
         for (r.models.items) |*m| {
             if (std.mem.eql(u8, m.provider, record.provider) and std.mem.eql(u8, m.model, record.model) and
-                std.mem.eql(u8, m.mode, record.mode) and std.mem.eql(u8, m.served, record.served))
+                std.mem.eql(u8, m.mode, record.mode) and std.mem.eql(u8, m.thinking, record.thinking) and std.mem.eql(u8, m.served, record.served))
             {
                 m.all.add(record.tokens);
                 return;
@@ -205,6 +219,7 @@ const Report = struct {
             .provider = try arena.dupe(u8, record.provider),
             .model = try arena.dupe(u8, record.model),
             .mode = try arena.dupe(u8, record.mode),
+            .thinking = try arena.dupe(u8, record.thinking),
             .served = try arena.dupe(u8, record.served),
         });
         r.models.items[r.models.items.len - 1].all.add(record.tokens);
@@ -260,6 +275,7 @@ fn modelLess(_: void, a: Model, b: Model) bool {
     if (!std.mem.eql(u8, a.provider, b.provider)) return std.mem.lessThan(u8, a.provider, b.provider);
     if (!std.mem.eql(u8, a.model, b.model)) return std.mem.lessThan(u8, a.model, b.model);
     if (!std.mem.eql(u8, a.mode, b.mode)) return std.mem.lessThan(u8, a.mode, b.mode);
+    if (!std.mem.eql(u8, a.thinking, b.thinking)) return std.mem.lessThan(u8, a.thinking, b.thinking);
     return std.mem.lessThan(u8, a.served, b.served);
 }
 
@@ -788,6 +804,7 @@ fn writeJson(w: *Io.Writer, now: i64, report: *const Report) !void {
         try json.string(w, m.provider);
         try json.field(w, "model", m.model);
         if (m.mode.len > 0) try json.field(w, "mode", m.mode);
+        if (m.thinking.len > 0) try json.field(w, "thinking", m.thinking);
         if (m.served.len > 0) try json.field(w, "served", m.served);
         try w.writeByte(',');
         try aggregateJson(w, &m.all);

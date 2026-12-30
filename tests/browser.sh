@@ -107,5 +107,35 @@ b click Pay >/dev/null; has "$(b read)" 'paid 4242true'
 b click Inner >/dev/null; has "$(b read)" 'pressed'
 b eval "document.body.insertAdjacentHTML('beforeend','<div style=position:fixed;inset:0>Cookies</div>')" >/dev/null
 has "$(b click Pay 2>&1 || true)" 'covered by <div> "Cookies"'
+# The node arms on a page too large to read whole: a goal finds its row
+# with the dialog still attached, the control can't reach any of it, and
+# changes reports the edit instead of the page.
+python3 - "$d/www/big.html" <<'P'
+import sys
+rows = "".join(
+    f"<tr><td>Invoice {i}</td><td>{'Acme Corporation' if i == 42 else f'Customer {i}'}</td>"
+    f"<td>${i * 37}</td><td>due May {1 + i % 28}</td>"
+    f"<td><button onclick=\"this.closest('tr').remove()\">Delete</button> <a href='#i{i}'>Download</a></td></tr>"
+    for i in range(1, 151))
+nav = "".join(f"<a href='#n{i}'>Section {i}</a> " for i in range(60))
+open(sys.argv[1], "w").write(
+    f"<title>Invoices</title><nav aria-label='Primary'>{nav}</nav>"
+    "<div role='dialog' aria-label='Cookies'><p>We use cookies.</p><button>Accept</button></div>"
+    f"<main><h1>Invoices</h1><table>{rows}</table></main><p id=out></p>")
+P
+b open http://127.0.0.1:8931/big.html >/dev/null
+page=$(b read); [[ ${#page} -gt 10000 ]] && echo "ok control read is the whole page (${#page} bytes)"
+has "$(b changes 2>&1 || true)" 'usage:'
+page=$(MCODE_HARNESS=web_vector b read 'delete invoice 42 Acme')
+has "$page" 'Invoice 42'; has "$page" 'Cookies'
+[[ $page != *'Invoice 99'* && ${#page} -lt 7000 ]] && echo "ok goal read is narrow (${#page} bytes)"
+has "$(MCODE_HARNESS=web_vector b read)" 'outline'
+has "$(MCODE_HARNESS=web_vector b read 'quantum chromodynamics')" 'Nothing on the page matched'
+number=$(printf '%s' "$page" | grep -o '\[[0-9]* button "Delete"\]' | head -1 | grep -o '[0-9]*')
+MCODE_HARNESS=web_vector b read 'delete invoice 42 Acme' >/dev/null
+b eval "document.querySelectorAll('tr')[41].remove();out.textContent='Invoice 42 was deleted.'" >/dev/null
+changed=$(MCODE_HARNESS=web_vector b changes)
+has "$changed" 'went away:'; [[ ${#changed} -lt 4000 ]] && echo "ok changes is a diff (${#changed} bytes)"
+[[ -n $number ]] && echo "ok goal read numbers its controls ($number)"
 "$mcode" browser uninstall
 [[ -z $(ls "$d/chrome" "$d/chromium" | grep json || true) ]] && echo 'ok uninstall removes registration'

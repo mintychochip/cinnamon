@@ -10,7 +10,7 @@ const auth = @import("../provider/auth.zig");
 /// What a binary prints when it can take over a session. Bump the number
 /// whenever `State` or the serialized history changes meaning, so an older
 /// or newer build is refused while the conversation is still safe.
-pub const handshake = "mcode-reload 2\n";
+pub const handshake = "mcode-reload 3\n";
 
 /// Travels in an anonymous file: conversations are private and can be far
 /// larger than argv allows. Credentials aren't here; the new process
@@ -35,6 +35,8 @@ pub fn pin(config: *const auth.Config) auth.Auth.Choice {
         .base_url = config.base_url,
         .protocol = config.protocol,
         .mode = config.mode,
+        .thinking = config.thinking,
+        .thinking_levels = config.thinking_levels,
     };
 }
 
@@ -91,6 +93,7 @@ pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Aut
     if (launch.base_url) |v| try argv.appendSlice(arena, &.{ "--base-url", v });
     if (launch.protocol) |v| try argv.appendSlice(arena, &.{ "--protocol", @tagName(v) });
     if (launch.mode) |v| try argv.appendSlice(arena, &.{ "--mode", @tagName(v) });
+    if (launch.thinking) |v| try argv.appendSlice(arena, &.{ "--thinking", @tagName(v) });
     return std.process.replace(io, .{ .argv = argv.items });
 }
 

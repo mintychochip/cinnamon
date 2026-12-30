@@ -1,9 +1,11 @@
-//! `/settings` as a panel over the live composer. It signs in to a
-//! provider and edits model roles, whose picker lists every signed-in
-//! provider together. The first role is always `default`, the saved
-//! selection mcode starts on, so the main model needs no row of its own.
-//! It also previews the predefined themes on a sample transcript.
-//! `/login` opens the same panel at the sign-in step.
+//! `/settings` and `/model` as one panel over the live composer, with
+//! two homes. `/model` opens straight on the picker for `default`, the
+//! saved selection mcode starts on, listing every signed-in provider
+//! together, and Tab reaches the roles behind it. `/settings` is the
+//! shorter list — logins, the decision model, themes and token stats —
+//! and typing there searches those settings rather than models, which
+//! is the whole reason the two split. `/login` opens the same panel at
+//! the sign-in step.
 //! Login and catalog requests run as child commands, so a
 //! browser callback or slow endpoint never blocks the agent behind it.
 //! Custom endpoints, protocols and tracing stay in `mcode settings`.
@@ -13,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const tui = @import("tui");
 const auth = @import("../provider/auth.zig");
 const modes = @import("../provider/modes.zig");
+const thinking = @import("../provider/thinking.zig");
 const config_file = @import("../config/config.zig");
 const login_mod = @import("login.zig");
 const logos = @import("logos.zig");
@@ -22,7 +25,9 @@ const Settings = settings_mod.Settings;
 const Job = @import("../config/settings_job.zig").Job;
 
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
-const border: tui.Style = .{ .fg = .cyan };
+// The composer's frame colour, so a panel over it doesn't introduce a
+// second glowing rectangle; cyan stays for what's chosen inside.
+const border: tui.Style = .{ .fg = .{ .indexed = 141 } };
 const dim: tui.Style = .{ .dim = true };
 const bad: tui.Style = .{ .fg = .red };
 const good: tui.Style = .{ .fg = .green };
@@ -31,12 +36,27 @@ const Mode = enum { browse, providers, key, login, models, roles, role, field, t
 
 /// Narrower panels keep their columns for text instead of a logo.
 const logo_min_cols = 50;
+/// Model IDs run longer than provider names, so their list asks for more.
+const model_logo_min_cols = 60;
+/// The provider column, its divider and a space either side.
+const sidebar_cols = logos.cols + 3;
+const tab_selected: tui.Style = .{ .fg = .cyan, .bold = true, .reverse = true };
 
-const browse_rows = [_][]const u8{ "Provider login", "Model roles", "Decision model", "Theme", "Token stats" };
-const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Mode", "Remove" };
+/// A settings row and the words that should find it. The row's own
+/// values join them when a query runs, so a theme's name finds Theme
+/// and a provider's name finds its login. Models and roles aren't
+/// here at all: `/model` is their home.
+const BrowseRow = struct { name: []const u8, search: []const u8 };
+const browse_rows = [_]BrowseRow{
+    .{ .name = "Provider login", .search = "provider login sign in account credential api key endpoint custom" },
+    .{ .name = "Decision model", .search = "decision decider m.decide quick yes/no sorting judge auto laya" },
+    .{ .name = "Theme", .search = "theme colours colors appearance chat dark light" },
+    .{ .name = "Token stats", .search = "token stats usage in out tok/s rate footer" },
+};
+const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Thinking", "Mode", "Remove" };
 /// Default isn't delegated work, so it has no description or instructions
 /// to edit, and mcode always starts on something.
-const default_role_rows = [_][]const u8{ "Model", "Mode" };
+const default_role_rows = [_][]const u8{ "Model", "Thinking", "Mode" };
 
 pub const Overlay = struct {
     gpa: Allocator,
@@ -48,12 +68,29 @@ pub const Overlay = struct {
     /// A sign-in or model was saved; the session clears this once it has
     /// looked at the change.
     changed: bool = false,
+    /// A default model was chosen, which the session should move to.
+    picked: bool = false,
+    /// How much of a catalog still loading is on screen, and whether the
+    /// user has moved in it.
+    merged: usize = 0,
+    touched: bool = false,
     /// Opened by /login: Enter signs in even where a credential is saved,
     /// since that credential may be the one that stopped working.
     signing_in: bool = false,
     broken: bool = false,
+    /// Which command opened the panel. It names the panel and decides
+    /// where a finished login lands, so the two homes don't leak into
+    /// each other.
+    home: enum { settings, model } = .settings,
+    /// The exact `provider/model` this session is running, borrowed
+    /// from the connection. A flag or an env var can put it somewhere
+    /// other than the saved default, and `/model` has always said so.
+    active_label: []const u8 = "",
     mode: Mode = .browse,
+    /// The chosen row among the settings the query matches, not among
+    /// all of them.
     selected: usize = 0,
+    browse_filter: std.ArrayList(u8) = .empty,
     provider: usize = 0,
     model_index: usize = 0,
     store: ?auth.Store = null,
@@ -62,9 +99,21 @@ pub const Overlay = struct {
     target_base: ?[]const u8 = null,
     wanted_model: ?[]const u8 = null,
     login_provider: ?*const auth.Definition = null,
-    models_return: Mode = .browse,
+    /// Where Esc goes from the picker. Null when the picker is the
+    /// panel's first page, so Esc simply closes it.
+    models_return: ?Mode = .browse,
+    /// Where Esc or Tab goes from the roles list: back to the picker
+    /// Tab came from, or nowhere when the list was opened directly.
+    roles_return: ?Mode = null,
     model_text: std.ArrayList(u8) = .empty,
     models: std.ArrayList([]const u8) = .empty,
+    /// The levels each catalog published, beside its model; empty where
+    /// the provider published none and the table decides.
+    model_levels: std.ArrayList([]const u8) = .empty,
+    /// A level chosen for the highlighted model, saved with it on Enter.
+    /// Moving to another model lets go of it.
+    picked_thinking: ?thinking.Level = null,
+    picked_for: []const u8 = "",
     filtered: std.ArrayList(usize) = .empty,
     filter: std.ArrayList(u8) = .empty,
     input: std.ArrayList(u8) = .empty,
@@ -92,6 +141,10 @@ pub const Overlay = struct {
     /// "All", then each provider in the list. Empty outside a role's list.
     tabs: std.ArrayList([]const u8) = .empty,
     tab: usize = 0,
+    /// Whether the last frame stacked the providers beside the models,
+    /// and whether ↑↓ currently move through them.
+    sidebar: bool = false,
+    in_sidebar: bool = false,
     /// The theme under the cursor, where zero is the terminal's own
     /// colours, and the one saved when the picker opened. Moving
     /// previews for real, so Esc has to know where to go back to.
@@ -123,8 +176,10 @@ pub const Overlay = struct {
         o.cancelJob();
         o.model_text.deinit(o.gpa);
         o.models.deinit(o.gpa);
+        o.model_levels.deinit(o.gpa);
         o.filtered.deinit(o.gpa);
         o.filter.deinit(o.gpa);
+        o.browse_filter.deinit(o.gpa);
         o.tabs.deinit(o.gpa);
         o.clearInput();
         o.input.deinit(o.gpa);
@@ -166,8 +221,11 @@ pub const Overlay = struct {
         o.cancelJob();
         o.open = true;
         o.signing_in = false;
+        o.home = if (panelCommand(text) == .model) .model else .settings;
         o.mode = .browse;
         o.selected = 0;
+        o.browse_filter.clearRetainingCapacity();
+        o.roles_return = null;
         o.clearInput();
         o.status.clearRetainingCapacity();
         o.status_bad = false;
@@ -185,12 +243,55 @@ pub const Overlay = struct {
         const arg = words.next();
         const extra = words.next() != null;
         if (panelCommand(text) == .login) return o.openLogin(arg, extra);
+        if (o.home == .model) return o.openModel(arg, extra);
         if (arg) |word| {
-            if (eql(word, "roles") and !extra) return o.beginRoles();
+            // The old address still works; it just opens the other home.
+            if (eql(word, "roles") and !extra) {
+                o.home = .model;
+                return o.beginRoles();
+            }
             if ((eql(word, "theme") or eql(word, "themes")) and !extra) return o.beginThemes();
             const bare = (eql(word, "list") or eql(word, "help") or eql(word, "--help")) and !extra;
-            if (!bare) try o.setStatus(true, "Choose a login or model here · other defaults stay in mcode settings");
+            if (!bare) try o.setStatus(true, "Type to search settings here · /model picks models and roles");
         }
+    }
+
+    /// `/model` starts at the picker itself, for the model mcode starts
+    /// on. Naming `roles` starts at the list instead, and naming a role
+    /// starts at that role's picker, since somebody who knows the name
+    /// shouldn't have to walk the list to change one model.
+    fn openModel(o: *Overlay, arg: ?[]const u8, extra: bool) !void {
+        if (extra) {
+            o.beginRoles();
+            return o.setStatus(true, "Usage: /model [roles|role]");
+        }
+        if (arg) |word| {
+            if (eql(word, "roles")) return o.beginRoles();
+            if (!eql(word, settings_mod.default_role)) {
+                for (o.saved.roles.items, 0..) |role, i| if (eql(role.name, word)) {
+                    o.role_index = i + 1;
+                    o.role_row = 0;
+                    o.adding = false;
+                    o.draft = role;
+                    return o.beginRoleModels();
+                };
+                o.beginRoles();
+                return o.setStatus(true, "No role by that name · choose one here");
+            }
+        }
+        o.role_index = 0;
+        o.role_row = 0;
+        o.adding = false;
+        o.draft = o.defaultRole();
+        // An empty catalog would only say this less usefully. Signing
+        // in here goes straight on to that provider's models, and a
+        // session that hasn't sent a prompt moves to the choice.
+        if (o.currentProvider() == null and o.saved.base_url == null) {
+            o.beginProviders();
+            o.signing_in = true;
+            return o.setStatus(true, "Sign in to a provider first");
+        }
+        try o.beginRoleModelsFrom(null);
     }
 
     /// `/login` starts at the provider list. Naming a provider goes
@@ -224,6 +325,11 @@ pub const Overlay = struct {
             return o.setStatus(true, "The credential file isn't valid JSON; fix or remove it");
         };
         o.broken = false;
+    }
+
+    /// Adds what the session did with a pick to the line that reports it.
+    pub fn note(o: *Overlay, text: []const u8) !void {
+        try o.status.appendSlice(o.gpa, text);
     }
 
     fn setStatus(o: *Overlay, is_bad: bool, text: []const u8) !void {
@@ -292,28 +398,31 @@ pub const Overlay = struct {
             def.default_model;
     }
 
-    fn fetchModels(o: *Overlay, return_mode: Mode) !void {
+    fn fetchModels(o: *Overlay, return_mode: ?Mode) !void {
         o.picking_role = false;
-        var args: [2][]const u8 = .{ "models", undefined };
-        var count: usize = 1;
+        var args: [3][]const u8 = .{ "models", "--mcode-levels", undefined };
+        var count: usize = 2;
         if (o.target_provider) |def| {
-            args[1] = def.id;
-            count = 2;
+            args[2] = def.id;
+            count = 3;
         }
         try o.fetch(return_mode, args[0..count]);
     }
 
-    fn fetch(o: *Overlay, return_mode: Mode, args: []const []const u8) !void {
+    fn fetch(o: *Overlay, return_mode: ?Mode, args: []const []const u8) !void {
         o.cancelJob();
         o.mode = .models;
         o.models_return = return_mode;
         o.job_kind = .models;
         o.tabs.clearRetainingCapacity();
         o.tab = 0;
+        o.in_sidebar = false;
         o.models.clearRetainingCapacity();
         o.filtered.clearRetainingCapacity();
         o.filter.clearRetainingCapacity();
         o.model_index = 0;
+        o.merged = 0;
+        o.touched = false;
         o.status.clearRetainingCapacity();
         o.job = Job.start(o.gpa, o.saved.io, o.saved.env, args) catch |err| {
             o.status_bad = true;
@@ -356,6 +465,60 @@ pub const Overlay = struct {
         try o.fetchModels(.providers);
     }
 
+    /// Shows what the catalog has sent so far. The filter, the tab and a
+    /// cursor the user moved stay put while later providers arrive.
+    fn mergeModels(o: *Overlay, text: []const u8, done: bool) !void {
+        const end = if (done) text.len else (std.mem.findScalarLast(u8, text, '\n') orelse return) + 1;
+        if (!done and end == o.merged) return;
+        o.merged = end;
+        var arena_state: std.heap.ArenaAllocator = .init(o.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        // Providers answer in any order; the list keeps one.
+        var lines: std.ArrayList([]const u8) = .empty;
+        var each = std.mem.tokenizeScalar(u8, text[0..end], '\n');
+        while (each.next()) |line| {
+            const copy = try arena.dupe(u8, line);
+            // Provider and model become one name; the levels stay apart.
+            if (std.mem.findScalar(u8, copy, '\t')) |tab| copy[tab] = '/';
+            try lines.append(arena, copy);
+        }
+        const Order = struct {
+            fn place(home: []const u8, entry: []const u8) usize {
+                const id = providerOf(entry);
+                if (eql(id, home)) return 0;
+                for (&auth.catalog, 1..) |def, i| if (eql(def.id, id)) return i;
+                return auth.catalog.len + 1;
+            }
+            fn before(home: []const u8, a: []const u8, b: []const u8) bool {
+                return place(home, a) < place(home, b);
+            }
+        };
+        std.mem.sort([]const u8, lines.items, o.homeId(), Order.before);
+        const filter = try arena.dupe(u8, o.filter.items);
+        const tab = if (o.tab < o.tabs.items.len) try arena.dupe(u8, o.tabs.items[o.tab]) else "";
+        const selected = if (o.touched and o.model_index < o.filtered.items.len) try arena.dupe(u8, o.models.items[o.filtered.items[o.model_index]]) else null;
+        const status = try arena.dupe(u8, o.status.items);
+        const status_bad = o.status_bad;
+        try o.installModels(try std.mem.join(arena, "\n", lines.items));
+        try o.filter.appendSlice(o.gpa, filter);
+        for (o.tabs.items, 0..) |name, i| if (eql(name, tab)) {
+            o.tab = i;
+        };
+        const wanted = o.model_index;
+        try o.rebuildFilter();
+        o.model_index = if (o.touched) 0 else @min(wanted, o.filtered.items.len -| 1);
+        if (selected) |name| for (o.filtered.items, 0..) |at, i| if (eql(o.models.items[at], name)) {
+            o.model_index = i;
+        };
+        // Not every provider has answered, so nothing is missing yet.
+        if (!done) {
+            o.status.clearRetainingCapacity();
+            try o.status.appendSlice(o.gpa, status);
+            o.status_bad = status_bad;
+        }
+    }
+
     fn pollJob(o: *Overlay) !void {
         if (o.job == null) return;
         const done = o.job.?.poll(o.gpa, o.saved.io) catch {
@@ -368,6 +531,7 @@ pub const Overlay = struct {
             if (o.job_kind == .login and o.job.?.child.stdin != null and
                 std.mem.find(u8, o.job.?.output.items, "Paste the redirect URL or code:") != null)
                 o.awaiting_code = true;
+            if (o.job_kind == .models and o.picking_role) try o.mergeModels(o.job.?.output.items, false);
             return;
         }
         var finished = o.job.?;
@@ -375,8 +539,7 @@ pub const Overlay = struct {
         defer finished.deinit(o.gpa, o.saved.io);
         if (o.job_kind == .models) {
             if (!done.?) return o.jobError(&finished);
-            if (o.picking_role) std.mem.replaceScalar(u8, finished.output.items, '\t', '/');
-            try o.installModels(finished.output.items);
+            if (o.picking_role) try o.mergeModels(finished.output.items, true) else try o.installModels(finished.output.items);
             // One provider being down still leaves the others to choose from.
             if (o.picking_role and o.status.items.len == 0 and finished.errors.items.len > 0) try o.jobError(&finished);
             return;
@@ -419,6 +582,8 @@ pub const Overlay = struct {
 
     fn installModels(o: *Overlay, text: []const u8) !void {
         o.models.clearRetainingCapacity();
+        o.model_levels.clearRetainingCapacity();
+        o.picked_thinking = null;
         o.filtered.clearRetainingCapacity();
         o.filter.clearRetainingCapacity();
         o.model_text.clearRetainingCapacity();
@@ -430,11 +595,17 @@ pub const Overlay = struct {
         if (o.picking_role) {
             // Auto falls back to the parent when nothing suits, which
             // makes no sense for the model mcode itself starts on.
-            if (!o.onDefault()) try o.models.append(o.gpa, "auto");
+            if (!o.onDefault()) {
+                try o.models.append(o.gpa, "auto");
+                try o.model_levels.append(o.gpa, "");
+            }
             try o.tabs.append(o.gpa, "All");
         }
         var lines = std.mem.splitScalar(u8, o.model_text.items, '\n');
-        while (lines.next()) |line| {
+        while (lines.next()) |whole| {
+            const tab = std.mem.findScalar(u8, whole, '\t') orelse whole.len;
+            const line = whole[0..tab];
+            const levels = if (tab < whole.len) std.mem.trim(u8, whole[tab + 1 ..], " \r") else "";
             const model = std.mem.trim(u8, line, " \t\r");
             if (model.len == 0 or !std.unicode.utf8ValidateSlice(model)) continue;
             var printable = true;
@@ -444,6 +615,7 @@ pub const Overlay = struct {
             if (!printable or seen.contains(model)) continue;
             try seen.put(model, {});
             try o.models.append(o.gpa, model);
+            try o.model_levels.append(o.gpa, levels);
             if (o.picking_role) {
                 const id = providerOf(model);
                 for (o.tabs.items) |known| {
@@ -486,9 +658,14 @@ pub const Overlay = struct {
         switch (ev) {
             .timeout => try o.pollJob(),
             .paste => |text| switch (o.mode) {
+                .browse => if (!o.broken) {
+                    try o.appendQuery(&o.browse_filter, text);
+                    o.selected = 0;
+                },
                 .key => try o.appendInput(text),
                 .login => if (o.awaiting_code) try o.appendInput(text),
-                .models => if (o.job == null) {
+                .models => {
+                    o.touched = true;
                     try o.appendFilter(text);
                     o.model_index = 0;
                     try o.rebuildFilter();
@@ -518,7 +695,14 @@ pub const Overlay = struct {
 
     fn back(o: *Overlay) void {
         switch (o.mode) {
-            .browse => o.open = false,
+            // A query is the first thing Esc takes away; a second one
+            // closes the panel, so clearing a search can't lose it.
+            .browse => if (o.browse_filter.items.len > 0) {
+                o.browse_filter.clearRetainingCapacity();
+                o.selected = 0;
+            } else {
+                o.open = false;
+            },
             .providers => if (o.signing_in) {
                 o.open = false;
             } else {
@@ -531,9 +715,13 @@ pub const Overlay = struct {
             },
             .models => {
                 o.cancelJob();
-                if (o.signing_in) o.open = false else o.mode = o.models_return;
+                if (o.signing_in or o.models_return == null) o.open = false else o.mode = o.models_return.?;
             },
-            .roles => o.mode = .browse,
+            .roles => if (o.roles_return) |return_mode| {
+                o.mode = return_mode;
+            } else {
+                o.open = false;
+            },
             .themes => {
                 theme.use(themeAt(o.theme_home));
                 o.mode = .browse;
@@ -547,31 +735,75 @@ pub const Overlay = struct {
         o.status.clearRetainingCapacity();
     }
 
+    /// The settings a query matches, as row numbers. Every word has to
+    /// land somewhere in the row — its name, the words kept for it, or
+    /// what it currently says — so `token`, `decider`, `provider` and
+    /// a theme's own name all work, in any order.
+    fn browseMatches(o: *Overlay, buf: *[browse_rows.len]usize) []usize {
+        var count: usize = 0;
+        for (browse_rows, 0..) |row, i| {
+            var text_buf: [512]u8 = undefined;
+            const value: []const u8 = switch (i) {
+                0 => if (o.saved.base_url) |base| base else if (o.currentProvider()) |def| def.name else "not signed in",
+                1 => o.saved.decider orelse "auto quick yes/no and sorting",
+                2 => theme.nameOf(o.saved.theme),
+                else => if (o.saved.statsEnabled()) "on" else "off",
+            };
+            const extra: []const u8 = switch (i) {
+                0 => if (o.currentProvider()) |def| def.id else "custom endpoint",
+                2 => o.saved.theme orelse "terminal",
+                else => "",
+            };
+            const text = std.fmt.bufPrint(&text_buf, "{s} {s} {s} {s}", .{ row.name, row.search, value, extra }) catch row.name;
+            var words = std.mem.tokenizeScalar(u8, o.browse_filter.items, ' ');
+            while (words.next()) |word| {
+                if (!containsIgnoreCase(text, word)) break;
+            } else {
+                buf[count] = i;
+                count += 1;
+            }
+        }
+        return buf[0..count];
+    }
+
+    /// Typing searches, so letters can't also be shortcuts here. Arrows
+    /// and Tab move through what's left, and Enter opens it.
     fn browse(o: *Overlay, pressed: tui.Key) !void {
-        if (move(&o.selected, browse_rows.len, pressed)) return;
+        var buf: [browse_rows.len]usize = undefined;
+        const matches = o.browseMatches(&buf);
+        o.selected = @min(o.selected, matches.len -| 1);
+        if (move(&o.selected, matches.len, pressed)) return;
         switch (pressed.code) {
-            .tab => o.selected = (o.selected + 1) % browse_rows.len,
-            .enter => try o.activate(),
-            .character => if (!pressed.ctrl and !pressed.alt) switch (pressed.char) {
-                'j' => o.selected = (o.selected + 1) % browse_rows.len,
-                'k' => o.selected = (o.selected + browse_rows.len - 1) % browse_rows.len,
-                'q' => o.open = false,
-                ' ' => try o.activate(),
-                else => {},
+            .tab => if (matches.len > 0) {
+                o.selected = (o.selected + if (pressed.shift) matches.len - 1 else 1) % matches.len;
+            },
+            .enter => if (matches.len > 0) try o.activate(matches[o.selected]),
+            .backspace, .delete => {
+                popQuery(&o.browse_filter);
+                o.selected = 0;
+            },
+            .character => {
+                if (pressed.ctrl and pressed.char == 'u') {
+                    o.browse_filter.clearRetainingCapacity();
+                } else if (!pressed.ctrl and !pressed.alt) {
+                    var text: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(pressed.char, &text) catch return;
+                    try o.appendQuery(&o.browse_filter, text[0..n]);
+                } else return;
+                o.selected = 0;
             },
             else => {},
         }
     }
 
-    fn activate(o: *Overlay) !void {
-        switch (o.selected) {
+    fn activate(o: *Overlay, row: usize) !void {
+        switch (row) {
             0 => o.beginProviders(),
-            1 => o.beginRoles(),
-            2 => {
+            1 => {
                 o.adding = false;
                 try o.beginField(.decider);
             },
-            3 => o.beginThemes(),
+            2 => o.beginThemes(),
             else => try o.toggleStats(),
         }
     }
@@ -670,6 +902,12 @@ pub const Overlay = struct {
 
     /// Default comes first, then the saved roles. The last row adds one.
     fn pickingRole(o: *Overlay, pressed: tui.Key) !void {
+        // Tab brought the picker here, so Tab takes it back.
+        if (pressed.code == .tab and o.roles_return == .models) {
+            o.mode = .models;
+            o.status.clearRetainingCapacity();
+            return;
+        }
         const count = o.saved.roles.items.len + 2;
         if (move(&o.role_index, count, pressed)) return;
         if (pressed.code == .character and !pressed.ctrl and !pressed.alt) switch (pressed.char) {
@@ -681,6 +919,9 @@ pub const Overlay = struct {
         };
         const opens = pressed.code == .enter or (pressed.code == .character and (pressed.char == ' ' or pressed.char == 'a'));
         if (!opens) return;
+        // Going into a role leaves the picker behind for good; coming
+        // back to it would show one role's list under another's name.
+        o.roles_return = null;
         o.status.clearRetainingCapacity();
         if (o.role_index == count - 1) {
             o.adding = true;
@@ -699,13 +940,22 @@ pub const Overlay = struct {
             o.removing = false;
             return;
         }
+        // The composer's keys work here too, wherever the cursor is.
+        if (pressed.code == .tab and pressed.shift) return o.nextThinking(false);
+        if (pressed.code == .character and pressed.alt and (pressed.char == 't' or pressed.char == 'T'))
+            return o.nextThinking(pressed.char == 'T');
         if (pressed.code != .enter and !(pressed.code == .character and pressed.char == ' ' and !pressed.ctrl)) return;
-        if (o.onDefault()) return if (o.role_row == 0) o.beginRoleModels() else o.nextMode();
+        if (o.onDefault()) return switch (o.role_row) {
+            0 => o.beginRoleModels(),
+            1 => o.nextThinking(false),
+            else => o.nextMode(),
+        };
         switch (o.role_row) {
             0 => try o.beginRoleModels(),
             1 => try o.beginField(.description),
             2 => try o.beginField(.prompt),
-            3 => {
+            3 => try o.nextThinking(false),
+            4 => {
                 if (o.draft.auto()) return o.setStatus(true, "Choose a model first; auto picks run without a mode");
                 const id = o.draft.provider orelse o.homeId();
                 const anthropic = (if (auth.find(id)) |def| def.protocol else o.saved.protocol orelse .chat) == .anthropic;
@@ -731,6 +981,34 @@ pub const Overlay = struct {
                 } else try o.status.print(o.gpa, "Removed {s}", .{o.draft.name});
             },
         }
+    }
+
+    /// Steps the draft's thinking through what its model takes, and
+    /// saves it where it lands.
+    fn nextThinking(o: *Overlay, backwards: bool) !void {
+        if (o.draft.auto())
+            return o.setStatus(true, "Choose a model first; m.agent --thinking sets a level for one run");
+        if (o.draft.model.len == 0) return o.setStatus(true, "Choose a model first");
+        const levels = o.roleLevels(o.draft);
+        if (levels.len == 0) {
+            o.status_bad = false;
+            o.status.clearRetainingCapacity();
+            return o.status.print(o.gpa, "{s} documents no thinking control for {s}", .{ o.draft.provider orelse o.homeId(), o.draft.model });
+        }
+        const next = thinking.cycle(levels, o.draft.thinking orelse .auto, backwards);
+        if (o.onDefault()) {
+            if (next == .auto) {
+                _ = o.saved.unset(.thinking) catch return o.setStatus(true, o.saved.message);
+                o.saved.load() catch return o.setStatus(true, o.saved.message);
+            } else _ = o.saved.setText(.thinking, @tagName(next)) catch return o.setStatus(true, o.saved.message);
+            o.draft = o.defaultRole();
+            o.status.clearRetainingCapacity();
+            o.status_bad = false;
+            return o.status.print(o.gpa, "Thinking {t} from the next start · Shift-Tab in the composer for this session", .{next});
+        }
+        var role = o.draft;
+        role.thinking = if (next == .auto) null else next;
+        if (try o.saveRole(role)) try o.setStatus(false, "Saved · applies to the next subagent");
     }
 
     fn saveRole(o: *Overlay, role: settings_mod.Role) !bool {
@@ -760,6 +1038,8 @@ pub const Overlay = struct {
             .model = o.currentModel() orelse "",
             .provider = if (o.saved.base_url == null) if (o.currentProvider()) |def| def.id else null else null,
             .mode = o.saved.mode,
+            .thinking = o.saved.thinking,
+            .thinking_levels = o.saved.thinking_levels,
             .description = "what mcode starts on",
         };
     }
@@ -804,6 +1084,10 @@ pub const Overlay = struct {
     }
 
     fn beginRoleModels(o: *Overlay) !void {
+        try o.beginRoleModelsFrom(.role);
+    }
+
+    fn beginRoleModelsFrom(o: *Overlay, return_mode: ?Mode) !void {
         o.picking_role = true;
         // A custom model is only saved back onto the endpoint whose
         // catalog listed it.
@@ -815,7 +1099,7 @@ pub const Overlay = struct {
             "auto"
         else
             try std.fmt.allocPrint(o.saved.arena, "{s}/{s}", .{ o.draft.provider orelse o.homeId(), o.draft.model });
-        try o.fetch(.role, &.{"--mcode-catalog"});
+        try o.fetch(return_mode, &.{"--mcode-catalog"});
     }
 
     /// Default saves through the startup selection, so choosing from
@@ -824,17 +1108,22 @@ pub const Overlay = struct {
         const id = providerOf(choice);
         if (id.len == choice.len) return o.setStatus(true, "That catalog entry doesn't name a provider");
         const model = choice[id.len + 1 ..];
-        o.saved.selectModel(if (eql(id, "custom")) null else id, o.target_base, model) catch
+        const chosen = o.chosenThinking(choice);
+        o.saved.selectModelThinking(if (eql(id, "custom")) null else id, o.target_base, model, chosen.level, chosen.published) catch
             return o.setStatus(true, o.saved.message);
+        o.cancelJob();
         o.changed = true;
+        o.picked = true;
         o.role_index = 0;
         o.draft = o.defaultRole();
+        o.roles_return = null;
         o.mode = .role;
         if (o.signed_out) o.open = false;
         o.status_bad = false;
         o.status.clearRetainingCapacity();
-        try o.status.print(o.gpa, "Saved {s} · applies next launch", .{choice});
-        if (o.saved.override(.model)) |name| try o.status.print(o.gpa, " · {s} still wins", .{name});
+        try o.status.print(o.gpa, "Saved {s}", .{choice});
+        if (o.saved.thinking) |level| try o.status.print(o.gpa, " · {t} thinking", .{level});
+        if (o.saved.override(.model)) |name| try o.status.print(o.gpa, " · {s} still wins at launch", .{name});
     }
 
     fn chooseRoleModel(o: *Overlay, choice: []const u8) !void {
@@ -848,7 +1137,17 @@ pub const Overlay = struct {
         role.model = if (auto) "auto" else try arena.dupe(u8, choice[id.len + 1 ..]);
         // A mode is chosen for one model.
         role.mode = null;
+        const chosen = o.chosenThinking(choice);
+        role.thinking_levels = chosen.published;
+        role.thinking = if (auto) null else if (chosen.level) |level|
+            (if (level == .auto) null else level)
+        else if (role.thinking) |level|
+            (if (thinking.supports(o.roleLevels(role), level)) level else null)
+        else
+            null;
         if (!try o.saveRole(role)) return;
+        o.cancelJob();
+        o.roles_return = null;
         o.mode = .role;
         o.status_bad = false;
         o.status.clearRetainingCapacity();
@@ -987,11 +1286,121 @@ pub const Overlay = struct {
         }
     }
 
+    /// The highlighted model and the levels it takes: what its catalog
+    /// published where it published any, and the documented table
+    /// otherwise. Null for an `auto` entry, which has no model yet.
+    const Highlighted = struct { entry: []const u8, id: []const u8, model: []const u8, levels: []const thinking.Level, published: bool };
+
+    fn highlighted(o: *Overlay, buf: *[10]thinking.Level) ?Highlighted {
+        if (o.filtered.items.len == 0) return null;
+        const at = o.filtered.items[o.model_index];
+        const entry = o.models.items[at];
+        if (eql(entry, "auto")) return null;
+        const id = if (o.picking_role) providerOf(entry) else if (o.target_provider) |def| def.id else "custom";
+        const model = if (o.picking_role and id.len < entry.len) entry[id.len + 1 ..] else entry;
+        if (thinking.decodeInto(o.model_levels.items[at], buf)) |levels|
+            return .{ .entry = entry, .id = id, .model = model, .levels = levels, .published = true };
+        const protocol = if (auth.find(id)) |def| def.protocol else o.saved.protocol orelse .chat;
+        return .{
+            .entry = entry,
+            .id = id,
+            .model = model,
+            .levels = thinking.offered(id, .{ .anthropic = protocol == .anthropic, .responses = protocol == .responses }, model),
+            .published = false,
+        };
+    }
+
+    /// What Enter would save for this model: a level chosen beside it,
+    /// the one already saved where it's the model already in use, or
+    /// auto for a model nobody has chosen a level for.
+    fn shownThinking(o: *Overlay, entry: []const u8) thinking.Level {
+        if (o.picked_thinking) |level| if (eql(o.picked_for, entry)) return level;
+        const wanted = o.wanted_model orelse return .auto;
+        if (!eql(wanted, entry)) return .auto;
+        return (if (o.picking_role) o.draft.thinking else o.saved.thinking) orelse .auto;
+    }
+
+    fn cycleThinking(o: *Overlay, backwards: bool) !void {
+        var buf: [10]thinking.Level = undefined;
+        const found = o.highlighted(&buf) orelse
+            return o.setStatus(false, "Auto has no model yet; m.agent --thinking sets a level for one run");
+        if (found.levels.len == 0) {
+            o.status_bad = false;
+            o.status.clearRetainingCapacity();
+            return o.status.print(o.gpa, "{s} documents no thinking control for {s}", .{ found.id, found.model });
+        }
+        o.picked_thinking = thinking.cycle(found.levels, o.shownThinking(found.entry), backwards);
+        o.picked_for = found.entry;
+        o.status.clearRetainingCapacity();
+    }
+
+    /// A level to save with this entry, and the published set beside it.
+    /// Null where nobody cycled anything, so a saved level the new
+    /// model still offers stays.
+    fn chosenThinking(o: *Overlay, entry: []const u8) struct { level: ?thinking.Level, published: ?[]const thinking.Level } {
+        var buf: [10]thinking.Level = undefined;
+        const found = o.highlighted(&buf) orelse return .{ .level = null, .published = null };
+        if (!eql(found.entry, entry)) return .{ .level = null, .published = null };
+        return .{
+            .level = if (o.picked_thinking != null and eql(o.picked_for, entry)) o.picked_thinking else null,
+            .published = if (found.published) o.saved.arena.dupe(thinking.Level, found.levels) catch null else null,
+        };
+    }
+
+    /// The levels a saved role's model takes, for its Thinking row.
+    fn roleLevels(o: *Overlay, role: settings_mod.Role) []const thinking.Level {
+        if (role.thinking_levels) |levels| return levels;
+        const id = role.provider orelse o.homeId();
+        const protocol = if (auth.find(id)) |def| def.protocol else o.saved.protocol orelse .chat;
+        return thinking.offered(id, .{ .anthropic = protocol == .anthropic, .responses = protocol == .responses }, role.model);
+    }
+
     fn pickingModel(o: *Overlay, pressed: tui.Key) !void {
-        if (o.job != null) return;
-        if (move(&o.model_index, o.filtered.items.len, pressed)) return;
-        if (o.tabs.items.len > 0 and (pressed.code == .tab or pressed.code == .left or pressed.code == .right)) {
-            const back_one = pressed.code == .left or pressed.shift;
+        // Plain letters filter, so Tab is what switches roles. It works
+        // while the catalog is still loading, and the list — filter and
+        // all — is waiting when Tab comes back.
+        // Shift-Tab cycles the highlighted model's thinking, here as in
+        // the composer, and Enter saves the level with the model.
+        if (pressed.code == .tab and pressed.shift) return o.cycleThinking(false);
+        if (pressed.code == .character and pressed.alt and (pressed.char == 't' or pressed.char == 'T'))
+            return o.cycleThinking(pressed.char == 'T');
+        if (pressed.code == .tab and o.picking_role) {
+            o.roles_return = .models;
+            o.role_index = 0;
+            for (o.saved.roles.items, 0..) |role, i| if (eql(role.name, o.draft.name)) {
+                o.role_index = i + 1;
+            };
+            return o.beginRoles();
+        }
+        // Beside the sidebar, ←→ pick a column and ↑↓ move within it.
+        // A row of tabs has no column to enter: ←→ change provider.
+        const columns = o.sidebar and o.tabs.items.len > 2;
+        if (columns and (pressed.code == .left or pressed.code == .right)) {
+            o.in_sidebar = pressed.code == .left;
+            return;
+        }
+        if (columns and o.in_sidebar) {
+            if (move(&o.tab, o.tabs.items.len, pressed)) {
+                o.touched = true;
+                o.model_index = 0;
+                return o.rebuildFilter();
+            }
+            // Enter steps into the provider's models rather than
+            // choosing one that was never highlighted.
+            const enter = pressed.code == .enter;
+            o.in_sidebar = false;
+            if (enter) return;
+        }
+        if (move(&o.model_index, o.filtered.items.len, pressed)) {
+            o.touched = true;
+            return;
+        }
+        switch (pressed.code) {
+            .left, .right, .backspace, .delete, .character => o.touched = true,
+            else => {},
+        }
+        if (!columns and o.tabs.items.len > 0 and (pressed.code == .left or pressed.code == .right)) {
+            const back_one = pressed.code == .left;
             o.tab = (o.tab + if (back_one) o.tabs.items.len - 1 else 1) % o.tabs.items.len;
             o.model_index = 0;
             return o.rebuildFilter();
@@ -999,11 +1408,7 @@ pub const Overlay = struct {
         switch (pressed.code) {
             .enter => try o.chooseModel(),
             .backspace, .delete => {
-                if (o.filter.items.len > 0) {
-                    var end = o.filter.items.len - 1;
-                    while (end > 0 and o.filter.items[end] & 0xC0 == 0x80) end -= 1;
-                    o.filter.shrinkRetainingCapacity(end);
-                }
+                popQuery(&o.filter);
                 o.model_index = 0;
                 try o.rebuildFilter();
             },
@@ -1027,20 +1432,32 @@ pub const Overlay = struct {
         const model = o.models.items[o.filtered.items[o.model_index]];
         if (o.picking_role) return o.chooseRoleModel(model);
         const def = o.target_provider;
-        o.saved.selectModel(if (def) |d| d.id else null, o.target_base, model) catch
+        const chosen = o.chosenThinking(model);
+        o.saved.selectModelThinking(if (def) |d| d.id else null, o.target_base, model, chosen.level, chosen.published) catch
             return o.setStatus(true, o.saved.message);
+        o.cancelJob();
         o.changed = true;
-        o.mode = .browse;
+        o.picked = true;
         o.signing_in = false;
         if (o.signed_out) o.open = false;
-        o.selected = 1;
+        // A login that started in `/model` ends on the model it chose,
+        // not on a settings list nobody asked for.
+        if (o.home == .model) {
+            o.role_index = 0;
+            o.role_row = 0;
+            o.draft = o.defaultRole();
+            o.mode = .role;
+        } else {
+            o.mode = .browse;
+            o.selected = 0;
+        }
         o.status_bad = false;
         o.status.clearRetainingCapacity();
         if (def) |d|
-            try o.status.print(o.gpa, "Saved {s}/{s} · applies next launch", .{ d.id, model })
+            try o.status.print(o.gpa, "Saved {s}/{s}", .{ d.id, model })
         else
-            try o.status.print(o.gpa, "Saved {s} · applies next launch", .{model});
-        if (o.saved.override(.model)) |name| try o.status.print(o.gpa, " · {s} still wins", .{name});
+            try o.status.print(o.gpa, "Saved {s}", .{model});
+        if (o.saved.override(.model)) |name| try o.status.print(o.gpa, " · {s} still wins at launch", .{name});
     }
 
     fn enteringKey(o: *Overlay, pressed: tui.Key) !void {
@@ -1108,9 +1525,13 @@ pub const Overlay = struct {
     }
 
     fn appendFilter(o: *Overlay, text: []const u8) !void {
+        try o.appendQuery(&o.filter, text);
+    }
+
+    fn appendQuery(o: *Overlay, query: *std.ArrayList(u8), text: []const u8) !void {
         for (text) |c| {
             if (c == '\n' or c == '\r') break;
-            if (c >= 0x20 and c != 0x7f and o.filter.items.len < 128) try o.filter.append(o.gpa, c);
+            if (c >= 0x20 and c != 0x7f and query.items.len < 128) try query.append(o.gpa, c);
         }
     }
 
@@ -1118,17 +1539,19 @@ pub const Overlay = struct {
         const wanted_height: usize = switch (o.mode) {
             .browse => 12,
             .key => if (size.cols >= logo_min_cols + 6) 18 else 11,
+            // Room for the providers above a whole logo.
+            .models => 22,
             else => 18,
         };
         const height = @min(size.rows, wanted_height);
         const frame = try canvas.begin(.{ .cols = size.cols, .rows = height });
         if (height < 3 or size.cols < 12) {
-            _ = try tui.drawPreview(frame.sub(0, 0, size.cols, 1), "Settings · Esc close", accent);
+            _ = try tui.drawPreview(frame.sub(0, 0, size.cols, 1), if (o.home == .model) "Model · Esc close" else "Settings · Esc close", accent);
             return .{ .row = 0, .col = 0 };
         }
         const width = @min(size.cols, 82);
         const x = (size.cols - width) / 2;
-        const inner = try (tui.Panel{ .title = "Settings", .border = .rounded, .style = border }).draw(frame.sub(x, 0, width, height));
+        const inner = try (tui.Panel{ .title = if (o.home == .model) "Model" else "Settings", .border = .rounded, .style = border }).draw(frame.sub(x, 0, width, height));
         const content = inner.sub(2, 0, inner.cols -| 4, inner.rows);
 
         const subtitle: usize = @intFromBool(inner.rows >= 7);
@@ -1139,19 +1562,14 @@ pub const Overlay = struct {
         if (subtitle > 0) {
             var buf: [256]u8 = undefined;
             const text: []const u8 = switch (o.mode) {
-                .browse => "Provider logins and model selection · this session keeps running",
+                .browse => "Logins, theme and stats · /model picks models and roles",
                 .providers => if (o.signing_in) "Choose a provider to sign in to" else "Choose a provider · Enter signs in when needed",
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
                 .roles => "Default is what mcode starts on · the rest are for subagents",
                 .themes => if (themeAt(o.theme_index)) |t| t.about else theme.terminal_about,
                 .role => if (o.onDefault()) "Role default · what mcode starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
                 .field => if (o.field == .decider) "Decision model · judges roles and answers m.decide" else if (o.field == .name) "Add a role" else std.fmt.bufPrint(&buf, "{s} {s}", .{ if (o.adding) "Add role" else "Role", o.draft.name }) catch "Role",
-                .models => if (o.picking_role)
-                    std.fmt.bufPrint(&buf, "Model for {s} · from every provider you're signed in to", .{o.draft.name}) catch "Models"
-                else if (o.target_provider) |def|
-                    std.fmt.bufPrint(&buf, "Model for default · fetched from the {s} catalog", .{def.name}) catch "Models"
-                else
-                    "Model for default · fetched from the custom endpoint",
+                .models => o.modelsSubtitle(&buf),
             };
             _ = try tui.drawPreview(content.sub(0, y, content.cols, 1), text, dim);
             y += subtitle + gap;
@@ -1180,31 +1598,80 @@ pub const Overlay = struct {
             y += 1;
         }
         _ = try tui.drawPreview(content.sub(0, y, content.cols, 1), switch (o.mode) {
-            .browse => "↑↓ move · Enter open · Esc close",
+            .browse => if (o.browse_filter.items.len > 0) "↑↓ move · Enter open · Ctrl-U clear · Esc clear" else "Type to search · ↑↓ move · Enter open · Esc close",
             .providers => if (o.signing_in) "↑↓ move · Enter sign in · Esc back" else "↑↓ move · Enter choose or sign in · L sign in again · Esc back",
             .key => "Enter sign in · Esc back",
             .login => if (o.awaiting_code) "Enter continue · Esc cancel" else "Waiting for sign-in · Esc cancels it",
-            .roles => "↑↓ move · Enter open · A add · Esc back",
+            .roles => if (o.roles_return == .models) "↑↓ move · Enter open · A add · Tab picker · Esc picker" else "↑↓ move · Enter open · A add · Esc close",
             .themes => "↑↓ preview · Enter keep · Esc back without keeping it",
             .role => "↑↓ move · Enter change · Esc back",
             .field => if (o.field == .prompt) "Enter save · Ctrl-J new line · Ctrl-U clear · Esc cancel" else if (o.adding) "Enter continue · Esc cancel" else "Enter save · Esc cancel",
-            .models => if (o.job != null) "Fetching the catalog · Esc cancels it" else if (o.tabs.items.len > 2) "↑↓ move · ←→ provider · type to filter · Enter choose · Esc back" else "↑↓ move · type to filter · Enter choose · Esc back",
+            .models => if (o.job != null and o.models.items.len == 0)
+                (if (o.picking_role) "Fetching the catalog · Tab roles · Esc cancels it" else "Fetching the catalog · Esc cancels it")
+            else if (o.sidebar and o.tabs.items.len > 2)
+                (if (o.in_sidebar)
+                    "↑↓ provider · → models · type filters · Enter open · Esc"
+                else if (o.picking_role)
+                    "↑↓ move · ← providers · Tab roles · type filters · Enter choose · Esc"
+                else
+                    "↑↓ move · ← providers · type to filter · Enter choose · Esc back")
+            else if (o.picking_role and o.tabs.items.len > 2)
+                "↑↓ move · ←→ provider · Tab roles · type filters · Enter choose · Esc"
+            else if (o.picking_role)
+                "↑↓ move · Tab roles · type to filter · Enter choose · Esc"
+            else
+                "↑↓ move · type to filter · Enter choose · Esc back",
         }, dim);
         return cursor;
     }
 
-    fn drawBrowse(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
-        var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
-        const step: usize = if (body.rows >= browse_rows.len * 2 - 1) 2 else 1;
-        const first = firstRow(o.selected, browse_rows.len, body.rows);
-        for (first..@min(browse_rows.len, first + body.rows)) |i| {
-            const row = (i - first) * step;
-            const selected = i == o.selected;
-            if (selected) {
-                _ = try body.text(0, row, "›", accent);
-                cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
-            }
-            _ = try body.text(2, row, browse_rows[i], if (selected) accent else .{});
+    /// What the picker is choosing for, in the catalog's exact spelling.
+    /// Default also names this session's model when a flag or an env var
+    /// put it somewhere else, since `/model` is where that exact form
+    /// has always lived and the footer may be showing a readable name.
+    fn modelsSubtitle(o: *Overlay, buf: []u8) []const u8 {
+        if (o.picking_role) {
+            var model_buf: [320]u8 = undefined;
+            const chosen = o.roleModel(&model_buf, o.draft);
+            if (o.onDefault() and o.active_label.len > 0 and !eql(o.active_label, chosen))
+                return std.fmt.bufPrint(buf, "session {s} · default {s}", .{ o.active_label, chosen }) catch "Models";
+            return std.fmt.bufPrint(buf, "{s} · {s}", .{ o.draft.name, chosen }) catch "Models";
+        }
+        if (o.target_provider) |def|
+            return std.fmt.bufPrint(buf, "Model for default · fetched from the {s} catalog", .{def.name}) catch "Models";
+        return "Model for default · fetched from the custom endpoint";
+    }
+
+    fn drawBrowse(o: *Overlay, full: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        // The search row is always there and the panel keeps its height
+        // as the list shrinks, so typing doesn't make anything jump.
+        var search_buf: [192]u8 = undefined;
+        const search = if (o.browse_filter.items.len == 0)
+            "Search: type a setting"
+        else
+            std.fmt.bufPrint(&search_buf, "Search: {s}", .{o.browse_filter.items}) catch "Search:";
+        _ = try tui.drawPreview(full.sub(0, 0, full.cols, 1), search, dim);
+        const cursor: tui.Position = .{
+            .row = 1 + body_y,
+            .col = panel_x + 3 + @min(full.cols -| 1, 8 + tui.textWidth(o.browse_filter.items)),
+        };
+        if (full.rows < 2) return cursor;
+        const list = full.sub(0, 1, full.cols, full.rows - 1);
+        var matches_buf: [browse_rows.len]usize = undefined;
+        const matches = o.browseMatches(&matches_buf);
+        if (matches.len == 0) {
+            _ = try tui.drawText(list, "Nothing here matches that · /model picks models and roles", .{ .style = dim });
+            return cursor;
+        }
+        const selected = @min(o.selected, matches.len - 1);
+        const first = firstRow(selected, matches.len, list.rows);
+        for (first..@min(matches.len, first + list.rows)) |at| {
+            const i = matches[at];
+            const row = at - first;
+            const body = list;
+            const chosen = at == selected;
+            if (chosen) _ = try body.text(0, row, "›", accent);
+            _ = try body.text(2, row, browse_rows[i].name, if (chosen) accent else .{});
             if (body.cols <= 18) continue;
             const detail_x: usize = 47;
             const value_room = if (body.cols > detail_x + 8) detail_x - 19 else body.cols - 18;
@@ -1222,20 +1689,9 @@ pub const Overlay = struct {
                     _ = try tui.drawPreview(body.sub(18, row, value_room, 1), "Not signed in", dim);
                 }
             } else if (i == 1) {
-                // The value is default's model. Removing its old row
-                // shouldn't hide what mcode starts on.
-                const model = o.currentModel();
-                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), model orelse "Choose a model", if (model == null) dim else .{});
-                if (body.cols > detail_x + 8) {
-                    var buf: [32]u8 = undefined;
-                    const count = o.saved.roles.items.len + 1;
-                    const text = std.fmt.bufPrint(&buf, "default · {d} role{s}", .{ count, if (count == 1) "" else "s" }) catch "";
-                    _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), text, dim);
-                }
-            } else if (i == 2) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), o.saved.decider orelse "auto", .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "quick yes/no and sorting", dim);
-            } else if (i == 3) {
+            } else if (i == 2) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), theme.nameOf(o.saved.theme), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "colours for the chat", dim);
             } else {
@@ -1273,17 +1729,17 @@ pub const Overlay = struct {
         return cursor;
     }
 
-    /// Puts the logo at the right edge and returns what is left of `body`,
-    /// or all of it when there is no room.
-    fn drawLogo(o: *Overlay, body: tui.View, def: *const auth.Definition) !tui.View {
+    /// Puts the logo at column `at`, the right edge when null, and returns
+    /// what is left of `body`, or all of it when there is no room.
+    fn drawLogo(o: *Overlay, body: tui.View, def: *const auth.Definition, at: ?usize) !tui.View {
         if (body.cols < logo_min_cols or body.rows < logos.rows) return body;
         if (o.logo == null) o.logo = .{ .image = tui.Svg.init(o.gpa) };
-        try o.logo.?.draw(body.sub(body.cols - logos.cols, 0, logos.cols, logos.rows), def);
+        try o.logo.?.draw(body.sub(at orelse body.cols - logos.cols, 0, logos.cols, logos.rows), def);
         return body.sub(0, 0, body.cols - logos.cols - 2, body.rows);
     }
 
     fn drawProviders(o: *Overlay, full: tui.View, panel_x: usize, body_y: usize) !tui.Position {
-        const body = try o.drawLogo(full, &auth.catalog[o.provider]);
+        const body = try o.drawLogo(full, &auth.catalog[o.provider], null);
         const first = firstRow(o.provider, auth.catalog.len, body.rows);
         var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
         const current = o.currentProvider();
@@ -1311,7 +1767,7 @@ pub const Overlay = struct {
 
     fn drawModels(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
         var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
-        if (o.job != null) {
+        if (o.job != null and o.models.items.len == 0) {
             _ = try tui.drawText(body, "Loading models…", .{ .style = dim });
             return cursor;
         }
@@ -1324,17 +1780,29 @@ pub const Overlay = struct {
         if (body.rows >= 3) {
             var buf: [256]u8 = undefined;
             const text = if (o.filter.items.len == 0)
-                std.fmt.bufPrint(&buf, "Type to filter · {d} models", .{o.models.items.len}) catch "Type to filter"
+                std.fmt.bufPrint(&buf, "Type to filter · {d} models{s}", .{ o.models.items.len, if (o.job != null) " · loading more…" else "" }) catch "Type to filter"
             else
                 std.fmt.bufPrint(&buf, "Filter: {s} · {d} of {d}", .{ o.filter.items, o.filtered.items.len, o.models.items.len }) catch "Filter";
             _ = try tui.drawPreview(body.sub(0, 0, body.cols, 1), text, dim);
             list = body.sub(0, 1, body.cols, body.rows - 1);
             list_y += 1;
         }
-        // One provider needs no tabs beside All.
-        if (o.tabs.items.len > 2 and list.rows >= 5) {
-            var tabs: tui.Tabs = .{ .items = o.tabs.items, .selected = o.tab, .selected_style = .{ .fg = .cyan, .bold = true, .underline = true } };
+        // The highlighted model's thinking keeps the bottom row, so the
+        // levels change under the cursor rather than behind another page.
+        const strip: ?tui.View = if (list.rows >= 4) body.sub(0, body.rows - 1, body.cols, 1) else null;
+        if (strip != null) list = list.sub(0, 0, list.cols, list.rows - 1);
+        // One provider needs no tabs beside All. A wide panel stacks them
+        // down the left; a narrow one keeps them in a row.
+        const many = o.tabs.items.len > 2;
+        const sidebar = many and list.cols >= model_logo_min_cols and list.rows >= 5;
+        o.sidebar = sidebar;
+        if (sidebar) {
+            if (o.in_sidebar) cursor = .{ .row = 1 + list_y + o.tab - firstRow(o.tab, o.tabs.items.len, list.rows), .col = panel_x + 3 };
+            list = try o.drawProviderSidebar(list);
+        } else if (many and list.rows >= 5) {
+            var tabs: tui.Tabs = .{ .items = o.tabs.items, .selected = o.tab, .selected_style = tab_selected };
             try tabs.draw(list.sub(0, 0, list.cols, 1));
+            for (0..list.cols) |x| _ = try list.text(x, 1, "─", dim);
             list = list.sub(0, 2, list.cols, list.rows - 2);
             list_y += 2;
         }
@@ -1342,20 +1810,61 @@ pub const Overlay = struct {
             _ = try tui.drawText(list, "Nothing in the catalog matches that filter.", .{ .style = dim });
             return cursor;
         }
-        const first = firstRow(o.model_index, o.filtered.items.len, list.rows);
-        for (0..@min(list.rows, o.filtered.items.len - first)) |row| {
-            const i = first + row;
-            const model = o.models.items[o.filtered.items[i]];
+        const list_x: usize = if (sidebar) sidebar_cols else 0;
+        if (!sidebar) list = try o.drawModelLogo(list);
+        // All reads by provider, in the catalog's own order, rather
+        // than repeating a provider on every row. Headings aren't
+        // choices, so navigation still counts models and only the
+        // drawing knows they take rows.
+        const grouped = o.picking_role and o.tab == 0 and o.tabs.items.len > 2;
+        var display_total = o.filtered.items.len;
+        var selected_display = o.model_index;
+        if (grouped) {
+            var previous: ?[]const u8 = null;
+            for (o.filtered.items, 0..) |at, i| {
+                const entry = o.models.items[at];
+                if (eql(entry, "auto")) continue;
+                const id = providerOf(entry);
+                if (previous == null or !eql(previous.?, id)) {
+                    display_total += 1;
+                    if (i <= o.model_index) selected_display += 1;
+                    previous = id;
+                }
+            }
+        }
+        const first = firstRow(selected_display, display_total, list.rows);
+        var display: usize = 0;
+        var previous: ?[]const u8 = null;
+        for (o.filtered.items, 0..) |at, i| {
+            const model = o.models.items[at];
+            if (grouped and !eql(model, "auto")) {
+                const id = providerOf(model);
+                if (previous == null or !eql(previous.?, id)) {
+                    if (display >= first and display < first + list.rows) {
+                        const name = if (auth.find(id)) |def| def.name else if (eql(id, "custom")) "Custom endpoint" else id;
+                        _ = try tui.drawPreview(list.sub(0, display - first, list.cols, 1), name, .{ .dim = true, .bold = true });
+                    }
+                    display += 1;
+                    previous = id;
+                }
+            }
+            if (display < first or display >= first + list.rows) {
+                display += 1;
+                continue;
+            }
+            const row = display - first;
+            display += 1;
             const selected = i == o.model_index;
+            const focused = !(sidebar and o.in_sidebar);
             if (selected) {
-                _ = try list.text(0, row, "›", accent);
-                cursor = .{ .row = 1 + list_y + row, .col = panel_x + 3 };
+                _ = try list.text(0, row, "›", if (focused) accent else dim);
+                if (focused) cursor = .{ .row = 1 + list_y + row, .col = panel_x + 3 + list_x };
             }
             if (o.wanted_model) |wanted| if (eql(model, wanted)) {
                 _ = try list.text(1, row, "●", good);
             };
             if (list.cols <= 3) continue;
-            const style: tui.Style = if (selected) accent else .{};
+            const style: tui.Style = if (selected and focused) accent else .{};
             if (!o.picking_role) {
                 _ = try tui.drawPreview(list.sub(3, row, list.cols - 3, 1), model, style);
                 continue;
@@ -1367,8 +1876,8 @@ pub const Overlay = struct {
                 _ = try tui.drawPreview(list.sub(@min(5 + used, list.cols), row, list.cols -| (5 + used), 1), what, dim);
                 continue;
             }
-            // The tab already says which provider it is.
-            const shown = if (o.tab == 0) model else model[providerOf(model).len + 1 ..];
+            // A heading or a tab already says which provider it is.
+            const shown = if (grouped or o.tab > 0) model[providerOf(model).len + 1 ..] else model;
             var x = 5 + try tui.drawPreview(list.sub(3, row, list.cols - 3, 1), shown, style);
             var default_buf: [320]u8 = undefined;
             if (o.defaultEntry(&default_buf)) |entry| if (eql(entry, model) and x + tui.textWidth(settings_mod.default_role) <= list.cols) {
@@ -1381,7 +1890,84 @@ pub const Overlay = struct {
                 x += 1 + try list.text(x, row, role.name, .{ .fg = .magenta });
             }
         }
+        if (strip) |row| try o.drawThinking(row);
         return cursor;
+    }
+
+    /// `Thinking  auto  off  low  high  max`, with the chosen one lit.
+    /// The set is the highlighted model's, gaps and all, which is the
+    /// whole point: Claude 4.6 has max and no xhigh, and a generic
+    /// cycle would offer it anyway.
+    fn drawThinking(o: *Overlay, row: tui.View) !void {
+        var buf: [10]thinking.Level = undefined;
+        const found = o.highlighted(&buf) orelse {
+            _ = try tui.drawPreview(row, "Thinking  auto picks a model first · m.agent --thinking for one run", dim);
+            return;
+        };
+        if (found.levels.len == 0) {
+            var text_buf: [192]u8 = undefined;
+            const text = std.fmt.bufPrint(&text_buf, "Thinking  {s} documents no control for this model", .{found.id}) catch "Thinking  no control";
+            _ = try tui.drawPreview(row, text, dim);
+            return;
+        }
+        var x = try row.text(0, 0, "Thinking", dim);
+        const now = o.shownThinking(found.entry);
+        var shown: [11]thinking.Level = undefined;
+        shown[0] = .auto;
+        @memcpy(shown[1..][0..found.levels.len], found.levels);
+        for (shown[0 .. found.levels.len + 1]) |level| {
+            const name = @tagName(level);
+            if (x + 2 + name.len > row.cols) break;
+            x += 2;
+            if (level == now) {
+                for (0..name.len) |i| _ = try row.text(x + i, 0, " ", tab_selected);
+                x += try row.text(x, 0, name, tab_selected);
+            } else x += try row.text(x, 0, name, dim);
+        }
+        const hint = if (found.published) "Shift-Tab · from its catalog" else "Shift-Tab";
+        if (x + 3 + hint.len <= row.cols) _ = try row.text(x + 3 - 1, 0, hint, dim);
+    }
+
+    /// Providers stacked down the left, with the highlighted model's logo
+    /// under them when they leave room. Returns what is left for models.
+    fn drawProviderSidebar(o: *Overlay, area: tui.View) !tui.View {
+        const names = o.tabs.items;
+        const first = firstRow(o.tab, names.len, area.rows);
+        for (0..@min(area.rows, names.len - first)) |row| {
+            const i = first + row;
+            const style: tui.Style = if (i != o.tab) dim else if (o.in_sidebar) tab_selected else accent;
+            if (i == o.tab and o.in_sidebar) for (0..logos.cols) |x| {
+                _ = try area.text(x, row, " ", style);
+            };
+            _ = try tui.drawPreview(area.sub(1, row, logos.cols - 2, 1), names[i], style);
+        }
+        for (0..area.rows) |row| _ = try area.text(logos.cols + 1, row, "│", dim);
+        if (area.rows > names.len + logos.rows and o.filtered.items.len > 0) {
+            if (o.modelProvider()) |def|
+                _ = try o.drawLogo(area.sub(0, area.rows - logos.rows, area.cols, logos.rows), def, 0);
+        }
+        return area.sub(sidebar_cols, 0, area.cols - sidebar_cols, area.rows);
+    }
+
+    /// Whoever serves the highlighted model, if the catalog knows them.
+    fn modelProvider(o: *Overlay) ?*const auth.Definition {
+        if (!o.picking_role) return o.target_provider;
+        const entry = o.models.items[o.filtered.items[o.model_index]];
+        if (!eql(entry, "auto")) return auth.find(providerOf(entry));
+        return if (o.tab > 0) auth.find(o.tabs.items[o.tab]) else null;
+    }
+
+    /// The logo and name of whoever serves the highlighted model, at the
+    /// right of the list, for pickers too small or plain for a sidebar.
+    fn drawModelLogo(o: *Overlay, list: tui.View) !tui.View {
+        if (list.cols < model_logo_min_cols or list.rows < logos.rows) return list;
+        const rest = list.sub(0, 0, list.cols - logos.cols - 2, list.rows);
+        const def = o.modelProvider() orelse return rest;
+        _ = try o.drawLogo(list, def, list.cols - logos.cols);
+        const width = tui.textWidth(def.name);
+        if (list.rows > logos.rows and width <= logos.cols)
+            _ = try list.text(list.cols - logos.cols + (logos.cols - width) / 2, logos.rows, def.name, dim);
+        return rest;
     }
 
     fn drawRoles(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
@@ -1414,6 +2000,17 @@ pub const Overlay = struct {
         return cursor;
     }
 
+    /// `high · Enter cycles auto, off, low, medium, high, max`
+    fn thinkingValue(o: *Overlay, buf: []u8) []const u8 {
+        if (o.draft.auto() or o.draft.model.len == 0) return "auto · choose a model first";
+        const levels = o.roleLevels(o.draft);
+        if (levels.len == 0) return "no documented control";
+        var w: std.Io.Writer = .fixed(buf);
+        w.print("{t} · Enter cycles auto", .{o.draft.thinking orelse .auto}) catch return @tagName(o.draft.thinking orelse .auto);
+        for (levels) |level| w.print(", {t}", .{level}) catch break;
+        return w.buffered();
+    }
+
     fn drawRole(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
         var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
         const rows = o.roleRows();
@@ -1431,12 +2028,14 @@ pub const Overlay = struct {
             var buf: [320]u8 = undefined;
             const value: ?[]const u8 = if (o.onDefault()) switch (i) {
                 0 => o.roleModel(&buf, o.draft),
+                1 => o.thinkingValue(&buf),
                 else => @tagName(o.draft.mode orelse .none),
             } else switch (i) {
                 0 => o.roleModel(&buf, o.draft),
                 1 => o.draft.description,
                 2 => o.draft.prompt,
-                3 => @tagName(o.draft.mode orelse .none),
+                3 => o.thinkingValue(&buf),
+                4 => @tagName(o.draft.mode orelse .none),
                 else => "",
             };
             _ = try tui.drawPreview(body.sub(18, row, body.cols - 18, 1), value orelse "None", if (value == null) dim else .{});
@@ -1461,7 +2060,7 @@ pub const Overlay = struct {
     }
 
     fn drawKey(o: *Overlay, full: tui.View, panel_x: usize, body_y: usize) !tui.Position {
-        const body = try o.drawLogo(full, o.login_provider.?);
+        const body = try o.drawLogo(full, o.login_provider.?, null);
         const used = try tui.drawText(body, "Paste or type the API key. It stays hidden here and goes only to the credential file.", .{ .style = dim });
         const row = @min(body.rows -| 1, used + 1);
         return o.drawSecret(body, row, panel_x, body_y);
@@ -1472,7 +2071,7 @@ pub const Overlay = struct {
         const reserve: usize = if (o.awaiting_code and full.rows >= 4) 2 else 0;
         // A long sign-in URL needs the space more than the logo does.
         const needed = tui.measureSpans(full.cols -| (logos.cols + 2), &.{.{ .text = output }}, .{});
-        const body = if (needed <= full.rows - reserve) try o.drawLogo(full, o.login_provider.?) else full;
+        const body = if (needed <= full.rows - reserve) try o.drawLogo(full, o.login_provider.?, null) else full;
         _ = try tui.drawText(body.sub(0, 0, body.cols, body.rows - reserve), if (output.len > 0) output else "Signing in…", .{});
         if (reserve == 0) return .{ .row = 1 + body_y, .col = panel_x + 3 };
         return o.drawSecret(body, body.rows - 1, panel_x, body_y);
@@ -1512,7 +2111,7 @@ fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
             _ = try tui.drawSpans(v.sub(0, row, v.cols, 1), spans, .{ .wrap = .none });
         }
     }.draw;
-    try line(view, 0, &.{ .{ .text = " › ", .style = .{ .fg = .green, .bold = true } }, .{ .text = "fix the failing test" } });
+    try line(view, 0, &.{ .{ .text = " ▎ ", .style = frame }, .{ .text = "fix the failing test" } });
     try line(view, 2, &.{ .{ .text = " ● ", .style = .{ .fg = .{ .indexed = 141 }, .bold = true } }, .{ .text = "Found it: the cache kept a stale entry." } });
     try line(view, 3, &.{
         .{ .text = "     " },
@@ -1548,10 +2147,8 @@ fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
         });
         if (view.rows > 8) _ = try view.text(view.cols - 1, 8, "│", frame);
     }
-    if (theme.shade(.user)) |s| view.sub(0, 0, view.cols, 1).tint(s);
-    if (theme.shade(.ok)) |s| view.sub(0, 4, view.cols, 2).tint(s);
-    if (theme.shade(.failed)) |s| view.sub(0, 6, view.cols, 1).tint(s);
-    // Last, so it only fills the cells no block claimed.
+    // The preview's own page is the one background left, and it exists
+    // only so a scheme is judged on the terminal it asks for.
     if (theme.page(candidate)) |s| view.tint(s);
 }
 
@@ -1606,6 +2203,14 @@ fn flow(view: ?tui.View, cols: usize, text: []const u8, cursor: usize, skip: usi
     return at;
 }
 
+/// Drops the last character of a query, whole rather than a byte of it.
+fn popQuery(query: *std.ArrayList(u8)) void {
+    if (query.items.len == 0) return;
+    var end = query.items.len - 1;
+    while (end > 0 and query.items[end] & 0xC0 == 0x80) end -= 1;
+    query.shrinkRetainingCapacity(end);
+}
+
 fn containsIgnoreCase(text: []const u8, needle: []const u8) bool {
     if (needle.len > text.len) return false;
     for (0..text.len - needle.len + 1) |i|
@@ -1618,13 +2223,15 @@ fn firstRow(selected: usize, total: usize, rows: usize) usize {
     return @min(selected -| (rows - 1), total -| rows);
 }
 
-/// The single-line `/settings` or `/login` command (or its `./` form).
-/// Pasting a block that mentions one stays a prompt.
-fn panelCommand(text: []const u8) ?enum { settings, login } {
+/// The single-line `/settings`, `/model` or `/login` command (or its
+/// `./` form). Pasting a block that mentions one stays a prompt, and a
+/// longer name that merely starts with one of these isn't claimed.
+fn panelCommand(text: []const u8) ?enum { settings, model, login } {
     const trimmed = std.mem.trim(u8, text, " \t\n");
     if (std.mem.findScalar(u8, trimmed, '\n') != null) return null;
     const name = trimmed[0 .. std.mem.findAny(u8, trimmed, " \t") orelse trimmed.len];
     if (eql(name, "/settings") or eql(name, "./settings")) return .settings;
+    if (eql(name, "/model") or eql(name, "./model")) return .model;
     if (eql(name, "/login") or eql(name, "./login")) return .login;
     return null;
 }
@@ -1695,8 +2302,12 @@ test "Roles are added, given a model from any provider, edited and removed" {
     try o.installModels("claude/opus-5\nclaude/haiku-5\nnvidia/z-ai/glm-5\n");
     try testing.expectEqual(4, o.filtered.items.len);
     try Do.shows(&o, &canvas, alloc, "nvidia");
-    try Do.press(&o, .right);
+    // ← enters the providers, where ↓ moves; Enter steps back out.
+    try Do.press(&o, .left);
+    try Do.press(&o, .down);
     try testing.expectEqual(3, o.filtered.items.len);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .models and !o.in_sidebar);
     try Do.press(&o, .enter);
     try testing.expect(saved.roles.items[0].auto());
     try testing.expectEqualStrings("claude", saved.roles.items[0].provider.?);
@@ -1750,8 +2361,9 @@ test "Settings only logs in and chooses catalog models" {
     var out: std.Io.Writer.Allocating = .init(alloc);
     try canvas.write(&out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "Provider login") != null);
-    try std.testing.expect(std.mem.find(u8, out.written(), "Model") != null);
-    for ([_][]const u8{ "base-url", "protocol", "trace" }) |gone|
+    try std.testing.expect(std.mem.find(u8, out.written(), "Search: type a setting") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "/model picks models and roles") != null);
+    for ([_][]const u8{ "base-url", "protocol", "trace", "Model roles" }) |gone|
         try std.testing.expect(std.mem.find(u8, out.written(), gone) == null);
     _ = try overlay.draw(&canvas, .{ .cols = 40, .rows = 6 });
     try std.testing.expectEqual(@as(usize, 6), canvas.rows);
@@ -1767,11 +2379,15 @@ test "Settings only logs in and chooses catalog models" {
     try std.testing.expect(overlay.mode == .browse and !saved.statsEnabled());
     try overlay.handle(key(.enter));
     try std.testing.expect(saved.statsEnabled() and saved.trace == false);
-    // Default's mode steps through what this endpoint accepts.
-    try overlay.handle(key(.down));
-    try overlay.handle(key(.down));
+    // Default's mode steps through what this endpoint accepts, from
+    // the roles behind /model rather than a settings row.
+    try overlay.openText("/model roles");
+    try std.testing.expect(overlay.home == .model and overlay.mode == .roles);
     try overlay.handle(key(.enter));
+    try overlay.handle(key(.down));
+    // Thinking sits between the model and its mode, and Enter cycles it.
     try overlay.handle(key(.enter));
+    try std.testing.expectEqual(thinking.Level.off, saved.thinking.?);
     try overlay.handle(key(.down));
     try overlay.handle(key(.enter));
     try std.testing.expectEqual(modes.Mode.standard, saved.mode.?);
@@ -1779,7 +2395,8 @@ test "Settings only logs in and chooses catalog models" {
     try std.testing.expectEqual(modes.Mode.none, saved.mode.?);
     try overlay.handle(key(.escape));
     try overlay.handle(key(.escape));
-    try overlay.handle(key(.up));
+    try std.testing.expect(!overlay.open);
+    try overlay.openText("/settings");
     // An unsigned API-key provider asks for a hidden key, not a model.
     try overlay.handle(key(.enter));
     for (auth.catalog, 0..) |def, i| if (eql(def.id, "groq")) {
@@ -1873,6 +2490,34 @@ test "Settings only logs in and chooses catalog models" {
     try std.testing.expect(!overlay.open);
 }
 
+test "A catalog still loading keeps the filter and a moved cursor" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    try env.put("MCODE_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    var saved = try Settings.init(alloc, testing.io, &env);
+    var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved, .picking_role = true, .mode = .models, .open = true };
+    defer o.deinit();
+    o.draft = o.defaultRole();
+
+    // Half a line waits for the rest of it.
+    try o.mergeModels("groq\tg-1\ngroq\tg-2\nclaude\top", false);
+    try testing.expectEqual(2, o.models.items.len);
+    try o.handle(.{ .key = .{ .code = .down } });
+    // An earlier provider arriving doesn't move the row under the cursor.
+    try o.mergeModels("groq\tg-1\ngroq\tg-2\nclaude\topus\n", false);
+    try testing.expectEqualStrings("claude/opus", o.models.items[0]);
+    try testing.expectEqualStrings("groq/g-2", o.models.items[o.filtered.items[o.model_index]]);
+    try o.handle(.{ .paste = "g-" });
+    try o.mergeModels("groq\tg-1\ngroq\tg-2\nclaude\topus\nxai\tg-3\n", true);
+    try testing.expectEqualStrings("g-", o.filter.items);
+    try testing.expectEqual(3, o.filtered.items.len);
+}
+
 test "Default is the first model role, and its picker spans providers without auto" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
@@ -1912,24 +2557,23 @@ test "Default is the first model role, and its picker spans providers without au
         }
     };
 
-    // The main model has no row of its own, and neither does its mode.
-    // Model roles still shows it, so removing the row hides nothing.
+    // Settings has no model row at all now, and says where they went.
     try o.openText("/settings");
-    try testing.expectEqual(5, browse_rows.len);
-    for (browse_rows) |row| try testing.expect(!eql(row, "Model") and !eql(row, "Mode"));
-    try Do.shows(&o, &canvas, alloc, "default · 5 roles");
-    try Do.press(&o, .down);
-    try Do.press(&o, .enter);
+    try testing.expectEqual(4, browse_rows.len);
+    for (browse_rows) |row| try testing.expect(!eql(row.name, "Model") and !eql(row.name, "Mode") and !eql(row.name, "Model roles"));
+    try Do.shows(&o, &canvas, alloc, "/model picks models and roles");
+    try o.openText("/model roles");
     try testing.expect(o.mode == .roles and o.role_index == 0);
     try Do.shows(&o, &canvas, alloc, "custom/mock-1");
     try Do.shows(&o, &canvas, alloc, "what mcode starts on");
 
-    // Default edits only what belongs to it: the concrete model and its
-    // inference mode. Delegation text and removal don't apply.
+    // Default edits only what belongs to it: the concrete model, its
+    // thinking and its inference mode. Delegation text and removal
+    // don't apply.
     try Do.press(&o, .enter);
     try testing.expectEqualStrings("default", o.draft.name);
     try Do.press(&o, .end);
-    try testing.expectEqual(1, o.role_row);
+    try testing.expectEqual(2, o.role_row);
     try Do.press(&o, .enter);
     try testing.expectEqual(modes.Mode.standard, saved.mode.?);
     try Do.press(&o, .home);
@@ -1961,9 +2605,18 @@ test "Default is the first model role, and its picker spans providers without au
     // endpoint or a mode chosen for another model.
     o.mode = .models;
     o.wanted_model = "custom/mock-2";
-    try o.installModels(catalog);
+    // The strip under the list is the highlighted model's own set, with
+    // what its catalog published winning over the table, and Shift-Tab
+    // cycles a level that Enter saves beside the model.
+    try o.installModels("groq/g-2\tlow,high,max\ncustom/mock-2\ncustom/mock-1\nnvidia/z-ai/glm-5\n");
     try o.handle(.{ .paste = "groq g-2" });
+    try Do.shows(&o, &canvas, alloc, "Thinking");
+    try Do.shows(&o, &canvas, alloc, "from its catalog");
+    for (0..3) |_| try o.handle(.{ .key = .{ .code = .tab, .shift = true } });
+    try testing.expectEqual(thinking.Level.max, o.picked_thinking.?);
     try Do.press(&o, .enter);
+    try testing.expectEqual(thinking.Level.max, saved.thinking.?);
+    try testing.expectEqual(@as(usize, 3), saved.thinking_levels.?.len);
     try testing.expectEqualStrings("groq", saved.provider.?);
     try testing.expectEqualStrings("g-2", saved.model.?);
     try testing.expect(saved.base_url == null and saved.protocol == null and saved.mode == null and saved.trace == false);
@@ -1990,6 +2643,173 @@ test "Default is the first model role, and its picker spans providers without au
     try o.handle(.{ .paste = "default" });
     try Do.press(&o, .enter);
     try testing.expect(o.status_bad and o.field == .name);
+}
+
+test "Typing searches settings, while /model owns the grouped picker and roles" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    try env.put("MCODE_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    var saved = try Settings.init(alloc, testing.io, &env);
+    _ = try saved.setText(.base_url, "https://example.com/v1");
+    _ = try saved.setText(.model, "mock-1");
+    _ = try saved.setText(.theme, "dracula");
+    try saved.setRole(.{ .name = "task", .model = "g-2", .provider = "groq" });
+    var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved, .active_label = "anthropic/claude-opus-5-6" };
+    defer o.deinit();
+    defer theme.use(null);
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    const Do = struct {
+        fn press(over: *Overlay, code: tui.Code) !void {
+            try over.handle(.{ .key = .{ .code = code } });
+        }
+        fn typed(over: *Overlay, text: []const u8) !void {
+            for (text) |c| try over.handle(.{ .key = .{ .code = .character, .char = c } });
+        }
+        fn shown(over: *Overlay, c: *tui.Canvas, a: Allocator) ![]const u8 {
+            _ = try over.draw(c, .{ .cols = 90, .rows = 24 });
+            var out: std.Io.Writer.Allocating = .init(a);
+            try c.write(&out.writer);
+            return out.written();
+        }
+        fn matches(over: *Overlay, query: []const u8) ![]usize {
+            over.browse_filter.clearRetainingCapacity();
+            try over.browse_filter.appendSlice(over.gpa, query);
+            over.selected = 0;
+            var buf: [browse_rows.len]usize = undefined;
+            return over.saved.arena.dupe(usize, over.browseMatches(&buf));
+        }
+    };
+
+    try testing.expect(panelCommand("/model") == .model);
+    try testing.expect(panelCommand(" ./model roles ") == .model);
+    try testing.expect(panelCommand("/model\nplease") == null);
+    try testing.expect(panelCommand("/models") == null);
+    try testing.expect(panelCommand("./model-review") == null);
+
+    // Names, kept words and the values on the rows all answer a query.
+    try o.openText("/settings");
+    const height = blk: {
+        _ = try Do.shown(&o, &canvas, alloc);
+        break :blk canvas.rows;
+    };
+    try testing.expectEqualSlices(usize, &.{0}, try Do.matches(&o, "provider"));
+    try testing.expectEqualSlices(usize, &.{0}, try Do.matches(&o, "api key"));
+    try testing.expectEqualSlices(usize, &.{1}, try Do.matches(&o, "decider"));
+    try testing.expectEqualSlices(usize, &.{1}, try Do.matches(&o, "model"));
+    try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "theme"));
+    try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "colours"));
+    try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "dracula"));
+    try testing.expectEqualSlices(usize, &.{3}, try Do.matches(&o, "token"));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 3 }, try Do.matches(&o, "in"));
+    try testing.expectEqualSlices(usize, &.{}, try Do.matches(&o, "roles"));
+    const no_match = try Do.shown(&o, &canvas, alloc);
+    try testing.expect(std.mem.find(u8, no_match, "Nothing here matches that · /model picks") != null);
+    try testing.expectEqual(height, canvas.rows);
+    try Do.press(&o, .enter);
+    try Do.press(&o, .down);
+    try testing.expect(o.open and o.mode == .browse);
+
+    // Letters are query text, not the old browse shortcuts. Esc clears
+    // the query before it closes anything.
+    try Do.press(&o, .escape);
+    try testing.expect(o.open and o.browse_filter.items.len == 0);
+    try Do.typed(&o, "jq k");
+    try testing.expectEqualStrings("jq k", o.browse_filter.items);
+    try testing.expect(o.open);
+    try Do.press(&o, .backspace);
+    try testing.expectEqualStrings("jq ", o.browse_filter.items);
+    try o.handle(.{ .key = .{ .code = .character, .char = 'u', .ctrl = true } });
+    try testing.expectEqual(@as(usize, 0), o.browse_filter.items.len);
+
+    // Movement and Enter act on the matches, not the full rows: the
+    // third match for "in" is token stats, which isn't row two.
+    try Do.typed(&o, "in");
+    try Do.press(&o, .tab);
+    try testing.expectEqual(@as(usize, 1), o.selected);
+    try Do.press(&o, .down);
+    try testing.expectEqual(@as(usize, 2), o.selected);
+    _ = try Do.shown(&o, &canvas, alloc);
+    try testing.expectEqual(height, canvas.rows);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .browse and !saved.statsEnabled());
+    try Do.press(&o, .escape);
+    try testing.expect(o.open and o.browse_filter.items.len == 0);
+    try Do.press(&o, .escape);
+    try testing.expect(!o.open);
+
+    // The picker as /model opens it: default first, every provider
+    // under its own heading, and the exact session model in the
+    // subtitle even though a flag put it elsewhere. Installing the
+    // catalog directly keeps a unit test from spawning itself.
+    o.home = .model;
+    o.open = true;
+    o.mode = .models;
+    o.models_return = null;
+    o.roles_return = null;
+    o.picking_role = true;
+    o.role_index = 0;
+    o.draft = o.defaultRole();
+    o.target_base = saved.base_url;
+    o.wanted_model = "custom/mock-1";
+    try o.installModels("custom/mock-1\ncustom/mock-2\ngroq/g-2\nanthropic/claude-opus-5-6\n");
+    const picker = try Do.shown(&o, &canvas, alloc);
+    for ([_][]const u8{ "Model", "session anthropic/claude-opus-5-6 · default custom/mock-1", "Custom endpoint", "Groq", "Anthropic API", "All", "Tab roles" }) |wanted|
+        try testing.expect(std.mem.find(u8, picker, wanted) != null);
+    // Headings carry the provider, so rows under them don't repeat it.
+    try testing.expect(std.mem.find(u8, picker, "groq/g-2") == null);
+    try testing.expectEqual(@as(usize, 4), o.tabs.items.len);
+    try Do.press(&o, .left);
+    try Do.press(&o, .down);
+    try testing.expectEqual(@as(usize, 1), o.tab);
+    try testing.expectEqual(@as(usize, 2), o.filtered.items.len);
+    try Do.press(&o, .up);
+    try Do.press(&o, .right);
+    try o.handle(.{ .paste = "opus anthropic" });
+    try testing.expectEqual(@as(usize, 1), o.filtered.items.len);
+
+    // Tab reaches the roles without losing the picker, and going into
+    // a role leaves that picker behind for good.
+    try Do.press(&o, .tab);
+    try testing.expect(o.mode == .roles and o.roles_return == .models);
+    try Do.press(&o, .tab);
+    try testing.expect(o.mode == .models);
+    try testing.expectEqualStrings("opus anthropic", o.filter.items);
+    // Choosing lands on the role, and Esc from its list must close
+    // rather than resurrect the picker Tab came from.
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .role and o.roles_return == null);
+    try Do.press(&o, .escape);
+    try Do.press(&o, .down);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .role and o.roles_return == null);
+    try Do.press(&o, .escape);
+    try Do.press(&o, .escape);
+    try testing.expect(!o.open);
+
+    // Direct addresses, the old one included, and a name that isn't a
+    // role lands on the list rather than an empty picker.
+    try o.openText("./model roles");
+    try testing.expect(o.home == .model and o.mode == .roles and o.roles_return == null);
+    try o.openText("/settings roles");
+    try testing.expect(o.home == .model and o.mode == .roles);
+    try o.openText("/model nobody");
+    try testing.expect(o.mode == .roles and o.status_bad);
+    try o.openText("/model roles extra");
+    try testing.expect(o.mode == .roles and o.status_bad);
+
+    // With nowhere to fetch a catalog from, /model starts at the
+    // sign-in that leads to one.
+    _ = try saved.unset(.base_url);
+    _ = try saved.unset(.provider);
+    if (o.store) |*store| store.default_provider = null;
+    try o.openText("/model");
+    try testing.expect(o.home == .model and o.mode == .providers and o.signing_in);
 }
 
 test "Themes preview for real, Esc puts the saved one back, and Enter keeps one" {

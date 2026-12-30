@@ -18,6 +18,7 @@ const settings = @import("settings.zig");
 const Job = @import("settings_job.zig").Job;
 const Trace = @import("../core/trace.zig");
 const watch = @import("../ui/watch.zig");
+const thinking = @import("../provider/thinking.zig");
 
 const ranking_ms = 24 * 60 * 60 * 1000;
 const guessed_ms = 60 * 60 * 1000;
@@ -27,7 +28,7 @@ const max_picks = 6;
 /// Percent of a plan used at which its models give way to the next choice.
 const nearly_spent = 80;
 
-pub const Pick = struct { provider: []const u8, model: []const u8 };
+pub const Pick = struct { provider: []const u8, model: []const u8, levels: []const u8 = "" };
 /// The role with a model filled in. Null means nothing could be chosen and
 /// the parent's model has to do; `note` says why either way.
 pub const Outcome = struct { role: ?settings.Role, note: []const u8 };
@@ -51,6 +52,10 @@ const Picker = struct {
     saved: *settings.Settings,
     store: *auth.Store,
     parent: auth.Auth.Choice,
+    /// Where `--mcode-catalog` writes each provider's models as soon as
+    /// that provider answers, and whose command is which.
+    stream: ?*Io.Writer = null,
+    stream_ids: []const []const u8 = &.{},
 
     fn now(p: *const Picker) i64 {
         return Io.Clock.real.now(p.io).toMilliseconds();
@@ -71,12 +76,17 @@ const Picker = struct {
         const deadline = p.now() + seconds * 1000;
         while (true) {
             var waiting = false;
-            for (jobs, results) |*slot, *result| if (slot.*) |*job| {
+            for (jobs, results, 0..) |*slot, *result, i| if (slot.*) |*job| {
                 const ok = (job.poll(p.gpa, p.io) catch false) orelse {
                     waiting = true;
                     continue;
                 };
                 if (ok) result.* = try p.arena.dupe(u8, job.output.items);
+                if (ok) if (p.stream) |out| {
+                    var lines = models(job.output.items);
+                    while (lines.next()) |found| try out.print("{s}\t{s}\t{s}\n", .{ p.stream_ids[i], found.model, found.levels });
+                    try out.flush();
+                };
                 job.deinit(p.gpa, p.io);
                 slot.* = null;
             };
@@ -107,18 +117,36 @@ const Picker = struct {
     fn candidates(p: *Picker, ids: []const []const u8) ![]const Pick {
         const list = try p.arena.alloc([]const []const u8, ids.len);
         for (ids, list) |id, *args| args.* = if (std.mem.eql(u8, id, "custom"))
-            try p.arena.dupe([]const u8, &.{ "models", "--base-url", p.parent.base_url orelse "" })
+            try p.arena.dupe([]const u8, &.{ "models", "--mcode-levels", "--base-url", p.parent.base_url orelse "" })
         else
-            try p.arena.dupe([]const u8, &.{ "models", id });
+            try p.arena.dupe([]const u8, &.{ "models", "--mcode-levels", id });
         var out: std.ArrayList(Pick) = .empty;
+        p.stream_ids = ids;
         for (ids, try p.commands(list, null, 10)) |id, result| {
-            var lines = std.mem.tokenizeScalar(u8, result orelse continue, '\n');
-            while (lines.next()) |model| {
-                if (model.len > 200 or !settings.displayable(model)) continue;
-                try out.append(p.arena, .{ .provider = id, .model = model });
+            var lines = models(result orelse continue);
+            while (lines.next()) |found| {
+                try out.append(p.arena, .{ .provider = id, .model = found.model, .levels = found.levels });
             }
         }
         return out.items;
+    }
+
+    const Models = struct {
+        lines: std.mem.TokenIterator(u8, .scalar),
+
+        fn next(m: *Models) ?struct { model: []const u8, levels: []const u8 } {
+            while (m.lines.next()) |line| {
+                const tab = std.mem.findScalar(u8, line, '\t') orelse line.len;
+                const model = line[0..tab];
+                if (model.len <= 200 and settings.displayable(model))
+                    return .{ .model = model, .levels = if (tab < line.len) line[tab + 1 ..] else "" };
+            }
+            return null;
+        }
+    };
+
+    fn models(text: []const u8) Models {
+        return .{ .lines = std.mem.tokenizeScalar(u8, text, '\n') };
     }
 
     /// Whether a role's work is light or strong, and who judged it. The
@@ -244,6 +272,7 @@ pub fn run(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, role: setti
     watch.send("pick", .{ .index = at, .limits = limits });
     var result = role;
     result.model = picks[at].model;
+    result.thinking_levels = thinking.decode(a.arena, picks[at].levels) catch null;
     // The parent's own endpoint isn't in the catalog when it's a custom one.
     result.provider = if (std.mem.eql(u8, picks[at].provider, "custom")) null else picks[at].provider;
     const by = if (why.len == 0) "" else try std.fmt.allocPrint(a.arena, " by {s}", .{why});
@@ -252,7 +281,7 @@ pub fn run(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, role: setti
 }
 
 /// `--mcode-catalog`: every signed-in provider's models for the settings
-/// panel, one `provider<TAB>model` a line. Providers that listed none are
+/// panel, one `provider<TAB>model<TAB>levels` a line, levels being what the catalog published. Providers that listed none are
 /// named on stderr.
 pub fn printCatalog(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, out: *Io.Writer, err: *Io.Writer) !u8 {
     var parent = saved.choose(.{});
@@ -260,8 +289,8 @@ pub fn printCatalog(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, ou
     var p: Picker = .{ .gpa = gpa, .arena = a.arena, .io = a.io, .env = a.env, .saved = saved, .store = &a.store, .parent = parent };
     const ids = try p.providers(.{ .name = "", .model = "auto" });
     if (ids.len == 0) try err.writeAll("Sign in to a provider first");
+    p.stream = out;
     const all = try p.candidates(ids);
-    for (all) |pick| try out.print("{s}\t{s}\n", .{ pick.provider, pick.model });
     var missing: usize = 0;
     for (ids) |id| {
         for (all) |pick| {

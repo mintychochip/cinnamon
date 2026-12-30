@@ -42,6 +42,7 @@ pub const events = @import("tui/events.zig");
 pub const session = @import("tui/session.zig");
 pub const canvas = @import("tui/canvas.zig");
 pub const widgets = @import("tui/widgets.zig");
+pub const layout = @import("tui/layout.zig");
 pub const markdown = @import("tui/markdown.zig");
 pub const highlight = @import("tui/highlight.zig");
 pub const languages = @import("tui/languages.zig");
@@ -128,13 +129,14 @@ pub const Prompt = struct {
 /// placeholder while it's empty, and a footer under any completion menu.
 /// The strings are borrowed, so they must outlive the editing.
 ///
-/// None of this reaches scrollback. Submitted or cancelled input still
-/// collapses to the plain prompt at full height, and a screen that can't
+/// Almost none of this reaches scrollback. Submitted or cancelled input
+/// collapses to the plain prompt at full height, with only a rail in the
+/// frame's colour down its left edge to say whose words they were, and
+/// a screen that can't
 /// spare eight cells to type in, a draft row, the frame and footer, and a
 /// menu row when choices match gets that same plain prompt live. A footer
 /// row appears only when either side has text, and the right side keeps
-/// its room on narrow terminals. `max_cols` caps the whole editor, plain
-/// scrollback included; zero means no cap.
+/// its room on narrow terminals.
 pub const Chrome = struct {
     placeholder: []const u8 = "",
     /// Where the session is, set into the right of the frame's top edge.
@@ -155,16 +157,20 @@ pub const Chrome = struct {
     footer_style: Style = .{ .dim = true },
     // Italic alone: dim on top of a theme's own muted text isn't legible.
     placeholder_style: Style = .{ .italic = true },
-    max_cols: usize = 0,
     /// Set when a draft starting with `!` runs as a shell command: the
     /// frame takes this style and the footer says so.
     shell_style: ?Style = null,
     /// Set to let `->` at the start of a draft turn on queue mode. The
     /// frame, its title, the prompt and the waiting tasks take this style.
     queue_style: ?Style = null,
-    /// Laid under a submitted prompt once it joins the transcript.
-    sent: ?Shade = null,
 };
+
+/// The rail a submitted prompt keeps, beside every row that has a
+/// gutter for it. One cell in the frame's colour finds a turn in
+/// scrollback as well as a background did, without painting the full
+/// width behind a short sentence or guessing what colour the terminal
+/// behind it is.
+pub const prompt_rail = "▎";
 
 /// A footer icon and what the terminal needs before it can show one.
 /// `setup` is trusted escape bytes — a graphics image transmission,
@@ -179,7 +185,7 @@ pub const Icon = struct {
 };
 
 /// Work in progress, borrowed for one compose. When the chrome has a
-/// footer the status takes its left side in cyan, `metrics` intact after
+/// footer the status takes its left side plainly, `metrics` intact after
 /// it and the shortcuts still on the right while there's room for all
 /// three; a modal or the plain prompt can't show it, and `Draft` says so
 /// rather than letting the phase vanish quietly.
@@ -209,9 +215,35 @@ pub const Modal = struct {
     render: *const fn (*anyopaque, *Canvas, Size) anyerror!Position,
 };
 
+/// A live header above the composer, for a session that hasn't said
+/// anything yet. It stays in the region rather than scrollback, which
+/// is what lets it animate on a timer and lets a modal or a tall draft
+/// take its rows without leaving fragments behind. Submitting calls
+/// `commit` first, so whatever becomes permanent lands above the
+/// prompt in the order somebody saw it.
+pub const Splash = struct {
+    ctx: *anyopaque,
+    active: *const fn (*anyopaque) bool,
+    rows: *const fn (*anyopaque, usize) usize,
+    /// The clock is the editor's, so frames agree with its timeout.
+    draw: *const fn (*anyopaque, View, i64) anyerror!void,
+    commit: *const fn (*anyopaque) anyerror!void,
+    /// Zero keeps the idle prompt from costing any wakeups.
+    interval_ms: i32 = 0,
+};
+
 /// Where Ctrl-V gets a picture. The draft is text, so an image goes in as
 /// a marker its owner recognizes later. Both strings are borrowed: the
 /// marker until the next paste, the problem for as long as it's shown.
+/// A setting the composer cycles without leaving the draft: Shift-Tab
+/// when no completion menu is up, Alt-T and Alt-Shift-T either way.
+/// The hook owns what the levels are and says where it landed, in the
+/// footer until the next key.
+pub const Cycle = struct {
+    ctx: *anyopaque,
+    run: *const fn (*anyopaque, back: bool) ?[]const u8,
+};
+
 pub const ImageSource = struct {
     ctx: *anyopaque,
     paste: *const fn (*anyopaque) Result,
@@ -311,10 +343,15 @@ pub const Editor = struct {
     /// During output a caller can accept submissions immediately. Each
     /// accepted line borrows its storage from history, not the live draft.
     accept: ?*const fn ([]const u8) bool = null,
+    /// Set while work runs that Esc can cancel.
+    interrupt: ?*const fn () void = null,
     modal: ?Modal = null,
+    cycle: ?Cycle = null,
+    splash: ?Splash = null,
     images: ?ImageSource = null,
     /// Why the last image paste failed, in the footer until the next key.
     notice: ?[]const u8 = null,
+    notice_bad: bool = true,
     transcript: ?Transcript = null,
     pending: std.ArrayList([]const u8) = .empty,
     /// Prompts for after the current turn, one turn each, oldest first.
@@ -328,6 +365,20 @@ pub const Editor = struct {
     /// the idle prompt can't inherit a finished turn's spinner.
     status: ?Status = null,
     status_shown: bool = false,
+    /// How much of a task list is finished, set into the frame's bottom
+    /// edge as a line running from 0% to 100%. Unlike `status` it stays
+    /// until its owner clears it, so an unfinished list still shows at
+    /// the idle prompt; a finished one is the owner's to retire. It
+    /// costs no row, and a borderless, plain or submitted prompt has no
+    /// edge to carry it, so nothing of it reaches scrollback.
+    progress: ?Progress = null,
+    /// How full something long-lived is — a model's context — drawn
+    /// into that same bottom edge in the frame's own colour, with no
+    /// label, because the edge filling up says it plainly enough. Task
+    /// progress draws over it in cyan and the end of this fill stays as
+    /// a tick in the frame's colour, so neither reading hides the other.
+    /// Null until both numbers are known, and nothing reaches scrollback.
+    context: ?Fill = null,
     /// The footer icon generation whose setup reached the terminal;
     /// null before the first one and after every screen clear.
     icon_sent: ?u64 = null,
@@ -343,6 +394,20 @@ pub const Editor = struct {
     /// While waiting for a prompt, `readLine` returns an empty line once
     /// this is readable, with the draft kept for the next call.
     wake: std.posix.fd_t = -1,
+
+    /// Finished work out of a known total. The editor derives the
+    /// percentage and the filled length from the same count, so the
+    /// words and the line can't tell different stories.
+    pub const Progress = struct {
+        done: usize,
+        total: usize,
+    };
+
+    /// A used share of a known total, in whatever unit its owner counts.
+    pub const Fill = struct {
+        used: u64,
+        total: u64,
+    };
 
     const Row = struct { start: usize, end: usize, indent: usize };
 
@@ -514,9 +579,9 @@ pub const Editor = struct {
                 // wakes the same wait; it doesn't need a key or a timer.
                 if (!e.term.buffered()) try e.draw(false);
                 const timeout: i32 = if (e.modal) |modal|
-                    if (modal.active(modal.ctx) and modal.polling(modal.ctx)) 50 else -1
+                    if (modal.active(modal.ctx) and modal.polling(modal.ctx)) 50 else e.splashInterval()
                 else
-                    -1;
+                    e.splashInterval();
                 // A modal keeps the screen, so the caller hears afterwards.
                 e.term.wake = if (e.modalActive()) -1 else e.wake;
                 action = try e.applyEvent(try e.term.next(timeout));
@@ -708,6 +773,16 @@ pub const Editor = struct {
         return if (e.modal) |modal| modal.active(modal.ctx) else false;
     }
 
+    fn splashActive(e: *const Editor) bool {
+        if (e.modalActive()) return false;
+        return if (e.splash) |splash| splash.active(splash.ctx) else false;
+    }
+
+    fn splashInterval(e: *const Editor) i32 {
+        if (!e.splashActive() or e.splash.?.interval_ms <= 0) return -1;
+        return e.splash.?.interval_ms;
+    }
+
     /// Set aside everything typed before this modal could be seen: the
     /// undecoded bytes after the queued action, then whatever the kernel
     /// already holds. Without this, `/new\rnext task\r` typed during work
@@ -855,7 +930,9 @@ pub const Editor = struct {
         switch (key.code) {
             .enter => if (modified) try e.insert("\n") else return .submit,
             .tab => if (key.shift) {
-                _ = e.moveChoice(true);
+                // The menu keeps the key while it's up; otherwise the
+                // draft stays exactly as it is and the level moves.
+                if (!e.moveChoice(true)) e.runCycle(false);
             } else if (!try e.completeChoice()) try e.insert("\t"),
             .backspace => if (e.leaveQueue()) {
                 // The hidden arrow deletes like text: only a word delete
@@ -866,7 +943,11 @@ pub const Editor = struct {
                     e.cursor = 1;
                 }
             } else e.remove(if (key.ctrl or key.alt) e.wordStart() else e.before(e.cursor), e.cursor),
-            .escape => e.menu_dismissed = true,
+            // With no menu to close, Esc stops the work in progress.
+            .escape => {
+                if (e.menuCount() == 0) if (e.interrupt) |stop| stop();
+                e.menu_dismissed = true;
+            },
             .up => try e.vertical(true, modified),
             .down => try e.vertical(false, modified),
             .left => e.cursor = if (modified) e.wordStart() else e.before(e.cursor),
@@ -896,6 +977,8 @@ pub const Editor = struct {
                     'd' => e.remove(e.cursor, e.wordEnd()),
                     '<' => try e.recall(0),
                     '>' => try e.recall(e.history.items.len),
+                    't' => e.runCycle(false),
+                    'T' => e.runCycle(true),
                     else => {},
                 } else {
                     var buf: [4]u8 = undefined;
@@ -906,6 +989,14 @@ pub const Editor = struct {
             else => {},
         }
         return .none;
+    }
+
+    fn runCycle(e: *Editor, back: bool) void {
+        const cycle = e.cycle orelse return;
+        if (cycle.run(cycle.ctx, back)) |notice| {
+            e.notice = notice;
+            e.notice_bad = false;
+        }
     }
 
     fn secondCtrlC(e: *Editor) bool {
@@ -921,7 +1012,10 @@ pub const Editor = struct {
         const images = e.images orelse return;
         switch (images.paste(images.ctx)) {
             .marker => |marker| try e.insert(marker),
-            .problem => |problem| e.notice = problem,
+            .problem => |problem| {
+                e.notice = problem;
+                e.notice_bad = true;
+            },
         }
     }
 
@@ -1154,6 +1248,7 @@ pub const Editor = struct {
     /// by the prompt after `present` grew the span for tall content lands
     /// the same as counting from the span the prompt started with.
     fn leave(e: *Editor) !void {
+        if (e.splash) |splash| if (splash.active(splash.ctx)) try splash.commit(splash.ctx);
         e.cursor = e.text.items.len;
         try e.draw(true);
         try e.w.writeByte('\n');
@@ -1299,12 +1394,15 @@ pub const Editor = struct {
     fn render(e: *Editor, screen: Size, full: bool) !Position {
         e.status_shown = false;
         const screen_rows = @max(1, screen.rows);
-        var cols = screen.usable();
-        if (e.chrome) |c| if (c.max_cols > 0) {
-            cols = @min(cols, c.max_cols);
-        };
+        const cols = screen.usable();
         if (!full) if (e.modal) |modal| if (modal.active(modal.ctx))
             return modal.render(modal.ctx, &e.frame, .{ .cols = cols, .rows = screen_rows });
+        // The splash takes the top rows only while the composer still
+        // has a working screen under it. A short terminal or a draft
+        // that needs the room gets the ordinary prompt instead.
+        var splash_rows: usize = if (!full and e.splashActive()) e.splash.?.rows(e.splash.?.ctx, cols) else 0;
+        if (screen_rows -| splash_rows < 5) splash_rows = 0;
+        const body_rows = screen_rows - splash_rows;
         const matches = if (full) 0 else e.menuCount();
         if (matches > 0) e.choice = @min(e.choice, matches - 1);
 
@@ -1319,7 +1417,7 @@ pub const Editor = struct {
             const border: usize = if (c.border == .none) 0 else 1;
             const footer: usize = if (c.footer_left.len > 0 or c.footer_right.len > 0 or e.status != null) 1 else 0;
             const menu_need: usize = @intFromBool(matches > 0);
-            if (cols -| border * 4 >= 8 and screen_rows >= border * 2 + footer + menu_need + 1) {
+            if (cols -| border * 4 >= 8 and body_rows >= border * 2 + footer + menu_need + 1) {
                 chrome = c;
                 if (c.shell_style) |style| if (std.mem.startsWith(u8, e.text.items, "!")) {
                     chrome.?.border_style = style;
@@ -1332,8 +1430,8 @@ pub const Editor = struct {
                 footer_rows = footer;
                 // Waiting tasks sit above the frame, in what the screen
                 // can spare after the draft and the output over it.
-                const spare = screen_rows - (border * 2 + footer + menu_need + 1);
-                if (c.queue_style != null) queue_rows = @min(@min(e.later.items.len, 3), @min(spare, screen_rows / 4));
+                const spare = body_rows - (border * 2 + footer + menu_need + 1);
+                if (c.queue_style != null) queue_rows = @min(@min(e.later.items.len, 3), @min(spare, body_rows / 4));
             }
         };
         // A framed row also pads a cell inside each border. The right one
@@ -1344,8 +1442,8 @@ pub const Editor = struct {
         const indent = if (wanted < draft_cols) wanted else 0;
         try e.layout(draft_cols, indent);
         const at = e.cursorAt();
-        const menu_rows = if (matches == 0) 0 else @min(@min(matches, 5), screen_rows - queue_rows - edge * 2 - footer_rows - 1);
-        const draft_rows = screen_rows - queue_rows - edge * 2 - menu_rows - footer_rows;
+        const menu_rows = if (matches == 0) 0 else @min(@min(matches, 5), body_rows - queue_rows - edge * 2 - footer_rows - 1);
+        const draft_rows = body_rows - queue_rows - edge * 2 - menu_rows - footer_rows;
 
         var first: usize = 0;
         var end = e.rows.items.len;
@@ -1359,9 +1457,15 @@ pub const Editor = struct {
 
         const visible = end - first;
         const composer_rows = edge * 2 + visible + menu_rows + footer_rows;
-        const whole = try e.frame.begin(.{ .cols = cols, .rows = queue_rows + composer_rows });
-        if (queue_rows > 0) try e.drawQueue(whole.sub(edge * 2, 0, cols - edge * 2, queue_rows), chrome.?.queue_style.?);
-        const view = whole.sub(0, queue_rows, cols, composer_rows);
+        // A splash frame spans the screen, with the gap between it and
+        // the composer inside the region. Differential presentation
+        // then retransmits only the rows the animation changed.
+        const total = if (splash_rows > 0) screen_rows else queue_rows + composer_rows;
+        const top = total - queue_rows - composer_rows;
+        const whole = try e.frame.begin(.{ .cols = cols, .rows = total });
+        if (splash_rows > 0) try e.splash.?.draw(e.splash.?.ctx, whole.sub(0, 0, cols, splash_rows), session.milliseconds());
+        if (queue_rows > 0) try e.drawQueue(whole.sub(edge * 2, top, cols - edge * 2, queue_rows), chrome.?.queue_style.?);
+        const view = whole.sub(0, top + queue_rows, cols, composer_rows);
         const queue_draft = chrome != null and e.queueing() != null;
         const draft = if (chrome) |c| area: {
             const interior = try (Panel{ .border = c.border, .style = c.border_style }).draw(view.sub(0, 0, cols, edge * 2 + visible));
@@ -1371,6 +1475,7 @@ pub const Editor = struct {
                 titled = try drawPreview(view.sub(2, 0, cols - 4, 1), if (running) " Queue · runs after this turn " else " Queue · starts right away ", c.border_style);
             }
             if (edge > 0 and cols > titled + 5) try drawProject(view.sub(titled + 3, 0, cols - titled - 5, 1), c);
+            if (edge > 0) try drawBottomEdge(view.sub(0, edge + visible, cols, 1), e.context, e.progress, c);
             break :area interior.sub(edge, 0, draft_cols, visible);
         } else view.sub(0, 0, cols, visible);
         for (e.rows.items[first..end], first..) |row, i| {
@@ -1380,7 +1485,11 @@ pub const Editor = struct {
             // The canvas makes a tab one cell, as the layout counted it.
             _ = try drawRow(draft, row.indent, y, e.text.items[row.start..row.end]);
         }
-        if (full) if (e.chrome) |c| if (c.sent) |shade| view.tint(shade);
+        if (full) if (e.chrome) |c| {
+            for (e.rows.items[first..end], first..) |row, i| {
+                if (row.indent > 0) _ = try draft.text(0, i - first, prompt_rail, c.border_style);
+            }
+        };
         if (chrome) |c| {
             if (e.text.items.len == 0 and c.placeholder.len > 0) {
                 _ = try drawPreview(draft.sub(indent, 0, draft_cols - indent, 1), if (queue_draft) "Queue a task…" else c.placeholder, c.placeholder_style);
@@ -1393,10 +1502,12 @@ pub const Editor = struct {
             const footer = view.sub(0, edge * 2 + visible + menu_rows, cols, 1);
             if (e.notice) |notice| {
                 e.status_shown = e.status != null;
-                try drawStatus(footer, .{ .text = notice }, "", .{ .fg = .yellow }, c.footer_style);
+                try drawStatus(footer, .{ .text = notice }, "", if (e.notice_bad) .{ .fg = .yellow } else .{ .fg = .cyan }, c.footer_style, 28);
             } else if (e.status) |status| {
                 e.status_shown = true;
-                try drawStatus(footer, status, c.footer_right, .{ .fg = .cyan }, c.footer_style);
+                // The spinner and the tool rows carry the colour; a
+                // whole sentence of cyan in the footer just glows.
+                try drawStatus(footer, status, c.footer_right, .{}, c.footer_style, 28);
             } else {
                 // The icon takes its cells off the left, and what's left
                 // keeps the old rules: metrics whole, shortcuts yielding
@@ -1406,14 +1517,16 @@ pub const Editor = struct {
                     rest = footer.sub(used, 0, footer.cols - used, 1);
                 };
                 if (c.footer_note.len > 0) {
-                    try drawStatus(rest, .{ .text = c.footer_left, .metrics = c.footer_note }, c.footer_right, c.footer_style, c.footer_style);
+                    // A model name can clip further than a command can,
+                    // so a paused goal survives a split pane.
+                    try drawStatus(rest, .{ .text = c.footer_left, .metrics = c.footer_note }, c.footer_right, c.footer_style, c.footer_style, 12);
                 } else {
-                    // statusBar clips the left side first, so the summary survives.
+                    // statusBar clips the left side first, so its summary survives.
                     try statusBar(rest, c.footer_left, c.footer_right, c.footer_style);
                 }
             }
         }
-        return .{ .row = queue_rows + edge + at.row - first, .col = edge * 2 + at.col };
+        return .{ .row = top + queue_rows + edge + at.row - first, .col = edge * 2 + at.col };
     }
 
     /// The next tasks, one row each; the last row counts what's left over.
@@ -1493,6 +1606,68 @@ fn drawProject(view: View, c: Chrome) !void {
     _ = try view.text(x, 0, " ", .{});
 }
 
+/// The frame's bottom edge as a progress line: a heavy run for the
+/// finished share, the frame's own dashes for the rest, then the count
+/// and percentage set into the right end the way the project sits in the
+/// top. The label is outside the track rather than over it, so 100%
+/// really reaches the label, and rounded cells never let a started list
+/// look untouched or an unfinished one look full. A narrow frame drops
+/// the count before it gives up a readable track.
+/// The bottom edge carries two readings between its corners. The
+/// context fills it first, heavy dashes in the frame's colour, and the
+/// frame's own thin dashes are what's left — the whole width is the
+/// track, so it reads at any terminal size and costs no row. Rounded
+/// cells never let a started context look untouched or one with room
+/// left look full. Task progress goes over it in cyan, then the last
+/// context cell goes back on as a tick where the task label doesn't
+/// sit: a list two thirds done shouldn't swallow a context a third
+/// full, and the tick is where that context ends.
+fn drawBottomEdge(view: View, context: ?Editor.Fill, tasks: ?Editor.Progress, c: Chrome) !void {
+    var tick: ?usize = null;
+    var style = c.border_style;
+    style.bold = true;
+    style.dim = false;
+    // A heavy frame already draws the thick dash, so its fill goes solid.
+    const glyph = if (c.border == .heavy) "█" else "━";
+    if (context) |fill| if (fill.total > 0 and fill.used > 0 and view.cols > 2) {
+        const track = view.cols - 2;
+        const used = @min(fill.used, fill.total);
+        var cells: usize = @intFromFloat(@round(@as(f64, @floatFromInt(track)) *
+            @as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(fill.total))));
+        cells = @max(cells, 1);
+        if (fill.used < fill.total) cells = @min(cells, track - 1);
+        for (0..cells) |i| _ = try view.text(1 + i, 0, glyph, style);
+        tick = cells;
+    };
+    const p = tasks orelse return;
+    const label_x = (try drawProgress(view, p, c.border)) orelse return;
+    if (tick) |x| if (x < label_x) {
+        _ = try view.text(x, 0, glyph, style);
+    };
+}
+
+fn drawProgress(view: View, p: Editor.Progress, border: Border) !?usize {
+    if (p.total == 0) return null;
+    const done = @min(p.done, p.total);
+    const percent = (done * 100 + p.total / 2) / p.total;
+    var buf: [32]u8 = undefined;
+    var label = std.fmt.bufPrint(&buf, " {d}/{d} · {d}% ", .{ done, p.total, percent }) catch return null;
+    if (view.cols < textWidth(label) + 7)
+        label = std.fmt.bufPrint(&buf, " {d}% ", .{percent}) catch return null;
+    if (view.cols < textWidth(label) + 5) return null;
+    const label_x = view.cols - 2 - textWidth(label);
+    const track = label_x - 1;
+    var fill = (track * done + p.total / 2) / p.total;
+    if (done > 0) fill = @max(fill, 1);
+    if (done < p.total) fill = @min(fill, track - 1);
+    const style: Style = .{ .fg = if (done == p.total) .green else .cyan, .bold = true };
+    // A heavy frame already draws the thick dash, so its fill goes solid.
+    const glyph = if (border == .heavy) "█" else "━";
+    for (0..fill) |i| _ = try view.text(1 + i, 0, glyph, style);
+    _ = try view.text(label_x, 0, label, .{ .fg = style.fg });
+    return label_x;
+}
+
 /// The icon at the footer's left edge plus a blank, or null where it
 /// would leave the text too little room to say anything readable. The
 /// text identifies the session either way, so the icon goes first.
@@ -1505,16 +1680,17 @@ fn drawIcon(view: View, icon: Icon) !?usize {
     return width + 1;
 }
 
-/// The phase first, then its metrics whole, then the shortcuts. A long
+/// The phase first, then its metrics whole, then the right side. A long
 /// command clips with an ellipsis rather than eating the numbers after
-/// it, and on a narrow footer the shortcuts go before either does —
-/// they're the same every turn, and the status isn't.
-fn drawStatus(view: View, status: Status, right: []const u8, text_style: Style, style: Style) !void {
+/// it, and on a narrow footer the right side goes before either does.
+/// `readable` is what the text needs to stay worth reading beside it: a
+/// command wants more of it than a model name does.
+fn drawStatus(view: View, status: Status, right: []const u8, text_style: Style, style: Style, readable: usize) !void {
     const line = status.text[0 .. std.mem.findScalar(u8, status.text, '\n') orelse status.text.len];
     const metrics = textWidth(status.metrics);
     const shortcuts = textWidth(right);
-    // Room for a readable command beside the shortcuts, or no shortcuts.
-    const keep_right = shortcuts > 0 and view.cols >= shortcuts + metrics + 28;
+    // Room for readable text beside the right side, or no right side.
+    const keep_right = shortcuts > 0 and view.cols >= shortcuts + metrics + readable;
     const reserved = (if (metrics > 0) metrics + 2 else 0) + (if (keep_right) shortcuts + 2 else 0);
     const used = try drawPreview(view.sub(0, 0, view.cols -| reserved, 1), line, text_style);
     if (metrics > 0 and used + 2 + metrics <= view.cols)
@@ -1569,6 +1745,41 @@ test "Ctrl-V inserts an image marker that Backspace removes whole" {
     try std.testing.expectEqualStrings("nothing there", e.notice.?);
     _ = try e.applyEvent(.{ .key = .{ .code = .left } });
     try std.testing.expect(e.notice == null);
+}
+
+test "Shift-Tab cycles a setting, and the completion menu keeps it while it's up" {
+    const Fake = struct {
+        steps: i32 = 0,
+        fn run(ctx: *anyopaque, back: bool) ?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.steps += if (back) -1 else 1;
+            return "Thinking: high";
+        }
+    };
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    var fake: Fake = .{};
+    e.cycle = .{ .ctx = &fake, .run = Fake.run };
+    e.setChoices(&.{ .{ .text = "/model", .description = "" }, .{ .text = "/mode", .description = "" } });
+    // A draft with no menu up: the level moves and the text doesn't.
+    try setText(&e, "fix the parser");
+    _ = try e.applyEvent(.{ .key = .{ .code = .tab, .shift = true } });
+    try std.testing.expectEqual(@as(i32, 1), fake.steps);
+    try std.testing.expectEqualStrings("fix the parser", e.text.items);
+    try std.testing.expectEqualStrings("Thinking: high", e.notice.?);
+    _ = try e.applyEvent(.{ .key = .{ .code = .character, .char = 't', .alt = true } });
+    _ = try e.applyEvent(.{ .key = .{ .code = .character, .char = 'T', .alt = true } });
+    try std.testing.expectEqual(@as(i32, 1), fake.steps);
+    // With completions showing, Shift-Tab still moves the choice, and
+    // Alt-T is the way to reach the level without dismissing them.
+    try setText(&e, "/mo");
+    _ = try e.applyEvent(.{ .key = .{ .code = .tab, .shift = true } });
+    try std.testing.expectEqual(@as(i32, 1), fake.steps);
+    try std.testing.expectEqual(@as(usize, 1), e.choice);
+    _ = try e.applyEvent(.{ .key = .{ .code = .character, .char = 't', .alt = true } });
+    try std.testing.expectEqual(@as(i32, 2), fake.steps);
 }
 
 /// Drive the real decoder and key handling, one byte at a time.
@@ -1866,6 +2077,41 @@ test "the frame names the project, dropping the branch then the path's start" {
     }
 }
 
+test "the frame's bottom edge carries progress from 0% to 100% at no height" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    e.chrome = .{ .placeholder = "ask", .border_style = .{}, .footer_style = .{} };
+    const screen = Size{ .cols = 21, .rows = 10 }; // 20 usable
+    for ([_]struct { ?Editor.Progress, []const u8 }{
+        .{ null, "╰──────────────────╯" },
+        .{ .{ .done = 0, .total = 3 }, "╰───────\x1b[36m 0/3 · 0% \x1b[0m─╯" },
+        .{ .{ .done = 2, .total = 3 }, "╰\x1b[1;36m━━━━\x1b[0m──\x1b[36m 2/3 · 67% \x1b[0m─╯" },
+        .{ .{ .done = 3, .total = 3 }, "╰\x1b[1;32m━━━━━\x1b[0m\x1b[32m 3/3 · 100% \x1b[0m─╯" },
+    }) |case| {
+        e.progress = case[0];
+        _ = try e.render(screen, false);
+        // The line is the edge itself, so the composer never grows for it.
+        try std.testing.expectEqual(@as(usize, 3), e.frame.rows);
+        const text = try frameText(&e);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings(case[1], text[std.mem.findScalarLast(u8, text, '\n').? + 1 ..]);
+    }
+    // A frame too narrow for the count keeps the percentage, and nine
+    // tenths rounded into four cells still leaves one unfilled.
+    e.progress = .{ .done = 11, .total = 12 };
+    _ = try e.render(.{ .cols = 13, .rows = 10 }, false);
+    const narrow = try frameText(&e);
+    defer std.testing.allocator.free(narrow);
+    try std.testing.expectEqualStrings("╰\x1b[1;36m━━━\x1b[0m─\x1b[36m 92% \x1b[0m─╯", narrow[std.mem.findScalarLast(u8, narrow, '\n').? + 1 ..]);
+    // Scrollback keeps the plain submitted prompt, progress and all gone.
+    _ = try e.render(screen, true);
+    const sent = try frameText(&e);
+    defer std.testing.allocator.free(sent);
+    try std.testing.expect(std.mem.find(u8, sent, "%") == null);
+}
+
 test "chrome frames the draft, with the menu and footer below it" {
     var buf: [64]u8 = undefined;
     var w = Writer.fixed(&buf);
@@ -1960,17 +2206,17 @@ test "chrome shrinks the draft to fit, falls back when tiny, and leaves scrollba
     var w = Writer.fixed(&buf);
     var e = testEditor(&w);
     defer e.freeAllocations();
-    e.chrome = .{ .placeholder = "ask", .footer_left = "model", .footer_right = "help", .border_style = .{}, .footer_style = .{}, .max_cols = 20 };
+    e.chrome = .{ .placeholder = "ask", .footer_left = "model", .footer_right = "help", .border_style = .{}, .footer_style = .{} };
     const lines = "line\nline\nline\nline\nline\nline\nline\nline\nline\nline\nline\nlast";
 
     // Twelve draft rows on an eight-row screen: five stay visible inside
     // the frame, around the cursor at either end.
     try setText(&e, lines);
-    try std.testing.expectEqual(Position{ .row = 5, .col = 8 }, try e.render(.{ .cols = 101, .rows = 8 }, false));
-    try std.testing.expectEqual(@as(usize, 20), e.frame.cols); // max_cols caps a wide terminal
+    try std.testing.expectEqual(Position{ .row = 5, .col = 8 }, try e.render(.{ .cols = 21, .rows = 8 }, false));
+    try std.testing.expectEqual(@as(usize, 20), e.frame.cols);
     try std.testing.expectEqual(@as(usize, 8), e.frame.rows);
     e.cursor = 0;
-    try std.testing.expectEqual(Position{ .row = 1, .col = 4 }, try e.render(.{ .cols = 101, .rows = 8 }, false));
+    try std.testing.expectEqual(Position{ .row = 1, .col = 4 }, try e.render(.{ .cols = 21, .rows = 8 }, false));
     try std.testing.expectEqual(@as(usize, 8), e.frame.rows);
 
     // A menu takes its rows from the draft too, never from the footer.
@@ -2029,7 +2275,7 @@ test "chrome shrinks the draft to fit, falls back when tiny, and leaves scrollba
     // Scrollback gets every row of the plain prompt at the capped width,
     // with no frame, menu, placeholder or footer left behind.
     try setText(&e, lines);
-    try std.testing.expectEqual(Position{ .row = 11, .col = 6 }, try e.render(.{ .cols = 101, .rows = 8 }, true));
+    try std.testing.expectEqual(Position{ .row = 11, .col = 6 }, try e.render(.{ .cols = 21, .rows = 8 }, true));
     try std.testing.expectEqual(@as(usize, 20), e.frame.cols);
     try std.testing.expectEqual(@as(usize, 12), e.frame.rows);
     const left = try frameText(&e);
@@ -2041,12 +2287,14 @@ test "chrome shrinks the draft to fit, falls back when tiny, and leaves scrollba
     try std.testing.expectEqual(@as(usize, 1), e.frame.rows);
     const submitted = try frameText(&e);
     defer std.testing.allocator.free(submitted);
-    try std.testing.expectEqualStrings("> /", submitted);
+    try std.testing.expectEqualStrings("▎ /", submitted);
     try setText(&e, "aaaaaaaa bbbbbbbb cccc");
     try std.testing.expectEqual(Position{ .row = 1, .col = 6 }, try e.render(.{ .cols = 21, .rows = 10 }, true));
     const wrapped = try frameText(&e);
     defer std.testing.allocator.free(wrapped);
-    try std.testing.expectEqualStrings("> aaaaaaaa bbbbbbbb\n  cccc", wrapped);
+    // Every row keeps the rail, so a wrapped prompt stays one block
+    // without a background behind any of it.
+    try std.testing.expectEqualStrings("▎ aaaaaaaa bbbbbbbb\n▎ cccc", wrapped);
 }
 
 test "a footer icon sends its setup once and yields to status, Bash and width" {
@@ -2108,6 +2356,68 @@ test "a footer icon sends its setup once and yields to status, Bash and width" {
     e.chrome.?.footer_icon.?.generation = 2;
     _ = try e.composeDraft(screen);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.written(), "SETUP"));
+}
+
+test "the context fills the frame's bottom edge and keeps its tick under tasks" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    e.chrome = .{ .border_style = .{ .fg = .magenta }, .footer_style = .{} };
+    const screen = Size{ .cols = 41, .rows = 10 }; // 40 usable, 38 to fill
+
+    // No limit known is a plain edge. A third full is heavy dashes in
+    // the frame's colour, with no label and no row spent on it.
+    _ = try e.render(screen, false);
+    const plain = try frameText(&e);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "━") == null);
+    e.context = .{ .used = 68_000, .total = 200_000 };
+    _ = try e.render(screen, false);
+    try std.testing.expectEqual(@as(usize, 3), e.frame.rows);
+    const idle = try frameText(&e);
+    defer std.testing.allocator.free(idle);
+    const edge = idle[std.mem.findScalarLast(u8, idle, '\n').? + 1 ..];
+    try std.testing.expectEqual(@as(usize, 13), std.mem.count(u8, edge, "━"));
+    try std.testing.expect(std.mem.find(u8, edge, "\x1b[1;35m") != null);
+    try std.testing.expect(std.mem.find(u8, edge, "%") == null);
+
+    // Anything present shows a cell, room left never looks full, and
+    // an estimate past the limit simply fills the edge.
+    for ([_]struct { Editor.Fill, usize }{
+        .{ .{ .used = 500, .total = 200_000 }, 1 },
+        .{ .{ .used = 199_900, .total = 200_000 }, 37 },
+        .{ .{ .used = 250_000, .total = 200_000 }, 38 },
+    }) |case| {
+        e.context = case[0];
+        _ = try e.render(screen, false);
+        const text = try frameText(&e);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqual(case[1], std.mem.count(u8, text, "━"));
+    }
+
+    // Tasks draw over it in cyan. When they're further along than the
+    // context, the context's last cell stays as a frame-coloured tick
+    // inside their run; when it isn't, its fill runs on past them.
+    e.context = .{ .used = 68_000, .total = 200_000 };
+    e.progress = .{ .done = 2, .total = 3 };
+    _ = try e.render(screen, false);
+    const busy = try frameText(&e);
+    defer std.testing.allocator.free(busy);
+    try std.testing.expect(std.mem.find(u8, busy, "2/3 · 67%") != null);
+    try std.testing.expect(std.mem.find(u8, busy, "\x1b[1;36m") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, busy, "\x1b[1;35m━"));
+    e.context = .{ .used = 170_000, .total = 200_000 };
+    _ = try e.render(screen, false);
+    const fuller = try frameText(&e);
+    defer std.testing.allocator.free(fuller);
+    try std.testing.expect(std.mem.count(u8, fuller, "━") > std.mem.count(u8, busy, "━"));
+
+    // Scrollback keeps the plain submitted prompt.
+    _ = try e.render(screen, true);
+    const sent = try frameText(&e);
+    defer std.testing.allocator.free(sent);
+    try std.testing.expect(std.mem.find(u8, sent, "━") == null);
 }
 
 test "completion filters spellings and closes on an exact command" {

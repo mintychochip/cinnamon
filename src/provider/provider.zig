@@ -16,12 +16,55 @@ pub const Call = struct {
     id: std.ArrayList(u8) = .empty,
     name: std.ArrayList(u8) = .empty,
     arguments: std.ArrayList(u8) = .empty,
+    /// Gemini's thought signature for this call, as the JSON it came in.
+    /// The first call of a step has to carry it back or the step is a 400.
+    extra: []const u8 = "",
+};
+
+/// One signed reasoning detail, merged from the fragments a gateway
+/// streams it in. Fragments sharing an index are one block: their text
+/// joins, and the signature or encrypted data arrives on a later one.
+pub const Detail = struct {
+    index: ?i64 = null,
+    kind: []const u8 = "",
+    id: ?[]const u8 = null,
+    format: ?[]const u8 = null,
+    text: std.ArrayList(u8) = .empty,
+    summary: std.ArrayList(u8) = .empty,
+    data: std.ArrayList(u8) = .empty,
+    signature: ?[]const u8 = null,
+};
+
+/// One block of a reply, in the order it arrived. Anthropic ties a
+/// thinking block's signature to everything before it and wants the
+/// whole content array back exactly, empty thinking included, and a
+/// Responses reasoning item has to return beside the calls it led to.
+/// Neither survives being flattened into text plus calls, so the order
+/// is kept here and the history is written from it.
+pub const Segment = struct {
+    kind: enum { thinking, redacted, text, call, reasoning },
+    /// Thinking or answer text, a redacted block's data, or a reasoning
+    /// item as the JSON it arrived in.
+    text: std.ArrayList(u8) = .empty,
+    signature: std.ArrayList(u8) = .empty,
+    call: usize = 0,
+    /// A call segment already owns its call, id or no id yet.
+    started: bool = false,
 };
 
 /// One assistant message, assembled from deltas. Lives in the caller's arena.
 pub const Reply = struct {
     text: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(Call) = .empty,
+    segments: std.ArrayList(Segment) = .empty,
+    /// Chat reasoning as text, and the signed details some gateways
+    /// send beside it. Kept because several providers want it back on
+    /// the assistant message that carried the tool calls.
+    reasoning: std.ArrayList(u8) = .empty,
+    /// The field it arrived under, since Together and the local servers
+    /// want it back under the same one.
+    reasoning_key: []const u8 = "reasoning_content",
+    reasoning_details: std.ArrayList(Detail) = .empty,
     finished: bool = false,
     truncated: bool = false,
     /// Text, reasoning, or a tool call arrived. Protocol bookkeeping
@@ -60,12 +103,35 @@ pub const Reply = struct {
         try out.emit(.{ .reasoning = t });
     }
 
-    fn newCall(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), block: usize, id: ?[]const u8, name: ?[]const u8) !*Call {
+    /// The segment a block index names, started if this is the first
+    /// sight of it. Deltas can arrive for a block whose start a server
+    /// skipped, so nothing here assumes it saw one.
+    fn segment(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), block: usize, kind: @FieldType(Segment, "kind")) !*Segment {
         if (block > 1023) return error.BadToolIndex;
         while (blocks.items.len <= block) try blocks.append(arena, null);
-        if (blocks.items[block]) |i| return &r.calls.items[i];
+        if (blocks.items[block]) |i| {
+            // A block that turns out to be something else than its first
+            // delta suggested takes the later, better-informed kind.
+            if (r.segments.items[i].kind == .text and kind != .text) r.segments.items[i].kind = kind;
+            return &r.segments.items[i];
+        }
+        blocks.items[block] = r.segments.items.len;
+        try r.segments.append(arena, .{ .kind = kind });
+        return &r.segments.items[r.segments.items.len - 1];
+    }
+
+    fn segmentAt(r: *Reply, blocks: *std.ArrayList(?usize), block: usize) ?*Segment {
+        if (block >= blocks.items.len) return null;
+        return if (blocks.items[block]) |i| &r.segments.items[i] else null;
+    }
+
+    fn newCall(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), block: usize, id: ?[]const u8, name: ?[]const u8) !*Call {
+        const seg = try r.segment(arena, blocks, block, .call);
+        if (seg.started) return &r.calls.items[seg.call];
         r.content = true;
-        blocks.items[block] = r.calls.items.len;
+        seg.kind = .call;
+        seg.started = true;
+        seg.call = r.calls.items.len;
         try r.calls.append(arena, .{});
         const call = &r.calls.items[r.calls.items.len - 1];
         if (id) |v| try call.id.appendSlice(arena, v);
@@ -74,8 +140,8 @@ pub const Reply = struct {
     }
 
     fn callAt(r: *Reply, blocks: *std.ArrayList(?usize), block: usize) ?*Call {
-        if (block >= blocks.items.len) return null;
-        return if (blocks.items[block]) |i| &r.calls.items[i] else null;
+        const seg = r.segmentAt(blocks, block) orelse return null;
+        return if (seg.started) &r.calls.items[seg.call] else null;
     }
 
     fn applyAnthropic(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), e: AnthropicEvent, out: *Output) !void {
@@ -86,13 +152,49 @@ pub const Reply = struct {
             }
         } else if (std.mem.eql(u8, e.type, "content_block_start")) {
             if (e.content_block) |b| {
-                if (std.mem.eql(u8, b.type, "tool_use")) _ = try r.newCall(arena, blocks, e.index orelse 0, b.id, b.name);
+                const block = e.index orelse 0;
+                if (std.mem.eql(u8, b.type, "tool_use")) {
+                    _ = try r.newCall(arena, blocks, block, b.id, b.name);
+                } else if (std.mem.eql(u8, b.type, "thinking")) {
+                    const seg = try r.segment(arena, blocks, block, .thinking);
+                    if (b.thinking) |t| try seg.text.appendSlice(arena, t);
+                    if (b.signature) |t| try seg.signature.appendSlice(arena, t);
+                    r.content = true;
+                } else if (std.mem.eql(u8, b.type, "redacted_thinking")) {
+                    // It arrives whole, and only the API can read it.
+                    const seg = try r.segment(arena, blocks, block, .redacted);
+                    if (b.data) |t| try seg.text.appendSlice(arena, t);
+                    r.content = true;
+                } else if (std.mem.eql(u8, b.type, "text")) {
+                    const seg = try r.segment(arena, blocks, block, .text);
+                    if (b.text) |t| if (t.len > 0) {
+                        try seg.text.appendSlice(arena, t);
+                        try r.addText(arena, t, out);
+                    };
+                }
             }
         } else if (std.mem.eql(u8, e.type, "content_block_delta")) {
             const d = e.delta orelse return;
-            if (d.text) |t| try r.addText(arena, t, out);
-            if (d.thinking) |t| try r.addReasoning(t, out);
-            if (d.partial_json) |t| if (r.callAt(blocks, e.index orelse 0)) |c| try c.arguments.appendSlice(arena, t);
+            const block = e.index orelse 0;
+            if (d.text) |t| {
+                const seg = try r.segment(arena, blocks, block, .text);
+                try seg.text.appendSlice(arena, t);
+                try r.addText(arena, t, out);
+            }
+            if (d.thinking) |t| {
+                const seg = try r.segment(arena, blocks, block, .thinking);
+                try seg.text.appendSlice(arena, t);
+                try r.addReasoning(t, out);
+            }
+            // The signature is the reasoning itself, encrypted. Dropping
+            // it loses the block, and on newer models sending the block
+            // back without it is a 400.
+            if (d.signature) |t| {
+                const seg = try r.segment(arena, blocks, block, .thinking);
+                try seg.signature.appendSlice(arena, t);
+                r.content = true;
+            }
+            if (d.partial_json) |t| if (r.callAt(blocks, block)) |c| try c.arguments.appendSlice(arena, t);
         } else if (std.mem.eql(u8, e.type, "message_delta")) {
             r.tokens.update(e.usage);
             try r.servedSpeed(arena, e.usage);
@@ -108,21 +210,39 @@ pub const Reply = struct {
     fn applyResponses(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), e: ResponsesEvent, out: *Output) !void {
         const block = e.output_index orelse 0;
         if (std.mem.eql(u8, e.type, "response.output_text.delta")) {
-            try r.addText(arena, e.delta orelse "", out);
+            const t = e.delta orelse "";
+            if (t.len > 0) {
+                const seg = try r.segment(arena, blocks, block, .text);
+                try seg.text.appendSlice(arena, t);
+                try r.addText(arena, t, out);
+            }
         } else if (std.mem.endsWith(u8, e.type, "reasoning_summary_text.delta") or std.mem.endsWith(u8, e.type, "reasoning_text.delta")) {
             if (e.delta) |t| try r.addReasoning(t, out);
-        } else if (std.mem.eql(u8, e.type, "response.output_item.added")) {
-            if (e.item) |item| if (std.mem.eql(u8, item.type, "function_call")) {
-                const c = try r.newCall(arena, blocks, block, item.call_id orelse item.id, item.name);
-                if (item.arguments) |args| if (c.arguments.items.len == 0) try c.arguments.appendSlice(arena, args);
-            };
+        } else if (std.mem.eql(u8, e.type, "response.output_item.added") or std.mem.eql(u8, e.type, "response.output_item.done")) {
+            const item = e.item orelse return;
+            const kind = jsonText(item, "type") orelse return;
+            const done = std.mem.endsWith(u8, e.type, "done");
+            if (std.mem.eql(u8, kind, "function_call")) {
+                const c = try r.newCall(arena, blocks, block, jsonText(item, "call_id") orelse jsonText(item, "id"), jsonText(item, "name"));
+                if (jsonText(item, "arguments")) |args| if (c.arguments.items.len == 0) try c.arguments.appendSlice(arena, args);
+            } else if (std.mem.eql(u8, kind, "reasoning")) {
+                const seg = try r.segment(arena, blocks, block, .reasoning);
+                seg.kind = .reasoning;
+                r.content = true;
+                // The finished item carries the encrypted content, and
+                // with store:false nothing else brings the reasoning
+                // back. It goes into the history exactly as it arrived,
+                // since mcode doesn't know which of its fields the
+                // backend checks.
+                if (done) {
+                    seg.text.clearRetainingCapacity();
+                    try seg.text.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, item, .{}));
+                }
+            } else if (std.mem.eql(u8, kind, "message")) {
+                _ = try r.segment(arena, blocks, block, .text);
+            }
         } else if (std.mem.eql(u8, e.type, "response.function_call_arguments.delta")) {
             if (e.delta) |t| if (r.callAt(blocks, block)) |c| try c.arguments.appendSlice(arena, t);
-        } else if (std.mem.eql(u8, e.type, "response.output_item.done")) {
-            if (e.item) |item| if (std.mem.eql(u8, item.type, "function_call")) {
-                const c = try r.newCall(arena, blocks, block, item.call_id orelse item.id, item.name);
-                if (item.arguments) |args| if (c.arguments.items.len == 0) try c.arguments.appendSlice(arena, args);
-            };
         } else if (std.mem.eql(u8, e.type, "response.completed") or std.mem.eql(u8, e.type, "response.incomplete")) {
             if (e.response) |resp| {
                 r.tokens.update(resp.usage);
@@ -153,14 +273,72 @@ pub const Reply = struct {
         return &r.calls.items[index];
     }
 
+    fn noteReasoning(r: *Reply, arena: Allocator, t: []const u8, out: *Output) !void {
+        try r.reasoning.appendSlice(arena, t);
+        try r.addReasoning(t, out);
+    }
+
+    fn mergeDetail(r: *Reply, arena: Allocator, item: std.json.Value) !void {
+        const index: ?i64 = if (item == .object) if (item.object.get("index")) |v| switch (v) {
+            .integer => |n| n,
+            .float => |n| @intFromFloat(n),
+            else => null,
+        } else null else null;
+        const detail: *Detail = found: {
+            if (index) |wanted| for (r.reasoning_details.items) |*one| {
+                if (one.index == wanted) break :found one;
+            };
+            try r.reasoning_details.append(arena, .{ .index = index });
+            break :found &r.reasoning_details.items[r.reasoning_details.items.len - 1];
+        };
+        if (jsonText(item, "type")) |t| detail.kind = try arena.dupe(u8, t);
+        if (jsonText(item, "id")) |t| detail.id = try arena.dupe(u8, t);
+        if (jsonText(item, "format")) |t| detail.format = try arena.dupe(u8, t);
+        if (jsonText(item, "signature")) |t| if (t.len > 0) {
+            detail.signature = try arena.dupe(u8, t);
+        };
+        if (jsonText(item, "text")) |t| try detail.text.appendSlice(arena, t);
+        if (jsonText(item, "summary")) |t| try detail.summary.appendSlice(arena, t);
+        if (jsonText(item, "data")) |t| try detail.data.appendSlice(arena, t);
+        r.content = true;
+    }
+
     fn apply(r: *Reply, arena: Allocator, choice: Choice, out: *Output) !void {
         const d = choice.delta;
-        if (d.reasoning orelse d.reasoning_content) |t| try r.addReasoning(t, out);
-        if (d.content) |t| try r.addText(arena, t, out);
+        if (d.reasoning) |t| {
+            r.reasoning_key = "reasoning";
+            try r.noteReasoning(arena, t, out);
+        } else if (d.reasoning_content) |t| try r.noteReasoning(arena, t, out);
+        if (d.reasoning_details) |details| if (details == .array) {
+            for (details.array.items) |item| try r.mergeDetail(arena, item);
+        };
+        // Mistral streams thinking as a list of typed chunks, mixes the
+        // last thinking fragment and the first answer text into one
+        // transition list, and only then switches to plain strings. A
+        // parser that expects a string loses the start of the answer.
+        if (d.content) |content| switch (content) {
+            .string => |t| try r.addText(arena, t, out),
+            .array => |chunks| for (chunks.items) |chunk| {
+                const kind = jsonText(chunk, "type") orelse continue;
+                if (std.mem.eql(u8, kind, "thinking")) {
+                    if (chunk.object.get("thinking")) |inner| switch (inner) {
+                        .string => |t| try r.noteReasoning(arena, t, out),
+                        .array => |parts| for (parts.items) |part| {
+                            if (jsonText(part, "text")) |t| try r.noteReasoning(arena, t, out);
+                        },
+                        else => {},
+                    };
+                } else if (jsonText(chunk, "text")) |t| try r.addText(arena, t, out);
+            },
+            else => {},
+        };
         for (d.tool_calls orelse &.{}) |delta| {
             const call = try r.callFor(arena, delta);
             // Ids and names arrive whole, and some servers repeat them.
             if (delta.id) |id| if (call.id.items.len == 0) try call.id.appendSlice(arena, id);
+            if (delta.extra_content) |extra| if (extra == .object) {
+                call.extra = try std.json.Stringify.valueAlloc(arena, extra, .{});
+            };
             const f = delta.function orelse continue;
             if (f.name) |name| if (call.name.items.len == 0) try call.name.appendSlice(arena, name);
             if (f.arguments) |a| try call.arguments.appendSlice(arena, a);
@@ -184,27 +362,46 @@ const Chunk = struct {
 };
 const Choice = struct { delta: Delta = .{}, finish_reason: ?[]const u8 = null };
 const Delta = struct {
-    content: ?[]const u8 = null,
+    /// A string, or Mistral's list of thinking and text chunks.
+    content: ?std.json.Value = null,
     reasoning: ?[]const u8 = null,
     reasoning_content: ?[]const u8 = null,
+    reasoning_details: ?std.json.Value = null,
     tool_calls: ?[]const ToolDelta = null,
 };
 const ToolDelta = struct {
     index: ?usize = null,
     id: ?[]const u8 = null,
     function: ?struct { name: ?[]const u8 = null, arguments: ?[]const u8 = null } = null,
+    /// Gemini signs a tool call with the thought that produced it.
+    extra_content: ?std.json.Value = null,
 };
+
+fn jsonText(v: std.json.Value, name: []const u8) ?[]const u8 {
+    if (v != .object) return null;
+    const found = v.object.get(name) orelse return null;
+    return if (found == .string) found.string else null;
+}
 
 const AnthropicEvent = struct {
     type: []const u8,
     message: ?struct { usage: ?std.json.Value = null } = null,
     usage: ?std.json.Value = null,
     index: ?usize = null,
-    content_block: ?struct { type: []const u8, id: ?[]const u8 = null, name: ?[]const u8 = null } = null,
+    content_block: ?struct {
+        type: []const u8,
+        id: ?[]const u8 = null,
+        name: ?[]const u8 = null,
+        text: ?[]const u8 = null,
+        thinking: ?[]const u8 = null,
+        signature: ?[]const u8 = null,
+        data: ?[]const u8 = null,
+    } = null,
     delta: ?struct {
         type: ?[]const u8 = null,
         text: ?[]const u8 = null,
         thinking: ?[]const u8 = null,
+        signature: ?[]const u8 = null,
         partial_json: ?[]const u8 = null,
         stop_reason: ?[]const u8 = null,
     } = null,
@@ -216,13 +413,8 @@ const ResponsesEvent = struct {
     output_index: ?usize = null,
     delta: ?[]const u8 = null,
     message: ?[]const u8 = null,
-    item: ?struct {
-        type: []const u8,
-        id: ?[]const u8 = null,
-        call_id: ?[]const u8 = null,
-        name: ?[]const u8 = null,
-        arguments: ?[]const u8 = null,
-    } = null,
+    /// Kept whole, because a reasoning item has to go back as it came.
+    item: ?std.json.Value = null,
     response: ?struct {
         @"error": ?struct { message: ?[]const u8 = null } = null,
         usage: ?std.json.Value = null,
@@ -310,6 +502,7 @@ pub const Provider = struct {
     protocol: auth.Protocol,
     parser: sse.Parser,
     mode: @import("modes.zig").Mode = .none,
+    thinking: @import("thinking.zig").Level = .auto,
     /// The model ID the mode swapped in, if it did.
     variant: ?[]const u8 = null,
     /// Explains the last `error.Provider`.
@@ -337,6 +530,7 @@ pub const Provider = struct {
             .user_agent = config.user_agent,
             .protocol = config.protocol,
             .mode = config.mode,
+            .thinking = config.thinking,
             .variant = variantOf(config),
             .parser = .{ .gpa = gpa },
         };
@@ -349,6 +543,7 @@ pub const Provider = struct {
         p.user_agent = config.user_agent;
         p.protocol = config.protocol;
         p.mode = config.mode;
+        p.thinking = config.thinking;
         p.variant = variantOf(config);
     }
 
@@ -356,17 +551,19 @@ pub const Provider = struct {
         return if (std.mem.eql(u8, config.model, config.chosenModel())) null else config.model;
     }
 
-    /// The mode is a likely reason for a refusal, and it may have picked a
-    /// model ID the user never typed, so an error names both. They come
-    /// before the provider's text, which can be long enough to be cut.
+    /// The mode and the thinking level are the likely reasons for a
+    /// refusal, and a mode may have picked a model ID the user never
+    /// typed, so an error names them all. They come before the
+    /// provider's text, which can be long enough to be cut.
     fn refused(p: *Provider, text: []const u8, wait_ms: ?u64) error{Provider} {
         var buf: [400]u8 = undefined;
-        const context: []const u8 = if (p.mode == .none)
-            ""
-        else if (p.variant) |model|
-            std.fmt.bufPrint(&buf, " in {t} mode as {s}", .{ p.mode, model }) catch ""
-        else
-            std.fmt.bufPrint(&buf, " in {t} mode", .{p.mode}) catch "";
+        var w: std.Io.Writer = .fixed(&buf);
+        if (p.mode != .none) {
+            w.print(" in {t} mode", .{p.mode}) catch {};
+            if (p.variant) |model| w.print(" as {s}", .{model}) catch {};
+        }
+        if (p.thinking != .auto) w.print(" with {t} thinking", .{p.thinking}) catch {};
+        const context = w.buffered();
         if (wait_ms) |ms| return p.fail("HTTP {d}{s}: {s} (retry after {d}s)", .{ p.status.?, context, text, ms / 1000 });
         return p.fail("HTTP {d}{s}: {s}", .{ p.status.?, context, text });
     }
@@ -686,4 +883,35 @@ test "tool calls without an index are split by id" {
     });
     try std.testing.expectEqual(2, reply.calls.items.len);
     try std.testing.expectEqualStrings("{}", reply.calls.items[0].arguments.items);
+}
+
+test "thinking keeps its shape: Mistral chunks, signed details, a signed call" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // Mistral mixes the last thinking fragment and the first answer
+    // text into one list, then switches to plain strings.
+    const mistral = try testReply(arena.allocator(), &.{
+        \\{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"first "}]}]}}]}
+        ,
+        \\{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"thought"}]},{"type":"text","text":"The "}]}}]}
+        ,
+        \\{"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}
+        ,
+    });
+    try std.testing.expectEqualStrings("first thought", mistral.reasoning.items);
+    try std.testing.expectEqualStrings("The answer", mistral.text.items);
+
+    // OpenRouter streams one signed block in fragments that share an index.
+    const gateway = try testReply(arena.allocator(), &.{
+        \\{"choices":[{"delta":{"reasoning":"why","reasoning_details":[{"type":"reasoning.text","text":"why","index":0}]}}]}
+        ,
+        \\{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":" not","index":0,"signature":"sig"}]}}]}
+        ,
+        \\{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"execute","arguments":"{}"},"extra_content":{"google":{"thought_signature":"t"}}}]},"finish_reason":"tool_calls"}]}
+        ,
+    });
+    try std.testing.expectEqual(1, gateway.reasoning_details.items.len);
+    try std.testing.expectEqualStrings("why not", gateway.reasoning_details.items[0].text.items);
+    try std.testing.expectEqualStrings("sig", gateway.reasoning_details.items[0].signature.?);
+    try std.testing.expect(std.mem.find(u8, gateway.calls.items[0].extra, "thought_signature") != null);
 }

@@ -8,6 +8,7 @@ const decide = @import("../tools/decide.zig");
 const auth = @import("../provider/auth.zig");
 const config_file = @import("config.zig");
 const modes = @import("../provider/modes.zig");
+const thinking = @import("../provider/thinking.zig");
 const themes = @import("../ui/theme.zig");
 
 pub const Key = enum {
@@ -17,6 +18,8 @@ pub const Key = enum {
     protocol,
     /// Inference mode, saved for the current provider or endpoint.
     mode,
+    /// How hard the saved model reasons, in the levels it offers.
+    thinking,
     trace,
     /// Token counts and tok/s by the chat composer. Interactive only.
     stats,
@@ -35,12 +38,13 @@ pub const Key = enum {
     }
 };
 
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .trace, .stats, .decider, .theme };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats, .decider, .theme };
 
 const Value = union(enum) {
     text: []const u8,
     protocol: auth.Protocol,
     mode: modes.Mode,
+    thinking: thinking.Level,
     trace: bool,
     stats: bool,
 
@@ -49,13 +53,14 @@ const Value = union(enum) {
             .text => |text| text,
             .protocol => |protocol| @tagName(protocol),
             .mode => |mode| @tagName(mode),
+            .thinking => |level| @tagName(level),
             .trace, .stats => |on| if (on) "on" else "off",
         };
     }
 };
 
 /// The role mcode starts in. It isn't stored with the other roles: the
-/// saved provider or endpoint, model and mode are default.
+/// saved provider or endpoint, model, mode and thinking are default.
 pub const default_role = "default";
 
 /// A named model for one kind of delegated work, picked with
@@ -65,6 +70,9 @@ pub const Role = struct {
     model: []const u8,
     provider: ?[]const u8 = null,
     mode: ?modes.Mode = null,
+    thinking: ?thinking.Level = null,
+    /// Levels its provider published for its model when it was picked.
+    thinking_levels: ?[]const thinking.Level = null,
     /// Tells the parent model when to pick this role.
     description: ?[]const u8 = null,
     /// Instructions added to the subagent's own system prompt.
@@ -131,6 +139,10 @@ pub const Settings = struct {
     base_url: ?[]const u8 = null,
     protocol: ?auth.Protocol = null,
     mode: ?modes.Mode = null,
+    thinking: ?thinking.Level = null,
+    /// Not a key of its own: what the provider published for the saved
+    /// model, kept so a level newer than the table still launches.
+    thinking_levels: ?[]const thinking.Level = null,
     trace: ?bool = null,
     stats: ?bool = null,
     decider: ?[]const u8 = null,
@@ -174,6 +186,8 @@ pub const Settings = struct {
         s.base_url = null;
         s.protocol = null;
         s.mode = null;
+        s.thinking = null;
+        s.thinking_levels = null;
         s.trace = null;
         s.stats = null;
         s.decider = null;
@@ -192,6 +206,10 @@ pub const Settings = struct {
         var seen: [keys.len]bool = @splat(false);
         var it = root.object.iterator();
         while (it.next()) |entry| {
+            if (eql(entry.key_ptr.*, "thinking_levels")) {
+                if (entry.value_ptr.* == .string) s.thinking_levels = try thinking.decode(s.arena, entry.value_ptr.*.string);
+                continue;
+            }
             const key = Key.parse(entry.key_ptr.*) orelse {
                 try s.extra.put(s.arena, entry.key_ptr.*, entry.value_ptr.*);
                 if (eql(entry.key_ptr.*, "roles")) try s.loadRoles(entry.value_ptr.*);
@@ -242,6 +260,8 @@ pub const Settings = struct {
         };
         if (try s.roleText(object, "provider")) |text| role.provider = (try s.parseValue(.provider, text)).text;
         if (try s.roleText(object, "mode")) |text| role.mode = (try s.parseValue(.mode, text)).mode;
+        if (try s.roleText(object, "thinking")) |text| role.thinking = (try s.parseValue(.thinking, text)).thinking;
+        if (try s.roleText(object, "thinking_levels")) |text| role.thinking_levels = try thinking.decode(s.arena, text);
         if (try s.roleText(object, "description")) |text| {
             // It goes into the system prompt, so it stays one short line.
             if (!displayable(text) or text.len > 200)
@@ -257,6 +277,7 @@ pub const Settings = struct {
             if (role.description == null and role.prompt == null)
                 return s.fail("needs a model, or a description or prompt to choose one from", .{});
             if (role.mode != null) return s.fail("a mode needs a model of its own", .{});
+            if (role.thinking != null) return s.fail("a thinking level needs a model of its own; use m.agent --thinking for one run", .{});
         }
         return role;
     }
@@ -298,6 +319,8 @@ pub const Settings = struct {
         if (role.provider) |id| try object.put(s.arena, "provider", .{ .string = id });
         try object.put(s.arena, "model", .{ .string = role.model });
         if (role.mode) |mode| try object.put(s.arena, "mode", .{ .string = @tagName(mode) });
+        if (role.thinking) |level| try object.put(s.arena, "thinking", .{ .string = @tagName(level) });
+        if (role.thinking_levels) |levels| try object.put(s.arena, "thinking_levels", .{ .string = try thinking.encode(s.arena, levels) });
         if (role.description) |text| try object.put(s.arena, "description", .{ .string = text });
         if (role.prompt) |text| try object.put(s.arena, "prompt", .{ .string = text });
         // Refuse what a launch would refuse, before it's on disk.
@@ -309,6 +332,8 @@ pub const Settings = struct {
             if (!try modes.fits(s.arena, id, anthropic, checked.model, mode))
                 return s.fail("{s} can't run {s} in {t} mode", .{ id, checked.model, mode });
         };
+        if (checked.provider) |id| if (checked.thinking) |level|
+            try s.checkThinking(id, auth.find(id).?.protocol, checked.model, checked.thinking_levels, level);
         var roles = s.rawRoles();
         try roles.put(s.arena, role.name, .{ .object = object });
         try s.extra.put(s.arena, "roles", .{ .object = roles });
@@ -389,6 +414,8 @@ pub const Settings = struct {
         if (s.base_url) |value| try object.put(s.arena, "base_url", .{ .string = value });
         if (s.protocol) |value| try object.put(s.arena, "protocol", .{ .string = @tagName(value) });
         if (s.mode) |value| try object.put(s.arena, "mode", .{ .string = @tagName(value) });
+        if (s.thinking) |value| try object.put(s.arena, "thinking", .{ .string = @tagName(value) });
+        if (s.thinking_levels) |levels| try object.put(s.arena, "thinking_levels", .{ .string = try thinking.encode(s.arena, levels) });
         if (s.trace) |value| try object.put(s.arena, "trace", .{ .bool = value });
         if (s.stats) |value| try object.put(s.arena, "stats", .{ .bool = value });
         if (s.decider) |value| try object.put(s.arena, "decider", .{ .string = value });
@@ -410,6 +437,7 @@ pub const Settings = struct {
             .base_url => s.base_url = value.text,
             .protocol => s.protocol = value.protocol,
             .mode => s.mode = value.mode,
+            .thinking => s.thinking = value.thinking,
             .trace => s.trace = value.trace,
             .stats => s.stats = value.stats,
             .decider => s.decider = value.text,
@@ -424,6 +452,7 @@ pub const Settings = struct {
             .base_url => s.base_url != null,
             .protocol => s.protocol != null,
             .mode => s.mode != null,
+            .thinking => s.thinking != null,
             .trace => s.trace != null,
             .stats => s.stats != null,
             .decider => s.decider != null,
@@ -435,6 +464,7 @@ pub const Settings = struct {
             .base_url => s.base_url = null,
             .protocol => s.protocol = null,
             .mode => s.mode = null,
+            .thinking => s.thinking = null,
             .trace => s.trace = null,
             .stats => s.stats = null,
             .decider => s.decider = null,
@@ -464,6 +494,8 @@ pub const Settings = struct {
                 return s.fail("protocol must be chat, anthropic, or responses", .{}) },
             .mode => return .{ .mode = modes.Mode.parse(text) orelse
                 return s.fail("mode must be " ++ modes.names, .{}) },
+            .thinking => return .{ .thinking = thinking.Level.parse(text) orelse
+                return s.fail("thinking must be " ++ thinking.names, .{}) },
             .decider => {
                 if (decide.Target.parse(text) == null)
                     return s.fail("decider must be auto, off, laya, typesafe, openrouter/MODEL, or an http(s) URL with an optional #MODEL", .{});
@@ -493,6 +525,9 @@ pub const Settings = struct {
         if (result.model == null and s.env.get("MCODE_MODEL") == null)
             result.model = s.model;
         if (result.mode == null and s.env.get("MCODE_MODE") == null) result.mode = s.mode;
+        if (result.thinking == null and s.env.get("MCODE_THINKING") == null) result.thinking = s.thinking;
+        // Published levels only describe the model they were read for.
+        if (result.model != null and s.model != null and eql(result.model.?, s.model.?)) result.thinking_levels = s.thinking_levels;
         result.provider = s.provider;
         result.base_url = s.base_url;
         if (s.base_url != null and result.protocol == null) result.protocol = s.protocol;
@@ -506,6 +541,7 @@ pub const Settings = struct {
             .base_url => s.base_url,
             .protocol => if (s.protocol) |value| @tagName(value) else null,
             .mode => if (s.mode) |value| @tagName(value) else null,
+            .thinking => if (s.thinking) |value| @tagName(value) else null,
             .trace => if (s.trace) |on| if (on) "on" else "off" else null,
             .stats => if (s.stats) |on| if (on) "on" else "off" else null,
             .decider => s.decider,
@@ -564,6 +600,14 @@ pub const Settings = struct {
                 .{ .value = @tagName(value), .source = "saved" }
             else
                 .{ .value = "none", .source = "provider default" },
+            .thinking => if (s.env.get("MCODE_THINKING")) |value|
+                .{ .value = shown(value), .source = "MCODE_THINKING" }
+            else if (s.thinking != null and (env_base != null or env_provider != null))
+                .{ .source = "saved value ignored for this selection" }
+            else if (s.thinking) |value|
+                .{ .value = @tagName(value), .source = "saved" }
+            else
+                .{ .value = "auto", .source = "provider default" },
             .trace => if (s.env.get("MCODE_TRACE")) |value|
                 .{ .value = if (std.mem.eql(u8, value, "0")) "off" else "on", .source = "MCODE_TRACE" }
             else if (s.trace) |on|
@@ -607,6 +651,7 @@ pub const Settings = struct {
             .provider, .base_url, .protocol => selection,
             .model => if (s.env.get("MCODE_MODEL") != null) "MCODE_MODEL" else selection,
             .mode => if (s.env.get("MCODE_MODE") != null) "MCODE_MODE" else selection,
+            .thinking => if (s.env.get("MCODE_THINKING") != null) "MCODE_THINKING" else selection,
             .trace => if (s.env.get("MCODE_TRACE") != null) "MCODE_TRACE" else null,
             .stats, .decider, .theme => null,
         };
@@ -626,6 +671,7 @@ pub const Settings = struct {
         try s.load();
         var note: ?[]const u8 = null;
         const old_mode = s.mode;
+        const old_thinking = s.thinking;
         // A catalog provider and a custom endpoint are one choice, and
         // the model belongs to that choice. Changing the selection
         // clears a model saved for the old one instead of sending a
@@ -641,6 +687,8 @@ pub const Settings = struct {
             s.protocol = null;
             s.model = null;
             s.mode = null;
+            s.thinking = null;
+            s.thinking_levels = null;
         } else if (key == .base_url and (s.base_url == null or !eql(s.base_url.?, value.text))) {
             if (s.provider != null and s.model != null)
                 note = "the saved provider and model were cleared"
@@ -651,11 +699,21 @@ pub const Settings = struct {
             s.provider = null;
             s.model = null;
             s.mode = null;
+            s.thinking = null;
+            s.thinking_levels = null;
         }
-        if (old_mode != null and s.mode == null) note = if (note) |text|
-            try std.fmt.allocPrint(s.arena, "{s}, and so was the mode", .{text})
+        const dropped: ?[]const u8 = if (old_mode != null and s.mode == null and old_thinking != null and s.thinking == null)
+            "the mode and thinking"
+        else if (old_mode != null and s.mode == null)
+            "the mode"
+        else if (old_thinking != null and s.thinking == null)
+            "the thinking"
         else
-            "the saved mode was cleared";
+            null;
+        if (dropped) |what| note = if (note) |text|
+            try std.fmt.allocPrint(s.arena, "{s}, and so was {s}", .{ text, what })
+        else
+            try std.fmt.allocPrint(s.arena, "the saved {s} was cleared", .{what[4..]});
         // Refuse a mode the saved provider can't run now, rather than at
         // every launch after this one.
         if (key == .mode) if (s.provider) |id| {
@@ -665,10 +723,42 @@ pub const Settings = struct {
             if (s.model) |model| if (!try modes.fits(s.arena, id, anthropic, model, value.mode))
                 return s.fail("{s} can't run {s} in {t} mode", .{ id, model, value.mode });
         };
+        if (key == .thinking) if (s.provider) |id|
+            try s.checkThinking(id, auth.find(id).?.protocol, s.model orelse auth.find(id).?.default_model orelse "", s.thinking_levels, value.thinking);
+        if (key == .model) s.thinking_levels = null;
         s.assign(key, value);
-        if (key == .model and try s.dropUnfitMode()) note = "the saved mode was cleared; it can't run this model";
+        if (key == .model) {
+            const mode_gone = try s.dropUnfitMode();
+            const thinking_gone = s.dropUnfitThinking();
+            if (mode_gone and thinking_gone)
+                note = "the saved mode and thinking were cleared; they can't run this model"
+            else if (mode_gone)
+                note = "the saved mode was cleared; it can't run this model"
+            else if (thinking_gone)
+                note = "the saved thinking was cleared; this model doesn't offer it";
+        }
         try s.save();
         return note;
+    }
+
+    fn checkThinking(s: *Settings, id: []const u8, protocol: auth.Protocol, model: []const u8, published: ?[]const thinking.Level, level: thinking.Level) !void {
+        const levels = published orelse thinking.offered(id, .{ .anthropic = protocol == .anthropic, .responses = protocol == .responses }, model);
+        if (thinking.supports(levels, level)) return;
+        if (levels.len == 0) return s.fail("{s} documents no thinking control for {s}", .{ id, model });
+        return s.fail("{s} {s} has no {t} thinking; it offers: {s}", .{ id, model, level, try thinking.list(s.arena, levels) });
+    }
+
+    /// A level belongs to one model, so a new model that doesn't offer
+    /// it clears it rather than failing every launch after this one.
+    fn dropUnfitThinking(s: *Settings) bool {
+        const level = s.thinking orelse return false;
+        const id = s.provider orelse return false;
+        const model = s.model orelse return false;
+        const protocol = auth.find(id).?.protocol;
+        const levels = s.thinking_levels orelse thinking.offered(id, .{ .anthropic = protocol == .anthropic, .responses = protocol == .responses }, model);
+        if (thinking.supports(levels, level)) return false;
+        s.thinking = null;
+        return true;
     }
 
     /// A mode that swaps in a model variant may not have one for a new model.
@@ -691,10 +781,12 @@ pub const Settings = struct {
         if (!s.clear(key)) return .{ .existed = false };
         var change: Change = .{ .existed = true };
         if (key == .provider or key == .base_url) {
-            if (s.model != null) change.note = "the saved model was cleared";
-            if (s.mode != null) change.note = if (s.model != null) "the saved model and mode were cleared" else "the saved mode was cleared";
+            if (s.model != null or s.mode != null or s.thinking != null)
+                change.note = "the saved model, mode and thinking were cleared";
             s.model = null;
             s.mode = null;
+            s.thinking = null;
+            s.thinking_levels = null;
         }
         try s.save();
         return change;
@@ -704,13 +796,23 @@ pub const Settings = struct {
     /// land on the endpoint it replaced, and a custom model can't land
     /// on an endpoint somebody changed while its catalog was loading.
     pub fn selectModel(s: *Settings, provider: ?[]const u8, base_url: ?[]const u8, model_text: []const u8) !void {
+        return s.selectModelThinking(provider, base_url, model_text, null, null);
+    }
+
+    /// The same transaction with the level chosen beside the model, and
+    /// the levels its catalog published. A null level keeps whatever
+    /// was saved when the new model still offers it.
+    pub fn selectModelThinking(s: *Settings, provider: ?[]const u8, base_url: ?[]const u8, model_text: []const u8, level: ?thinking.Level, published: ?[]const thinking.Level) !void {
         const model = (try s.parseValue(.model, model_text)).text;
         const chosen = if (provider) |id| (try s.parseValue(.provider, id)).text else null;
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
         if (chosen) |id| {
-            if (s.provider == null or !eql(s.provider.?, id)) s.mode = null;
+            if (s.provider == null or !eql(s.provider.?, id)) {
+                s.mode = null;
+                if (level == null) s.thinking = null;
+            }
             s.provider = id;
             s.base_url = null;
             s.protocol = null;
@@ -718,7 +820,10 @@ pub const Settings = struct {
             return s.fail("the saved endpoint changed while its models were loading; open Settings again", .{});
         }
         s.model = model;
+        s.thinking_levels = published;
+        if (level) |chosen_level| s.thinking = if (chosen_level == .auto) null else chosen_level;
         _ = try s.dropUnfitMode();
+        _ = s.dropUnfitThinking();
         try s.save();
     }
 
@@ -736,6 +841,8 @@ pub const Settings = struct {
         s.provider = null;
         s.model = null;
         s.mode = null;
+        s.thinking = null;
+        s.thinking_levels = null;
         try s.save();
     }
 };
@@ -833,11 +940,13 @@ pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Wri
 
 /// The choice a subagent launches with once a role is laid over its
 /// parent's. The parent's base URL survives only on the same provider, and
-/// its mode never does: a mode is chosen for one model, and may cost more.
+/// its mode and thinking never do: both are chosen for one model, and may cost more.
 pub fn roleChoice(role: Role, parent: auth.Auth.Choice) auth.Auth.Choice {
     var choice = if (movesEndpoint(role, parent)) auth.Auth.Choice{ .provider = role.provider } else parent;
     choice.model = role.model;
     choice.mode = role.mode orelse .none;
+    choice.thinking = role.thinking orelse .auto;
+    choice.thinking_levels = role.thinking_levels;
     return choice;
 }
 
@@ -847,7 +956,7 @@ pub fn movesEndpoint(role: Role, parent: auth.Auth.Choice) bool {
     return parent.provider == null or !eql(parent.provider.?, id);
 }
 
-const role_usage = "usage: mcode settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
+const role_usage = "usage: mcode settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--thinking LEVEL] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
 
 fn roleCommand(s: *Settings, ui: Ui, args: []const []const u8) !u8 {
     if (args.len == 0 or (args.len == 1 and eql(args[0], "list"))) {
@@ -867,6 +976,8 @@ fn roleCommand(s: *Settings, ui: Ui, args: []const []const u8) !u8 {
                 role.provider = value;
             } else if (eql(args[i], "--mode")) {
                 role.mode = (s.parseValue(.mode, value) catch return ui.problem(s.message, 2, false)).mode;
+            } else if (eql(args[i], "--thinking")) {
+                role.thinking = (s.parseValue(.thinking, value) catch return ui.problem(s.message, 2, false)).thinking;
             } else if (eql(args[i], "--description")) {
                 role.description = value;
             } else if (eql(args[i], "--prompt")) {
@@ -912,12 +1023,14 @@ fn listRoles(s: *Settings, ui: Ui) !void {
         where,
     });
     if (s.effective(.mode).value) |mode| if (!eql(mode, "none")) try ui.out.print(", {s} mode", .{mode});
+    if (s.effective(.thinking).value) |level| if (!eql(level, "auto")) try ui.out.print(", {s} thinking", .{level});
     try ui.out.writeAll(") — what mcode starts on\n");
     if (s.roles.items.len == 0)
         try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with mcode settings role set <name> --prompt TEXT.\n");
     for (s.roles.items) |role| {
         try ui.out.print("role {s}: {s} ({s}", .{ role.name, role.model, role.provider orelse if (role.auto()) "any signed-in provider" else "parent's provider" });
         if (role.mode) |mode| try ui.out.print(", {t} mode", .{mode});
+        if (role.thinking) |level| try ui.out.print(", {t} thinking", .{level});
         if (role.builtin) try ui.out.writeAll(", built in");
         try ui.out.writeByte(')');
         if (role.description) |text| try ui.out.print(" — {s}", .{text});
@@ -931,7 +1044,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, trace, stats, decider, or theme", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats, decider, or theme", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -955,7 +1068,7 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\       mcode settings unset <key>
         \\       mcode settings role [list]
         \\       mcode settings role set <name> [<model>] [--provider ID]
-        \\                               [--mode MODE] [--description TEXT]
+        \\                               [--mode MODE] [--thinking LEVEL] [--description TEXT]
         \\                               [--prompt TEXT]
         \\       mcode settings role unset <name>
         \\       mcode settings role reset <name>
@@ -965,6 +1078,7 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  base-url   custom http(s) endpoint, replacing the provider
         \\  protocol   chat, anthropic, or responses, for a custom endpoint
         \\  mode       inference mode for the current provider (mcode modes)
+        \\  thinking   how hard the saved model reasons (mcode thinking)
         \\  trace      on or off
         \\  stats      on or off: token counts and tok/s by the chat composer
         \\  decider    decision model: auto, off, laya, typesafe,
@@ -974,7 +1088,7 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\             solarized-dark, catppuccin-latte, or solarized-light
         \\
         \\Default is the role mcode starts in, so provider, base-url, model
-        \\and mode above are default rather than a role you can set or remove.
+        \\mode and thinking above are default rather than a role you can set or remove.
         \\The other roles name a model that subagents can be given for one kind
         \\of work. Without --provider one runs on the endpoint of the agent
         \\that starts it. Leave its model out and mcode picks one from its
@@ -982,7 +1096,7 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\
         \\Changing the provider or endpoint clears a model saved for the old
         \\one. Flags and MCODE_PROVIDER, MCODE_MODEL, MCODE_BASE_URL,
-        \\MCODE_MODE, and MCODE_TRACE win over saved values for one run. Keys and other
+        \\MCODE_MODE, MCODE_THINKING and MCODE_TRACE win over saved values for one run. Keys and other
         \\credentials aren't settings; they stay in the environment or the
         \\credential file.
         \\

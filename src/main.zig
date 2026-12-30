@@ -16,6 +16,7 @@ const theme = @import("ui/theme.zig");
 const session = @import("ui/interactive.zig");
 const reload = @import("ui/reload.zig");
 const modes = @import("provider/modes.zig");
+const thinking = @import("provider/thinking.zig");
 const pick = @import("config/pick.zig");
 const decide = @import("tools/decide.zig");
 const browser = @import("browser/browser.zig");
@@ -31,7 +32,7 @@ const usage =
     \\       mcode login <provider> --api-key - | --api-key-env VAR
     \\       mcode logout <provider> | providers | models [provider]
     \\       mcode usage [--json]
-    \\       mcode modes [provider]
+    \\       mcode modes [provider] | thinking [provider]
     \\       mcode plugins
     \\       mcode watch [--no-open]
     \\       mcode browser install | uninstall
@@ -50,12 +51,14 @@ const usage =
     \\      --system-file PATH replace the system prompt from PATH (implies --no-tools)
     \\      --json-object      request JSON object output where supported
     \\      --max-tokens N     cap output tokens (e.g. 4096)
-    \\      --no-thinking      disable thinking on chat endpoints that support it
+    \\      --no-thinking      the same as --thinking off
     \\      --serve            persistent headless JSONL mode on stdin/stdout (implies --no-tools --json)
     \\      --provider ID      claude, chatgpt, copilot, groq, … (mcode providers)
     \\  -m, --model NAME       model to use (MCODE_MODEL)
     \\      --mode MODE        none, standard, auto, flex, spot, priority, fast or
     \\                         ultrafast, where offered (mcode modes, MCODE_MODE)
+    \\      --thinking LEVEL   auto, off, low, medium, high, xhigh, max and the
+    \\                         rest, as the model offers them (mcode thinking)
     \\      --base-url URL     custom endpoint (MCODE_BASE_URL, key in MCODE_API_KEY)
     \\      --protocol P       chat, anthropic or responses, for a custom endpoint
     \\  -V, --version          show version and exit
@@ -89,10 +92,11 @@ const Options = struct {
     /// A model, and perhaps its provider, m.agent was given for one run.
     agent_model: ?[]const u8 = null,
     agent_provider: ?[]const u8 = null,
+    /// A thinking level m.agent was given for one run, over any role's.
+    agent_thinking: ?thinking.Level = null,
     no_tools: bool = false,
     json_object: bool = false,
     max_tokens: ?u32 = null,
-    disable_thinking: bool = false,
     serve: bool = false,
     system_file: ?[]const u8 = null,
     version: bool = false,
@@ -119,7 +123,7 @@ pub fn main(init: std.process.Init) !u8 {
     // child agents can't drift into the other arm halfway through a run.
     const harness_name = init.environ_map.get("MCODE_HARNESS") orelse "a";
     const harness = std.meta.stringToEnum(script.Harness, harness_name) orelse
-        return usageError(err, "MCODE_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_tool, sread_slim), not {s}", .{harness_name});
+        return usageError(err, "MCODE_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_tool, sread_slim, quant, web_vector, web_decide), not {s}", .{harness_name});
 
     var args = init.minimal.args.iterate();
     _ = args.skip();
@@ -184,6 +188,16 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     };
 
+    if (first) |word| if (eql(word, "thinking")) {
+        const id: ?[]const u8 = args.next();
+        if (args.next()) |arg| return usageError(err, "unexpected argument {s}", .{arg});
+        if (id) |wanted| if (auth.find(wanted) == null) return usageError(err, "unknown provider {s}", .{wanted});
+        var defaults: [auth.catalog.len][]const u8 = undefined;
+        for (&auth.catalog, &defaults) |*d, *model| model.* = d.default_model orelse "";
+        try thinking.report(arena, out, id, &defaults);
+        return 0;
+    };
+
     if (first) |word| if (eql(word, "plugins")) {
         if (args.next()) |arg| return usageError(err, "unexpected argument {s}", .{arg});
         return plugins_mod.report(try plugins_mod.load(arena, io, init.environ_map), out, err);
@@ -223,7 +237,17 @@ pub fn main(init: std.process.Init) !u8 {
         const text = try in.interface.allocRemaining(arena, .limited(64 * 1024));
         const query = try std.json.parseFromSliceLeaky(auth.WindowQuery, arena, text, .{});
         const models = a.fetchJson(query.url, .{ .headers = query.headers, .user_agent = query.user_agent }) catch return 1;
-        if (auth.contextWindow(models, query.model) orelse auth.contextWindow(models, query.base_model)) |n| try out.print("{d}\n", .{n});
+        const window = auth.contextWindow(models, query.model) orelse auth.contextWindow(models, query.base_model);
+        if (window) |n| try out.print("{d}\n", .{n});
+        // The same reply may name the model's thinking levels, which
+        // is the only list that can't go stale. A blank first line
+        // keeps the two answers apart when there's no window.
+        if (auth.modelEntry(models, query.base_model) orelse auth.modelEntry(models, query.model)) |item| {
+            if (try thinking.metadata(arena, query.provider, item)) |levels| {
+                if (window == null) try out.writeAll("\n");
+                try out.print("{s}\n", .{try thinking.encode(arena, levels)});
+            }
+        }
         try out.flush();
         return 0;
     };
@@ -369,17 +393,24 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
+    if (options.agent_thinking) |level| {
+        if (!options.agent) return usageError(err, "--mcode-thinking is internal; use m.agent --thinking", .{});
+        options.choice.thinking = level;
+    }
+
     // An expired sign-in is something /login fixes, so an interactive
     // session opens anyway and connects once there's a working provider.
     var problem: ?[]const u8 = null;
     const config = a.resolve(if (carried != null and carried.?.pinned != null) carried.?.pinned.? else saved.choose(options.choice)) catch |e| switch (e) {
-        error.Auth => if (interactive and !a.mode_rejected and (carried != null or fixableInside(options.choice, init.environ_map))) signed_out: {
+        error.Auth => if (interactive and !a.mode_rejected and !a.thinking_rejected and (carried != null or fixableInside(options.choice, init.environ_map))) signed_out: {
             problem = a.message;
             break :signed_out auth.Config.signed_out;
         } else {
             try err.print("mcode: {s}\n", .{a.message});
             if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("MCODE_MODE") == null)
                 try err.writeAll("The mode is saved; clear it with mcode settings unset mode.\n");
+            if (a.thinking_rejected and options.choice.thinking == null and init.environ_map.get("MCODE_THINKING") == null)
+                try err.writeAll("The level is saved; clear it with mcode settings unset thinking.\n");
             try err.flush();
             return 1;
         },
@@ -433,11 +464,10 @@ pub fn main(init: std.process.Init) !u8 {
         .no_tools = no_tools,
         .json_object = options.json_object,
         .max_tokens = options.max_tokens,
-        .disable_thinking = options.disable_thinking,
         .system_prompt = system_prompt,
         .roles = try saved.rolesPrompt(),
         .plugins = plugins,
-        .drivers = try script.driversPrompt(arena, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), decide.resolve(&saved) != null, inbox != null),
+        .drivers = try script.driversPrompt(arena, harness, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), decide.resolve(&saved) != null, inbox != null),
         .inbox = if (inbox) |*box| box else null,
         .role = .{
             // Without a role, a model named for this run tells the rows apart.
@@ -445,6 +475,7 @@ pub fn main(init: std.process.Init) !u8 {
             .prompt = role_prompt,
             .model = if (!options.agent) "" else if (role_note.len == 0) try session.label(arena, &config) else try std.fmt.allocPrint(arena, "{s} ({s})", .{ try session.label(arena, &config), role_note }),
         },
+        .muse_sessions = try @import("provider/muse_diff.zig").sessionsDir(arena, init.environ_map),
         .images_dir = Trace.statePath(arena, init.environ_map, "images") catch |e| switch (e) {
             error.NoStateDirectory => null,
             else => return e,
@@ -604,7 +635,7 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
                 return error.Usage;
             };
         } else if (eql(arg, "--no-thinking")) {
-            options.disable_thinking = true;
+            options.choice.thinking = .off;
         } else if (eql(arg, "--serve")) {
             options.serve = true;
             options.json = true;
@@ -622,6 +653,12 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
             options.agent_model = it.next() orelse return missing(err, arg);
         } else if (eql(arg, "--mcode-provider")) {
             options.agent_provider = it.next() orelse return missing(err, arg);
+        } else if (eql(arg, "--mcode-thinking")) {
+            const value = it.next() orelse return missing(err, arg);
+            options.agent_thinking = thinking.Level.parse(value) orelse {
+                _ = try usageError(err, "unknown thinking level {s}; use " ++ thinking.names, .{value});
+                return error.Usage;
+            };
         } else if (eql(arg, "-V") or eql(arg, "--version")) {
             options.version = true;
         } else if (eql(arg, "-h") or eql(arg, "--help")) {
@@ -636,6 +673,12 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
             const value = it.next() orelse return missing(err, arg);
             options.choice.mode = modes.Mode.parse(value) orelse {
                 _ = try usageError(err, "unknown mode {s}; use " ++ modes.names, .{value});
+                return error.Usage;
+            };
+        } else if (eql(arg, "--thinking") or eql(arg, "--effort")) {
+            const value = it.next() orelse return missing(err, arg);
+            options.choice.thinking = thinking.Level.parse(value) orelse {
+                _ = try usageError(err, "unknown thinking level {s}; use " ++ thinking.names, .{value});
                 return error.Usage;
             };
         } else if (eql(arg, "--protocol")) {
@@ -658,6 +701,8 @@ fn parseLogin(it: *std.process.Args.Iterator, err: *Io.Writer) !login.Options {
     while (it.next()) |arg| {
         if (eql(arg, "--manual") or eql(arg, "--no-browser")) {
             options.manual = true;
+        } else if (eql(arg, "--mcode-levels")) {
+            options.levels = true;
         } else if (eql(arg, "--model") or eql(arg, "-m")) {
             options.model = it.next() orelse return missingLogin(err, arg);
         } else if (eql(arg, "--base-url")) {
@@ -707,10 +752,12 @@ fn eql(a: []const u8, b: []const u8) bool {
 test {
     _ = @import("core/json.zig");
     _ = @import("agent/goal.zig");
+    _ = @import("agent/plan.zig");
     _ = inbox_mod;
     _ = @import("ui/project.zig");
     _ = @import("provider/limits.zig");
     _ = @import("provider/muse.zig");
+    _ = @import("provider/muse_diff.zig");
     _ = @import("ui/image.zig");
     _ = @import("ui/logos.zig");
     _ = @import("ui/model_name.zig");
@@ -726,6 +773,7 @@ test {
     _ = session;
     _ = reload;
     _ = modes;
+    _ = thinking;
     _ = pick;
     _ = decide;
     _ = watch;
@@ -734,5 +782,6 @@ test {
     _ = @import("ui/settings_overlay.zig");
     _ = @import("tools/web_search.zig");
     _ = @import("tools/context_tools.zig");
+    _ = @import("tools/quant.zig");
     _ = @import("agent/agent.zig");
 }

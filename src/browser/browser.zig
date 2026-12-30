@@ -10,9 +10,11 @@ const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
 const tools = @import("../tools/tools.zig");
+const decide = @import("../tools/decide.zig");
 const Trace = @import("../core/trace.zig");
 
 pub const usage = "m.browser [-t TAB] open URL | read | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
+pub const usage_web = "m.browser [-t TAB] open URL | read [GOAL ... | rN | full] | changes | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
 const max_reply = 64 * 1024 * 1024;
 
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
@@ -147,22 +149,65 @@ fn connect(arena: Allocator, io: Io, dir_path: []const u8) !?posix.fd_t {
 
 const Reply = struct { ok: bool, text: []const u8 = "", image: ?[]const u8 = null };
 
-pub fn runCli(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) error{OutOfMemory}!tools.Result {
-    return call(arena, io, env, args) catch |err| switch (err) {
+pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) error{OutOfMemory}!tools.Result {
+    return call(gpa, arena, io, env, args) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Closed => tools.failure(arena, "the browser closed before it answered", .{}),
         else => tools.failure(arena, "m.browser: {t}", .{err}),
     };
 }
 
-fn call(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) !tools.Result {
-    if (args.len == 0) return tools.failure(arena, "usage: {s}", .{usage});
+/// Which read the harness experiment asked for. The control is today's
+/// browser exactly, prompt included, so the extension's node operations
+/// stay unreachable from it rather than merely unmentioned.
+const Arm = enum { control, vector, decide };
+
+fn arm(env: *const std.process.Environ.Map) Arm {
+    const name = env.get("MCODE_HARNESS") orelse "a";
+    if (std.mem.eql(u8, name, "web_vector")) return .vector;
+    if (std.mem.eql(u8, name, "web_decide")) return .decide;
+    return .control;
+}
+
+/// A node the model named, as against words it wants ranked.
+fn nodeId(text: []const u8) bool {
+    var rest = text;
+    if (std.mem.findScalar(u8, rest, '.')) |dot| {
+        for (rest[0..dot]) |c| if (!std.ascii.isDigit(c)) return false;
+        rest = rest[dot + 1 ..];
+    }
+    if (std.mem.eql(u8, rest, "frame")) return true;
+    if (rest.len > 0 and rest[0] == 'r') rest = rest[1..];
+    if (rest.len == 0) return false;
+    for (rest) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, given: []const []const u8) !tools.Result {
+    if (given.len == 0) return tools.failure(arena, "usage: {s}", .{usage});
+    var args = try arena.dupe([]const u8, given);
+    const at: usize = if (args.len >= 3 and std.mem.eql(u8, args[0], "-t")) 2 else 0;
+    const which = arm(env);
+    var deciding = false;
+    if (std.mem.eql(u8, args[at], "read")) {
+        if (which == .control) {
+            args = args[0 .. at + 1];
+        } else if (which == .decide and args.len > at + 1 and
+            !(args.len == at + 2 and (std.mem.eql(u8, args[at + 1], "full") or nodeId(args[at + 1]))))
+        {
+            args[at] = "shortlist";
+            deciding = true;
+        } else args[at] = "nread";
+    } else if (std.mem.eql(u8, args[at], "changes") and which == .control) {
+        return tools.failure(arena, "usage: {s}", .{usage});
+    }
     const fd = try connect(arena, io, try Trace.statePath(arena, env, "browser")) orelse
         return tools.failure(arena, "no browser is connected. The user needs a running Chrome, Chromium or Brave with mcode's extension; `mcode browser install` sets it up", .{});
     defer _ = linux.close(fd);
     try writeFrame(fd, &.{try std.json.Stringify.valueAlloc(arena, args, .{})});
     const reply = try std.json.parseFromSliceLeaky(Reply, arena, try readFrame(arena, fd), .{ .ignore_unknown_fields = true });
     if (!reply.ok) return tools.failure(arena, "{s}", .{reply.text});
+    if (deciding) return chosen(gpa, arena, io, env, reply.text);
     const image = reply.image orelse return .{ .ok = true, .text = reply.text };
     const decoder = std.base64.standard.Decoder;
     const png = try arena.alloc(u8, try decoder.calcSizeForSlice(image));
@@ -170,4 +215,79 @@ fn call(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []c
     const path = args[args.len - 1];
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
     return .{ .ok = true, .text = try std.fmt.allocPrint(arena, "saved {s}", .{path}) };
+}
+
+const Candidate = struct { id: []const u8, score: f64 = 0, block: []const u8 };
+const Shortlist = struct {
+    text: ?[]const u8 = null,
+    title: []const u8 = "",
+    url: []const u8 = "",
+    pinned: []const u8 = "",
+    note: ?[]const u8 = null,
+    queries: []const struct { query: []const u8, candidates: []const Candidate } = &.{},
+};
+
+/// Form values stay out of what the decider sees, as passwords already
+/// stay out of reads. Labels write them as `= "value"`.
+fn redact(arena: Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var rest = text;
+    while (std.mem.find(u8, rest, " = \"")) |at| {
+        try out.appendSlice(arena, rest[0..at]);
+        const from = at + 4;
+        const end = std.mem.findScalar(u8, rest[from..], '"') orelse rest.len - from;
+        rest = rest[from + end + @min(1, rest.len - from - end) ..];
+    }
+    try out.appendSlice(arena, rest);
+    return out.items;
+}
+
+/// The decision-model arm. Lexical search finds the candidates, because
+/// a small decider reads about 512 tokens and can't judge a page; the
+/// decider then picks the one that serves the goal. When it isn't sure,
+/// or isn't running, the model gets the top candidates instead, which
+/// is the vector arm's answer with less of it.
+fn chosen(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, raw: []const u8) !tools.Result {
+    const list = std.json.parseFromSliceLeaky(Shortlist, arena, raw, .{ .ignore_unknown_fields = true }) catch
+        return .{ .ok = true, .text = raw };
+    if (list.text) |text| return .{ .ok = true, .text = text };
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "{s}\n{s}\n", .{ list.title, list.url });
+    if (list.pinned.len > 0) try out.print(arena, "\n{s}\n", .{list.pinned});
+    var shown: std.ArrayList([]const u8) = .empty;
+    for (list.queries) |query| {
+        if (query.candidates.len == 0) continue;
+        const pool = query.candidates[0..@min(6, query.candidates.len)];
+        const choices = try arena.alloc(decide.Choice, pool.len);
+        for (choices, pool) |*choice, candidate| {
+            const clean = try redact(arena, candidate.block);
+            choice.* = .{ .key = candidate.id, .meaning = clean[0..@min(220, clean.len)] };
+        }
+        const state = try std.fmt.allocPrint(arena, "Goal: {s}\nPage: {s} {s}", .{ query.query, list.title, list.url });
+        const picked = if (pool.len == 1) pool[0].id else try decide.choose(gpa, arena, io, env, state,
+            "Which part of the page is the one the goal needs?", choices, 0.4);
+        var wanted = pool[0..@min(3, pool.len)];
+        if (picked) |id| for (pool, 0..) |candidate, i| {
+            if (std.mem.eql(u8, candidate.id, id)) wanted = pool[i .. i + 1];
+        };
+        for (wanted) |candidate| {
+            for (shown.items) |id| if (std.mem.eql(u8, id, candidate.id)) break else {} else {
+                try shown.append(arena, candidate.id);
+                try out.print(arena, "\n{s}\n", .{candidate.block});
+            }
+        }
+    }
+    if (list.note) |note| try out.print(arena, "\n{s}\n", .{note});
+    return .{ .ok = true, .text = out.items };
+}
+
+test "node ids and goals tell apart, and form values stay out" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    for ([_][]const u8{ "12", "r4", "1.2", "1.r4", "1.frame" }) |id| try testing.expect(nodeId(id));
+    for ([_][]const u8{ "checkout", "read full", "r", "1.2.3", "" }) |word| try testing.expect(!nodeId(word));
+    try testing.expectEqualStrings("[3 text \"Email\"] [4 button \"Go\"]",
+        try redact(arena, "[3 text \"Email\" = \"a@example.com\"] [4 button \"Go\"]"));
 }

@@ -3,6 +3,7 @@
 
 Usage: python3 tests/e2e.py [path-to-mcode]
 """
+import atexit
 import urllib.error
 import urllib.request
 import base64
@@ -164,6 +165,7 @@ class Mock:
 
 mock = Mock()
 tmp = Path(tempfile.mkdtemp(prefix="mcode-e2e-"))
+atexit.register(shutil.rmtree, tmp, ignore_errors=True)  # /tmp is often a small tmpfs
 env = {k: v for k, v in os.environ.items()
        if "API_KEY" not in k and not k.startswith("MCODE_") and k != "HF_TOKEN"}
 env["GROQ_API_KEY"] = "must-not-leak"
@@ -269,6 +271,87 @@ check("guide stopped the script and the next turn fixed the file",
       == "[guide: check failed]\ncheck failed: teh is not a word\n"
       and not (tmp / "downstream-ran").exists()
       and (tmp / "h.txt").read_text() == "the cat\n",
+      (r.returncode, r.stderr, mock.requests))
+
+# --- planning the model chooses ----------------------------------------------
+# A multi-part prompt earns a suggestion judged locally, in the prompt the
+# model was going to read anyway. Exploration comes first, then the plan
+# tops the first changing script: mcode shows it before that script runs,
+# the work follows in the same script, and planning costs no extra request.
+(tmp / "plan.txt").write_text("old\n")
+plan_script = """m.plan <<'PLAN'
+goal: move token handling behind one seam
+approach: change the owner first, then the callers that read it
+1. Change the seam — plan.txt holds the value
+2. Check the callers — nothing else spells it out
+verify: read plan.txt back
+risks: a caller could keep the old shape
+PLAN
+m.edit plan.txt old new
+m.todo done
+"""
+mock.reset([
+    execute("c1", "m.read plan.txt"),
+    execute("c2", plan_script),
+    reply("Planned and done."),
+])
+r = run("-p", "refactor the token handling across settings, docs and tests")
+check("a suggested plan precedes execution without an extra turn",
+      r.returncode == 0 and len(mock.requests) == 3
+      and (tmp / "plan.txt").read_text() == "new\n"
+      and r.stdout == "Planned and done.\n"
+      and "Plan — move token handling behind one seam" in r.stderr
+      and r.stderr.index("Plan —") < r.stderr.rindex("[Execute]"),
+      (r.returncode, r.stdout, r.stderr, mock.requests))
+check("the suggestion rides the prompt and leaves the call to the model",
+      "[mcode: this looks multi-part enough that a plan may help, though the call is yours."
+      in mock.requests[0][0]["messages"][1]["content"]
+      and "m.plan <<'PLAN'" in mock.requests[0][0]["messages"][0]["content"],
+      mock.requests[0][0]["messages"])
+
+# Routine work gets no suggestion, and the model can still plan on its own
+# judgment. A thin plan runs nothing that followed it, which the corrected
+# script proves by finding the old text still there.
+(tmp / "plan2.txt").write_text("old\n")
+mock.reset([
+    execute("c1", "m.plan <<'PLAN'\ngoal: fix it\n1. Edit it\n2. Check it\n"
+                  "verify: read it back\nPLAN\nm.edit plan2.txt old bad\n"),
+    execute("c2", plan_script.replace("plan.txt", "plan2.txt")),
+    reply("Fixed."),
+])
+r = run("--json", "fix the label in plan2.txt")
+events = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+plans = [e for e in events if e.get("type") == "plan"]
+check("a thin plan runs nothing, then the model's own plan carries the work",
+      r.returncode == 0 and len(mock.requests) == 3
+      and mock.requests[0][0]["messages"][1]["content"] == "fix the label in plan2.txt"
+      and "no approach" in mock.requests[1][0]["messages"][-1]["content"]
+      and "nothing in this script ran" in mock.requests[1][0]["messages"][-1]["content"]
+      and (tmp / "plan2.txt").read_text() == "new\n"
+      and len(plans) == 1 and plans[0]["revision"] == 1
+      and plans[0]["steps"][0] == {"title": "Change the seam",
+                                    "detail": "plan2.txt holds the value"}
+      and events.index(plans[0]) < max(i for i, e in enumerate(events)
+                                        if e.get("type") == "tool_start"),
+      (r.returncode, r.stdout, r.stderr, mock.requests))
+
+# The other suggestion comes from evidence. Two failing scripts put one
+# sentence on the result the model already has to read, and it can stop,
+# plan, and carry on without mcode spending a turn on the advice either.
+(tmp / "plan3.txt").write_text("old\n")
+mock.reset([
+    execute("c1", "printf 'first failure\\n' >&2; exit 1"),
+    execute("c2", "printf 'second failure\\n' >&2; exit 1"),
+    execute("c3", plan_script.replace("plan.txt", "plan3.txt")),
+    reply("Recovered."),
+])
+r = run("-p", "fix the check")
+check("repeated failures suggest a plan on the next tool result",
+      r.returncode == 0 and len(mock.requests) == 4
+      and "two scripts have failed without a plan"
+      in mock.requests[2][0]["messages"][-1]["content"]
+      and "two scripts have failed" not in mock.requests[1][0]["messages"][-1]["content"]
+      and (tmp / "plan3.txt").read_text() == "new\n",
       (r.returncode, r.stderr, mock.requests))
 
 # --- subagents ----------------------------------------------------------------
@@ -1105,6 +1188,38 @@ check("verify returns a failing suite to the model",
       r.returncode == 0 and "FAILED" in mock.requests[1][0]["messages"][3]["content"],
       (r.returncode, r.stderr, mock.requests))
 
+(tmp / "quant-demo/src").mkdir(parents=True)
+(tmp / "quant-demo/src/auth.py").write_text(
+    "def refresh_session_token(credential):\n    return rotate(credential)\n")
+(tmp / "quant-demo/src/logs.py").write_text(
+    "def rotate_logs():\n    return archive()\n")
+(tmp / "quant-demo/credentials.json").write_text('{"refresh": "hunter2"}\n')
+mock.reset([execute("c1", "cd quant-demo && m.find -k 2 'refresh session token' "
+                          "'rotate logs archive'"), reply("Found.")])
+r = run("-p", "where do tokens refresh", environ={**env, "MCODE_HARNESS": "quant"})
+found = mock.requests[1][0]["messages"][3]["content"]
+check("quant answers every query from one index build",
+      r.returncode == 0
+      and "m.find [-k N]" in mock.requests[0][0]["messages"][0]["content"]
+      and "m.grep" not in mock.requests[0][0]["messages"][0]["content"]
+      and found.count("[quant: ") == 1
+      and "## refresh session token\nsrc/auth.py:1 (" in found
+      and "1| def refresh_session_token" in found
+      and "## rotate logs archive\nsrc/logs.py:1 (" in found
+      and "hunter2" not in found,
+      (r.returncode, r.stderr, mock.requests))
+mock.reset([execute("c1", "declare -F m.find || echo no-find\n"
+                          "\"$__mcode_exe\" --mcode-tool find token || true"),
+            reply("Seen.")])
+r = run("-p", "look around", environ={**env, "MCODE_HARNESS": "a"})
+check("arm A has no m.find and can't reach the index directly",
+      r.returncode == 0
+      and "m.find" not in mock.requests[0][0]["messages"][0]["content"]
+      and "no-find" in mock.requests[1][0]["messages"][3]["content"]
+      and "only available in the quant experiment"
+      in mock.requests[1][0]["messages"][3]["content"],
+      (r.returncode, r.stderr, mock.requests))
+
 project = tmp / "fast-grep"
 (project / "frontend/src/views/Adopt/start").mkdir(parents=True)
 (project / "sub").mkdir()
@@ -1328,10 +1443,18 @@ def send(data):
     os.write(master, data.encode() if isinstance(data, str) else data)
 
 
-startup = read_until("double Ctrl-C exits")
-check("interactive startup clears to an empty transcript",
-      b"\x1b[H\x1b[2J" in startup and "◆ mcode".encode() not in startup
-      and b"\x1b[3J" not in startup, startup)
+startup = read_until("Ask mcode…")
+# Nobody has typed anything, so anything the terminal sends now is the
+# banner animating in the live region.
+animated = b""
+deadline = time.time() + .45
+while time.time() < deadline:
+    ready, _, _ = select.select([master], [], [], .05)
+    if ready: animated += os.read(master, 65536)
+check("interactive startup clears before the animated banner",
+      startup.index(b"\x1b[H\x1b[2J") < startup.index("◆".encode())
+      and b"\x1b[3J" not in startup and "◆".encode() in animated,
+      (startup, animated))
 send("asd")
 read_until("asd")
 send(b"\x03")
@@ -1360,7 +1483,7 @@ check("cancelled stream leaves valid history",
 send("sleep please\r")
 read_until("sleep 30")
 start = time.time()
-send(b"\x03")                        # Ctrl-C during bash
+send(b"\x1b")                        # Esc during bash
 read_until("interrupted")
 check("script cancel is prompt", time.time() - start < 3, time.time() - start)
 send("still alive?\r")
@@ -1372,7 +1495,9 @@ check("cancelled tool still gets a result",
 send("/help\r")
 seen = read_until("You can also use ./, as in ./new")
 send("./model\r")
-read_until("custom/mock-1")
+model_panel = read_until("session custom/mock-1") + collect(.2)
+send(b"\x1b")                              # the picker is the first page, so Esc closes it
+read_until("Ask mcode…")
 send("/new please\r")
 read_until("Usage: /new")
 send("/comamnd\r")
@@ -1381,9 +1506,10 @@ read_until("Type /help to list commands.")
 send("./wat please\r")
 read_until("Unknown command: ./wat")
 check("/help, ./model, bad usage and unknown commands stay local",
-      len(mock.requests) == 6
+      len(mock.requests) == 6 and b"Tab roles" in model_panel
       and all(s in seen for s in (b"Start a fresh conversation", b"Clear screen",
-                                  b"Show provider and model", b"Show context and tokens",
+                                  b"Pick a model and edit", b"Logins, theme and token",
+                                  b"Show context and tokens", b"for roles) and searches settings",
                                   b"List commands",
                                   b"Exit mcode (also /quit)")), seen)
 
@@ -1397,7 +1523,7 @@ send("after clear\r")
 time.sleep(0.1)
 send(" ./new \r")                    # waits for the running turn, then resets
 read_until("Clear kept context.")
-read_until("\x1b[H\x1b[2J")          # /new clears to an empty transcript
+read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
 read_until("Ask mcode…")
 check("paths, pasted commands and /clear keep context",
       mock.requests[6][0]["messages"][-1]["content"] == "/tmp/file"
@@ -1409,10 +1535,10 @@ check("paths, pasted commands and /clear keep context",
 send("fresh one\r")
 read_until("Fresh one.")
 send("/new\r")
-read_until("\x1b[H\x1b[2J")          # /new clears to an empty transcript
+read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
 read_until("Ask mcode…")
 send("/new\r")                       # resetting an empty conversation is fine
-read_until("\x1b[H\x1b[2J")          # /new clears to an empty transcript
+read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
 read_until("Ask mcode…")
 send("fresh two\r")
 read_until("Fresh two.")
@@ -1452,7 +1578,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "PATH": f"{clip}:{env['PATH']}", "WAYLAND_DISPLAY": "wayland-test", "DISPLAY": ""})
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send(b"\x16")
 read_until("No supported image in the clipboard")
 (clip / "types").write_text("text/html\nimage/png\n")
@@ -1476,7 +1602,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send(".\r")
 read_until("Nothing to continue yet.")
 send("!\r")
@@ -1543,7 +1669,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 cooked = termios.tcgetattr(slave)
 proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("remember me\r")
 read_until("Before reload.")
 install_reload(b"#!/bin/sh\necho broken build >&2\nexit 1\n")
@@ -1587,7 +1713,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "XDG_STATE_HOME": str(usage_tty_state)})
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("/us")
 completion = read_until("Show context and tokens")
 send(b"\x03")
@@ -1658,7 +1784,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("start\r")
 read_until("Enter steers")
 send("\x1b[200~use blue\nwith care\x1b[201~\rand keep testx\x7fs\runsent draft")
@@ -1667,7 +1793,7 @@ wait_requests(1)
 check("typing shows while the model is silent", len(mock.requests) == 1, len(mock.requests))
 gate.set()
 read_until("Steered answer.")
-read_until("double Ctrl-C exits")
+read_until("custom/mock-1")
 messages = mock.requests[1][0]["messages"]
 check("final-answer steering shares one request, in order",
       messages[-3:] == [{"role": "assistant", "content": "First answer."},
@@ -1694,7 +1820,7 @@ check("tool result precedes steering, exactly once",
       and sum(m.get("content") == "tool guidance" for m in messages) == 1,
       messages[-3:])
 
-read_until("double Ctrl-C exits")  # an earlier "Enter steers" may still be buffered
+read_until("custom/mock-1")  # an earlier "Enter steers" may still be buffered
 send("cancel please\r")
 read_until("Enter steers")
 send("lost guidance\r")
@@ -1727,7 +1853,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("show the work\r")
 seen = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", read_until("Inline done."))
 check("reads and edits show inline, a subagent's edits included",
@@ -1775,7 +1901,7 @@ for kind in ("works", "silent"):
     proc = spawn_tty(slave, environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}", "FAKE_LSP": kind, "FAKE_LSP_PID": str(lsp_pid)})
     os.close(slave)
     buf = b""
-    read_until("double Ctrl-C exits")
+    read_until("Ask mcode…")
     send("colour it\r")
     seen = read_until("Coloured.")
     check(f"a language server that {kind} leaves the card readable, coloured when it answers",
@@ -1863,7 +1989,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("delegate quietly\r")
 seen = read_until("inspect auth")
 read_until("inspect tools")
@@ -1904,7 +2030,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("start\r")
 read_until("-> queues")
 send("-> second task")
@@ -1918,7 +2044,7 @@ read_until("2 queued")
 queue_gate.set()
 read_until("Second done.")
 read_until("Third done.")
-read_until("double Ctrl-C exits")
+read_until("custom/mock-1")
 bodies = [json.dumps(r[0]) for r in mock.requests]
 check("queued tasks run after the turn, one turn each, in order",
       len(bodies) == 3 and "second task" not in bodies[0]
@@ -1943,9 +2069,16 @@ check("a cancelled turn drops its queue",
 master2, slave2 = pty.openpty()
 before = termios.tcgetattr(slave2)
 proc = spawn_tty(slave2)
-time.sleep(0.3)
+def drain2(seconds):
+    # A real terminal reads its frames; an unread PTY would fill with
+    # the banner's animation and block the editor before it saw a key.
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        ready, _, _ = select.select([master2], [], [], .02)
+        if ready: os.read(master2, 65536)
+drain2(0.3)
 os.write(master2, b"\x03")           # first tap arms the exit window
-time.sleep(0.2)
+drain2(0.2)
 os.write(master2, b"\x03")           # second exits
 code = proc.wait(timeout=5)
 check("double ctrl-c exits", code in (0, -signal.SIGINT, 130), code)
@@ -2102,7 +2235,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, [MCODE])
 os.close(slave)
 buf = b""
-header = read_until("double Ctrl-C exits")
+header = read_until("nvidia/qwen/qwen4-35b-a3b")
 send("go\r")
 read_until("NVIDIA worked.")
 send(b"\x03")
@@ -2225,7 +2358,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("one\r")
 read_until("First answer.")
 send("/mode flex\r")
@@ -2238,6 +2371,138 @@ one, two = (b for b, _ in mock.requests)
 check("/mode switches mid-conversation without touching the history",
       proc.wait(timeout=5) == 0 and "service_tier" not in one and two.get("service_tier") == "flex"
       and two["messages"][:len(one["messages"])] == one["messages"], (one, two))
+
+
+# --- thinking -----------------------------------------------------------------
+r = bare("thinking")
+check("thinking covers every provider",
+      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:39]] == expected_providers
+      and "auto, off, low, medium, high, max" in r.stdout, r.stdout)
+sent = {}
+for ident, level, model in (
+        ("openrouter", "xhigh", "some/model"), ("zai", "low", "glm-5.3-flash"),
+        ("novita", "off", "qwen/qwen4-35b-a3b"), ("siliconflow", "high", "Qwen/Qwen3.6-35B-A3B"),
+        ("inception", "instant", "mercury-3"), ("deepseek", "off", "deepseek-flash"),
+        ("mistral", "high", "mistral-small-latest"), ("nvidia", "off", "qwen/qwen4-35b-a3b")):
+    mock.reset([reply("Thought.")])
+    r = bare("--provider", ident, "--base-url", mock.url, "--model", model, "--thinking", level, "-p", "go")
+    body = mock.requests[0][0] if mock.requests else {}
+    sent[ident] = (r.returncode, {k: body.get(k) for k in
+                   ("reasoning_effort", "reasoning", "thinking", "enable_thinking",
+                    "thinking_budget", "chat_template_kwargs") if k in body})
+check("each provider gets its own form of a level", sent == {
+    "openrouter": (0, {"reasoning": {"effort": "xhigh"}}),
+    "zai": (0, {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}),
+    "novita": (0, {"enable_thinking": False}),
+    "siliconflow": (0, {"enable_thinking": True, "thinking_budget": 16384}),
+    "inception": (0, {"reasoning_effort": "instant"}),
+    "deepseek": (0, {"reasoning_effort": "none"}),
+    "mistral": (0, {"reasoning_effort": "high"}),
+    "nvidia": (0, {"chat_template_kwargs": {"enable_thinking": False}})}, sent)
+mock.reset([])
+r = run("--protocol", "anthropic", "--model", "claude-sonnet-4-6", "--thinking", "xhigh", "-p", "go")
+check("a level in a model's gap fails before any request",
+      r.returncode == 1 and "has no xhigh thinking" in r.stderr
+      and "auto, off, low, medium, high, max" in r.stderr and not mock.requests, r.stderr)
+
+# Signed thinking returns in order, empty text and all, because dropping
+# it is what used to lose Claude's reasoning at every tool call.
+mock.reset([
+    [{"type": "message_start"},
+     {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+     {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-1"}},
+     {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "execute"}},
+     {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"script": "echo hi"}'}},
+     {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+     {"type": "message_stop"}],
+    [{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Claude done."}},
+     {"type": "message_stop"}],
+])
+r = run("--protocol", "anthropic", "--model", "claude-sonnet-4-6", "--thinking", "max", "-p", "go")
+one, two = (b for b, _ in mock.requests)
+check("adaptive thinking and effort go out, and the signed block comes back",
+      r.returncode == 0 and one["thinking"] == {"type": "adaptive"}
+      and one["output_config"] == {"effort": "max"}
+      and two["messages"][1]["content"][0] == {"type": "thinking", "thinking": "", "signature": "sig-1"}
+      and two["messages"][1]["content"][1]["type"] == "tool_use", (r.stderr, one, two))
+mock.reset([
+    [{"type": "response.output_item.done", "output_index": 0,
+      "item": {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "blob"}},
+     {"type": "response.output_item.added", "output_index": 1,
+      "item": {"type": "function_call", "call_id": "call_1", "name": "execute", "arguments": '{"script": "echo hi"}'}},
+     {"type": "response.completed"}],
+    [{"type": "response.output_text.delta", "delta": "Responses done."},
+     {"type": "response.completed"}],
+])
+r = run("--protocol", "responses", "--model", "gpt-5.6-sol", "--thinking", "xhigh", "-p", "go")
+one, two = (b for b, _ in mock.requests)
+check("Responses effort goes out and encrypted reasoning returns",
+      r.returncode == 0 and one["reasoning"] == {"effort": "xhigh"}
+      and {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "blob"} in two["input"],
+      (r.stderr, one, two))
+
+# A subagent keeps its parent's level, and --thinking sets its own.
+mock.reset([execute("c1", "m.agent 'child'\nm.agent --thinking low 'quick'"),
+            reply("child"), reply("quick"), reply("Parent done.")])
+r = run("--thinking", "high", "-p", "go", environ={**env, "MCODE_THINKING": "off"})
+check("the flag beats MCODE_THINKING, reaches subagents, and m.agent can lower it",
+      r.returncode == 0
+      and [b.get("reasoning_effort") for b, _ in mock.requests] == ["high", "high", "low", "high"],
+      (r.stderr, mock.requests))
+
+# The catalog names a model's levels where the table can't keep up.
+mock.models = [{"id": "mock-1", "context_window": 200000,
+                "reasoning": {"supported_efforts": ["low", "high", "max"], "mandatory": False}},
+               {"id": "mock-2"}]
+r = subprocess.run([MCODE, "--mcode-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
+                   input=json.dumps({"url": mock.url + "/models", "provider": "openrouter", "model": "mock-1",
+                                     "base_model": "mock-1", "user_agent": "t", "headers": []}))
+check("the window lookup also brings published thinking levels",
+      r.stdout == "200000\nlow,high,max\n", (r.stdout, r.stderr))
+mock.models = [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]
+
+# Shift-Tab in the composer, with a draft already typed.
+mock.reset([reply("First answer."), reply("Second answer.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("Ask mcode…")
+send("one")
+send("\x1b[Z\x1b[Z")          # auto -> off -> minimal
+read_until("Thinking: minimal")
+send("\r")
+read_until("First answer.")
+send("/thinking high\r")
+read_until("custom/mock-1 · high")
+send("two\r")
+read_until("Second answer.")
+send("/thinking xhigh\r")
+read_until("custom/mock-1 · xhigh")
+send("/exit\r")
+one, two = (b for b, _ in mock.requests)
+check("Shift-Tab cycles thinking without touching the draft, and /thinking sets it",
+      proc.wait(timeout=5) == 0 and one.get("reasoning_effort") == "minimal"
+      and one["messages"][-1]["content"] == "one" and two.get("reasoning_effort") == "high"
+      and two["messages"][:len(one["messages"])] == one["messages"], (one, two))
+
+
+# A saved level, a role's own, and a model change that can't keep it.
+think_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "thinking-config")}
+def thought(*args):
+    return subprocess.run([MCODE, *args], cwd=tmp, env=think_env,
+                          capture_output=True, text=True, timeout=10)
+for args in (("settings", "set", "base-url", mock.url), ("settings", "set", "model", "mock-1"),
+             ("settings", "set", "thinking", "high"),
+             ("settings", "role", "set", "deep", "mock-2", "--thinking", "max", "--prompt", "Think hard.")):
+    r = thought(*args)
+    assert r.returncode == 0, (args, r.stdout, r.stderr)
+mock.reset([execute("c1", "m.agent --role deep 'look'"), reply("child"), reply("Parent.")])
+r = thought("-p", "go")
+check("a saved level runs the session and a role keeps its own",
+      r.returncode == 0 and [b.get("reasoning_effort") for b, _ in mock.requests] == ["high", "max", "high"]
+      and "high thinking" in thought("settings").stdout, (r.stderr, mock.requests))
 
 # --- settings -----------------------------------------------------------------
 # An isolated config and state directory, so saved defaults can't borrow
@@ -2429,37 +2694,43 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, [MCODE], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("/set")
-seen = read_until("Log in to providers and choose a model")
+seen = read_until("Logins, theme and token stats")
 send(b"\x03")
 read_until("Ask mcode…")
-# The panel opens from the composer's own input poll while the request
-# is gated. Its model catalog comes from the endpoint in a child, so
-# neither the running turn nor the composer waits for the other.
+# Both panels open from the composer's own input poll while the request
+# is gated. Typing in settings searches settings — roles aren't there
+# to find — and the model catalog comes from the endpoints in a child,
+# so neither the running turn nor the composer waits for the other.
 send("work please\r")
 read_until("Enter steers")
 wait_requests(1)
 send("/settings\r")
 panel = read_until("Esc close")
 in_flight = len(mock.requests) == 1
-send("\x1b[B\r")                       # roles, with default first
-screens = read_until("what mcode starts on")
-send("\r")
-screens += read_until("Role default")
-send("\r")                              # default's picker fetches every live catalog
-screens += read_until("Model for default")
-catalog = read_until("Type to filter") + read_until("groq/mock-2")
+send("roles")
+searched = read_until("Nothing here matches that") + collect(.2)
+send(b"\x1b")                              # clears the query, doesn't close
+read_until("Provider login")
+send(b"\x1b")
+collect(.3)
+send("/model\r")
+screens = read_until("custom/mock-1")
+catalog = read_until("Type to filter") + collect(.3)
 catalog_in_flight = (not settings_gate.is_set() and len(mock.gets) == 2
                      and all(path == "/v1/models" for path, _ in mock.gets))
+send("\t")                                # roles, with the catalog kept
+screens += read_until("what mcode starts on") + collect(.2)
+send("\t")                                # and back to the picker
+read_until("Type to filter")
+collect(.2)
 send("\x1b[B\r")                       # custom/mock-1 started selected; choose custom/mock-2
 read_until("Saved custom/mock-2")
 send(b"\x1b")
 read_until("Add a role")
 send(b"\x1b")
-read_until("Provider login")
-send(b"\x1b")
-read_until("Enter steers")
+collect(.3)
 settings_gate.set()
 read_until("Work finished.")
 # Provider login uses the same panel: L relogs Groq with a hidden key,
@@ -2481,31 +2752,43 @@ read_until("After overlay.")
 read_until("↑1.2k ↓80")
 send("/settings\r")
 read_until("Token stats")
-send("\x1b[A\r")                       # wraps up to the stats row
+send("token")                             # typing searches settings, not models
+read_until("Search: token")
+collect(.2)
+send("\r")
 read_until("Token stats off")
+send(b"\x1b")                              # clears "token"
+read_until("Provider login")
 send(b"\x1b")
-stats_hidden = "↑1.2k" not in read_until("Ask mcode…").decode(errors="replace")
+settled = (read_until("Ask mcode…") + collect(.3)).decode(errors="replace")
+stats_hidden = "↑1.2k" not in settled and "━" not in settled
 interactive_asked = all("stream_options" in body for body, _ in mock.requests)
 send("/exit\r")
 saved = json.loads(settings_file.read_text())
 credentials = json.loads((tmp / "settings-config" / "auth.json").read_text())
-check("/settings only logs in and chooses live catalog models",
-      proc.wait(timeout=5) == 0 and b"/settings" in seen and in_flight
-      and catalog_in_flight and b"Provider login" in panel and b"Model roles" in panel
-      and "default · 5 roles".encode() in panel
-      and b"what mcode starts on" in screens and b"Model for default" in screens
-      and b"custom/mock-1" in catalog and b"groq/mock-1" in catalog and b"auto" not in catalog
-      and not any(word in panel for word in (b"base-url", b"protocol", b"trace"))
-      and "this session keeps running".encode() in panel
-      and b"mock-1" in catalog and b"mock-2" in catalog
-      and b"new-secret" not in login_output
-      and [body["model"] for body, _ in mock.requests] == ["mock-1", "mock-1"]
-      and saved == {"provider": "groq", "model": "mock-2", "trace": False, "stats": False}
-      and credentials["providers"]["groq"]["key"] == "new-secret"
-      and credentials["providers"]["groq"]["base_url"] == mock.url
-      and len(mock.gets) == 3
-      and mock.gets[2][1].get("Authorization") == "Bearer new-secret",
-      (seen, panel, catalog, login_output, mock.requests, mock.gets, saved))
+settings_checks = {
+    "exit": proc.wait(timeout=5) == 0, "seen": b"/settings" in seen,
+    "in_flight": in_flight, "catalog_in_flight": catalog_in_flight,
+    "panel": all(x in panel for x in (b"Provider login", b"Search: type a setting", b"/model picks models and roles")),
+    "no_roles_row": b"Model roles" not in panel,
+    "searched": b"Search: roles" in searched,
+    "screens": b"what mcode starts on" in screens and b"custom/mock-1" in screens,
+    "grouped": all(x in catalog for x in (b"Custom endpoint", b"Groq", b"All", b"Tab roles", b"mock-1", b"mock-2")),
+    "no_repeated_provider": b"groq/mock-1" not in catalog,
+    "no_auto": b"picks one to suit" not in catalog and b"Thinking" in catalog,
+    "no_shell_settings": not any(word in panel for word in (b"base-url", b"protocol", b"trace")),
+    "key_hidden": b"new-secret" not in login_output,
+    # The default picked in /model moves the conversation under way.
+    "requests": [body["model"] for body, _ in mock.requests] == ["mock-1", "mock-2"],
+    "saved": saved == {"provider": "groq", "model": "mock-2", "trace": False, "stats": False},
+    "credentials": credentials["providers"]["groq"]["key"] == "new-secret" and credentials["providers"]["groq"]["base_url"] == mock.url,
+    # Two catalogs and the relogin's, plus the context meter's one window
+    # lookup for each model the session was on, if it got there in time.
+    "gets": 4 <= len(mock.gets) <= 6,
+    "moved_to_new_login": mock.requests[-1][1].get("Authorization") == "Bearer new-secret",
+}
+check("settings searches settings while /model groups live catalogs by provider",
+      all(settings_checks.values()), (settings_checks, [b["model"] for b,_ in mock.requests], [(path, h.get("Authorization")) for path,h in mock.gets]))
 
 before_roles = settings_file.read_text()
 mock.reset([reply("Knows roles.")])
@@ -2514,7 +2797,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, [MCODE], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")          # stats are off, so there's no meter to wait for
 send("/settings roles\r")
 read_until("Add a role")
 send("a")
@@ -2529,9 +2812,7 @@ send("mock-1\r")
 read_until("Saved groq/mock-1")
 send(b"\x1b")
 read_until("Add a role")
-send(b"\x1b")
-read_until("Provider login")
-send(b"\x1b")
+send(b"\x1b")                              # /settings roles opened /model, so this closes
 read_until("Ask mcode…")
 send("hello\r")
 read_until("Knows roles.")
@@ -2564,26 +2845,28 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
 proc = spawn_tty(slave, [MCODE], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("!echo shell before the theme\r")
 read_until("shell before the theme")
-read_until("48;2;26;29;30m  shell")        # settled output, not the spinner
+collect(.4)        # let the command settle before opening the panel
 send("/settings theme\r")
 read_until("fix the failing test")
 send("\x1b[B\x1b[B")                     # Terminal -> Mocha -> Dracula
-preview = read_until("Dark and vivid")
+preview = read_until("Dark and vivid") + collect(.25)
 send(b"\x1b")                              # back without keeping it
-restored = read_until("colours for the chat")
+restored = read_until("colours for the chat") + collect(.25)
 send(b"\x1b")
 read_until("Ask mcode…")
 send("/settings theme\r")
 read_until("fix the failing test")
 send("\x1b[B\x1b[B")
 read_until("Dark and vivid")
+collect(.25)
 send("\r")
 read_until("Theme Dracula")
+collect(.25)
 send(b"\x1b")
-repainted = read_until("Ask mcode…")
+repainted = read_until("Ask mcode…") + collect(.25)
 send("/exit\r")
 theme_exit = proc.wait(timeout=5)
 master, slave = pty.openpty()
@@ -2591,21 +2874,26 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
 proc = spawn_tty(slave, [MCODE], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-restarted = read_until("double Ctrl-C exits")
+restarted = read_until("Ask mcode…")
 send("/exit\r")
 headless_themed = configured("-p", "go")
-# The shell row is the real session, not the sample beside the list:
-# hovering a theme has to repaint it before anything is kept, and Esc
-# has to bring its saved colours back just as promptly.
+# The submitted prompt is the real session, not the sample beside the
+# list: hovering a theme has to repaint its rail before anything is
+# kept, and Esc has to bring its saved colours back just as promptly.
+# The preview's page is the only background anywhere in this; once the
+# panel closes, the transcript has none at all.
 check("the panel previews a theme on the session itself, and the next start keeps it",
       bad_theme.returncode == 2 and "dracula" in bad_theme.stderr
       and b"38;2;139;233;253" in preview
-      and b"shell before the theme" in preview and b"48;2;51;53;68" in preview
-      and b"shell before the theme" in restored and b"48;2;26;29;30" in restored
-      and b"48;2;51;53;68" in repainted and b"shell before the theme" in repainted
+      and b"shell before the theme" in preview and b"38;2;189;147;249" in preview
+      and "▎".encode() in preview and b"48;2;40;42;54" in preview
+      and b"shell before the theme" in restored and b"38;5;141" in restored
+      and b"48;2;" not in restored
+      and b"38;2;189;147;249" in repainted and b"shell before the theme" in repainted
+      and b"48;2;" not in repainted and b"48;5;" not in repainted
       and theme_exit == 0 and proc.wait(timeout=5) == 0
       and json.loads(settings_file.read_text())["theme"] == "dracula"
-      and b"38;2;189;147;249" in restarted and "◆ mcode".encode() not in restarted
+      and b"38;2;189;147;249" in restarted and "l a t e n c y".encode() in restarted
       and headless_themed.returncode == 0 and "\x1b" not in headless_themed.stdout,
       (bad_theme.stdout, bad_theme.stderr, preview[-400:], restored[-400:], repainted[-400:],
        restarted[:400], headless_themed.stdout, settings_file.read_text()))
@@ -2684,15 +2972,17 @@ def pump(needle=None, settle=.2):
         if time.time() > deadline:
             if needle: raise AssertionError(f"no {needle!r} on screen: {screen.lines()}")
             return screen.lines()
-lines = pump("double Ctrl-C exits")
-check("the idle composer sits at the bottom of an empty screen",
-      not any("◆ mcode" in x for x in lines) and lines[12].startswith("╭") and "Ask mcode…" in lines[13]
-      and lines[14].startswith("╰") and "double Ctrl-C exits" in lines[15], lines)
+lines = pump("Ask mcode…")
+check("the banner centres above the idle composer",
+      "█" in lines[3] and lines[9].strip() == "l a t e n c y   f i r s t"
+      and lines[12].startswith("╭") and "Ask mcode…" in lines[13]
+      and lines[14].startswith("╰") and "━" not in lines[14]
+      and "Ctrl-C" not in lines[15] and "/help" not in lines[15], lines)
 send("go wide\r")
 lines = pump("Waiting for model")
 check("the spinner lives in the footer while the model waits",
       "Waiting for model" in lines[15] and "Enter steers" in lines[15]
-      and lines[12].startswith("╭") and "› go wide" in lines[0], lines)
+      and lines[12].startswith("╭") and any(x.startswith("▎ go wide") for x in lines[:12]), lines)
 bottom_gate.set()
 lines = pump("Running until")
 check("tools keep their row and the footer names the command",
@@ -2712,15 +3002,15 @@ for x in screen.scrollback:
     streak = streak + 1 if not x else 0
     blank_run = max(blank_run, streak)
 check("a tall turn scrolls transcript, not padding, into scrollback",
-      lines[12].startswith("╭") and "double Ctrl-C exits" in lines[15]
+      lines[12].startswith("╭") and "━" in lines[14] and "ctx" not in lines[15]
       and any("tall line 0" in x for x in screen.scrollback) and blank_run <= 2,
       (lines, screen.scrollback))
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 80, 0, 0))
 screen.resize(10)
 proc.send_signal(signal.SIGWINCH)
-lines = pump("double Ctrl-C exits")
+lines = pump("Ask mcode…")
 check("a height-only resize re-anchors the composer",
-      lines[6].startswith("╭") and "double Ctrl-C exits" in lines[9], lines)
+      lines[6].startswith("╭") and "━" in lines[8], lines)
 check("a resize keeps the end of the transcript above the composer",
       "tall line 29" in lines[4] and "tall line 25" in lines[0], lines)
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 3, 80, 0, 0))
@@ -2791,7 +3081,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave, [MCODE, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
 os.close(slave)
 screen = Screen(16, 80)
-pump("double Ctrl-C exits")
+pump("Ask mcode…")
 send("first turn\r")
 wait_requests(2)
 send("stale guidance\r")
@@ -2932,7 +3222,7 @@ images = [a[i + 1] for i, x in enumerate(a) if x == "--image"]
 for p in images:  # the real muse refuses the whole turn over one of these
     try: open(p, "rb").read()
     except OSError as e: print(f"failed to read --image {p}: {e.strerror} (os error {e.errno})", file=sys.stderr); sys.exit(1)
-with open(log, "a") as f: f.write(json.dumps([o["--session-id"], o["--model"], prompt, "META_API_KEY" in os.environ, os.environ.get("MCODE_AGENT_ID", ""), os.environ.get("MCODE_EXE", ""), images]) + "\\n")
+with open(log, "a") as f: f.write(json.dumps([o["--session-id"], o["--model"], prompt, "META_API_KEY" in os.environ, os.environ.get("MCODE_AGENT_ID", ""), os.environ.get("MCODE_EXE", ""), images, o.get("--reasoning-effort")]) + "\\n")
 if "inbox-" in prompt:
     # Muse Code's own shell, which is the only way it can reach the inbox.
     import subprocess
@@ -2950,7 +3240,7 @@ if "hang" in prompt.split():
     say("run.output.delta", text="Partial."); time.sleep(60)
 say("task.lifecycle.proposed", event={"task_id": "t", "task_kind": "tool.bash"})
 say("task.lifecycle.started", event={"task_id": "t", "background_target": {"tool_call_id": "c"}})
-say("tool.result", call_id="c", text=json.dumps({"command": "cat data.txt", "exit_code": 0, "output": "41"}), correlation_facts={"tool_name": "bash", "outcome": "success"})
+say("tool.result", call_id="c", text=json.dumps({"command": "cat data.txt", "description": "Read the data file", "exit_code": 0, "output": "41"}), correlation_facts={"tool_name": "bash", "outcome": "success"})
 answer = "```mmd\\nflowchart LR\\n script -->|nodes| tree[tree.js]\\n```" if "draw-the-architecture" in prompt else "Muse answer."
 say("run.output.delta", text=answer)
 say("run.usage", models=[{"model": o["--model"], "input_tokens": 9, "output_tokens": 2}])
@@ -2973,7 +3263,8 @@ r = muse_run("--json", "-p", "read it")
 events = [json.loads(line) for line in r.stdout.splitlines()]
 check("a muse-code turn shows its tools and answer",
       r.returncode == 0 and [e["type"] for e in events] == ["tool_start", "tool_end", "text", "done"]
-      and events[0]["display"] == "cat data.txt" and events[1]["output"] == "41", (r.stdout, r.stderr))
+      and events[0]["display"] == "Read the data file"
+      and json.loads(events[0]["arguments"]) == {"command": "cat data.txt", "description": "Read the data file"} and events[1]["output"] == "41", (r.stdout, r.stderr))
 check("muse gets the prompt without the billed key",
       len(muse_calls()) == 1 and muse_calls()[0][1] == "muse-spark-1.3"
       and muse_calls()[0][2].endswith("read it") and not muse_calls()[0][3], muse_calls())
@@ -3000,6 +3291,9 @@ check("a marker without a readable image doesn't stop a muse turn",
       and muse_calls()[-1][6] == [str(real_image)]
       and muse_calls()[-1][2].endswith("[Image 2222222222222222.png]"),
       (r.returncode, r.stdout, r.stderr, muse_calls()))
+r = muse_run("--thinking", "ultra", "-p", "think hard")
+check("muse-code takes its own effort tier, and auto leaves it alone",
+      r.returncode == 0 and muse_calls()[-1][7] == "ultra" and muse_calls()[0][7] is None, muse_calls())
 r = muse_run("-p", "please fail now")
 check("a failed muse turn says why", r.returncode == 1 and "out of quota" in r.stderr, (r.stdout, r.stderr))
 r = muse_run("--no-tools", "-p", "x")
@@ -3016,10 +3310,11 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 90, 0, 0))
 proc = spawn_tty(slave, [MCODE], muse_env)
 os.close(slave)
 screen = Screen(20, 90)
-pump("double Ctrl-C exits")
+pump("Ask mcode…")
 send("first question\r")
 lines = pump("Muse answer.")
-check("the TUI shows what muse ran", any("cat data.txt" in x for x in screen.scrollback + lines), lines)
+check("the TUI shows what muse ran", any("Read the data file" in x for x in screen.scrollback + lines)
+      and not any("cat data.txt" in x for x in screen.scrollback + lines), lines)
 pump(settle=.3)
 send("hang here\r")
 pump("Partial.")
@@ -3080,19 +3375,24 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("double Ctrl-C exits")
+pump("Ask mcode…")
 send("start tasks\r")
 lines = pump("Add refresh")
-check("m.todo renders live panel above the composer",
-      any("Tasks 1/3" in x for x in lines[:12])
+# The progress line is the frame's bottom edge, so the composer sits
+# exactly where it sat without a list: frame at 12, edge at 14.
+check("m.todo renders live panel above the composer and progress in its bottom edge",
+      any("Tasks 1/3" in x for x in lines[6:12])
+      and "▸ Add refresh" in "".join(lines[9:12])
       and any("✓ Read auth code" in x for x in lines[:12])
       and any("▸ Add refresh" in x for x in lines[:12])
-      and lines[12].startswith("╭"),
+      and lines[12].startswith("╭")
+      and lines[14].startswith("╰━━━━") and " 1/3 · 33% ─╯" in lines[14],
       lines)
 # /todo hides and restores the panel while the turn is running without steering.
 send("/todo\r")
 lines = pump(settle=.3)
-todo_hidden_ok = not any("Tasks 1/3" in x for x in lines) and lines[12].startswith("╭")
+todo_hidden_ok = (not any("Tasks 1/3" in x for x in lines) and lines[12].startswith("╭")
+                  and " 1/3 · 33% ─╯" in lines[14])
 send("/todo\r")
 lines = pump("Tasks 1/3")
 todo_shown_ok = any("▸ Add refresh" in x for x in lines[:12])
@@ -3104,8 +3404,9 @@ screen.resize(6)
 proc.send_signal(signal.SIGWINCH)
 lines = pump("Tasks 1/3")
 check("short screen compacts the task panel cleanly",
-      any("Tasks 1/3 · Add refresh" in x for x in lines[:2])
-      and any("Ask mcode…" in x for x in lines[2:]),
+      any("Tasks 1/3 · Add refresh" in x for x in lines)
+      and any("Ask mcode…" in x for x in lines)
+      and any(" 1/3 · 33% ─╯" in x for x in lines),
       lines)
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 screen.resize(16)
@@ -3115,12 +3416,14 @@ pump(settle=.25)
 lines = pump("Still working.")
 check("unfinished task list settles into scrollback and does not send /todo as steering",
       sum("Tasks 1/3" in x for x in screen.scrollback + lines) == 1
+      and any(" 1/3 · 33% ─╯" in x for x in lines)
       and all("/todo" not in json.dumps(b) for b, _ in mock.requests),
       (lines, screen.scrollback, mock.requests))
 send("finish tasks\r")
 lines = pump("All finished.")
-check("completed task list settles to one summary line",
-      any("✓ 3 tasks" in x for x in screen.scrollback + lines),
+check("completed task list settles to one summary line and clears the progress line",
+      any("✓ 3 tasks" in x for x in screen.scrollback + lines)
+      and not any("% ─╯" in x for x in lines),
       (lines, screen.scrollback))
 send("leave stale\r")
 pump("Left unfinished.")
@@ -3129,7 +3432,7 @@ pump(settle=.4)
 send("after new\r")
 lines = pump("Fresh turn.")
 check("/new clears unfinished tasks",
-      not any("Stale task" in x for x in lines),
+      not any("Stale task" in x or "% ─╯" in x for x in lines),
       lines)
 send("/exit\r")
 check("the todo session exits cleanly", proc.wait(timeout=5) == 0)
@@ -3164,7 +3467,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("double Ctrl-C exits")
+pump("Ask mcode…")
 send("run parent\r")
 deadline = time.time() + 10
 while not (tmp / "todo-int").exists() and time.time() < deadline:
@@ -3250,7 +3553,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(20, 80)
-pump("double Ctrl-C exits")
+pump("Ask mcode…")
 send("ask me\r")
 lines = pump("Which release should I prepare?")
 check("m.ask draws choices in the composer and search can find it",
@@ -3399,7 +3702,9 @@ read_until("mock-2")
 send("\x1b[B\r")   # the model chosen here is the one this session uses
 read_until("groq/mock-2")
 send("/model\r")
-read_until("  groq/mock-2")
+read_until("groq/mock-2")
+send(b"\x1b")
+collect(.2)
 send("hello again\r")
 read_until("Back online.")
 send("/exit\r")
@@ -3417,7 +3722,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("go\r")
 read_until("Rate limited, retrying in")
 send("draft kept")
@@ -3444,7 +3749,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(30, 100)
-pump("double Ctrl-C exits")
+pump("Ask mcode…")
 send("/goal tidy up\r")
 lines = pump("Goal done in 2 turns.")
 nudged = [json.dumps(b["messages"][-1]) for b, _ in mock.requests]
@@ -3487,7 +3792,7 @@ def goal_prompt(i):
     return mock.requests[i][0]["messages"][-1]["content"]
 
 
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("/goal\r")
 read_until("No goal.")
 check("/goal alone costs no request", not mock.requests, mock.requests)
@@ -3550,7 +3855,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("/autoresearch\r")
 read_until("No autoresearch.")
 check("/autoresearch alone costs no request", not mock.requests, mock.requests)
@@ -3585,7 +3890,7 @@ proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
 read_until("plugin broken skipped")
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("/help\r")
 read_until("From plugins")
 read_until("Say it louder")
@@ -3631,7 +3936,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("please fix the auth refresh\r")
 read_until("Ready.")
 collect(.3)
@@ -3644,7 +3949,7 @@ mock.reset([
     reply("Mail handled."), reply("Mail handled."),
 ])
 r = headless("tell the other agent")
-shown = read_until("✉") + read_until("from lexer-split: Token.kind is now Token.tag …")
+shown = read_until("[mailbox]") + read_until("LEXER_SPLIT > Token.kind is now Token.tag …")
 shown += read_until("Mail handled.")
 wait_requests(3)
 got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another mcode agent" in b["messages"][-1]["content"]]
@@ -3702,14 +4007,14 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("double Ctrl-C exits")
+read_until("Ask mcode…")
 send("please fix the auth refresh\r")
 read_until("Ready again.")
 collect(.3)
 mock.reset([reply("Muse mail handled.")])
 r = muse_run("-p", "inbox-send-test")
-read_until("✉")
-read_until("from muse-lexer-split: Token.tag from Muse")
+read_until("[mailbox]")
+read_until("MUSE_LEXER_SPLIT > Token.tag from Muse")
 read_until("Muse mail handled.")
 got = mock.requests[-1][0]["messages"][-1]["content"]
 check("a muse-code agent's message carries its name and a way back",
@@ -3734,7 +4039,7 @@ for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
                      environ=graphics_env)
     os.close(slave)
     buf = b""
-    startup = read_until("double Ctrl-C exits") + collect(.2)
+    startup = read_until("Ask mcode…") + collect(.2)
     if drawn:
         check("ghostty footer draws the logo beside a readable name",
               b"\x1b_Ga=T,U=1,q=2,f=32,s=64,v=64,c=2,r=1,i=" in startup
@@ -3745,7 +4050,9 @@ for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
         send(b"\x0c")
         cleared = collect(.5)
         send("/model\r")
-        shown = read_until("anthropic/claude-opus-5-6")
+        shown = read_until("session anthropic/claude-opus-5-6")
+        send(b"\x1b")                          # cancels the catalog and closes the picker
+        collect(.2)
         check("a clear resends the logo and /model keeps the exact ID",
               b"\x1b_Ga=T,U=1" in cleared and b"Claude Opus 5.6" in cleared
               and b"anthropic/claude-opus-5-6" in shown, cleared[-800:])

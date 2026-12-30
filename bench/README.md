@@ -16,6 +16,19 @@ labels the snapshot as untrusted data; links, binaries, hidden paths, and
 secret-looking files stay out. Multiline edits still require one exact match,
 while `m.check` doesn't execute commands copied from a README.
 
+`quant` is experimental, alongside the `sread` family. It adds `m.find`,
+which ranks source chunks in the current directory for plain-word queries
+using the in-memory vector index from
+[quant](https://github.com/mintychochip/quant), ported to Zig in
+`src/tools/quant.zig` with a test that pins the Go original's scores. Every
+query in one call shares one index build of the current tree, so an edit
+between searches can't leave a stale hit behind, and the build is the cost
+being traded against a discovery turn. The vectors are hashed TF-IDF rather
+than learned embeddings, which means identifiers match, synonyms don't, and
+collisions give even a nonsense query low-scoring hits. `shipment-rules` is
+the honest place to size it, since discovery across packages is the whole
+claim; the four short tasks mostly measure the prompt paragraph.
+
 ## Run it
 
 Build first and inspect the schedule without calling a model:
@@ -140,3 +153,44 @@ good. Small samples still describe only these runs.
 ```sh
 python3 bench/ab_test.py --self-test  # stub agent; no model call
 ```
+
+## Browser reads
+
+`browser_ab.py` compares three ways of reading a page on the same tasks,
+because the coding runner above has no browser to drive. The control,
+`a`, is today's whole-page read with today's prompt, and the extension's
+node operations stay unreachable from it. `web_vector` turns the page
+into nodes inside the extension and ranks them against the goal the
+model passes to `read`, while `web_decide` hands that shortlist to a
+local decision model and keeps the part it picks. Both candidates also
+get `changes`, and both get identical prompt wording, so a difference
+between them is the selector.
+
+The runner generates its own site — 150 invoices with identical Delete
+buttons, a 240-product shop, and a long settings page — and drives a
+headless Chrome with the real extension, installed under bubblewrap the
+way `tests/browser.sh` does it. Pages render from what the site
+recorded, so a model that reloads to check its work sees the work. A
+task passes when the site recorded the right actions and no wrong ones,
+and `eval` or `curl` in a trace fails it however the events look. The
+decider only exists for its own arm; the others point `LAYA_API_BASE`
+at a dead port, because a running decider would otherwise put
+`m.decide` in their prompts too.
+
+```sh
+python3 bench/browser_ab.py --probe      # drive the arms; call no model
+python3 bench/browser_ab.py --repeats 3  # 27 runs by default
+node tests/browser_tree.js               # labeled goals, no browser
+```
+
+The first clean run, three repeats on HEAD plus the web arms, passed
+everything. Nodes didn't save a single model request — 34 in every arm,
+partly because the control already greps its reads inside a script —
+so what they bought was input and prefill: the vector arm was 1.5s
+faster in median paired wall time and used about 24,000 fewer input
+tokens a run. The decider narrowed the page a little further and still
+lost all nine paired runs to plain search, by about half a second,
+because its own latency and prompt cost more than the extra narrowing
+saves when the shortlist is already short. That says nothing about
+pages where lexical search can't separate the candidates, which is the
+case worth building a task for next.

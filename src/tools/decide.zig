@@ -282,6 +282,40 @@ fn child(value: std.json.Value, name: []const u8) ?std.json.Value {
     return if (value == .object) value.object.get(name) else null;
 }
 
+pub const Choice = struct { key: []const u8, meaning: []const u8 };
+
+/// One choice question for a caller inside mcode, rather than a script.
+/// Local deciders only: the caller here is the browser, and a page the
+/// user is logged into shouldn't leave the machine because a harness
+/// experiment wanted a shortlist ranked. Null covers every way this can
+/// not answer — none running, a remote one named, a failed request, an
+/// answer under `min` — because the caller's fallback is the same.
+pub fn choose(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, state: []const u8, text: []const u8, choices: []const Choice, min: f64) !?[]const u8 {
+    if (choices.len < 2) return null;
+    var saved = settings.Settings.init(arena, io, env) catch return null;
+    saved.load() catch return null;
+    const target = resolve(&saved) orelse return null;
+    if (target.host != .laya) return null;
+    const options = try arena.alloc(Option, choices.len);
+    for (options, choices) |*option, choice| option.* = .{ .key = choice.key, .meaning = choice.meaning };
+    const q: Question = .{ .kind = .choice, .text = text, .options = options, .min = min };
+    var a = auth.Auth.init(gpa, arena, io, env) catch return null;
+    defer a.deinit();
+    const started = Io.Clock.awake.now(io);
+    const reply = send(&a, target, try body(arena, target.model, state, q)) catch return null;
+    const result = try read(arena, q, reply);
+    watch.init(arena, env);
+    watch.send("decide", .{
+        .question = watch.clip(q.text, 300),
+        .text = watch.clip(state, 300),
+        .answer = result.text,
+        .ok = result.ok,
+        .options = try odds(arena, q, reply),
+        .ms = started.durationTo(Io.Clock.awake.now(io)).toMilliseconds(),
+    });
+    return if (result.ok) result.text else null;
+}
+
 pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) !tools.Result {
     const q = switch (try parseArgs(arena, args)) {
         .ok => |q| q,

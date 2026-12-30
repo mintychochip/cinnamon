@@ -381,7 +381,10 @@ pub const List = struct {
     selected: usize = 0,
     scroll: Scroll = .{},
     style: Style = .{},
-    selected_style: Style = .{ .reverse = true },
+    /// The marker and the weight say which row is chosen. Reverse video
+    /// is there if a caller asks for it, but painting a whole row by
+    /// default makes one item the loudest thing in the panel.
+    selected_style: Style = .{ .fg = .cyan, .bold = true },
     scrollbar: bool = false,
     page: usize = 1,
 
@@ -415,7 +418,7 @@ pub const List = struct {
             const on = i == l.selected;
             const style = if (on) l.selected_style else l.style;
             const row = body.sub(0, y, body.cols, 1);
-            if (on) try row.fill(style);
+            if (on and (style.reverse or style.bg != .default)) try row.fill(style);
             _ = try row.text(0, 0, if (on) "› " else "  ", style);
             if (body.cols > 2) _ = try drawPreview(body.sub(2, y, body.cols - 2, 1), l.items[i], style);
         }
@@ -433,7 +436,7 @@ pub const Table = struct {
     scroll: Scroll = .{},
     style: Style = .{},
     header_style: Style = .{ .bold = true },
-    selected_style: Style = .{ .reverse = true },
+    selected_style: Style = .{ .fg = .cyan, .bold = true },
 
     pub fn draw(t: *Table, view: View) !void {
         const cols = if (t.headers.len > 0) t.headers.len else if (t.rows.len > 0) t.rows[0].len else 0;
@@ -457,7 +460,7 @@ pub const Table = struct {
             const at = t.scroll.offset + i;
             const on = t.selected != null and t.selected.? == at;
             const style = if (on) t.selected_style else t.style;
-            if (on) try view.sub(0, y + i, view.cols, 1).fill(style);
+            if (on and (style.reverse or style.bg != .default)) try view.sub(0, y + i, view.cols, 1).fill(style);
             try t.drawRow(view, y + i, t.rows[at], style, cols);
         }
     }
@@ -642,6 +645,9 @@ test "widgets clip, scroll to selection, and keep narrow summaries" {
     defer out.deinit();
     try std.testing.expect(std.mem.find(u8, out.written(), "four") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "one") == null);
+    // Selection is a marker and an accent by default, not reverse video.
+    try std.testing.expect(std.mem.find(u8, out.written(), "\x1b[7m") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\x1b[1;36m› four") != null);
 
     const bar = try c.begin(.{ .cols = 8, .rows = 1 });
     try statusBar(bar, "a long filename", "3/9", .{});

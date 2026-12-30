@@ -14,6 +14,9 @@ const Tokens = @import("../core/usage.zig").Tokens;
 const Output = @import("../ui/output.zig").Output;
 const stopTree = @import("../tools/tools.zig").killTree;
 const inbox = @import("../agent/inbox.zig");
+const json = @import("../core/json.zig");
+const diff = @import("muse_diff.zig");
+const script = @import("../tools/script.zig");
 
 pub const id = "muse-code";
 
@@ -58,6 +61,12 @@ pub const Turn = struct {
     own_group: bool,
     /// Who this agent is to the inbox; empty without one.
     agent_id: []const u8 = "",
+    /// Where Muse keeps its session logs, for showing what its file tools
+    /// wrote; null shows no diffs.
+    sessions: ?[]const u8 = null,
+    /// Muse's own spelling of a thinking level; null leaves the turn
+    /// to the tier the user saved in Muse itself.
+    effort: ?[]const u8 = null,
 };
 
 /// What one turn produced. Lives in the caller's arena.
@@ -88,6 +97,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     try argv.append(arena, try std.fmt.allocPrint(arena, inbox.exe_variable ++ "=/proc/{d}/exe", .{linux.getpid()}));
     try argv.append(arena, "muse");
     try argv.appendSlice(arena, &.{ "exec", "--json", "--session-id", turn.session, "--model", turn.model, "--prompt-file", path });
+    if (turn.effort) |effort| try argv.appendSlice(arena, &.{ "--reasoning-effort", effort });
     for (turn.images) |file| try argv.appendSlice(arena, &.{ "--image", file });
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
@@ -104,7 +114,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
         child.kill(io);
     };
 
-    var stream: Stream = .{ .arena = arena, .model = turn.model, .out = out, .result = result };
+    var stream: Stream = .{ .arena = arena, .model = turn.model, .out = out, .result = result, .io = io, .turn = turn };
     var errors: std.ArrayList(u8) = .empty;
     var fds = [_]posix.pollfd{
         .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
@@ -160,6 +170,10 @@ const Stream = struct {
     model: []const u8,
     out: *Output,
     result: *Result,
+    /// Both null in tests that only read events.
+    io: ?Io = null,
+    turn: ?Turn = null,
+    log: ?[]const u8 = null,
     line: std.ArrayList(u8) = .empty,
     active: usize = 0,
     /// Tool tasks by id, since only the proposal names the tool.
@@ -200,7 +214,9 @@ const Stream = struct {
             r.tool_calls += 1;
             r.text.clearRetainingCapacity();
             s.active += 1;
-            if (s.live()) try s.start(call, name, name);
+            // No arguments yet, so the terminal row is just the tool and
+            // its spinner; a subagent's step still names what it's doing.
+            if (s.live()) try s.start(call, name, "", if (s.out.mode == .tty) "" else name);
         } else if (eql(kind, "tool.result")) {
             const facts = member(payload, "correlation_facts") orelse payload;
             const tool = string(facts, "tool_name") orelse "tool";
@@ -208,16 +224,26 @@ const Stream = struct {
             const call = string(payload, "call_id") orelse return;
             const body = string(payload, "text") orelse "";
             const shell = std.json.parseFromSliceLeaky(std.json.Value, s.arena, body, .{}) catch null;
-            // What ran is only reported with its result. A live row gets its
-            // real label now; a log line waited for it.
-            const detail = if (eql(tool, "read_skill")) skillName(body) else if (shell) |v| string(v, "command") else if (member(payload, "edit_facts")) |v| string(v, "path") else null;
-            if (!s.live() or (detail != null and s.out.mode == .tty)) try s.start(call, name, detail orelse name);
             const code = if (shell) |v| member(v, "exit_code") else null;
             const exited = code == null or code.? != .integer or code.?.integer == 0;
+            const ok = exited and eql(string(facts, "outcome") orelse "success", "success");
+            // What ran is only reported with its result, label included,
+            // so a live row stays generic while the shell works and gets
+            // its real name as it settles. A log line waited for it.
+            const ran = if (shell) |v| string(v, "command") else null;
+            var arguments: []const u8 = "";
+            const detail: ?[]const u8 = if (eql(tool, "read_skill"))
+                skillName(body)
+            else if (ran) |command_text| blk: {
+                arguments = try shellArguments(s.arena, shell.?, command_text);
+                break :blk try shellDisplay(s.arena, shell.?, command_text, ok);
+            } else if (member(payload, "edit_facts")) |v| string(v, "path") else null;
+            if (!s.live() or (detail != null and s.out.mode == .tty)) try s.start(call, name, arguments, detail orelse name);
+            if (ok and s.live() and (eql(tool, "edit_file") or eql(tool, "write_file"))) try s.changes(call, body);
             try s.out.emit(.{ .tool_end = .{
                 .id = call,
                 .name = name,
-                .ok = exited and eql(string(facts, "outcome") orelse "success", "success"),
+                .ok = ok,
                 .output = if (shell) |v| string(v, "output") orelse body else body,
             } });
             s.active -|= 1;
@@ -235,12 +261,22 @@ const Stream = struct {
         }
     }
 
+    /// What a file tool wrote, settled above its row like `m.edit`.
+    fn changes(s: *Stream, call: []const u8, body: []const u8) !void {
+        const io = s.io orelse return;
+        const turn = s.turn orelse return;
+        if (s.log == null) s.log = diff.findLog(s.arena, io, turn.sessions orelse return, turn.session);
+        const depth = @intFromBool(!turn.own_group);
+        for (diff.reports(s.arena, io, s.log orelse return, call, body, depth)) |report|
+            try Output.childProgress(s.out, report);
+    }
+
     fn live(s: *const Stream) bool {
         return s.out.mode == .tty or s.out.mode == .agent;
     }
 
-    fn start(s: *Stream, call: []const u8, name: []const u8, display: []const u8) !void {
-        try s.out.emit(.{ .tool_start = .{ .id = call, .name = name, .arguments = "", .display = display } });
+    fn start(s: *Stream, call: []const u8, name: []const u8, arguments: []const u8, display: []const u8) !void {
+        try s.out.emit(.{ .tool_start = .{ .id = call, .name = name, .arguments = arguments, .display = display } });
     }
 
     fn usage(s: *Stream, payload: std.json.Value) !void {
@@ -277,6 +313,55 @@ fn skillName(body: []const u8) ?[]const u8 {
     const rest = std.mem.cutPrefix(u8, body, "<read-skill-result name=\"") orelse return null;
     const end = std.mem.findAny(u8, rest, "\"\r\n") orelse return null;
     return if (end == 0 or rest[end] != '"') null else rest[0..end];
+}
+
+/// What a Bash row says. Muse's shell result carries the model's own
+/// short label beside the command (`"description":"Inspect footer
+/// metrics"`), and that label is the one thing in the event written for
+/// a person, so it wins whenever it's usable. A failure also names what
+/// ran, since a label alone can't be debugged, and a missing label falls
+/// back to the same action summary a native script gets rather than to
+/// the raw shell, heredocs and section markers included.
+fn shellDisplay(arena: Allocator, shell: std.json.Value, command_text: []const u8, ok: bool) error{OutOfMemory}![]const u8 {
+    const shown = if (string(shell, "description")) |text| try cleanLabel(arena, text) else null;
+    if (shown) |text| {
+        if (ok) return text;
+        const summary = try script.summarizeShell(arena, command_text);
+        return if (summary.len == 0) text else std.fmt.allocPrint(arena, "{s} · {s}", .{ text, summary });
+    }
+    return script.summarizeShell(arena, command_text);
+}
+
+/// The exact command and label, in the arguments every other tool already
+/// carries. The row may paraphrase, but a JSON reader still gets what ran.
+fn shellArguments(arena: Allocator, shell: std.json.Value, command_text: []const u8) error{OutOfMemory}![]const u8 {
+    var written: Io.Writer.Allocating = .init(arena);
+    written.writer.writeAll("{\"command\":") catch return error.OutOfMemory;
+    json.string(&written.writer, command_text) catch return error.OutOfMemory;
+    if (string(shell, "description")) |text| json.field(&written.writer, "description", text) catch return error.OutOfMemory;
+    written.writer.writeAll("}") catch return error.OutOfMemory;
+    return written.written();
+}
+
+/// One bounded line, or null when there's no label in there. The text
+/// comes from another client, so controls and newlines don't survive it.
+fn cleanLabel(arena: Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pending_space = false;
+    for (text) |c| {
+        if (c <= ' ' or c == 0x7f) {
+            pending_space = out.items.len > 0;
+            continue;
+        }
+        if (pending_space) try out.append(arena, ' ');
+        pending_space = false;
+        try out.append(arena, c);
+    }
+    if (out.items.len == 0) return null;
+    if (out.items.len <= 96) return out.items;
+    var end: usize = 96;
+    while (end > 0 and out.items[end] & 0xC0 == 0x80) end -= 1;
+    return try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, out.items[0..end], " "), "…" });
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -396,4 +481,55 @@ test "a skill row names the skill Muse read" {
     try testing.expect(std.mem.find(u8, screen.written(), "Skill") != null);
     try testing.expect(std.mem.find(u8, screen.written(), "impeccable") != null);
     try testing.expect(std.mem.find(u8, screen.written(), "read_skill") == null);
+}
+
+test "a Bash row wears the label Muse sent, and keeps the command in its arguments" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var written: Io.Writer.Allocating = .init(arena);
+    var out: Output = .{ .mode = .json, .out = &written.writer, .err = &written.writer, .allocator = arena };
+    var result: Result = .{};
+    var s: Stream = .{ .arena = arena, .model = "m", .out = &out, .result = &result };
+    // As recorded from `muse exec --json`, which puts the model's own
+    // short label beside the command it ran.
+    try s.feed(
+        \\{"payload_type":"tool.result","payload":{"call_id":"c1","text":"{\"command\":\"sed -n '1,20p' src/a.zig; echo ===X; grep -rn metrics src | head -n 60\",\"description\":\"Inspect footer metrics\",\"exit_code\":0,\"output\":\"ok\"}","correlation_facts":{"tool_name":"bash","outcome":"success"}}}
+        \\{"payload_type":"tool.result","payload":{"call_id":"c2","text":"{\"command\":\"git -C ../quant status --short --branch\",\"description\":\"Check quant repo\",\"exit_code\":128,\"output\":\"fatal: not a git repository\"}","correlation_facts":{"tool_name":"bash","outcome":"success"}}}
+        \\{"payload_type":"tool.result","payload":{"call_id":"c3","text":"{\"command\":\"sed -n '1,20p' src/a.zig; echo ===X; grep -rn metrics src | head -n 60\",\"exit_code\":0,\"output\":\"ok\"}","correlation_facts":{"tool_name":"bash","outcome":"success"}}}
+        \\{"payload_type":"tool.result","payload":{"call_id":"c4","text":"{\"command\":\"cat data.txt\",\"description\":\"  \\n  \",\"exit_code\":0,\"output\":\"41\"}","correlation_facts":{"tool_name":"bash","outcome":"success"}}}
+        \\{"payload_type":"tool.result","payload":{"call_id":"c5","text":"{\"command\":\"cat data.txt\",\"description\":\"Inspect\\nmetrics   closely\",\"exit_code\":0,\"output\":\"41\"}","correlation_facts":{"tool_name":"bash","outcome":"success"}}}
+        \\
+    );
+    for ([_][]const u8{
+        // The label is the row, while the exact command and label stay
+        // in the arguments a JSON reader already gets for other tools.
+        "\"display\":\"Inspect footer metrics\"",
+        "sed -n '1,20p' src/a.zig; echo ===X; grep -rn metrics src | head -n 60",
+        // A failure also says what ran, since the label alone can't be
+        // debugged, and it says it in actions rather than shell.
+        "\"display\":\"Check quant repo · git status in ../quant\"",
+        // Without a usable label, the command is summarized the same
+        // way a native script is, instead of landing in the row raw.
+        "\"display\":\"read src/a.zig:1–20 · search \\\"metrics\\\" in src\"",
+        "\"display\":\"read data.txt\"",
+        "\"display\":\"Inspect metrics closely\"",
+    }) |wanted| try testing.expect(std.mem.find(u8, written.written(), wanted) != null);
+
+    // The transcript itself gets the label, not the shell behind it.
+    var screen: Io.Writer.Allocating = .init(arena);
+    var tty: Output = .{ .mode = .tty, .out = &screen.writer, .err = &screen.writer, .allocator = arena };
+    defer tty.deinit();
+    s.out = &tty;
+    try s.feed(
+        \\{"payload_type":"tool.result","payload":{"call_id":"c9","text":"{\"command\":\"sed -n '2002,2145p' src/tui.zig; echo ===STATS; grep -rn metrics src | head -n 60\",\"description\":\"Inspect footer metrics\",\"exit_code\":0,\"output\":\"ok\"}","correlation_facts":{"tool_name":"bash","outcome":"success"}}}
+        \\
+    );
+    // The verb carries command colouring, so the words aren't adjacent
+    // in the bytes even though they are on the screen.
+    for ([_][]const u8{ "Inspect", "footer metrics" }) |shown|
+        try testing.expect(std.mem.find(u8, screen.written(), shown) != null);
+    try testing.expect(std.mem.find(u8, screen.written(), "sed -n") == null);
+    try testing.expect(std.mem.find(u8, screen.written(), "===STATS") == null);
 }
