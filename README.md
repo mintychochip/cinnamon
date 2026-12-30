@@ -1,109 +1,107 @@
 # Noah
 
-A small, fast coding agent for the terminal, written in Zig. Ask for a change
-and noah reads the code, edits it and runs the checks while you watch.
+Noah is a coding agent that runs in your terminal. You describe a change; it
+reads the project, edits files and runs your tests. It's written in Zig, builds
+to one static 4 MB binary, and works with Claude, ChatGPT, Copilot, most hosted
+APIs and local models.
 
-![Noah finds an off-by-one bug, fixes it and reruns the tests](docs/recordings/fix.gif)
+![Noah fixes an off-by-one bug in a small Python project and reruns its tests](docs/recordings/fix.gif)
 
-- **Fewer round trips.** The model gets two tools, `execute` and `search`. One
-  script can read, edit and test, with independent jobs running in parallel.
-- **Small.** One static 4 MB binary; `noah --help` returns in about 0.2 ms. No
-  libc, no threads, nothing beyond the Zig standard library.
-- **Your choice of model.** Sign in with Claude, ChatGPT, Copilot or OpenRouter,
-  use an API key, or run a local model. 38 providers are built in.
-- **Subagents.** Hand off independent tasks, each with its own view of the files
-  so their edits don't collide.
-- **Steerable.** Type while it works to change course, or start with `->` to
-  queue the next task.
+## Why another one
 
-> [!WARNING]
-> Commands the model runs are not sandboxed, and noah doesn't ask before
-> running them. Use it in folders you trust.
+Most of the time you spend waiting on a coding agent goes to round trips. It
+asks to read a file, waits, asks to edit it, waits, asks to run the tests, and
+each step is another request to the model.
 
-## Get started
+Noah gives the model a Bash script to write instead of a menu of tools. In the
+recording above, the fix, the test run and the diff were a single step, along
+these lines:
 
-You need Linux and Zig 0.17.0 or newer.
+```bash
+m.edit pricing.py 'if qty > BULK_QTY:' 'if qty >= BULK_QTY:'
+m.verify unit python3 -m pytest -q
+git diff
+```
 
-    git clone https://github.com/mintychochip/noah
-    cd noah
-    zig build --release=small
-    ./zig-out/bin/noah login
-    ./zig-out/bin/noah
+The script stops at the first failure, so the diff only appears if the tests
+pass. Independent jobs go in an `m.parallel` block and run at the same time.
+Bigger ones can go to subagents, which in a Git project work in their own copy
+of the files, so nothing they change reaches yours until it's merged.
+[How it works](docs/how-it-works.md) covers the details.
 
-Put `zig-out/bin` on your `PATH` to run it as `noah` from any project.
+## Install
 
-    noah                                    # interactive session
-    noah "start with this prompt"           # interactive, prompt runs first
-    noah -c                                 # reopen the last conversation here
-    noah -p "fix the failing test"          # answer on stdout, then exit
-    git diff | noah -p "review this"        # piped stdin joins the prompt
-    noah --json "summarize src/" | jq .     # one JSON event per line
+You need Linux and Zig 0.17 to build it.
 
-## See it work
+```sh
+git clone https://github.com/mintychochip/noah
+cd noah
+zig build --release=small
+export PATH="$PWD/zig-out/bin:$PATH"
+noah login
+```
 
-These are real sessions in a small Python project. Model turns play at double
-speed, and long still moments are shortened.
+`noah login` lists the providers. Some use your existing account, others take an
+API key, and Ollama, LM Studio and llama.cpp need neither. See
+[Providers](docs/providers.md).
 
-### Measure something and chart it
+## Use
 
-![Noah times two functions and draws the results as a bar chart](docs/recordings/chart.gif)
+Run `noah` in a project and type what you want. You can keep typing while it
+works: Enter sends a correction into the current run, and starting a message
+with `->` saves it for afterwards. Esc stops the run. `/help` lists the commands.
 
-### Draw how code flows
+It also works in scripts and pipes:
 
-![Noah reads a function and draws its decisions as a flowchart](docs/recordings/diagram.gif)
+```sh
+noah -p "fix the failing test"
+git diff | noah -p "review this"
+noah --json "summarize src/" | jq .
+```
 
-### Preview an undo
+Measurements come back as charts and control flow as diagrams, drawn in the
+terminal:
 
-Ctrl-G searches every command. `/undo` lists the files the last turn changed
-before it puts anything back.
+![Noah times two Python functions and charts the results](docs/recordings/chart.gif)
 
-![The command palette finds undo, which previews the files it would restore](docs/recordings/undo.gif)
+![Noah draws the branches of a checkout function as a flowchart](docs/recordings/diagram.gif)
 
-## Handy commands
+All the recordings are real sessions, with model turns played at double speed.
 
-| Command | What it does |
-|:--|:--|
-| `/model` | Switch provider or model |
-| `/goal TEXT` | Keep working across turns until the goal is done |
-| `/undo` | Put back the files the last turn changed |
-| `/resume` | Reopen an earlier conversation |
-| `/compact` | Summarize older turns to free context |
-| `/new` | Start a fresh conversation |
-| `/settings` | Change defaults, theme and model roles |
-| `/help` | List everything |
+## Before you run it
+
+**Commands run with your permissions, with no sandbox and no confirmation.** Only
+use it on projects you trust, and commit your work first.
+
+In a Git project, `/undo` puts back the files the last turn changed and shows you
+the list before it does. It can't take back anything else a command did.
+
+![/undo lists the file it would restore and waits for confirmation](docs/recordings/undo.gif)
+
+Noah is also young. It runs only on Linux, has no MCP support, and doesn't
+compact long conversations in subagents or `-p` runs, so those fail when the
+context fills up.
 
 ## Documentation
 
-- [Using the terminal](docs/terminal.md): editing, commands, images, pins and charts
-- [Providers and models](docs/providers.md): sign-in, inference modes, thinking and limits
-- [Settings and folder trust](docs/settings.md): saved defaults, model roles and upgrading
-- [Extending noah](docs/extending.md): skills, plugins, language servers, editors and the browser
-- [How it works](docs/how-it-works.md): the two tools, subagents, traces and measurements
+- [Using the terminal](docs/terminal.md)
+- [Providers and models](docs/providers.md)
+- [Settings and folder trust](docs/settings.md)
+- [Skills, plugins, language servers, editors and the browser](docs/extending.md)
+- [How it works](docs/how-it-works.md)
 
-`zig build docs` turns these pages into a searchable site in `zig-out/docs`, which
-opens straight from disk. It needs Python 3. A new page or `##` section also
-needs a line in `NAV` in `docs/build.py`, which sets the order.
+## Development
 
-## Not here yet
+```sh
+zig build test                 # unit tests
+python3 tests/e2e.py           # the real terminal UI against a mock provider
+python3 tests/acp.py           # editor protocol
+python3 tests/skills.py        # skill loading; needs pexpect
+python3 tests/lsp_rename.py    # language server renames
+tests/browser.sh               # real Chrome; needs bubblewrap
+python3 docs/build.py --check  # broken links and undocumented commands
+```
 
-Automatic compaction in subagents and `-p` runs (a full context window
-there comes back as a provider error), Google and Bedrock sign-ins, MCP, permission
-prompts, and anything but Linux.
-
-## Checks
-
-    zig build test        # unit tests
-    python3 tests/e2e.py  # mock provider plus a PTY driving the real TUI
-    python3 tests/acp.py  # `noah acp` driven as a client would
-    python3 tests/skills.py  # which skills reach the prompt; needs pexpect
-    python3 tests/lsp_rename.py  # mock language server; run after zig build
-    tests/browser.sh      # real Chrome in a sandbox; needs bubblewrap
-    python3 docs/build.py --check  # broken links, undocumented slash commands
-
-The end-to-end script covers parallel scripts and subagents, search and guide stops,
-connection reuse, JSONL events, tool traces, usage across all three protocols,
-provider errors, and cancelling mid-stream and mid-`sleep 30` in the terminal.
-
-`bench/ab_test.py` is the separate, opt-in A/B test for whether operation
-contracts and richer failure evidence reduce model requests without hurting
-correctness. See `bench/README.md`; ordinary checks never call a model.
+None of these call a model. The experiments in [bench](bench/README.md) can.
+`zig build docs` builds the docs as a website in `zig-out/docs`; new pages and
+sections also need a line in `NAV` in `docs/build.py`.
