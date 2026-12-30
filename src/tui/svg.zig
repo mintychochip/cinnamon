@@ -277,12 +277,19 @@ pub const Svg = struct {
 
     /// Draw the last successful render, clipped to `view`.
     pub fn draw(self: *const Svg, view: canvas.View) !void {
+        return self.drawTinted(view, null);
+    }
+
+    /// Like `draw`, with near-black pixels in `tint` instead. That's what
+    /// a `currentColor` mark rasterizes to, so a caller can give it its
+    /// own colour without losing any colours the source did carry.
+    pub fn drawTinted(self: *const Svg, view: canvas.View, tint: ?[3]u8) !void {
         if (!self.ready) return;
         const cols = @min(self.cols, view.cols);
         const rows = @min(self.rows, view.rows);
         for (0..rows) |y| for (0..cols) |x| {
-            const top = self.pixelColor(x, 2 * y);
-            const bottom = self.pixelColor(x, 2 * y + 1);
+            const top = tinted(self.pixelColor(x, 2 * y), tint);
+            const bottom = tinted(self.pixelColor(x, 2 * y + 1), tint);
             if (top) |t| {
                 if (bottom) |b| {
                     if (std.mem.eql(u8, &t, &b)) {
@@ -308,6 +315,35 @@ pub const Svg = struct {
             if (!top and !bottom) continue;
             _ = try view.text(x, y, if (top and bottom) "█" else if (top) "▀" else "▄", style);
         };
+    }
+
+    pub const Raster = struct { width: usize, height: usize, rgba: []u8 };
+
+    /// The last render's shapes as straight-alpha RGBA, one pixel per
+    /// half-block, for a caller sending real pixels somewhere a canvas
+    /// can't go. Labels aren't in it; they only exist as terminal glyphs.
+    /// The caller owns `rgba`, and a failed or missing render gives null.
+    pub fn toRaster(self: *const Svg, allocator: Allocator) !?Raster {
+        if (!self.ready) return null;
+        const height = self.rows * 2;
+        const rgba = try allocator.alloc(u8, self.cols * height * 4);
+        for (0..self.cols * height) |i| {
+            const p = self.pixels.items[i * 4 ..][0..4];
+            const alpha = std.math.clamp(p[3], 0, 1);
+            if (alpha == 0) {
+                @memset(rgba[i * 4 ..][0..4], 0);
+                continue;
+            }
+            rgba[i * 4 ..][0..3].* = unpremultiply(p[0..3].*, alpha);
+            rgba[i * 4 + 3] = @intFromFloat(@round(alpha * 255));
+        }
+        return .{ .width = self.cols, .height = height, .rgba = rgba };
+    }
+
+    fn tinted(color: ?[3]u8, tint: ?[3]u8) ?[3]u8 {
+        const c = color orelse return null;
+        if (tint) |t| if (@max(c[0], c[1], c[2]) < 16) return t;
+        return c;
     }
 
     fn pixel(self: *const Svg, x: usize, y: usize) []const f32 {
@@ -1509,6 +1545,23 @@ test "geometry, alpha, antialiasing and transparency" {
     var out = try drawn(&svg, 4, 2);
     defer out.deinit();
     try testing.expectEqualStrings("\x1b[38;2;255;0;0m██\x1b[0m\n", out.written());
+}
+
+test "a raster carries straight alpha and transparency" {
+    var svg = Svg.init(testing.allocator);
+    defer svg.deinit();
+    try testing.expect((try svg.toRaster(testing.allocator)) == null);
+    _ = try svg.render(
+        "<svg viewBox=\"0 0 2 2\"><rect width=\"1\" height=\"2\" fill=\"#f00\" opacity=\"0.5\"/></svg>",
+        .{ .cols = 2, .rows = 1 },
+    );
+    const raster = (try svg.toRaster(testing.allocator)).?;
+    defer testing.allocator.free(raster.rgba);
+    try testing.expectEqual(@as(usize, 2), raster.width);
+    try testing.expectEqual(@as(usize, 2), raster.height);
+    // Half-opaque red keeps its hue in RGB and its coverage in alpha;
+    // the uncovered column stays fully transparent.
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 128, 0, 0, 0, 0 }, raster.rgba[0..8]);
 }
 
 test "aspect modes, alignment and transforms" {

@@ -1,6 +1,9 @@
 # Provider logos
 
-Shown by the login panel through `src/ui/logos.zig`. `ovh.svg` and
+Shown by the login panel and the composer footer through
+`src/ui/logos.zig`, which also carries the brand colour for each
+single-colour source. The gradients there follow the colour variants in
+the same LobeHub package, simplified where a mark has many segments. `ovh.svg` and
 `scaleway.svg` come from simple-icons 16.42.0 (CC0-1.0), with a
 `currentColor` fill added. `llamacpp.svg` is the llama.cpp web UI favicon
 (MIT, the ggml authors), recoloured to `currentColor`. The rest come from

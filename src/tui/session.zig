@@ -28,6 +28,9 @@ pub const Session = struct {
     head: usize = 0,
     tail: usize = 0,
     escape_at: ?i64 = null,
+    /// `next` times out early once this is readable, and says so in `woken`.
+    wake: posix.fd_t = -1,
+    woken: bool = false,
     region: terminal.Region,
 
     /// Enters raw input mode. Pair with `defer session.deinit()` even if a
@@ -155,7 +158,11 @@ pub const Session = struct {
                 if (wait_ms < 0 or wait_ms > remaining) wait_ms = remaining;
             } else s.escape_at = null;
             const input = s.input orelse return error.SessionInactive;
-            switch (try input.wait(wait_ms)) {
+            switch (try input.wait(wait_ms, s.wake)) {
+                .wake => {
+                    s.woken = true;
+                    return .timeout;
+                },
                 .resize => return .{ .resize = terminal.size() },
                 .timeout => {
                     if (s.escape_at) |t| {

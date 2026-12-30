@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mcode watch</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f6f6f4, #161718);
+  --panel: light-dark(#ffffff, #1e2022);
+  --line: light-dark(#dcdcd7, #33363a);
+  --text: light-dark(#1c1d1f, #e7e7e4);
+  --soft: light-dark(#5d6067, #a2a6ad);
+  --light: light-dark(#0b6e75, #5cc4cc);
+  --hard: light-dark(#a04a08, #f0a25c);
+  --good: light-dark(#1f7a37, #72c985);
+  --bad: light-dark(#b3261e, #f28b82);
+  --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+main, header { max-width: 1180px; margin: 0 auto; padding: 0 20px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 24px; padding-top: 24px; padding-bottom: 16px; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 16px; margin: 32px 0 12px; }
+h3 { font-size: 13px; font-weight: 600; color: var(--soft); margin: 0 0 8px; }
+p { margin: 0; }
+.soft { color: var(--soft); }
+.mono { font-family: var(--mono); font-size: 13px; }
+.good { color: var(--good); } .bad { color: var(--bad); }
+.light { color: var(--light); } .hard { color: var(--hard); }
+#link { margin-left: auto; }
+.empty, .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.empty { padding: 20px; }
+.empty ol { margin: 8px 0 0; padding-left: 20px; }
+.empty li { margin: 8px 0; }
+pre { margin: 4px 0; padding: 10px 12px; background: var(--bg); border-radius: 6px; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.card { margin-bottom: 16px; }
+.top { display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline; padding: 14px 16px 12px; }
+.top .role { font-weight: 650; }
+.top .task { flex: 1 1 320px; min-width: 0; overflow-wrap: anywhere; }
+.top .state { font-variant-numeric: tabular-nums; }
+.steps { display: grid; grid-template-columns: 1fr 1.25fr 1fr; border-top: 1px solid var(--line); }
+.step { padding: 14px 16px; min-width: 0; }
+.step + .step { border-left: 1px solid var(--line); }
+.step p + p { margin-top: 6px; }
+.scale { position: relative; height: 10px; margin: 10px 0 4px; border-radius: 5px; background: var(--line); }
+.scale .unsure { position: absolute; left: 40%; width: 20%; height: 100%; background: repeating-linear-gradient(135deg, transparent 0 3px, var(--soft) 3px 4px); opacity: .6; }
+.scale .mark { position: absolute; top: -4px; width: 4px; height: 18px; margin-left: -2px; border-radius: 2px; background: var(--text); transition: left .5s ease-out; }
+.ends { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 8px; }
+.words { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 6px 0; padding: 0; list-style: none; }
+.ranks { margin: 0; padding: 0; list-style: none; }
+.ranks li { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 8px; padding: 3px 6px; margin: 0 -6px; border-radius: 4px; }
+.ranks .mono { overflow-wrap: anywhere; line-height: 22px; }
+.ranks .chosen { background: color-mix(in srgb, var(--good) 16%, transparent); font-weight: 600; }
+.ranks .skipped .mono { text-decoration: line-through; color: var(--soft); }
+.log { margin: 8px 0 0; padding: 0; list-style: none; }
+.log li { font: 13px/1.5 var(--mono); color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log li.now { color: var(--text); }
+table { width: 100%; border-collapse: collapse; }
+.scroll { overflow-x: auto; }
+th { text-align: left; font-size: 13px; font-weight: 600; color: var(--soft); }
+th, td { padding: 8px 16px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+td { min-width: 110px; overflow-wrap: anywhere; }
+@media (max-width: 820px) {
+  .steps { grid-template-columns: 1fr; }
+  .step + .step { border-left: 0; border-top: 1px solid var(--line); }
+  #link { margin-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>mcode watch</h1>
+  <p id="decider" class="soft"></p>
+  <p id="link" class="soft" role="status">Connecting…</p>
+</header>
+<main>
+  <h2>Subagents</h2>
+  <div id="empty" class="empty">
+    <p>Nothing has run yet. This page fills in by itself when a subagent starts.</p>
+    <ol>
+      <li>Optional: start Laya, then restart mcode so it's used.
+        <pre>LAYA_MODELS=english LAYA_PRELOAD=1 laya-serve</pre></li>
+      <li>In another terminal, start mcode and paste this:
+        <pre>Run two subagents at once in one m.parallel. --role scout: which file defines the built-in roles? --role designer: in two sentences, how could the /settings roles list be clearer? Neither may change files.</pre></li>
+    </ol>
+  </div>
+  <div id="agents"></div>
+  <section id="decisions" hidden>
+    <h2>Decisions scripts asked for</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Question</th><th>Text</th><th>Answer</th><th>How sure</th><th>Time</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+// Everything shown comes from tasks and models, so it only ever becomes text.
+function h(tag, cls, ...kids) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  for (const kid of kids) if (kid !== null && kid !== undefined) el.append(kid);
+  return el;
+}
+const names = { laya: "Laya", typesafe: "TypeSafe", openrouter: "OpenRouter", url: "Your decision server" };
+const named = by => names[by] || by;
+const seconds = ms => (Math.max(0, ms) / 1000).toFixed(1) + " s";
+const percent = p => Math.round(p * 100) + "%";
+const word = kind => kind === "strong" ? h("strong", "hard", "hard work") : h("strong", "light", "light work");
+
+let cards = [], live = new Map();
+
+function card(id, at) {
+  let c = live.get(id);
+  if (!c) {
+    c = { el: h("article", "card"), at, role: "", task: "", log: [] };
+    live.set(id, c);
+    cards.push(c);
+    $("agents").prepend(c.el);
+    $("empty").hidden = true;
+  }
+  return c;
+}
+
+function judgeStep(c) {
+  const step = h("section", "step", h("h3", "", "1. What does the work need?"));
+  const j = c.judge;
+  if (!j) {
+    step.append(h("p", "soft", c.fixed ? "Not judged: this subagent was given its model." : c.failed || c.done ? "Not judged." : c.listed ? "Judging the role…" : "Listing the models you can use…"));
+    return step;
+  }
+  if (j.score !== null) {
+    const mark = h("span", "mark");
+    mark.style.left = percent(j.score);
+    const scale = h("div", "scale", h("span", "unsure"), mark);
+    scale.setAttribute("role", "img");
+    scale.setAttribute("aria-label", "Difficulty " + percent(j.score) + ", unsure between 40% and 60%");
+    step.append(scale, h("div", "ends soft", h("span", "", "light"), h("span", "", "unsure"), h("span", "", "hard")));
+  }
+  if (j.by) step.append(h("p", "", named(j.by) + " says ", word(j.kind), ", " + percent(j.score) + " of the way to hard."));
+  else {
+    step.append(h("p", "", j.score !== null ? named(j.asked) + " was unsure, so the word list decided: " : "No decision model answered, so the word list decided: ", word(j.kind), "."));
+    if (j.words.length) step.append(h("ul", "words", ...j.words.map(w => h("li", w.strong ? "hard" : "light", w.word))));
+    else step.append(h("p", "soft", "It knew none of the words, and then it assumes hard."));
+  }
+  if (c.saved) step.append(h("p", "soft", "Saved from an earlier launch, so nothing was asked again."));
+  return step;
+}
+
+function rankStep(c) {
+  const step = h("section", "step", h("h3", "", "2. Which model fits?"));
+  if (c.failed) step.append(h("p", "", "Kept the main model: " + c.failed + "."));
+  else if (!c.picks) step.append(h("p", "soft", c.fixed ? "Nothing to choose." : c.done ? "Nothing was picked." : "Waiting for the judgement…"));
+  else {
+    const used = {};
+    for (const l of c.limits || []) used[l.provider] = l.used;
+    step.append(h("ol", "ranks", ...c.picks.map((p, i) => {
+      const chosen = i === c.index, skipped = c.index !== undefined && i < c.index;
+      const plan = used[p.provider];
+      const note = chosen ? "picked" : skipped ? "plan " + plan + "% used" : p.size;
+      return h("li", chosen ? "chosen" : skipped ? "skipped" : "", h("span", "soft", String(i + 1)), h("span", "mono", p.provider + "/" + p.model), h("span", chosen ? "good" : "soft", note));
+    })));
+    const plans = Object.entries(used).map(([id, n]) => id + " " + n + "%");
+    if (c.listed) step.append(h("p", "soft", "Best of " + c.listed + " listed models."));
+    if (plans.length) step.append(h("p", "soft", "Plan used: " + plans.join(", ") + ". Over 80% is passed over."));
+  }
+  return step;
+}
+
+function runStep(c) {
+  const step = h("section", "step", h("h3", "", "3. Running"));
+  if (!c.model) step.append(h("p", "soft", c.done ? "It never started." : "Not started yet."));
+  else {
+    step.append(h("p", "mono", c.model));
+    if (c.tokens) step.append(h("p", "soft", c.tokens.toLocaleString() + " tokens in context"));
+    if (!c.log.length) step.append(h("p", "soft", !c.done ? "Thinking…" : c.ok ? "It answered without running anything." : "It stopped before running anything."));
+  }
+  if (c.log.length) step.append(h("ul", "log", ...c.log.slice(-6).map((text, i, all) => {
+    const li = h("li", i === all.length - 1 && !c.done ? "now" : "", text);
+    li.title = text;
+    return li;
+  })));
+  return step;
+}
+
+function draw(c) {
+  c.state = h("span", "state");
+  tick(c);
+  c.el.replaceChildren(
+    h("div", "top", h("span", "role", c.role || "subagent"), h("span", "task", c.task), c.state),
+    h("div", "steps", judgeStep(c), rankStep(c), runStep(c)));
+}
+
+function tick(c) {
+  const time = seconds(c.ms ?? (c.done || Date.now()) - c.at);
+  c.state.className = "state " + (!c.done ? "soft" : c.ok ? "good" : "bad");
+  c.state.textContent = (!c.done ? "running " : c.ok ? "done in " : c.gone ? "stopped after " : "failed after ") + time;
+}
+
+function decision(d) {
+  $("decisions").hidden = false;
+  const options = d.options.map(o => o.name + " " + percent(o.p)).join(", ");
+  $("decisions").querySelector("tbody").prepend(h("tr", "",
+    h("td", "", d.question), h("td", "mono", d.text),
+    h("td", d.ok ? "good" : "bad", d.answer), h("td", "soft", options), h("td", "soft", d.ms + " ms")));
+}
+
+function handle(at, e) {
+  const d = e.data;
+  if (e.ev === "decider") {
+    $("decider").textContent = d ? "Decision model: " + named(d) : "No decision model is up, so the word list judges roles";
+    return;
+  }
+  if (e.ev === "decide") return decision(d);
+  if ((e.ev === "gone" || e.ev === "end") && !live.has(e.id)) return;
+  if (e.ev === "start") live.delete(e.id);
+  const c = card(e.id, at);
+  if (e.ev === "start") { c.role = d.role; c.task = d.task; c.fixed = !d.auto; }
+  else if (e.ev === "listed") c.listed = d.count;
+  else if (e.ev === "judge") { c.judge = d; c.saved = d.saved; }
+  else if (e.ev === "rank") c.picks = d;
+  else if (e.ev === "pick") { c.index = d.index; c.limits = d.limits; }
+  else if (e.ev === "nopick") c.failed = d;
+  else if (e.ev === "model") c.model = d;
+  else if (e.ev === "tool") c.log.push(d);
+  else if (e.ev === "context") c.tokens = d;
+  else if (e.ev === "end") { c.done = at; c.ok = d.ok; live.delete(e.id); }
+  else if (e.ev === "gone") { c.done = at; c.ok = false; c.gone = true; live.delete(e.id); }
+  draw(c);
+}
+
+const source = new EventSource("events");
+// The server replays what it has on every connection.
+source.addEventListener("hello", () => {
+  cards = []; live = new Map();
+  $("agents").replaceChildren();
+  $("decisions").hidden = true;
+  $("decisions").querySelector("tbody").replaceChildren();
+  $("empty").hidden = false;
+  $("link").textContent = "Live";
+  $("link").className = "good";
+});
+source.onmessage = m => { const { at, event } = JSON.parse(m.data); handle(at, event); };
+source.onerror = () => {
+  $("link").textContent = "Disconnected. Is mcode watch still running?";
+  $("link").className = "bad";
+};
+setInterval(() => { for (const c of live.values()) if (c.state) tick(c); }, 100);
+</script>
+</body>
+</html>

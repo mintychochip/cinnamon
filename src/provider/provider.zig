@@ -582,7 +582,7 @@ pub const Provider = struct {
         return req.receiveHead(&.{});
     }
 
-    fn fail(p: *Provider, comptime fmt: []const u8, args: anytype) error{Provider} {
+    pub fn fail(p: *Provider, comptime fmt: []const u8, args: anytype) error{Provider} {
         var w: std.Io.Writer = .fixed(&p.message_buf);
         w.print(fmt, args) catch {}; // Truncation is fine for a message.
         p.message = w.buffered();

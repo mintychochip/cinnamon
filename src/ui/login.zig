@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const auth = @import("../provider/auth.zig");
 const Auth = auth.Auth;
+const muse = @import("../provider/muse.zig");
 const Settings = @import("../config/settings.zig").Settings;
 
 pub const Ui = struct {
@@ -95,7 +96,7 @@ fn usage(ui: *Ui, text: []const u8) !u8 {
 
 pub fn status(store: *auth.Store, env: *const std.process.Environ.Map, d: *const auth.Definition) []const u8 {
     if (store.get(d.id)) |c| {
-        if (std.mem.eql(u8, c.type, "oauth")) return "signed in";
+        if (std.mem.eql(u8, c.type, "oauth") or d.kind == .muse_code) return "signed in";
         if (c.key != null) return "key saved";
     }
     if (d.kind == .local) return "local";
@@ -106,6 +107,7 @@ pub fn status(store: *auth.Store, env: *const std.process.Environ.Map, d: *const
 fn authMethod(kind: auth.Kind) []const u8 {
     return switch (kind) {
         .claude, .chatgpt, .copilot => "oauth",
+        .muse_code => "muse cli",
         .openrouter => "oauth/key",
         .api_key => "api key",
         .local => "local/key",
@@ -162,6 +164,13 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
                 .manual = options.manual,
             });
         },
+        .muse_code => {
+            if (wants_key) return usage(ui, "muse-code uses your Meta account; for an API key, use mcode login muse");
+            if (!try museSignedIn(a)) {
+                if (!try muse.login(a.io) or !try museSignedIn(a)) return a.fail("Muse Code isn't signed in", .{});
+            }
+            credential = .{ .type = "muse" };
+        },
         .openrouter => credential = if (wants_key)
             .{ .key = try readKey(a, ui, options) }
         else
@@ -197,6 +206,22 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
     return 0;
 }
 
+/// `muse usage` answers only for an account sign-in.
+fn museSignedIn(a: *Auth) !bool {
+    const result = try muse.capture(a.arena, a.io, &.{"usage"}) orelse
+        return a.fail("the muse command isn't installed; get Muse Code from https://dev.meta.ai first", .{});
+    return result.term.success();
+}
+
+fn museModels(a: *Auth, ui: *Ui) !u8 {
+    const result = try muse.capture(a.arena, a.io, &.{ "exec", "--list-models" }) orelse
+        return a.fail("the muse command isn't installed", .{});
+    if (!result.term.success()) return a.fail("{s}", .{std.mem.trim(u8, result.stderr, " \r\n")});
+    try ui.out.writeAll(result.stdout);
+    try ui.out.flush();
+    return 0;
+}
+
 fn readKey(a: *Auth, ui: *Ui, options: Options) ![]const u8 {
     const key = if (options.api_key_env) |name|
         a.env.get(name) orelse return a.fail("{s} is not set", .{name})
@@ -221,6 +246,7 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
         // A model isn't needed to list models, so supply a placeholder.
         break :cfg try a.resolveDefinition(def, options.model orelse def.default_model orelse "placeholder", options.base_url);
     } else try a.resolve(saved.choose(.{ .model = options.model orelse "placeholder", .base_url = options.base_url, .mode = .none }));
+    if (std.mem.eql(u8, cfg.id, muse.id)) return museModels(a, ui);
     const value = try a.fetchJson(cfg.models_url, .{ .headers = cfg.headers, .user_agent = cfg.user_agent });
     var count: usize = 0;
     if (value == .object) {

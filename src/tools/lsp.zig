@@ -1,0 +1,584 @@
+//! Language servers, asked only for the colours of a file card.
+//!
+//! A server starts when a script first touches a file it understands and
+//! stays up for the session. Every wait is short and every failure means the
+//! built-in highlighter's colours stand, so a slow, missing or broken server
+//! never holds up a turn.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Value = std.json.Value;
+const linux = std.os.linux;
+const posix = std.posix;
+const tui = @import("tui");
+const change = @import("change.zig");
+const Trace = @import("../core/trace.zig");
+
+const Def = struct {
+    name: []const u8,
+    argv: []const []const u8,
+    /// Pairs of a file extension and its protocol language.
+    files: []const [2][]const u8,
+    options: []const u8 = "null",
+};
+
+const defs = [_]Def{
+    .{ .name = "zig", .argv = &.{"zls"}, .files = &.{ .{ "zig", "zig" }, .{ "zon", "zig" } } },
+    // Colours don't need the project's build scripts or macros to run.
+    .{ .name = "rust", .argv = &.{"rust-analyzer"}, .files = &.{.{ "rs", "rust" }}, .options =
+    \\{"checkOnSave":false,"cargo":{"buildScripts":{"enable":false}},"procMacro":{"enable":false}}
+    },
+    .{ .name = "go", .argv = &.{"gopls"}, .files = &.{.{ "go", "go" }} },
+    .{ .name = "typescript", .argv = &.{ "typescript-language-server", "--stdio" }, .files = &.{
+        .{ "ts", "typescript" }, .{ "mts", "typescript" }, .{ "cts", "typescript" }, .{ "tsx", "typescriptreact" },
+        .{ "js", "javascript" }, .{ "mjs", "javascript" }, .{ "cjs", "javascript" }, .{ "jsx", "javascriptreact" },
+    } },
+    .{ .name = "python", .argv = &.{ "basedpyright-langserver", "--stdio" }, .files = &.{ .{ "py", "python" }, .{ "pyi", "python" } } },
+    .{ .name = "c", .argv = &.{"clangd"}, .files = &.{
+        .{ "c", "c" }, .{ "h", "cpp" }, .{ "cc", "cpp" }, .{ "cpp", "cpp" }, .{ "cxx", "cpp" }, .{ "hpp", "cpp" }, .{ "hh", "cpp" },
+    } },
+};
+
+const Class = enum(u8) { none, keyword, type, function, string, comment, parameter, property, constant };
+
+pub fn styleOf(mark: u8) tui.Style {
+    return switch (std.enums.fromInt(Class, mark) orelse .none) {
+        .none => .{},
+        .keyword => tui.highlight.keyword_style,
+        .type => tui.highlight.type_style,
+        .function => tui.highlight.command_style,
+        .string => tui.highlight.string_style,
+        .comment => tui.highlight.comment_style,
+        .parameter => .{ .fg = .{ .indexed = 180 } },
+        .property => .{ .fg = .{ .indexed = 110 } },
+        .constant => .{ .fg = .{ .indexed = 79 } },
+    };
+}
+
+const classes = std.StaticStringMap(Class).initComptime(.{
+    .{ "keyword", .keyword },          .{ "modifier", .keyword },      .{ "keywordLiteral", .keyword }, .{ "boolean", .keyword },
+    .{ "selfKeyword", .keyword },      .{ "selfParameter", .keyword }, .{ "clsParameter", .keyword },   .{ "namespace", .type },
+    .{ "type", .type },                .{ "class", .type },            .{ "enum", .type },              .{ "interface", .type },
+    .{ "struct", .type },              .{ "union", .type },            .{ "typeParameter", .type },     .{ "typeAlias", .type },
+    .{ "builtinType", .type },         .{ "concept", .type },          .{ "selfTypeKeyword", .type },   .{ "function", .function },
+    .{ "method", .function },          .{ "member", .function },       .{ "macro", .function },         .{ "builtin", .function },
+    .{ "decorator", .function },       .{ "string", .string },         .{ "number", .string },          .{ "character", .string },
+    .{ "escapeSequence", .string },    .{ "regexp", .string },         .{ "comment", .comment },        .{ "parameter", .parameter },
+    .{ "constParameter", .parameter }, .{ "property", .property },     .{ "enumMember", .constant },    .{ "errorTag", .constant },
+    .{ "const", .constant },
+});
+
+const start_ms = 400;
+const answer_ms = 250;
+/// After a missed answer the cards stop waiting for a while, so a server
+/// that's still indexing costs one pause rather than one per edit.
+const rest_ms = 3000;
+const max_source = 1024 * 1024;
+const max_message = 32 * 1024 * 1024;
+
+fn nowMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
+const Server = struct {
+    child: std.process.Child,
+    /// Owns the legend and the names of open files.
+    arena: std.heap.ArenaAllocator,
+    in: std.ArrayList(u8) = .empty,
+    legend: []const Class = &.{},
+    utf8: bool = false,
+    ready: bool = false,
+    resting_until: i64 = 0,
+    next_id: i64 = 2,
+    /// Open files and their versions.
+    open: std.StringHashMapUnmanaged(i64) = .empty,
+};
+
+pub const Pool = struct {
+    gpa: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    servers: [defs.len]?Server = @splat(null),
+    /// Missing or broken; not tried again this session.
+    failed: [defs.len]bool = @splat(false),
+
+    /// Stops every server. A later card starts them again.
+    pub fn stop(p: *Pool) void {
+        for (0..defs.len) |i| p.drop(i);
+    }
+
+    fn drop(p: *Pool, i: usize) void {
+        const s = if (p.servers[i]) |*s| s else return;
+        s.child.kill(p.io);
+        s.in.deinit(p.gpa);
+        s.arena.deinit();
+        p.servers[i] = null;
+    }
+
+    /// One mark for each byte of the report's added lines, in `arena`.
+    /// Empty when there's no answer in time. A read only warms the server.
+    pub fn marks(p: *Pool, arena: Allocator, report: *const change.Report) []const u8 {
+        const i, const language = serverFor(report.path) orelse return "";
+        if (p.failed[i]) return "";
+        return p.ask(arena, i, language, report) catch |err| {
+            if (err != error.Timeout) {
+                p.drop(i);
+                p.failed[i] = true;
+            } else if (p.servers[i]) |*s| s.resting_until = nowMs() + rest_ms;
+            return "";
+        };
+    }
+
+    fn ask(p: *Pool, arena: Allocator, i: usize, language: []const u8, report: *const change.Report) ![]const u8 {
+        const reading = report.kind == .read;
+        if (p.servers[i] == null) try p.start(arena, i);
+        const s = &p.servers[i].?;
+        const now = nowMs();
+        const resting = now < s.resting_until;
+        if (!s.ready) {
+            const wait: i64 = if (reading or resting) 0 else start_ms;
+            const reply = p.receive(arena, s, 1, now + wait) catch |err|
+                return if (err == error.Timeout and (reading or resting)) "" else err;
+            try p.initialized(arena, s, reply);
+        }
+        if (!reading and report.added == 0) return "";
+
+        // A script that changed directory names files this can't find, and
+        // comparing the lines below catches a file of the same name.
+        const cwd = try workingDir(arena, p.io);
+        const path = try std.fs.path.resolve(arena, &.{ cwd, report.path });
+        const text = Io.Dir.cwd().readFileAlloc(p.io, path, arena, .limited(max_source)) catch return "";
+        if (!std.unicode.utf8ValidateSlice(text)) return "";
+        const uri = try fileUri(arena, path);
+        const deadline = nowMs() + answer_ms;
+        if (s.open.getPtr(uri)) |version| {
+            if (reading) return "";
+            version.* += 1;
+            try p.send(arena, s, .{ .method = "textDocument/didChange", .params = .{
+                .textDocument = .{ .uri = uri, .version = version.* },
+                .contentChanges = .{.{ .text = text }},
+            } }, deadline);
+        } else {
+            const a = s.arena.allocator();
+            try s.open.put(a, try a.dupe(u8, uri), 1);
+            try p.send(arena, s, .{ .method = "textDocument/didOpen", .params = .{
+                .textDocument = .{ .uri = uri, .languageId = language, .version = 1, .text = text },
+            } }, deadline);
+        }
+        if (reading or resting) return "";
+        const id = s.next_id;
+        s.next_id += 1;
+        try p.send(arena, s, .{ .id = id, .method = "textDocument/semanticTokens/full", .params = .{ .textDocument = .{ .uri = uri } } }, deadline);
+        const reply = try p.receive(arena, s, id, deadline);
+        const data = field(field(reply, "result"), "data");
+        if (data != .array) return "";
+        return lineMarks(arena, text, try classify(arena, text, data.array.items, s.legend, s.utf8), report);
+    }
+
+    fn start(p: *Pool, arena: Allocator, i: usize) !void {
+        const argv = try arena.dupe([]const u8, defs[i].argv);
+        argv[0] = try locate(arena, p.io, p.env, argv[0]) orelse return error.FileNotFound;
+        var child = try std.process.spawn(p.io, .{
+            .argv = argv,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            // Ctrl-C at the terminal is for the turn.
+            .pgid = 0,
+        });
+        // A full pipe must not block: the server may be blocked on its own.
+        const flags = linux.fcntl(child.stdin.?.handle, linux.F.GETFL, 0);
+        const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+        if (posix.errno(flags) != .SUCCESS or posix.errno(linux.fcntl(child.stdin.?.handle, linux.F.SETFL, flags | nonblock)) != .SUCCESS) {
+            child.kill(p.io);
+            return error.NoPipe;
+        }
+        p.servers[i] = .{ .child = child, .arena = .init(p.gpa) };
+        const root = try fileUri(arena, try workingDir(arena, p.io));
+        try p.send(arena, &p.servers[i].?, .{ .id = 1, .method = "initialize", .params = .{
+            .processId = linux.getpid(),
+            .rootUri = root,
+            .workspaceFolders = .{.{ .uri = root, .name = "project" }},
+            .initializationOptions = try std.json.parseFromSliceLeaky(Value, arena, defs[i].options, .{}),
+            .capabilities = .{
+                .general = .{ .positionEncodings = .{ "utf-8", "utf-16" } },
+                .workspace = .{ .configuration = true },
+                .textDocument = .{ .semanticTokens = .{
+                    .requests = .{ .full = true },
+                    .tokenTypes = classes.keys(),
+                    .tokenModifiers = [0][]const u8{},
+                    .formats = .{"relative"},
+                } },
+            },
+        } }, nowMs() + start_ms);
+    }
+
+    fn initialized(p: *Pool, arena: Allocator, s: *Server, reply: Value) !void {
+        const capabilities = field(field(reply, "result"), "capabilities");
+        const names = field(field(field(capabilities, "semanticTokensProvider"), "legend"), "tokenTypes");
+        if (names != .array) return error.NoTokens;
+        const legend = try s.arena.allocator().alloc(Class, names.array.items.len);
+        for (legend, names.array.items) |*class, name|
+            class.* = if (name == .string) classes.get(name.string) orelse .none else .none;
+        s.legend = legend;
+        const encoding = field(capabilities, "positionEncoding");
+        s.utf8 = encoding == .string and std.mem.eql(u8, encoding.string, "utf-8");
+        s.ready = true;
+        try p.send(arena, s, .{ .method = "initialized", .params = struct {}{} }, nowMs() + answer_ms);
+    }
+
+    /// A message cut off half way would garble the rest, so running out of
+    /// time here ends the server.
+    fn send(p: *Pool, arena: Allocator, s: *Server, message: anytype, deadline: i64) !void {
+        const body = try std.json.Stringify.valueAlloc(arena, message, .{});
+        // Every message is an object; the version goes in front.
+        const text = try std.fmt.allocPrint(arena, "Content-Length: {d}\r\n\r\n{{\"jsonrpc\":\"2.0\",{s}", .{ body.len + 16, body[1..] });
+        var sent: usize = 0;
+        while (sent < text.len) {
+            const left = deadline - nowMs();
+            if (left <= 0) return error.Stuck;
+            var fds = [_]posix.pollfd{
+                .{ .fd = s.child.stdin.?.handle, .events = posix.POLL.OUT, .revents = 0 },
+                .{ .fd = s.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
+            };
+            _ = try posix.poll(&fds, @intCast(left));
+            if (fds[1].revents != 0) try p.fill(s);
+            if (fds[0].revents == 0) continue;
+            const rc = linux.write(fds[0].fd, text[sent..].ptr, text.len - sent);
+            switch (posix.errno(rc)) {
+                .SUCCESS => sent += rc,
+                .AGAIN, .INTR => {},
+                else => return error.Closed,
+            }
+        }
+    }
+
+    fn fill(p: *Pool, s: *Server) !void {
+        try s.in.ensureUnusedCapacity(p.gpa, 64 * 1024);
+        const n = try posix.read(s.child.stdout.?.handle, s.in.unusedCapacitySlice());
+        if (n == 0) return error.Closed;
+        s.in.items.len += n;
+        if (s.in.items.len > max_message) return error.TooLong;
+    }
+
+    /// The reply to `id`. What the server asks meanwhile gets an answer, and
+    /// its notifications and late replies are dropped.
+    fn receive(p: *Pool, arena: Allocator, s: *Server, id: i64, deadline: i64) !Value {
+        while (true) {
+            while (try takeMessage(arena, p.gpa, &s.in)) |message| {
+                const its_id = field(message, "id");
+                if (field(message, "method") == .string) {
+                    if (its_id == .null) continue;
+                    // A configuration request wants one value for each item.
+                    const items = field(field(message, "params"), "items");
+                    const nulls = try arena.alloc(?u8, if (items == .array) items.array.items.len else 0);
+                    @memset(nulls, null);
+                    const until = nowMs() + answer_ms;
+                    if (items == .array)
+                        try p.send(arena, s, .{ .id = its_id, .result = nulls }, until)
+                    else
+                        try p.send(arena, s, .{ .id = its_id, .result = @as(?u8, null) }, until);
+                } else if (its_id == .integer and its_id.integer == id) return message;
+            }
+            var fds = [_]posix.pollfd{.{ .fd = s.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, @intCast(@max(0, deadline - nowMs()))) == 0) return error.Timeout;
+            try p.fill(s);
+        }
+    }
+};
+
+fn takeMessage(arena: Allocator, gpa: Allocator, in: *std.ArrayList(u8)) !?Value {
+    const head = std.mem.find(u8, in.items, "\r\n\r\n") orelse return null;
+    var len: ?usize = null;
+    var lines = std.mem.splitSequence(u8, in.items[0..head], "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "content-length"))
+            len = try std.fmt.parseInt(u32, std.mem.trim(u8, line[colon + 1 ..], " "), 10);
+    }
+    const end = head + 4 + (len orelse return error.BadMessage);
+    if (end > max_message) return error.TooLong;
+    if (in.items.len < end) return null;
+    const body = try arena.dupe(u8, in.items[head + 4 .. end]);
+    try in.replaceRange(gpa, 0, end, &.{});
+    return try std.json.parseFromSliceLeaky(Value, arena, body, .{});
+}
+
+/// Null for anything that isn't there, so lookups chain.
+fn field(value: Value, name: []const u8) Value {
+    return if (value == .object) value.object.get(name) orelse .null else .null;
+}
+
+fn serverFor(path: []const u8) ?struct { usize, []const u8 } {
+    const ext = std.fs.path.extension(path);
+    if (ext.len < 2) return null;
+    for (defs, 0..) |def, i| for (def.files) |f| if (std.ascii.eqlIgnoreCase(ext[1..], f[0])) return .{ i, f[1] };
+    return null;
+}
+
+fn workingDir(arena: Allocator, io: Io) ![]const u8 {
+    const buf = try arena.alloc(u8, std.fs.max_path_bytes);
+    return buf[0..try Io.Dir.cwd().readLink(io, "/proc/self/cwd", buf)];
+}
+
+fn fileUri(arena: Allocator, path: []const u8) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll("file://");
+    const plain = struct {
+        fn ok(c: u8) bool {
+            return std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "/-._~", c) != null;
+        }
+    };
+    try std.Uri.Component.percentEncode(&out.writer, path, plain.ok);
+    return out.written();
+}
+
+/// `from` moved `units` along its line, and never past it.
+fn advance(text: []const u8, from: usize, units: usize, utf8: bool) usize {
+    var at = from;
+    var left = units;
+    while (left > 0 and at < text.len and text[at] != '\n') {
+        const len: usize = if (utf8) 1 else std.unicode.utf8ByteSequenceLength(text[at]) catch 1;
+        left -|= if (len == 4) 2 else 1;
+        at = @min(text.len, at + len);
+    }
+    return at;
+}
+
+/// One class for each byte of `text`.
+fn classify(arena: Allocator, text: []const u8, data: []const Value, legend: []const Class, utf8: bool) ![]const u8 {
+    const out = try arena.alloc(u8, text.len);
+    @memset(out, 0);
+    var at: usize = 0;
+    var i: usize = 0;
+    while (i + 5 <= data.len) : (i += 5) {
+        var n: [4]usize = undefined;
+        for (&n, data[i..][0..4]) |*to, v| to.* = if (v == .integer) std.math.cast(u32, v.integer) orelse return error.BadToken else return error.BadToken;
+        for (0..n[0]) |_| at = 1 + (std.mem.findScalarPos(u8, text, at, '\n') orelse return out);
+        at = advance(text, at, n[1], utf8);
+        const end = advance(text, at, n[2], utf8);
+        if (n[3] < legend.len) @memset(out[at..end], @backingInt(legend[n[3]]));
+    }
+    return out;
+}
+
+/// The marks of the lines a report shows, laid out as it shows them. Empty
+/// when the file no longer has those lines there.
+fn lineMarks(arena: Allocator, text: []const u8, all: []const u8, report: *const change.Report) ![]const u8 {
+    var at: usize = 0;
+    for (1..@max(1, report.line)) |_| at = 1 + (std.mem.findScalarPos(u8, text, at, '\n') orelse return "");
+    var out: std.ArrayList(u8) = .empty;
+    var it = report.iterator();
+    while (it.next()) |signed| {
+        if (signed[0] != '+') continue;
+        const wanted = signed[1..];
+        if (at > text.len) return "";
+        const end = std.mem.findScalarPos(u8, text, at, '\n') orelse text.len;
+        var shown: std.ArrayList(u8) = .empty;
+        const from = out.items.len;
+        for (text[at..end], all[at..end]) |c, mark| {
+            // The same trades the report makes.
+            const piece: []const u8 = switch (c) {
+                '\t' => "    ",
+                '\r' => "",
+                else => &.{c},
+            };
+            try shown.appendSlice(arena, piece);
+            try out.appendNTimes(arena, mark, piece.len);
+        }
+        if (!std.mem.eql(u8, shown.items, wanted)) {
+            const cut = "…";
+            if (!std.mem.endsWith(u8, wanted, cut)) return "";
+            const kept = wanted.len - cut.len;
+            if (!std.mem.startsWith(u8, shown.items, wanted[0..kept])) return "";
+            out.shrinkRetainingCapacity(from + kept);
+            try out.appendNTimes(arena, 0, cut.len);
+        }
+        at = end + 1;
+    }
+    return out.items;
+}
+
+const bins = [_][]const u8{ "bin", "node_modules/.bin" };
+
+/// The user's own server first, then one `mcode lsp install` put here.
+fn locate(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !?[]const u8 {
+    var dirs = std.mem.tokenizeScalar(u8, env.get("PATH") orelse "", ':');
+    while (dirs.next()) |dir| {
+        const path = try std.fs.path.join(arena, &.{ dir, name });
+        Io.Dir.cwd().access(io, path, .{ .execute = true }) catch continue;
+        return path;
+    }
+    const own = Trace.statePath(arena, env, "lsp") catch return null;
+    for (bins) |bin| {
+        const path = try std.fs.path.join(arena, &.{ own, bin, name });
+        Io.Dir.cwd().access(io, path, .{ .execute = true }) catch continue;
+        return path;
+    }
+    return null;
+}
+
+// -- mcode lsp --------------------------------------------------------------
+
+/// What each server is installed with. `$1` is mcode's own directory.
+const Recipe = struct { needs: []const u8, script: []const u8 };
+const recipes = [defs.len]Recipe{
+    .{ .needs = "zig", .script = "" }, // see installZls
+    .{ .needs = "rustup", .script = "rustup component add rust-analyzer" },
+    .{ .needs = "go", .script = "GOBIN=\"$1/bin\" go install golang.org/x/tools/gopls@latest" },
+    // TypeScript 7 has no tsserver, which this server runs.
+    .{ .needs = "npm", .script = "npm install --no-audit --no-fund --prefix \"$1\" typescript@5 typescript-language-server" },
+    .{ .needs = "npm", .script = "npm install --no-audit --no-fund --prefix \"$1\" basedpyright" },
+    .{ .needs = "uv", .script = "UV_TOOL_DIR=\"$1/uv\" UV_TOOL_BIN_DIR=\"$1/bin\" uv tool install clangd" },
+};
+
+const Cli = struct {
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    out: *Io.Writer,
+    dir: []const u8,
+
+    fn capture(c: Cli, argv: []const []const u8) ![]const u8 {
+        const r = try std.process.run(c.arena, c.io, .{
+            .argv = argv,
+            .stdout_limit = .limited(1024 * 1024),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } },
+        });
+        if (!r.term.success()) return error.CommandFailed;
+        return std.mem.trim(u8, r.stdout, " \r\n");
+    }
+
+    /// Installed and able to run: rustup leaves a stand-in on PATH for a
+    /// component that isn't there.
+    fn working(c: Cli, i: usize) !?[]const u8 {
+        const path = try locate(c.arena, c.io, c.env, defs[i].argv[0]) orelse return null;
+        if (i == 1) _ = c.capture(&.{ path, "--version" }) catch return null;
+        return path;
+    }
+
+    fn sh(c: Cli, script: []const u8, args: []const []const u8) !void {
+        try c.out.flush();
+        var child = try std.process.spawn(c.io, .{
+            .argv = try std.mem.concat(c.arena, []const u8, &.{ &.{ "sh", "-ec", script, "mcode" }, args }),
+            .stdin = .ignore,
+        });
+        if (!(try child.wait(c.io)).success()) return error.CommandFailed;
+    }
+
+    /// The build made for this compiler, checked against its published hash.
+    fn installZls(c: Cli) !void {
+        const version = try std.mem.replaceOwned(u8, c.arena, try c.capture(&.{ "zig", "version" }), "+", "%2B");
+        const url = try std.fmt.allocPrint(c.arena, "https://releases.zigtools.org/v1/zls/select-version?zig_version={s}&compatibility=only-runtime", .{version});
+        const release = try std.json.parseFromSliceLeaky(Value, c.arena, try c.capture(&.{ "curl", "-fsSL", url }), .{});
+        const build = field(release, @tagName(@import("builtin").cpu.arch) ++ "-linux");
+        const tarball = field(build, "tarball");
+        const hash = field(build, "shasum");
+        if (tarball != .string or hash != .string) return error.NoBuildForThisZig;
+        try c.sh(
+            \\tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+            \\curl -fsSL -o "$tmp/zls.tar.xz" "$2"
+            \\echo "$3  $tmp/zls.tar.xz" | sha256sum -c - >/dev/null
+            \\tar -xJf "$tmp/zls.tar.xz" -C "$tmp"
+            \\install -m755 "$(find "$tmp" -type f -name zls)" "$1/bin/zls"
+        , &.{ c.dir, tarball.string, hash.string });
+    }
+
+    fn install(c: Cli, i: usize) !bool {
+        const def = defs[i];
+        if (try c.working(i)) |path| {
+            try c.out.print("✓ {s}: {s}\n", .{ def.name, path });
+            return true;
+        }
+        const recipe = recipes[i];
+        if (try locate(c.arena, c.io, c.env, recipe.needs) == null) {
+            try c.out.print("- {s}: skipped; installing {s} needs {s}\n", .{ def.name, def.argv[0], recipe.needs });
+            return true;
+        }
+        try c.out.print("  {s}: installing {s}\n", .{ def.name, def.argv[0] });
+        try c.out.flush();
+        var why: anyerror = error.StillMissing;
+        if (if (i == 0) c.installZls() else c.sh(recipe.script, &.{c.dir})) |_| {
+            if (try c.working(i)) |path| {
+                try c.out.print("✓ {s}: {s}\n", .{ def.name, path });
+                return true;
+            }
+        } else |err| why = err;
+        try c.out.print("✗ {s}: couldn't install {s} ({t})\n", .{ def.name, def.argv[0], why });
+        return false;
+    }
+};
+
+/// `mcode lsp` lists the servers; `mcode lsp install [LANGUAGE...]` adds the
+/// missing ones.
+pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, args: []const []const u8) !u8 {
+    const c: Cli = .{ .arena = arena, .io = io, .env = env, .out = out, .dir = try Trace.statePath(arena, env, "lsp") };
+    if (args.len == 0) {
+        for (defs, 0..) |def, i| if (try c.working(i)) |path|
+            try out.print("✓ {s}: {s}\n", .{ def.name, path })
+        else
+            try out.print("- {s}: {s} isn't installed\n", .{ def.name, def.argv[0] });
+        try out.flush();
+        return 0;
+    }
+    var wanted: [defs.len]bool = @splat(args.len == 1);
+    var known = std.mem.eql(u8, args[0], "install");
+    for (args[1..]) |name| {
+        for (defs, 0..) |def, i| {
+            if (!std.mem.eql(u8, name, def.name)) continue;
+            wanted[i] = true;
+            break;
+        } else known = false;
+    }
+    if (!known) {
+        try err.writeAll("mcode: usage: mcode lsp [install [zig|rust|go|typescript|python|c]...]\n");
+        try err.flush();
+        return 2;
+    }
+    var dir = try Io.Dir.cwd().createDirPathOpen(io, try std.fs.path.join(arena, &.{ c.dir, "bin" }), .{});
+    dir.close(io);
+    var ok = true;
+    for (wanted, 0..) |want, i| if (want and !try c.install(i)) {
+        ok = false;
+    };
+    try out.flush();
+    return if (ok) 0 else 1;
+}
+
+test "tokens land on the lines a card shows, in either encoding" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = "x\n\t\"😀\" fn\n";
+    const legend = [_]Class{ .none, .keyword };
+    const report = change.Report.parse("write\t1\t0\t2\t0\ta.zig\t0\t1\t+    \"😀\" fn").?;
+    // The emoji is two UTF-16 units and four bytes.
+    for ([_][]const u8{ "[1,6,2,1,0]", "[1,8,2,1,0]" }, [_]bool{ false, true }) |json, utf8| {
+        const data = try std.json.parseFromSliceLeaky(Value, a, json, .{});
+        const all = try classify(a, text, data.array.items, &legend, utf8);
+        try testing.expectEqualSlices(u8, &(@as([11]u8, @splat(0)) ++ [_]u8{ 1, 1 }), try lineMarks(a, text, all, &report));
+        // The file moved on since the report.
+        try testing.expectEqualStrings("", try lineMarks(a, "x\nother line\n", all, &report));
+    }
+    // Hostile positions stay inside the text.
+    const wild = try std.json.parseFromSliceLeaky(Value, a, "[0,99,99,1,0,1,4000000000,9,9,0,7,0,1,1,0]", .{});
+    _ = try classify(a, text, wild.array.items, &legend, false);
+}
+
+test "messages are taken whole, in order" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var in: std.ArrayList(u8) = .empty;
+    try in.appendSlice(a, "Content-Length: 8\r\n\r\n{\"id\":1}content-length: 8\r\n\r\n{\"id\"");
+    try testing.expectEqual(1, field((try takeMessage(a, a, &in)).?, "id").integer);
+    try testing.expect(try takeMessage(a, a, &in) == null);
+    try in.appendSlice(a, ":2}");
+    try testing.expectEqual(2, field((try takeMessage(a, a, &in)).?, "id").integer);
+    try testing.expectEqualStrings("file:///a%20b/c.zig", try fileUri(a, "/a b/c.zig"));
+}

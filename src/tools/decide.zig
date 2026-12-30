@@ -4,23 +4,25 @@
 //! the answer without spending a model turn.
 
 const std = @import("std");
+const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const auth = @import("../provider/auth.zig");
 const json = @import("../core/json.zig");
 const settings = @import("../config/settings.zig");
 const tools = @import("tools.zig");
+const watch = @import("../ui/watch.zig");
 
 pub const usage = "m.decide [--min P] QUESTION [OPTION[=MEANING] ... | --score LEVEL ...] <<< \"$text\"";
 const max_state = 1024 * 1024;
 
 pub const Target = struct {
-    host: enum { laya, typesafe, openrouter, url },
+    host: enum { auto, off, laya, typesafe, openrouter, url },
     /// Empty lets a server that has a default choose.
     model: []const u8 = "",
     url: []const u8 = "",
 
-    /// laya[/MODEL], typesafe[/MODEL], openrouter/MODEL or URL[#MODEL].
+    /// auto, off, laya[/MODEL], typesafe[/MODEL], openrouter/MODEL or URL[#MODEL].
     pub fn parse(text: []const u8) ?Target {
         if (!settings.displayable(text) or std.mem.findScalar(u8, text, ' ') != null) return null;
         if (std.mem.startsWith(u8, text, "http://") or std.mem.startsWith(u8, text, "https://")) {
@@ -28,6 +30,8 @@ pub const Target = struct {
             const url = settings.safeUrl(text[0..at]) orelse return null;
             return .{ .host = .url, .url = url, .model = if (at < text.len) text[at + 1 ..] else "" };
         }
+        if (eql(text, "auto")) return .{ .host = .auto };
+        if (eql(text, "off")) return .{ .host = .off };
         const slash = std.mem.findScalar(u8, text, '/') orelse text.len;
         const model = if (slash < text.len) text[slash + 1 ..] else "";
         if (slash < text.len and model.len == 0) return null;
@@ -38,6 +42,63 @@ pub const Target = struct {
         return null;
     }
 };
+
+/// The decision model to use now, or null when there is none. Unless the
+/// user named one, that's a local Laya server if it's up.
+pub fn resolve(saved: *const settings.Settings) ?Target {
+    const target = Target.parse(saved.decider orelse "auto") orelse return null;
+    return switch (target.host) {
+        .off => null,
+        .auto => if (layaRunning(saved.env)) .{ .host = .laya } else null,
+        else => target,
+    };
+}
+
+fn layaBase(env: *const std.process.Environ.Map) []const u8 {
+    const base = std.mem.trimEnd(u8, env.get("LAYA_API_BASE") orelse "http://localhost:8000", "/");
+    return std.mem.cutSuffix(u8, base, "/v1") orelse base;
+}
+
+/// Port 8000 is popular, so something listening there isn't enough: it has
+/// to answer /health the way laya-serve does before it's sent any text.
+/// Bounded, because this runs at startup. A server elsewhere was named by
+/// the user and is taken at their word.
+fn layaRunning(env: *const std.process.Environ.Map) bool {
+    const uri = std.Uri.parse(layaBase(env)) catch return false;
+    var host_buf: [256]u8 = undefined;
+    const host = (uri.host orelse return false).toRaw(&host_buf) catch return false;
+    if (!eql(host, "localhost") and !eql(host, "127.0.0.1")) return true;
+    if (!eql(uri.scheme, "http")) return true;
+    var path_buf: [256]u8 = undefined;
+    const path = uri.path.toRaw(&path_buf) catch return false;
+
+    const created = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    if (linux.errno(created) != .SUCCESS) return false;
+    const fd: i32 = @intCast(created);
+    defer _ = linux.close(fd);
+    const address: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, uri.port orelse 80), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    switch (linux.errno(linux.connect(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in)))) {
+        .SUCCESS, .INPROGRESS => {},
+        else => return false,
+    }
+    var buf: [2048]u8 = undefined;
+    const request = std.fmt.bufPrint(&buf, "GET {s}/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{path}) catch return false;
+    if (!ready(fd, std.posix.POLL.OUT)) return false;
+    if (linux.errno(linux.sendto(fd, request.ptr, request.len, linux.MSG.NOSIGNAL, null, 0)) != .SUCCESS) return false;
+    var len: usize = 0;
+    while (len < buf.len and ready(fd, std.posix.POLL.IN)) {
+        const n = linux.read(fd, buf[len..].ptr, buf.len - len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        len += n;
+        if (std.mem.find(u8, buf[0..len], "\"loaded\"") != null) return std.mem.startsWith(u8, buf[0..len], "HTTP/1.1 200");
+    }
+    return false;
+}
+
+fn ready(fd: i32, events: i16) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+    return (std.posix.poll(&fds, 300) catch return false) > 0;
+}
 
 const Option = struct { key: []const u8, meaning: []const u8 };
 const Kind = enum { noul, choice, score };
@@ -155,6 +216,72 @@ fn endpoint(arena: Allocator, base: []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, &.{ url, if (std.mem.endsWith(u8, url, "/v1")) "/systemone" else "/v1/systemone" });
 }
 
+/// Posts one request. Each key goes only to the service it belongs to.
+fn send(a: *auth.Auth, target: Target, request: []const u8) !std.json.Value {
+    const arena = a.arena;
+    var url: []const u8 = undefined;
+    var headers: []const std.http.Header = &.{};
+    var key: ?[]const u8 = null;
+    switch (target.host) {
+        .auto, .off => unreachable, // resolve() settles these
+        .laya => {
+            url = try endpoint(arena, layaBase(a.env));
+            key = a.env.get("LAYA_API_KEY");
+        },
+        .typesafe => {
+            url = "https://api.typesafe.ai/v1/systemone";
+            key = a.env.get("TYPESAFE_API_KEY") orelse return a.fail("set TYPESAFE_API_KEY to use the typesafe decider", .{});
+        },
+        .url => {
+            url = try endpoint(arena, target.url);
+            key = a.env.get("MCODE_DECIDER_API_KEY");
+        },
+        .openrouter => {
+            const cfg = try a.resolveDefinition(auth.find("openrouter").?, target.model, null);
+            url = try std.fmt.allocPrint(arena, "{s}/decisions", .{cfg.base_url});
+            headers = cfg.headers;
+        },
+    }
+    if (key) |k| headers = try arena.dupe(std.http.Header, &.{.{ .name = "Authorization", .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{k}) }});
+    return a.fetchJson(url, .{ .method = .POST, .headers = headers, .body = request });
+}
+
+/// `--mcode-kind`: whether the work described on stdin is light or strong,
+/// then who said so. Two wordings of one question, averaged, held up better
+/// on Laya than either alone.
+pub fn printKind(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer) !u8 {
+    const target = resolve(saved) orelse return 1;
+    var buf: [4096]u8 = undefined;
+    var reader = Io.File.stdin().readerStreaming(a.io, &buf);
+    const text = reader.interface.allocRemaining(a.arena, .limited(64 * 1024)) catch return 1;
+    var request: Io.Writer.Allocating = .init(a.arena);
+    const w = &request.writer;
+    try w.writeAll("{\"state\":");
+    try json.string(w, try std.fmt.allocPrint(a.arena, "Kind of work: {s}", .{std.mem.trim(u8, text, " \t\r\n")}));
+    if (target.model.len > 0) try json.field(w, "model", target.model);
+    try w.writeAll(
+        \\,"questions":{"need":{"type":"choice","instructions":"What does this work need most?","criteria":{"light":"simple, routine work where speed and low cost matter","strong":"hard work that needs careful reasoning or judgment"}},"simple":{"type":"noul","instructions":"Is this simple, routine work?"}}}
+    );
+    const strong = strength(send(a, target, request.written()) catch return 1) orelse return 1;
+    // Near the middle Laya is guessing: it put "small, well-specified edits"
+    // at 0.55. The caller's word list decides those.
+    const said = if (@abs(strong - 0.5) < 0.1) "unsure" else if (strong > 0.5) "strong" else "light";
+    try out.print("{s} {t} {d:.3}\n", .{ said, target.host, strong });
+    try out.flush();
+    return 0;
+}
+
+fn strength(reply: std.json.Value) ?f64 {
+    const answers = child(reply, "answers") orelse return null;
+    const strong = number(child(child(child(answers, "need") orelse return null, "probabilities") orelse return null, "strong")) orelse return null;
+    const simple = number(child(child(answers, "simple") orelse return null, "noul")) orelse return null;
+    return (strong + 1 - simple) / 2;
+}
+
+fn child(value: std.json.Value, name: []const u8) ?std.json.Value {
+    return if (value == .object) value.object.get(name) else null;
+}
+
 pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) !tools.Result {
     const q = switch (try parseArgs(arena, args)) {
         .ok => |q| q,
@@ -162,9 +289,8 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     };
     var saved = try settings.Settings.init(arena, io, env);
     saved.load() catch return .{ .ok = false, .text = saved.message };
-    const target = Target.parse(saved.decider orelse
-        return .{ .ok = false, .text = "no decision model is set up; decide this yourself. The user can add one with mcode settings set decider laya" }) orelse
-        return .{ .ok = false, .text = "the saved decider isn't usable" };
+    const target = resolve(&saved) orelse
+        return .{ .ok = false, .text = "no decision model is running; decide this yourself. The user can start laya-serve, or name another with mcode settings set decider" };
 
     const stdin = Io.File.stdin();
     if (try stdin.isTty(io)) return .{ .ok = false, .text = "pipe in the text to decide about" };
@@ -178,36 +304,44 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
 
     var a = auth.Auth.init(gpa, arena, io, env) catch |e| return tools.failure(arena, "credentials: {t}", .{e});
     defer a.deinit();
-    // Each key goes only to the service it belongs to.
-    var url: []const u8 = undefined;
-    var headers: []const std.http.Header = &.{};
-    var key: ?[]const u8 = null;
-    switch (target.host) {
-        .laya => {
-            url = try endpoint(arena, env.get("LAYA_API_BASE") orelse "http://localhost:8000");
-            key = env.get("LAYA_API_KEY");
-        },
-        .typesafe => {
-            url = "https://api.typesafe.ai/v1/systemone";
-            key = env.get("TYPESAFE_API_KEY") orelse return .{ .ok = false, .text = "set TYPESAFE_API_KEY to use the typesafe decider" };
-        },
-        .url => {
-            url = try endpoint(arena, target.url);
-            key = env.get("MCODE_DECIDER_API_KEY");
-        },
-        .openrouter => {
-            const cfg = a.resolveDefinition(auth.find("openrouter").?, target.model, null) catch return .{ .ok = false, .text = a.message };
-            url = try std.fmt.allocPrint(arena, "{s}/decisions", .{cfg.base_url});
-            headers = cfg.headers;
-        },
-    }
-    if (key) |k| headers = try arena.dupe(std.http.Header, &.{.{ .name = "Authorization", .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{k}) }});
-    const reply = a.fetchJson(url, .{ .method = .POST, .headers = headers, .body = try body(arena, target.model, state, q) }) catch
-        return tools.failure(arena, "decision model: {s}{s}", .{ a.message, if (target.host == .laya) " (is laya-serve running?)" else "" });
+    const started = Io.Clock.awake.now(io);
+    const reply = send(&a, target, try body(arena, target.model, state, q)) catch |e| switch (e) {
+        error.Auth => return tools.failure(arena, "decision model: {s}{s}", .{ a.message, if (target.host == .laya) " (is laya-serve running?)" else "" }),
+        else => |other| return other,
+    };
     // Laya reads about 512 tokens and says so when it dropped the rest.
     if (reply == .object) if (reply.object.get("usage")) |use| if (use == .object) if (use.object.get("truncated")) |cut|
         if (cut == .bool and cut.bool) std.debug.print("note: the text was too long for the decision model, so it judged only part of it\n", .{});
-    return read(arena, q, reply);
+    const result = try read(arena, q, reply);
+    watch.init(arena, env);
+    watch.send("decide", .{
+        .question = watch.clip(q.text, 300),
+        .text = watch.clip(state, 300),
+        .answer = result.text,
+        .ok = result.ok,
+        .options = try odds(arena, q, reply),
+        .ms = started.durationTo(Io.Clock.awake.now(io)).toMilliseconds(),
+    });
+    return result;
+}
+
+const Odds = struct { name: []const u8, p: f64 };
+
+/// Every option's probability, for someone watching.
+fn odds(arena: Allocator, q: Question, reply: std.json.Value) ![]const Odds {
+    const answer = child(child(reply, "answers") orelse return &.{}, "q") orelse return &.{};
+    if (q.kind == .noul) {
+        const yes = number(child(answer, "noul")) orelse return &.{};
+        return arena.dupe(Odds, &.{ .{ .name = "yes", .p = yes }, .{ .name = "no", .p = 1 - yes } });
+    }
+    const probabilities = child(answer, "probabilities") orelse return &.{};
+    var out: std.ArrayList(Odds) = .empty;
+    for (q.options, 0..) |option, i| {
+        const key = if (q.kind == .choice) option.key else try std.fmt.allocPrint(arena, "{d}", .{i});
+        if (number(child(probabilities, key))) |p| try out.append(arena, .{ .name = watch.clip(option.key, 60), .p = p });
+        if (out.items.len == 16) break;
+    }
+    return out.items;
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -226,6 +360,10 @@ test "deciders parse, and only answers the question allows count" {
     try testing.expectEqualStrings("m", custom.model);
     try testing.expectEqualStrings("http://localhost:9000/v1/systemone", try endpoint(arena, custom.url));
     try testing.expectEqualStrings("http://h/v1/systemone", try endpoint(arena, "http://h/"));
+    try testing.expect(Target.parse("auto").?.host == .auto and Target.parse("off").?.host == .off);
+    const judged = "{\"answers\":{\"need\":{\"probabilities\":{\"light\":0.4,\"strong\":0.6}},\"simple\":{\"noul\":0.2}}}";
+    try testing.expectApproxEqAbs(0.7, strength(try std.json.parseFromSliceLeaky(std.json.Value, arena, judged, .{})).?, 0.001);
+    try testing.expect(strength(.null) == null);
     for ([_][]const u8{ "", "laya/", "openrouter", "claude/opus", "http://u:p@h/v1", "a b" }) |text|
         try testing.expect(Target.parse(text) == null);
 

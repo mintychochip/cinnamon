@@ -8,6 +8,7 @@ const decide = @import("../tools/decide.zig");
 const auth = @import("../provider/auth.zig");
 const config_file = @import("config.zig");
 const modes = @import("../provider/modes.zig");
+const themes = @import("../ui/theme.zig");
 
 pub const Key = enum {
     provider,
@@ -21,6 +22,8 @@ pub const Key = enum {
     stats,
     /// The decision model behind `m.decide`.
     decider,
+    /// A predefined colour scheme for the chat. Interactive only.
+    theme,
 
     pub fn parse(text: []const u8) ?Key {
         if (std.mem.eql(u8, text, "base-url")) return .base_url;
@@ -32,7 +35,7 @@ pub const Key = enum {
     }
 };
 
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .trace, .stats, .decider };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .trace, .stats, .decider, .theme };
 
 const Value = union(enum) {
     text: []const u8,
@@ -50,6 +53,10 @@ const Value = union(enum) {
         };
     }
 };
+
+/// The role mcode starts in. It isn't stored with the other roles: the
+/// saved provider or endpoint, model and mode are default.
+pub const default_role = "default";
 
 /// A named model for one kind of delegated work, picked with
 /// `m.agent --role`. Without a provider it runs on the parent's endpoint.
@@ -127,6 +134,7 @@ pub const Settings = struct {
     trace: ?bool = null,
     stats: ?bool = null,
     decider: ?[]const u8 = null,
+    theme: ?[]const u8 = null,
     /// Keys this version doesn't know, kept intact across writes so a
     /// newer mcode's settings survive an older binary editing one value.
     extra: std.json.ObjectMap = .empty,
@@ -169,6 +177,7 @@ pub const Settings = struct {
         s.trace = null;
         s.stats = null;
         s.decider = null;
+        s.theme = null;
         s.extra = .empty;
         s.roles = .empty;
 
@@ -214,6 +223,9 @@ pub const Settings = struct {
         var it = value.object.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.* == .null) continue;
+            // A default written before default was the selection itself.
+            // Its raw entry survives writes, but it names no second role.
+            if (eql(entry.key_ptr.*, default_role)) continue;
             const role = s.parseRole(entry.key_ptr.*, entry.value_ptr.*) catch
                 return s.invalid("role \"{s}\": {s}", .{ shown(entry.key_ptr.*), s.message });
             try s.roles.append(s.arena, role);
@@ -267,17 +279,18 @@ pub const Settings = struct {
 
     pub fn findRole(s: *Settings, name: []const u8) !Role {
         for (s.roles.items) |role| if (eql(role.name, name)) return role;
-        if (s.roles.items.len == 0)
-            return s.fail("no role \"{s}\": none are set up, so leave --role out", .{shown(name)});
         var names: std.ArrayList(u8) = .empty;
-        for (s.roles.items, 0..) |role, i| {
-            if (i > 0) try names.appendSlice(s.arena, ", ");
+        try names.appendSlice(s.arena, default_role);
+        for (s.roles.items) |role| {
+            try names.appendSlice(s.arena, ", ");
             try names.appendSlice(s.arena, role.name);
         }
         return s.fail("no role \"{s}\"; choose from: {s}", .{ shown(name), names.items });
     }
 
     pub fn setRole(s: *Settings, role: Role) !void {
+        if (eql(role.name, default_role))
+            return s.fail("default is the model mcode starts on; change provider and model, or pick it in /settings roles", .{});
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
@@ -307,6 +320,14 @@ pub const Settings = struct {
         defer lock.close(s.io);
         try s.load();
         var roles = s.rawRoles();
+        if (eql(name, default_role)) {
+            // Only an ignored entry from before can be cleared here.
+            if (!roles.orderedRemove(name))
+                return s.fail("default is the model mcode starts on, so it can't be removed", .{});
+            try s.extra.put(s.arena, "roles", .{ .object = roles });
+            try s.save();
+            return true;
+        }
         const known = roles.get(name);
         if (known == null and builtinRole(name) != null) {
             try roles.put(s.arena, name, .null);
@@ -320,6 +341,8 @@ pub const Settings = struct {
 
     /// Puts a role that ships with mcode back the way it came.
     fn resetRole(s: *Settings, name: []const u8) !void {
+        if (eql(name, default_role))
+            return s.fail("default is the model mcode starts on, so there's no shipped one to go back to", .{});
         if (builtinRole(name) == null) return s.fail("\"{s}\" doesn't ship with mcode, so there's no default to go back to", .{shown(name)});
         const lock = try s.locked();
         defer lock.close(s.io);
@@ -369,6 +392,7 @@ pub const Settings = struct {
         if (s.trace) |value| try object.put(s.arena, "trace", .{ .bool = value });
         if (s.stats) |value| try object.put(s.arena, "stats", .{ .bool = value });
         if (s.decider) |value| try object.put(s.arena, "decider", .{ .string = value });
+        if (s.theme) |value| try object.put(s.arena, "theme", .{ .string = value });
         var it = s.extra.iterator();
         while (it.next()) |entry| try object.put(s.arena, entry.key_ptr.*, entry.value_ptr.*);
 
@@ -389,6 +413,7 @@ pub const Settings = struct {
             .trace => s.trace = value.trace,
             .stats => s.stats = value.stats,
             .decider => s.decider = value.text,
+            .theme => s.theme = value.text,
         }
     }
 
@@ -402,6 +427,7 @@ pub const Settings = struct {
             .trace => s.trace != null,
             .stats => s.stats != null,
             .decider => s.decider != null,
+            .theme => s.theme != null,
         };
         switch (key) {
             .provider => s.provider = null,
@@ -412,6 +438,7 @@ pub const Settings = struct {
             .trace => s.trace = null,
             .stats => s.stats = null,
             .decider => s.decider = null,
+            .theme => s.theme = null,
         }
         return existed;
     }
@@ -439,7 +466,12 @@ pub const Settings = struct {
                 return s.fail("mode must be " ++ modes.names, .{}) },
             .decider => {
                 if (decide.Target.parse(text) == null)
-                    return s.fail("decider must be laya, typesafe, openrouter/MODEL, or an http(s) URL with an optional #MODEL", .{});
+                    return s.fail("decider must be auto, off, laya, typesafe, openrouter/MODEL, or an http(s) URL with an optional #MODEL", .{});
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
+            .theme => {
+                if (!themes.known(text))
+                    return s.fail("theme must be " ++ themes.ids, .{});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .trace, .stats => {
@@ -477,6 +509,7 @@ pub const Settings = struct {
             .trace => if (s.trace) |on| if (on) "on" else "off" else null,
             .stats => if (s.stats) |on| if (on) "on" else "off" else null,
             .decider => s.decider,
+            .theme => s.theme,
         };
     }
 
@@ -541,7 +574,11 @@ pub const Settings = struct {
                 .value = if (s.statsEnabled()) "on" else "off",
                 .source = if (s.stats != null) "saved · chat only" else "default · chat only",
             },
-            .decider => .{ .value = s.decider, .source = if (s.decider != null) "saved · for m.decide" else "none; m.decide is off" },
+            .decider => .{ .value = s.decider orelse "auto", .source = if (s.decider != null) "saved" else "default · a local laya-serve when it's up" },
+            .theme => .{
+                .value = s.theme orelse themes.terminal_id,
+                .source = if (s.theme != null) "saved · chat only" else "default · your terminal's colours",
+            },
         };
     }
 
@@ -571,7 +608,7 @@ pub const Settings = struct {
             .model => if (s.env.get("MCODE_MODEL") != null) "MCODE_MODEL" else selection,
             .mode => if (s.env.get("MCODE_MODE") != null) "MCODE_MODE" else selection,
             .trace => if (s.env.get("MCODE_TRACE") != null) "MCODE_TRACE" else null,
-            .stats, .decider => null,
+            .stats, .decider, .theme => null,
         };
     }
 
@@ -815,8 +852,6 @@ const role_usage = "usage: mcode settings role | role set <name> [<model>] [--pr
 fn roleCommand(s: *Settings, ui: Ui, args: []const []const u8) !u8 {
     if (args.len == 0 or (args.len == 1 and eql(args[0], "list"))) {
         s.load() catch return ui.problem(s.message, 1, false);
-        if (s.roles.items.len == 0)
-            try ui.out.writeAll("No roles; subagents use their parent's model. Add one with mcode settings role set <name> --prompt TEXT.\n");
         try listRoles(s, ui);
         try ui.out.flush();
         return 0;
@@ -867,6 +902,19 @@ fn roleCommand(s: *Settings, ui: Ui, args: []const []const u8) !u8 {
 }
 
 fn listRoles(s: *Settings, ui: Ui) !void {
+    // Settings alone doesn't know a login's default provider or model,
+    // so say that instead of inventing one here.
+    const model = s.effective(.model);
+    const where = if (s.customEndpoint()) "custom endpoint" else s.effective(.provider).value orelse "login default";
+    try ui.out.print("role {s}: {s} ({s}", .{
+        default_role,
+        model.value orelse if (eql(model.source, "provider default")) "the provider's default model" else "not chosen",
+        where,
+    });
+    if (s.effective(.mode).value) |mode| if (!eql(mode, "none")) try ui.out.print(", {s} mode", .{mode});
+    try ui.out.writeAll(") — what mcode starts on\n");
+    if (s.roles.items.len == 0)
+        try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with mcode settings role set <name> --prompt TEXT.\n");
     for (s.roles.items) |role| {
         try ui.out.print("role {s}: {s} ({s}", .{ role.name, role.model, role.provider orelse if (role.auto()) "any signed-in provider" else "parent's provider" });
         if (role.mode) |mode| try ui.out.print(", {t} mode", .{mode});
@@ -883,7 +931,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, trace, stats, or decider", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, trace, stats, decider, or theme", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -919,12 +967,18 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  mode       inference mode for the current provider (mcode modes)
         \\  trace      on or off
         \\  stats      on or off: token counts and tok/s by the chat composer
-        \\  decider    decision model for m.decide: laya, typesafe,
+        \\  decider    decision model: auto, off, laya, typesafe,
         \\             openrouter/MODEL, or URL#MODEL
+        \\  theme      chat colours: terminal, catppuccin-mocha, dracula,
+        \\             tokyo-night, nord, rose-pine, gruvbox-dark, one-dark,
+        \\             solarized-dark, catppuccin-latte, or solarized-light
         \\
-        \\A role names a model that subagents can be given for one kind of work.
-        \\Without --provider it runs on the endpoint of the agent that starts it.
-        \\Leave the model out and mcode picks one from its description and prompt.
+        \\Default is the role mcode starts in, so provider, base-url, model
+        \\and mode above are default rather than a role you can set or remove.
+        \\The other roles name a model that subagents can be given for one kind
+        \\of work. Without --provider one runs on the endpoint of the agent
+        \\that starts it. Leave its model out and mcode picks one from its
+        \\description and prompt.
         \\
         \\Changing the provider or endpoint clears a model saved for the old
         \\one. Flags and MCODE_PROVIDER, MCODE_MODEL, MCODE_BASE_URL,
@@ -1008,6 +1062,15 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     try again.load();
     try std.testing.expect(!again.statsEnabled() and again.trace == false);
     try std.testing.expect((try again.unset(.stats)).existed and again.statsEnabled());
+    // A theme is one of the predefined ids, and it belongs to the chat
+    // rather than to a provider selection, so switching provider keeps it.
+    try std.testing.expectError(error.Settings, again.parseValue(.theme, "chartreuse"));
+    try std.testing.expectEqualStrings("terminal", again.effective(.theme).value.?);
+    _ = try again.setText(.theme, "dracula");
+    _ = try again.setText(.provider, "nvidia");
+    try again.load();
+    try std.testing.expectEqualStrings("dracula", again.theme.?);
+    try std.testing.expect((try again.unset(.theme)).existed and again.theme == null);
 
     const broken = "{\"provider\":\"groq\",\"base_url\":\"https://example.com/v1\"}\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config/settings.json", .data = broken });
@@ -1107,5 +1170,23 @@ test "roles round-trip, and replace the parent's choice without mixing endpoints
     try std.testing.expect(!try s.unsetRole("fast"));
     try s.load();
     try std.testing.expectError(error.Settings, s.findRole("fast"));
-    try std.testing.expect(std.mem.find(u8, s.message, "choose from: deep") != null);
+    try std.testing.expect(std.mem.find(u8, s.message, "choose from: default, deep") != null);
+
+    // Default is the selection itself. It can't be set, removed or reset
+    // as another role, and an old entry under that name doesn't become a
+    // second default or make the whole file invalid.
+    try std.testing.expectError(error.Settings, s.setRole(.{ .name = "default", .model = "other" }));
+    try std.testing.expectError(error.Settings, s.unsetRole("default"));
+    try std.testing.expectError(error.Settings, s.resetRole("default"));
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "config/settings.json",
+        .data = "{\"provider\":\"groq\",\"model\":\"g-1\",\"roles\":{\"default\":{\"model\":\"other\"},\"fast\":{\"model\":\"small\"}}}",
+    });
+    try s.load();
+    try std.testing.expectEqualStrings("g-1", s.model.?);
+    for (s.roles.items) |role| try std.testing.expect(!eql(role.name, "default"));
+    try std.testing.expect(std.mem.find(u8, try s.rolesPrompt(), "default") == null);
+    try std.testing.expect(try s.unsetRole("default"));
+    try s.load();
+    try std.testing.expectEqualStrings("small", (try s.findRole("fast")).model);
 }

@@ -13,7 +13,7 @@ const config_file = @import("../config/config.zig");
 const modes = @import("modes.zig");
 
 pub const Protocol = enum { chat, anthropic, responses };
-pub const Kind = enum { claude, chatgpt, copilot, openrouter, api_key, local };
+pub const Kind = enum { claude, chatgpt, copilot, muse_code, openrouter, api_key, local };
 
 pub const Definition = struct {
     id: []const u8,
@@ -29,6 +29,8 @@ pub const catalog = [_]Definition{
     .{ .id = "claude", .name = "Claude Pro/Max", .kind = .claude, .protocol = .anthropic, .base_url = "https://api.anthropic.com/v1", .default_model = "claude-sonnet-4-6" },
     .{ .id = "chatgpt", .name = "ChatGPT Plus/Pro (Codex)", .kind = .chatgpt, .protocol = .responses, .base_url = "https://chatgpt.com/backend-api", .default_model = "gpt-5.6-sol" },
     .{ .id = "copilot", .name = "GitHub Copilot", .kind = .copilot, .default_model = "gpt-5.6-sol" },
+    // Runs the installed `muse` command, which holds the sign-in.
+    .{ .id = "muse-code", .name = "Muse Code (Meta plan)", .kind = .muse_code, .default_model = "muse-spark-1.3" },
     .{ .id = "openrouter", .name = "OpenRouter", .kind = .openrouter, .base_url = "https://openrouter.ai/api/v1", .env_key = "OPENROUTER_API_KEY", .default_model = "openai/gpt-oss-120b" },
     .{ .id = "anthropic", .name = "Anthropic API", .kind = .api_key, .protocol = .anthropic, .base_url = "https://api.anthropic.com/v1", .env_key = "ANTHROPIC_API_KEY", .default_model = "claude-sonnet-4-6" },
     .{ .id = "openai", .name = "OpenAI API", .kind = .api_key, .base_url = "https://api.openai.com/v1", .env_key = "OPENAI_API_KEY", .default_model = "gpt-5.4-mini" },
@@ -57,8 +59,8 @@ pub const catalog = [_]Definition{
     .{ .id = "siliconflow", .name = "SiliconFlow", .kind = .api_key, .base_url = "https://api.siliconflow.com/v1", .env_key = "SILICONFLOW_API_KEY", .default_model = "Qwen/Qwen3.6-35B-A3B" },
     .{ .id = "venice", .name = "Venice", .kind = .api_key, .base_url = "https://api.venice.ai/api/v1", .env_key = "VENICE_API_KEY", .default_model = "openai-gpt-oss-120b" },
     .{ .id = "vercel", .name = "Vercel AI Gateway", .kind = .api_key, .base_url = "https://ai-gateway.vercel.sh/v1", .env_key = "AI_GATEWAY_API_KEY", .default_model = "openai/gpt-oss-120b" },
-    // Pay-as-you-go keys only: Meta limits Muse Code subscriptions to its
-    // own client and refuses their credential from any other.
+    // Pay-as-you-go keys. Meta limits subscriptions to its own client, which
+    // is what muse-code runs.
     .{ .id = "muse", .name = "Muse (Meta Model API)", .kind = .api_key, .base_url = "https://api.meta.ai/v1", .env_key = "META_API_KEY", .default_model = "muse-spark-1.3" },
     // The base URL decides which of the two is billed, so each has its own
     // key variable and neither can spend the other's balance by accident.
@@ -332,6 +334,15 @@ pub const Auth = struct {
 
     pub fn resolveDefinition(a: *Auth, def: *const Definition, wanted_model: ?[]const u8, base_override: ?[]const u8) !Config {
         var credential = a.store.get(def.id);
+        if (def.kind == .muse_code) return .{
+            .id = def.id,
+            .protocol = def.protocol,
+            .base_url = "",
+            .endpoint = "http://muse-code.invalid",
+            .models_url = "",
+            .model = wanted_model orelse (if (credential) |c| c.model else null) orelse def.default_model.?,
+            .headers = &.{},
+        };
         var key: ?[]const u8 = null;
         var oauth = false;
         var base = base_override orelse (if (credential) |c| c.base_url else null) orelse def.base_url;
@@ -940,10 +951,10 @@ test "authorization input in every shape" {
 }
 
 test "catalog ids are unique and complete" {
-    try std.testing.expectEqual(37, catalog.len);
+    try std.testing.expectEqual(38, catalog.len);
     for (catalog, 0..) |d, i| {
         try std.testing.expect(d.id.len > 0 and d.name.len > 0);
-        if (d.kind != .copilot) try std.testing.expect(d.base_url.len > 0);
+        if (d.kind != .copilot and d.kind != .muse_code) try std.testing.expect(d.base_url.len > 0);
         // Bare startup can't strand a hosted provider without a model.
         // Local servers have no universal installed model to default to.
         if (d.kind == .local) try std.testing.expect(d.default_model == null) else try std.testing.expect(d.default_model.?.len > 0);
@@ -986,11 +997,12 @@ test "every catalog provider resolves credentials, model and endpoints" {
                 .refresh = "gh",
             }),
             .local => try a.store.put(alloc, d.id, .{ .key = "token", .model = "local-model" }),
-            .openrouter, .api_key => {},
+            .openrouter, .api_key, .muse_code => {},
         }
         const cfg = try a.resolveDefinition(d, null, null);
         try std.testing.expectEqualStrings(d.id, cfg.id);
         try std.testing.expectEqualStrings(d.default_model orelse "local-model", cfg.model);
+        if (d.kind == .muse_code) continue; // It has no endpoint.
         try std.testing.expect(std.mem.endsWith(u8, cfg.endpoint, if (d.kind == .chatgpt) "/codex/responses" else switch (d.protocol) {
             .chat => "/chat/completions",
             .anthropic => "/messages",

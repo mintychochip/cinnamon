@@ -22,10 +22,13 @@ task list. `/todo` hides or shows the live task panel, even while a turn is
 running. Prompts are still available with Up, but the model no longer sees
 the previous turns.
 
-Transcript blocks are shaded by kind: your prompts, running tools, finished
-tools, subagents, failures, notices, questions and `!` output each have their
-own background, and replies have none. Without `COLORTERM=truecolor` most kinds
-share greys, and `NO_COLOR` turns the shading off.
+Transcript blocks carry a quiet shade, and replies have none. Finished tools,
+subagents and `!` output share one neutral that barely lifts off the
+background, since their icons already say how they went. Running work sits a
+little higher because it's live, and colour is left for your prompts,
+failures, notices and questions. Without `COLORTERM=truecolor` an unthemed
+chat shares greys across most kinds, a themed one takes the nearest 256-colour
+entry, and `NO_COLOR` turns the shading off either way.
 
 The transcript keeps the conversation in front. Replies render as Markdown
 in a gutter at a readable measure, wrapped by words as they stream, while
@@ -69,6 +72,15 @@ edge of the frame names the project directory and its git branch. An unsent draf
 stays in place when the run ends. Local commands wait until the run finishes,
 except `/login` and `/settings`, which open over the composer right away.
 
+While the session is idle, that footer names the connection. Ghostty and
+kitty can draw real images, so there the provider's logo, in its own
+colours, stands in for its name and the model reads as a name rather than an ID: `claude-opus-5-6`
+becomes `Claude Opus 5.6`, and `accounts/fireworks/models/glm-5p3-flash`
+becomes `GLM-5.3 Flash`. An ID that doesn't have a plain shape — a snapshot
+date, a routing variant, an internal codename — stays exactly as the
+provider spelled it. Other terminals, tmux included, and custom endpoints
+keep the exact `provider/model`, which is also what `/model` always prints.
+
 Ctrl-V pastes an image from the clipboard, using `wl-paste` on Wayland or
 `xclip` on X11. It shows as a small picture icon in your text, and
 the model gets the picture along with it. The icon needs a Nerd Font, which
@@ -108,9 +120,10 @@ paste shortcut still pastes text.
   provider's logo shows beside the list and its sign-in when the panel is
   wide enough.
 - `/settings` opens a panel over the composer, even while mcode is
-  working. It contains provider logins, model selection from the
-  provider's live catalog, and the token stats switch. The conversation you're in keeps its current
-  model; changes apply the next time mcode starts.
+  working. It contains provider logins, model roles picked from live
+  catalogs, themes, and the token stats switch. The first role is
+  `default`, the model mcode starts on. The conversation you're in keeps
+  its current model; changes apply the next time mcode starts.
 - `/reload` restarts into the mcode binary now on disk, in the same terminal
   and with the conversation, its model, and your prompt history intact. When
   working on mcode itself, run `!zig build --release=small`, then `/reload`.
@@ -145,7 +158,7 @@ passed on the command line or piped in are still sent to the model as written.
     mcode models groq          # ask the endpoint what it offers
     mcode --provider chatgpt -m gpt-5.6-sol
 
-`mcode providers` lists all 37 providers, their sign-in methods and key
+`mcode providers` lists all 38 providers, their sign-in methods and key
 environment variables. `mcode login` accepts a provider number or ID and
 makes that provider the default, settings included.
 
@@ -161,9 +174,15 @@ makes that provider the default, settings included.
   models the server actually has. For a server that requires a bearer
   token, use `mcode login <provider> --api-key-env VAR` or `--api-key -`.
 
-`muse` reaches Meta's Muse models through its pay-as-you-go Model API, with
-a key from dev.meta.ai. Meta limits Muse Code subscriptions to its own
-client, so that sign-in can't be used here.
+`muse-code` uses a Muse Code subscription through the installed `muse`
+command, because Meta only honors the plan inside its own client. That
+client does the work with its own tools, prompt, permissions and session, so
+mcode's tools, `m.agent` and `--no-tools` don't apply, and a message sent
+mid-turn waits for the turn to end. `mcode login muse-code` uses the sign-in
+`muse` already has, or starts one.
+
+`muse` reaches the same models with mcode's own tools, through Meta's
+pay-as-you-go Model API and a key from dev.meta.ai.
 
 `stepfun` is StepFun's pay-as-you-go API and `stepfun-plan` its Step Plan
 subscription. They use the international site; an account from the China
@@ -243,14 +262,38 @@ sends the request again. `--max-tokens N` turns all of this off and sends
 
 ## Settings
 
-At the chat prompt, `/settings` has six rows: provider login, model,
-model roles, decision model, inference mode, and token stats.
-Enter on a provider signs in when needed — account sign-in, a hidden API
-key, or a local server — then fetches that provider's model catalog.
-Arrows choose from the catalog and typing filters it; you never have to
-know or enter a model ID. `L` signs in to a provider again, and Esc steps
-back without changing the model. Login and catalog requests don't block
-a running turn, whose output keeps landing above the panel.
+At the chat prompt, `/settings` has five rows: provider login, model
+roles, decision model, theme, and token stats. There's no Model row,
+because the model mcode starts on is already a role: `default`, first in
+Model roles, with its inference mode beside it. The Model roles row still
+shows default's model, and its picker lists every signed-in provider and
+any custom endpoint together, so switching providers is picking a model
+rather than going back through login. Enter on a provider signs in when
+needed — account sign-in, a hidden API key, or a local server — then
+fetches that provider's catalog as a shortcut to default. Arrows choose
+from a catalog and typing filters it; you never have to know or enter a
+model ID. `L` signs in to a provider again, and Esc steps back without
+changing the model. Login and catalog requests don't block a running
+turn, whose output keeps landing above the panel.
+
+The Theme row (or `/settings theme`) lists Terminal, Catppuccin Mocha,
+Dracula, Tokyo Night, Nord, Rosé Pine, Gruvbox Dark, One Dark, Solarized
+Dark, Catppuccin Latte, and Solarized Light. Arrows preview a scheme on the
+session itself, so the transcript above the panel changes as you cycle the
+list, alongside the panel and a sample transcript beside it. Nothing is saved
+while you look: Enter keeps the scheme, Esc brings the saved colours back right
+away, and closing the panel lets the transcript take the freed rows again.
+Older scrollback keeps the colours it was printed with, since that belongs to
+the terminal. Terminal is the default and leaves the colours to your terminal,
+as before.
+
+A theme is a palette rather than a coat of paint, so the composer, syntax,
+links, diffs, usage charts, and the shaded transcript blocks all move
+together, while replies keep your terminal's own foreground and background.
+That's why the two light schemes want a light terminal, and why provider
+logos and diagrams keep their own colours. `mcode settings set theme dracula`
+does the same from the shell, `terminal` hands the colours back, and headless
+text and JSON don't change by a byte.
 
 Token stats sit in the footer under the composer: `↑` input tokens, `↓`
 output tokens and tok/s for the latest response, as the provider reports
@@ -276,7 +319,7 @@ each one came from:
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
 `anthropic`, or `responses`, for a custom endpoint), `mode`, `trace` (`on`
-or `off`), and `stats` (`on` or `off`). A catalog provider and a custom endpoint are one choice, and
+or `off`), `stats` (`on` or `off`), and `theme`. A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and
@@ -294,8 +337,9 @@ follow the same selection as a normal run.
 
 ### Model roles
 
-A role names a model for one kind of delegated work, so a subagent can run
-on something cheaper or stronger than its parent. Four come with mcode, each
+`default` is what mcode starts on. Each other role names a model for one
+kind of delegated work, so a subagent can run on something cheaper or
+stronger than its parent. Four come with mcode, each
 with instructions and an automatically picked model: `task` for small edits,
 `designer` for user interfaces, `review` for finding bugs, and `scout` for
 finding things in the code. Saving a role under the same name replaces one,
@@ -304,32 +348,50 @@ finding things in the code. Saving a role under the same name replaces one,
     mcode settings role set fast MODEL --description "simple lookups"
     mcode settings role set review MODEL --provider claude --description "reviewing diffs" \
         --prompt "Report only real bugs, with file and line."
-    mcode settings role                  # list them
+    mcode settings role                  # list them, default first
     mcode settings role unset fast
 
-In a session, `/settings roles` (or the Model roles row) does the same. Add a
-role by giving it a name and saying what it's for, then change its model,
-instructions or mode, or remove it. Its model picker lists every signed-in
-provider's catalog together: `←→` switches provider, typing filters by words
-in any order, and the names of roles already using a model show beside it.
-Choosing `auto` on a provider's tab keeps the pick to that provider. Changes
-apply to the next subagent; the model hears about new roles in the next
-conversation, or right away if this one hasn't started.
+Default isn't stored beside those roles, and `role set default` says so.
+The `provider` or `base-url`, `model` and `mode` keys above are default,
+because startup has to move them as one choice; a second copy could send
+a model to an endpoint it doesn't belong to. Naming it in
+`m.agent --role default` works and changes nothing, since a subagent
+without a role already keeps its parent's exact selection.
+
+In a session, `/settings roles` (or the Model roles row) does the same.
+Default opens first and edits only its model and mode, since delegation
+text and removal don't apply to it. Add another role by giving it a name
+and saying what it's for, then change its model, instructions or mode, or
+remove it. Every role gets the same model picker, which lists every
+signed-in provider's catalog together: `←→` switches provider, typing
+filters by words in any order, and the names of roles already using a
+model show beside it. Default has no `auto`, though. Auto picks delegated
+work and falls back to the parent when nothing suits, so it can't be the
+model mcode itself starts on. Choosing `auto` for another role on a
+provider's tab keeps the pick to that provider. A default change applies
+to the next start, while other changes apply to the next subagent; the
+model hears about new roles in the next conversation, or right away if
+this one hasn't started.
 
 Leave the model out and mcode picks one from what the role says it is:
 
     mcode settings role set task --prompt "Small, well-specified edits. Be quick."
 
-The first launch gives a fast model the role's description and prompt along
-with every model your signed-in providers list, and it ranks up to six. The
-ranking is kept for a day, or until the role or your providers change. Every
-launch then takes the best one whose plan is under 80% used. Only Claude and
-ChatGPT subscriptions report that; other providers always count as having
-room. The first two small models your current provider lists are asked alongside
-the current model, and the first usable answer wins; a role named `router`
-with a model replaces those two. If nothing can be picked, the subagent runs
-on its parent's model, its row says so, and mcode waits five minutes before
-asking again.
+mcode first judges whether the work is light or needs careful reasoning. A
+local Laya decides that from the role's description (or its prompt) when
+`laya-serve` is up, and a word list does when it isn't or Laya is unsure. Then it ranks every
+model your signed-in providers list by name: size words such as Haiku, Flash
+or Opus, parameter counts and version numbers. Light work gets a small model
+and the rest a large one, on your current provider when it has one that fits.
+No language model is asked, so picking costs no tokens. A name mcode doesn't
+know counts as medium-sized.
+
+A ranking is kept for a day when Laya judged it and an hour when the word
+list did, or until the role or your providers change. Every launch then takes
+the best one whose plan is under 80% used. Only Claude and ChatGPT
+subscriptions report that; other providers always count as having room. A
+finished subagent's row says `auto by laya` or `auto`. If no listed model
+suits, it runs on its parent's model and says so.
 `--provider` limits the choice to that provider.
 
 `--prompt` adds your own instructions, up to 16 KB, to the system prompt of
@@ -350,17 +412,30 @@ To try a model once without saving a role, ask for it: the model runs
 compare providers on the same task. `--model` alone stays on the current
 provider, or the role's when combined with `--role`, which keeps the role's
 instructions.
-New roles reach the prompt the next time mcode starts. With every
+New roles reach the prompt the next time mcode starts. With every other
 role turned off, the prompt doesn't mention them.
+
+### Watching it happen
+
+    mcode watch            # opens a page in your browser; --no-open prints the address
+
+The page shows each subagent as it runs: how its role was judged, the ranked
+models and which was picked, then its commands and result. It also lists every
+`m.decide` answer with its probabilities. Leave it running and use mcode in
+another terminal; it sees every session that shares its state directory,
+from the moment it starts. It listens on this machine only, at an address with a
+random token, and keeps everything in memory.
 
 ### Decision models
 
 Decision ("System One") models such as Laya and Jev answer a typed question
-with a pick and its probability instead of prose. Point mcode at one and
-scripts get `m.decide`, so the model can sort or branch without spending a
-turn on it:
+with a pick and its probability instead of prose. By default (`auto`) mcode
+uses a local Laya whenever `laya-serve` answers on localhost:8000, to judge
+model roles and to give scripts `m.decide`, so the model can sort or branch
+without spending a turn on it. Without one, roles fall back to the word list
+and `m.decide` isn't offered. You can also name one, or use `off`:
 
-    mcode settings set decider laya                          # laya-serve on localhost:8000
+    mcode settings set decider laya                          # Laya, even if it isn't up yet
     mcode settings set decider typesafe                      # TYPESAFE_API_KEY
     mcode settings set decider openrouter/typesafe/jev-1.16  # your OpenRouter sign-in
     mcode settings set decider http://host:9000/v1#MODEL     # any /v1/systemone server
@@ -372,8 +447,8 @@ It fails when the answer isn't one of the options or is less sure than
 `--min`. `LAYA_API_BASE` and `LAYA_API_KEY` move or unlock the Laya server,
 and `MCODE_DECIDER_API_KEY` is the key for a URL. The text you ask about goes
 to that service. Laya reads about 512 tokens and mcode says when it cut the
-rest. Picking models for roles stays with a language model: Laya judges text
-well but doesn't know one model name from another.
+rest. For roles it only judges the kind of work: Laya judges text well but
+doesn't know one model name from another.
 
 Settings live in `settings.json` beside the credential file, at 0600.
 Keys never go in that file or in argv: the panel sends a hidden key
@@ -490,6 +565,32 @@ keyboard.
 
     target=$(m.ask 'Which release should I prepare?' stable preview)
     printf 'Selected: %s\n' "$target"
+
+`m.inbox` lets the mcode agents you're running, in any directory, leave each
+other messages. An agent is named after its first prompt, such as
+`fix-auth-refresh`, and the model can pick a better name of two or three words
+and a line about what it's doing. You can use it from a shell too:
+
+    mcode inbox                                  # who's running, and on what
+    mcode inbox send fix-auth-refresh "rebase before you build"
+
+A busy agent reads its messages with its next request after a tool call, so
+they cost no extra turn. An idle session starts a turn for them and keeps your
+draft. After 10 such turns in a row, new messages wait, and then they ride
+your next prompt's first request rather than starting a turn of their own, so
+two agents can't keep each other going. The model is told that a message
+isn't from you and can't approve anything, but nothing enforces that. The
+transcript shows one row a message, `✉ from lexer-split: Token.kind is now
+Token.tag …`, so agents are asked to lead with the point; the model still
+gets the whole text.
+
+Each agent listens on a private Unix socket in `$XDG_RUNTIME_DIR/mcode/agents`,
+or in mcode's state directory without one; there's no background service. Unread messages are
+lost when an agent exits or reloads. Muse Code runs its own tools, so its
+agents get the same inbox as a shell command, `"$MCODE_EXE" inbox …`, with
+their identity in the environment. They can't be handed anything mid-turn,
+which means their mail arrives once the turn ends, in a session or headless.
+Agents using `--no-tools`, `--serve` or `--system-file` don't have an inbox.
 
 `m.web_search` searches the web using the first available configured
 provider (`PERPLEXITY_API_KEY`, `ANTHROPIC_SEARCH_API_KEY` or stored
@@ -655,6 +756,9 @@ exe.root_module.addImport("tui", mcode.module("tui"));
 events; it restores the terminal on the way out, including alternate screen,
 mouse reporting and bracketed paste. `Canvas` composes clipped cells with
 styles and wide characters, and presentation resends only rows that changed.
+`setPalette` installs a colour scheme the canvas resolves named and indexed
+colours through at write time, so rows composed before a scheme changed come
+back in the new one; the default colour and exact RGB stay where they were.
 Layout splits fixed, percentage and flexible areas, while the widgets cover
 wrapped text, panels, scrolling lists, tables, tabs, progress, scrollbars,
 status bars and checkboxes. `Markdown` handles complete documents and
@@ -724,6 +828,28 @@ install one. `--no-tools`, `--serve` and `--system-file` leave them out.
 Session resume, compaction (a full context window comes back as a
 provider error), Google and Bedrock sign-ins, MCP, permission
 prompts, and anything but Linux.
+
+## Language servers
+
+    mcode lsp                       # which servers are installed
+    mcode lsp install               # add the missing ones
+    mcode lsp install zig go        # or only these
+
+In a session, the lines an `m.edit` or `m.write` adds take their colours from a
+language server, which can tell a parameter from a local or a type from a value.
+mcode uses `zls`, `rust-analyzer`, `gopls`, `typescript-language-server`,
+`basedpyright` and `clangd`, from your `PATH` first and then from its own state
+directory. A server starts when a script first touches a file it understands and
+stops with the session. Only interactive sessions use them: `-p`, `--json`,
+`--serve` and subagents never start one. Starting may hold a card up for 0.4s and an answer for
+0.25s; after a miss, cards stop waiting for 3s. Without an answer, and for
+removed lines, the built-in highlighter's colours stand. `MCODE_LSP=0` turns the
+servers off.
+
+Nothing is installed until you run `mcode lsp install`. It uses the toolchain
+each server belongs to: `zig`, `rustup`, `go`, `npm` and `uv`, skipping any you
+don't have. `rust-analyzer` goes into your Rust toolchain, the rest into mcode's
+state directory. The `zls` build is the one made for your Zig version.
 
 ## Browser and terminal
 

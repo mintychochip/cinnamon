@@ -1,6 +1,8 @@
 //! `/settings` as a panel over the live composer. It signs in to a
-//! provider, chooses a model from that provider's live catalog, and edits
-//! model roles, whose picker lists every signed-in provider together.
+//! provider and edits model roles, whose picker lists every signed-in
+//! provider together. The first role is always `default`, the saved
+//! selection mcode starts on, so the main model needs no row of its own.
+//! It also previews the predefined themes on a sample transcript.
 //! `/login` opens the same panel at the sign-in step.
 //! Login and catalog requests run as child commands, so a
 //! browser callback or slow endpoint never blocks the agent behind it.
@@ -14,6 +16,7 @@ const modes = @import("../provider/modes.zig");
 const config_file = @import("../config/config.zig");
 const login_mod = @import("login.zig");
 const logos = @import("logos.zig");
+const theme = @import("theme.zig");
 const settings_mod = @import("../config/settings.zig");
 const Settings = settings_mod.Settings;
 const Job = @import("../config/settings_job.zig").Job;
@@ -24,13 +27,16 @@ const dim: tui.Style = .{ .dim = true };
 const bad: tui.Style = .{ .fg = .red };
 const good: tui.Style = .{ .fg = .green };
 
-const Mode = enum { browse, providers, key, login, models, roles, role, field };
+const Mode = enum { browse, providers, key, login, models, roles, role, field, themes };
 
 /// Narrower panels keep their columns for text instead of a logo.
 const logo_min_cols = 50;
 
-const browse_rows = [_][]const u8{ "Provider login", "Model", "Model roles", "Decision model", "Mode", "Token stats" };
+const browse_rows = [_][]const u8{ "Provider login", "Model roles", "Decision model", "Theme", "Token stats" };
 const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Mode", "Remove" };
+/// Default isn't delegated work, so it has no description or instructions
+/// to edit, and mcode always starts on something.
+const default_role_rows = [_][]const u8{ "Model", "Mode" };
 
 pub const Overlay = struct {
     gpa: Allocator,
@@ -86,6 +92,15 @@ pub const Overlay = struct {
     /// "All", then each provider in the list. Empty outside a role's list.
     tabs: std.ArrayList([]const u8) = .empty,
     tab: usize = 0,
+    /// The theme under the cursor, where zero is the terminal's own
+    /// colours, and the one saved when the picker opened. Moving
+    /// previews for real, so Esc has to know where to go back to.
+    theme_index: usize = 0,
+    theme_home: usize = 0,
+    /// A theme was kept or previewed while work may have landed behind
+    /// the panel; the session clears this once it has repainted the
+    /// visible transcript in the saved one.
+    theme_changed: bool = false,
 
     const Field = enum {
         name,
@@ -158,6 +173,13 @@ pub const Overlay = struct {
         o.status_bad = false;
         try o.reload();
         if (o.broken) return;
+        // The file may have moved since startup, from another terminal
+        // or a preview somebody walked away from. Saved wins here.
+        const saved_theme = if (o.saved.theme) |id| theme.find(id) else null;
+        if (theme.current() != saved_theme) {
+            theme.use(saved_theme);
+            o.theme_changed = true;
+        }
         var words = std.mem.tokenizeAny(u8, std.mem.trim(u8, text, " \t\n"), " \t");
         _ = words.next();
         const arg = words.next();
@@ -165,6 +187,7 @@ pub const Overlay = struct {
         if (panelCommand(text) == .login) return o.openLogin(arg, extra);
         if (arg) |word| {
             if (eql(word, "roles") and !extra) return o.beginRoles();
+            if ((eql(word, "theme") or eql(word, "themes")) and !extra) return o.beginThemes();
             const bare = (eql(word, "list") or eql(word, "help") or eql(word, "--help")) and !extra;
             if (!bare) try o.setStatus(true, "Choose a login or model here · other defaults stay in mcode settings");
         }
@@ -267,24 +290,6 @@ pub const Overlay = struct {
             c.model orelse def.default_model
         else
             def.default_model;
-    }
-
-    fn beginCurrentModels(o: *Overlay) !void {
-        if (o.saved.base_url) |base| {
-            o.target_provider = null;
-            o.target_base = base;
-            o.wanted_model = o.saved.model;
-        } else if (o.currentProvider()) |def| {
-            if (eql(o.providerStatus(def), "-")) {
-                o.beginProviders();
-                return o.setStatus(true, "Sign in to a provider first");
-            }
-            o.setProviderTarget(def);
-        } else {
-            o.beginProviders();
-            return o.setStatus(true, "Sign in to a provider first");
-        }
-        try o.fetchModels(.browse);
     }
 
     fn fetchModels(o: *Overlay, return_mode: Mode) !void {
@@ -423,7 +428,9 @@ pub const Overlay = struct {
         o.tabs.clearRetainingCapacity();
         o.tab = 0;
         if (o.picking_role) {
-            try o.models.append(o.gpa, "auto");
+            // Auto falls back to the parent when nothing suits, which
+            // makes no sense for the model mcode itself starts on.
+            if (!o.onDefault()) try o.models.append(o.gpa, "auto");
             try o.tabs.append(o.gpa, "All");
         }
         var lines = std.mem.splitScalar(u8, o.model_text.items, '\n');
@@ -502,6 +509,7 @@ pub const Overlay = struct {
                     .roles => try o.pickingRole(pressed),
                     .role => try o.editingRole(pressed),
                     .field => try o.editingField(pressed),
+                    .themes => try o.pickingTheme(pressed),
                 }
             },
             else => {},
@@ -526,6 +534,10 @@ pub const Overlay = struct {
                 if (o.signing_in) o.open = false else o.mode = o.models_return;
             },
             .roles => o.mode = .browse,
+            .themes => {
+                theme.use(themeAt(o.theme_home));
+                o.mode = .browse;
+            },
             .role => o.mode = .roles,
             .field => {
                 o.clearInput();
@@ -554,13 +566,12 @@ pub const Overlay = struct {
     fn activate(o: *Overlay) !void {
         switch (o.selected) {
             0 => o.beginProviders(),
-            1 => try o.beginCurrentModels(),
-            2 => o.beginRoles(),
-            3 => {
+            1 => o.beginRoles(),
+            2 => {
                 o.adding = false;
                 try o.beginField(.decider);
             },
-            4 => try o.nextMode(),
+            3 => o.beginThemes(),
             else => try o.toggleStats(),
         }
     }
@@ -574,6 +585,7 @@ pub const Overlay = struct {
         const next = try o.modeAfter(id, anthropic, o.currentModel() orelse "", o.saved.mode orelse .none) orelse
             return o.setStatus(false, "This provider has no inference modes");
         _ = o.saved.setText(.mode, @tagName(next)) catch return o.setStatus(true, o.saved.message);
+        o.draft = o.defaultRole();
         o.status.clearRetainingCapacity();
         o.status_bad = false;
         try o.status.print(o.gpa, "Mode {t} from the next start · /mode {t} for this session", .{ next, next });
@@ -592,18 +604,73 @@ pub const Overlay = struct {
         }
     }
 
+    // -- Themes ---------------------------------------------------------
+
+    fn beginThemes(o: *Overlay) void {
+        o.mode = .themes;
+        o.signing_in = false;
+        o.status.clearRetainingCapacity();
+        o.theme_index = themeIndex(o.saved.theme);
+        o.theme_home = o.theme_index;
+        theme.use(themeAt(o.theme_index));
+    }
+
+    /// Arrows put the scheme in force rather than describing it. The
+    /// panel, the preview and any work landing behind them all show the
+    /// real thing, and Esc puts the saved one back.
+    fn pickingTheme(o: *Overlay, pressed: tui.Key) !void {
+        const count = theme.themes.len + 1;
+        if (move(&o.theme_index, count, pressed)) return o.previewTheme();
+        switch (pressed.code) {
+            .enter => try o.keepTheme(),
+            .character => if (!pressed.ctrl and !pressed.alt) switch (pressed.char) {
+                'j' => {
+                    o.theme_index = (o.theme_index + 1) % count;
+                    o.previewTheme();
+                },
+                'k' => {
+                    o.theme_index = (o.theme_index + count - 1) % count;
+                    o.previewTheme();
+                },
+                ' ' => try o.keepTheme(),
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn previewTheme(o: *Overlay) void {
+        theme.use(themeAt(o.theme_index));
+        // Work landing behind the panel takes these colours, so even a
+        // preview somebody escapes from earns one repaint on the way out.
+        if (o.theme_index != o.theme_home) o.theme_changed = true;
+    }
+
+    fn keepTheme(o: *Overlay) !void {
+        const chosen = themeAt(o.theme_index);
+        _ = o.saved.setText(.theme, if (chosen) |t| t.id else theme.terminal_id) catch
+            return o.setStatus(true, o.saved.message);
+        // Keeping what's already saved doesn't earn a repaint.
+        if (o.theme_index != o.theme_home) o.theme_changed = true;
+        o.theme_home = o.theme_index;
+        o.mode = .browse;
+        o.status.clearRetainingCapacity();
+        o.status_bad = false;
+        try o.status.print(o.gpa, "Theme {s}", .{theme.nameOf(o.saved.theme)});
+    }
+
     // -- Roles ----------------------------------------------------------
 
     fn beginRoles(o: *Overlay) void {
         o.mode = .roles;
         o.signing_in = false;
         o.status.clearRetainingCapacity();
-        o.role_index = @min(o.role_index, o.saved.roles.items.len);
+        o.role_index = @min(o.role_index, o.saved.roles.items.len + 1);
     }
 
-    /// The last row adds a role.
+    /// Default comes first, then the saved roles. The last row adds one.
     fn pickingRole(o: *Overlay, pressed: tui.Key) !void {
-        const count = o.saved.roles.items.len + 1;
+        const count = o.saved.roles.items.len + 2;
         if (move(&o.role_index, count, pressed)) return;
         if (pressed.code == .character and !pressed.ctrl and !pressed.alt) switch (pressed.char) {
             'j' => o.role_index = (o.role_index + 1) % count,
@@ -621,18 +688,19 @@ pub const Overlay = struct {
         }
         o.adding = false;
         o.removing = false;
-        o.draft = o.saved.roles.items[o.role_index];
+        o.draft = if (o.role_index == 0) o.defaultRole() else o.saved.roles.items[o.role_index - 1];
         o.role_row = 0;
         o.mode = .role;
     }
 
     fn editingRole(o: *Overlay, pressed: tui.Key) !void {
-        if (move(&o.role_row, role_rows.len, pressed)) {
+        if (move(&o.role_row, o.roleRows().len, pressed)) {
             if (o.removing) o.status.clearRetainingCapacity();
             o.removing = false;
             return;
         }
         if (pressed.code != .enter and !(pressed.code == .character and pressed.char == ' ' and !pressed.ctrl)) return;
+        if (o.onDefault()) return if (o.role_row == 0) o.beginRoleModels() else o.nextMode();
         switch (o.role_row) {
             0 => try o.beginRoleModels(),
             1 => try o.beginField(.description),
@@ -675,11 +743,46 @@ pub const Overlay = struct {
             return false;
         };
         for (o.saved.roles.items, 0..) |saved, i| if (eql(saved.name, role.name)) {
-            o.role_index = i;
+            o.role_index = i + 1;
             o.draft = saved;
         };
         o.roles_changed = true;
         return true;
+    }
+
+    /// Default as a role, built from the saved selection rather than
+    /// stored beside the other roles. Provider, endpoint, model and mode
+    /// move as one choice at startup, and keeping that in one place is
+    /// what stops a model landing on an endpoint it doesn't belong to.
+    fn defaultRole(o: *Overlay) settings_mod.Role {
+        return .{
+            .name = settings_mod.default_role,
+            .model = o.currentModel() orelse "",
+            .provider = if (o.saved.base_url == null) if (o.currentProvider()) |def| def.id else null else null,
+            .mode = o.saved.mode,
+            .description = "what mcode starts on",
+        };
+    }
+
+    fn onDefault(o: *Overlay) bool {
+        return eql(o.draft.name, settings_mod.default_role);
+    }
+
+    fn roleRows(o: *Overlay) []const []const u8 {
+        return if (o.onDefault()) &default_role_rows else &role_rows;
+    }
+
+    /// Default in the catalog's own `provider/model` spelling. Null when
+    /// no catalog could list it, as with a model saved before any login.
+    fn defaultEntry(o: *Overlay, buf: []u8) ?[]const u8 {
+        const model = o.currentModel() orelse return null;
+        const id = if (o.saved.base_url != null)
+            "custom"
+        else if (o.currentProvider()) |def|
+            def.id
+        else
+            return null;
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ id, model }) catch null;
     }
 
     /// What the catalog calls the endpoint a role without a provider uses.
@@ -688,6 +791,11 @@ pub const Overlay = struct {
     }
 
     fn roleModel(o: *Overlay, buf: []u8, role: settings_mod.Role) []const u8 {
+        if (eql(role.name, settings_mod.default_role)) {
+            if (role.model.len == 0) return "Choose a model";
+            const id = role.provider orelse if (o.saved.base_url != null) "custom" else return role.model;
+            return std.fmt.bufPrint(buf, "{s}/{s}", .{ id, role.model }) catch role.model;
+        }
         const text = if (role.auto())
             (if (role.provider) |id| std.fmt.bufPrint(buf, "auto from {s}", .{id}) else "auto")
         else
@@ -697,11 +805,40 @@ pub const Overlay = struct {
 
     fn beginRoleModels(o: *Overlay) !void {
         o.picking_role = true;
-        o.wanted_model = if (o.draft.auto()) "auto" else try std.fmt.allocPrint(o.saved.arena, "{s}/{s}", .{ o.draft.provider orelse o.homeId(), o.draft.model });
+        // A custom model is only saved back onto the endpoint whose
+        // catalog listed it.
+        o.target_base = o.saved.base_url;
+        var buf: [320]u8 = undefined;
+        o.wanted_model = if (o.onDefault())
+            if (o.defaultEntry(&buf)) |entry| try o.saved.arena.dupe(u8, entry) else null
+        else if (o.draft.auto())
+            "auto"
+        else
+            try std.fmt.allocPrint(o.saved.arena, "{s}/{s}", .{ o.draft.provider orelse o.homeId(), o.draft.model });
         try o.fetch(.role, &.{"--mcode-catalog"});
     }
 
+    /// Default saves through the startup selection, so choosing from
+    /// another provider replaces the endpoint and mode with it.
+    fn chooseDefaultModel(o: *Overlay, choice: []const u8) !void {
+        const id = providerOf(choice);
+        if (id.len == choice.len) return o.setStatus(true, "That catalog entry doesn't name a provider");
+        const model = choice[id.len + 1 ..];
+        o.saved.selectModel(if (eql(id, "custom")) null else id, o.target_base, model) catch
+            return o.setStatus(true, o.saved.message);
+        o.changed = true;
+        o.role_index = 0;
+        o.draft = o.defaultRole();
+        o.mode = .role;
+        if (o.signed_out) o.open = false;
+        o.status_bad = false;
+        o.status.clearRetainingCapacity();
+        try o.status.print(o.gpa, "Saved {s} · applies next launch", .{choice});
+        if (o.saved.override(.model)) |name| try o.status.print(o.gpa, " · {s} still wins", .{name});
+    }
+
     fn chooseRoleModel(o: *Overlay, choice: []const u8) !void {
+        if (o.onDefault()) return o.chooseDefaultModel(choice);
         const arena = o.saved.arena;
         var role = o.draft;
         const auto = eql(choice, "auto");
@@ -789,6 +926,8 @@ pub const Overlay = struct {
         switch (o.field) {
             .name => {
                 o.saved.checkRoleName(text) catch return o.setStatus(true, "Use 1 to 32 letters, digits, - or _");
+                if (eql(text, settings_mod.default_role))
+                    return o.setStatus(true, "default is already there · it's the model mcode starts on");
                 for (o.saved.roles.items) |known| if (eql(known.name, text))
                     return o.setStatus(true, "There's already a role with that name");
                 o.draft = .{ .name = text, .model = "auto" };
@@ -802,7 +941,7 @@ pub const Overlay = struct {
                 } else _ = o.saved.unset(.decider) catch return o.setStatus(true, o.saved.message);
                 o.clearInput();
                 o.mode = .browse;
-                return o.setStatus(false, if (text.len > 0) "Saved · m.decide uses it from the next start" else "m.decide is off from the next start");
+                return o.setStatus(false, if (text.len > 0) "Saved · applies from the next start" else "Back to auto from the next start");
             },
         }
         if (o.adding and text.len == 0) return o.setStatus(true, "Say what it's for, so the right work and model go to it");
@@ -977,7 +1116,7 @@ pub const Overlay = struct {
 
     fn draw(o: *Overlay, canvas: *tui.Canvas, size: tui.Size) !tui.Position {
         const wanted_height: usize = switch (o.mode) {
-            .browse => 13,
+            .browse => 12,
             .key => if (size.cols >= logo_min_cols + 6) 18 else 11,
             else => 18,
         };
@@ -1003,15 +1142,16 @@ pub const Overlay = struct {
                 .browse => "Provider logins and model selection · this session keeps running",
                 .providers => if (o.signing_in) "Choose a provider to sign in to" else "Choose a provider · Enter signs in when needed",
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
-                .roles => "Subagents in a role run on its model with its instructions",
-                .role => std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
-                .field => if (o.field == .decider) "Decision model for m.decide" else if (o.field == .name) "Add a role" else std.fmt.bufPrint(&buf, "{s} {s}", .{ if (o.adding) "Add role" else "Role", o.draft.name }) catch "Role",
+                .roles => "Default is what mcode starts on · the rest are for subagents",
+                .themes => if (themeAt(o.theme_index)) |t| t.about else theme.terminal_about,
+                .role => if (o.onDefault()) "Role default · what mcode starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
+                .field => if (o.field == .decider) "Decision model · judges roles and answers m.decide" else if (o.field == .name) "Add a role" else std.fmt.bufPrint(&buf, "{s} {s}", .{ if (o.adding) "Add role" else "Role", o.draft.name }) catch "Role",
                 .models => if (o.picking_role)
                     std.fmt.bufPrint(&buf, "Model for {s} · from every provider you're signed in to", .{o.draft.name}) catch "Models"
                 else if (o.target_provider) |def|
-                    std.fmt.bufPrint(&buf, "Models from {s} · fetched from its catalog", .{def.name}) catch "Models"
+                    std.fmt.bufPrint(&buf, "Model for default · fetched from the {s} catalog", .{def.name}) catch "Models"
                 else
-                    "Models from the custom endpoint · fetched from its catalog",
+                    "Model for default · fetched from the custom endpoint",
             };
             _ = try tui.drawPreview(content.sub(0, y, content.cols, 1), text, dim);
             y += subtitle + gap;
@@ -1029,6 +1169,7 @@ pub const Overlay = struct {
             .roles => cursor = try o.drawRoles(body, x, y),
             .role => cursor = try o.drawRole(body, x, y),
             .field => cursor = try o.drawField(body, x, y),
+            .themes => cursor = try o.drawThemes(body, x, y),
         }
         y += body_rows + gap;
         if (status_rows > 0) {
@@ -1044,6 +1185,7 @@ pub const Overlay = struct {
             .key => "Enter sign in · Esc back",
             .login => if (o.awaiting_code) "Enter continue · Esc cancel" else "Waiting for sign-in · Esc cancels it",
             .roles => "↑↓ move · Enter open · A add · Esc back",
+            .themes => "↑↓ preview · Enter keep · Esc back without keeping it",
             .role => "↑↓ move · Enter change · Esc back",
             .field => if (o.field == .prompt) "Enter save · Ctrl-J new line · Ctrl-U clear · Esc cancel" else if (o.adding) "Enter continue · Esc cancel" else "Enter save · Esc cancel",
             .models => if (o.job != null) "Fetching the catalog · Esc cancels it" else if (o.tabs.items.len > 2) "↑↓ move · ←→ provider · type to filter · Enter choose · Esc back" else "↑↓ move · type to filter · Enter choose · Esc back",
@@ -1079,27 +1221,55 @@ pub const Overlay = struct {
                 } else {
                     _ = try tui.drawPreview(body.sub(18, row, value_room, 1), "Not signed in", dim);
                 }
-            } else if (i == 2) {
-                var buf: [32]u8 = undefined;
-                const count = o.saved.roles.items.len;
-                const text = if (count == 0) "None" else std.fmt.bufPrint(&buf, "{d} role{s}", .{ count, if (count == 1) "" else "s" }) catch "";
-                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), text, if (count == 0) dim else .{});
-                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "models for subagents", dim);
-            } else if (i == 3) {
-                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), o.saved.decider orelse "None", if (o.saved.decider == null) dim else .{});
-                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "quick yes/no and sorting", dim);
-            } else if (i == 4) {
-                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.mode orelse .none), .{});
-                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "cost and speed · Enter for next", dim);
-            } else if (i == 5) {
-                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.statsEnabled()) "On" else "Off", .{});
-                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "↑ in ↓ out · tok/s", dim);
-            } else {
+            } else if (i == 1) {
+                // The value is default's model. Removing its old row
+                // shouldn't hide what mcode starts on.
                 const model = o.currentModel();
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), model orelse "Choose a model", if (model == null) dim else .{});
-                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "from the catalog", dim);
+                if (body.cols > detail_x + 8) {
+                    var buf: [32]u8 = undefined;
+                    const count = o.saved.roles.items.len + 1;
+                    const text = std.fmt.bufPrint(&buf, "default · {d} role{s}", .{ count, if (count == 1) "" else "s" }) catch "";
+                    _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), text, dim);
+                }
+            } else if (i == 2) {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), o.saved.decider orelse "auto", .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "quick yes/no and sorting", dim);
+            } else if (i == 3) {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), theme.nameOf(o.saved.theme), .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "colours for the chat", dim);
+            } else {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.statsEnabled()) "On" else "Off", .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "↑ in ↓ out · tok/s", dim);
             }
         }
+        return cursor;
+    }
+
+    fn drawThemes(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        const total = theme.themes.len + 1;
+        const first = firstRow(o.theme_index, total, body.rows);
+        // A sample transcript needs real room. Narrower panels keep the
+        // list and put each scheme's own colours beside its name, since
+        // the panel itself is already previewing the one under the cursor.
+        const preview = body.cols >= 60;
+        const list = body.sub(0, 0, if (preview) 23 else body.cols, body.rows);
+        var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
+        for (first..@min(total, first + body.rows), 0..) |i, row| {
+            const selected = i == o.theme_index;
+            if (selected) {
+                _ = try list.text(0, row, "›", accent);
+                cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
+            }
+            const candidate = themeAt(i);
+            _ = try tui.drawPreview(list.sub(2, row, list.cols -| 2, 1), if (candidate) |c| c.name else "Terminal", if (selected) accent else .{});
+            if (i == o.theme_home and list.cols > 20) _ = try list.text(20, row, "✓", good);
+            if (!preview) if (candidate) |c| if (body.cols > 30) {
+                for ([_]u24{ c.cyan, c.lavender, c.pink, c.green, c.yellow, c.red }, 0..) |color, n|
+                    _ = try body.text(24 + n * 2, row, "●", .{ .fg = theme.ink(color) });
+            };
+        }
+        if (preview) try drawThemePreview(body.sub(25, 0, body.cols - 25, body.rows), themeAt(o.theme_index));
         return cursor;
     }
 
@@ -1200,6 +1370,10 @@ pub const Overlay = struct {
             // The tab already says which provider it is.
             const shown = if (o.tab == 0) model else model[providerOf(model).len + 1 ..];
             var x = 5 + try tui.drawPreview(list.sub(3, row, list.cols - 3, 1), shown, style);
+            var default_buf: [320]u8 = undefined;
+            if (o.defaultEntry(&default_buf)) |entry| if (eql(entry, model) and x + tui.textWidth(settings_mod.default_role) <= list.cols) {
+                x += 1 + try list.text(x, row, settings_mod.default_role, .{ .fg = .magenta });
+            };
             for (o.saved.roles.items) |role| {
                 var buf: [320]u8 = undefined;
                 if (role.auto() or !eql(o.roleModel(&buf, role), model)) continue;
@@ -1212,7 +1386,7 @@ pub const Overlay = struct {
 
     fn drawRoles(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
         const roles = o.saved.roles.items;
-        const total = roles.len + 1;
+        const total = roles.len + 2;
         const first = firstRow(o.role_index, total, body.rows);
         var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
         for (first..@min(total, first + body.rows), 0..) |i, row| {
@@ -1222,11 +1396,11 @@ pub const Overlay = struct {
                 _ = try body.text(0, row, "›", accent);
                 cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
             }
-            if (i == roles.len) {
+            if (i == roles.len + 1) {
                 _ = try body.text(2, row, "+ Add a role", if (selected) accent else dim);
                 break;
             }
-            const role = roles[i];
+            const role = if (i == 0) o.defaultRole() else roles[i - 1];
             if (body.cols <= 24) {
                 _ = try tui.drawPreview(body.sub(2, row, body.cols -| 2, 1), role.name, style);
                 continue;
@@ -1242,19 +1416,23 @@ pub const Overlay = struct {
 
     fn drawRole(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
         var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
-        const step: usize = if (body.rows >= role_rows.len * 2 - 1) 2 else 1;
-        const first = firstRow(o.role_row, role_rows.len, body.rows);
-        for (first..@min(role_rows.len, first + body.rows)) |i| {
+        const rows = o.roleRows();
+        const step: usize = if (body.rows >= rows.len * 2 - 1) 2 else 1;
+        const first = firstRow(o.role_row, rows.len, body.rows);
+        for (first..@min(rows.len, first + body.rows)) |i| {
             const row = (i - first) * step;
             const selected = i == o.role_row;
             if (selected) {
                 _ = try body.text(0, row, "›", accent);
                 cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
             }
-            _ = try body.text(2, row, role_rows[i], if (selected) accent else .{});
+            _ = try body.text(2, row, rows[i], if (selected) accent else .{});
             if (body.cols <= 18) continue;
             var buf: [320]u8 = undefined;
-            const value: ?[]const u8 = switch (i) {
+            const value: ?[]const u8 = if (o.onDefault()) switch (i) {
+                0 => o.roleModel(&buf, o.draft),
+                else => @tagName(o.draft.mode orelse .none),
+            } else switch (i) {
                 0 => o.roleModel(&buf, o.draft),
                 1 => o.draft.description,
                 2 => o.draft.prompt,
@@ -1271,7 +1449,7 @@ pub const Overlay = struct {
             .name => "A short name, such as review or task.",
             .description => "What is it for? The model reads this to decide which work goes to the role, and auto picks a model from it.",
             .prompt => "Instructions added to the system prompt of every subagent in this role.",
-            .decider => "laya for a local laya-serve, typesafe, openrouter/MODEL, or a System One URL with an optional #MODEL. Empty turns it off.",
+            .decider => "auto uses a local laya-serve when it's up. Or name one: laya, typesafe, openrouter/MODEL, or a System One URL with an optional #MODEL. off turns it off.",
         }, .{ .style = dim });
         const top = @min(body.rows -| 1, used + 1);
         const area = body.sub(2, top, body.cols -| 2, body.rows - top);
@@ -1308,6 +1486,75 @@ pub const Overlay = struct {
         return .{ .row = 1 + body_y + row, .col = panel_x + 3 + 2 + shown };
     }
 };
+
+/// Zero is the terminal's own colours; the schemes follow it.
+fn themeAt(index: usize) ?*const theme.Theme {
+    return if (index == 0) null else &theme.themes[index - 1];
+}
+
+fn themeIndex(id: ?[]const u8) usize {
+    const saved = id orelse return 0;
+    for (theme.themes, 1..) |t, i| if (eql(t.id, saved)) return i;
+    return 0;
+}
+
+/// A miniature transcript in the scheme under the cursor, painted on
+/// that scheme's own background. The candidate is already in force, so
+/// these are the ordinary styles the transcript draws with rather than
+/// a likeness of them; only the page behind them is borrowed, since a
+/// light scheme previewed on a dark terminal would otherwise be judged
+/// on a background it never asked for.
+fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
+    if (view.cols < 20 or view.rows == 0) return;
+    const frame: tui.Style = .{ .fg = .{ .indexed = 141 } };
+    const line = struct {
+        fn draw(v: tui.View, row: usize, spans: []const tui.Span) !void {
+            _ = try tui.drawSpans(v.sub(0, row, v.cols, 1), spans, .{ .wrap = .none });
+        }
+    }.draw;
+    try line(view, 0, &.{.{ .text = " ◆ mcode", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }});
+    try line(view, 1, &.{ .{ .text = " › ", .style = .{ .fg = .green, .bold = true } }, .{ .text = "fix the failing test" } });
+    try line(view, 3, &.{ .{ .text = " ● ", .style = .{ .fg = .{ .indexed = 141 }, .bold = true } }, .{ .text = "Found it: the cache kept a stale entry." } });
+    try line(view, 4, &.{
+        .{ .text = "     " },
+        .{ .text = "const", .style = .{ .fg = .magenta } },
+        .{ .text = " ttl = " },
+        .{ .text = "\"60s\"", .style = .{ .fg = .yellow } },
+        .{ .text = "; " },
+        .{ .text = "// fresh", .style = dim },
+    });
+    try line(view, 5, &.{ .{ .text = " ✓ ", .style = good }, .{ .text = "execute  ", .style = dim }, .{ .text = "zig build test" } });
+    try line(view, 6, &.{
+        .{ .text = "   ● ", .style = good },
+        .{ .text = "Edit ", .style = .{ .bold = true } },
+        .{ .text = "src/cache.zig", .style = .{ .fg = .{ .indexed = 75 } } },
+        .{ .text = "  " },
+        .{ .text = "+1", .style = good },
+        .{ .text = " " },
+        .{ .text = "-1", .style = bad },
+    });
+    try line(view, 7, &.{ .{ .text = " ✗ ", .style = bad }, .{ .text = "execute  ", .style = dim }, .{ .text = "zig build docs" } });
+    if (view.rows > 8) {
+        // The composer frame is the colour somebody will look at most.
+        for ([_]struct { usize, []const u8, []const u8 }{ .{ 8, "╭", "╮" }, .{ 10, "╰", "╯" } }) |edge| {
+            if (edge[0] >= view.rows) continue;
+            _ = try view.text(1, edge[0], edge[1], frame);
+            for (2..view.cols -| 1) |x| _ = try view.text(x, edge[0], "─", frame);
+            _ = try view.text(view.cols - 1, edge[0], edge[2], frame);
+        }
+        try line(view, 9, &.{
+            .{ .text = " │", .style = frame },
+            .{ .text = " › ", .style = .{ .fg = .green, .bold = true } },
+            .{ .text = "Ask mcode…", .style = .{ .italic = true } },
+        });
+        if (view.rows > 9) _ = try view.text(view.cols - 1, 9, "│", frame);
+    }
+    if (theme.shade(.user)) |s| view.sub(0, 1, view.cols, 1).tint(s);
+    if (theme.shade(.ok)) |s| view.sub(0, 5, view.cols, 2).tint(s);
+    if (theme.shade(.failed)) |s| view.sub(0, 7, view.cols, 1).tint(s);
+    // Last, so it only fills the cells no block claimed.
+    if (theme.page(candidate)) |s| view.tint(s);
+}
 
 fn move(index: *usize, count: usize, pressed: tui.Key) bool {
     if (count == 0) return false;
@@ -1521,14 +1768,19 @@ test "Settings only logs in and chooses catalog models" {
     try std.testing.expect(overlay.mode == .browse and !saved.statsEnabled());
     try overlay.handle(key(.enter));
     try std.testing.expect(saved.statsEnabled() and saved.trace == false);
-    // The mode row steps through what this endpoint accepts.
-    try overlay.handle(key(.up));
+    // Default's mode steps through what this endpoint accepts.
+    try overlay.handle(key(.down));
+    try overlay.handle(key(.down));
+    try overlay.handle(key(.enter));
+    try overlay.handle(key(.enter));
+    try overlay.handle(key(.down));
     try overlay.handle(key(.enter));
     try std.testing.expectEqual(modes.Mode.standard, saved.mode.?);
     for (0..3) |_| try overlay.handle(key(.enter));
     try std.testing.expectEqual(modes.Mode.none, saved.mode.?);
-    try overlay.handle(key(.down));
-    try overlay.handle(key(.down));
+    try overlay.handle(key(.escape));
+    try overlay.handle(key(.escape));
+    try overlay.handle(key(.up));
     // An unsigned API-key provider asks for a hidden key, not a model.
     try overlay.handle(key(.enter));
     for (auth.catalog, 0..) |def, i| if (eql(def.id, "groq")) {
@@ -1620,4 +1872,209 @@ test "Settings only logs in and chooses catalog models" {
     try overlay.handle(key(.escape));
     try overlay.handle(key(.escape));
     try std.testing.expect(!overlay.open);
+}
+
+test "Default is the first model role, and its picker spans providers without auto" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    try env.put("MCODE_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    var saved = try Settings.init(alloc, testing.io, &env);
+    _ = try saved.setText(.base_url, "https://example.com/v1");
+    _ = try saved.setText(.model, "mock-1");
+    _ = try saved.setText(.protocol, "anthropic");
+    _ = try saved.setText(.trace, "off");
+    try saved.setRole(.{ .name = "task", .model = "g-2", .provider = "groq" });
+    var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
+    defer o.deinit();
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    const Do = struct {
+        fn press(over: *Overlay, code: tui.Code) !void {
+            try over.handle(.{ .key = .{ .code = code } });
+        }
+        fn shown(over: *Overlay, c: *tui.Canvas, a: Allocator) ![]const u8 {
+            for ([_]tui.Size{ .{ .cols = 14, .rows = 5 }, .{ .cols = 34, .rows = 9 }, .{ .cols = 90, .rows = 24 } }) |size|
+                _ = try over.draw(c, size);
+            var out: std.Io.Writer.Allocating = .init(a);
+            try c.write(&out.writer);
+            return out.written();
+        }
+        fn shows(over: *Overlay, c: *tui.Canvas, a: Allocator, wanted: []const u8) !void {
+            const text = try shown(over, c, a);
+            if (std.mem.find(u8, text, wanted) == null) {
+                std.debug.print("missing {s} in:\n{s}\n", .{ wanted, text });
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+
+    // The main model has no row of its own, and neither does its mode.
+    // Model roles still shows it, so removing the row hides nothing.
+    try o.openText("/settings");
+    try testing.expectEqual(5, browse_rows.len);
+    for (browse_rows) |row| try testing.expect(!eql(row, "Model") and !eql(row, "Mode"));
+    try Do.shows(&o, &canvas, alloc, "default · 5 roles");
+    try Do.press(&o, .down);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .roles and o.role_index == 0);
+    try Do.shows(&o, &canvas, alloc, "custom/mock-1");
+    try Do.shows(&o, &canvas, alloc, "what mcode starts on");
+
+    // Default edits only what belongs to it: the concrete model and its
+    // inference mode. Delegation text and removal don't apply.
+    try Do.press(&o, .enter);
+    try testing.expectEqualStrings("default", o.draft.name);
+    try Do.press(&o, .end);
+    try testing.expectEqual(1, o.role_row);
+    try Do.press(&o, .enter);
+    try testing.expectEqual(modes.Mode.standard, saved.mode.?);
+    try Do.press(&o, .home);
+
+    // The same picker as the other roles, apart from auto. A model mcode
+    // starts on has to be one model, and another role using a listed
+    // model still shows beside it.
+    o.mode = .models;
+    o.models_return = .role;
+    o.picking_role = true;
+    o.target_base = saved.base_url;
+    o.wanted_model = "custom/mock-1";
+    const catalog = "groq/g-2\ncustom/mock-2\ncustom/mock-1\nnvidia/z-ai/glm-5\n";
+    try o.installModels(catalog);
+    try testing.expectEqual(4, o.filtered.items.len);
+    try testing.expectEqual(4, o.tabs.items.len);
+    try testing.expectEqual(2, o.model_index);
+    try Do.shows(&o, &canvas, alloc, "task");
+    try o.handle(.{ .paste = "custom mock-2" });
+    try testing.expectEqual(1, o.filtered.items.len);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .role and o.changed);
+    try testing.expectEqualStrings("mock-2", saved.model.?);
+    try testing.expect(saved.base_url != null and saved.protocol == .anthropic and saved.trace == false);
+    try testing.expectEqual(modes.Mode.standard, saved.mode.?);
+
+    // Choosing across providers moves the whole saved selection, exactly
+    // as signing in does, rather than sending a new provider the old
+    // endpoint or a mode chosen for another model.
+    o.mode = .models;
+    o.wanted_model = "custom/mock-2";
+    try o.installModels(catalog);
+    try o.handle(.{ .paste = "groq g-2" });
+    try Do.press(&o, .enter);
+    try testing.expectEqualStrings("groq", saved.provider.?);
+    try testing.expectEqualStrings("g-2", saved.model.?);
+    try testing.expect(saved.base_url == null and saved.protocol == null and saved.mode == null and saved.trace == false);
+    try testing.expectEqualStrings("g-2", o.draft.model);
+    try testing.expectEqualStrings("groq", o.draft.provider.?);
+
+    // Another role's picker keeps auto and names default beside the model
+    // it uses. The name can't be added a second time.
+    try Do.press(&o, .escape);
+    try Do.press(&o, .down);
+    try Do.press(&o, .enter);
+    try testing.expectEqualStrings("task", o.draft.name);
+    o.mode = .models;
+    o.models_return = .role;
+    o.picking_role = true;
+    o.wanted_model = "groq/g-2";
+    try o.installModels(catalog);
+    try testing.expectEqual(5, o.filtered.items.len);
+    try Do.shows(&o, &canvas, alloc, "default");
+    try Do.press(&o, .escape);
+    try Do.press(&o, .escape);
+    try Do.press(&o, .end);
+    try Do.press(&o, .enter);
+    try o.handle(.{ .paste = "default" });
+    try Do.press(&o, .enter);
+    try testing.expect(o.status_bad and o.field == .name);
+}
+
+test "Themes preview for real, Esc puts the saved one back, and Enter keeps one" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    try env.put("MCODE_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    var saved = try Settings.init(alloc, testing.io, &env);
+    var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
+    defer o.deinit();
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    // The palette is process-wide, so no test after this one inherits it.
+    defer theme.use(null);
+    defer theme.setShading(.indexed);
+    theme.setShading(.rgb);
+    const Do = struct {
+        fn press(over: *Overlay, code: tui.Code) !void {
+            try over.handle(.{ .key = .{ .code = code } });
+        }
+        fn shown(over: *Overlay, c: *tui.Canvas, a: Allocator, size: tui.Size) ![]const u8 {
+            _ = try over.draw(c, size);
+            var out: std.Io.Writer.Allocating = .init(a);
+            try c.write(&out.writer);
+            return out.written();
+        }
+    };
+
+    try o.openText("/settings");
+    const browse = try Do.shown(&o, &canvas, alloc, .{ .cols = 90, .rows = 24 });
+    try testing.expect(std.mem.find(u8, browse, "Theme") != null);
+    try testing.expect(std.mem.find(u8, browse, "Terminal") != null);
+
+    // Moving puts the scheme in force, preview and panel included,
+    // without saving anything yet.
+    try o.openText("/settings theme");
+    try testing.expect(o.mode == .themes and theme.current() == null);
+    try Do.press(&o, .down);
+    try testing.expectEqualStrings("catppuccin-mocha", theme.current().?.id);
+    try testing.expect(saved.theme == null);
+    const preview = try Do.shown(&o, &canvas, alloc, .{ .cols = 90, .rows = 24 });
+    for ([_][]const u8{ "Catppuccin Mocha", "Terminal", "Solarized Light", "fix the failing test", "zig build test", "38;2;137;220;235", "48;2;30;30;46" }) |wanted|
+        try testing.expect(std.mem.find(u8, preview, wanted) != null);
+    // Esc is a real way out, not a save with extra steps.
+    try Do.press(&o, .escape);
+    try testing.expect(o.mode == .browse and theme.current() == null and saved.theme == null);
+    // Rows that landed during the preview still owe a repaint.
+    try testing.expect(o.theme_changed);
+    o.theme_changed = false;
+
+    // Enter keeps one, and the session hears it owes a repaint.
+    try o.openText("/settings themes");
+    try Do.press(&o, .end);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .browse and o.theme_changed);
+    try testing.expectEqualStrings("solarized-light", saved.theme.?);
+    try testing.expectEqualStrings("solarized-light", theme.current().?.id);
+    try saved.load();
+    try testing.expectEqualStrings("solarized-light", saved.theme.?);
+
+    // The picker reopens on what's saved. Keeping it again earns no
+    // repaint, and previewing the terminal then escaping restores it.
+    o.theme_changed = false;
+    try o.openText("/settings theme");
+    try testing.expectEqual(theme.themes.len, o.theme_index);
+    try Do.press(&o, .enter);
+    try testing.expect(!o.theme_changed);
+    try o.openText("/settings theme");
+    try Do.press(&o, .home);
+    try testing.expect(theme.current() == null);
+    try o.handle(.{ .key = .{ .code = .character, .char = 'j' } });
+    try testing.expectEqualStrings("catppuccin-mocha", theme.current().?.id);
+    try Do.press(&o, .escape);
+    try testing.expectEqualStrings("solarized-light", theme.current().?.id);
+
+    // Every size draws, including ones with no room for the preview.
+    try o.openText("/settings theme");
+    for ([_]tui.Size{ .{ .cols = 14, .rows = 5 }, .{ .cols = 34, .rows = 9 }, .{ .cols = 44, .rows = 24 }, .{ .cols = 90, .rows = 24 } }) |size|
+        _ = try Do.shown(&o, &canvas, alloc, size);
+    const narrow = try Do.shown(&o, &canvas, alloc, .{ .cols = 44, .rows = 24 });
+    try testing.expect(std.mem.find(u8, narrow, "Solarized Light") != null);
+    try testing.expect(std.mem.find(u8, narrow, "●") != null);
 }

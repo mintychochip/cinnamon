@@ -48,6 +48,7 @@ pub const languages = @import("tui/languages.zig");
 pub const mermaid = @import("tui/mermaid.zig");
 pub const plot = @import("tui/plot.zig");
 pub const svg = @import("tui/svg.zig");
+pub const picture = @import("tui/picture.zig");
 
 pub const Size = terminal.Size;
 pub const Position = terminal.Position;
@@ -66,6 +67,8 @@ pub const Canvas = canvas.Canvas;
 pub const View = canvas.View;
 pub const Style = canvas.Style;
 pub const Color = canvas.Color;
+pub const Palette = canvas.Palette;
+pub const setPalette = canvas.setPalette;
 pub const Shade = canvas.Shade;
 pub const Rect = widgets.Rect;
 pub const Direction = widgets.Direction;
@@ -83,6 +86,8 @@ pub const Markdown = markdown.Markdown;
 pub const Mermaid = mermaid.Chart;
 pub const BarChart = plot.BarChart;
 pub const Svg = svg.Svg;
+pub const Picture = picture.Picture;
+pub const Pictures = picture.Pictures;
 pub const Border = widgets.Border;
 pub const Panel = widgets.Panel;
 pub const Scroll = widgets.Scroll;
@@ -137,6 +142,11 @@ pub const Chrome = struct {
     project: []const u8 = "",
     branch: []const u8 = "",
     footer_left: []const u8 = "",
+    /// Cells before the left side when the footer is idle and wide
+    /// enough, such as the placeholder cells of a terminal graphics
+    /// image. A status, a notice and Bash mode all replace it, and a
+    /// narrow footer drops it before any text.
+    footer_icon: ?Icon = null,
     /// Kept whole after the left side; the right side yields to it.
     footer_note: []const u8 = "",
     footer_right: []const u8 = "",
@@ -154,6 +164,18 @@ pub const Chrome = struct {
     queue_style: ?Style = null,
     /// Laid under a submitted prompt once it joins the transcript.
     sent: ?Shade = null,
+};
+
+/// A footer icon and what the terminal needs before it can show one.
+/// `setup` is trusted escape bytes — a graphics image transmission,
+/// say — which the editor sends before a new `generation` first draws
+/// and again after a screen clear, since clearing deletes the images
+/// a transmission created. Steady frames don't resend it, so an icon
+/// costs a frame nothing beyond its cells. Everything is borrowed.
+pub const Icon = struct {
+    spans: []const Span,
+    setup: []const u8 = "",
+    generation: u64 = 0,
 };
 
 /// Work in progress, borrowed for one compose. When the chrome has a
@@ -306,6 +328,9 @@ pub const Editor = struct {
     /// the idle prompt can't inherit a finished turn's spinner.
     status: ?Status = null,
     status_shown: bool = false,
+    /// The footer icon generation whose setup reached the terminal;
+    /// null before the first one and after every screen clear.
+    icon_sent: ?u64 = null,
     /// Terminal size the live region was last drawn for; zero where it
     /// isn't known. A draft composed into someone else's layout knows
     /// the width but not the screen height, which the anchor carries.
@@ -315,6 +340,9 @@ pub const Editor = struct {
     /// Where `pollInput` looks for typeahead. The session owns stdin in
     /// normal use; tests point this at a pipe.
     input_fd: std.posix.fd_t = 0,
+    /// While waiting for a prompt, `readLine` returns an empty line once
+    /// this is readable, with the draft kept for the next call.
+    wake: std.posix.fd_t = -1,
 
     const Row = struct { start: usize, end: usize, indent: usize };
 
@@ -373,6 +401,7 @@ pub const Editor = struct {
 
     pub fn clearScreenAt(e: *Editor, screen: Size) !void {
         try e.term.clearAt(screen);
+        e.icon_sent = null; // `2J` deletes the terminal's images
         e.screen_dirty = false;
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
@@ -399,6 +428,10 @@ pub const Editor = struct {
             e.drawn_cols = screen.cols;
             e.drawn_rows = screen.rows;
         }
+        // Erasing text isn't supposed to touch images, but the rows
+        // are being laid out again anyway and a resent logo is small
+        // beside the transcript, so don't trust every terminal here.
+        e.icon_sent = null;
         try e.w.writeAll(page.bytes);
         e.committed(page.rows);
     }
@@ -484,7 +517,15 @@ pub const Editor = struct {
                     if (modal.active(modal.ctx) and modal.polling(modal.ctx)) 50 else -1
                 else
                     -1;
+                // A modal keeps the screen, so the caller hears afterwards.
+                e.term.wake = if (e.modalActive()) -1 else e.wake;
                 action = try e.applyEvent(try e.term.next(timeout));
+                if (e.term.woken) {
+                    e.term.woken = false;
+                    try e.term.region.erase(e.w);
+                    try e.w.flush();
+                    return "";
+                }
             }
             switch (action orelse continue) {
                 .none => {},
@@ -789,6 +830,7 @@ pub const Editor = struct {
     /// the composer and still keep the lot on screen. `writeDraft` emits
     /// it; the cursor is relative to the draft's first row.
     pub fn composeDraft(e: *Editor, screen: Size) !Draft {
+        try e.sendIcon();
         e.drawn_cols = screen.cols;
         e.drawn_rows = 0;
         const cursor = try e.render(screen, false);
@@ -1218,6 +1260,8 @@ pub const Editor = struct {
             (e.term.region.height > 0 and ((e.drawn_cols != 0 and e.drawn_cols != screen.cols) or
                 (e.drawn_rows != 0 and e.drawn_rows != screen.rows))))
             try e.resized(screen);
+        // After a resize, which may have cleared the images away.
+        if (!full) try e.sendIcon();
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
         const cursor = try e.render(screen, full);
@@ -1231,6 +1275,19 @@ pub const Editor = struct {
         for (0..pad) |_| try w.writeByte('\n');
         try e.frame.write(w);
         try e.term.region.present(e.w, .{ .row = cursor.row + pad, .col = cursor.col });
+    }
+
+    /// The icon's setup, once per generation. The bytes don't move the
+    /// cursor, so they can go out between frames on the same writer;
+    /// the frame that first carries the cells flushes them together.
+    fn sendIcon(e: *Editor) !void {
+        const icon = (e.chrome orelse return).footer_icon orelse {
+            e.icon_sent = null;
+            return;
+        };
+        if (icon.setup.len == 0 or e.icon_sent == icon.generation) return;
+        try e.w.writeAll(icon.setup);
+        e.icon_sent = icon.generation;
     }
 
     /// Composes the rows that fit the screen, keeping the cursor among
@@ -1267,6 +1324,7 @@ pub const Editor = struct {
                 if (c.shell_style) |style| if (std.mem.startsWith(u8, e.text.items, "!")) {
                     chrome.?.border_style = style;
                     chrome.?.footer_left = "Bash mode";
+                    chrome.?.footer_icon = null;
                     chrome.?.footer_note = "";
                 };
                 if (e.queueing() != null) chrome.?.border_style = c.queue_style.?;
@@ -1339,11 +1397,20 @@ pub const Editor = struct {
             } else if (e.status) |status| {
                 e.status_shown = true;
                 try drawStatus(footer, status, c.footer_right, .{ .fg = .cyan }, c.footer_style);
-            } else if (c.footer_note.len > 0) {
-                try drawStatus(footer, .{ .text = c.footer_left, .metrics = c.footer_note }, c.footer_right, c.footer_style, c.footer_style);
             } else {
-                // statusBar clips the left side first, so the summary survives.
-                try statusBar(footer, c.footer_left, c.footer_right, c.footer_style);
+                // The icon takes its cells off the left, and what's left
+                // keeps the old rules: metrics whole, shortcuts yielding
+                // to them, and the left side clipping first.
+                var rest = footer;
+                if (c.footer_icon) |icon| if (try drawIcon(footer, icon)) |used| {
+                    rest = footer.sub(used, 0, footer.cols - used, 1);
+                };
+                if (c.footer_note.len > 0) {
+                    try drawStatus(rest, .{ .text = c.footer_left, .metrics = c.footer_note }, c.footer_right, c.footer_style, c.footer_style);
+                } else {
+                    // statusBar clips the left side first, so the summary survives.
+                    try statusBar(rest, c.footer_left, c.footer_right, c.footer_style);
+                }
             }
         }
         return .{ .row = queue_rows + edge + at.row - first, .col = edge * 2 + at.col };
@@ -1424,6 +1491,18 @@ fn drawProject(view: View, c: Chrome) !void {
         x += branch - textWidth(separator);
     }
     _ = try view.text(x, 0, " ", .{});
+}
+
+/// The icon at the footer's left edge plus a blank, or null where it
+/// would leave the text too little room to say anything readable. The
+/// text identifies the session either way, so the icon goes first.
+fn drawIcon(view: View, icon: Icon) !?usize {
+    var width: usize = 0;
+    for (icon.spans) |span| width += textWidth(span.text);
+    if (width == 0 or view.cols < width + 1 + 20) return null;
+    var x: usize = 0;
+    for (icon.spans) |span| x += try view.text(x, 0, span.text, span.style);
+    return width + 1;
 }
 
 /// The phase first, then its metrics whole, then the shortcuts. A long
@@ -1968,6 +2047,67 @@ test "chrome shrinks the draft to fit, falls back when tiny, and leaves scrollba
     const wrapped = try frameText(&e);
     defer std.testing.allocator.free(wrapped);
     try std.testing.expectEqualStrings("> aaaaaaaa bbbbbbbb\n  cccc", wrapped);
+}
+
+test "a footer icon sends its setup once and yields to status, Bash and width" {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    const cells = "\u{10eeee}\u{305}\u{305}\u{10eeee}\u{305}\u{30d}";
+    e.chrome = .{
+        .footer_left = "Claude Opus 5.6",
+        .footer_icon = .{ .spans = &.{.{ .text = cells, .style = .{ .fg = .{ .rgb = .{ 1, 2, 3 } } } }}, .setup = "SETUP", .generation = 1 },
+        .footer_note = "up 1k",
+        .footer_right = "help",
+        .border_style = .{},
+        .footer_style = .{},
+        .shell_style = .{ .fg = .red },
+    };
+    const screen = Size{ .cols = 61, .rows = 10 };
+
+    // The cells carry the image ID as their colour, with the metrics
+    // still whole after the name. Composing again resends nothing.
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqualStrings("SETUP", out.written());
+    const idle = try frameText(&e);
+    defer std.testing.allocator.free(idle);
+    try std.testing.expect(std.mem.find(u8, idle, "\x1b[38;2;1;2;3m" ++ cells ++ "\x1b[0m Claude Opus 5.6  up 1k") != null);
+    try std.testing.expect(std.mem.endsWith(u8, idle, "help"));
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqualStrings("SETUP", out.written());
+
+    // Work in progress and Bash mode own the footer outright.
+    e.status = .{ .text = "thinking" };
+    _ = try e.composeDraft(screen);
+    const busy = try frameText(&e);
+    defer std.testing.allocator.free(busy);
+    try std.testing.expect(std.mem.find(u8, busy, "thinking") != null);
+    try std.testing.expect(std.mem.find(u8, busy, cells) == null);
+    e.status = null;
+    try setText(&e, "!ls");
+    _ = try e.composeDraft(screen);
+    const bash = try frameText(&e);
+    defer std.testing.allocator.free(bash);
+    try std.testing.expect(std.mem.find(u8, bash, "Bash mode") != null);
+    try std.testing.expect(std.mem.find(u8, bash, cells) == null);
+
+    // A narrow footer drops the icon before any text, and a clear —
+    // which deletes the terminal's images — earns one resend.
+    try setText(&e, "");
+    e.chrome.?.footer_note = "";
+    _ = try e.composeDraft(.{ .cols = 21, .rows = 10 });
+    const narrow = try frameText(&e);
+    defer std.testing.allocator.free(narrow);
+    try std.testing.expect(std.mem.find(u8, narrow, cells) == null);
+    try std.testing.expect(std.mem.find(u8, narrow, "help") != null);
+    try e.clearScreenAt(screen);
+    _ = try e.composeDraft(screen);
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "SETUP"));
+    e.chrome.?.footer_icon.?.generation = 2;
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.written(), "SETUP"));
 }
 
 test "completion filters spellings and closes on an exact command" {

@@ -9,11 +9,11 @@ const Language = languages.Language;
 const Style = canvas.Style;
 
 pub const path_style: Style = .{ .fg = .{ .indexed = 75 } };
-const command_style: Style = .{ .fg = .green };
-const keyword_style: Style = .{ .fg = .magenta };
-const string_style: Style = .{ .fg = .yellow };
-const comment_style: Style = .{ .dim = true };
-const type_style: Style = .{ .fg = .cyan };
+pub const command_style: Style = .{ .fg = .green };
+pub const keyword_style: Style = .{ .fg = .magenta };
+pub const string_style: Style = .{ .fg = .yellow };
+pub const comment_style: Style = .{ .dim = true };
+pub const type_style: Style = .{ .fg = .cyan };
 
 pub const Lang = union(enum) {
     plain,

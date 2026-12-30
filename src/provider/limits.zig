@@ -30,6 +30,7 @@ pub const table = [_]Row{
     .{ .id = "claude", .field = .max_tokens, .note = "required; follows the model" },
     .{ .id = "chatgpt", .field = null, .note = "refuses max_output_tokens" },
     .{ .id = "copilot", .note = "default undocumented" },
+    .{ .id = "muse-code", .field = null, .note = "Muse Code sets its own" },
     .{ .id = "openrouter", .note = "the upstream default applies; a cap narrows routing" },
     .{ .id = "anthropic", .field = .max_tokens, .note = "required; follows the model" },
     .{ .id = "openai", .note = "no default stated; reasoning models refuse max_tokens" },

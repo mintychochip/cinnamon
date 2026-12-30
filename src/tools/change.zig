@@ -129,6 +129,9 @@ pub const Report = struct {
     removed: usize,
     added: usize,
     lines: []const u8,
+    /// A language server's colours for the added lines, a byte for each of
+    /// theirs. Not part of the report; whoever draws it asks.
+    marks: []const u8 = "",
 
     /// Null for anything the worker wouldn't send; scripts can write here.
     pub fn parse(text: []const u8) ?Report {

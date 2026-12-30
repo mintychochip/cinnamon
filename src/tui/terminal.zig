@@ -44,10 +44,12 @@ pub const Input = struct {
         _ = linux.close(input.fd);
     }
 
-    pub fn wait(input: Input, timeout_ms: i32) !enum { key, resize, timeout } {
+    /// `wake` is another descriptor to stop for; -1 is none.
+    pub fn wait(input: Input, timeout_ms: i32, wake: posix.fd_t) !enum { key, resize, timeout, wake } {
         var fds = [_]posix.pollfd{
             .{ .fd = 0, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = input.fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = wake, .events = posix.POLL.IN, .revents = 0 },
         };
         if (try posix.poll(&fds, timeout_ms) == 0) return .timeout;
         if (fds[1].revents != 0) {
@@ -55,7 +57,7 @@ pub const Input = struct {
             _ = try posix.read(input.fd, std.mem.asBytes(&info));
             return .resize;
         }
-        return .key;
+        return if (fds[0].revents != 0) .key else .wake;
     }
 };
 
@@ -183,8 +185,11 @@ fn scalar(s: []const u8) struct { cp: u21, len: usize } {
 }
 
 fn extension(cp: u21) bool {
+    // Combining marks, including every row and column diacritic a
+    // graphics placeholder can carry: one of those measured as its own
+    // cell would shift the rest of the row.
     return switch (cp) {
-        0x300...0x36f, 0x483...0x489, 0x591...0x5bd, 0x64b...0x65f, 0x1ab0...0x1aff, 0x1dc0...0x1dff, 0x20d0...0x20ff, 0xfe00...0xfe0f, 0xfe20...0xfe2f, 0x1f3fb...0x1f3ff, 0xe0020...0xe007f, 0xe0100...0xe01ef => true,
+        0x300...0x36f, 0x483...0x489, 0x591...0x5bd, 0x5c4...0x5c5, 0x5c7, 0x610...0x61a, 0x64b...0x65f, 0x670, 0x6d6...0x6dc, 0x6df...0x6e4, 0x6e7...0x6e8, 0x6ea...0x6ed, 0x730...0x74a, 0x7eb...0x7f3, 0x816...0x819, 0x81b...0x823, 0x825...0x827, 0x829...0x82d, 0x951...0x954, 0xf82...0xf84, 0xf86...0xf87, 0x135d...0x135f, 0x17dd, 0x1930...0x193b, 0x1a17...0x1a1b, 0x1a75...0x1a7c, 0x1a7f, 0x1ab0...0x1aff, 0x1b6b...0x1b73, 0x1cd0...0x1cd2, 0x1cd4...0x1ce0, 0x1dc0...0x1dff, 0x20d0...0x20ff, 0xfe00...0xfe0f, 0xfe20...0xfe2f, 0x1f3fb...0x1f3ff, 0xe0020...0xe007f, 0xe0100...0xe01ef => true,
         else => false,
     };
 }

@@ -502,7 +502,7 @@ fn stop(arena: Allocator, io: Io, pid: i32, own_group: bool) void {
 /// Kills a process and everything under it, deepest first in practice: the
 /// list grows outward from the root, so it is killed backward. Only a
 /// subagent needs this, since killing its group would kill the parent too.
-fn killTree(arena: Allocator, io: Io, root: i32) void {
+pub fn killTree(arena: Allocator, io: Io, root: i32) void {
     const Proc = struct { pid: i32, parent: i32 };
     var procs: std.ArrayList(Proc) = .empty;
     if (Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true })) |dir| {

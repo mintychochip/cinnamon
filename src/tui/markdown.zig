@@ -7,6 +7,7 @@ const highlight = @import("highlight.zig");
 const Svg = @import("svg.zig").Svg;
 const mermaid = @import("mermaid.zig");
 const plot = @import("plot.zig");
+const picture = @import("picture.zig");
 const dim_style: canvas.Style = .{ .dim = true };
 
 /// Reusable parser and layout buffers. A block borrows its input and the
@@ -29,6 +30,12 @@ pub const Markdown = struct {
     bar_chart: plot.BarChart = .{},
     /// Maximum height of a fenced SVG diagram; zero keeps SVG as code.
     svg_rows: usize = 20,
+    /// Where image files come from, and the pictures already decoded.
+    /// Null keeps `![alt](path)` a readable link, which is also what
+    /// a missing or unreadable file falls back to.
+    pictures: ?*picture.Pictures = null,
+    /// Maximum height of an image file, caption aside.
+    image_rows: usize = 24,
 
     pub fn init(allocator: std.mem.Allocator) Markdown {
         return .{ .allocator = allocator, .image = Svg.init(allocator), .chart = mermaid.Chart.init(allocator) };
@@ -163,6 +170,35 @@ pub const Markdown = struct {
         return block;
     }
 
+    /// The picture a Markdown image names, or null where there isn't
+    /// a readable one and the line should stay text.
+    fn fileBlock(o: *Markdown, cols: usize, link: Link) !?Block {
+        const loaded = (try o.pictures.?.file(link.url)) orelse return null;
+        switch (loaded) {
+            .picture => |shown| return pictureBlock(cols, shown, o.image_rows, link.text),
+            .svg => |source| {
+                defer o.pictures.?.gpa.free(source);
+                const rows = o.image.render(source, .{ .cols = cols, .rows = o.image_rows }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return null,
+                };
+                if (rows == 0) return null;
+                // The source stays where a fence's would, so a caller
+                // keeping blocks for a resize can render it again at
+                // the new width without reading the file again.
+                o.source.clearRetainingCapacity();
+                try o.source.appendSlice(o.allocator, source);
+                return .{
+                    .x = 0,
+                    .rows = rows + @intFromBool(link.text.len > 0),
+                    .image = &o.image,
+                    .caption = link.text,
+                    .max_rows = o.image_rows,
+                };
+            },
+        }
+    }
+
     fn diagram(o: *Markdown, cols: usize, line: []const u8, fence: Fence) !Parsed {
         const kind = fence.diagram.?;
         if (closesFence(line, fence)) {
@@ -174,6 +210,10 @@ pub const Markdown = struct {
                 try o.diagramCode(kind);
                 return .{ .plan = o.finishPlan(cols, code_plan) };
             }
+            // Real pixels where the terminal has them and the diagram
+            // has no text to lose; labelled diagrams stay in cells.
+            if (o.pictures) |store| if (try store.svg(o.source.items)) |shown|
+                return .{ .plan = pictureBlock(cols, shown, o.svg_rows, "") };
             const rows = o.image.render(o.source.items, .{ .cols = cols, .rows = o.svg_rows }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidSvg, error.UnsupportedSvg, error.SvgTooLarge => {
@@ -181,7 +221,7 @@ pub const Markdown = struct {
                     return .{ .plan = o.finishPlan(cols, code_plan) };
                 },
             };
-            return .{ .plan = .{ .x = 0, .rows = rows, .image = &o.image } };
+            return .{ .plan = .{ .x = 0, .rows = rows, .image = &o.image, .max_rows = o.svg_rows } };
         }
         const body = stripIndent(line, fence.indent);
         // Bound buffering even when a stream never closes the fence. Switch
@@ -320,6 +360,19 @@ pub const Markdown = struct {
         const rest = line[ind.bytes..];
         const base: canvas.Style = if (ctx.quoted) .{ .italic = true } else .{};
 
+        // A line that's only an image is a picture; one inside prose,
+        // a list, a quote or a fence keeps its readable link. The file
+        // loads when the line commits, never for a live partial, so a
+        // half-streamed path can't touch the filesystem.
+        if (!provisional and !ctx.quoted and ctx.base_x == 0 and ind.cols <= 3 and o.pictures != null) {
+            const trimmed = std.mem.trim(u8, rest, " \t");
+            if (std.mem.startsWith(u8, trimmed, "![")) if (parseLink(trimmed, 1, false)) |link| {
+                if (link.end == trimmed.len and link.url.len > 0) if (try o.fileBlock(cols, link)) |block| {
+                    parsed.plan = block;
+                    return;
+                };
+            };
+        }
         if (!ctx.quoted and ind.cols <= 3) if (opensFence(rest)) |open| {
             parsed.fence = .{ .marker = open.marker, .len = open.len, .indent = ind.cols, .lang = .fromName(open.info) };
             parsed.fence.?.document = std.ascii.eqlIgnoreCase(open.info, "md") or std.ascii.eqlIgnoreCase(open.info, "markdown");
@@ -642,6 +695,23 @@ const Fence = struct { marker: u8, len: usize, indent: usize, diagram: ?Diagram 
 const Nested = struct { marker: u8, len: usize, indent: usize, lang: highlight.Lang, state: highlight.State = .{} };
 const code_plan: Block = .{ .x = 2, .wrap = .cells, .bars = .{ .{ .x = 0, .style = dim_style }, null } };
 
+fn pictureBlock(cols: usize, shown: *picture.Picture, max_rows: usize, caption: []const u8) Block {
+    return .{
+        .x = 0,
+        .rows = shown.fit(cols, max_rows).rows + @intFromBool(caption.len > 0),
+        .picture = shown,
+        .caption = caption,
+        .max_rows = max_rows,
+    };
+}
+
+/// Rows a picture or SVG block wants at `cols`, for a caller laying a
+/// kept block out again. Null where the block holds neither.
+pub fn pictureRows(b: Block, cols: usize) ?usize {
+    const shown = b.picture orelse return null;
+    return shown.fit(cols, b.max_rows).rows + @intFromBool(b.caption.len > 0);
+}
+
 /// Content rows exclude the optional paragraph break before the block.
 pub const Block = struct {
     x: usize,
@@ -653,12 +723,26 @@ pub const Block = struct {
     blank_before: bool = false,
     spans: []const widgets.Span = &.{},
     image: ?*const Svg = null,
+    /// A decoded picture, kept by the `Pictures` store rather than by
+    /// this parser, so a block can outlive the stream that made it.
+    picture: ?*picture.Picture = null,
+    /// One dim row under a picture; empty means no caption row.
+    caption: []const u8 = "",
+    /// The height a picture or SVG was fitted to, for laying it out
+    /// again at another width.
+    max_rows: usize = 0,
     chart: ?*const mermaid.Chart = null,
     bar_chart: ?*const plot.BarChart = null,
 
     pub fn draw(b: Block, view: canvas.View) !void {
         if (view.cols == 0 or view.rows == 0) return;
-        if (b.image) |image| return image.draw(view);
+        if (b.picture != null or b.image != null) {
+            const caption: usize = @intFromBool(b.caption.len > 0 and view.rows > 1);
+            const body = view.sub(0, 0, view.cols, view.rows - caption);
+            if (b.picture) |shown| try shown.draw(body) else try b.image.?.draw(body);
+            if (caption > 0) _ = try view.text(0, view.rows - 1, b.caption, dim_style);
+            return;
+        }
         if (b.chart) |chart| return chart.draw(view);
         if (b.bar_chart) |chart| return chart.draw(view);
         const rows = @min(view.rows, b.rows);

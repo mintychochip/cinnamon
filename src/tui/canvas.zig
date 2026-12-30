@@ -22,6 +22,55 @@ pub const Color = union(enum) {
     rgb: [3]u8,
 };
 
+/// A colour scheme the canvas resolves at write time, the way a
+/// terminal resolves its own palette. Callers keep drawing with named
+/// and indexed colours, so rows composed before a scheme changed —
+/// a transcript kept for resize, say — come back in the new one
+/// without anybody threading a theme through every widget.
+///
+/// The default colour stays the terminal's, which is what lets prose
+/// sit on whatever background the user already chose. Explicit RGB
+/// stays exact too, so a logo or a diagram keeps its own colours and
+/// an image id encoded as a colour still names its image, and an
+/// indexed entry the palette doesn't name passes through.
+pub const Palette = struct {
+    black: Color,
+    red: Color,
+    green: Color,
+    yellow: Color,
+    blue: Color,
+    magenta: Color,
+    cyan: Color,
+    white: Color,
+    /// 256-colour entries this scheme replaces; null keeps the entry.
+    indexed: [256]?Color = @splat(null),
+};
+
+var active_palette: ?Palette = null;
+
+/// Installs a scheme for every canvas in the process, or hands the
+/// colours back to the terminal with null. One terminal, one scheme:
+/// there's no per-canvas palette to keep in step.
+pub fn setPalette(palette: ?Palette) void {
+    active_palette = palette;
+}
+
+fn resolve(color: Color) Color {
+    const palette = if (active_palette) |*p| p else return color;
+    return switch (color) {
+        .default, .rgb => color,
+        .black => palette.black,
+        .red => palette.red,
+        .green => palette.green,
+        .yellow => palette.yellow,
+        .blue => palette.blue,
+        .magenta => palette.magenta,
+        .cyan => palette.cyan,
+        .white => palette.white,
+        .indexed => |n| palette.indexed[n] orelse color,
+    };
+}
+
 pub const Style = struct {
     fg: Color = .default,
     bg: Color = .default,
@@ -65,7 +114,8 @@ pub const Style = struct {
         try w.print("{d}", .{n});
     }
 
-    fn writeColor(w: *Writer, first: *bool, color: Color, bg: bool) !void {
+    fn writeColor(w: *Writer, first: *bool, wanted: Color, bg: bool) !void {
+        const color = resolve(wanted);
         const base: usize = if (bg) 40 else 30;
         const offset: usize = switch (color) {
             .default => return,
@@ -121,8 +171,26 @@ pub const Canvas = struct {
     gpa: std.mem.Allocator,
     cells: std.ArrayList(Cell) = .empty,
     bytes: std.ArrayList(u8) = .empty,
+    /// Trusted escape bytes the frame's cells need sent first — a
+    /// graphics image transmission, say. `write` emits them ahead of
+    /// the rows, so whoever presents or commits a frame doesn't have
+    /// to know a picture is in it. A caller that may clip rows off
+    /// the top should take them with `takeSetups` instead, since the
+    /// bytes would otherwise leave with the row they rode on.
+    setups: std.ArrayList(u8) = .empty,
     cols: usize = 0,
     rows: usize = 0,
+
+    pub fn addSetup(self: *Canvas, setup: []const u8) !void {
+        try self.setups.appendSlice(self.gpa, setup);
+    }
+
+    /// Move the frame's setups into `into`, leaving the canvas
+    /// forgetful of them.
+    pub fn takeSetups(self: *Canvas, gpa: std.mem.Allocator, into: *std.ArrayList(u8)) !void {
+        try into.appendSlice(gpa, self.setups.items);
+        self.setups.clearRetainingCapacity();
+    }
 
     pub fn init(gpa: std.mem.Allocator) Canvas {
         return .{ .gpa = gpa };
@@ -131,6 +199,7 @@ pub const Canvas = struct {
     pub fn deinit(self: *Canvas) void {
         self.cells.deinit(self.gpa);
         self.bytes.deinit(self.gpa);
+        self.setups.deinit(self.gpa);
     }
 
     /// Start a blank frame of `size` and return a view of all of it. Every
@@ -144,6 +213,7 @@ pub const Canvas = struct {
         self.rows = size.rows;
         @memset(self.cells.items, .{});
         self.bytes.clearRetainingCapacity();
+        self.setups.clearRetainingCapacity();
         return .{
             .canvas = self,
             .x = 0,
@@ -161,6 +231,7 @@ pub const Canvas = struct {
     /// style survives the end of its row. A zero-column frame still renders
     /// its rows as empty lines.
     pub fn write(self: *const Canvas, w: *Writer) !void {
+        try w.writeAll(self.setups.items);
         for (0..self.rows) |y| {
             if (y != 0) try w.writeByte('\n');
             const row = self.cells.items[y * self.cols ..][0..self.cols];
@@ -363,6 +434,40 @@ test "styles emit one SGR sequence and only styled ones reset" {
         "\x1b[1;31;44m\x1b[0m\x1b[2;3;4;7;38;5;196;48;2;1;20;255m\x1b[47m\x1b[30m",
         out.written(),
     );
+}
+
+test "a palette resolves named and indexed colours at write time" {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    var palette: Palette = .{
+        .black = .{ .rgb = .{ 1, 2, 3 } },
+        .red = .{ .rgb = .{ 255, 85, 85 } },
+        .green = .green,
+        .yellow = .yellow,
+        .blue = .blue,
+        .magenta = .magenta,
+        .cyan = .{ .indexed = 81 },
+        .white = .white,
+    };
+    palette.indexed[212] = .{ .rgb = .{ 255, 121, 198 } };
+    setPalette(palette);
+    defer setPalette(null);
+    // Named and replaced entries resolve; the terminal's default,
+    // exact RGB from a diagram, and entries nobody named don't move.
+    try (Style{ .fg = .red, .bg = .cyan }).start(w);
+    try (Style{ .fg = .{ .indexed = 212 } }).start(w);
+    try (Style{ .fg = .{ .indexed = 196 } }).start(w);
+    try (Style{ .fg = .{ .rgb = .{ 9, 9, 9 } } }).start(w);
+    try (Style{ .bold = true }).start(w);
+    try std.testing.expectEqualStrings(
+        "\x1b[38;2;255;85;85;48;5;81m\x1b[38;2;255;121;198m\x1b[38;5;196m\x1b[38;2;9;9;9m\x1b[1m",
+        out.written(),
+    );
+    setPalette(null);
+    out.clearRetainingCapacity();
+    try (Style{ .fg = .red }).start(w);
+    try std.testing.expectEqualStrings("\x1b[31m", out.written());
 }
 
 test "rows trim unstyled trailing blanks and never leak a style" {

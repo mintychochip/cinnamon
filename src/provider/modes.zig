@@ -72,6 +72,7 @@ pub const table = [_]Row{
     .{ .id = "claude", .modes = &.{.{ .mode = .fast, .via = .speed }}, .note = "select Claude models; the plan must allow it" },
     .{ .id = "chatgpt", .modes = &.{ tier(.flex, "flex"), tier(.priority, "priority"), tier(.fast, "priority"), tier(.ultrafast, "ultrafast") }, .note = "depends on model and plan" },
     .{ .id = "copilot", .note = no_mode },
+    .{ .id = "muse-code", .note = no_mode },
     .{ .id = "openrouter", .modes = &.{ tier(.standard, "default"), tier(.flex, "flex"), tier(.priority, "priority"), tier(.fast, "priority"), tier(.ultrafast, "ultrafast") }, .note = "depends on the upstream endpoint" },
     .{ .id = "anthropic", .modes = &.{ tier(.standard, "standard_only"), tier(.auto, "auto"), .{ .mode = .fast, .via = .speed } }, .note = "auto uses an existing Priority Tier commitment" },
     .{ .id = "openai", .modes = &.{ tier(.standard, "default"), tier(.auto, "auto"), tier(.flex, "flex"), tier(.priority, "priority"), tier(.fast, "fast"), tier(.ultrafast, "ultrafast") }, .note = "select models; fast and priority are the same tier" },

@@ -3,6 +3,8 @@
 
 Usage: python3 tests/e2e.py [path-to-mcode]
 """
+import urllib.error
+import urllib.request
 import base64
 import fcntl
 import json
@@ -82,6 +84,7 @@ class Mock:
 
     def __init__(self):
         self.steps, self.requests, self.gets, self.connections = [], [], [], 0
+        self.models = [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]
         mock = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -115,7 +118,8 @@ class Mock:
 
             def do_GET(self):
                 mock.gets.append((self.path, dict(self.headers)))
-                body = json.dumps({"data": [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]}).encode()
+                body = json.dumps({"status": "ok", "loaded": ["english"]} if self.path == "/health"
+                                  else {"data": mock.models}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -164,8 +168,10 @@ env = {k: v for k, v in os.environ.items()
        if "API_KEY" not in k and not k.startswith("MCODE_") and k != "HF_TOKEN"}
 env["GROQ_API_KEY"] = "must-not-leak"
 env["TERM"] = "xterm-256color"
+env["LAYA_API_BASE"] = "http://127.0.0.1:9"  # not a Laya the developer runs
 env["MCODE_CONFIG_DIR"] = str(tmp / "config")
 env["XDG_STATE_HOME"] = str(tmp / "state")  # traces are on by default
+env["XDG_RUNTIME_DIR"] = str(tmp / "runtime")  # apart from the agents you're running
 base = [MCODE, "--base-url", mock.url, "--model", "mock-1"]
 
 
@@ -407,8 +413,12 @@ try:
         r = roles(*args, stdin=stdin)
         assert r.returncode == 0, (args, r.stdout, r.stderr)
     r = roles("settings", "role")
-    check("settings lists roles", "role fast: mock-2 (parent's provider) — simple lookups" in r.stdout
+    check("settings lists roles", r.stdout.startswith("role default: the provider's default model (groq) — what mcode starts on")
+          and "role fast: mock-2 (parent's provider) — simple lookups" in r.stdout
           and "role deep: big-1 (groq)" in r.stdout, (r.stdout, r.stderr))
+    r = roles("settings", "role", "set", "default", "other")
+    check("default can't be saved as a second role",
+          r.returncode == 1 and "default is the model mcode starts on" in r.stderr, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "bad", "m", "--provider", "nope")
     check("a role with an unknown provider isn't saved",
           r.returncode == 1 and "unknown provider" in r.stderr
@@ -416,7 +426,7 @@ try:
 
     mock.reset([
         (400, "unknown field stream_options"),
-        execute("c1", "m.agent --role fast 'look'\nm.agent --role deep <<'TASK'\nreview\nTASK\nm.agent 'plain'\n"),
+        execute("c1", "m.agent --role fast 'look'\nm.agent --role deep <<'TASK'\nreview\nTASK\nm.agent --role default 'plain'\n"),
         reply("fast answer"), reply("plain answer"), reply("Done."),
     ])
     elsewhere.reset([reply("deep answer")])
@@ -441,28 +451,73 @@ try:
 
     r = roles("settings", "role", "set", "task", "--prompt", "Small edits only.")
     assert r.returncode == 0, (r.stdout, r.stderr)
-    def deciding(answer, then):
-        mock.reset([execute("c1", "m.agent --role task 'look'\n"), *answer, *then])
-        elsewhere.reset([reply("picked answer")])
-        return run("-p", "delegate", environ=role_env)
-    r = deciding([reply("groq/made-up\n1. `groq/mock-2`\ncustom/mock-2")], [reply("Done.")])
-    asked = mock.requests[1][0]["messages"][-1]["content"]
-    check("a role without a model gets one picked from every provider's list",
-          r.returncode == 0 and len(mock.requests) == 3
-          and all(x in asked for x in ("Small edits only.", "custom/mock-1", "groq/mock-2"))
-          and [b["model"] for b, _ in elsewhere.requests] == ["mock-2"]
+    elsewhere.models = [{"id": m} for m in ("embed-9", "wide-5-pro", "wide-4-pro", "wide-4-flash", "wide-5-flash")]
+    def picked(extra=(), laya=None):
+        mock.reset([execute("c1", "m.agent --role task 'look'\n"), *extra, reply("Done.")])
+        elsewhere.reset(([laya] if laya else []) + [reply("picked answer")])
+        return run("-p", "delegate", environ={**role_env, "LAYA_API_BASE": elsewhere.url} if laya else role_env)
+    r = picked()
+    check("a role without a model gets one by its words, asking no model",
+          r.returncode == 0 and len(mock.requests) == 2
+          and [b["model"] for b, _ in elsewhere.requests] == ["wide-5-flash"]
           and "Small edits only." in elsewhere.requests[0][0]["messages"][0]["content"],
           (r.stderr, mock.requests, elsewhere.requests))
-    r = deciding([], [reply("Done.")])
-    check("the ranking is reused without asking again",
-          r.returncode == 0 and len(mock.requests) == 2 and len(elsewhere.requests) == 1
+    r = picked()
+    check("the ranking is reused without listing models again",
+          r.returncode == 0 and len(elsewhere.requests) == 1
           and not mock.gets and not elsewhere.gets, (r.stderr, mock.requests, mock.gets))
+    roles("settings", "role", "set", "task", "--prompt", "Small edits, says the word list.")
+    def laya(handler):
+        data = json.dumps({"answers": {"need": {"probabilities": {"light": .2, "strong": .8}},
+                                       "simple": {"noul": .1}}}).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+    r = picked(laya=laya)
+    check("a running Laya judges the role instead of the word list",
+          r.returncode == 0 and len(elsewhere.requests) == 2
+          and elsewhere.requests[0][0]["state"] == "Kind of work: Small edits, says the word list."
+          and elsewhere.requests[1][0]["model"] == "wide-5-pro"
+          and "m.decide" in mock.requests[0][0]["messages"][0]["content"], (r.stderr, elsewhere.requests))
+    # The page's event stream shows a pick step by step.
+    watcher = subprocess.Popen([MCODE, "watch", "--no-open"], env=role_env, stdout=subprocess.PIPE, text=True)
+    try:
+        address = watcher.stdout.readline().split()[-1]
+        roles("settings", "role", "set", "task", "--prompt", "Small edits, watched.")
+        assert picked().returncode == 0
+        page = urllib.request.urlopen(address, timeout=5).read().decode()
+        events = []
+        with urllib.request.urlopen(address + "events", timeout=5) as stream:
+            while not events or events[-1]["ev"] != "end":
+                line = stream.readline().decode()
+                if line.startswith('data: {"at"'):
+                    events.append(json.loads(line[6:])["event"])
+        try:
+            urllib.request.urlopen(address.rsplit("/", 2)[0] + "/", timeout=5)
+            guarded = False
+        except urllib.error.HTTPError as e:
+            guarded = e.code == 404
+        seen = {e["ev"]: e.get("data") for e in events}
+        check("mcode watch streams a role's judgement, ranking and run",
+              guarded and "<title>mcode watch</title>" in page
+              and [e["ev"] for e in events if e["ev"] in ("start", "listed", "judge", "rank", "pick", "model", "end")]
+              == ["start", "listed", "judge", "rank", "pick", "model", "end"]
+              and seen["start"] == {"role": "task", "task": "look", "auto": True}
+              and seen["judge"]["kind"] == "light" and {"word": "Small", "strong": False} in seen["judge"]["words"]
+              and seen["rank"][seen["pick"]["index"]]["model"] == "wide-5-flash"
+              and seen["end"] == {"ok": True}, events)
+    finally:
+        watcher.kill()
+        watcher.wait()
+    mock.models, elsewhere.models = [{"id": "embed-1"}], [{"id": "embed-2"}]
     roles("settings", "role", "set", "task", "--prompt", "Something else.")
-    r = deciding([reply("no idea")], [reply("parent answer"), reply("Done.")])
+    r = picked([reply("parent answer")])
     check("without a usable pick the subagent keeps its parent's model",
-          r.returncode == 0 and len(mock.requests) == 4 and not elsewhere.requests
-          and mock.requests[2][0]["model"] == "mock-1"
-          and "Something else." in mock.requests[2][0]["messages"][0]["content"], (r.stderr, mock.requests))
+          r.returncode == 0 and len(mock.requests) == 3 and not elsewhere.requests
+          and mock.requests[1][0]["model"] == "mock-1"
+          and "Something else." in mock.requests[1][0]["messages"][0]["content"], (r.stderr, mock.requests))
+    mock.models = [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]
     roles("settings", "role", "unset", "task")
 
     mock.reset([execute("c1", "m.agent --provider groq --model other-1 'look'\nm.agent --model=mock-2 'look'\n"
@@ -488,7 +543,7 @@ try:
     r = run("-p", "delegate", environ=role_env)
     check("an unknown role names the real ones and sends nothing",
           r.returncode == 0 and len(mock.requests) == 2
-          and 'no role "nope"; choose from: fast, deep' in mock.requests[1][0]["messages"][3]["content"]
+          and 'no role "nope"; choose from: default, fast, deep' in mock.requests[1][0]["messages"][3]["content"]
           and not (tmp / "after-role").exists(), (r.stderr, mock.requests))
 finally:
     elsewhere.server.shutdown()
@@ -1639,6 +1694,7 @@ check("tool result precedes steering, exactly once",
       and sum(m.get("content") == "tool guidance" for m in messages) == 1,
       messages[-3:])
 
+read_until("double Ctrl-C exits")  # an earlier "Enter steers" may still be buffered
 send("cancel please\r")
 read_until("Enter steers")
 send("lost guidance\r")
@@ -1687,6 +1743,65 @@ check("inline rendering leaves results and the script's own fd 3 alone",
       and (tmp / "own.txt").read_text() == "", mock.requests[1][0]["messages"][-1])
 send("/quit\r")
 check("inline session exits 0", proc.wait(timeout=5) == 0)
+
+# A language server colours what a script adds, and can't hold a session up.
+lsp_bin = tmp / "lsp-bin"
+lsp_bin.mkdir()
+(lsp_bin / "zls").write_text("""#!/usr/bin/env python3
+import json, os, sys, time
+open(os.environ["FAKE_LSP_PID"], "w").write(str(os.getpid()))
+if os.environ["FAKE_LSP"] == "silent":
+    time.sleep(60)
+def send(**m):
+    body = json.dumps({"jsonrpc": "2.0", **m}).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\\r\\n\\r\\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+while line := sys.stdin.buffer.readline():
+    size = int(line.split(b":")[1])
+    sys.stdin.buffer.readline()
+    m = json.loads(sys.stdin.buffer.read(size))
+    if m.get("method") == "initialize":
+        send(id=m["id"], result={"capabilities": {"semanticTokensProvider": {"legend": {"tokenTypes": ["parameter"]}}}})
+    elif m.get("method") == "textDocument/semanticTokens/full":
+        send(id="ask", method="workspace/configuration", params={"items": [{}]})
+        send(id=m["id"], result={"data": [0, 6, 6, 0, 0]})
+""")
+(lsp_bin / "zls").chmod(0o755)
+for kind in ("works", "silent"):
+    lsp_pid = tmp / f"lsp-{kind}.pid"
+    mock.reset([execute("l1", "m.write colour.zig <<'EOF'\nconst wanted = 1;\nEOF"), reply("Coloured.")])
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    proc = spawn_tty(slave, environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}", "FAKE_LSP": kind, "FAKE_LSP_PID": str(lsp_pid)})
+    os.close(slave)
+    buf = b""
+    read_until("double Ctrl-C exits")
+    send("colour it\r")
+    seen = read_until("Coloured.")
+    check(f"a language server that {kind} leaves the card readable, coloured when it answers",
+          b"1 + const wanted = 1;" in re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", seen)
+          and (b"38;5;180" in seen) == (kind == "works"), seen)
+    send("/quit\r")
+    check("the session exits 0", proc.wait(timeout=5) == 0)
+    try:
+        os.kill(int(lsp_pid.read_text()), 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+    check("its server goes with it", not alive)
+
+# Only an interactive session has cards to colour.
+for flags in (["-p"], ["--json"]):
+    lsp_pid = tmp / "lsp-headless.pid"
+    mock.reset([execute("l1", "m.write colour.zig <<'EOF'\nconst wanted = 1;\nEOF\nm.agent 'child write'"),
+                execute("l2", "m.write child.zig <<'EOF'\nconst wanted = 1;\nEOF"),
+                reply("Child wrote."), reply("Wrote.")])
+    r = run(*flags, "write it", environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}",
+                                         "FAKE_LSP": "works", "FAKE_LSP_PID": str(lsp_pid)})
+    check(f"{flags[0]} and its subagents never start a language server",
+          r.returncode == 0 and len(mock.requests) == 4 and (tmp / "child.zig").exists()
+          and not lsp_pid.exists(), (r.returncode, r.stderr))
+    (tmp / "child.zig").unlink()
 
 # A terminal outlives its script and turn, and the user can join the same one.
 if shutil.which("tmux"):
@@ -1914,7 +2029,7 @@ for line in r.stdout.splitlines()[1:]:
     fields = line.split()
     provider_ids.append(fields[1] if fields[0] == "*" else fields[0])
 expected_providers = [
-    "claude", "chatgpt", "copilot", "openrouter", "anthropic", "openai",
+    "claude", "chatgpt", "copilot", "muse-code", "openrouter", "anthropic", "openai",
     "google", "xai", "deepseek", "mistral", "groq", "cerebras", "together",
     "fireworks", "nvidia", "huggingface", "moonshot", "zai", "baseten",
     "deepinfra", "inception", "minimax", "nebius", "novita", "ollama-cloud",
@@ -1922,8 +2037,8 @@ expected_providers = [
     "muse", "stepfun", "stepfun-plan",
     "ollama", "lmstudio", "llamacpp",
 ]
-check("providers lists exactly 37 providers with auth methods",
-      provider_ids == expected_providers and len(set(provider_ids)) == 37
+check("providers lists exactly 38 providers with auth methods",
+      provider_ids == expected_providers and len(set(provider_ids)) == 38
       and "*  groq" in r.stdout and "key saved" in r.stdout
       and "oauth/key" in r.stdout and "local/key" in r.stdout
       and "NVIDIA_API_KEY" in r.stdout and "AI_GATEWAY_API_KEY" in r.stdout,
@@ -1948,7 +2063,7 @@ check("logout", r.returncode == 0 and "groq" not in json.loads(auth_file.read_te
 # Zig tests. Every provider that accepts a key, including local servers,
 # logs in here and must send that exact key to its models endpoint.
 mock.reset([])
-key_providers = expected_providers[3:]
+key_providers = expected_providers[4:]
 failures = []
 for ident in key_providers:
     args = ["login", ident, "--base-url", mock.url]
@@ -2043,7 +2158,7 @@ def run_usage(environ, *args):
 
 r = bare("modes")
 check("modes covers every provider",
-      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:38]] == expected_providers,
+      r.returncode == 0 and [l.split()[0] for l in r.stdout.splitlines()[1:39]] == expected_providers,
       r.stdout)
 sent = {}
 for ident, mode, model in (
@@ -2328,12 +2443,21 @@ wait_requests(1)
 send("/settings\r")
 panel = read_until("Esc close")
 in_flight = len(mock.requests) == 1
-send("\x1b[B\r")                       # model: fetch the live catalog
-catalog = read_until("Type to filter") + read_until("mock-2")
-catalog_in_flight = (not settings_gate.is_set() and len(mock.gets) == 1
-                     and mock.gets[0][0] == "/v1/models")
-send("\x1b[B\r")                       # mock-1 started selected; choose mock-2
-read_until("Saved mock-2")
+send("\x1b[B\r")                       # roles, with default first
+screens = read_until("what mcode starts on")
+send("\r")
+screens += read_until("Role default")
+send("\r")                              # default's picker fetches every live catalog
+screens += read_until("Model for default")
+catalog = read_until("Type to filter") + read_until("groq/mock-2")
+catalog_in_flight = (not settings_gate.is_set() and len(mock.gets) == 2
+                     and all(path == "/v1/models" for path, _ in mock.gets))
+send("\x1b[B\r")                       # custom/mock-1 started selected; choose custom/mock-2
+read_until("Saved custom/mock-2")
+send(b"\x1b")
+read_until("Add a role")
+send(b"\x1b")
+read_until("Provider login")
 send(b"\x1b")
 read_until("Enter steers")
 settings_gate.set()
@@ -2344,7 +2468,7 @@ send("/settings\r")
 read_until("Provider login")
 send("\r")
 read_until("Choose a provider")
-send("\x1b[B" * 10 + "l")              # Groq
+send("\x1b[B" * 11 + "l")              # Groq
 read_until("Paste or type the API key")
 send("new-secret\r")
 login_output = read_until("Type to filter")
@@ -2367,7 +2491,10 @@ saved = json.loads(settings_file.read_text())
 credentials = json.loads((tmp / "settings-config" / "auth.json").read_text())
 check("/settings only logs in and chooses live catalog models",
       proc.wait(timeout=5) == 0 and b"/settings" in seen and in_flight
-      and catalog_in_flight and b"Provider login" in panel and b"Model" in panel
+      and catalog_in_flight and b"Provider login" in panel and b"Model roles" in panel
+      and "default · 5 roles".encode() in panel
+      and b"what mcode starts on" in screens and b"Model for default" in screens
+      and b"custom/mock-1" in catalog and b"groq/mock-1" in catalog and b"auto" not in catalog
       and not any(word in panel for word in (b"base-url", b"protocol", b"trace"))
       and "this session keeps running".encode() in panel
       and b"mock-1" in catalog and b"mock-2" in catalog
@@ -2376,8 +2503,8 @@ check("/settings only logs in and chooses live catalog models",
       and saved == {"provider": "groq", "model": "mock-2", "trace": False, "stats": False}
       and credentials["providers"]["groq"]["key"] == "new-secret"
       and credentials["providers"]["groq"]["base_url"] == mock.url
-      and len(mock.gets) == 2
-      and mock.gets[1][1].get("Authorization") == "Bearer new-secret",
+      and len(mock.gets) == 3
+      and mock.gets[2][1].get("Authorization") == "Bearer new-secret",
       (seen, panel, catalog, login_output, mock.requests, mock.gets, saved))
 
 before_roles = settings_file.read_text()
@@ -2427,6 +2554,62 @@ check("headless runs ignore token stats even when they're on",
       and all("stream_options" not in body for body, _ in mock.requests)
       and all(r.returncode == 0 and "tok/s" not in r.stdout + r.stderr for r in headless),
       (mock.requests, [(r.stdout, r.stderr) for r in headless]))
+
+# A theme previews in the panel, repaints the visible transcript when it
+# closes, and comes back next start. Headless bytes don't move.
+bad_theme = configured("settings", "set", "theme", "chartreuse")
+mock.reset([reply("Themed.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
+proc = spawn_tty(slave, [MCODE], environ={**settings_env, "COLORTERM": "truecolor"})
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send("!echo shell before the theme\r")
+read_until("shell before the theme")
+read_until("48;2;26;29;30m  shell")        # settled output, not the spinner
+send("/settings theme\r")
+read_until("fix the failing test")
+send("\x1b[B\x1b[B")                     # Terminal -> Mocha -> Dracula
+preview = read_until("Dark and vivid")
+send(b"\x1b")                              # back without keeping it
+restored = read_until("colours for the chat")
+send(b"\x1b")
+read_until("Ask mcode…")
+send("/settings theme\r")
+read_until("fix the failing test")
+send("\x1b[B\x1b[B")
+read_until("Dark and vivid")
+send("\r")
+read_until("Theme Dracula")
+send(b"\x1b")
+repainted = read_until("Ask mcode…")
+send("/exit\r")
+theme_exit = proc.wait(timeout=5)
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
+proc = spawn_tty(slave, [MCODE], environ={**settings_env, "COLORTERM": "truecolor"})
+os.close(slave)
+buf = b""
+restarted = read_until("double Ctrl-C exits")
+send("/exit\r")
+headless_themed = configured("-p", "go")
+# The shell row is the real session, not the sample beside the list:
+# hovering a theme has to repaint it before anything is kept, and Esc
+# has to bring its saved colours back just as promptly.
+check("the panel previews a theme on the session itself, and the next start keeps it",
+      bad_theme.returncode == 2 and "dracula" in bad_theme.stderr
+      and b"38;2;139;233;253" in preview
+      and b"shell before the theme" in preview and b"48;2;51;53;68" in preview
+      and b"shell before the theme" in restored and b"48;2;26;29;30" in restored
+      and b"48;2;51;53;68" in repainted and b"shell before the theme" in repainted
+      and theme_exit == 0 and proc.wait(timeout=5) == 0
+      and json.loads(settings_file.read_text())["theme"] == "dracula"
+      and b"38;2;255;121;198" in restarted
+      and headless_themed.returncode == 0 and "\x1b" not in headless_themed.stdout,
+      (bad_theme.stdout, bad_theme.stderr, preview[-400:], restored[-400:], repainted[-400:],
+       restarted[:400], headless_themed.stdout, settings_file.read_text()))
+configured("settings", "unset", "theme")
 
 # A tiny terminal, so bottom anchoring is asserted on screen rows rather
 # than on the arithmetic believed to imply them: line feeds scroll real
@@ -2524,10 +2707,10 @@ pump(settle=.3)
 send(b"\x7f")
 (tmp / "go-bottom").touch()
 lines = pump("tall line 29", settle=.4)
-blank_run = run = 0
+blank_run = streak = 0
 for x in screen.scrollback:
-    run = run + 1 if not x else 0
-    blank_run = max(blank_run, run)
+    streak = streak + 1 if not x else 0
+    blank_run = max(blank_run, streak)
 check("a tall turn scrolls transcript, not padding, into scrollback",
       lines[12].startswith("╭") and "double Ctrl-C exits" in lines[15]
       and any("tall line 0" in x for x in screen.scrollback) and blank_run <= 2,
@@ -2685,7 +2868,7 @@ def capped_run(ident, *args):
                           cwd=tmp, env=cap_env, capture_output=True, text=True, timeout=15)
 cap_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "cap-config")}
 wrong = []
-for ident in expected_providers[3:]:
+for ident in expected_providers[4:]:
     if ident == "anthropic":
         continue
     login = subprocess.run([MCODE, "login", ident, "--base-url", mock.url, "--model", "m", "--api-key", "-"],
@@ -2732,6 +2915,132 @@ r = subprocess.run(base + ["--protocol", "anthropic", "-p", "go"], cwd=tmp, env=
                    capture_output=True, text=True, timeout=15)
 check("a refused Anthropic cap steps down",
       r.returncode == 0 and [b["max_tokens"] for b, _ in mock.requests] == [16384, 8192], (r.stderr, mock.requests))
+
+# Muse Code runs as its own client; a stand-in for `muse` records each call.
+muse_bin = tmp / "muse-bin"
+muse_bin.mkdir()
+(muse_bin / "muse").write_text("""#!/usr/bin/env python3
+import json, os, signal, sys, time
+a = sys.argv[1:]
+log = os.environ["MUSE_LOG"]
+if a == ["usage"]: sys.exit(0 if os.path.exists(log + ".in") else 1)
+if a == ["login"]: open(log + ".in", "w").close(); print("Approve code AB-12"); sys.exit(0)
+if a == ["exec", "--list-models"]: print("muse-spark-1.3\\nmuse-wonder-1.0"); sys.exit(0)
+o = dict(zip(a[2::2], a[3::2]))
+prompt = open(o["--prompt-file"]).read()
+images = [a[i + 1] for i, x in enumerate(a) if x == "--image"]
+for p in images:  # the real muse refuses the whole turn over one of these
+    try: open(p, "rb").read()
+    except OSError as e: print(f"failed to read --image {p}: {e.strerror} (os error {e.errno})", file=sys.stderr); sys.exit(1)
+with open(log, "a") as f: f.write(json.dumps([o["--session-id"], o["--model"], prompt, "META_API_KEY" in os.environ, os.environ.get("MCODE_AGENT_ID", ""), os.environ.get("MCODE_EXE", ""), images]) + "\\n")
+if "inbox-" in prompt:
+    # Muse Code's own shell, which is the only way it can reach the inbox.
+    import subprocess
+    exe = os.environ["MCODE_EXE"]
+    subprocess.run([exe, "inbox", "name", "muse-lexer-split", "Splitting from Muse"], check=True)
+    if "inbox-send-test" in prompt:
+        subprocess.run([exe, "inbox", "send", "fix-auth-refresh", "Token.tag from Muse"], check=True)
+    if "inbox-self-test" in prompt:
+        shell = {k: v for k, v in os.environ.items() if k != "MCODE_AGENT_ID"}
+        subprocess.run([exe, "inbox", "send", "muse-lexer-split", "shell mail while busy"], env=shell, check=True)
+def say(t, **p): print(json.dumps({"payload_type": t, "payload": p}), flush=True)
+if "fail" in prompt.split(): say("run.terminal.failed", reason="out of quota"); sys.exit(1)
+if "hang" in prompt.split():
+    signal.signal(signal.SIGINT, lambda *_: (open(log + ".int", "w").close(), os._exit(130)))
+    say("run.output.delta", text="Partial."); time.sleep(60)
+say("task.lifecycle.proposed", event={"task_id": "t", "task_kind": "tool.bash"})
+say("task.lifecycle.started", event={"task_id": "t", "background_target": {"tool_call_id": "c"}})
+say("tool.result", call_id="c", text=json.dumps({"command": "cat data.txt", "exit_code": 0, "output": "41"}), correlation_facts={"tool_name": "bash", "outcome": "success"})
+say("run.output.delta", text="Muse answer.")
+say("run.usage", models=[{"model": o["--model"], "input_tokens": 9, "output_tokens": 2}])
+say("run.terminal.completed", text="Muse answer.")
+""")
+(muse_bin / "muse").chmod(0o755)
+muse_log = tmp / "muse.log"
+muse_env = {**env, "PATH": f"{muse_bin}:{env['PATH']}", "MUSE_LOG": str(muse_log),
+            "META_API_KEY": "must-not-bill", "MCODE_CONFIG_DIR": str(tmp / "muse-config")}
+def muse_run(*args, stdin=None, environ=None):
+    return subprocess.run([MCODE, *args], cwd=tmp, env=environ or muse_env, input=stdin,
+                          capture_output=True, text=True, timeout=20)
+def muse_calls():
+    return [json.loads(line) for line in muse_log.read_text().splitlines()] if muse_log.exists() else []
+r = muse_run("login", "muse-code")
+check("muse-code signs in through muse", r.returncode == 0 and "Approve code AB-12" in r.stdout
+      and "Signed in to Muse Code" in r.stdout, (r.stdout, r.stderr))
+check("muse-code lists muse's models", muse_run("models", "muse-code").stdout == "muse-spark-1.3\nmuse-wonder-1.0\n")
+r = muse_run("--json", "-p", "read it")
+events = [json.loads(line) for line in r.stdout.splitlines()]
+check("a muse-code turn shows its tools and answer",
+      r.returncode == 0 and [e["type"] for e in events] == ["tool_start", "tool_end", "text", "done"]
+      and events[0]["display"] == "cat data.txt" and events[1]["output"] == "41", (r.stdout, r.stderr))
+check("muse gets the prompt without the billed key",
+      len(muse_calls()) == 1 and muse_calls()[0][1] == "muse-spark-1.3"
+      and muse_calls()[0][2].endswith("read it") and not muse_calls()[0][3], muse_calls())
+# A marker is plain text, so a pasted transcript can quote mcode's own
+# example and name a file that never existed here. The readable picture
+# still goes, the missing and corrupt ones just warn, and the turn runs
+# instead of dying on --image and failing again on every `.` resend.
+image_dir = Path(env["XDG_STATE_HOME"]) / "mcode" / "images"
+image_dir.mkdir(parents=True, exist_ok=True)
+real_image = image_dir / "1111111111111111.png"
+real_image.write_bytes(png)
+(image_dir / "2222222222222222.png").write_text("not a picture")
+r = muse_run("-p", "look at [Image 0123456789abcdef.png] and [Image 1111111111111111.png]"
+             " and [Image 2222222222222222.png]")
+check("a marker without a readable image doesn't stop a muse turn",
+      r.returncode == 0 and "Muse answer." in r.stdout
+      and "image 0123456789abcdef.png not sent (FileNotFound)" in r.stderr
+      and "image 2222222222222222.png not sent (not a supported image)" in r.stderr
+      and muse_calls()[-1][6] == [str(real_image)]
+      and muse_calls()[-1][2].endswith("[Image 2222222222222222.png]"),
+      (r.returncode, r.stdout, r.stderr, muse_calls()))
+r = muse_run("-p", "please fail now")
+check("a failed muse turn says why", r.returncode == 1 and "out of quota" in r.stderr, (r.stdout, r.stderr))
+r = muse_run("--no-tools", "-p", "x")
+check("muse-code refuses to run without tools", r.returncode == 1 and "always has its own tools" in r.stderr, r.stderr)
+bare_bin = tmp / "bare-bin"
+bare_bin.mkdir()
+(bare_bin / "env").symlink_to(shutil.which("env"))
+r = muse_run("-p", "x", environ={**muse_env, "PATH": str(bare_bin)})
+check("a missing muse command is named", r.returncode == 1 and "isn't installed" in r.stderr, r.stderr)
+
+muse_log.unlink()
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 90, 0, 0))
+proc = spawn_tty(slave, [MCODE], muse_env)
+os.close(slave)
+screen = Screen(20, 90)
+pump("double Ctrl-C exits")
+send("first question\r")
+lines = pump("Muse answer.")
+check("the TUI shows what muse ran", any("cat data.txt" in x for x in screen.scrollback + lines), lines)
+pump(settle=.3)
+send("hang here\r")
+pump("Partial.")
+send(b"\x03")
+deadline = time.time() + 8
+while not Path(str(muse_log) + ".int").exists() and time.time() < deadline:
+    pump(settle=.1)
+check("Ctrl-C lets muse stop itself", Path(str(muse_log) + ".int").exists())
+pump(settle=.5)
+send("second question\r")
+deadline = time.time() + 8
+while len(muse_calls()) < 3 and time.time() < deadline:
+    pump(settle=.1)
+calls = muse_calls()
+check("one muse session carries the conversation, and only news is sent",
+      len(calls) == 3 and len({c[0] for c in calls}) == 1 and calls[2][2] == "second question", calls)
+pump(settle=.5)
+send("/new\r")
+pump(settle=.5)
+send("third question\r")
+deadline = time.time() + 8
+while len(muse_calls()) < 4 and time.time() < deadline:
+    pump(settle=.1)
+check("/new starts another muse session", len(muse_calls()) == 4 and muse_calls()[3][0] != calls[0][0], muse_calls())
+pump(settle=.5)
+send("/exit\r")
+check("the muse-code session exits cleanly", proc.wait(timeout=5) == 0)
 
 # Live m.todo panel, /todo toggle mid-turn, resize compaction, persistence,
 # settling to a single line, and /new reset.
@@ -3276,6 +3585,164 @@ check("a plugin command sends its prompt",
 collect(.3)
 send("/quit\r")
 check("a session with plugins exits cleanly", proc.wait(timeout=5) == 0)
+
+# --- Messages between agents --------------------------------------------------
+def inbox_cli(*args, stdin=""):
+    return subprocess.run([MCODE, "inbox", *args], cwd=tmp, env=env, input=stdin,
+                          capture_output=True, text=True, timeout=10)
+
+
+def headless(prompt):
+    return subprocess.run([*base, "-p", prompt], cwd=tmp, env=env, capture_output=True, text=True, timeout=15)
+
+
+# A busy agent gets a message with its next request, and wait stops for one.
+mock.reset([
+    execute("i1", "m.inbox name 'Parser rewrite' 'Splitting the lexer'\nm.inbox list\n"
+                  "(sleep .3; env -u MCODE_AGENT_ID \"$__mcode_exe\" inbox send parser-rewrite 'from a shell') >/dev/null &\n"
+                  "m.inbox wait 5"),
+    reply("Got it."),
+])
+r = headless("please rewrite the old parser")
+last = mock.requests[-1][0]["messages"]
+check("an agent names itself and a message follows its tool result",
+      r.returncode == 0 and len(mock.requests) == 2
+      and "m.inbox name NAME" in mock.requests[0][0]["messages"][0]["content"]
+      and "parser-rewrite (you)\tworking" in last[3]["content"] and "Splitting the lexer" in last[3]["content"]
+      and "a message arrived" in last[3]["content"]
+      and last[4]["role"] == "user" and last[4]["content"].endswith("from a shell"), (r.stderr, last))
+check("an agent that exits leaves the list", "no agents are running" in inbox_cli().stdout)
+
+mock.reset([reply("Ready.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send("please fix the auth refresh\r")
+read_until("Ready.")
+collect(.3)
+listed = inbox_cli("list").stdout
+check("the first prompt names a session", "\tfix-auth-refresh\tidle\t" in listed, listed)
+send("half a draft")
+collect(.3)
+mock.reset([
+    execute("i2", "m.inbox name lexer-split\nm.inbox send fix-auth-refresh $'Token.kind is now Token.tag\\n\\nThe parser moved with it.'"),
+    reply("Mail handled."), reply("Mail handled."),
+])
+r = headless("tell the other agent")
+shown = read_until("✉") + read_until("from lexer-split: Token.kind is now Token.tag …")
+shown += read_until("Mail handled.")
+wait_requests(3)
+got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another mcode agent" in b["messages"][-1]["content"]]
+check("a message starts a turn in an idle session",
+      r.returncode == 0 and len(got) == 1 and "lexer-split (id " in got[0]
+      and got[0].endswith("Token.kind is now Token.tag\n\nThe parser moved with it.")
+      and b"The parser moved with it." not in shown,
+      (r.stderr, mock.requests))
+collect(.3)
+mock.reset([reply("Draft kept.")])
+send(" finished\r")
+read_until("Draft kept.")
+check("a message leaves the draft alone",
+      mock.requests[0][0]["messages"][-1]["content"] == "half a draft finished", mock.requests)
+collect(.3)
+mock.reset([reply(f"Round {i}.") for i in range(1, 11)] + [reply("User back.")])
+for i in range(1, 11):
+    inbox_cli("send", "fix-auth-refresh", stdin=f"ping {i}\n")
+    read_until(f"Round {i}.")
+read_until("New messages wait until your next prompt")
+inbox_cli("send", "fix-auth-refresh", "ping 11")
+collect(.5)
+stopped = len(mock.requests)
+send("carry on\r")
+read_until("User back.")
+collect(.5)
+last = mock.requests[-1][0]["messages"]
+# The held-back message rides that prompt. It doesn't get a turn of its own.
+check("messages can't keep a session running without the user",
+      stopped == 10 and len(mock.requests) == 11 and last[-2]["content"] == "carry on"
+      and last[-1]["content"].endswith("ping 11"), (stopped, len(mock.requests), last[-2:]))
+collect(.3)
+send("/quit\r")
+check("a session with an inbox exits cleanly",
+      proc.wait(timeout=5) == 0 and "no agents are running" in inbox_cli().stdout)
+r = inbox_cli("send", "nobody", "hi")
+check("a message to nobody fails", r.returncode == 1 and "no running agent" in r.stderr, r.stderr)
+
+# Muse Code runs its own tools, so it reaches the inbox from its shell, and
+# mail that lands during its turn is the next thing it reads.
+before = len(muse_calls())
+r = muse_run("-p", "inbox-self-test")
+calls = muse_calls()[before:]
+check("a headless muse-code agent names itself and reads its mail",
+      r.returncode == 0 and len(calls) == 2
+      and '"$MCODE_EXE" inbox name' in calls[0][2] and "never poll" in calls[0][2]
+      and calls[0][4].isdigit() and calls[0][5].endswith("/exe")
+      and calls[1][2].endswith("shell mail while busy") and calls[0][0] == calls[1][0],
+      (r.returncode, r.stderr, calls))
+check("the muse agent that exits leaves the list", "no agents are running" in inbox_cli().stdout)
+
+mock.reset([reply("Ready again.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+buf = b""
+read_until("double Ctrl-C exits")
+send("please fix the auth refresh\r")
+read_until("Ready again.")
+collect(.3)
+mock.reset([reply("Muse mail handled.")])
+r = muse_run("-p", "inbox-send-test")
+read_until("✉")
+read_until("from muse-lexer-split: Token.tag from Muse")
+read_until("Muse mail handled.")
+got = mock.requests[-1][0]["messages"][-1]["content"]
+check("a muse-code agent's message carries its name and a way back",
+      r.returncode == 0 and "another mcode agent, muse-lexer-split (id " in got
+      and "use m.inbox send " in got and got.endswith("Token.tag from Muse"), (r.stderr, got))
+collect(.3)
+send("/quit\r")
+check("both sessions leave nothing behind",
+      proc.wait(timeout=5) == 0 and "no agents are running" in inbox_cli().stdout)
+
+# --- footer logo -----------------------------------------------------------
+# A terminal with graphics placeholders gets the provider's logo and a
+# readable model name; the exact ID stays in /model, and a plain terminal
+# never sees an image transmission at all.
+for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    graphics_env = {**env, "TERM": term, "ANTHROPIC_API_KEY": "fake",
+                    "MCODE_CONFIG_DIR": str(tmp / "footer-config")}
+    graphics_env.pop("TMUX", None)
+    proc = spawn_tty(slave, [MCODE, "--provider", "anthropic", "--model", "claude-opus-5-6"],
+                     environ=graphics_env)
+    os.close(slave)
+    buf = b""
+    startup = read_until("double Ctrl-C exits") + collect(.2)
+    if drawn:
+        check("ghostty footer draws the logo beside a readable name",
+              b"\x1b_Ga=T,U=1,q=2,f=32,s=64,v=64,c=2,r=1,i=" in startup
+              and startup.decode("utf-8", "replace").count(chr(0x10eeee)) == 2
+              and b"Claude Opus 5.6" in startup
+              and b"anthropic/claude-opus-5-6" not in startup, startup[-800:])
+        # Clearing deletes the terminal's images, so the logo goes out again.
+        send(b"\x0c")
+        cleared = collect(.5)
+        send("/model\r")
+        shown = read_until("anthropic/claude-opus-5-6")
+        check("a clear resends the logo and /model keeps the exact ID",
+              b"\x1b_Ga=T,U=1" in cleared and b"Claude Opus 5.6" in cleared
+              and b"anthropic/claude-opus-5-6" in shown, cleared[-800:])
+    else:
+        check("a plain terminal keeps the exact footer",
+              b"\x1b_G" not in startup and b"anthropic/claude-opus-5-6" in startup,
+              startup[-800:])
+    send("/quit\r")
+    check(f"footer session exits cleanly on {term}", proc.wait(timeout=5) == 0)
 
 mock.server.shutdown()
 print(f"\n{passed} checks passed")

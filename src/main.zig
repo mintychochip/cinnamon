@@ -12,13 +12,18 @@ const settings_mod = @import("config/settings.zig");
 const Settings = settings_mod.Settings;
 const Agent = @import("agent/agent.zig").Agent;
 const Output = @import("ui/output.zig").Output;
+const theme = @import("ui/theme.zig");
 const session = @import("ui/interactive.zig");
 const reload = @import("ui/reload.zig");
 const modes = @import("provider/modes.zig");
 const pick = @import("config/pick.zig");
+const decide = @import("tools/decide.zig");
 const browser = @import("browser/browser.zig");
+const lsp = @import("tools/lsp.zig");
 const browser_install = @import("browser/browser_install.zig");
 const term = @import("tools/term.zig");
+const inbox_mod = @import("agent/inbox.zig");
+const watch = @import("ui/watch.zig");
 
 const usage =
     \\usage: mcode [options] [prompt...]
@@ -28,8 +33,11 @@ const usage =
     \\       mcode usage [--json]
     \\       mcode modes [provider]
     \\       mcode plugins
+    \\       mcode watch [--no-open]
     \\       mcode browser install | uninstall
+    \\       mcode lsp [install [language...]]
     \\       mcode terminal [name]
+    \\       mcode inbox [list] | send NAME|ID [TEXT]
     \\       mcode settings [list] | get <key> | set <key> <value> | unset <key>
     \\       mcode settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
     \\
@@ -128,6 +136,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (first) |word| if (eql(word, "browser"))
         return browser_install.run(arena, io, init.environ_map, out, err, args.next() orelse "");
+    if (first) |word| if (eql(word, "lsp")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |arg| try rest.append(arena, arg);
+        return lsp.run(arena, io, init.environ_map, out, err, rest.items);
+    };
     if (first) |word| if (eql(word, "terminal")) return term.attach(arena, io, init.environ_map, args.next() orelse "shared") catch |e| {
         const why = switch (e) {
             error.FileNotFound => "tmux isn't installed",
@@ -137,6 +150,13 @@ pub fn main(init: std.process.Init) !u8 {
         try err.print("mcode: can't open the terminal: {s}\n", .{why});
         try err.flush();
         return 1;
+    };
+
+    if (first) |word| if (eql(word, "inbox")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        try rest.append(arena, "inbox");
+        while (args.next()) |arg| try rest.append(arena, arg);
+        return script.worker(init.gpa, arena, io, init.environ_map, out, err, rest.items, harness);
     };
 
     // Usage is a local report. It shouldn't load credentials or read stdin.
@@ -172,6 +192,14 @@ pub fn main(init: std.process.Init) !u8 {
     // Settings are local too, and they have to stay reachable when the
     // credential file is the thing that's broken.
     var saved = try Settings.init(arena, io, init.environ_map);
+    if (first) |word| if (eql(word, "watch")) {
+        var open = true;
+        while (args.next()) |arg| {
+            if (eql(arg, "--no-open")) open = false else return usageError(err, "unexpected argument {s}", .{arg});
+        }
+        if (!try loadSettings(&saved, err)) return 1;
+        return watch.run(init.gpa, arena, io, &saved, open, out, err);
+    };
     if (first) |word| if (eql(word, "settings")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
@@ -203,6 +231,11 @@ pub fn main(init: std.process.Init) !u8 {
     if (first) |word| if (eql(word, "--mcode-catalog")) {
         if (!try loadSettings(&saved, err)) return 1;
         return pick.printCatalog(init.gpa, &a, &saved, out, err);
+    };
+
+    if (first) |word| if (eql(word, "--mcode-kind")) {
+        if (!try loadSettings(&saved, err)) return 1;
+        return decide.printKind(&a, &saved, out);
     };
 
     // A subscription's use, asked for by a picker that can stop waiting.
@@ -249,24 +282,28 @@ pub fn main(init: std.process.Init) !u8 {
     var undecided: ?settings_mod.Role = null;
     if (options.role) |name| {
         if (!options.agent) return usageError(err, "--mcode-role is internal; use m.agent --role", .{});
-        const role = saved.findRole(name) catch |e| switch (e) {
-            error.Settings => {
-                try err.print("mcode: {s}\n", .{saved.message});
-                try err.flush();
-                return 1;
-            },
-            else => return e,
-        };
-        role_prompt = role.prompt orelse "";
-        if (options.agent_model != null) {
-            // Named for this run, so only the role's instructions and, unless
-            // that was named too, its provider still apply.
-            if (options.agent_provider == null) options.agent_provider = role.provider;
-        } else if (role.auto()) {
-            undecided = role;
-        } else {
-            moved = settings_mod.movesEndpoint(role, options.choice);
-            options.choice = settings_mod.roleChoice(role, options.choice);
+        // Default is the parent's own selection, which the flags already
+        // carried here, so naming it changes nothing.
+        if (!eql(name, settings_mod.default_role)) {
+            const role = saved.findRole(name) catch |e| switch (e) {
+                error.Settings => {
+                    try err.print("mcode: {s}\n", .{saved.message});
+                    try err.flush();
+                    return 1;
+                },
+                else => return e,
+            };
+            role_prompt = role.prompt orelse "";
+            if (options.agent_model != null) {
+                // Named for this run, so only the role's instructions and, unless
+                // that was named too, its provider still apply.
+                if (options.agent_provider == null) options.agent_provider = role.provider;
+            } else if (role.auto()) {
+                undecided = role;
+            } else {
+                moved = settings_mod.movesEndpoint(role, options.choice);
+                options.choice = settings_mod.roleChoice(role, options.choice);
+            }
         }
     }
     if (options.agent_model orelse options.agent_provider) |_| {
@@ -316,6 +353,10 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return usageError(err, "no prompt given", .{});
     }
 
+    if (options.agent) {
+        watch.init(arena, init.environ_map);
+        watch.send("start", .{ .role = options.role orelse "", .task = watch.clip(prompt, 600), .auto = undecided != null });
+    }
     if (undecided) |role| {
         // The first launch of a role can take a few seconds to decide, so
         // its row goes up before that.
@@ -355,7 +396,16 @@ pub fn main(init: std.process.Init) !u8 {
         .allocator = arena,
     };
     defer output.deinit();
+    var servers: lsp.Pool = .{ .gpa = init.gpa, .io = io, .env = init.environ_map };
+    defer servers.stop();
+    if (interactive and !eql(init.environ_map.get("MCODE_LSP") orelse "", "0")) output.servers = &servers;
     output.shading = .detect(init.environ_map.get("NO_COLOR"), init.environ_map.get("COLORTERM"));
+    // Only the chat draws, so only the chat gets a palette. Headless
+    // text and JSON keep their exact bytes whatever theme is saved.
+    if (interactive) {
+        theme.setShading(output.shading);
+        theme.use(if (saved.theme) |id| theme.find(id) else null);
+    }
     if (init.environ_map.get("MCODE_RETRIES")) |text|
         provider.retries = std.fmt.parseInt(u8, text, 10) catch
             return usageError(err, "MCODE_RETRIES must be a number from 0 to 255, not {s}", .{text});
@@ -369,6 +419,9 @@ pub fn main(init: std.process.Init) !u8 {
     const plugins: plugins_mod.Set = if (no_tools) .{} else try plugins_mod.load(arena, io, init.environ_map);
     // A session shows these itself, and a subagent's parent already has.
     if (!interactive and !options.agent) try plugins_mod.warn(plugins, err);
+    // Messages are an extra: without a state directory the agent still works.
+    var inbox: ?inbox_mod.Inbox = if (no_tools) null else inbox_mod.Inbox.open(init.gpa, arena, io, init.environ_map, options.agent, carried != null) catch null;
+    defer if (inbox) |*box| box.deinit();
     var agent: Agent = try .init(init.gpa, io, &provider, &output, config, depth, .{
         .harness = harness,
         .stats_dir = init.environ_map.get("MCODE_STATS_DIR"),
@@ -384,7 +437,8 @@ pub fn main(init: std.process.Init) !u8 {
         .system_prompt = system_prompt,
         .roles = try saved.rolesPrompt(),
         .plugins = plugins,
-        .drivers = try script.driversPrompt(arena, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), saved.decider != null),
+        .drivers = try script.driversPrompt(arena, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), decide.resolve(&saved) != null, inbox != null),
+        .inbox = if (inbox) |*box| box else null,
         .role = .{
             // Without a role, a model named for this run tells the rows apart.
             .name = options.role orelse options.agent_model orelse "",
@@ -653,13 +707,18 @@ fn eql(a: []const u8, b: []const u8) bool {
 test {
     _ = @import("core/json.zig");
     _ = @import("agent/goal.zig");
+    _ = inbox_mod;
     _ = @import("ui/project.zig");
     _ = @import("provider/limits.zig");
+    _ = @import("provider/muse.zig");
     _ = @import("ui/image.zig");
+    _ = @import("ui/logos.zig");
+    _ = @import("ui/model_name.zig");
     _ = @import("provider/sse.zig");
     _ = @import("tools/tools.zig");
     _ = @import("tools/change.zig");
     _ = @import("tools/term.zig");
+    _ = lsp;
     _ = @import("browser/browser_install.zig");
     _ = script;
     _ = provider_mod;
@@ -668,9 +727,11 @@ test {
     _ = reload;
     _ = modes;
     _ = pick;
-    _ = @import("tools/decide.zig");
+    _ = decide;
+    _ = watch;
     _ = usage_mod;
     _ = settings_mod;
+    _ = @import("ui/settings_overlay.zig");
     _ = @import("tools/web_search.zig");
     _ = @import("tools/context_tools.zig");
     _ = @import("agent/agent.zig");

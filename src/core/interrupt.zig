@@ -90,6 +90,11 @@ pub fn setChild(pid: i32) void {
     if (requested()) killChild();
 }
 
+/// For a child that was already asked to stop: only a further signal kills it.
+pub fn killChildNext(pid: i32) void {
+    child.store(pid, .seq_cst);
+}
+
 /// Must run before the child is reaped, or its pid could be reused.
 pub fn clearChild() void {
     child.store(0, .seq_cst);

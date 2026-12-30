@@ -36,7 +36,7 @@ const base = [_][]const u8{ "tmux", "-L", "mcode", "-f", "/dev/null" };
 fn cleanEnv(arena: Allocator, env: *const std.process.Environ.Map) !*std.process.Environ.Map {
     const copy = try arena.create(std.process.Environ.Map);
     copy.* = try env.clone(arena);
-    for ([_][]const u8{ "MCODE_AGENT_DEPTH", "MCODE_TRACE_RUN", "MCODE_TRACE_PARENT", "MCODE_STREAM_OPTIONS_REJECTED", "TMUX", "TMUX_PANE" }) |name|
+    for ([_][]const u8{ "MCODE_AGENT_DEPTH", "MCODE_AGENT_ID", "MCODE_TRACE_RUN", "MCODE_TRACE_PARENT", "MCODE_STREAM_OPTIONS_REJECTED", "TMUX", "TMUX_PANE" }) |name|
         _ = copy.swapRemove(name);
     return copy;
 }

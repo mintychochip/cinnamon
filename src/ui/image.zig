@@ -1,7 +1,10 @@
-//! Clipboard images. A paste saves the picture under the state directory
-//! and puts a marker such as `[Image 0123456789abcdef.png]` in the draft.
-//! The marker is plain text, so history, steering, resending and `/reload`
-//! carry it unchanged; the agent swaps in the picture when it sends.
+//! Images at both ends of a session. A clipboard paste saves the
+//! picture under the state directory and puts a marker such as
+//! `[Image 0123456789abcdef.png]` in the draft; the marker is plain
+//! text, so history, steering, resending and `/reload` carry it
+//! unchanged, and the agent swaps in the picture when it sends. The
+//! other way round, `Files` reads the local image a reply names in
+//! Markdown so the transcript can draw it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -163,6 +166,106 @@ pub const Clipboard = struct {
         return if (result.term.success()) result.stdout else error.NoImage;
     }
 };
+
+/// Local image files for the transcript. Only regular files load,
+/// relative to the working directory or `~/`, and a URL stays a link:
+/// a reply shouldn't be able to make the terminal fetch anything, and
+/// the model can download a picture itself when it wants one shown.
+///
+/// PNG, JPEG, GIF, BMP and SVG decode in the TUI library. Anything
+/// else — WebP, AVIF, HEIC, TIFF — goes through `ffmpeg` when the
+/// machine has it, the way language servers are an optional extra,
+/// and stays a link when it doesn't. The conversion runs once, when
+/// the line commits; the decoded picture is what gets kept.
+pub const Files = struct {
+    io: Io,
+    home: ?[]const u8,
+
+    pub fn source(f: *Files) tui.Pictures.Loader {
+        return .{ .ctx = f, .load = loadFile };
+    }
+
+    fn loadFile(ctx: *anyopaque, gpa: Allocator, named: []const u8) ?[]u8 {
+        const f: *Files = @ptrCast(@alignCast(ctx));
+        return f.read(gpa, named) catch null;
+    }
+
+    fn read(f: *Files, gpa: Allocator, named: []const u8) !?[]u8 {
+        const path = (try f.resolve(gpa, named)) orelse return null;
+        defer gpa.free(path);
+        const stat = Io.Dir.cwd().statFile(f.io, path, .{}) catch return null;
+        if (stat.kind != .file or stat.size == 0 or stat.size > tui.picture.max_bytes) return null;
+        const bytes = Io.Dir.cwd().readFileAlloc(f.io, path, gpa, .limited(tui.picture.max_bytes)) catch return null;
+        if (tui.picture.native(bytes)) return bytes;
+        defer gpa.free(bytes);
+        return f.convert(gpa, path);
+    }
+
+    /// The filesystem path a Markdown destination means, or null for
+    /// anything that isn't a local file.
+    fn resolve(f: *Files, gpa: Allocator, named: []const u8) !?[]u8 {
+        var rest = named;
+        if (std.mem.startsWith(u8, rest, "file://")) {
+            rest = rest[7..];
+            if (std.mem.startsWith(u8, rest, "localhost/")) rest = rest[9..];
+            if (!std.mem.startsWith(u8, rest, "/")) return null;
+        } else if (std.mem.find(u8, rest, "://") != null) {
+            return null;
+        }
+        const plain = try unescape(gpa, rest);
+        defer gpa.free(plain);
+        if (std.mem.startsWith(u8, plain, "~/")) {
+            const home = f.home orelse return null;
+            return try std.fs.path.join(gpa, &.{ home, plain[2..] });
+        }
+        if (plain.len == 0 or std.mem.findScalar(u8, plain, 0) != null) return null;
+        return try gpa.dupe(u8, plain);
+    }
+
+    fn convert(f: *Files, gpa: Allocator, path: []const u8) !?[]u8 {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const named = if (std.mem.startsWith(u8, path, "-"))
+            try std.fmt.allocPrint(arena, "./{s}", .{path})
+        else
+            path;
+        const result = std.process.run(arena, f.io, .{
+            .argv = &.{
+                "ffmpeg",  "-nostdin", "-v",        "error", "-protocol_whitelist", "file",
+                "-i",      named,      "-frames:v", "1",     "-f",                  "image2pipe",
+                "-vcodec", "png",      "-",
+            },
+            .stdout_limit = .limited(tui.picture.max_bytes),
+            .stderr_limit = .limited(64 * 1024),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        }) catch return null;
+        if (!result.term.success() or result.stdout.len == 0) return null;
+        const bytes: ?[]u8 = try gpa.dupe(u8, result.stdout);
+        return bytes;
+    }
+};
+
+/// Percent escapes in a Markdown destination, decoded. A bad escape
+/// stays as it was written, because a file can honestly be called
+/// `100%.png`.
+fn unescape(gpa: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '%' and i + 2 < text.len) {
+            if (std.fmt.parseInt(u8, text[i + 1 ..][0..2], 16)) |byte| {
+                try out.append(gpa, byte);
+                i += 3;
+                continue;
+            } else |_| {}
+        }
+        try out.append(gpa, text[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 test "only markers a paste could have made name a file" {
     const testing = std.testing;

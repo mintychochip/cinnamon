@@ -6,6 +6,8 @@ const json = @import("../core/json.zig");
 const image = @import("../ui/image.zig");
 const script = @import("../tools/script.zig");
 const goal = @import("goal.zig");
+const inbox_mod = @import("inbox.zig");
+const Inbox = inbox_mod.Inbox;
 const plugins_mod = @import("../config/plugins.zig");
 const explore = @import("explore.zig");
 const tools = @import("../tools/tools.zig");
@@ -18,6 +20,7 @@ const Reply = provider_mod.Reply;
 const Config = @import("../provider/auth.zig").Config;
 const modes = @import("../provider/modes.zig");
 const limits = @import("../provider/limits.zig");
+const muse = @import("../provider/muse.zig");
 
 const preamble =
     \\You are mcode, a coding agent working in the user's terminal.
@@ -98,6 +101,10 @@ pub const Agent = struct {
     answer: ?[]const u8 = null,
     /// A goal is set, so a verdict in the answer settles the task list too.
     in_goal: bool = false,
+    /// Where other agents' messages arrive; null when it couldn't be opened.
+    inbox: ?*const Inbox = null,
+    /// Turns in a row that a message started rather than the user.
+    mail_rounds: usize = 0,
 
     pub const Options = struct {
         harness: script.Harness = .a,
@@ -117,6 +124,7 @@ pub const Agent = struct {
         drivers: []const u8 = "",
         plugins: plugins_mod.Set = .{},
         role: Role = .{},
+        inbox: ?*const Inbox = null,
     };
 
     /// What a subagent was launched as; the name is empty without a role.
@@ -151,6 +159,7 @@ pub const Agent = struct {
             .drivers = options.drivers,
             .plugins = options.plugins,
             .role = options.role,
+            .inbox = options.inbox,
             .harness = options.harness,
             .stats_id = std.fmt.bytesToHex(id, .lower),
         };
@@ -230,12 +239,16 @@ pub const Agent = struct {
                 .sread_slim => sread_slim_system_prompt,
                 .a, .explore, .cache, .compact => system_prompt,
             };
+            // Muse Code has its own prompt and tools, so mcode's would only
+            // describe things it can't call.
+            const own = !a.usesMuse();
             break :sys try std.mem.concat(arena, u8, &.{
-                selected,
-                if (a.depth == 0 and a.out.mode == .tty) script.ask_prompt else "",
-                if (a.depth < script.max_depth) a.roles else "",
-                a.drivers,
-                try a.plugins.prompt(arena),
+                if (own) selected else "",
+                if (own and a.depth == 0 and a.out.mode == .tty) script.ask_prompt else "",
+                if (own and a.depth < script.max_depth) a.roles else "",
+                if (own) a.drivers else "",
+                if (!own and a.inbox != null) inbox_mod.shell_prompt else "",
+                if (own) try a.plugins.prompt(arena) else "",
                 role,
                 if (a.role.prompt.len > 0) "\n\nInstructions the user wrote for your role, " else "",
                 if (a.role.prompt.len > 0) a.role.name else "",
@@ -271,7 +284,7 @@ pub const Agent = struct {
                 try w.writeAll(",\"stream\":true");
                 if (a.disable_thinking) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
                 if (a.json_object) try w.writeAll(",\"response_format\":{\"type\":\"json_object\"}");
-                if (!a.no_tools) {
+                if (!a.no_tools and !a.usesMuse()) {
                     try w.writeAll(",\"tools\":");
                     try w.writeAll(script.schemasFor(.chat, a.harness));
                 }
@@ -354,19 +367,21 @@ pub const Agent = struct {
     pub fn runTyped(a: *Agent, prompt: []const u8, typed: []const u8) !void {
         a.answer = null;
         const before_prompt = a.body.writer.end;
-        const add_snapshot = a.harness == .explore and !a.explored;
+        const add_snapshot = a.harness == .explore and !a.explored and !a.usesMuse();
         if (add_snapshot) {
             _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const arena = a.scratch.allocator();
             const snapshot = try explore.snapshot(arena, a.io, Io.Dir.cwd());
             _ = try a.userMessage(try std.mem.concat(arena, u8, &.{ prompt, "\n\n", snapshot }), typed);
             a.explored = true;
-        } else _ = try a.userMessage(prompt, typed);
+        } else _ = try a.userMessage(prompt, if (a.usesMuse()) "" else typed);
         const after_prompt = a.body.writer.end;
         // Steering that brought images, until a request carrying it works.
         var steered: ?struct { from: usize, to: usize } = null;
         var recovering_truncated_calls = false;
         defer a.writeStats();
+        if (a.inbox) |box| box.setWorking(true, typed, before_prompt == a.prefix_len) catch |err| a.out.warn("inbox name not updated ({t})", .{err});
+        defer if (a.inbox) |box| box.setWorking(false, "", false) catch {};
         // The child process itself owns this lifecycle, so provider
         // failures and nested children report through the same fd 3.
         const child = a.out.mode == .agent;
@@ -388,6 +403,22 @@ pub const Agent = struct {
             .elapsed_ms = @intCast(@max(0, @divTrunc(Io.Clock.awake.now(a.io).nanoseconds - child_started, std.time.ns_per_ms))),
             .label = prompt,
         } }) catch {};
+
+        // Mail that's already waiting rides this turn's first request,
+        // rather than starting another turn once this one ends. That covers
+        // what the round limit held back, and what a queued task or a goal
+        // that only talked left behind.
+        _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const waiting = try a.takeMail(a.scratch.allocator(), false);
+        for (waiting) |text| try a.message("user", text);
+
+        if (a.usesMuse()) {
+            // Mail can't be read twice, so a Muse turn that fails before
+            // doing anything keeps it in the history and resends it.
+            try a.runMuse(typed, if (waiting.len > 0) a.body.writer.end else before_prompt);
+            child_ok = true;
+            return;
+        }
 
         while (true) {
             _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
@@ -462,6 +493,7 @@ pub const Agent = struct {
                         .model = a.config.chosenModel(),
                         .mode = a.config.mode,
                         .depth = a.depth,
+                        .agent_id = if (a.inbox) |box| box.id else "",
                         .output = a.out,
                         .trace_run = if (span_id != null) a.trace.?.runId() else null,
                         .trace_parent = span_id,
@@ -501,7 +533,8 @@ pub const Agent = struct {
             // Keep every tool result adjacent to its call. Multiple
             // submissions share the next request, even after a final answer.
             const guidance = try a.out.takeSteering();
-            if (results.items.len == 0 and guidance.len == 0) {
+            const mail = try a.takeMail(arena, results.items.len == 0);
+            if (results.items.len == 0 and guidance.len == 0 and mail.len == 0) {
                 a.answer = reply.text.items;
                 // Before `done`, which prints the list.
                 if (a.in_goal and goal.verdict(reply.text.items) == .done) a.out.finishTodo();
@@ -509,6 +542,7 @@ pub const Agent = struct {
                 child_ok = true;
                 return;
             }
+            for (mail) |letter| try a.message("user", letter);
             const from = a.body.writer.end;
             var images = false;
             for (guidance) |line| {
@@ -516,6 +550,165 @@ pub const Agent = struct {
             }
             if (images) steered = .{ .from = from, .to = a.body.writer.end };
         }
+    }
+
+    /// Messages for the next request. After a final answer an interactive
+    /// session leaves them for its prompt loop, so that whatever the user
+    /// queued goes first; a headless run would exit without reading them.
+    fn takeMail(a: *Agent, arena: Allocator, answered: bool) ![]const []const u8 {
+        const box = a.inbox orelse return &.{};
+        if (answered and (a.out.composer != null or a.mail_rounds >= inbox_mod.max_rounds)) return &.{};
+        const messages = try box.receive(arena);
+        if (answered and messages.len > 0) a.mail_rounds += 1;
+        const texts = try arena.alloc([]const u8, messages.len);
+        for (messages, texts, 0..) |m, *text, i| {
+            text.* = try m.prompt(arena, a.inboxCommand());
+            try a.out.mail(m.sender(), m.text, answered and i == 0);
+        }
+        return texts;
+    }
+
+    /// Muse Code runs its own tools, so it gets the inbox as a shell
+    /// command rather than one of mcode's functions.
+    pub fn inboxCommand(a: *const Agent) []const u8 {
+        return if (a.usesMuse()) inbox_mod.shell_command else "m.inbox";
+    }
+
+    fn usesMuse(a: *const Agent) bool {
+        return std.mem.eql(u8, a.config.id, muse.id);
+    }
+
+    const session_mark = "muse session ";
+
+    const Pasted = struct { bytes: []u8, kind: image.Kind };
+
+    /// The picture behind a marker, or null after a warning when there
+    /// isn't one worth sending. A marker is plain text, so one quoted
+    /// in code or a pasted transcript can name a file that never existed
+    /// here, and a real file can go away before the prompt goes out.
+    /// Neither should cost the whole turn.
+    fn pastedImage(a: *Agent, dir: []const u8, name: []const u8) !?Pasted {
+        const bytes = image.load(a.gpa, a.io, dir, name) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            a.out.warn("image {s} not sent ({t})", .{ name, err });
+            return null;
+        };
+        const kind = image.sniff(bytes) orelse {
+            a.gpa.free(bytes);
+            a.out.warn("image {s} not sent (not a supported image)", .{name});
+            return null;
+        };
+        return .{ .bytes = bytes, .kind = kind };
+    }
+
+    /// Image paths for `muse --image`. Muse refuses the whole turn over
+    /// a file it can't read, so only markers that pass the same check
+    /// the other providers use go on its command line. It reads the
+    /// file itself; loading it here is just the check, and it's cheap
+    /// next to the turn a bad path would waste.
+    fn museImages(a: *Agent, arena: Allocator, text: []const u8) ![]const []const u8 {
+        var images: std.ArrayList([]const u8) = .empty;
+        const dir = a.images_dir orelse return images.items;
+        var markers: image.Markers = .{ .text = text };
+        while (markers.next()) |name| {
+            const pasted = (try a.pastedImage(dir, name)) orelse continue;
+            a.gpa.free(pasted.bytes);
+            try images.append(arena, try std.fs.path.join(arena, &.{ dir, name }));
+        }
+        return images.items;
+    }
+
+    /// A turn for Muse Code, which runs its own tools and remembers its own
+    /// conversation. The history here only mirrors it, and holds the session
+    /// id so that `/reload` finds the conversation again.
+    fn runMuse(a: *Agent, typed: []const u8, rewind: usize) !void {
+        a.provider.status = null;
+        if (a.no_tools) {
+            a.body.writer.end = rewind;
+            return a.provider.fail("muse-code always has its own tools, so it can't be used without them; choose another provider, such as muse", .{});
+        }
+        var start = rewind;
+        var shown = typed;
+        while (true) {
+            // `shown` can point into the last round's arena.
+            const text = try a.gpa.dupe(u8, shown);
+            defer a.gpa.free(text);
+            _ = a.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+            const arena = a.scratch.allocator();
+            const images = try a.museImages(arena, text);
+            const session, const prompt = try a.unsentMuse(arena);
+            a.model_requests += 1;
+            if (a.out.composer != null) try a.out.beginRequest();
+            var result: muse.Result = .{};
+            muse.run(arena, a.io, .{
+                .session = session,
+                .model = a.config.model,
+                .prompt = prompt,
+                .images = images,
+                .own_group = a.depth == 0,
+                .agent_id = if (a.inbox) |box| box.id else "",
+            }, a.out, &result) catch |err| switch (err) {
+                error.Interrupted => {
+                    try a.message("assistant", try std.mem.concat(arena, u8, &.{ result.text.items, "\n[interrupted by the user]" }));
+                    return err;
+                },
+                error.OutOfMemory, error.WriteFailed => |e| return e,
+                else => result.failure = try std.fmt.allocPrint(arena, "couldn't run muse ({t})", .{err}),
+            };
+            a.tool_calls += result.tool_calls;
+            if (result.tokens.input != null) if (a.trace) |t| t.recordUsage(arena, a.io, &a.config, result.tokens, null) catch |err|
+                a.out.warn("usage not saved ({t})", .{err});
+            if (!result.completed) {
+                // Without work behind it, the prompt can simply be resent.
+                if (result.tool_calls == 0) a.body.writer.end = start else try a.message("assistant", try std.mem.concat(arena, u8, &.{ result.text.items, "\n[stopped by an error]" }));
+                return a.provider.fail("{s}", .{result.failure orelse "muse stopped without an answer"});
+            }
+            try a.message("assistant", result.text.items);
+            if (!result.model_used) a.out.warn("muse didn't report using {s}; mcode models muse-code lists its models", .{a.config.model});
+            if (a.out.composer != null) {
+                try a.out.modelProgress(false, result.tokens.output);
+                a.out.modelDone(result.tokens.input);
+            }
+            // It can't be steered mid-turn, so guidance is the next turn,
+            // and waiting mail rides along with it. Without guidance a
+            // session leaves mail for its prompt loop, which keeps the
+            // draft; a headless run reads it here or not at all.
+            const guidance = try a.out.takeSteering();
+            const mail = try a.takeMail(arena, guidance.len == 0);
+            if (guidance.len == 0 and mail.len == 0) {
+                a.answer = result.text.items;
+                return a.out.emit(.done);
+            }
+            start = a.body.writer.end;
+            for (mail) |letter| try a.message("user", letter);
+            for (guidance) |line| try a.message("user", line);
+            if (mail.len > 0) start = a.body.writer.end;
+            shown = try std.mem.join(arena, "\n", guidance);
+        }
+    }
+
+    /// The session and everything the user said that it hasn't seen. A new
+    /// session starts with the instructions Muse Code wouldn't know about.
+    fn unsentMuse(a: *Agent, arena: Allocator) !struct { []const u8, []const u8 } {
+        const body = try std.mem.concat(arena, u8, &.{ a.body.writer.buffered(), suffix });
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+        const items = root.object.get("messages").?.array.items;
+        var session: ?[]const u8 = null;
+        var parts: std.ArrayList([]const u8) = .empty;
+        for (items[1..]) |item| {
+            const text = item.object.get("content").?.string;
+            switch (item.object.get("role").?.string[0]) {
+                's' => session = std.mem.cutPrefix(u8, text, session_mark) orelse session,
+                'a' => parts.clearRetainingCapacity(),
+                else => try parts.append(arena, text),
+            }
+        }
+        if (session == null) {
+            session = try arena.dupe(u8, &muse.newSession(a.io));
+            try a.message("system", try std.mem.concat(arena, u8, &.{ session_mark, session.? }));
+            try parts.insert(arena, 0, std.mem.trim(u8, items[0].object.get("content").?.string, "\n"));
+        }
+        return .{ session.?, try std.mem.join(arena, "\n\n", parts.items) };
     }
 
     const RequestTrace = struct {
@@ -737,13 +930,10 @@ pub const Agent = struct {
         if (a.images_dir) |dir| {
             var markers: image.Markers = .{ .text = typed };
             while (markers.next()) |name| {
-                const bytes = image.load(a.gpa, a.io, dir, name) catch |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    a.out.warn("image {s} not sent ({t})", .{ name, err });
-                    continue;
-                };
-                defer a.gpa.free(bytes);
-                const kind = image.sniff(bytes) orelse continue;
+                const pasted = (try a.pastedImage(dir, name)) orelse continue;
+                defer a.gpa.free(pasted.bytes);
+                const bytes = pasted.bytes;
+                const kind = pasted.kind;
                 if (attached) {
                     try w.writeByte(',');
                 } else {
@@ -1020,4 +1210,44 @@ test "pasted images go out ahead of the text in every protocol" {
         // Context around the prompt can't pull an image in.
         try testing.expect(!try a.userMessage(text, "look"));
     }
+}
+
+test "muse only gets pasted images that can be read" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const real = "1111111111111111.png";
+    const corrupt = "2222222222222222.png";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = real, .data = "\x89PNG\r\n\x1a\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = corrupt, .data = "not a picture" });
+    const dir = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var written: Io.Writer.Allocating = .init(arena);
+    var out: Output = .{ .mode = .text, .out = &written.writer, .err = &written.writer, .allocator = testing.allocator };
+    var dummy_provider: Provider = undefined;
+    var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
+        .id = "test",
+        .model = "mock",
+        .endpoint = "",
+        .models_url = "",
+        .base_url = "",
+        .protocol = .chat,
+        .oauth = false,
+        .headers = &.{},
+        .user_agent = "test",
+    }, 0, .{ .images_dir = dir });
+    defer a.deinit();
+    // The missing one is the marker this module's own docs use as an
+    // example, quoted back in a pasted transcript. Real markers keep
+    // their order and their repeats; the rest warn and drop out, the
+    // way they already did for every other provider.
+    const images = try a.museImages(arena, "see [Image 0123456789abcdef.png] [Image " ++ real ++
+        "] [Image " ++ corrupt ++ "] [Image " ++ real ++ "]");
+    const path = try std.fs.path.join(arena, &.{ dir, real });
+    try testing.expectEqual(2, images.len);
+    for (images) |given| try testing.expectEqualStrings(path, given);
+    try testing.expect(std.mem.find(u8, written.written(), "image 0123456789abcdef.png not sent (FileNotFound)") != null);
+    try testing.expect(std.mem.find(u8, written.written(), "image " ++ corrupt ++ " not sent (not a supported image)") != null);
 }
