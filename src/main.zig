@@ -570,9 +570,9 @@ pub fn main(init: std.process.Init) !u8 {
         .inbox = if (inbox) |*box| box else null,
         .trust = saved.trust(),
         .skills = saved.skillsChoice(),
-        .skills_dir = if (init.environ_map.get("NOAH_SKILLS_DIR")) |dir|
-            (if (dir.len > 0) dir else null)
-        else if (init.environ_map.get("HOME")) |home| try std.fs.path.join(arena, &.{ home, ".agents/skills" }) else null,
+        .skills_dirs = if (init.environ_map.get("NOAH_SKILLS_DIR")) |dir|
+            (if (dir.len > 0) try arena.dupe([]const u8, &.{dir}) else &.{})
+        else if (init.environ_map.get("HOME")) |home| try @import("agent/skills.zig").personalFolders(arena, home) else &.{},
         .role = .{
             .name = options.role orelse "",
             .prompt = role_prompt,

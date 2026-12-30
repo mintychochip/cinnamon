@@ -1,5 +1,6 @@
-//! The project's AGENTS.md files: every one from the repository root down
-//! to the current directory, as text for the system prompt. Trusting a
+//! The project's instructions: the AGENTS.md, or failing that the CLAUDE.md,
+//! of every directory from the repository root down to the current one, as
+//! text for the system prompt. Trusting a
 //! folder says nothing about the ones above it, so a file further up counts
 //! only if its own folder is trusted too.
 
@@ -9,6 +10,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const name = "AGENTS.md";
+/// Read only in a directory whose AGENTS.md is missing or empty.
+const other_name = "CLAUDE.md";
 /// Reading stops with an error at this size, so it bounds each file, and
 /// all of them together get no more than one file may use.
 const limit = 256 * 1024;
@@ -50,14 +53,15 @@ pub fn load(arena: Allocator, io: Io, here: Io.Dir, cwd: []const u8, trust: ?Tru
     // Nearest first, so those files get the room, and a symlink to a file
     // further up counts where it's closest and therefore strongest.
     while (true) {
-        const path = try std.fs.path.join(arena, &.{ dir, name });
         const local = dir.len == cwd.len;
+        const chosen = try choose(arena, if (local) here.handle else linux.AT.FDCWD, if (local) "" else dir);
+        const path = try std.fs.path.join(arena, &.{ dir, chosen });
         if (local) failed.* = path;
         const allowed = local or (if (trust) |t| t.allows(t.ctx, dir) else false);
         const found = if (!allowed) blocked: {
             if (try unseen(arena, path, seen.items)) try untrusted.append(arena, path);
             break :blocked null;
-        } else read(arena, io, here, if (local) name else path, &seen) catch |err| skipped: {
+        } else read(arena, io, here, if (local) chosen else path, &seen) catch |err| skipped: {
             if (local or err == error.OutOfMemory) return err;
             try unread.append(arena, try std.fmt.allocPrint(arena, "{s} ({s})", .{ path, reason(err) }));
             break :skipped null;
@@ -107,6 +111,20 @@ pub fn repositoryRoot(arena: Allocator, io: Io, cwd: []const u8) ![]const u8 {
     }
 }
 
+/// Which file speaks for `dir`, by its directory entries alone. An AGENTS.md
+/// that can't be read still wins, so the problem is reported, not hidden.
+fn choose(arena: Allocator, at: i32, dir: []const u8) ![]const u8 {
+    var stat: linux.Statx = undefined;
+    const first = try std.fs.path.joinZ(arena, &.{ dir, name });
+    switch (linux.errno(linux.statx(at, first, 0, .BASIC_STATS, &stat))) {
+        .SUCCESS => if (stat.size > 0 or stat.mode & linux.S.IFMT != linux.S.IFREG) return name,
+        .NOENT => {},
+        else => return name,
+    }
+    const second = try std.fs.path.joinZ(arena, &.{ dir, other_name });
+    return if (linux.errno(linux.statx(at, second, 0, .BASIC_STATS, &stat)) == .NOENT) name else other_name;
+}
+
 /// Whether there's a file with something in it that wasn't read by another
 /// path. This only looks at the directory entry.
 fn unseen(arena: Allocator, path: []const u8, seen: []const Identity) !bool {
@@ -146,7 +164,7 @@ fn format(arena: Allocator, files: []const File, cwd: []const u8) !Rules {
         // provider's prompt cache.
         const local = std.mem.eql(u8, std.fs.path.dirname(files[0].path) orelse "", cwd);
         return .{
-            .heading = try std.fmt.allocPrint(arena, "\n\nProject instructions ({s}):\n", .{if (local) name else files[0].path}),
+            .heading = try std.fmt.allocPrint(arena, "\n\nProject instructions ({s}):\n", .{if (local) std.fs.path.basename(files[0].path) else files[0].path}),
             .text = files[0].text,
         };
     }
@@ -235,6 +253,38 @@ test "rules run from the repository root down, and never above it" {
     const outer = try t.loadFrom("repo/c");
     try testing.expect(std.mem.endsWith(u8, outer.heading, "/repo/AGENTS.md):\n"));
     try testing.expectEqualStrings("root\n", outer.text);
+}
+
+test "CLAUDE.md stands in where a directory has no AGENTS.md" {
+    var t = try Tree.init();
+    defer t.deinit();
+    try t.put("repo/.git", "");
+    try t.put("repo/CLAUDE.md", "claude root");
+    try t.put("repo/a/AGENTS.md", "agents");
+    try t.put("repo/a/CLAUDE.md", "not this");
+    try t.put("repo/a/b/AGENTS.md", "");
+    try t.put("repo/a/b/CLAUDE.md", "beside an empty one");
+    try t.expectText("@/repo/CLAUDE.md:\nclaude root\n\n@/repo/a/AGENTS.md:\nagents\n\n@/repo/a/b/CLAUDE.md:\nbeside an empty one", try t.loadFrom("repo/a/b"));
+    const local = try t.loadFrom("repo");
+    try testing.expectEqualStrings("\n\nProject instructions (CLAUDE.md):\n", local.heading);
+
+    // Trust covers it by the same rule.
+    t.trusted = &.{};
+    const wary = try t.loadFrom("repo/a");
+    try testing.expectEqualStrings("agents", wary.text);
+    try testing.expect(std.mem.endsWith(u8, wary.untrusted[0], "/repo/CLAUDE.md"));
+
+    // An AGENTS.md read by another path already, or one that can't be
+    // read, isn't a missing one.
+    t.trusted = null;
+    try t.tmp.dir.createDirPath(testing.io, "repo/c/d");
+    try t.put("repo/c/AGENTS.md", "shared");
+    try t.tmp.dir.symLink(testing.io, "../AGENTS.md", "repo/c/d/AGENTS.md", .{});
+    try t.put("repo/c/CLAUDE.md", "not this either");
+    try t.expectText("@/repo/CLAUDE.md:\nclaude root\n\n@/repo/c/d/AGENTS.md:\nshared", try t.loadFrom("repo/c/d"));
+    try t.tmp.dir.deleteFile(testing.io, "repo/a/AGENTS.md");
+    try t.tmp.dir.createDirPath(testing.io, "repo/a/AGENTS.md");
+    try testing.expectError(error.IsDir, t.loadFrom("repo/a"));
 }
 
 test "a .git file marks a root too, and outside a repository only the current directory counts" {

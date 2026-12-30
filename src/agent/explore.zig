@@ -314,12 +314,12 @@ const skipped_directories = [_][]const u8{
 };
 
 const manifests = [_][]const u8{
-    "build.zig",       "build.zig.zon",  "Cargo.toml", "Cargo.lock",       "go.mod",
-    "package.json",    "pyproject.toml", "setup.py",   "requirements.txt", "Makefile",
-    "CMakeLists.txt",  "meson.build",    "pom.xml",    "build.gradle",     "build.gradle.kts",
-    "composer.json",   "Gemfile",        "mix.exs",    "deno.json",        "flake.nix",
-    "justfile",        "Taskfile.yml",   "Dockerfile", "tsconfig.json",    "AGENTS.md",
-    "CONTRIBUTING.md",
+    "build.zig",      "build.zig.zon",   "Cargo.toml", "Cargo.lock",       "go.mod",
+    "package.json",   "pyproject.toml",  "setup.py",   "requirements.txt", "Makefile",
+    "CMakeLists.txt", "meson.build",     "pom.xml",    "build.gradle",     "build.gradle.kts",
+    "composer.json",  "Gemfile",         "mix.exs",    "deno.json",        "flake.nix",
+    "justfile",       "Taskfile.yml",    "Dockerfile", "tsconfig.json",    "AGENTS.md",
+    "CLAUDE.md",      "CONTRIBUTING.md",
 };
 
 const known_names = [_][]const u8{

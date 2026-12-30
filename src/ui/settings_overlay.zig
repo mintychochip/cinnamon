@@ -970,8 +970,8 @@ pub const Overlay = struct {
             if (choice == o.saved.skills orelse .project) _ = try body.text(11, row, "✓", good);
             if (body.cols <= 14) continue;
             _ = try tui.drawPreview(body.sub(14, row, body.cols - 14, 1), switch (choice) {
-                .project => "This project's .agents/skills",
-                .all => "Adds ~/.agents/skills · more tokens per request",
+                .project => "This project's, from .agents, .claude and others",
+                .all => "Adds your personal ones · more tokens per request",
                 .off => "Don't list any",
             }, dim);
         }

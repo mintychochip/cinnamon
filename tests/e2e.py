@@ -702,7 +702,16 @@ check("AGENTS.md sits beside the system prompt, piped stdin included",
       and first[1]["content"] == "summarize\n\npiped context\n", first)
 check("malformed arguments not echoed back",
       mock.requests[1][0]["messages"][2]["tool_calls"][0]["function"]["arguments"] == "{}")
+(tmp / "CLAUDE.md").write_text("Claude rule.")
+mock.reset([reply("Both."), reply("One.")])
+run("-p", "hi")
 (tmp / "AGENTS.md").unlink()
+run("-p", "hi")
+both, one = (mock.requests[i][0]["messages"][0]["content"] for i in (0, 1))
+check("CLAUDE.md is used only without an AGENTS.md",
+      "(AGENTS.md):\nAlways frob" in both and "Claude rule." not in both
+      and "(CLAUDE.md):\nClaude rule." in one, (both, one))
+(tmp / "CLAUDE.md").unlink()
 
 # --- Plugins ----------------------------------------------------------------
 (tmp / "config" / "plugins" / "it's-not-valid").mkdir(parents=True)

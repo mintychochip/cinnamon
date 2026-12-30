@@ -46,7 +46,10 @@ def check(name, ok, detail=""):
 
 def has(system):
     assert "BODY OF" not in system
-    return "- ours: project skill" in system, "- mine: personal skill" in system
+    ours, mine = "- ours: project skill" in system, "- mine: personal skill" in system
+    # Claude's folders follow the same setting as the shared ones.
+    assert ("- claude-ours: claude project" in system, "- claude-mine: claude personal" in system) == (ours, mine)
+    return ours, mine
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
@@ -57,6 +60,8 @@ with tempfile.TemporaryDirectory(prefix="noah-skills-") as tmp:
     project = tmp / "project"
     skill(project / ".agents/skills", "ours", "project skill")
     skill(tmp / "home/.agents/skills", "mine", "personal skill")
+    skill(project / ".claude/skills", "claude-ours", "claude project")
+    skill(tmp / "home/.claude/skills", "claude-mine", "claude personal")
     config = tmp / "config"
     config.mkdir()
     settings = config / "settings.json"
@@ -89,6 +94,22 @@ with tempfile.TemporaryDirectory(prefix="noah-skills-") as tmp:
     check("a wrong value is refused", noah("settings", "set", "skills", "mine").returncode != 0)
     noah("settings", "unset", "skills")
     check("unset returns to project", noah("settings", "get", "skills").stdout == "project\n")
+
+    strict = project / ".agents/skills/strict"
+    strict.mkdir()
+    (strict / "SKILL.md").write_text("---\nroles: [review]\ndescription: review only\n---\nBODY OF strict\n")
+
+    def strict_listed(*args):
+        r = noah(*args, "-p", "hi")
+        assert r.returncode == 0, r.stderr
+        assert has(systems[-1]) == (True, False)
+        return "- strict: review only" in systems[-1]
+
+    noah("settings", "role", "set", "review", "m")
+    noah("settings", "role", "set", "scout", "m")
+    check("a skill for one role reaches only that role", strict_listed("--noah-agent", "--noah-role", "review")
+          and not strict_listed("--noah-agent", "--noah-role", "scout")
+          and not strict_listed("--noah-agent") and not strict_listed(), systems)
 
     def prompt(chat, text):
         count = len(systems)

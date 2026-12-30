@@ -72,7 +72,7 @@ pub const Agent = struct {
     /// Which skills the system prompt lists.
     skills: Skills = .off,
     /// Where personal skills live; listed only when `skills` is `all`.
-    skills_dir: ?[]const u8 = null,
+    skills_dirs: []const []const u8 = &.{},
     /// Says which AGENTS.md files aren't in the prompt and why, or that an
     /// earlier version is; empty when there's nothing to say. `takeRulesNote`
     /// gives each one out once.
@@ -191,7 +191,7 @@ pub const Agent = struct {
         inbox: ?*const Inbox = null,
         trust: ?rules_mod.Trust = null,
         skills: Skills = .off,
-        skills_dir: ?[]const u8 = null,
+        skills_dirs: []const []const u8 = &.{},
     };
 
     /// What a subagent was launched as; the name is empty without a role.
@@ -235,7 +235,7 @@ pub const Agent = struct {
             .inbox = options.inbox,
             .trust = options.trust,
             .skills = options.skills,
-            .skills_dir = options.skills_dir,
+            .skills_dirs = options.skills_dirs,
             .harness = options.harness,
             .stats_id = std.fmt.bytesToHex(id, .lower),
         };
@@ -406,12 +406,12 @@ pub const Agent = struct {
         };
         var notes: std.ArrayList([]const u8) = .empty;
         if (rules.left_out.len > 0)
-            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, too much with the nearer AGENTS.md files: {s}", .{try std.mem.join(arena, ", ", rules.left_out)}));
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, too much with the nearer instruction files: {s}", .{try std.mem.join(arena, ", ", rules.left_out)}));
         if (rules.unread.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, can't be read: {s}", .{try std.mem.join(arena, ", ", rules.unread)}));
         if (rules.untrusted.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run noah settings trust add in its folder, then start noah again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
-        const skills: skills_mod.Set = if (a.skills == .off) .{} else try skills_mod.load(arena, a.io, cwd, if (a.skills == .all) a.skills_dir else null, a.trust);
+        const skills: skills_mod.Set = if (a.skills == .off) .{} else try skills_mod.load(arena, a.io, cwd, if (a.skills == .all) a.skills_dirs else &.{}, a.trust, a.role.name);
         if (skills.skipped.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Skills left out: {s}", .{try std.mem.join(arena, ", ", skills.skipped)}));
         try a.setRulesNote(try std.mem.join(arena, ". ", notes.items));
