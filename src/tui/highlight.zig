@@ -1,8 +1,11 @@
 //! Small line highlighter for shell commands, code fences and file names.
-//! It holds no state between lines, so a streaming preview costs the same
-//! as a committed line. Tokens borrow the input and cover all of it.
+//! The only state between lines is what one leaves open, which the caller
+//! carries, so a streaming preview costs the same as a committed line.
+//! Tokens borrow the input and cover all of it.
 const std = @import("std");
 const canvas = @import("canvas.zig");
+const languages = @import("languages.zig");
+const Language = languages.Language;
 const Style = canvas.Style;
 
 pub const path_style: Style = .{ .fg = .{ .indexed = 75 } };
@@ -10,35 +13,48 @@ const command_style: Style = .{ .fg = .green };
 const keyword_style: Style = .{ .fg = .magenta };
 const string_style: Style = .{ .fg = .yellow };
 const comment_style: Style = .{ .dim = true };
+const type_style: Style = .{ .fg = .cyan };
 
-pub const Lang = enum {
+pub const Lang = union(enum) {
     plain,
     /// Ordinary writing: only unmistakable file names.
     prose,
     shell,
     /// A terminal session: only lines after a `$ ` prompt are commands.
     console,
-    /// Code by its line comment: `//`, `#` or `--`.
-    slash,
-    hash,
-    dash,
-    /// JSON, YAML, TOML: literals but no keywords.
-    data,
     diff,
+    /// HTML and XML, with scripts and styles in their own language.
+    markup,
+    code: *const Language,
 
-    pub fn fromName(name: []const u8) Lang {
+    /// The language of a fence, whose name may carry decorations such as
+    /// `rust,ignore`, `js{1,3}`, `{.python}`, `go:main.go` or `main.odin`.
+    pub fn fromName(info: []const u8) Lang {
+        const bare = std.mem.trimStart(u8, info, "{.");
+        const name = bare[0 .. std.mem.findAny(u8, bare, ",{}:=") orelse bare.len];
+        if (named(name)) |lang| return lang;
+        const dot = std.mem.findScalarLast(u8, name, '.') orelse return .plain;
+        return named(name[dot + 1 ..]) orelse .plain;
+    }
+
+    fn named(name: []const u8) ?Lang {
         const groups = [_]struct { Lang, []const []const u8 }{
-            .{ .shell, &.{ "sh", "bash", "zsh", "shell", "fish" } },
-            .{ .console, &.{ "console", "shellsession", "terminal" } },
-            .{ .slash, &.{ "zig", "c", "h", "cpp", "c++", "cc", "hpp", "cs", "csharp", "js", "jsx", "javascript", "ts", "tsx", "typescript", "go", "rust", "rs", "java", "kotlin", "kt", "swift", "scala", "dart", "php" } },
-            .{ .hash, &.{ "python", "py", "ruby", "rb", "perl", "r", "elixir", "nix", "make", "makefile", "dockerfile", "cmake" } },
-            .{ .dash, &.{ "sql", "lua", "haskell", "hs" } },
-            .{ .data, &.{ "json", "jsonc", "yaml", "yml", "toml", "ini" } },
+            .{ .shell, &.{ "sh", "bash", "zsh", "shell", "fish", "ksh", "nu", "nushell" } },
+            .{ .console, &.{ "console", "shellsession", "shell-session", "sh-session", "terminal" } },
             .{ .diff, &.{ "diff", "patch" } },
+            .{ .markup, &.{ "html", "htm", "xhtml", "xml", "svg", "vue", "svelte", "astro", "xaml", "plist", "rss", "xsl" } },
         };
         for (groups) |g| for (g[1]) |n| if (std.ascii.eqlIgnoreCase(name, n)) return g[0];
-        return .plain;
+        return if (languages.find(name)) |language| .{ .code = language } else null;
     }
+};
+
+/// What a line leaves open for the next one in its fence.
+pub const State = struct {
+    open: union(enum) { none, comment, string: usize } = .none,
+    /// Inside a markup tag, and the element whose content is code.
+    tag: bool = false,
+    embed: ?*const Language = null,
 };
 
 pub const Token = struct { text: []const u8, style: Style = .{} };
@@ -49,6 +65,8 @@ pub const Tokens = struct {
     i: usize = 0,
     /// The next shell word names a command.
     command: bool = true,
+    /// Carry it into the next line of a fence.
+    state: State = .{},
 
     pub fn next(t: *Tokens) ?Token {
         if (t.i >= t.text.len) return null;
@@ -67,7 +85,8 @@ pub const Tokens = struct {
                 '@' => .{ .fg = .cyan },
                 else => .{},
             }),
-            .slash, .hash, .dash, .data => t.code(),
+            .markup => t.markup(),
+            .code => |language| t.code(language),
         };
         return .{ .text = t.text[start..t.i], .style = style };
     }
@@ -174,40 +193,172 @@ pub const Tokens = struct {
         return if (isPath(word, .shell)) path_style else .{};
     }
 
-    fn code(t: *Tokens) Style {
+    /// Up to the closer, or the whole line with the state left open.
+    fn until(t: *Tokens, pair: languages.Pair, from: usize, state: @FieldType(State, "open")) void {
+        var at = from;
+        while (at < t.text.len) : (at += 1) {
+            if (std.mem.startsWith(u8, t.text[at..], pair.close)) {
+                t.i = at + pair.close.len;
+                t.state.open = .none;
+                return;
+            }
+            if (state == .string and !pair.raw and t.text[at] == '\\') at += 1;
+        }
+        t.i = t.text.len;
+        t.state.open = state;
+    }
+
+    fn comment(t: *Tokens, pair: languages.Pair, from: usize) Style {
+        t.until(pair, from, .comment);
+        return comment_style;
+    }
+
+    /// `'x'` or `'\n'`, and not a lifetime, a prime or a digit separator.
+    fn character(t: *Tokens) bool {
+        const at = t.i + 1;
+        if (at >= t.text.len or t.text[at] == '\'') return false;
+        if (t.text[at] == '\\') return t.string();
+        const end = at + (std.unicode.utf8ByteSequenceLength(t.text[at]) catch 1);
+        if (end >= t.text.len or t.text[end] != '\'') return false;
+        t.i = end + 1;
+        return true;
+    }
+
+    /// Only spaces come before this token.
+    fn leads(t: *const Tokens, start: usize) bool {
+        return std.mem.trim(u8, t.text[0..start], " \t").len == 0;
+    }
+
+    fn startsComment(t: *const Tokens, language: *const Language, marker: []const u8, start: usize) bool {
+        const s = t.text;
+        const rest = s[start..];
+        if (marker.len > rest.len or !std.ascii.eqlIgnoreCase(rest[0..marker.len], marker)) return false;
+        const before = if (start > 0) s[start - 1] else ' ';
+        return switch (marker[0]) {
+            '#' => isSpace(before) and !(language.quirk == .php and std.mem.startsWith(u8, rest, "#[")),
+            '%' => before != '\\',
+            // `url(https://…)` holds no comment.
+            '/' => language.quirk != .css or before != ':',
+            '"', ':', 'r' => t.leads(start),
+            else => true,
+        };
+    }
+
+    fn code(t: *Tokens, language: *const Language) Style {
         const s = t.text;
         const start = t.i;
+        switch (t.state.open) {
+            .none => {},
+            .comment => return t.comment(language.block.?, start),
+            .string => |at| {
+                t.until(language.long[at], start, .{ .string = at });
+                return string_style;
+            },
+        }
         if (t.spaces()) return .{};
         const c = s[start];
         const rest = s[start..];
-        const comment = switch (t.lang) {
-            .slash => std.mem.startsWith(u8, rest, "//"),
-            .dash => std.mem.startsWith(u8, rest, "--"),
-            else => c == '#' and (start == 0 or isSpace(s[start - 1])),
+        const before = if (start > 0) s[start - 1] else ' ';
+        if (language.block) |pair| if (std.mem.startsWith(u8, rest, pair.open)) return t.comment(pair, start + pair.open.len);
+        for (language.line) |marker| if (t.startsComment(language, marker, start)) return t.all(comment_style);
+        for (language.long, 0..) |pair, at| if (std.mem.startsWith(u8, rest, pair.open)) {
+            t.until(pair, start + pair.open.len, .{ .string = at });
+            return string_style;
         };
-        if (comment) return t.all(comment_style);
-        if (t.lang == .slash and std.mem.startsWith(u8, rest, "/*")) {
-            t.i = if (std.mem.findPos(u8, s, start + 2, "*/")) |end| end + 2 else s.len;
-            return comment_style;
-        }
-        if (c == '"' or c == '\'' or c == '`') {
-            // Rust lifetimes open no string.
-            const lifetime = c == '\'' and start > 0 and (s[start - 1] == '<' or s[start - 1] == '&');
-            if (!lifetime and t.string()) return string_style;
-        }
+        if (language.quirk == .zig and std.mem.startsWith(u8, rest, "\\\\")) return t.all(string_style);
+        if (std.mem.findScalar(u8, language.quotes, c) != null) {
+            // MATLAB's `A'` transposes.
+            const transpose = language.quirk == .matlab and c == '\'' and (isWord(before) or before == ')' or before == ']' or before == '\'');
+            if (!transpose and t.string()) return string_style;
+        } else if (c == '\'' and t.character()) return string_style;
         t.i += 1;
-        if (!isWord(c)) return .{};
-        while (t.i < s.len and isWord(s[t.i])) t.i += 1;
-        if (c >= '0' and c <= '9') return string_style;
-        const word = s[start..t.i];
-        if (oneOf(word, &.{ "true", "false", "null", "nil", "None", "True", "False", "undefined" })) return keyword_style;
-        if (t.lang == .data) return .{};
-        if (keywords.has(word)) return keyword_style;
-        if (t.lang == .dash) {
-            var buf: [16]u8 = undefined;
-            if (word.len <= buf.len and sql.has(std.ascii.lowerString(&buf, word))) return keyword_style;
+        const css = language.quirk == .css;
+        if (std.mem.findScalar(u8, language.sigils, c) != null and (css or !isWord(before)) and t.i < s.len and isWord(s[t.i]) and
+            !(c == '.' and std.ascii.isDigit(s[t.i])))
+        {
+            t.takeWord(language);
+            if (c == '$') return string_style;
+            if (language.quirk == .zig) return command_style;
+            return if (c == '#' and !css) keyword_style else type_style;
         }
-        return if (t.i < s.len and s[t.i] == '(') command_style else .{};
+        if (!isWord(c)) return .{};
+        t.takeWord(language);
+        if (c >= '0' and c <= '9') return string_style;
+        const name = s[start..t.i];
+        const after = if (t.i < s.len) s[t.i] else ' ';
+        // `x.type` is a field, while `0..end` is a range.
+        const field = before == '.' and !(start > 1 and s[start - 2] == '.');
+        if (!field) {
+            if (oneOf(name, &.{ "true", "false", "null", "nil", "None", "True", "False", "undefined" })) return keyword_style;
+            if (listed(language.words, name, language.nocase)) return keyword_style;
+            if (listed(language.types, name, language.nocase)) return type_style;
+        }
+        switch (language.quirk) {
+            .zig => if (isSizedInt(name)) return type_style,
+            .rust => if (after == '!' and !std.mem.startsWith(u8, s[t.i..], "!=")) return command_style,
+            .lisp => if (before == '(') return command_style,
+            // `color: red`, but not the selector `a:hover`.
+            .css => if (after == ':' and t.i + 1 < s.len and isSpace(s[t.i + 1])) return path_style,
+            .assembly => if (t.leads(start)) return if (after == ':') type_style else command_style,
+            else => {},
+        }
+        if (language.capitals and isType(name)) return type_style;
+        return if (after == '(') command_style else .{};
+    }
+
+    fn takeWord(t: *Tokens, language: *const Language) void {
+        while (t.i < t.text.len and (isWord(t.text[t.i]) or language.dashes and t.text[t.i] == '-')) t.i += 1;
+    }
+
+    fn markup(t: *Tokens) Style {
+        const s = t.text;
+        const start = t.i;
+        const rest = s[start..];
+        if (!t.state.tag) if (t.state.embed) |language| {
+            if (t.state.open != .none or !std.mem.startsWith(u8, rest, "</")) return t.code(language);
+            t.state.embed = null;
+        };
+        const pair: languages.Pair = .{ .open = "<!--", .close = "-->" };
+        if (t.state.open == .comment) return t.comment(pair, start);
+        if (t.spaces()) return .{};
+        const c = s[start];
+        if (t.state.tag) {
+            if ((c == '"' or c == '\'') and t.string()) return string_style;
+            t.i += 1;
+            if (c == '>') {
+                t.state.tag = false;
+                if (s[start - @min(start, 1)] == '/') t.state.embed = null;
+                return keyword_style;
+            }
+            if (c == '/') return keyword_style;
+            if (!isWord(c) and c != ':' and c != '@') return .{};
+            while (t.i < s.len and (isWord(s[t.i]) or std.mem.findScalar(u8, "-:.@", s[t.i]) != null)) t.i += 1;
+            return type_style;
+        }
+        if (std.mem.startsWith(u8, rest, pair.open)) return t.comment(pair, start + pair.open.len);
+        t.i += 1;
+        if (c == '<' and t.i < s.len and (std.ascii.isAlphabetic(s[t.i]) or std.mem.findScalar(u8, "/!?>", s[t.i]) != null)) {
+            const closing = s[t.i] == '/';
+            if (s[t.i] != '>' and !isWord(s[t.i])) t.i += 1;
+            const name = t.i;
+            while (t.i < s.len and (isWord(s[t.i]) or std.mem.findScalar(u8, "-:.", s[t.i]) != null)) t.i += 1;
+            t.state.tag = true;
+            if (!closing) {
+                if (std.ascii.eqlIgnoreCase(s[name..t.i], "script")) t.state.embed = languages.find("ts");
+                if (std.ascii.eqlIgnoreCase(s[name..t.i], "style")) t.state.embed = languages.find("scss");
+            }
+            return keyword_style;
+        }
+        if (c == '&') if (std.mem.findScalarPos(u8, s, t.i, ';')) |end| {
+            for (s[t.i..end]) |ch| {
+                if (!isWord(ch) and ch != '#') break;
+            } else if (end > t.i) {
+                t.i = end + 1;
+                return string_style;
+            }
+        };
+        t.i = std.mem.findAnyPos(u8, s, t.i, "<&") orelse s.len;
+        return .{};
     }
 };
 
@@ -260,6 +411,28 @@ fn isWord(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
 }
 
+/// `Capitalised` words name types by convention; `ALL_CAPS` are constants.
+fn isType(word: []const u8) bool {
+    if (!std.ascii.isUpper(word[0])) return false;
+    for (word[1..]) |c| if (std.ascii.isLower(c)) return true;
+    return false;
+}
+
+/// Zig's integers of any width: `u8`, `i7`, `u21`.
+fn isSizedInt(word: []const u8) bool {
+    if (word.len < 2 or (word[0] != 'u' and word[0] != 'i')) return false;
+    for (word[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+fn listed(words: []const u8, word: []const u8, nocase: bool) bool {
+    var it = std.mem.tokenizeScalar(u8, words, ' ');
+    while (it.next()) |item| {
+        if (item.len == word.len and (if (nocase) std.ascii.eqlIgnoreCase(item, word) else std.mem.eql(u8, item, word))) return true;
+    }
+    return false;
+}
+
 fn oneOf(word: []const u8, list: []const []const u8) bool {
     for (list) |item| if (std.mem.eql(u8, word, item)) return true;
     return false;
@@ -273,18 +446,11 @@ fn set(comptime words: []const u8) std.StaticStringMap(void) {
     return .initComptime(list);
 }
 
-const extensions = set("zig zon c h cc cpp hpp cs js jsx mjs cjs ts tsx go rs java kt swift scala dart php py ipynb rb pl lua hs ex exs nix sql sh bash zsh fish " ++
+const extensions = set("odin hpp hh cxx m mm v d nim jl erl hrl clj cljs ml mli fs fsx elm gleam sol wgsl glsl hlsl vert frag asm s r pas adb ads f90 vb gd cr vala vue svelte sass less graphql prisma ps1 bat vim tcl sv vhd tex bib typ tfvars zig zon c h cc cpp cs js jsx mjs cjs ts tsx go rs java kt swift scala dart php py ipynb rb pl lua hs ex exs nix sql sh bash zsh fish " ++
     "json jsonl yaml yml toml ini cfg conf env lock xml html css scss svg png jpg jpeg gif pdf md mdx txt log csv tsv diff patch mmd proto tf cmake gradle");
 const programs = set("git gh zig cargo rustc go python python3 pip uv node npm npx pnpm yarn bun deno make cmake docker kubectl brew apt " ++
     "ls cd cat cp mv rm mkdir touch chmod chown ln grep rg sed awk find xargs head tail sort wc diff tar curl wget ssh scp rsync " ++
     "sudo export source echo printf kill bash sh zsh systemctl journalctl pytest ruff jq tmux mcode");
-const keywords = set("const var let fn func function def class struct enum union interface trait impl type pub public private protected static " ++
-    "return if else elif switch match case default for while loop do break continue in is not and or orelse catch try except finally throw raise " ++
-    "defer errdefer import from export use package mod async await yield new delete comptime inline extern test with as lambda pass end local then " ++
-    "unreachable void int bool char float double long unsigned self this mut where go select chan map range");
-const sql = set("select from where insert into update delete create table alter drop join left right inner outer on group by order having limit " ++
-    "values set and or not null as distinct union index primary key");
-
 fn styleOf(lang: Lang, text: []const u8, wanted: []const u8) !Style {
     var tokens: Tokens = .{ .text = text, .lang = lang };
     var covered: usize = 0;
@@ -313,20 +479,125 @@ test "shell lines tell commands, flags, strings and files apart" {
     try expect(Style{}, try styleOf(.console, "git output", "git output"));
 }
 
-test "code and hostile input stay fully covered" {
-    const expect = std.testing.expectEqual;
-    try expect(keyword_style, try styleOf(.slash, "const x = \"a // b\"; // c", "const"));
-    try expect(string_style, try styleOf(.slash, "const x = \"a // b\"; // c", "\"a // b\""));
-    try expect(comment_style, try styleOf(.slash, "const x = \"a // b\"; // c", "// c"));
-    try expect(keyword_style, try styleOf(.dash, "SELECT 1", "SELECT"));
-    for (std.enums.values(Lang)) |lang| {
-        for ([_][]const u8{ "\"open \\", "${", "\xff\x00\x1b[31m'", "/*", "$", "· …" }) |text| {
-            var tokens: Tokens = .{ .text = text, .lang = lang };
-            var covered: usize = 0;
-            while (tokens.next()) |token| covered += token.text.len;
-            try expect(text.len, covered);
-        }
+fn expectStyles(name: []const u8, line: []const u8, wanted: []const struct { []const u8, Style }) !void {
+    for (wanted) |w| {
+        const style = styleOf(.fromName(name), line, w[0]) catch |err| {
+            std.debug.print("{s}: no token '{s}'\n", .{ name, w[0] });
+            return err;
+        };
+        std.testing.expectEqual(w[1], style) catch |err| {
+            std.debug.print("{s}: '{s}'\n", .{ name, w[0] });
+            return err;
+        };
     }
+}
+
+test "common languages highlight their own syntax" {
+    const k = keyword_style;
+    const ty = type_style;
+    const f = command_style;
+    const str = string_style;
+    const com = comment_style;
+    try expectStyles("zig", "pub fn main(b: u21) !void { @import(\"x\"); a.type; } // hi", &.{ .{ "pub", k }, .{ "main", f }, .{ "u21", ty }, .{ "void", ty }, .{ "@import", f }, .{ "\"x\"", str }, .{ "type", .{} }, .{ "// hi", com } });
+    try expectStyles("zig", "  \\\\raw const", &.{.{ "\\\\raw const", str }});
+    try expectStyles("odin", "@(private) main :: proc(x: i32) -> string { defer free(x); #partial switch y {} }", &.{ .{ "proc", k }, .{ "i32", ty }, .{ "string", ty }, .{ "defer", k }, .{ "free", f }, .{ "#partial", k } });
+    try expectStyles("go", "func (s *Server) Run(ch chan int) error { x := 'a'; go f() }", &.{ .{ "func", k }, .{ "Server", ty }, .{ "chan", k }, .{ "int", ty }, .{ "error", ty }, .{ "'a'", str }, .{ "go", k }, .{ "f", f } });
+    try expectStyles("rust", "impl<'a> Foo<'a> { fn x(&'a self) { println!(\"hi\") } }", &.{ .{ "impl", k }, .{ "Foo", ty }, .{ "'", .{} }, .{ "a", .{} }, .{ "println", f }, .{ "\"hi\"", str } });
+    try expectStyles("c", "#include <a.h> /* x */ static size_t n = sizeof(int);", &.{ .{ "#include", k }, .{ "/* x */", com }, .{ "static", k }, .{ "size_t", ty } });
+    try expectStyles("c++", "template <typename T> constexpr auto f(int x) { return nullptr; }", &.{ .{ "template", k }, .{ "constexpr", k }, .{ "f", f }, .{ "nullptr", k } });
+    try expectStyles("c#", "public async Task<string> Get() => await x;", &.{ .{ "async", k }, .{ "Task", ty }, .{ "string", ty } });
+    try expectStyles("Java", "@Override public final List<String> names() throws IOException { return MAX; }", &.{ .{ "@Override", ty }, .{ "final", k }, .{ "String", ty }, .{ "names", f }, .{ "throws", k }, .{ "MAX", .{} } });
+    try expectStyles("kotlin", "override fun go(): Unit = when (x) {}", &.{ .{ "override", k }, .{ "fun", k }, .{ "Unit", ty }, .{ "when", k } });
+    try expectStyles("swift", "@MainActor guard let x else { return }", &.{ .{ "@MainActor", ty }, .{ "guard", k } });
+    try expectStyles("tsx", "export const f = (x: number) => `a ${x}`;", &.{ .{ "export", k }, .{ "number", ty }, .{ "`a ${x}`", str } });
+    try expectStyles("php", "function f(int $x) { # note", &.{ .{ "function", k }, .{ "int", ty }, .{ "$x", str }, .{ "# note", com } });
+    try expectStyles("python", "@cache def f(x: int) -> str: # hi", &.{ .{ "@cache", ty }, .{ "def", k }, .{ "f", f }, .{ "str", ty }, .{ "# hi", com } });
+    try expectStyles("ruby", "def x = @name unless nil", &.{ .{ "def", k }, .{ "@name", ty }, .{ "unless", k } });
+    try expectStyles("elixir", "defmodule App do", &.{ .{ "defmodule", k }, .{ "App", ty } });
+    try expectStyles("haskell", "foldl' x where -- hi", &.{ .{ "foldl", .{} }, .{ "where", k }, .{ "-- hi", com } });
+    try expectStyles("ocaml", "let rec f = (* hi *) 1", &.{ .{ "rec", k }, .{ "(* hi *)", com } });
+    try expectStyles("clojure", "(defn go-on [x] (map-it x)) ; hi", &.{ .{ "defn", k }, .{ "go-on", .{} }, .{ "map-it", f }, .{ "; hi", com } });
+    try expectStyles("lua", "local x = [[a]] -- hi", &.{ .{ "local", k }, .{ "[[a]]", str }, .{ "-- hi", com } });
+    try expectStyles("sql", "SELECT id::UUID FROM Users WHERE a = 'b' -- hi", &.{ .{ "SELECT", k }, .{ "UUID", ty }, .{ "Users", .{} }, .{ "'b'", str }, .{ "-- hi", com } });
+    try expectStyles("css", ".btn-big a:hover { color: #fff; margin: 10px } /* x */", &.{ .{ ".btn-big", ty }, .{ "a", .{} }, .{ "color", path_style }, .{ "#fff", ty }, .{ "10px", str }, .{ "/* x */", com } });
+    try expectStyles("html", "<!-- c --><a href=\"x\">if &amp;</a>", &.{ .{ "<!-- c -->", com }, .{ "<a", k }, .{ "href", ty }, .{ "\"x\"", str }, .{ "if ", .{} }, .{ "&amp;", str }, .{ "</a", k } });
+    try expectStyles("asm", "  mov %rax, 1 ; hi", &.{ .{ "mov", f }, .{ "%rax", ty }, .{ "; hi", com } });
+    try expectStyles("matlab", "y = A' * 'b'; % hi", &.{ .{ "'b'", str }, .{ "% hi", com } });
+    try expectStyles("dockerfile", "FROM alpine AS x", &.{ .{ "FROM", k }, .{ "alpine", .{} }, .{ "AS", k } });
+    try expectStyles("powershell", "Get-Item $x | ForEach { } <# hi #>", &.{ .{ "$x", str }, .{ "<# hi #>", com } });
+    try expectStyles("json", "{\"a\": true}", &.{ .{ "\"a\"", str }, .{ "true", k } });
+}
+
+test "fence names carry decorations" {
+    const expect = std.testing.expect;
+    const rust = languages.find("rust").?;
+    for ([_][]const u8{ "rust,ignore", "RUST", "rs{1,3}", "{.rust}", "rust:src/a.rs", "main.rs" }) |name| {
+        try expect(Lang.fromName(name).code == rust);
+    }
+    for ([_][]const u8{ "", "text", "output", "{", ".", "what.ever" }) |name| try expect(Lang.fromName(name) == .plain);
+}
+
+fn carried(lang: Lang, lines: []const []const u8) !Tokens {
+    var state: State = .{};
+    for (lines) |line| {
+        var tokens: Tokens = .{ .text = line, .lang = lang, .state = state };
+        while (tokens.next()) |_| {}
+        state = tokens.state;
+    }
+    return .{ .text = "", .lang = lang, .state = state };
+}
+
+test "comments, strings and scripts stay open across lines" {
+    const Case = struct { []const u8, []const u8, []const u8, Style };
+    for ([_]Case{
+        .{ "java", "/** Returns", "* it */ return", comment_style },
+        .{ "python", "x = \"\"\"doc", "if \"\"\" return", string_style },
+        .{ "go", "x := `a", "b \\` return", string_style },
+        .{ "js", "x = `a", "b \\` c` return", string_style },
+        .{ "lua", "--[[ a", "b ]] return", comment_style },
+        .{ "ocaml", "(* a", "b *) match", comment_style },
+        .{ "html", "<!-- a", "b --> <a", comment_style },
+    }) |case| {
+        const lang: Lang = .fromName(case[0]);
+        var tokens = try carried(lang, &.{case[1]});
+        tokens.text = case[2];
+        try std.testing.expectEqual(case[3], tokens.next().?.style);
+        _ = tokens.next();
+        try std.testing.expectEqual(keyword_style, tokens.next().?.style);
+        try std.testing.expect(tokens.state.open == .none);
+    }
+    var script = try carried(.markup, &.{ "<script", " lang=\"ts\">" });
+    script.text = "const</script>";
+    try std.testing.expectEqualStrings("const", script.next().?.text);
+    try std.testing.expectEqualStrings("</script", script.next().?.text);
+    try std.testing.expect(script.state.embed == null);
+}
+
+test "every language covers hostile input" {
+    const hostile = [_][]const u8{ "\"open \\", "${", "\xff\x00\x1b[31m'", "/*", "$", "· …", "'", "'\\", "<", "</", "<a b='", "&;", "\"\"\"\\", "@", "x.", "#[" };
+    for (languages.all) |language| {
+        const lang: Lang = .fromName(language.names[0]);
+        var state: State = .{};
+        for (hostile) |text| {
+            var tokens: Tokens = .{ .text = text, .lang = lang, .state = state };
+            var covered: usize = 0;
+            while (tokens.next()) |token| {
+                try std.testing.expect(token.text.len > 0);
+                covered += token.text.len;
+            }
+            try std.testing.expectEqual(text.len, covered);
+            state = tokens.state;
+        }
+        // The first keyword in each table must win over the other rules.
+        var words = std.mem.tokenizeScalar(u8, language.words, ' ');
+        if (words.next()) |word| try std.testing.expectEqual(keyword_style, try styleOf(lang, word, word));
+    }
+    for ([_]Lang{ .plain, .prose, .shell, .console, .diff, .markup }) |lang| for (hostile) |text| {
+        var tokens: Tokens = .{ .text = text, .lang = lang };
+        var covered: usize = 0;
+        while (tokens.next()) |token| covered += token.text.len;
+        try std.testing.expectEqual(text.len, covered);
+    };
 }
 
 test "file names need evidence that fits their surroundings" {

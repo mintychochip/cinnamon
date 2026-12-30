@@ -68,6 +68,8 @@ const research_rules =
     \\
     \\Never change the measurement, its inputs or the checks to get a better number. Run experiments that share a machine's resources one at a time. Failed ideas are normal: when you run out, reread the log and the code, combine near misses, or try something bolder.
     \\
+    \\After keeping a change, put a ```chart fence with the baseline and the results so far in the text before your next tool call, so it costs no extra turn. Set better: and use each result's noise and kept or dropped as its note. Include the final chart when you finish.
+    \\
     \\Keep going without stopping to report progress or to ask permission for the next experiment. When you do finish, give the baseline, the best result, what was kept, and the branch. End that reply with one of these alone on its last line:
     \\GOAL: DONE only when the objective's own target or limit is reached and checked. Without one, keep experimenting.
     \\GOAL: BLOCKED when only the user can unblock it; say what you need first.

@@ -6,6 +6,7 @@ const terminal = @import("terminal.zig");
 const highlight = @import("highlight.zig");
 const Svg = @import("svg.zig").Svg;
 const mermaid = @import("mermaid.zig");
+const plot = @import("plot.zig");
 const dim_style: canvas.Style = .{ .dim = true };
 
 /// Reusable parser and layout buffers. A block borrows its input and the
@@ -25,6 +26,7 @@ pub const Markdown = struct {
     source: std.ArrayList(u8) = .empty,
     image: Svg,
     chart: mermaid.Chart,
+    bar_chart: plot.BarChart = .{},
     /// Maximum height of a fenced SVG diagram; zero keeps SVG as code.
     svg_rows: usize = 20,
 
@@ -123,6 +125,7 @@ pub const Markdown = struct {
             .svg => "svg\n",
             .mermaid => "mermaid\n",
             .mmd => "mmd\n",
+            .chart => "chart\n",
         }, dim_style);
         try o.addSpan(o.source.items, .{});
     }
@@ -147,9 +150,23 @@ pub const Markdown = struct {
         return block;
     }
 
+    /// A bar chart redrawn from its source, which the block borrows. A
+    /// width it no longer fits shows the source.
+    pub fn barBlock(o: *Markdown, cols: usize, source: []const u8) !?Block {
+        if (cols == 0) return null;
+        if (o.bar_chart.render(source, cols)) |rows| return .{ .x = 0, .rows = rows, .bar_chart = &o.bar_chart };
+        o.spans.clearRetainingCapacity();
+        try o.addSpan("chart\n", dim_style);
+        try o.addSpan(source, .{});
+        var block = o.finishPlan(cols, code_plan) orelse return null;
+        block.spans = o.spans.items;
+        return block;
+    }
+
     fn diagram(o: *Markdown, cols: usize, line: []const u8, fence: Fence) !Parsed {
         const kind = fence.diagram.?;
         if (closesFence(line, fence)) {
+            if (kind == .chart) return .{ .plan = try o.barBlock(cols, o.source.items) };
             if (kind != .svg) {
                 if (try o.chart.render(o.source.items, cols)) |rows| {
                     return .{ .plan = .{ .x = 0, .rows = rows, .chart = &o.chart } };
@@ -169,7 +186,11 @@ pub const Markdown = struct {
         const body = stripIndent(line, fence.indent);
         // Bound buffering even when a stream never closes the fence. Switch
         // to ordinary code for the remaining lines, without losing this one.
-        const limit: usize = if (kind == .svg) Svg.max_bytes else mermaid.max_bytes;
+        const limit: usize = switch (kind) {
+            .svg => Svg.max_bytes,
+            .mermaid, .mmd => mermaid.max_bytes,
+            .chart => plot.max_bytes,
+        };
         if (o.source.items.len + body.len + 1 > limit) {
             try o.diagramCode(kind);
             try o.addSpan(body, .{});
@@ -221,11 +242,15 @@ pub const Markdown = struct {
             return parsed;
         }
         if (o.fence) |fence| {
-            if (closesFence(line, fence)) {
+            if (fence.nested == null and closesFence(line, fence)) {
                 parsed.fence = null;
                 return parsed;
             }
-            try o.addTokens(stripIndent(line, fence.indent), fence.lang, .{});
+            if (fence.document) {
+                try o.document(cols, stripIndent(line, fence.indent), provisional, &parsed);
+                return parsed;
+            }
+            parsed.fence.?.state = try o.addCode(stripIndent(line, fence.indent), fence.lang, fence.state);
             parsed.plan = o.finishPlan(cols, code_plan);
             parsed.code_prev = true;
             return parsed;
@@ -252,6 +277,44 @@ pub const Markdown = struct {
         return parsed;
     }
 
+    /// A line of a Markdown fence, rendered behind the fence's bar. Models
+    /// often nest ```java inside ```md without a longer outer fence, so a
+    /// named fence opens a nested one and the next bare fence closes that.
+    /// Nested diagrams stay as code.
+    fn document(o: *Markdown, cols: usize, line: []const u8, provisional: bool, parsed: *Parsed) std.mem.Allocator.Error!void {
+        const outer = &parsed.fence.?;
+        const bar = code_plan.bars[0];
+        const nested_plan: Block = .{ .x = 4, .wrap = .cells, .bars = .{ bar, .{ .x = 2, .style = dim_style } } };
+        if (outer.nested) |*nested| {
+            if (closesFence(line, .{ .marker = nested.marker, .len = nested.len, .indent = nested.indent })) {
+                outer.nested = null;
+                return;
+            }
+            nested.state = try o.addCode(stripIndent(line, nested.indent), nested.lang, nested.state);
+            parsed.plan = o.finishPlan(cols, nested_plan);
+            parsed.code_prev = true;
+            return;
+        }
+        const ind = indentOf(line);
+        if (ind.cols <= 3) if (opensFence(line[ind.bytes..])) |open| {
+            outer.nested = .{ .marker = open.marker, .len = open.len, .indent = ind.cols, .lang = .fromName(open.info) };
+            try o.addSpan(open.info, dim_style);
+            parsed.plan = o.finishPlan(cols, nested_plan);
+            parsed.code_prev = true;
+            return;
+        };
+        if (stripQuote(line)) |rest| {
+            if (std.mem.trim(u8, rest, " \t").len == 0) return;
+            // A fence inside the quote has no state to live in, and
+            // `quoted` keeps classify from opening one.
+            try o.classify(cols, rest, provisional, .{ .base_x = 4, .bars = nested_plan.bars, .quoted = true }, parsed);
+            parsed.list_cont = null;
+            parsed.heading = false;
+            return;
+        }
+        try o.classify(cols, line, provisional, .{ .base_x = 2, .bars = .{ bar, null }, .quoted = false }, parsed);
+    }
+
     fn classify(o: *Markdown, cols: usize, line: []const u8, provisional: bool, ctx: Ctx, parsed: *Parsed) std.mem.Allocator.Error!void {
         const ind = indentOf(line);
         const rest = line[ind.bytes..];
@@ -259,6 +322,7 @@ pub const Markdown = struct {
 
         if (!ctx.quoted and ind.cols <= 3) if (opensFence(rest)) |open| {
             parsed.fence = .{ .marker = open.marker, .len = open.len, .indent = ind.cols, .lang = .fromName(open.info) };
+            parsed.fence.?.document = std.ascii.eqlIgnoreCase(open.info, "md") or std.ascii.eqlIgnoreCase(open.info, "markdown");
             parsed.code_prev = true;
             parsed.fence.?.diagram = if (o.svg_rows != 0 and std.ascii.eqlIgnoreCase(open.info, "svg"))
                 .svg
@@ -266,6 +330,8 @@ pub const Markdown = struct {
                 .mermaid
             else if (std.ascii.eqlIgnoreCase(open.info, "mmd"))
                 .mmd
+            else if (std.ascii.eqlIgnoreCase(open.info, "chart"))
+                .chart
             else
                 null;
             if (parsed.fence.?.diagram != null) {
@@ -297,7 +363,12 @@ pub const Markdown = struct {
             !(item != null and o.list_cont != null))
         {
             try o.addSpan(std.mem.trimEnd(u8, stripIndent(line, 4), " \t"), .{});
-            parsed.plan = o.finishPlan(cols, code_plan);
+            var plan = code_plan;
+            if (ctx.base_x > 0) {
+                plan.x += ctx.base_x;
+                plan.bars = .{ ctx.bars[0], .{ .x = ctx.base_x, .style = dim_style } };
+            }
+            parsed.plan = o.finishPlan(cols, plan);
             parsed.code_prev = true;
             return;
         }
@@ -346,6 +417,18 @@ pub const Markdown = struct {
     fn addTokens(o: *Markdown, text: []const u8, lang: highlight.Lang, st: InlineStyle) std.mem.Allocator.Error!void {
         if (lang == .prose and st.style.fg != .default) return o.addStyled(text, st);
         var tokens: highlight.Tokens = .{ .text = text, .lang = lang };
+        return o.addTokenRuns(&tokens, st);
+    }
+
+    /// A fenced line of code. Returns what it leaves open.
+    fn addCode(o: *Markdown, text: []const u8, lang: highlight.Lang, state: highlight.State) std.mem.Allocator.Error!highlight.State {
+        var tokens: highlight.Tokens = .{ .text = text, .lang = lang, .state = state };
+        try o.addTokenRuns(&tokens, .{});
+        return tokens.state;
+    }
+
+    fn addTokenRuns(o: *Markdown, tokens: *highlight.Tokens, st: InlineStyle) std.mem.Allocator.Error!void {
+        const text = tokens.text;
         // Runs of one style stay one span.
         var start: usize = 0;
         var run = st;
@@ -553,8 +636,10 @@ pub const Markdown = struct {
 };
 
 const Bar = struct { x: usize, style: canvas.Style };
-const Diagram = enum { svg, mermaid, mmd };
-const Fence = struct { marker: u8, len: usize, indent: usize, diagram: ?Diagram = null, lang: highlight.Lang = .plain };
+const Diagram = enum { svg, mermaid, mmd, chart };
+const Fence = struct { marker: u8, len: usize, indent: usize, diagram: ?Diagram = null, lang: highlight.Lang = .plain, state: highlight.State = .{}, document: bool = false, nested: ?Nested = null };
+/// A code fence inside a Markdown fence.
+const Nested = struct { marker: u8, len: usize, indent: usize, lang: highlight.Lang, state: highlight.State = .{} };
 const code_plan: Block = .{ .x = 2, .wrap = .cells, .bars = .{ .{ .x = 0, .style = dim_style }, null } };
 
 /// Content rows exclude the optional paragraph break before the block.
@@ -569,11 +654,13 @@ pub const Block = struct {
     spans: []const widgets.Span = &.{},
     image: ?*const Svg = null,
     chart: ?*const mermaid.Chart = null,
+    bar_chart: ?*const plot.BarChart = null,
 
     pub fn draw(b: Block, view: canvas.View) !void {
         if (view.cols == 0 or view.rows == 0) return;
         if (b.image) |image| return image.draw(view);
         if (b.chart) |chart| return chart.draw(view);
+        if (b.bar_chart) |chart| return chart.draw(view);
         const rows = @min(view.rows, b.rows);
         for (b.bars) |maybe| if (maybe) |bar| {
             for (0..rows) |r| _ = try view.text(@min(bar.x, view.cols - 1), r, "│", bar.style);
@@ -921,6 +1008,29 @@ test "replies highlight fences, inline commands and file names" {
     }
 }
 
+test "Markdown fences render, nest code and close" {
+    const allocator = std.testing.allocator;
+    const result = try renderedMarkdown(allocator, 60, 20, "```md\n# Title\n\nSome **bold** text\n- item\n> quote\n```java\n/* open\nfinal */ final int x;\n```\n**inside**\n```\nplain **after**");
+    defer allocator.free(result.bytes);
+    for ([_][]const u8{ "Title", "•", "\x1b[35mfinal", "inside", "after" }) |wanted| {
+        try std.testing.expect(std.mem.find(u8, result.bytes, wanted) != null);
+    }
+    for ([_][]const u8{ "# Title", "**", "```", "> quote" }) |source| {
+        try std.testing.expect(std.mem.find(u8, result.bytes, source) == null);
+    }
+
+    var md = Markdown.init(allocator);
+    defer md.deinit();
+    for ([_][]const u8{ "```md", "```java", "/* open" }) |line| _ = try md.push(40, line, false);
+    _ = try md.push(40, "done */", true);
+    try std.testing.expect(md.fence.?.nested.?.state.open == .comment);
+    _ = try md.push(40, "```", false);
+    try std.testing.expect(md.fence.?.nested == null);
+    try std.testing.expectEqual(@as(usize, 2), (try md.push(40, "still inside", false)).?.x);
+    _ = try md.push(40, "```", false);
+    try std.testing.expect(md.fence == null);
+}
+
 test "streaming previews don't advance Markdown state" {
     var md = Markdown.init(std.testing.allocator);
     defer md.deinit();
@@ -962,4 +1072,18 @@ test "Mermaid fences draw when they close and bad charts stay readable" {
     defer allocator.free(bad.bytes);
     try std.testing.expect(std.mem.find(u8, bad.bytes, "mmd") != null);
     try std.testing.expect(std.mem.find(u8, bad.bytes, "B --> A") != null);
+}
+
+test "chart fences draw bars and bad charts stay readable" {
+    const allocator = std.testing.allocator;
+    const good = try renderedMarkdown(allocator, 60, 12, "before\n\n```chart\nbetter: higher\nold: 10\nnew: 20\n```\n\nafter");
+    defer allocator.free(good.bytes);
+    for ([_][]const u8{ "before", "█", "+100.0%", "after" }) |wanted| {
+        try std.testing.expect(std.mem.find(u8, good.bytes, wanted) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, good.bytes, "better: higher") == null);
+
+    const bad = try renderedMarkdown(allocator, 60, 12, "```chart\nold: quick\n```");
+    defer allocator.free(bad.bytes);
+    try std.testing.expect(std.mem.find(u8, bad.bytes, "old: quick") != null);
 }

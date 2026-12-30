@@ -32,7 +32,12 @@ in a gutter at a readable measure, wrapped by words as they stream, while
 reasoning appears only as `thinking…` in the composer footer. A `mermaid` or
 `mmd` fence becomes a terminal flowchart when it closes, and `execute` can
 carry the same source in its optional `mmd` detail when the branches belong
-with that call. A tool call runs
+with that call. A `chart` fence becomes a bar chart, described
+[below](#bar-charts). An `md` or `markdown` fence renders its contents, with
+nested code fences highlighted. Code fences colour keywords, types, strings
+and comments for the common languages, from Go, Odin, Zig, Rust and C to
+Python, TypeScript, SQL and HTML; `src/tui/languages.zig` has the whole list, and
+a new language is one entry there. A tool call runs
 as one live line and settles in place with its outcome; successful output
 doesn't enter scrollback, and failures keep their diagnostic tail. While a
 script runs, each `m.read` shows its file and line range, and each `m.edit`
@@ -376,6 +381,32 @@ sets a default provider. Google-style directives (`site:`, `-site:`, `inurl:`,
 supported and leniently post-filtered otherwise, relaxing any constraint that
 would empty the results.
 
+## Bar charts
+
+A `chart` fence in a reply draws as horizontal bars. The model is told to use
+one when you ask for metric results or it compares measurements, and
+`/autoresearch` asks for one with the results so far after each kept change:
+
+````
+```chart
+title: Parse time
+unit: ms
+better: lower
+baseline: 142.0 ±3.1
+simd scan: 98.2 ±1.5 kept
+arena reuse: 141.0 dropped
+```
+````
+
+Each bar is `label: value`, with an optional `±noise` and a short note.
+`title:`, `unit:` and `better:` are optional. With `better:`, the first bar is
+the baseline and the others show their change from it: green for better, red
+for worse, dim when the change is within the larger of the two noises. Bars
+start at zero, a chart holds up to 40, and all share one unit. Narrow
+terminals drop the notes, then the changes. A chart that still
+doesn't fit, or doesn't parse, stays as source. Headless output keeps the
+source too.
+
 An `AGENTS.md` in the working directory is read at startup and placed in
 the same system context as mcode's own prompt, in every protocol. This
 repo's copy states the principle the tools are built around: a model turn
@@ -534,7 +565,7 @@ status bars and checkboxes. `Markdown` handles complete documents and
 streamed lines, with headings, lists, quotes, tables, links, emphasis,
 and literal code; a fenced SVG diagram becomes half-block cells when it
 closes, while an acyclic Mermaid flowchart gets node cards joined by
-rounded connectors. Narrow terminals drop the cards first, then turn the
+rounded connectors, and a `chart` fence becomes bars. Narrow terminals drop the flowchart cards first, then turn the
 chart before giving up on it. Bad,
 cyclic, or otherwise unsupported source stays readable as code. `Svg` is
 also usable directly for static diagrams with paths, shapes, transforms,

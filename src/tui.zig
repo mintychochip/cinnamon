@@ -7,8 +7,8 @@
 //! `Session.Options.alternate_screen` gives full-screen programs their own
 //! surface. `Editor` builds multiline input on those same pieces.
 //! `Markdown` draws complete documents or streamed lines, including
-//! fenced SVG and Mermaid flowchart diagrams. `Svg` and `Mermaid` also
-//! render on their own. stdin and the supplied writer (stdout) must be
+//! fenced SVG and Mermaid flowchart diagrams and bar charts. `Svg`,
+//! `Mermaid` and `BarChart` also render on their own. stdin and the supplied writer (stdout) must be
 //! the same terminal.
 //!
 //! ```zig
@@ -44,7 +44,9 @@ pub const canvas = @import("tui/canvas.zig");
 pub const widgets = @import("tui/widgets.zig");
 pub const markdown = @import("tui/markdown.zig");
 pub const highlight = @import("tui/highlight.zig");
+pub const languages = @import("tui/languages.zig");
 pub const mermaid = @import("tui/mermaid.zig");
+pub const plot = @import("tui/plot.zig");
 pub const svg = @import("tui/svg.zig");
 
 pub const Size = terminal.Size;
@@ -79,6 +81,7 @@ pub const drawSpans = widgets.drawSpans;
 pub const measureSpans = widgets.measureSpans;
 pub const Markdown = markdown.Markdown;
 pub const Mermaid = mermaid.Chart;
+pub const BarChart = plot.BarChart;
 pub const Svg = svg.Svg;
 pub const Border = widgets.Border;
 pub const Panel = widgets.Panel;
