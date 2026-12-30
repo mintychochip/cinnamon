@@ -4,6 +4,7 @@ const std = @import("std");
 const posix = std.posix;
 const terminal = @import("terminal.zig");
 const events = @import("events.zig");
+const frames = @import("frames.zig");
 const Canvas = @import("canvas.zig").Canvas;
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
@@ -12,7 +13,12 @@ pub const Options = struct {
     alternate_screen: bool = false,
     hide_cursor: bool = false,
     bracketed_paste: bool = true,
+    /// Clicks, drags and the wheel. While it's on the terminal's own wheel
+    /// scrolling and drag selection don't work; see `lendMouse`.
     mouse: bool = false,
+    /// With `mouse`, also reports moves with no button down.
+    hover: bool = false,
+    /// Focus reports; `trackFocus` can change it later.
     focus: bool = false,
 };
 
@@ -23,6 +29,14 @@ pub const Session = struct {
     options: Options,
     input: ?terminal.Input = null,
     paste_on: bool = false,
+    mouse_on: bool = false,
+    mouse_lent: bool = false,
+    /// When a lent mouse comes back by itself.
+    mouse_due: i64 = 0,
+    focus_on: bool = false,
+    /// What the terminal last reported, kept by whoever handles the events.
+    /// Null until it says something, and plenty of terminals never do.
+    focused: ?bool = null,
     decoder: events.Decoder = .{},
     bytes: [4096]u8 = undefined,
     head: usize = 0,
@@ -54,7 +68,15 @@ pub const Session = struct {
     }
 
     /// Restore termios without allocating or touching a buffered writer.
+    /// A signal handler may be exiting, and a shell left with mouse
+    /// reporting on fills with junk, so that goes straight to the tty.
+    /// Focus reports would do the same each time it's clicked, and
+    /// bracketed paste would wrap whatever is pasted next.
     pub fn restore(s: *const Session) void {
+        if (frames.interrupted()) _ = std.os.linux.write(1, frames.end_mark, frames.end_mark.len);
+        if (s.mouse_on) _ = std.os.linux.write(1, mouse_off, mouse_off.len);
+        if (s.focus_on) _ = std.os.linux.write(1, focus_off, focus_off.len);
+        if (s.paste_on) _ = std.os.linux.write(1, paste_off, paste_off.len);
         posix.tcsetattr(0, .NOW, s.original) catch {};
     }
 
@@ -81,7 +103,81 @@ pub const Session = struct {
         s.release(true);
         try s.mode(true);
         try s.enablePaste();
+        try s.enableMouse();
+        try s.enableFocus();
     }
+
+    const focus_off = "\x1b[?1004l";
+
+    /// Ask for focus reports or stop them, right away when input is on.
+    pub fn trackFocus(s: *Session, on: bool) !void {
+        s.options.focus = on;
+        if (!on) {
+            s.disableFocus();
+            s.focused = null;
+        } else if (s.input != null or s.paste_on) try s.enableFocus();
+    }
+
+    fn enableFocus(s: *Session) !void {
+        if (!s.options.focus or s.focus_on) return;
+        try s.w.writeAll("\x1b[?1004h");
+        try s.w.flush();
+        s.focus_on = true;
+    }
+
+    fn disableFocus(s: *Session) void {
+        if (!s.focus_on) return;
+        s.w.writeAll(focus_off) catch {};
+        s.w.flush() catch {};
+        s.focus_on = false;
+    }
+
+    const mouse_off = "\x1b[?1006l\x1b[?1003l\x1b[?1002l";
+
+    /// Does nothing while the mouse is lent out.
+    pub fn enableMouse(s: *Session) !void {
+        if (!s.options.mouse or s.mouse_on or s.mouse_lent) return;
+        try s.w.writeAll(if (s.options.hover) "\x1b[?1003h\x1b[?1006h" else "\x1b[?1002h\x1b[?1006h");
+        try s.w.flush();
+        s.mouse_on = true;
+    }
+
+    /// Stop reporting until `start` or `beginOutput` next runs.
+    pub fn pauseMouse(s: *Session) void {
+        if (!s.mouse_on) return;
+        s.w.writeAll(mouse_off) catch {};
+        s.w.flush() catch {};
+        s.mouse_on = false;
+    }
+
+    /// Give the wheel and drag selection back to the terminal for `ms`, or
+    /// until `reclaimMouse`. An inline interface does this when the user
+    /// scrolls or selects, since scrollback is the terminal's to move
+    /// through. The terminal reports nothing meanwhile, not even a click,
+    /// so whoever waits for input should wait no longer than `mouseWait`.
+    pub fn lendMouse(s: *Session, ms: i64) void {
+        s.pauseMouse();
+        s.mouse_lent = true;
+        s.mouse_due = milliseconds() + ms;
+    }
+
+    /// Milliseconds until a lent mouse is due, null when it isn't lent.
+    /// Takes it back once the time has come.
+    pub fn mouseWait(s: *Session) !?i32 {
+        if (!s.mouse_lent) return null;
+        const left = s.mouse_due - milliseconds();
+        if (left > 0) return @intCast(left);
+        try s.reclaimMouse();
+        return null;
+    }
+
+    pub fn reclaimMouse(s: *Session) !void {
+        if (!s.mouse_lent) return;
+        s.mouse_lent = false;
+        try s.enableMouse();
+    }
+
+    const paste_off = "\x1b[?2004l";
 
     fn enablePaste(s: *Session) !void {
         if (!s.options.bracketed_paste or s.paste_on) return;
@@ -102,8 +198,8 @@ pub const Session = struct {
         if (opts.alternate_screen) try s.w.writeAll("\x1b[?1049h\x1b[H");
         if (opts.hide_cursor) try s.w.writeAll("\x1b[?25l");
         try s.enablePaste();
-        if (opts.mouse) try s.w.writeAll("\x1b[?1002h\x1b[?1006h");
-        if (opts.focus) try s.w.writeAll("\x1b[?1004h");
+        try s.enableMouse();
+        try s.enableFocus();
         try s.w.flush();
     }
 
@@ -114,19 +210,22 @@ pub const Session = struct {
         s.release(false);
     }
 
-    fn release(s: *Session, keep_paste: bool) void {
+    /// Output mode keeps paste, the mouse and focus: input still arrives then.
+    fn release(s: *Session, output: bool) void {
+        if (!output) {
+            s.pauseMouse();
+            s.disableFocus();
+        }
         if (s.input) |input| {
             input.deinit();
             s.input = null;
             const opts = s.options;
-            if (opts.focus) s.w.writeAll("\x1b[?1004l") catch {};
-            if (opts.mouse) s.w.writeAll("\x1b[?1006l\x1b[?1002l") catch {};
             if (opts.hide_cursor) s.w.writeAll("\x1b[?25h") catch {};
             if (opts.alternate_screen) s.w.writeAll("\x1b[?1049l") catch {};
             s.region.reset();
         }
-        if (s.paste_on and !keep_paste) {
-            s.w.writeAll("\x1b[?2004l") catch {};
+        if (s.paste_on and !output) {
+            s.w.writeAll(paste_off) catch {};
             s.paste_on = false;
         }
         s.w.flush() catch {};

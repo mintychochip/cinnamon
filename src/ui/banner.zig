@@ -1,150 +1,127 @@
-//! The centred wordmark a fresh session opens with.
-//!
-//! The lettering is half-blocks rather than ASCII, so one cell carries
-//! two pixels and the word keeps the proportions of type instead of
-//! stretching to cell height. It comes in the sizes the transcript's
-//! measure can actually hold: the full wordmark where there's room, a
-//! smaller cut of the same letters on a narrow terminal, and one line
-//! where even that wouldn't fit. Nothing here knows about the screen
-//! beyond width, which is what lets a resize or a theme preview lay it
-//! out again in the middle of whatever width it finds.
+//! The live Christmas splash expands into the blank space above the
+//! composer. Only the compact greeting is ever committed to the journal.
 
 const std = @import("std");
 const tui = @import("tui");
-const theme = @import("theme.zig");
 
-const large = [_][]const u8{
-    "                                          ██",
-    "▄▄ ▄▄  ▄▄      ▄▄▄▄       ▄▄▄▄       ▄▄▄  ██     ▄▄▄▄▄",
-    "██▀▀██▀███   ███▀▀██▄   ▄███▀███    ███▀▀███   ▄██▀▀▀██▄",
-    "██  ██  ██  ███    ▀▀   ██    ███  ███    ██   ███   ▄██",
-    "██  ██  ██  ███         ██    ███  ███    ██   ███▀▀▀▀▀▀",
-    "██  ██  ██  ███▄  ▄██   ██▄  ▄███  ▀██▄  ▄██   ███   ▄▄▄",
-    "██  ██  ██   ▀█████▀▀    ▀█████▀    ▀████▀██    ▀█████▀",
+const spans = [_]tui.Span{
+    .{ .text = "◆ Pengu", .style = .{ .fg = .{ .indexed = 141 }, .bold = true } },
+    .{ .text = "  latency first", .style = .{ .dim = true } },
 };
-const small = [_][]const u8{
-    "                              ██",
-    "████▄█▄  ▄████▄  ▄▄███▄   ▄██▄██  ▄███▄▄",
-    "██ █ ██  ██  ▀▀  ██  ▀█  ██   ██ ▄█▄▄▄██",
-    "██ █ ██  ██  ▄▄  ██  ▄█  ██   ██  █▀▀▀▀▀",
-    "██ █ ██  ▀████▀  ▀████▀  ▀██████  ▀████▀",
-};
-const tagline = "l a t e n c y   f i r s t";
-const compact = "◆ mcode";
 
-fn art(cols: usize) ?[]const []const u8 {
-    if (cols >= 60) return &large;
-    if (cols >= 44) return &small;
-    return null;
+const christmas = [_]tui.Span{
+    .{ .text = "✦ Pengu", .style = .{ .fg = .{ .indexed = 114 }, .bold = true } },
+    .{ .text = "  Merry Christmas", .style = .{ .fg = .{ .indexed = 203 }, .bold = true } },
+};
+
+/// A blank row either side of the line.
+pub const rows = 3;
+
+pub fn draw(view: tui.View) !void {
+    return drawSpans(view, &spans);
 }
 
-/// Blank rows included: one above the wordmark, and below it enough
-/// that the first prompt doesn't crowd the tagline.
-pub fn rows(cols: usize) usize {
-    return if (art(cols)) |a| a.len + 4 else 3;
+pub fn drawChristmas(view: tui.View) !void {
+    return drawSpans(view, &christmas);
 }
 
-pub fn draw(view: tui.View, elapsed_ms: i64) !void {
-    const a = art(view.cols) orelse {
-        const left = (view.cols -| tui.textWidth(compact)) / 2;
-        var glyphs = std.unicode.Utf8View.initUnchecked(compact).iterator();
-        var x: usize = 0;
-        while (glyphs.nextCodepointSlice()) |glyph| : (x += 1) {
-            if (std.mem.eql(u8, glyph, " ")) continue;
-            _ = try view.text(left + x, 1, glyph, .{ .fg = theme.bannerInk(hue(x * 24, 0, elapsed_ms)), .bold = true });
-        }
-        return;
-    };
-    const width = blk: {
-        var w: usize = 0;
-        for (a) |row| w = @max(w, tui.textWidth(row));
-        break :blk w;
-    };
-    const left = (view.cols -| width) / 2;
-    for (a, 0..) |row, y| {
-        var glyphs = std.unicode.Utf8View.initUnchecked(row).iterator();
-        var x: usize = 0;
-        while (glyphs.nextCodepointSlice()) |glyph| : (x += 1) {
-            if (std.mem.eql(u8, glyph, " ")) continue;
-            _ = try view.text(left + x, 1 + y, glyph, .{ .fg = theme.bannerInk(hue(x * 5, y * 12, elapsed_ms)) });
-        }
+const wordmark = [_][]const u8{
+    "██████▄ ███████ ██▄  ██ ▄██████ ██   ██",
+    "██   ██ ██      ███▄ ██ ██      ██   ██",
+    "██████▀ ██████  ██ █▄██ ██  ███ ██   ██",
+    "██      ██      ██  ███ ██   ██ ██   ██",
+    "██      ███████ ██   ██ ▀█████▀ ▀█████▀",
+};
+const gold: tui.Style = .{ .fg = .{ .indexed = 221 }, .bold = true };
+const red: tui.Style = .{ .fg = .{ .indexed = 210 }, .bold = true };
+
+fn fir(view: tui.View) !void {
+    const branches = [_][]const u8{ "▄█▄", "▄███▄", "▄█████▄" };
+    _ = try view.text(3, 0, "✦", gold);
+    for (branches, 0..) |line, i| {
+        _ = try view.text(2 - i, i + 1, line, .{ .fg = .{ .indexed = if (i == 0) 121 else if (i == 1) 79 else 36 } });
     }
-    _ = try view.text((view.cols -| tui.textWidth(tagline)) / 2, a.len + 2, tagline, .{ .dim = true });
+    _ = try view.text(3, 4, "▀", .{ .fg = .{ .indexed = 180 } });
 }
 
-/// The wave at one cell, in ten-degree steps so neighbouring cells
-/// share an escape sequence instead of each carrying its own. A full
-/// turn takes about two and a half seconds at thirty frames a second,
-/// and the diagonal means the letters never change colour all at once.
-fn hue(across: usize, down: usize, elapsed_ms: i64) i64 {
-    const raw = @as(i64, @intCast(across + down)) - @divTrunc(@max(0, elapsed_ms), 7);
-    return @divFloor(raw, 10) * 10;
+/// Keep two rows below the greeting free for the snowbank. Smaller
+/// panes get a centered text mark rather than clipped block letters.
+pub fn welcome(view: tui.View) !void {
+    if (view.rows < 3 or view.cols == 0) return;
+    const width = tui.textWidth(wordmark[0]);
+    const large = view.cols >= width + 4 and view.rows >= 12;
+    const height: usize = if (large) 7 else if (view.rows >= 7) 3 else 1;
+    const y = (view.rows - height) / 2;
+    if (large) {
+        const x = (view.cols - width) / 2;
+        const ice = [_]u8{ 231, 195, 159, 117, 111 };
+        try view.sub(x - 1, y, width + 2, wordmark.len).fill(.{});
+        for (wordmark, ice, 0..) |line, color, i| {
+            _ = try view.text(x, y + i, line, .{ .fg = .{ .indexed = color } });
+        }
+        if (x >= 12) {
+            try fir(view.sub(x - 10, y, 7, 5));
+            try fir(view.sub(x + width + 3, y, 7, 5));
+        }
+    } else {
+        const name = "✦ Pengu";
+        _ = try view.text((view.cols -| tui.textWidth(name)) / 2, y, name, .{ .fg = .{ .indexed = 114 }, .bold = true });
+    }
+    const greeting = "Merry Christmas";
+    if (height == 1 or view.cols < greeting.len) return;
+    const x = (view.cols - greeting.len) / 2;
+    const row = y + height - 1;
+    _ = try view.text(x, row, greeting, red);
+    if (x >= 8) {
+        _ = try view.text(x - 7, row, "✦ ───  ", gold);
+        _ = try view.text(x + greeting.len, row, "  ─── ✦", gold);
+    }
 }
 
-test "the banner centres itself and shrinks with the measure" {
+fn drawSpans(view: tui.View, line: []const tui.Span) !void {
+    var x: usize = 0;
+    for (line) |span| {
+        if (x >= view.cols) return;
+        x += try view.text(x, 1, span.text, span.style);
+    }
+}
+
+test "the banner is one line that fits any width" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 11), rows(104));
-    try testing.expectEqual(@as(usize, 9), rows(50));
-    try testing.expectEqual(@as(usize, 3), rows(30));
-    try testing.expectEqual(@as(usize, 3), rows(0));
-
     var canvas = tui.Canvas.init(testing.allocator);
     defer canvas.deinit();
-    // The tagline's leading blanks say where centring put it, and a
-    // second width has to move it: baked-in padding wouldn't.
-    for ([_]struct { usize, usize }{ .{ 104, 39 }, .{ 60, 17 } }) |case| {
-        const view = try canvas.begin(.{ .cols = case[0], .rows = rows(case[0]) });
-        try draw(view, 0);
+    for ([_]struct { usize, bool }{ .{ 104, true }, .{ 30, true }, .{ 8, false }, .{ 1, false } }) |case| {
+        const view = try canvas.begin(.{ .cols = case[0], .rows = rows });
+        try draw(view);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try canvas.write(&out.writer);
+        try testing.expect(std.mem.find(u8, out.written(), "◆") != null);
+        try testing.expectEqual(case[1], std.mem.find(u8, out.written(), "latency first") != null);
+    }
+}
+
+test "Christmas welcome centers the wordmark and falls back to text in small panes" {
+    const testing = std.testing;
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    for (wordmark) |line| try testing.expectEqual(tui.textWidth(wordmark[0]), tui.textWidth(line));
+    for ([_]struct { cols: usize, height: usize, large: bool }{
+        .{ .cols = 79, .height = 40, .large = true },
+        .{ .cols = 44, .height = 12, .large = true },
+        .{ .cols = 33, .height = 15, .large = false },
+        .{ .cols = 79, .height = 8, .large = false },
+    }) |case| {
+        const view = try canvas.begin(.{ .cols = case.cols, .rows = case.height });
+        try welcome(view);
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
         try canvas.write(&out.writer);
         var lines = std.mem.splitScalar(u8, out.written(), '\n');
-        var tag: []const u8 = "";
-        while (lines.next()) |line| if (std.mem.find(u8, line, "l a t e n c y") != null) {
-            tag = line;
-        };
-        try testing.expect(tag.len > 0);
-        var blanks: usize = 0;
-        while (blanks < tag.len and tag[blanks] == ' ') blanks += 1;
-        try testing.expectEqual(case[1], blanks);
-        try testing.expect(std.mem.find(u8, out.written(), "█") != null);
+        const height: usize = if (case.large) 7 else 3;
+        for (0..(case.height - height) / 2) |_| try testing.expectEqualStrings("", lines.next().?);
+        try testing.expect(std.mem.find(u8, lines.next().?, if (case.large) wordmark[0] else "✦ Pengu") != null);
+        for (1..height - 1) |_| _ = lines.next();
+        try testing.expect(std.mem.find(u8, lines.next().?, "Merry Christmas") != null);
     }
-    const view = try canvas.begin(.{ .cols = 30, .rows = rows(30) });
-    try draw(view, 0);
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try canvas.write(&out.writer);
-    try testing.expect(std.mem.find(u8, out.written(), "◆") != null);
-}
-
-test "the rainbow moves with time and settles on its first frame" {
-    const testing = std.testing;
-    defer theme.setShading(.indexed);
-    theme.setShading(.rgb);
-    var canvas = tui.Canvas.init(testing.allocator);
-    defer canvas.deinit();
-    var frames: [3][]const u8 = undefined;
-    for ([_]i64{ 0, 600, 0 }, 0..) |elapsed, i| {
-        const view = try canvas.begin(.{ .cols = 80, .rows = rows(80) });
-        try draw(view, elapsed);
-        var out: std.Io.Writer.Allocating = .init(testing.allocator);
-        defer out.deinit();
-        try canvas.write(&out.writer);
-        frames[i] = try testing.allocator.dupe(u8, out.written());
-    }
-    defer for (frames) |f| testing.allocator.free(f);
-    try testing.expect(!std.mem.eql(u8, frames[0], frames[1]));
-    try testing.expectEqualStrings(frames[0], frames[2]);
-    // A rainbow, not a two-colour blend: the first frame alone carries
-    // colours from well around the wheel.
-    var colours = std.StringHashMap(void).init(testing.allocator);
-    defer colours.deinit();
-    var rest = frames[0];
-    while (std.mem.find(u8, rest, "38;")) |at| {
-        rest = rest[at + 3 ..];
-        const end = std.mem.findScalar(u8, rest, 'm') orelse break;
-        try colours.put(rest[0..end], {});
-        rest = rest[end..];
-    }
-    try testing.expect(colours.count() > 20);
 }

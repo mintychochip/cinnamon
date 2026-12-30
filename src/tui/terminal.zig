@@ -166,6 +166,24 @@ pub const Region = struct {
         r.cursor = .{ .row = 0, .col = 0 };
     }
 
+    /// Take back the last `rows` permanent rows, so the caller can write
+    /// them again and `advance`. They must still be on screen.
+    pub fn rewind(r: *Region, w: *Writer, rows: usize) !void {
+        try r.erase(w);
+        if (rows > 0) try w.print("\x1b[{d}A", .{rows});
+        try w.writeAll("\r\x1b[J");
+        if (r.anchor) |*a| a.span = @min(a.screen, a.span + rows);
+    }
+
+    /// Redraw one permanent row in place, `above` rows over the region's
+    /// first; 1 is the row touching it. It must still be on screen.
+    pub fn patch(r: *const Region, w: *Writer, above: usize, line: []const u8) !void {
+        const up = r.cursor.row + above;
+        try w.print("\x1b[{d}A\r\x1b[K{s}\x1b[{d}B\r", .{ up, line, up });
+        if (r.cursor.col != 0) try w.print("\x1b[{d}C", .{r.cursor.col});
+        try w.flush();
+    }
+
     pub fn erase(r: *Region, w: *Writer) !void {
         if (r.height == 0) return;
         try move(w, r.cursor.row, 0);

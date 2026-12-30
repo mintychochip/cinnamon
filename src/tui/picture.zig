@@ -1,4 +1,5 @@
-//! Pictures in the transcript: PNG, JPEG, GIF, BMP and SVG, decoded
+//! Pictures in the transcript: PNG, JPEG, GIF, BMP, SVG and the CAD
+//! formats `cad.zig` reads, decoded
 //! with the standard library alone and drawn as real pixels where the
 //! terminal can, half-block cells where it can't.
 //!
@@ -22,13 +23,17 @@ const canvas = @import("canvas.zig");
 const terminal = @import("terminal.zig");
 const Svg = @import("svg.zig").Svg;
 const jpeg = @import("jpeg.zig");
+const cad = @import("cad.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{ InvalidImage, UnsupportedImage, ImageTooLarge } || Allocator.Error;
 
-/// The largest file a loader should bother reading.
+/// The largest image file worth decoding.
 pub const max_bytes = 16 << 20;
+/// The largest file a loader should bother reading, which only a CAD
+/// model may reach.
+pub const max_file_bytes = cad.max_bytes;
 pub const max_pixels: usize = 32_000_000;
 const max_side: usize = 16_384;
 
@@ -254,6 +259,22 @@ pub const Pictures = struct {
     pub const Loader = struct {
         ctx: *anyopaque,
         load: *const fn (*anyopaque, Allocator, []const u8) ?[]u8,
+        /// The same file with no picture expected in it, for the
+        /// buffers a glTF keeps beside itself.
+        raw: ?*const fn (*anyopaque, Allocator, []const u8) ?[]u8 = null,
+    };
+
+    const Beside = struct {
+        loader: Loader,
+        dir: []const u8,
+
+        fn load(ctx: *anyopaque, gpa: Allocator, name: []const u8) ?[]u8 {
+            const b: *Beside = @ptrCast(@alignCast(ctx));
+            const read = b.loader.raw orelse return null;
+            const path = std.fs.path.join(gpa, &.{ b.dir, name }) catch return null;
+            defer gpa.free(path);
+            return read(b.loader.ctx, gpa, path);
+        }
     };
 
     pub fn init(gpa: Allocator, graphics: bool) Pictures {
@@ -273,12 +294,26 @@ pub const Pictures = struct {
         const loader = s.loader orelse return null;
         const bytes = loader.load(loader.ctx, s.gpa, path) orelse return null;
         defer s.gpa.free(bytes);
-        return s.fromBytes(bytes);
+        var beside: Beside = .{ .loader = loader, .dir = std.fs.path.dirname(path) orelse "" };
+        return s.decoded(bytes, .{ .ctx = &beside, .load = Beside.load });
     }
 
     pub fn fromBytes(s: *Pictures, bytes: []const u8) Allocator.Error!?Loaded {
-        if (bytes.len > max_bytes) return null;
+        return s.decoded(bytes, null);
+    }
+
+    fn decoded(s: *Pictures, bytes: []const u8, files: ?cad.Files) Allocator.Error!?Loaded {
+        if (bytes.len > max_file_bytes) return null;
         if (s.cached(bytes)) |p| return .{ .picture = p };
+        if (cad.recognized(bytes)) {
+            const size: [2]usize = if (s.graphics) .{ 1200, 900 } else .{ 512, 384 };
+            const r = cad.render(s.gpa, bytes, files, size[0], size[1]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            return .{ .picture = try s.add(bytes, .{ .width = r.width, .height = r.height, .rgba = r.rgba }) };
+        }
+        if (bytes.len > max_bytes) return null;
         if (decode(s.gpa, bytes)) |raster| {
             return .{ .picture = try s.add(bytes, raster) };
         } else |err| switch (err) {
@@ -344,7 +379,7 @@ pub fn native(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n") or
         std.mem.startsWith(u8, bytes, "\xff\xd8\xff") or
         std.mem.startsWith(u8, bytes, "GIF8") or
-        std.mem.startsWith(u8, bytes, "BM") or looksSvg(bytes);
+        std.mem.startsWith(u8, bytes, "BM") or looksSvg(bytes) or cad.recognized(bytes);
 }
 
 fn looksSvg(bytes: []const u8) bool {
@@ -914,3 +949,31 @@ fn bmpChannel(value: u32, mask: u32) u8 {
     return @intCast(((value & mask) >> shift) * 255 / max);
 }
 
+test "a CAD model is a picture and a glTF finds its buffer" {
+    const gpa = std.testing.allocator;
+    const Disk = struct {
+        fn load(_: *anyopaque, a: Allocator, path: []const u8) ?[]u8 {
+            const model = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"t.bin\",\"byteLength\":36}]," ++
+                "\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]," ++
+                "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}";
+            return if (std.mem.eql(u8, path, "parts/t.gltf")) a.dupe(u8, model) catch null else null;
+        }
+        fn raw(_: *anyopaque, a: Allocator, path: []const u8) ?[]u8 {
+            if (!std.mem.eql(u8, path, "parts/t.bin")) return null;
+            const corners = [9]f32{ 0, 0, 0, 4, 0, 0, 0, 3, 2 };
+            return a.dupe(u8, std.mem.asBytes(&corners)) catch null;
+        }
+    };
+    var disk: Disk = .{};
+    var s: Pictures = .init(gpa, false);
+    defer s.deinit();
+    s.loader = .{ .ctx = &disk, .load = Disk.load, .raw = Disk.raw };
+    try std.testing.expect((try s.file("parts/t.gltf")).?.picture.raster.width > 100);
+
+    const stl = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 9 0 0\nvertex 0 9 0\nendloop\nendfacet\nendsolid t\n";
+    try std.testing.expect(native(stl));
+    const shown = (try s.fromBytes(stl)).?.picture;
+    try std.testing.expectEqual(shown, (try s.fromBytes(stl)).?.picture);
+    // A claimed model that doesn't parse stays a link.
+    try std.testing.expect((try s.fromBytes("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=")) == null);
+}

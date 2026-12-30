@@ -376,6 +376,93 @@ pub const Scroll = struct {
     }
 };
 
+/// Vertical navigation. Only up/down wrap; paging always stops at an edge.
+pub fn navigate(index: *usize, count: usize, page: usize, wrap: bool, key: events.Key) bool {
+    if (count == 0) return false;
+    const last = count - 1;
+    const at = @min(index.*, last);
+    const step = @max(page, 1);
+    index.* = switch (key.code) {
+        .up => if (wrap and at == 0) last else at -| 1,
+        .down => if (wrap and at == last) 0 else @min(last, at + 1),
+        .home => 0,
+        .end => last,
+        .page_up => at -| step,
+        .page_down => @min(last, at +| step),
+        else => return false,
+    };
+    return true;
+}
+
+/// A window over custom rows without a selected item. Call resize before
+/// drawing rows [top, end()); navigation moves the window itself.
+pub const Viewport = struct {
+    top: usize = 0,
+    page: usize = 0,
+    total: usize = 0,
+
+    pub fn resize(v: *Viewport, total: usize, height: usize) void {
+        v.total = total;
+        v.page = @min(total, height);
+        v.top = @min(v.top, total -| @max(v.page, 1));
+    }
+
+    pub fn end(v: Viewport) usize {
+        return v.top + v.page;
+    }
+
+    pub fn handleKey(v: *Viewport, key: events.Key) bool {
+        if (v.page == 0) return false;
+        return navigate(&v.top, v.total - v.page + 1, v.page, false, key);
+    }
+};
+
+test "viewport clamps after shrinking, growing and hiding the body" {
+    const t = std.testing;
+    var v: Viewport = .{};
+    v.resize(11, 4);
+    try t.expect(v.handleKey(.{ .code = .page_down }));
+    try t.expectEqual(4, v.top);
+    try t.expect(v.handleKey(.{ .code = .page_down }));
+    try t.expectEqual(7, v.top);
+    try t.expectEqual(11, v.end());
+    v.resize(11, 0);
+    try t.expectEqual(v.top, v.end());
+    try t.expect(!v.handleKey(.{ .code = .end }));
+    v.resize(11, 8);
+    try t.expectEqual(3, v.top);
+    v.resize(2, 8);
+    try t.expectEqual(0, v.top);
+    try t.expectEqual(2, v.end());
+    v.resize(0, 8);
+    try t.expectEqual(0, v.end());
+}
+
+/// Convert a canvas-relative mouse event to local coordinates inside a clipped view.
+pub fn mouseIn(view: View, mouse: events.Mouse) ?events.Mouse {
+    if (mouse.col < view.x or mouse.row < view.y) return null;
+    var local = mouse;
+    local.col -= view.x;
+    local.row -= view.y;
+    if (local.col >= view.cols or local.row >= view.rows) return null;
+    return local;
+}
+
+fn rowMouse(widget: anytype, view: View, mouse: events.Mouse, count: usize) bool {
+    const hit = mouseIn(view, mouse) orelse return false;
+    if (hit.action != .press) return false;
+    switch (hit.button) {
+        .wheel_up => return widget.handleKey(.{ .code = .up }),
+        .wheel_down => return widget.handleKey(.{ .code = .down }),
+        .left => {
+            if (hit.row >= count -| widget.scroll.offset) return false;
+            widget.selected = widget.scroll.offset + hit.row;
+            return true;
+        },
+        else => return false,
+    }
+}
+
 pub const List = struct {
     items: []const []const u8,
     selected: usize = 0,
@@ -394,25 +481,29 @@ pub const List = struct {
         l.selected = @intCast(@max(0, @min(at, @as(i128, l.items.len - 1))));
     }
     pub fn handleKey(l: *List, key: events.Key) bool {
-        switch (key.code) {
-            .up => l.move(-1),
-            .down => l.move(1),
-            .page_up => l.move(-@as(isize, @intCast(@max(1, l.page)))),
-            .page_down => l.move(@intCast(@max(1, l.page))),
-            .home => l.selected = 0,
-            .end => l.selected = l.items.len -| 1,
-            .character => if (!key.ctrl and !key.alt and key.char == 'k') l.move(-1) else if (!key.ctrl and !key.alt and key.char == 'j') l.move(1) else return false,
-            else => return false,
+        var nav = key;
+        if (key.code == .character and !key.ctrl and !key.alt) {
+            nav.code = switch (key.char) {
+                'k' => .up,
+                'j' => .down,
+                else => return false,
+            };
         }
-        return true;
+        return navigate(&l.selected, l.items.len, l.page, false, nav);
+    }
+    fn bodyView(l: *const List, view: View) View {
+        const bar = l.scrollbar and l.items.len > view.rows and view.cols > 2;
+        return view.sub(0, 0, view.cols -| @intFromBool(bar), view.rows);
+    }
+    pub fn handleMouse(l: *List, view: View, mouse: events.Mouse) bool {
+        return rowMouse(l, l.bodyView(view), mouse, l.items.len);
     }
     pub fn draw(l: *List, view: View) !void {
         if (view.cols == 0 or view.rows == 0 or l.items.len == 0) return;
         l.page = view.rows;
         l.selected = @min(l.selected, l.items.len - 1);
         l.scroll.ensure(l.selected, l.items.len, view.rows);
-        const bar = l.scrollbar and l.items.len > view.rows and view.cols > 2;
-        const body = view.sub(0, 0, view.cols -| @intFromBool(bar), view.rows);
+        const body = l.bodyView(view);
         for (0..@min(view.rows, l.items.len - l.scroll.offset)) |y| {
             const i = l.scroll.offset + y;
             const on = i == l.selected;
@@ -422,7 +513,7 @@ pub const List = struct {
             _ = try row.text(0, 0, if (on) "› " else "  ", style);
             if (body.cols > 2) _ = try drawPreview(body.sub(2, y, body.cols - 2, 1), l.items[i], style);
         }
-        if (bar) try drawScrollbar(view, l.items.len, l.scroll.offset, l.style);
+        if (body.cols < view.cols) try drawScrollbar(view, l.items.len, l.scroll.offset, l.style);
     }
 };
 
@@ -437,21 +528,45 @@ pub const Table = struct {
     style: Style = .{},
     header_style: Style = .{ .bold = true },
     selected_style: Style = .{ .fg = .cyan, .bold = true },
+    page: usize = 1,
 
+    pub fn handleKey(t: *Table, key: events.Key) bool {
+        var index = t.selected orelse 0;
+        var nav = key;
+        if (t.selected == null) {
+            nav.code = switch (key.code) {
+                .up, .page_up => .end,
+                .down, .page_down => .home,
+                else => key.code,
+            };
+        }
+        if (!navigate(&index, t.rows.len, t.page, false, nav)) return false;
+        t.selected = index;
+        return true;
+    }
+
+    fn bodyStart(t: *const Table, view: View) usize {
+        if (t.headers.len == 0) return 0;
+        return if (view.rows > 2) 2 else 1;
+    }
+    pub fn handleMouse(t: *Table, view: View, mouse: events.Mouse) bool {
+        if (t.headers.len == 0 and (t.rows.len == 0 or t.rows[0].len == 0)) return false;
+        return rowMouse(t, view.sub(0, t.bodyStart(view), view.cols, view.rows), mouse, t.rows.len);
+    }
     pub fn draw(t: *Table, view: View) !void {
+        t.page = 0;
         const cols = if (t.headers.len > 0) t.headers.len else if (t.rows.len > 0) t.rows[0].len else 0;
         if (view.cols == 0 or view.rows == 0 or cols == 0) return;
-        var y: usize = 0;
-        if (t.headers.len > 0) {
+        const y = t.bodyStart(view);
+        if (y > 0) {
             try t.drawRow(view, 0, t.headers, t.header_style, cols);
-            y = 1;
-            if (view.rows > 2) {
+            if (y == 2) {
                 for (0..view.cols) |x| _ = try view.text(x, 1, "─", t.style);
-                y = 2;
             }
         }
         if (y >= view.rows) return;
         const visible = view.rows - y;
+        t.page = visible;
         if (t.selected) |*s| {
             s.* = @min(s.*, t.rows.len -| 1);
             t.scroll.ensure(s.*, t.rows.len, visible);
@@ -496,13 +611,31 @@ pub const Tabs = struct {
         }
         return true;
     }
+    fn tabWidth(item: []const u8) usize {
+        return terminal.textWidth(item) + 2;
+    }
+    pub fn handleMouse(t: *Tabs, view: View, mouse: events.Mouse) bool {
+        const hit = mouseIn(view, mouse) orelse return false;
+        if (hit.action != .press or hit.button != .left or hit.row != 0) return false;
+        var x: usize = 0;
+        for (@min(t.offset, t.items.len)..t.items.len) |i| {
+            if (x > hit.col) break;
+            x += tabWidth(t.items[i]);
+            if (hit.col < x) {
+                t.selected = i;
+                return true;
+            }
+            x += 1;
+        }
+        return false;
+    }
     pub fn draw(t: *Tabs, view: View) !void {
         if (view.cols == 0 or view.rows == 0 or t.items.len == 0) return;
         t.selected = @min(t.selected, t.items.len - 1);
         if (t.selected < t.offset) t.offset = t.selected;
         while (true) {
             var used: usize = 0;
-            for (t.items[t.offset .. t.selected + 1]) |item| used += terminal.textWidth(item) + 3;
+            for (t.items[t.offset .. t.selected + 1]) |item| used += tabWidth(item) + 1;
             if (used - 1 <= view.cols or t.offset == t.selected) break;
             t.offset += 1;
         }
@@ -514,7 +647,7 @@ pub const Tabs = struct {
             _ = try room.text(0, 0, " ", style);
             const drawn = if (room.cols > 1) try drawText(room.sub(1, 0, room.cols - 1, 1), item, .{ .style = style, .wrap = .none }) else 0;
             _ = drawn;
-            const w = @min(terminal.textWidth(item) + 2, view.cols - x);
+            const w = @min(tabWidth(item), view.cols - x);
             if (w > 1) _ = try room.text(w - 1, 0, " ", style);
             x += w + 1;
         }
@@ -630,6 +763,102 @@ test "hostile bytes take no cells when measuring, clipping, or aligning" {
     out.writer.end = 0;
     try c.write(&out.writer);
     try std.testing.expectEqualStrings("ab\nc", out.written());
+}
+
+test "navigation wraps arrows only and ignores text" {
+    var i: usize = 0;
+    try std.testing.expect(!navigate(&i, 0, 1, true, .{ .code = .end }));
+    try std.testing.expect(!navigate(&i, 3, 1, true, .{ .code = .character, .char = 'j' }));
+    try std.testing.expect(navigate(&i, 3, 1, true, .{ .code = .up }));
+    try std.testing.expectEqual(2, i);
+    try std.testing.expect(navigate(&i, 3, std.math.maxInt(usize), true, .{ .code = .page_down }));
+    try std.testing.expectEqual(2, i);
+    try std.testing.expect(navigate(&i, 3, 1, true, .{ .code = .down }));
+    try std.testing.expectEqual(0, i);
+    try std.testing.expect(navigate(&i, 3, 0, false, .{ .code = .page_down }));
+    try std.testing.expectEqual(1, i);
+
+    var list = List{ .items = &.{ "one", "two" } };
+    try std.testing.expect(list.handleKey(.{ .code = .character, .char = 'j' }));
+    try std.testing.expectEqual(1, list.selected);
+    try std.testing.expect(!list.handleKey(.{ .code = .character, .char = 'k', .ctrl = true }));
+    try std.testing.expect(list.handleKey(.{ .code = .character, .char = 'k' }));
+    try std.testing.expectEqual(0, list.selected);
+}
+
+test "mouse selection uses clipped nested views and visible offsets" {
+    const expect = std.testing.expect;
+    var c = canvas.Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    const root = try c.begin(.{ .cols = 20, .rows = 10 });
+    const view = root.sub(2, 1, 10, 6).sub(2, 2, 20, 10); // (4,3), 8x4
+    var mouse = events.Mouse{ .action = .press, .button = .left, .col = 4, .row = 3 };
+    var list = List{ .items = &.{ "a", "b", "c", "d", "e" }, .selected = 4, .scrollbar = true };
+    try list.draw(view);
+    try expect(list.handleMouse(view, mouse) and list.selected == 1);
+    mouse.col = 11;
+    try expect(!list.handleMouse(view, mouse)); // scrollbar
+    mouse.col = 12;
+    try expect(mouseIn(view, mouse) == null);
+    mouse.col = 3;
+    try expect(mouseIn(view, mouse) == null);
+    mouse.col = 5;
+    mouse.row = 4;
+    mouse.action = .release;
+    try expect(!list.handleMouse(view, mouse));
+    mouse.action = .motion;
+    try expect(!list.handleMouse(view, mouse));
+    mouse.action = .press;
+    mouse.button = .wheel_down;
+    try expect(list.handleMouse(view, mouse) and list.selected == 2);
+
+    var table = Table{ .headers = &.{"name"}, .rows = &.{ &.{"a"}, &.{"b"}, &.{"c"} } };
+    try table.draw(view);
+    mouse.button = .left;
+    try expect(!table.handleMouse(view, mouse)); // separator
+    mouse.row = 3;
+    try expect(!table.handleMouse(view, mouse)); // header
+    mouse.row = 5;
+    mouse.button = .wheel_up;
+    try expect(table.handleMouse(view, mouse) and table.selected == 2);
+    try table.draw(view);
+    mouse.button = .left;
+    try expect(table.handleMouse(view, mouse) and table.selected == 1);
+    table.rows = table.rows[0..1];
+    try table.draw(view);
+    mouse.row = 6;
+    try expect(!table.handleMouse(view, mouse));
+
+    var tabs = Tabs{ .items = &.{ "long", "界", "b" }, .selected = 2 };
+    try tabs.draw(view);
+    mouse.row = 3;
+    mouse.col = 8;
+    try expect(!tabs.handleMouse(view, mouse)); // gap
+    mouse.col = 6;
+    try expect(tabs.handleMouse(view, mouse) and tabs.selected == 1);
+    mouse.row = 4;
+    try expect(!tabs.handleMouse(view, mouse));
+}
+
+test "table navigation selects on demand and pages by the visible body" {
+    var c = canvas.Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    var table = Table{ .headers = &.{"name"}, .rows = &.{} };
+    try std.testing.expect(!table.handleKey(.{ .code = .down }));
+    table.rows = &.{ &.{"a"}, &.{"b"}, &.{"c"}, &.{"d"} };
+    const view = try c.begin(.{ .cols = 8, .rows = 4 });
+    try table.draw(view);
+    try std.testing.expect(!table.handleKey(.{ .code = .character, .char = 'j' }));
+    try std.testing.expect(table.selected == null);
+    try std.testing.expect(table.handleKey(.{ .code = .down }));
+    try std.testing.expectEqual(0, table.selected.?);
+    try std.testing.expect(table.handleKey(.{ .code = .page_down }));
+    try std.testing.expectEqual(2, table.selected.?);
+    try table.draw(view);
+    try std.testing.expectEqual(1, table.scroll.offset);
+    try table.draw(view.sub(0, 0, 8, 2));
+    try std.testing.expect(table.handleKey(.{ .code = .page_up }));
+    try std.testing.expectEqual(1, table.selected.?);
 }
 
 test "widgets clip, scroll to selection, and keep narrow summaries" {

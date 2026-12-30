@@ -22,11 +22,13 @@
 //!     const view = try canvas.begin(tui.size());
 //!     var areas: [2]tui.Rect = undefined;
 //!     const rows = tui.split(.{ .cols = view.cols, .rows = view.rows }, .vertical, &.{ .{ .flex = 1 }, .{ .fixed = 1 } }, 0, &areas);
-//!     try list.draw(try (tui.Panel{ .title = "Files" }).draw(rows[0].view(view)));
+//!     const body = try (tui.Panel{ .title = "Files" }).draw(rows[0].view(view));
+//!     try list.draw(body);
 //!     try tui.statusBar(rows[1].view(view), "q quits", "", .{ .dim = true });
 //!     try session.present(&canvas, .{ .row = 0, .col = 0 });
 //!     switch (try session.next(-1)) {
 //!         .key => |key| if (key.code == .character and key.char == 'q') break else _ = list.handleKey(key),
+//!         .mouse => |mouse| _ = list.handleMouse(body, mouse),
 //!         .resize => try session.clear(),
 //!         .eof => break,
 //!         else => {},
@@ -38,6 +40,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 pub const terminal = @import("tui/terminal.zig");
+pub const frames = @import("tui/frames.zig");
+const snow_effect = @import("tui/snow.zig");
 pub const events = @import("tui/events.zig");
 pub const session = @import("tui/session.zig");
 pub const canvas = @import("tui/canvas.zig");
@@ -51,10 +55,13 @@ pub const plot = @import("tui/plot.zig");
 pub const table = @import("tui/table.zig");
 pub const svg = @import("tui/svg.zig");
 pub const picture = @import("tui/picture.zig");
+pub const cad = @import("tui/cad.zig");
 
 pub const Size = terminal.Size;
 pub const Position = terminal.Position;
 pub const Region = terminal.Region;
+/// Wrap stdout's writer in this so each flush reaches the screen at once.
+pub const Frames = frames.Frames;
 pub const size = terminal.size;
 /// One sanitized line within a cell limit, with an ellipsis when clipped.
 pub const preview = terminal.preview;
@@ -96,12 +103,31 @@ pub const Panel = widgets.Panel;
 pub const Scroll = widgets.Scroll;
 pub const drawScrollbar = widgets.drawScrollbar;
 pub const List = widgets.List;
+pub const TreeView = @import("tui/tree_view.zig").TreeView;
+pub const MultiSelect = @import("tui/multi_select.zig").MultiSelect;
+pub const Viewport = widgets.Viewport;
+pub const navigate = widgets.navigate;
+pub const TextInput = @import("tui/text_input.zig").TextInput;
+pub const SearchPicker = @import("tui/search_picker.zig").SearchPicker;
 pub const Table = widgets.Table;
 pub const Tabs = widgets.Tabs;
 pub const Focus = widgets.Focus;
 pub const progress = widgets.progress;
 pub const statusBar = widgets.statusBar;
 pub const checkbox = widgets.checkbox;
+pub const mouseIn = widgets.mouseIn;
+pub const Button = @import("tui/actions.zig").Button;
+pub const Dropdown = @import("tui/actions.zig").Dropdown;
+pub const ContextMenu = @import("tui/actions.zig").ContextMenu;
+pub const ActionResult = @import("tui/actions.zig").Result;
+pub const Tooltip = @import("tui/popups.zig").Tooltip;
+pub const ToastStack = @import("tui/popups.zig").ToastStack;
+pub const SplitPane = @import("tui/split_pane.zig").SplitPane;
+pub const Breadcrumbs = @import("tui/navigation.zig").Breadcrumbs;
+pub const Accordion = @import("tui/navigation.zig").Accordion;
+pub const Dialog = @import("tui/dialog.zig").Dialog;
+pub const Toggle = @import("tui/forms.zig").Toggle;
+pub const RadioGroup = @import("tui/forms.zig").RadioGroup;
 
 /// Write trusted text in one style. Sanitize untrusted text first, or draw
 /// it into a Canvas, which never parses ANSI.
@@ -148,7 +174,7 @@ pub const Chrome = struct {
     footer_left: []const u8 = "",
     /// Cells before the left side when the footer is idle and wide
     /// enough, such as the placeholder cells of a terminal graphics
-    /// image. A status, a notice and Bash mode all replace it, and a
+    /// image. A notice and Bash mode replace it, and a
     /// narrow footer drops it before any text.
     footer_icon: ?Icon = null,
     /// Kept whole after the left side; the right side yields to it.
@@ -186,12 +212,12 @@ pub const Icon = struct {
     generation: u64 = 0,
 };
 
-/// Work in progress, borrowed for one compose. When the chrome has a
-/// footer the status takes its left side plainly, `metrics` intact after
-/// it and the shortcuts still on the right while there's room for all
-/// three; a modal or the plain prompt can't show it, and `Draft` says so
-/// rather than letting the phase vanish quietly.
+/// Active work sits in the frame. Compact fallbacks keep the spinner.
 pub const Status = struct {
+    pub const tick_ms = 20;
+    spinner_bytes: usize = 0,
+    /// Elapsed border frames, independent of the compact spinner.
+    tick: usize = 0,
     text: []const u8,
     metrics: []const u8 = "",
 };
@@ -206,7 +232,9 @@ test {
 /// pauses the work behind it and nothing reaches scrollback. `submit`
 /// claims a submitted draft (a command, say) by returning true; the
 /// draft clears and no prompt ends. While `active`, `render` draws in
-/// place of the draft and `event` receives every key and paste.
+/// place of the draft and `event` receives every key and paste. With mouse
+/// reporting enabled, left and wheel presses inside an anchored panel are
+/// delivered in panel-local coordinates.
 pub const Modal = struct {
     ctx: *anyopaque,
     submit: *const fn (*anyopaque, []const u8) anyerror!bool,
@@ -298,6 +326,21 @@ pub const Transcript = struct {
     prompt: *const fn (*anyopaque, []const u8) anyerror!void,
     blank: *const fn (*anyopaque) anyerror!void,
     forget: *const fn (*anyopaque) void,
+    /// The mouse over permanent rows, when `Editor.mouse` turned it on.
+    /// The owner can answer with `Region.patch` for a hover, or with
+    /// `Region.rewind` to write rows again at another height.
+    pointer: ?*const fn (*anyopaque, Size, Pointer) anyerror!void = null,
+
+    pub const Pointer = struct {
+        /// Permanent rows from the pointer's to the newest, inclusive, so
+        /// 1 is the newest. Null when it's over anything else.
+        above: ?usize,
+        /// How many permanent rows are on screen; higher ones are out of
+        /// reach.
+        visible: usize,
+        /// A left click that began and ended on this row.
+        click: bool = false,
+    };
 
     /// `full` when older rows were left out for lack of room.
     pub const Page = struct { bytes: []const u8, rows: usize, full: bool };
@@ -311,10 +354,14 @@ pub const Editor = struct {
     frame: Canvas,
     /// Null keeps the plain prompt. Set it before `readLine`.
     chrome: ?Chrome = null,
+    snow: ?snow_effect.Scene = null,
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     screen_dirty: bool = false,
     choices: []const Choice = &.{},
+    palette: CommandPalette = .{},
+    path_io: ?std.Io = null,
+    paths: @import("tui/paths.zig").Menu = .{},
     choice: usize = 0,
     menu_dismissed: bool = false,
     /// First wrapped row in the viewport. It only moves when it must, so
@@ -322,6 +369,9 @@ pub const Editor = struct {
     view_start: usize = 0,
     rows: std.ArrayList(Row) = .empty,
     history: std.ArrayList([]const u8) = .empty,
+    // Short prompts live for the session. Keep them together instead of
+    // pinning a general allocator bucket of transient data each turn.
+    short_history: std.heap.MemoryPool([256]u8) = .empty,
     /// Index into history; its length means the draft being typed.
     at: usize = 0,
     draft: std.ArrayList(u8) = .empty,
@@ -355,6 +405,8 @@ pub const Editor = struct {
     notice: ?[]const u8 = null,
     notice_bad: bool = true,
     transcript: ?Transcript = null,
+    /// The screen row a left button went down on.
+    pressed: ?usize = null,
     pending: std.ArrayList([]const u8) = .empty,
     /// Prompts for after the current turn, one turn each, oldest first.
     /// These own their storage: they can outlive edits to history.
@@ -367,6 +419,7 @@ pub const Editor = struct {
     /// the idle prompt can't inherit a finished turn's spinner.
     status: ?Status = null,
     status_shown: bool = false,
+    pulse_shown: bool = false,
     /// How much of a task list is finished, set into the frame's bottom
     /// edge as a line running from 0% to 100%. Unlike `status` it stays
     /// until its owner clears it, so an unfinished list still shows at
@@ -432,8 +485,10 @@ pub const Editor = struct {
     }
 
     fn freeAllocations(e: *Editor) void {
-        for (e.history.items) |h| e.gpa.free(h);
-        e.history.deinit(e.gpa);
+        e.deinitHistory();
+        e.paths.clear(e.gpa);
+        e.palette.query.deinit(e.gpa);
+        e.palette.matches.deinit(e.gpa);
         e.pending.deinit(e.gpa);
         for (e.later.items) |line| e.gpa.free(line);
         e.later.deinit(e.gpa);
@@ -456,6 +511,89 @@ pub const Editor = struct {
     /// Switches to the mode used while the caller produces output. Echo
     /// stays off, so keys typed ahead wait for the next prompt, but Ctrl-C
     /// raises a signal again.
+    /// Report the pointer to `transcript`. Inline, the terminal's wheel
+    /// and drag selection matter more, so either one lends the mouse back
+    /// until the next key or a moment later. It has to return unasked:
+    /// people scroll through a long card and then click its last row.
+    /// Nothing says whether the terminal is still scrolled up by then, so
+    /// a click up there may land on the row it would be at the bottom.
+    pub fn mouse(e: *Editor, on: bool) void {
+        if (!on) e.term.pauseMouse();
+        e.term.options.mouse = on;
+        e.term.options.hover = on;
+    }
+
+    pub fn christmas(e: *Editor, on: bool) void {
+        e.snow = if (on) .{} else null;
+    }
+
+    fn handleMouse(e: *Editor, m: Mouse) !void {
+        // The live region can include padding and tool output above the
+        // panel. Only its last frame.rows rows belong to the panel.
+        if (e.modalActive() and m.action == .press and e.term.options.mouse and
+            (m.button == .left or m.button == .wheel_up or m.button == .wheel_down))
+        {
+            const screen = terminal.size();
+            if (e.term.region.anchor != null and !e.screen_dirty and !e.anchorStale(screen) and
+                e.drawn_cols == screen.cols and m.col < e.frame.cols and
+                m.row < screen.rows and m.row >= screen.rows -| e.frame.rows)
+            {
+                e.pressed = null;
+                var local = m;
+                local.row -= screen.rows -| e.frame.rows;
+                if (e.modal) |modal| if (modal.active(modal.ctx))
+                    return modal.event(modal.ctx, .{ .mouse = local });
+                e.palette.mouse(e, local);
+                return;
+            }
+        }
+        if (e.snow) |*snow| {
+            const screen = terminal.size();
+            if (e.modalActive() or e.screen_dirty or e.anchorStale(screen) or e.drawn_cols != screen.cols) snow.hide();
+            if (snow.pointer(m, session.milliseconds())) {
+                e.pressed = null;
+                return;
+            }
+        }
+        const lend = switch (m.action) {
+            .press => m.button != .left,
+            // A drag along one row may only be an unsteady click.
+            .motion => m.button != .none and e.pressed != m.row,
+            .release => false,
+        };
+        if (lend) {
+            e.pressed = null;
+            // Scrolling on loses one notch each time; a selection takes
+            // longer to finish.
+            e.term.lendMouse(switch (m.button) {
+                .wheel_up, .wheel_down, .wheel_left, .wheel_right => 1000,
+                else => 5000,
+            });
+            return e.point(null, false);
+        }
+        switch (m.action) {
+            .press => e.pressed = m.row,
+            .release => {
+                const click = e.pressed == m.row;
+                e.pressed = null;
+                if (click) try e.point(m.row, true);
+            },
+            .motion => if (m.button == .none) try e.point(m.row, false),
+        }
+    }
+
+    /// Screen rows mean something only while the anchor matches the screen.
+    fn point(e: *Editor, row: ?usize, click: bool) !void {
+        const t = e.transcript orelse return;
+        const f = t.pointer orelse return;
+        const anchor = e.term.region.anchor orelse return;
+        const screen = terminal.size();
+        if (e.screen_dirty or e.anchorStale(screen) or (e.drawn_cols != 0 and e.drawn_cols != screen.cols)) return;
+        const visible = anchor.screen - anchor.span;
+        const above = if (row) |r| if (r < visible and !e.modalActive()) visible - r else null else null;
+        try f(t.ctx, screen, .{ .above = above, .visible = visible, .click = click });
+    }
+
     pub fn beginOutput(e: *Editor) !void {
         try e.term.beginOutput();
     }
@@ -535,7 +673,9 @@ pub const Editor = struct {
     }
 
     /// The array must outlive the editor.
+    /// Borrow completions and enable Ctrl-G search on an empty draft.
     pub fn setChoices(e: *Editor, choices: []const Choice) void {
+        e.palette.open = false;
         e.choices = choices;
         e.choice = 0;
     }
@@ -543,9 +683,26 @@ pub const Editor = struct {
     pub fn remember(e: *Editor, line: []const u8) !void {
         defer e.at = e.history.items.len; // the draft follows whatever history now holds
         if (e.history.items.len > 0 and std.mem.eql(u8, e.history.items[e.history.items.len - 1], line)) return;
-        const copy = try e.gpa.dupe(u8, line);
-        errdefer e.gpa.free(copy);
-        try e.history.append(e.gpa, copy);
+        try e.history.ensureUnusedCapacity(e.gpa, 1);
+        e.history.appendAssumeCapacity(try e.copyHistory(line));
+    }
+
+    fn copyHistory(e: *Editor, line: []const u8) ![]const u8 {
+        if (line.len > @TypeOf(e.short_history).item_size) return e.gpa.dupe(u8, line);
+        const slot = try e.short_history.create(e.gpa);
+        @memcpy(slot[0..line.len], line);
+        return slot[0..line.len];
+    }
+
+    fn freeHistoryLine(e: *Editor, line: []const u8) void {
+        if (line.len > @TypeOf(e.short_history).item_size) return e.gpa.free(line);
+        e.short_history.destroy(@ptrCast(@alignCast(@constCast(line.ptr))));
+    }
+
+    pub fn deinitHistory(e: *Editor) void {
+        for (e.history.items) |line| e.freeHistoryLine(line);
+        e.history.deinit(e.gpa);
+        e.short_history.deinit(e.gpa);
     }
 
     /// Record a Ctrl-C that arrived as a signal while the caller was
@@ -568,6 +725,10 @@ pub const Editor = struct {
     pub fn readLine(e: *Editor) !?[]const u8 {
         try e.term.start();
         defer e.term.stop();
+        return e.awaitLine();
+    }
+
+    fn awaitLine(e: *Editor) !?[]const u8 {
         while (true) {
             // Queued before any waiting command, so they go first. A modal
             // keeps the keyboard and the screen until it closes.
@@ -577,16 +738,23 @@ pub const Editor = struct {
             if (action == null) {
                 if (!e.modalActive()) try e.unfenceInput();
                 e.refillDeferred();
-                // One draw per burst of input, not per pasted byte. Resize
-                // wakes the same wait; it doesn't need a key or a timer.
-                if (!e.term.buffered()) try e.draw(false);
-                const timeout: i32 = if (e.modal) |modal|
-                    if (modal.active(modal.ctx) and modal.polling(modal.ctx)) 50 else e.splashInterval()
-                else
-                    e.splashInterval();
-                // A modal keeps the screen, so the caller hears afterwards.
-                e.term.wake = if (e.modalActive()) -1 else e.wake;
-                action = try e.applyEvent(try e.term.next(timeout));
+                // `pollInput` may have handed a modal the key that woke
+                // the caller, and no other key has to follow it.
+                if (!e.term.woken) {
+                    // One draw per burst of input, not per pasted byte. Resize
+                    // wakes the same wait; it doesn't need a key or a timer.
+                    if (!e.term.buffered()) try e.draw(false);
+                    var timeout: i32 = if (e.modal) |modal|
+                        if (modal.active(modal.ctx) and modal.polling(modal.ctx)) 50 else e.idleInterval()
+                    else
+                        e.idleInterval();
+                    if (try e.term.mouseWait()) |left| {
+                        if (timeout < 0 or timeout > left) timeout = left;
+                    }
+                    // A modal keeps the screen, so the caller hears afterwards.
+                    e.term.wake = if (e.modalActive()) -1 else e.wake;
+                    action = try e.applyEvent(try e.term.next(timeout));
+                }
                 if (e.term.woken) {
                     e.term.woken = false;
                     try e.term.region.erase(e.w);
@@ -682,6 +850,7 @@ pub const Editor = struct {
     }
 
     fn resetDraft(e: *Editor) void {
+        e.palette.open = false;
         e.queue_mode = false;
         e.text.clearRetainingCapacity();
         e.draft.clearRetainingCapacity();
@@ -697,6 +866,20 @@ pub const Editor = struct {
     /// spends an Enter here, so a queued Enter means a submit and nothing
     /// else. Returns the action that ends a prompt, if the event was one.
     fn applyEvent(e: *Editor, event: Event) !?Action {
+        switch (event) {
+            // Never input: not to the draft, and not to a modal either.
+            .focus => |on| {
+                e.term.focused = on;
+                if (!on) if (e.snow) |*snow| snow.leave();
+                return null;
+            },
+            .mouse => |m| {
+                try e.handleMouse(m);
+                return null;
+            },
+            .key, .paste => try e.term.reclaimMouse(),
+            else => {},
+        }
         if (e.modal) |modal| if (modal.active(modal.ctx)) {
             switch (event) {
                 .resize => e.screen_dirty = true,
@@ -705,6 +888,10 @@ pub const Editor = struct {
             }
             return null;
         };
+        if (e.palette.open and (event == .key or event == .paste)) {
+            try e.palette.handle(e, event);
+            return null;
+        }
         switch (event) {
             .resize => e.screen_dirty = true,
             .eof => return .eof,
@@ -772,7 +959,7 @@ pub const Editor = struct {
     /// the same burst. Other prompt-ending actions stay with `readLine`,
     /// along with all bytes after them. In output mode Ctrl-C signals.
     pub fn modalActive(e: *const Editor) bool {
-        return if (e.modal) |modal| modal.active(modal.ctx) else false;
+        return e.palette.open or (if (e.modal) |modal| modal.active(modal.ctx) else false);
     }
 
     fn splashActive(e: *const Editor) bool {
@@ -780,9 +967,13 @@ pub const Editor = struct {
         return if (e.splash) |splash| splash.active(splash.ctx) else false;
     }
 
-    fn splashInterval(e: *const Editor) i32 {
-        if (!e.splashActive() or e.splash.?.interval_ms <= 0) return -1;
-        return e.splash.?.interval_ms;
+    fn idleInterval(e: *const Editor) i32 {
+        const splash = if (e.splashActive() and e.splash.?.interval_ms > 0) e.splash.?.interval_ms else -1;
+        if (e.snow) |*snow| if (snow.field != null and e.term.focused != false) {
+            const next = snow.interval(session.milliseconds());
+            return if (splash < 0) next else @min(splash, next);
+        };
+        return splash;
     }
 
     /// Set aside everything typed before this modal could be seen: the
@@ -796,6 +987,10 @@ pub const Editor = struct {
         try e.deferred.insertSlice(e.gpa, e.deferred_at, e.term.bytes[e.term.head..e.term.tail]);
         e.term.head = 0;
         e.term.tail = 0;
+        // Focus is about now, not about the prompt these are kept for.
+        defer if (@import("tui/focus.zig").take(&e.deferred, e.deferred_at)) |on| {
+            e.term.focused = on;
+        };
         while (true) {
             var fds = [_]std.posix.pollfd{.{ .fd = e.input_fd, .events = std.posix.POLL.IN, .revents = 0 }};
             if (try std.posix.poll(&fds, 0) == 0 or fds[0].revents & std.posix.POLL.IN == 0) return;
@@ -847,7 +1042,13 @@ pub const Editor = struct {
         if (e.queued != null and e.queued != .eof and e.modalActive() and !e.fenced)
             try e.fenceInput();
         if (!e.modalActive()) try e.unfenceInput();
-        if (try e.modalStopped()) return;
+        if (try e.modalStopped()) {
+            // Nothing reads input until `readLine`, and pointer reports
+            // could fill the tty's queue ahead of what's typed.
+            e.term.pauseMouse();
+            return;
+        }
+        _ = try e.term.mouseWait();
         if (e.modal) |modal| if (modal.active(modal.ctx) and modal.polling(modal.ctx))
             try modal.event(modal.ctx, .timeout);
         while (true) {
@@ -962,6 +1163,12 @@ pub const Editor = struct {
             .character => {
                 if (key.ctrl) switch (key.char) {
                     'c' => return .cancel,
+                    'g' => if (!key.alt and e.text.items.len == 0 and e.choices.len != 0) {
+                        e.palette.open = true;
+                        e.palette.selected = 0;
+                        e.palette.query.text.clearRetainingCapacity();
+                        e.palette.query.cursor = 0;
+                    },
                     'a' => e.cursor = e.lineStart(),
                     'e' => e.cursor = e.lineEnd(),
                     'u' => if (!e.leaveQueue()) e.remove(e.lineStart(), e.cursor),
@@ -1088,7 +1295,13 @@ pub const Editor = struct {
 
     fn menuCount(e: *Editor) usize {
         const text = e.text.items;
-        if (e.menu_dismissed or text.len == 0 or e.cursor != text.len) return 0;
+        if (e.menu_dismissed) return 0;
+        if (e.path_io) |io| {
+            const token = @import("tui/paths.zig").tokenAt(text, e.cursor);
+            e.paths.refresh(e.gpa, io, token);
+            if (token.len != 0) return e.paths.names.items.len;
+        }
+        if (text.len == 0 or e.cursor != text.len) return 0;
         if (std.mem.findAny(u8, text, " \t\n") != null) return 0;
         var count: usize = 0;
         for (e.choices) |choice| {
@@ -1099,6 +1312,7 @@ pub const Editor = struct {
     }
 
     fn choiceAt(e: *Editor, index: usize) Choice {
+        if (e.paths.names.items.len != 0) return .{ .text = e.paths.names.items[index], .description = "" };
         var seen: usize = 0;
         for (e.choices) |choice| {
             if (!std.mem.startsWith(u8, choice.text, e.text.items)) continue;
@@ -1120,6 +1334,13 @@ pub const Editor = struct {
         const count = e.menuCount();
         if (count == 0) return false;
         const choice = e.choiceAt(@min(e.choice, count - 1));
+        if (e.paths.names.items.len != 0) {
+            try e.insert(choice.text[e.paths.prefix_len..]);
+            // A file may itself prefix another file (build.zig and
+            // build.zig.zon). Enter after picking it should submit.
+            e.menu_dismissed = !std.mem.endsWith(u8, choice.text, "/");
+            return true;
+        }
         e.text.clearRetainingCapacity();
         try e.text.appendSlice(e.gpa, choice.text);
         e.cursor = e.text.items.len;
@@ -1146,8 +1367,8 @@ pub const Editor = struct {
             try e.draft.appendSlice(e.gpa, e.text.items);
             e.draft_cursor = e.cursor;
         } else if (!std.mem.eql(u8, e.history.items[e.at], e.text.items)) {
-            const copy = try e.gpa.dupe(u8, e.text.items);
-            e.gpa.free(e.history.items[e.at]);
+            const copy = try e.copyHistory(e.text.items);
+            e.freeHistoryLine(e.history.items[e.at]);
             e.history.items[e.at] = copy;
         }
     }
@@ -1361,7 +1582,7 @@ pub const Editor = struct {
         if (!full) try e.sendIcon();
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
-        const cursor = try e.render(screen, full);
+        const cursor = try e.renderFrame(screen, full, !full);
         // Padding above the composer, inside the region, holds its last
         // row at the bottom. Differential presentation retransmits only
         // rows that changed, so a draft growing into the gap costs the
@@ -1394,11 +1615,19 @@ pub const Editor = struct {
     /// gives way to the frame, menu and footer; `full` ignores the limit
     /// and drops the chrome, because nothing needs to come back up.
     fn render(e: *Editor, screen: Size, full: bool) !Position {
+        return e.renderFrame(screen, full, false);
+    }
+
+    fn renderFrame(e: *Editor, screen: Size, full: bool, idle: bool) !Position {
+        var snow_drawn = false;
+        defer if (!snow_drawn) if (e.snow) |*snow| snow.hide();
         e.status_shown = false;
+        e.pulse_shown = false;
         const screen_rows = @max(1, screen.rows);
         const cols = screen.usable();
         if (!full) if (e.modal) |modal| if (modal.active(modal.ctx))
             return modal.render(modal.ctx, &e.frame, .{ .cols = cols, .rows = screen_rows });
+        if (!full and e.palette.open) return e.palette.draw(e, cols, screen_rows);
         // The splash takes the top rows only while the composer still
         // has a working screen under it. A short terminal or a draft
         // that needs the room gets the ordinary prompt instead.
@@ -1462,22 +1691,61 @@ pub const Editor = struct {
         // A splash frame spans the screen, with the gap between it and
         // the composer inside the region. Differential presentation
         // then retransmits only the rows the animation changed.
-        const total = if (splash_rows > 0) screen_rows else queue_rows + composer_rows;
-        const top = total - queue_rows - composer_rows;
+        const body = queue_rows + composer_rows;
+        const snow_ok = idle and e.snow != null and edge > 0 and queue_rows == 0 and cols >= 18 and screen_rows >= 7 and e.term.region.anchor != null;
+        // Use space the region would already fill with padding. On a full
+        // screen let the ledge have two rows, but never hide the draft.
+        const spare = @min(screen_rows -| body, @max(2, e.term.region.padding(body)));
+        const total = if (splash_rows > 0) screen_rows else body + if (snow_ok) spare else 0;
+        const top = total - body;
         const whole = try e.frame.begin(.{ .cols = cols, .rows = total });
-        if (splash_rows > 0) try e.splash.?.draw(e.splash.?.ctx, whole.sub(0, 0, cols, splash_rows), session.milliseconds());
+        const sky = whole.sub(0, 0, cols, top);
+        const now = if (splash_rows > 0 or snow_ok) session.milliseconds() else 0;
+        if (snow_ok and top > 0) {
+            try e.snow.?.draw(sky, screen_rows - total, now);
+            snow_drawn = true;
+        }
+        if (splash_rows > 0) {
+            const header = if (e.snow != null) sky else sky.sub(0, 0, cols, splash_rows);
+            try e.splash.?.draw(e.splash.?.ctx, header, now);
+        }
+        // A ball dragged across the title stays under the pointer.
+        if (snow_drawn) try e.snow.?.drawBall(sky);
         if (queue_rows > 0) try e.drawQueue(whole.sub(edge * 2, top, cols - edge * 2, queue_rows), chrome.?.queue_style.?);
         const view = whole.sub(0, top + queue_rows, cols, composer_rows);
         const queue_draft = chrome != null and e.queueing() != null;
         const draft = if (chrome) |c| area: {
             const interior = try (Panel{ .border = c.border, .style = c.border_style }).draw(view.sub(0, 0, cols, edge * 2 + visible));
             var titled: usize = 0;
-            if (queue_draft and edge > 0) {
+            if (edge > 0 and e.status != null) {
+                const status = e.status.?;
+                const title = view.sub(2, 0, cols - 4, 1);
+                const queue = if (queue_draft and cols >= 36) " Queue · " else " ";
+                const lead = try title.text(0, 0, queue, c.border_style);
+                const metrics = textWidth(status.metrics);
+                const reserve = if (metrics > 0 and title.cols >= lead + metrics + 10) metrics + 2 else 0;
+                const used = try drawPreview(title.sub(lead, 0, title.cols - lead - reserve - 1, 1), status.text[status.spinner_bytes..], .{ .bold = true });
+                titled = lead + used;
+                if (reserve > 0) {
+                    _ = try title.text(titled, 0, "  ", .{});
+                    _ = try title.text(titled + 2, 0, status.metrics, c.footer_style);
+                    titled += reserve;
+                }
+                _ = try title.text(titled, 0, " ", .{});
+                titled += 1;
+                e.status_shown = true;
+            } else if (queue_draft and edge > 0) {
                 const running = e.accept != null or e.status != null;
                 titled = try drawPreview(view.sub(2, 0, cols - 4, 1), if (running) " Queue · runs after this turn " else " Queue · starts right away ", c.border_style);
             }
-            if (edge > 0 and cols > titled + 5) try drawProject(view.sub(titled + 3, 0, cols - titled - 5, 1), c);
-            if (edge > 0) try drawBottomEdge(view.sub(0, edge + visible, cols, 1), e.context, e.progress, c);
+            if (edge > 0) {
+                const project = if (cols > titled + 5) try drawProject(view.sub(titled + 3, 0, cols - titled - 5, 1), c) else 0;
+                const meter = try drawBottomEdge(view.sub(0, edge + visible, cols, 1), e.context, e.progress, c);
+                if (e.status) |status| {
+                    pulse(view.sub(0, 0, cols, visible + 2), status.tick, titled, project, meter);
+                    e.pulse_shown = true;
+                }
+            }
             break :area interior.sub(edge, 0, draft_cols, visible);
         } else view.sub(0, 0, cols, visible);
         for (e.rows.items[first..end], first..) |row, i| {
@@ -1505,7 +1773,8 @@ pub const Editor = struct {
             if (e.notice) |notice| {
                 e.status_shown = e.status != null;
                 try drawStatus(footer, .{ .text = notice }, "", if (e.notice_bad) .{ .fg = .yellow } else .{ .fg = .cyan }, c.footer_style, 28);
-            } else if (e.status) |status| {
+            } else if (edge == 0 and e.status != null) {
+                const status = e.status.?;
                 e.status_shown = true;
                 // The spinner and the tool rows carry the colour; a
                 // whole sentence of cyan in the footer just glows.
@@ -1518,7 +1787,7 @@ pub const Editor = struct {
                 if (c.footer_icon) |icon| if (try drawIcon(footer, icon)) |used| {
                     rest = footer.sub(used, 0, footer.cols - used, 1);
                 };
-                if (c.footer_note.len > 0) {
+                if (c.footer_note.len > 0 or e.status != null) {
                     // A model name can clip further than a command can,
                     // so a paused goal survives a split pane.
                     try drawStatus(rest, .{ .text = c.footer_left, .metrics = c.footer_note }, c.footer_right, c.footer_style, c.footer_style, 12);
@@ -1555,27 +1824,128 @@ pub const Editor = struct {
         for (0..matches) |i| name_width = @max(name_width, textWidth(e.choiceAt(i).text));
         for (0..view.rows) |y| {
             const i = first + y;
-            const selected = i == e.choice;
-            const style: Style = if (selected) .{ .fg = .cyan, .bold = true } else .{};
-            if (view.cols == 1) {
-                _ = try view.text(0, y, if (selected) "›" else " ", style);
-                continue;
-            }
-            _ = try view.text(0, y, if (selected) "› " else "  ", style);
-            const choice = e.choiceAt(i);
-            const name_limit = @min(name_width, view.cols - 2);
-            _ = try drawPreview(view.sub(2, y, name_limit, 1), choice.text, style);
-            const used = 2 + name_limit + 2;
-            // Only an unselected description recedes; names stay legible.
-            if (view.cols > used) _ = try drawPreview(view.sub(used, y, view.cols - used, 1), choice.description, if (selected) .{} else .{ .dim = true });
+            try drawChoice(view, y, e.choiceAt(i), name_width, i == e.choice);
         }
     }
 };
 
+fn drawChoice(view: View, y: usize, choice: Choice, name_width: usize, selected: bool) !void {
+    const style: Style = if (selected) .{ .fg = .cyan, .bold = true } else .{};
+    if (view.cols == 1) {
+        _ = try view.text(0, y, if (selected) "›" else " ", style);
+        return;
+    }
+    _ = try view.text(0, y, if (selected) "› " else "  ", style);
+    const name_limit = @min(name_width, view.cols - 2);
+    _ = try drawPreview(view.sub(2, y, name_limit, 1), choice.text, style);
+    const used = 2 + name_limit + 2;
+    // Only an unselected description recedes; names stay legible.
+    if (view.cols > used) _ = try drawPreview(view.sub(used, y, view.cols - used, 1), choice.description, if (selected) .{} else .{ .dim = true });
+}
+
+const CommandPalette = struct {
+    open: bool = false,
+    query: TextInput = .{},
+    matches: std.ArrayList(Choice) = .empty,
+    selected: usize = 0,
+    page: usize = 1,
+
+    fn results(p: *const CommandPalette, e: *const Editor) []const Choice {
+        return if (p.query.text.items.len == 0) e.choices else p.matches.items;
+    }
+
+    fn mouse(p: *CommandPalette, e: *Editor, m: Mouse) void {
+        const rows = p.results(e);
+        if (m.row == 0 or m.row > p.page or rows.len == 0) return;
+        switch (m.button) {
+            .left => {
+                const index = (p.selected -| (p.page - 1)) + m.row - 1;
+                if (index < rows.len) p.selected = index;
+            },
+            .wheel_up, .wheel_down => _ = navigate(&p.selected, rows.len, p.page, false, .{ .code = if (m.button == .wheel_up) .up else .down }),
+            else => {},
+        }
+    }
+
+    fn handle(p: *CommandPalette, e: *Editor, event: Event) !void {
+        if (event == .key) {
+            const key = event.key;
+            const rows = p.results(e);
+            if (key.code == .escape or (key.ctrl and key.char == 'c')) {
+                p.open = false;
+                return;
+            }
+            if (key.code == .enter) {
+                if (rows.len == 0) return;
+                try e.insert(rows[p.selected].text);
+                p.open = false;
+                return;
+            }
+            if (navigate(&p.selected, rows.len, p.page, true, key)) return;
+        }
+        if (!try p.query.handle(e.gpa, event)) return;
+        p.selected = 0;
+        p.matches.clearRetainingCapacity();
+        const query = p.query.text.items;
+        if (query.len == 0) return;
+        for (e.choices) |choice| {
+            if (std.ascii.findIgnoreCase(choice.text, query) != null or
+                std.ascii.findIgnoreCase(choice.description, query) != null)
+                try p.matches.append(e.gpa, choice);
+        }
+    }
+
+    fn draw(p: *CommandPalette, e: *Editor, cols: usize, height: usize) !Position {
+        const rows = p.results(e);
+        const footer: usize = @intFromBool(height >= 4);
+        p.page = @min(8, height - 1 - footer, @max(1, rows.len));
+        const view = try e.frame.begin(.{ .cols = cols, .rows = 1 + p.page + footer });
+        const label = if (cols >= 20) "Commands: " else if (cols >= 4) "> " else "";
+        _ = try view.text(0, 0, label, .{ .bold = true, .fg = .cyan });
+        const col = try p.query.draw(view.sub(label.len, 0, cols - label.len, 1), .{});
+        if (footer != 0) _ = try drawPreview(view.sub(0, 1 + p.page, cols, 1), "↑↓ select   Enter insert   Esc cancel", .{ .dim = true });
+        if (p.page != 0) {
+            if (rows.len == 0) {
+                _ = try drawPreview(view.sub(0, 1, cols, 1), "No matching commands", .{ .dim = true });
+            } else {
+                const first = p.selected -| (p.page - 1);
+                var width: usize = 0;
+                for (rows) |row| width = @max(width, textWidth(row.text));
+                for (rows[first..][0..p.page], 0..) |row, i|
+                    try drawChoice(view, 1 + i, row, width, first + i == p.selected);
+            }
+        }
+        return .{ .row = 0, .col = label.len + col };
+    }
+};
+
+/// Count only exposed border cells. Otherwise the light disappears behind
+/// a long command or a full meter for nearly half a lap on a narrow screen.
+fn pulse(view: View, tick: usize, titled: usize, project: usize, meter: Meter) void {
+    const w = view.cols - 1;
+    const h = view.rows - 1;
+    const perimeter = 2 * (w + h);
+    const length = perimeter - titled - project - meter.label - meter.filled;
+    const lap = 1920 / Status.tick_ms;
+    const head = (tick % lap) * length / lap;
+    for (0..length / 5) |i| {
+        var d = (head + length - i) % length;
+        // Map the visible distance back onto the clockwise perimeter.
+        if (d >= 2) d += titled;
+        if (d >= w - 1 - project) d += project;
+        if (d >= w + h + 2) d += meter.label;
+        if (d >= 2 * w + h - meter.filled) d += meter.filled;
+        const x = if (d < w) d else if (d < w + h) w else 2 * w + h -| d;
+        const y = if (d < w) 0 else if (d < w + h) d - w else if (d <= 2 * w + h) h else perimeter - d;
+        const style: Style = if (i < length / 20) .{ .fg = .white, .bold = true } else if (i < length / 8) .{ .fg = .cyan, .bold = true } else .{ .fg = .cyan };
+        view.paint(x, y, 1, style);
+    }
+}
+
 /// The project at the right end of `view`, a blank on each side. A path
 /// too long for it keeps its end, which is the part that names the project.
-fn drawProject(view: View, c: Chrome) !void {
-    if (c.project.len == 0 or view.cols < 8) return;
+fn drawProject(view: View, c: Chrome) !usize {
+    if (c.project.len == 0 or view.cols < 8) return 0;
     const room = view.cols - 2;
     const separator = " · ";
     var path = c.project;
@@ -1585,7 +1955,7 @@ fn drawProject(view: View, c: Chrome) !void {
     const clipped = width > room;
     var i: usize = 0;
     while (width + @intFromBool(clipped) > room) {
-        const g = terminal.nextVisible(path, &i) orelse return;
+        const g = terminal.nextVisible(path, &i) orelse return 0;
         width -= g.width;
     }
     path = path[i..];
@@ -1606,7 +1976,10 @@ fn drawProject(view: View, c: Chrome) !void {
         x += branch - textWidth(separator);
     }
     _ = try view.text(x, 0, " ", .{});
+    return total + 2;
 }
+
+const Meter = struct { filled: usize = 0, label: usize = 0 };
 
 /// The frame's bottom edge as a progress line: a heavy run for the
 /// finished share, the frame's own dashes for the rest, then the count
@@ -1624,8 +1997,8 @@ fn drawProject(view: View, c: Chrome) !void {
 /// context cell goes back on as a tick where the task label doesn't
 /// sit: a list two thirds done shouldn't swallow a context a third
 /// full, and the tick is where that context ends.
-fn drawBottomEdge(view: View, context: ?Editor.Fill, tasks: ?Editor.Progress, c: Chrome) !void {
-    var tick: ?usize = null;
+fn drawBottomEdge(view: View, context: ?Editor.Fill, tasks: ?Editor.Progress, c: Chrome) !Meter {
+    var meter: Meter = .{};
     var style = c.border_style;
     style.bold = true;
     style.dim = false;
@@ -1639,16 +2012,20 @@ fn drawBottomEdge(view: View, context: ?Editor.Fill, tasks: ?Editor.Progress, c:
         cells = @max(cells, 1);
         if (fill.used < fill.total) cells = @min(cells, track - 1);
         for (0..cells) |i| _ = try view.text(1 + i, 0, glyph, style);
-        tick = cells;
+        meter.filled = cells;
     };
-    const p = tasks orelse return;
-    const label_x = (try drawProgress(view, p, c.border)) orelse return;
-    if (tick) |x| if (x < label_x) {
-        _ = try view.text(x, 0, glyph, style);
-    };
+    const p = tasks orelse return meter;
+    const task_meter = (try drawProgress(view, p, c.border)) orelse return meter;
+    const label_x = view.cols - 2 - task_meter.label;
+    if (meter.filled > 0 and meter.filled < label_x) {
+        _ = try view.text(meter.filled, 0, glyph, style);
+    }
+    meter.label = task_meter.label;
+    meter.filled = @min(label_x - 1, @max(meter.filled, task_meter.filled));
+    return meter;
 }
 
-fn drawProgress(view: View, p: Editor.Progress, border: Border) !?usize {
+fn drawProgress(view: View, p: Editor.Progress, border: Border) !?Meter {
     if (p.total == 0) return null;
     const done = @min(p.done, p.total);
     const percent = (done * 100 + p.total / 2) / p.total;
@@ -1667,7 +2044,7 @@ fn drawProgress(view: View, p: Editor.Progress, border: Border) !?usize {
     const glyph = if (border == .heavy) "█" else "━";
     for (0..fill) |i| _ = try view.text(1 + i, 0, glyph, style);
     _ = try view.text(label_x, 0, label, .{ .fg = style.fg });
-    return label_x;
+    return .{ .filled = fill, .label = view.cols - 2 - label_x };
 }
 
 /// The icon at the footer's left edge plus a blank, or null where it
@@ -1815,6 +2192,75 @@ fn frameText(e: *Editor) ![]u8 {
     defer out.deinit();
     try e.frame.write(&out.writer);
     return std.testing.allocator.dupe(u8, out.written());
+}
+
+test "the pointer reaches permanent rows, and scrolling or dragging lends it back" {
+    const testing = std.testing;
+    const Fake = struct {
+        last: ?Transcript.Pointer = null,
+        fn compose(_: *anyopaque, _: Size) anyerror!Transcript.Page {
+            return .{ .bytes = "", .rows = 0, .full = false };
+        }
+        fn prompt(_: *anyopaque, _: []const u8) anyerror!void {}
+        fn blank(_: *anyopaque) anyerror!void {}
+        fn forget(_: *anyopaque) void {}
+        fn pointer(ctx: *anyopaque, _: Size, p: Transcript.Pointer) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last = p;
+        }
+    };
+    var buf: [4096]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    var fake: Fake = .{};
+    e.transcript = .{ .ctx = &fake, .compose = Fake.compose, .prompt = Fake.prompt, .blank = Fake.blank, .forget = Fake.forget, .pointer = Fake.pointer };
+    e.mouse(true);
+    try e.term.enableMouse();
+    const rows = terminal.size().rows;
+    e.term.region.anchorAt(rows, 4);
+
+    // The row touching the composer, then the composer itself.
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .none, .action = .motion, .col = 0, .row = rows - 5 } });
+    try testing.expectEqual(Transcript.Pointer{ .above = 1, .visible = rows - 4 }, fake.last.?);
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .none, .action = .motion, .col = 0, .row = rows - 4 } });
+    try testing.expectEqual(null, fake.last.?.above);
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .press, .col = 3, .row = 0 } });
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .release, .col = 4, .row = 0 } });
+    try testing.expect(fake.last.?.click and fake.last.?.above.? == rows - 4);
+
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .wheel_up, .action = .press, .col = 0, .row = 0 } });
+    try testing.expect(!e.term.mouse_on and fake.last.?.above == null);
+    try e.term.enableMouse(); // a turn starting doesn't take it back
+    try testing.expect(!e.term.mouse_on);
+    try testing.expect((try e.term.mouseWait()).? <= 1000);
+    e.term.mouse_due = 0;
+    try testing.expect(try e.term.mouseWait() == null and e.term.mouse_on);
+    e.term.lendMouse(1000);
+    _ = try e.applyEvent(.{ .key = .{ .code = .character, .char = 'x' } });
+    try testing.expect(e.term.mouse_on);
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .press, .col = 0, .row = 1 } });
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .motion, .col = 0, .row = 2 } });
+    try testing.expect(!e.term.mouse_on);
+}
+
+test "recalled prompts can move between pooled and large storage" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    try e.remember("first");
+    const first = e.history.items[0];
+    try e.remember("");
+    try e.recall(1);
+    try e.text.appendNTimes(e.gpa, 97, 257);
+    try e.recall(0);
+    try std.testing.expectEqual(257, e.history.items[1].len);
+    try e.recall(1);
+    e.text.shrinkRetainingCapacity(256);
+    try e.recall(0);
+    try std.testing.expectEqual(256, e.history.items[1].len);
+    try std.testing.expectEqualStrings("first", first);
 }
 
 test "history keeps the draft, its cursor, and edits to recalled entries" {
@@ -2059,10 +2505,10 @@ test "the frame names the project, dropping the branch then the path's start" {
     var w = Writer.fixed(&buf);
     var e = testEditor(&w);
     defer e.freeAllocations();
-    e.chrome = .{ .project = "~/dev/mcode", .branch = "main", .border_style = .{}, .footer_style = .{} };
+    e.chrome = .{ .project = "~/dev/orbit", .branch = "main", .border_style = .{}, .footer_style = .{} };
     for ([_]struct { usize, []const u8 }{
-        .{ 31, "╭──────── ~/dev/mcode · main ─╮" },
-        .{ 21, "╭───── ~/dev/mcode ─╮" },
+        .{ 31, "╭──────── ~/dev/orbit · main ─╮" },
+        .{ 21, "╭───── ~/dev/orbit ─╮" },
         .{ 16, "" }, // clipped, checked by shape below
     }) |case| {
         _ = try e.render(.{ .cols = case[0] + 1, .rows = 10 }, false);
@@ -2074,7 +2520,7 @@ test "the frame names the project, dropping the branch then the path's start" {
             try std.testing.expectEqualStrings(case[1], top);
         } else {
             try std.testing.expect(std.mem.find(u8, top, "…") != null);
-            try std.testing.expect(std.mem.find(u8, top, "/mcode ─╮") != null);
+            try std.testing.expect(std.mem.find(u8, top, "/orbit ─╮") != null);
         }
     }
 }
@@ -2299,7 +2745,7 @@ test "chrome shrinks the draft to fit, falls back when tiny, and leaves scrollba
     try std.testing.expectEqualStrings("▎ aaaaaaaa bbbbbbbb\n▎ cccc", wrapped);
 }
 
-test "a footer icon sends its setup once and yields to status, Bash and width" {
+test "a footer icon sends its setup once and stays during work and yields to Bash and width" {
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var e = testEditor(&out.writer);
@@ -2333,7 +2779,13 @@ test "a footer icon sends its setup once and yields to status, Bash and width" {
     const busy = try frameText(&e);
     defer std.testing.allocator.free(busy);
     try std.testing.expect(std.mem.find(u8, busy, "thinking") != null);
-    try std.testing.expect(std.mem.find(u8, busy, cells) == null);
+    try std.testing.expect(std.mem.find(u8, busy, cells) != null);
+    e.status.?.tick = 16;
+    _ = try e.composeDraft(screen);
+    const moved = try frameText(&e);
+    defer std.testing.allocator.free(moved);
+    try std.testing.expect(!std.mem.eql(u8, busy, moved));
+    try std.testing.expect(std.mem.find(u8, moved, "Claude Opus 5.6") != null);
     e.status = null;
     try setText(&e, "!ls");
     _ = try e.composeDraft(screen);
@@ -2420,6 +2872,28 @@ test "the context fills the frame's bottom edge and keeps its tick under tasks" 
     const sent = try frameText(&e);
     defer std.testing.allocator.free(sent);
     try std.testing.expect(std.mem.find(u8, sent, "━") == null);
+}
+
+test "the busy pulse stays visible without painting labels or meters" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    // Title 2..22 and project 30..38 on top; fill 1..16 and label
+    // 28..38 below. Five of the 29 exposed cells carry the light, at
+    // every point of the lap.
+    for (0..1920 / Status.tick_ms) |tick| {
+        const view = try c.begin(.{ .cols = 40, .rows = 3 });
+        _ = try (Panel{ .border = .rounded }).draw(view);
+        pulse(view, tick, 20, 8, .{ .filled = 15, .label = 10 });
+        var lit: usize = 0;
+        for (c.cells.items, 0..) |cell, i| if (cell.style.fg != .default) {
+            lit += 1;
+            const x = i % 40;
+            const y = i / 40;
+            try std.testing.expect(!(y == 0 and ((x >= 2 and x < 22) or (x >= 30 and x < 38))));
+            try std.testing.expect(!(y == 2 and ((x >= 1 and x < 16) or (x >= 28 and x < 38))));
+        };
+        try std.testing.expectEqual(@as(usize, 5), lit);
+    }
 }
 
 test "completion filters spellings and closes on an exact command" {
@@ -2640,6 +3114,63 @@ test "an arrow prefix queues a draft for after the turn and shows it" {
     try testing.expectEqualStrings("/new", try e.takeLine());
 }
 
+fn paletteInput(e: *Editor, bytes: []const u8) !void {
+    for (bytes) |byte| if (try e.term.decoder.feed(e.gpa, byte)) |event| {
+        try std.testing.expect(try e.applyEvent(event) == null);
+    };
+}
+
+test "Ctrl-G filters choices and inserts without submitting or replacing a draft" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    try paletteInput(&e, "\x07");
+    try testing.expect(!e.modalActive());
+    e.setChoices(&.{
+        .{ .text = "/model", .description = "Select provider" },
+        .{ .text = "/help", .description = "List commands" },
+        .{ .text = "/extra", .description = "Plugin model tools" },
+    });
+    try paletteInput(&e, "\x07MoDeL\x1b[B");
+    try testing.expect(e.modalActive());
+    _ = try e.render(.{ .cols = 60, .rows = 8 }, false);
+    const frame = try frameText(&e);
+    defer testing.allocator.free(frame);
+    try testing.expect(std.mem.containsAtLeast(u8, frame, 1, "/model"));
+    try testing.expect(std.mem.containsAtLeast(u8, frame, 1, "Plugin model tools"));
+    try testing.expect(!std.mem.containsAtLeast(u8, frame, 1, "/help"));
+    try paletteInput(&e, "\r\x07");
+    try testing.expect(!e.modalActive());
+    try testing.expectEqualStrings("/extra", e.text.items);
+    try testing.expectEqual(e.text.items.len, e.cursor);
+    try testing.expectEqual(Editor.Action.submit, (try e.applyEvent(.{ .key = .{ .code = .enter } })).?);
+}
+
+test "command palette owns paste and Escape, tolerates tiny frames and choice replacement" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    e.setChoices(&.{.{ .text = "/help", .description = "List commands" }});
+    try paletteInput(&e, "\x07\x1b[200~missing\x1b[201~\r");
+    try testing.expect(e.modalActive());
+    for (1..5) |n| {
+        const pos = try e.render(.{ .cols = n, .rows = n }, false);
+        try testing.expect(e.frame.rows <= n and pos.col < e.frame.cols);
+    }
+    _ = try e.applyEvent(.{ .key = .{ .code = .escape } });
+    try testing.expect(!e.modalActive());
+    try testing.expectEqualStrings("", e.text.items);
+    try paletteInput(&e, "\x07");
+    try testing.expectEqualStrings("", e.palette.query.text.items);
+    try paletteInput(&e, "help");
+    e.setChoices(&.{});
+    try testing.expect(!e.modalActive());
+}
+
 test "a modal behind a queued command can't consume earlier typeahead" {
     const testing = std.testing;
     const linux = std.os.linux;
@@ -2726,6 +3257,105 @@ test "a modal behind a queued command can't consume earlier typeahead" {
     try testing.expectEqualStrings("post", e.text.items);
 }
 
+test "focus reports update the session and reach neither the draft nor a modal" {
+    const testing = std.testing;
+    const linux = std.os.linux;
+    const Fake = struct {
+        open: bool = false,
+        events: usize = 0,
+        fn submit(_: *anyopaque, _: []const u8) anyerror!bool {
+            return false;
+        }
+        fn active(ctx: *anyopaque) bool {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).open;
+        }
+        fn polling(_: *anyopaque) bool {
+            return false;
+        }
+        fn event(ctx: *anyopaque, _: Event) anyerror!void {
+            @as(*@This(), @ptrCast(@alignCast(ctx))).events += 1;
+        }
+        fn render(_: *anyopaque, _: *Canvas, _: Size) anyerror!Position {
+            return .{ .row = 0, .col = 0 };
+        }
+    };
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    var fds: [2]std.posix.fd_t = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    e.input_fd = fds[0];
+    var fake: Fake = .{};
+    e.modal = .{ .ctx = &fake, .submit = Fake.submit, .active = Fake.active, .polling = Fake.polling, .event = Fake.event, .render = Fake.render };
+    const type_ = struct {
+        fn type_(ed: *Editor, fd: std.posix.fd_t, bytes: []const u8) !void {
+            _ = linux.write(fd, bytes.ptr, bytes.len);
+            try ed.pollInput();
+        }
+    }.type_;
+
+    try testing.expectEqual(null, e.term.focused);
+    try type_(&e, fds[1], "a\x1b[Ob");
+    try testing.expectEqual(false, e.term.focused.?);
+    try testing.expectEqualStrings("ab", e.text.items);
+    fake.open = true;
+    try type_(&e, fds[1], "\x1b[I");
+    try testing.expectEqual(true, e.term.focused.?);
+    try testing.expectEqual(@as(usize, 0), fake.events);
+    fake.open = false;
+
+    // Behind a queued command nothing is read until a modal needs input.
+    // It learns that the user left, and the report isn't replayed over
+    // the newer one once the modal closes.
+    try type_(&e, fds[1], "\rnext\x1b[O");
+    try testing.expectEqual(true, e.term.focused.?);
+    fake.open = true;
+    try e.pollInput();
+    try testing.expectEqual(false, e.term.focused.?);
+    try type_(&e, fds[1], "\x1b[I");
+    fake.open = false;
+    e.queued = null;
+    _ = try e.takeLine();
+    try e.pollInput();
+    try testing.expectEqualStrings("next", e.text.items);
+    try testing.expectEqual(true, e.term.focused.?);
+    try testing.expectEqual(@as(usize, 0), fake.events);
+}
+
+test "focus reporting stays on through output and goes off with the session" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    // Nothing is sent before the terminal is in raw mode.
+    try e.term.trackFocus(true);
+    try testing.expectEqualStrings("", out.written());
+    e.term.paste_on = true;
+    try e.term.trackFocus(true);
+    try testing.expectEqualStrings("\x1b[?1004h", out.written());
+    e.term.focused = false;
+    try e.term.trackFocus(false);
+    try testing.expect(e.term.focused == null);
+    try e.term.trackFocus(true);
+    out.clearRetainingCapacity();
+    e.term.stop();
+    try testing.expectEqualStrings("\x1b[?1004l\x1b[?2004l", out.written());
+}
+
+test "a wake left by polled input reaches the caller without another key" {
+    var w = Writer.fixed(&.{});
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    // Without a session, waiting for a key is an error instead of a hang.
+    e.term.woken = true;
+    try std.testing.expectEqualStrings("", (try e.awaitLine()).?);
+    try std.testing.expect(!e.term.woken);
+}
+
 test "leaving collapses the padding out of the submitted prompt" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
@@ -2754,4 +3384,19 @@ test "leaving collapses the padding out of the submitted prompt" {
     try e.leave();
     try testing.expect(e.frame.rows > rows);
     try testing.expectEqual(@as(usize, 1), e.term.region.anchor.?.span);
+}
+
+test "relative paths complete just the current component and descend on Tab" {
+    var w = Writer.fixed(&.{});
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    e.path_io = std.testing.io;
+    try e.insert("look ./sr here");
+    e.cursor -= 5;
+    try std.testing.expect(try e.completeChoice());
+    try std.testing.expectEqualStrings("look ./src/ here", e.text.items);
+    try e.insert("../build.zig.z");
+    try std.testing.expect(try e.completeChoice());
+    try std.testing.expectEqualStrings("look ./src/../build.zig.zon here", e.text.items);
+    try std.testing.expectEqual(0, e.menuCount());
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end checks against a mock OpenAI-compatible provider.
 
-Usage: python3 tests/e2e.py [path-to-mcode]
+Usage: python3 tests/e2e.py [path-to-pengu]
 """
 import atexit
 import urllib.error
@@ -26,7 +26,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-MCODE = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/mcode").resolve())
+PENGU = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/pengu").resolve())
 passed = 0
 
 
@@ -164,17 +164,18 @@ class Mock:
 
 
 mock = Mock()
-tmp = Path(tempfile.mkdtemp(prefix="mcode-e2e-"))
+tmp = Path(tempfile.mkdtemp(prefix="pengu-e2e-"))
 atexit.register(shutil.rmtree, tmp, ignore_errors=True)  # /tmp is often a small tmpfs
 env = {k: v for k, v in os.environ.items()
-       if "API_KEY" not in k and not k.startswith("MCODE_") and k != "HF_TOKEN"}
+       if "API_KEY" not in k and not k.startswith("PENGU_") and k != "HF_TOKEN"}
 env["GROQ_API_KEY"] = "must-not-leak"
 env["TERM"] = "xterm-256color"
+env["PENGU_CHRISTMAS"] = "0"  # Generic terminal snapshots must not depend on the test date.
 env["LAYA_API_BASE"] = "http://127.0.0.1:9"  # not a Laya the developer runs
-env["MCODE_CONFIG_DIR"] = str(tmp / "config")
+env["PENGU_CONFIG_DIR"] = str(tmp / "config")
 env["XDG_STATE_HOME"] = str(tmp / "state")  # traces are on by default
 env["XDG_RUNTIME_DIR"] = str(tmp / "runtime")  # apart from the agents you're running
-base = [MCODE, "--base-url", mock.url, "--model", "mock-1"]
+base = [PENGU, "--base-url", mock.url, "--model", "mock-1"]
 
 
 def run(*args, stdin=None, timeout=10, environ=None):
@@ -248,6 +249,16 @@ check("execute schema offers mmd",
       and "execute's optional mmd" in mock.requests[0][0]["messages"][0]["content"],
       mock.requests[0][0])
 
+# A real shell worker, not just a catalog entry. Include a string decoy.
+(tmp / "inspect.zig").write_text('fn answer() void {}\nfn caller() void { answer(); }\nconst text = "answer";\n')
+mock.reset([execute("c1", "m.inspect answer inspect.zig"), reply("Found.")])
+r = run("-p", "look up answer")
+lookup = mock.requests[-1][0]["messages"][-1]["content"]
+check("m.inspect is advertised and finds Zig callers without string matches",
+      r.returncode == 0 and "m.inspect SYMBOL" in mock.requests[0][0]["messages"][0]["content"]
+      and "[declaration]" in lookup and "[call]" in lookup and "caller:" in lookup
+      and "const text" not in lookup, lookup)
+
 # --- search, then a guide stop ----------------------------------------------
 # A vague query finds the edit function and its schema. The failing check
 # then stops the script for a decision, so nothing after it runs until the
@@ -276,7 +287,7 @@ check("guide stopped the script and the next turn fixed the file",
 # --- planning the model chooses ----------------------------------------------
 # A multi-part prompt earns a suggestion judged locally, in the prompt the
 # model was going to read anyway. Exploration comes first, then the plan
-# tops the first changing script: mcode shows it before that script runs,
+# tops the first changing script: pengu shows it before that script runs,
 # the work follows in the same script, and planning costs no extra request.
 (tmp / "plan.txt").write_text("old\n")
 plan_script = """m.plan <<'PLAN'
@@ -300,11 +311,12 @@ check("a suggested plan precedes execution without an extra turn",
       r.returncode == 0 and len(mock.requests) == 3
       and (tmp / "plan.txt").read_text() == "new\n"
       and r.stdout == "Planned and done.\n"
+      and "Planned verification: read plan.txt back" in mock.requests[2][0]["messages"][-1]["content"]
       and "Plan — move token handling behind one seam" in r.stderr
       and r.stderr.index("Plan —") < r.stderr.rindex("[Execute]"),
       (r.returncode, r.stdout, r.stderr, mock.requests))
 check("the suggestion rides the prompt and leaves the call to the model",
-      "[mcode: this looks multi-part enough that a plan may help, though the call is yours."
+      "[pengu: this looks multi-part enough that a plan may help, though the call is yours."
       in mock.requests[0][0]["messages"][1]["content"]
       and "m.plan <<'PLAN'" in mock.requests[0][0]["messages"][0]["content"],
       mock.requests[0][0]["messages"])
@@ -337,7 +349,7 @@ check("a thin plan runs nothing, then the model's own plan carries the work",
 
 # The other suggestion comes from evidence. Two failing scripts put one
 # sentence on the result the model already has to read, and it can stop,
-# plan, and carry on without mcode spending a turn on the advice either.
+# plan, and carry on without pengu spending a turn on the advice either.
 (tmp / "plan3.txt").write_text("old\n")
 mock.reset([
     execute("c1", "printf 'first failure\\n' >&2; exit 1"),
@@ -363,8 +375,8 @@ check("repeated failures suggest a plan on the next tool result",
 sys_path = tmp / "system.txt"
 sys_path.write_text("Constrained policy prompt only.")
 r_ver = run("--version")
-check("--version prints mcode version and exits 0",
-      r_ver.returncode == 0 and r_ver.stdout.startswith("mcode "),
+check("--version prints pengu version and exits 0",
+      r_ver.returncode == 0 and r_ver.stdout.startswith("pengu "),
       (r_ver.returncode, r_ver.stdout, r_ver.stderr))
 
 mock.reset([
@@ -376,7 +388,7 @@ mock.reset([
     ],
 ])
 r_nt = run("--no-tools", "--json", "--json-object", "--system-file", str(sys_path), '{"candidate":1}',
-           environ={**env, "MCODE_TRACE": "0"})
+           environ={**env, "PENGU_TRACE": "0"})
 nt_events = [json.loads(line) for line in r_nt.stdout.splitlines() if line.strip()]
 nt_req = mock.requests[0][0]
 check("constrained mode omits tools, AGENTS.md, ignores stray calls, emits usage",
@@ -401,7 +413,7 @@ serve_input = "\n".join([
     json.dumps({"system": "Policy A.", "prompt": "first", "reset": True}),
     json.dumps({"system": "Policy A.", "prompt": "second", "reset": True}),
 ]) + "\n"
-r_sv = run("--serve", "--json-object", stdin=serve_input, environ={**env, "MCODE_TRACE": "0"})
+r_sv = run("--serve", "--json-object", stdin=serve_input, environ={**env, "PENGU_TRACE": "0"})
 sv_events = [json.loads(line) for line in r_sv.stdout.splitlines() if line.strip()]
 sv_done_count = sum(1 for e in sv_events if e.get("type") in ("done", "turn"))
 check("--serve handles multiple turns in one process without tools or AGENTS.md",
@@ -479,11 +491,11 @@ check("a failed subagent stops dependent work with its error",
 
 # A role puts a subagent on another model, or another provider with its own
 # key. What the parent learned about its endpoint must not follow it there.
-role_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "role-config"), "MCODE_API_KEY": "parent-key"}
+role_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "role-config"), "PENGU_API_KEY": "parent-key"}
 
 
 def roles(*args, stdin=None):
-    return subprocess.run([MCODE, *args], cwd=tmp, env=role_env, input=stdin,
+    return subprocess.run([PENGU, *args], cwd=tmp, env=role_env, input=stdin,
                           capture_output=True, text=True, timeout=10)
 
 
@@ -496,12 +508,12 @@ try:
         r = roles(*args, stdin=stdin)
         assert r.returncode == 0, (args, r.stdout, r.stderr)
     r = roles("settings", "role")
-    check("settings lists roles", r.stdout.startswith("role default: the provider's default model (groq) — what mcode starts on")
+    check("settings lists roles", r.stdout.startswith("role default: the provider's default model (groq) — what pengu starts on")
           and "role fast: mock-2 (parent's provider) — simple lookups" in r.stdout
           and "role deep: big-1 (groq)" in r.stdout, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "default", "other")
     check("default can't be saved as a second role",
-          r.returncode == 1 and "default is the model mcode starts on" in r.stderr, (r.stdout, r.stderr))
+          r.returncode == 1 and "default is the model pengu starts on" in r.stderr, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "bad", "m", "--provider", "nope")
     check("a role with an unknown provider isn't saved",
           r.returncode == 1 and "unknown provider" in r.stderr
@@ -564,7 +576,7 @@ try:
           and elsewhere.requests[1][0]["model"] == "wide-5-pro"
           and "m.decide" in mock.requests[0][0]["messages"][0]["content"], (r.stderr, elsewhere.requests))
     # The page's event stream shows a pick step by step.
-    watcher = subprocess.Popen([MCODE, "watch", "--no-open"], env=role_env, stdout=subprocess.PIPE, text=True)
+    watcher = subprocess.Popen([PENGU, "watch", "--no-open"], env=role_env, stdout=subprocess.PIPE, text=True)
     try:
         address = watcher.stdout.readline().split()[-1]
         roles("settings", "role", "set", "task", "--prompt", "Small edits, watched.")
@@ -582,8 +594,8 @@ try:
         except urllib.error.HTTPError as e:
             guarded = e.code == 404
         seen = {e["ev"]: e.get("data") for e in events}
-        check("mcode watch streams a role's judgement, ranking and run",
-              guarded and "<title>mcode watch</title>" in page
+        check("pengu watch streams a role's judgement, ranking and run",
+              guarded and "<title>pengu watch</title>" in page
               and [e["ev"] for e in events if e["ev"] in ("start", "listed", "judge", "rank", "pick", "model", "end")]
               == ["start", "listed", "judge", "rank", "pick", "model", "end"]
               and seen["start"] == {"role": "task", "task": "look", "auto": True}
@@ -649,9 +661,9 @@ def deciding_with(answer):
         handler.wfile.write(data)
     return step
 decide_paths = []
-decide_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "decide-config"), "MCODE_API_KEY": "chat-key",
-              "MCODE_DECIDER_API_KEY": "decide-key"}
-r = subprocess.run([MCODE, "settings", "set", "decider", mock.url + "#tiny"], env=decide_env,
+decide_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "decide-config"), "PENGU_API_KEY": "chat-key",
+              "PENGU_DECIDER_API_KEY": "decide-key"}
+r = subprocess.run([PENGU, "settings", "set", "decider", mock.url + "#tiny"], env=decide_env,
                    capture_output=True, text=True, timeout=10)
 assert r.returncode == 0, r.stderr
 mock.reset([
@@ -717,8 +729,8 @@ mock.reset([reply("Plain.")])
 r = run("--no-tools", "-p", "go")
 check("--no-tools leaves plugins out",
       "shout" not in json.dumps(mock.requests[0][0]) and "plugin" not in r.stderr, r.stderr)
-r = subprocess.run([MCODE, "plugins"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
-check("mcode plugins lists them", r.returncode == 1 and "m.shout" in r.stdout and "/louder" in r.stdout, r)
+r = subprocess.run([PENGU, "plugins"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
+check("pengu plugins lists them", r.returncode == 1 and "m.shout" in r.stdout and "/louder" in r.stdout, r)
 shutil.rmtree(tmp / "config" / "plugins")
 
 # --- JSONL ------------------------------------------------------------------
@@ -736,7 +748,7 @@ check("json events parse and cover the turn",
 # the exact provider result, not just that a file appeared. A child gets its
 # own file and names the spawning call as its parent.
 trace_state = tmp / "trace-state"
-traced = {**env, "XDG_STATE_HOME": str(trace_state)}  # no flag: the v1 default
+traced = {**env, "XDG_STATE_HOME": str(trace_state), "PENGU_PROMPT_CACHE_KEY": "1"}  # custom endpoints stay unkeyed
 failing = "printf 'héllo \"quoted\" \\\\ \\377\\nsecond\\n'; exit 7"
 mock.reset([
     [chunk({"reasoning": "trace-reasoning-secret"})] + execute("c1", failing),
@@ -746,16 +758,16 @@ mock.reset([
     reply("Done."),
 ])
 r = run("--json", "trace-prompt-secret", environ=traced)
-trace_dir = trace_state / "mcode/traces"
+trace_dir = trace_state / "pengu/traces"
 files = sorted(trace_dir.glob("*.jsonl"))
 records = [json.loads(line) for f in files for line in f.read_text().splitlines()]
 roots = sorted((x for x in records if x["depth"] == 0),
                key=lambda x: int(x["id"].rsplit(":", 1)[1]))
 child = next(x for x in records if x["depth"] == 1)
-schema = {"version", "started_ms", "elapsed_ms", "depth", "id", "run_id",
+schema = {"version", "started_ms", "elapsed_ms", "depth", "id", "run_id", "task_id", "trigger", "turn",
           "provider", "model", "call_id", "name", "arguments", "ok", "output"}
 check("default traces keep the exact schema and provider result in private files",
-      "MCODE_TRACE" not in traced and r.returncode == 0
+      "PENGU_TRACE" not in traced and r.returncode == 0
       and len(files) == 2 and len(records) == 3
       and trace_dir.stat().st_mode & 0o777 == 0o700
       and all(f.stat().st_mode & 0o777 == 0o600 for f in files)
@@ -779,7 +791,7 @@ check("a subagent trace shares the run and names its parent call",
           == {roots[0]["run_id"], child["id"].rsplit(":", 1)[0]},
       records)
 
-request_dir = trace_state / "mcode/requests"
+request_dir = trace_state / "pengu/requests"
 request_files = sorted(request_dir.glob("*.jsonl"))
 request_records = [json.loads(line) for f in request_files
                    for line in f.read_text().splitlines()]
@@ -794,6 +806,11 @@ check("request traces identify child inference without prompts or reasoning",
       and [x["request"] for x in request_roots] == [1, 2, 3]
       and [x["request"] for x in request_children] == [1, 2]
       and len({x["run_id"] for x in request_records}) == 1
+      and len({x["task_id"] for x in request_records + records}) == 1
+      and all(x["trigger"] == ("delegate" if x["depth"] else "user") for x in request_records + records)
+      and request_roots[1]["stable_prefix_bytes"] > 0
+      and all(x["prompt_cache_routed"] is False for x in request_records)
+      and all("prompt_cache_key" not in body for body, _ in mock.requests)
       and all(x["parent_id"] == roots[1]["id"] for x in request_children)
       and all("parent_id" not in x and x["attempt"] == 1 and x["ok"]
               and x["head_ms"] <= x["first_event_ms"] <= x["first_content_ms"]
@@ -822,7 +839,7 @@ def delayed_tool(handler):
 mock.reset([(400, "invalid request"), delayed_tool,
             (429, "slow down", {"retry-after-ms": "40"}), reply("Done.")])
 r = run("-p", "go", environ={**env, "XDG_STATE_HOME": str(timing_state)})
-timed = [json.loads(line) for f in (timing_state / "mcode/requests").glob("*.jsonl")
+timed = [json.loads(line) for f in (timing_state / "pengu/requests").glob("*.jsonl")
          for line in f.read_text().splitlines()]
 timed.sort(key=lambda x: (x["request"], x["attempt"]))
 check("request timing separates head, first content, generation and retries",
@@ -842,9 +859,9 @@ check("request timing separates head, first content, generation and retries",
 
 untraced = tmp / "trace-off"
 mock.reset([execute("c1", "printf 'ran\\n'"), reply("Done.")])
-r = run("-p", "go", environ={**traced, "MCODE_TRACE": "0",
+r = run("-p", "go", environ={**traced, "PENGU_TRACE": "0",
                              "XDG_STATE_HOME": str(untraced)})
-check("MCODE_TRACE=0 creates no state and doesn't ask for usage",
+check("PENGU_TRACE=0 creates no state and doesn't ask for usage",
       r.returncode == 0 and not untraced.exists()
       and all("stream_options" not in q[0] for q in mock.requests),
       (r.returncode, r.stderr, mock.requests))
@@ -874,10 +891,10 @@ usage_config = tmp / "usage-broken-config"
 usage_config.mkdir()
 (usage_config / "auth.json").write_text("not json")
 usage_env = {**env, "XDG_STATE_HOME": str(usage_state),
-             "MCODE_CONFIG_DIR": str(usage_config)}
+             "PENGU_CONFIG_DIR": str(usage_config)}
 
 def usage_cli(*args, stdin=None):
-    return subprocess.run([MCODE, "usage", *args], cwd=tmp, env=usage_env,
+    return subprocess.run([PENGU, "usage", *args], cwd=tmp, env=usage_env,
                           input=stdin, capture_output=True, text=True, timeout=10)
 
 mock.reset([])
@@ -910,14 +927,14 @@ mock.reset([
     reply("Done."),  # completed, but this provider response reports nothing
 ])
 r = run("-p", "usage-prompt-secret", environ={**usage_env,
-                                               "MCODE_CONFIG_DIR": env["MCODE_CONFIG_DIR"]})
+                                               "PENGU_CONFIG_DIR": env["PENGU_CONFIG_DIR"]})
 check("chat usage is requested on every logical request",
       r.returncode == 0 and len(mock.requests) == 3
       and all(q[0]["stream_options"] == {"include_usage": True}
               for q in mock.requests),
       (r.returncode, r.stderr, mock.requests))
 
-live_env = {**usage_env, "MCODE_CONFIG_DIR": env["MCODE_CONFIG_DIR"]}
+live_env = {**usage_env, "PENGU_CONFIG_DIR": env["PENGU_CONFIG_DIR"]}
 mock.reset([[
     {"type": "message_start", "message": {"usage": {
         "input_tokens": 10, "cache_creation_input_tokens": 5,
@@ -951,13 +968,13 @@ check("Anthropic and Responses don't get chat stream options",
       and all("stream_options" not in q[0] for q in mock.requests),
       (r.stderr, r2.stderr, r3.stderr, mock.requests))
 
-# Failed and unfinished responses may have cost something, but mcode has no
+# Failed and unfinished responses may have cost something, but pengu has no
 # completed provider record for either and mustn't invent one.
 mock.reset([(401, "bad key"), [text("never finished")],
             [{"error": {"message": "mid-stream boom"}}]])
 failures = [run("-p", "go", environ=live_env) for _ in range(3)]
 
-usage_dir = usage_state / "mcode/usage"
+usage_dir = usage_state / "pengu/usage"
 now_ms = int(time.time() * 1000)
 seeded = [
     {"version": 1, "timestamp_ms": now_ms - 2 * 86400000, "provider": "old",
@@ -1018,13 +1035,13 @@ check("usage text marks lower bounds and repeated reads don't grow it",
       first_report.stdout)
 bad = usage_cli("extra")
 bad_flag = usage_cli("--bogus")
-help_run = subprocess.run([MCODE, "--help"], cwd=tmp, env=live_env,
+help_run = subprocess.run([PENGU, "--help"], cwd=tmp, env=live_env,
                           capture_output=True, text=True, timeout=10)
 check("usage rejects arguments before work and appears in help",
       bad.returncode == bad_flag.returncode == 2
       and "unexpected argument extra" in bad.stderr
       and "unexpected argument --bogus" in bad_flag.stderr
-      and "mcode usage [--json]" in help_run.stdout and not mock.requests,
+      and "pengu usage [--json]" in help_run.stdout and not mock.requests,
       (bad, bad_flag, help_run.stdout))
 
 # A strict endpoint needn't name the optional field it rejected. The same
@@ -1040,7 +1057,7 @@ mock.reset([
 ])
 r = run("-p", "go", environ=strict_env)
 strict_usage = subprocess.run(
-    [MCODE, "usage", "--json"], cwd=tmp, env=strict_env,
+    [PENGU, "usage", "--json"], cwd=tmp, env=strict_env,
     capture_output=True, text=True, timeout=10)
 check("a strict chat endpoint loses stream options, not the run",
       r.returncode == 0 and "Strict done." in r.stdout
@@ -1072,13 +1089,13 @@ check("rate limits and overloads are retried after the requested wait",
 for name, step, extra in [
     ("a wait past the budget fails at once", (429, "daily limit", {"Retry-After": "3600"}), {}),
     ("an exhausted quota isn't retried", (429, "insufficient_quota"), {}),
-    ("MCODE_RETRIES=0 turns retries off", (429, "slow down", {"Retry-After": "1"}), {"MCODE_RETRIES": "0"}),
+    ("PENGU_RETRIES=0 turns retries off", (429, "slow down", {"Retry-After": "1"}), {"PENGU_RETRIES": "0"}),
 ]:
     mock.reset([step, reply("too late")])
     r = run("-p", "go", environ=dict(env, **extra))
     check(name, r.returncode == 1 and len(mock.requests) == 1 and "HTTP 429: " + step[1] in r.stderr, r)
 mock.reset([(429, "slow down", {"retry-after-ms": "20"})] * 3)
-r = run("--json", "go", environ=dict(env, MCODE_RETRIES="2"))
+r = run("--json", "go", environ=dict(env, PENGU_RETRIES="2"))
 check("exhausted retries report the last error with its status",
       r.returncode == 1 and len(mock.requests) == 3 and json.loads(r.stdout)["status"] == 429, r)
 mock.reset([execute("c1", "m.agent 'child'"), (429, "slow down", {"retry-after-ms": "50"}),
@@ -1103,8 +1120,8 @@ check("SIGINT cancels a retry wait promptly",
     "fn initialize() {\n    timeout = 30;\n}\nfn reconnect() {\n    timeout = 30;\n}\n")
 ambiguous = "m.edit timeout.txt 'timeout = 30;' 'timeout = 5;'"
 mock.reset([execute("c1", ambiguous), reply("Seen.")])
-r = run("-p", "change reconnect", environ={**env, "MCODE_HARNESS": "a",
-                                             "MCODE_STATS_DIR": str(tmp / "stats-a")})
+r = run("-p", "change reconnect", environ={**env, "PENGU_HARNESS": "a",
+                                             "PENGU_STATS_DIR": str(tmp / "stats-a")})
 stats_a = [json.loads(f.read_text()) for f in (tmp / "stats-a").glob("*.json")]
 check("arm A keeps the current prompt and sparse edit error",
       r.returncode == 0
@@ -1116,8 +1133,8 @@ check("arm A keeps the current prompt and sparse edit error",
 
 mock.reset([execute("c1", "m.agent 'child task'"),
             execute("c2", ambiguous), reply("child seen"), reply("Done.")])
-r = run("-p", "change reconnect", environ={**env, "MCODE_HARNESS": "b",
-                                             "MCODE_STATS_DIR": str(tmp / "stats-b")})
+r = run("-p", "change reconnect", environ={**env, "PENGU_HARNESS": "b",
+                                             "PENGU_STATS_DIR": str(tmp / "stats-b")})
 stats_b = [json.loads(f.read_text()) for f in (tmp / "stats-b").glob("*.json")]
 prompts = [mock.requests[i][0]["messages"][0]["content"] for i in (0, 1)]
 check("arm B contracts and edit context reach child agents, with all requests counted",
@@ -1136,7 +1153,7 @@ check("arm B contracts and edit context reach child agents, with all requests co
 (tmp / "aaa_explore.py").write_text("EXPLORE_MARKER = 41\n")
 (tmp / ".env").write_text("TOKEN=explore-secret\n")
 mock.reset([reply("Seen.")])
-r = run("-p", "inspect the marker", environ={**env, "MCODE_HARNESS": "explore"})
+r = run("-p", "inspect the marker", environ={**env, "PENGU_HARNESS": "explore"})
 messages = mock.requests[0][0]["messages"]
 check("explore adds a bounded project snapshot to the first request only as data",
       r.returncode == 0 and "inspect the marker" in messages[1]["content"]
@@ -1156,12 +1173,12 @@ fi
 m.replace replace.txt <<'EDIT'
 beta
 gamma
-=== mcode new ===
+=== pengu new ===
 B
 G
 EDIT
 """), reply("Done.")])
-r = run("-p", "replace the block", environ={**env, "MCODE_HARNESS": "edit"})
+r = run("-p", "replace the block", environ={**env, "PENGU_HARNESS": "edit"})
 check("edit accepts one heredoc for an exact multiline replacement",
       r.returncode == 0 and (tmp / "replace.txt").read_text() == "alpha\nB\nG\n"
       and "m.replace PATH" in mock.requests[0][0]["messages"][0]["content"]
@@ -1172,7 +1189,7 @@ check("edit accepts one heredoc for an exact multiline replacement",
 (tmp / "tests/test_variant.py").write_text(
     "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n")
 mock.reset([execute("c1", "cd tests && m.check"), reply("Checked.")])
-r = run("-p", "check it", environ={**env, "MCODE_HARNESS": "verify"})
+r = run("-p", "check it", environ={**env, "PENGU_HARNESS": "verify"})
 check("verify runs the conventional suite from the original directory",
       r.returncode == 0
       and "m.check" in mock.requests[0][0]["messages"][0]["content"]
@@ -1183,7 +1200,7 @@ check("verify runs the conventional suite from the original directory",
 (tmp / "tests/test_variant.py").write_text(
     "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self): self.assertTrue(False)\n")
 mock.reset([execute("c1", "m.check"), reply("Failed as expected.")])
-r = run("-p", "check it", environ={**env, "MCODE_HARNESS": "verify"})
+r = run("-p", "check it", environ={**env, "PENGU_HARNESS": "verify"})
 check("verify returns a failing suite to the model",
       r.returncode == 0 and "FAILED" in mock.requests[1][0]["messages"][3]["content"],
       (r.returncode, r.stderr, mock.requests))
@@ -1196,7 +1213,7 @@ check("verify returns a failing suite to the model",
 (tmp / "quant-demo/credentials.json").write_text('{"refresh": "hunter2"}\n')
 mock.reset([execute("c1", "cd quant-demo && m.find -k 2 'refresh session token' "
                           "'rotate logs archive'"), reply("Found.")])
-r = run("-p", "where do tokens refresh", environ={**env, "MCODE_HARNESS": "quant"})
+r = run("-p", "where do tokens refresh", environ={**env, "PENGU_HARNESS": "quant"})
 found = mock.requests[1][0]["messages"][3]["content"]
 check("quant answers every query from one index build",
       r.returncode == 0
@@ -1209,9 +1226,9 @@ check("quant answers every query from one index build",
       and "hunter2" not in found,
       (r.returncode, r.stderr, mock.requests))
 mock.reset([execute("c1", "declare -F m.find || echo no-find\n"
-                          "\"$__mcode_exe\" --mcode-tool find token || true"),
+                          "\"$__pengu_exe\" --pengu-tool find token || true"),
             reply("Seen.")])
-r = run("-p", "look around", environ={**env, "MCODE_HARNESS": "a"})
+r = run("-p", "look around", environ={**env, "PENGU_HARNESS": "a"})
 check("arm A has no m.find and can't reach the index directly",
       r.returncode == 0
       and "m.find" not in mock.requests[0][0]["messages"][0]["content"]
@@ -1312,7 +1329,7 @@ cmp expected.err actual.err
 [[ $(PATH="$PWD/bin:$PATH" grep hit other.txt) == 'wrapper grep' ]]
 (exec grep -n hit other.txt) >/dev/null
 (set -x; grep hit other.txt >/dev/null) 2>trace.out
-if command grep -q __mcode_grep trace.out; then exit 9; fi
+if command grep -q __pengu_grep trace.out; then exit 9; fi
 m.parallel <<'JOBS'
 grep -n hit other.txt
 ---
@@ -1328,6 +1345,19 @@ check("plain grep matches system grep through execute without a prompt hint",
       and "fast_grep" not in mock.requests[0][0]["messages"][0]["content"],
       (r.returncode, r.stderr, mock.requests))
 
+# Literal pipelines use one supervised child. A declined later stage must
+# discard the earlier output before Bash replays the original batch.
+for script, expected in [
+    ("grep -n hit fast-grep/other.txt | head -1", "1:hit\n"),
+    ("grep absent fast-grep/other.txt | wc -l\ncat fast-grep/other.txt", "0\n[exited with code 1]"),
+    ("head -1 fast-grep/other.txt\ngrep hit fast-grep/large.txt", "hit\nhit\n"),
+]:
+    mock.reset([execute("c1", script), reply("Inspected.")])
+    r = run("-p", "inspect", environ={**env, "LC_ALL": "C.UTF-8"})
+    result = mock.requests[1][0]["messages"][3]["content"]
+    check("literal pipeline: " + script.splitlines()[0],
+          r.returncode == 0 and result.strip() == expected.strip(), (r.returncode, result))
+
 (tmp / "bash-env").write_text("grep() { printf 'custom grep\\n'; }\n")
 mock.reset([execute("c1", "grep anything"), reply("Custom.")])
 r = run("-p", "search it", environ={**env, "BASH_ENV": str(tmp / "bash-env")})
@@ -1336,15 +1366,15 @@ check("a grep function from the environment wins over the built-in one",
       (r.returncode, r.stderr, mock.requests))
 
 mock.reset([execute("c1", "if type m.check >/dev/null 2>&1 || type m.replace >/dev/null 2>&1; then exit 9; fi\nprintf isolated"), reply("A.")])
-r = run("-p", "go", environ={**env, "MCODE_HARNESS": "a"})
+r = run("-p", "go", environ={**env, "PENGU_HARNESS": "a"})
 check("arm A exposes neither candidate helper",
       r.returncode == 0 and "isolated" in mock.requests[1][0]["messages"][3]["content"],
       (r.returncode, r.stderr, mock.requests))
 
 mock.reset([])
-r = run("-p", "go", environ={**env, "MCODE_HARNESS": "c"})
+r = run("-p", "go", environ={**env, "PENGU_HARNESS": "c"})
 check("an unknown harness arm is a usage error before any request",
-      r.returncode == 2 and "MCODE_HARNESS must be a, b, explore, edit, or verify" in r.stderr
+      r.returncode == 2 and "PENGU_HARNESS must be a, b, explore, edit, or verify" in r.stderr
       and not mock.requests, (r.returncode, r.stderr, mock.requests))
 
 # --- provider failures -------------------------------------------------------
@@ -1399,7 +1429,7 @@ def spawn_tty(fd, argv=base, environ=None):
 
 
 def folder_trust(action, environ=env, cwd=tmp):
-    return subprocess.check_output([MCODE, "settings", "trust", action], cwd=cwd, env=environ, text=True)
+    return subprocess.check_output([PENGU, "settings", "trust", action], cwd=cwd, env=environ, text=True)
 
 
 proc = spawn_tty(slave, base + ["do not send"])
@@ -1460,23 +1490,24 @@ read_until("Esc Quit")
 send(b"\x1b[A")
 read_until("› Trust and remember")
 send("\r")
-startup = read_until("Ask mcode…")
+startup = read_until("Ask pengu…")
 check("approval remembers the exact folder", folder_trust("list").splitlines() == [str(tmp.resolve())])
+collect(.1)                          # a read can end partway through a frame
 # Nobody has typed anything, so anything the terminal sends now is the
-# banner animating in the live region.
+# banner failing to hold still.
 animated = b""
 deadline = time.time() + .45
 while time.time() < deadline:
     ready, _, _ = select.select([master], [], [], .05)
     if ready: animated += os.read(master, 65536)
-check("interactive startup clears before the animated banner",
+check("interactive startup clears before a banner that holds still",
       startup.index(b"\x1b[H\x1b[2J") < startup.index("◆".encode())
-      and b"\x1b[3J" not in startup and "◆".encode() in animated,
+      and b"\x1b[3J" not in startup and not animated,
       (startup, animated))
 send("asd")
 read_until("asd")
 send(b"\x03")
-cleared = read_until("Ask mcode…")
+cleared = read_until("Ask pengu…")
 check("Ctrl-C clears the draft without echoing it into scrollback", b"asd" not in cleared, cleared)
 send("hellp\x7fo\r")                 # backspace before submitting
 read_until("Hello there.")
@@ -1511,25 +1542,23 @@ check("cancelled tool still gets a result",
       history[-2]["role"] == "tool" and "interrupted" in history[-2]["content"], history[-2])
 
 send("/help\r")
-seen = read_until("You can also use ./, as in ./new")
+seen = read_until("Type ./ or ../ for paths")
 send("./model\r")
 model_panel = read_until("session custom/mock-1") + collect(.2)
 send(b"\x1b")                              # the picker is the first page, so Esc closes it
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("/new please\r")
 read_until("Usage: /new")
 send("/comamnd\r")
 read_until("Unknown command: /comamnd")
 read_until("Type /help to list commands.")
-send("./wat please\r")
-read_until("Unknown command: ./wat")
 check("/help, ./model, bad usage and unknown commands stay local",
       len(mock.requests) == 6 and b"Tab roles" in model_panel
       and all(s in seen for s in (b"Start a fresh conversation", b"Clear screen",
                                   b"Pick a model and edit", b"Logins, theme and token",
                                   b"Show context and tokens", b"for roles) and searches settings",
                                   b"List commands",
-                                  b"Exit mcode (also /quit)")), seen)
+                                  b"Exit pengu (also /quit)")), seen)
 
 send("/tmp/file\r")
 read_until("Path kept.")
@@ -1542,7 +1571,7 @@ time.sleep(0.1)
 send(" ./new \r")                    # waits for the running turn, then resets
 read_until("Clear kept context.")
 read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 check("paths, pasted commands and /clear keep context",
       mock.requests[6][0]["messages"][-1]["content"] == "/tmp/file"
       and mock.requests[7][0]["messages"][-1]["content"] == "/new\nplease explain"
@@ -1550,26 +1579,26 @@ check("paths, pasted commands and /clear keep context",
               for i in (6, 7, 8))
       and len(mock.requests) == 9)
 
-send("fresh one\r")
+send("./wat fresh one\r")            # not a command, so a path in a prompt
 read_until("Fresh one.")
 send("/new\r")
 read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("/new\r")                       # resetting an empty conversation is fine
 read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("fresh two\r")
 read_until("Fresh two.")
 first, fresh = mock.requests[0][0], mock.requests[10][0]
 check("./new and /new keep only the system prefix",
-      mock.requests[9][0]["messages"][1:] == [{"role": "user", "content": "fresh one"}]
+      mock.requests[9][0]["messages"][1:] == [{"role": "user", "content": "./wat fresh one"}]
       and fresh["messages"] == [first["messages"][0],
                                 {"role": "user", "content": "fresh two"}]
       and fresh["model"] == first["model"] and fresh["tools"] == first["tools"],
       fresh["messages"])
 
 send("/help\r")
-read_until("You can also use ./, as in ./new")
+read_until("Type ./ or ../ for paths")
 send("\x1b[A")                       # Up recalls the prompt, not the command
 read_until("fresh two")
 send(b"\x03")                        # clear the line
@@ -1596,7 +1625,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "PATH": f"{clip}:{env['PATH']}", "WAYLAND_DISPLAY": "wayland-test", "DISPLAY": ""})
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send(b"\x16")
 read_until("No supported image in the clipboard")
 (clip / "types").write_text("text/html\nimage/png\n")
@@ -1620,7 +1649,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send(".\r")
 read_until("Nothing to continue yet.")
 send("!\r")
@@ -1666,7 +1695,7 @@ send("/quit\r")
 check("quit after shortcuts", proc.wait(timeout=5) == 0)
 
 # /reload execs the binary on disk, in place, with the conversation.
-reload_bin = tmp / "reload-mcode"
+reload_bin = tmp / "reload-pengu"
 
 
 def install_reload(data):
@@ -1677,7 +1706,7 @@ def install_reload(data):
     os.replace(staged, reload_bin)
 
 
-good_build = Path(MCODE).read_bytes()
+good_build = Path(PENGU).read_bytes()
 install_reload(good_build)
 (tmp / "reload-note.txt").write_text("helper-still-works\n")
 mock.reset([reply("Before reload."), execute("r1", "m.read reload-note.txt"), reply("Helper ran."),
@@ -1687,7 +1716,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 cooked = termios.tcgetattr(slave)
 proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("remember me\r")
 read_until("Before reload.")
 install_reload(b"#!/bin/sh\necho broken build >&2\nexit 1\n")
@@ -1721,6 +1750,893 @@ check("a reloaded session exits 0 with the terminal restored",
       proc.wait(timeout=5) == 0 and termios.tcgetattr(slave) == cooked)
 os.close(slave)
 
+# Conversations outlive their terminal: --continue and /resume.
+resume_state = tmp / "resume-state"
+# --continue refuses model flags, so the endpoint comes from the environment.
+resume_env = {**env, "XDG_STATE_HOME": str(resume_state),
+              "PENGU_BASE_URL": base[base.index("--base-url") + 1], "PENGU_MODEL": "mock-1"}
+resume_dir = resume_state / "pengu" / "sessions"
+
+
+def resume_tty(*args):
+    global master, slave, buf
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    buf = b""
+    return spawn_tty(slave, argv=[PENGU, *args], environ=resume_env)
+
+
+mock.reset([reply("First answer."), reply("Second answer."), reply("Other answer."),
+            reply("Third answer."), reply("Fourth answer.")])
+proc = resume_tty("--continue")
+read_until("no saved conversation to continue")
+check("--continue with nothing saved exits 1", proc.wait(timeout=5) == 1)
+os.close(slave)
+r = run("--continue", "-p", "go", environ=resume_env)
+check("--continue refuses a headless run", r.returncode == 2, r.stderr)
+proc = resume_tty("--continue", "--model", "other")
+read_until("keeps the conversation's own model")
+check("--continue refuses model flags", proc.wait(timeout=5) == 2)
+os.close(slave)
+
+proc = resume_tty()
+read_until("Ask pengu…")
+send("alpha topic\r")
+read_until("First answer.")
+deadline = time.time() + 5
+while not list(resume_dir.glob("*.json")) and time.time() < deadline:
+    time.sleep(.02)
+proc.kill()                                  # a closed terminal says no goodbye
+proc.wait(timeout=5)
+os.close(slave)
+saved_files = list(resume_dir.glob("*.json"))
+check("a finished turn is saved privately",
+      len(saved_files) == 1 and saved_files[0].stat().st_mode & 0o777 == 0o600
+      and resume_dir.stat().st_mode & 0o777 == 0o700, saved_files)
+
+proc = resume_tty("--continue")
+read_until("Resumed: alpha topic")
+send("more alpha\r")
+read_until("Second answer.")
+said = [m["content"] for m in mock.requests[1][0]["messages"][1:]]
+check("--continue keeps the conversation after a kill",
+      said == ["alpha topic", "First answer.", "more alpha"], said)
+first_proc, first_slave = proc, slave
+proc = resume_tty("--continue")
+read_until("no saved conversation to continue")
+check("--continue leaves a conversation open elsewhere alone", proc.wait(timeout=5) == 1)
+os.close(slave)
+
+proc = resume_tty()
+read_until("Ask pengu…")
+send("beta topic\r")
+read_until("Other answer.")
+send("/resume\r")
+read_until("Resume a conversation")
+read_until("alpha topic")
+send("\r")
+read_until("open in another terminal")
+first_proc.kill()
+first_proc.wait(timeout=5)
+os.close(first_slave)
+send("/resume\r")
+read_until("Resume a conversation")
+send("\r")
+read_until("Resumed: alpha topic")
+send("still alpha\r")
+read_until("Third answer.")
+said = [m["content"] for m in mock.requests[3][0]["messages"][1:]]
+check("/resume swaps in the chosen conversation once it's free",
+      said == ["alpha topic", "First answer.", "more alpha", "Second answer.", "still alpha"], said)
+send("/reload\r")
+read_until("Reloaded. The conversation continues.")
+send("after reload\r")
+read_until("Fourth answer.")
+send("/quit\r")
+check("a resumed session exits 0", proc.wait(timeout=5) == 0)
+os.close(slave)
+titles = sorted(json.loads(p.read_text().split("\n")[0])["title"] for p in resume_dir.glob("*.json"))
+check("resuming and reloading add to the same saved conversation", titles == ["alpha topic", "beta topic"], titles)
+
+# /compact, and the automatic version at 80% of the window.
+def said_by(index, role="user"):
+    return [m["content"] for m in mock.requests[index][0]["messages"] if m["role"] == role]
+
+
+def sized(steps, tokens):
+    return steps + [chat_usage(tokens, 10, tokens + 10)]
+
+
+noisy = "seq 1 3000"
+mock.reset([
+    execute("k1", noisy), reply("Numbers read."),
+    execute("k2", "echo not a summary"),                       # refuses to summarize
+    reply("SUMMARY-ONE of the numbers"), reply("Carried on."),
+    execute("k3", noisy), sized(reply("Nearly full."), 170000),
+    sized(reply("SUMMARY-TWO of it all"), 9000), sized(reply("Room again."), 6000),
+    sized(execute("k4", noisy), 175000),                       # fills up mid-turn
+    sized(reply("SUMMARY-THREE mid-turn"), 9000), sized(reply("Turn finished."), 6000),
+])
+proc = resume_tty()
+read_until("Ask pengu…")
+send("/compact\r")
+read_until("Nothing to compact yet.")
+check("/compact with no conversation costs no request", not mock.requests)
+send("count for me\r")
+read_until("Numbers read.")
+send("/compact\r")
+read_until("the model didn't write a summary")
+send("/compact keep the primes\r")
+seen = read_until("compacted from about")
+read_until("/resume has the full")
+ask = mock.requests[3][0]["messages"]
+check("a failed summary leaves the conversation alone, and a retry carries the focus",
+      ask[:-1] == mock.requests[2][0]["messages"][:-1] and "keep the primes" in ask[-1]["content"]
+      and ask[:-1][:4] == mock.requests[1][0]["messages"], ask[-1])
+check("the summary stays out of the transcript", b"SUMMARY-ONE" not in seen, seen)
+send("go on\r")
+read_until("Carried on.")
+roles = [m["role"] for m in mock.requests[4][0]["messages"]]
+check("/compact replaces old turns with the summary and the last request",
+      roles == ["system", "user", "assistant", "user"]
+      and "SUMMARY-ONE" in said_by(4)[0] and "count for me" in said_by(4)[0]
+      and said_by(4)[-1] == "go on" and "2999" not in json.dumps(mock.requests[4][0]["messages"][1:]),
+      mock.requests[4][0]["messages"][1:])
+send("fill it\r")
+read_until("Nearly full.")
+collect(.5)                                  # the window lookup is a child process
+send("paint it blue\r")
+read_until("Room again.")
+check("a nearly full context compacts before the next prompt",
+      len(mock.requests) == 9 and "about to be compacted" in said_by(7)[-1]
+      and "SUMMARY-TWO" in said_by(8)[0] and said_by(8)[-1] == "paint it blue"
+      and "paint it blue" not in json.dumps(mock.requests[7][0]["messages"]), said_by(8))
+send("long task\r")
+read_until("Turn finished.")
+last = mock.requests[11][0]["messages"]
+check("a turn that fills the context compacts and carries on",
+      len(mock.requests) == 12 and [m["role"] for m in last] == ["system", "user"]
+      and "SUMMARY-THREE" in last[1]["content"] and "long task" in last[1]["content"]
+      and "in the middle of this work" in last[1]["content"], last[1:])
+send("/resume\r")
+read_until("Resume a conversation")
+read_until("count for me (before compacting)")
+send("\x1b")
+collect(.3)
+send("/quit\r")
+check("a compacted session exits 0", proc.wait(timeout=5) == 0)
+os.close(slave)
+archived = [p.read_text() for p in resume_dir.glob("*.json") if "(before compacting)" in p.read_text().split("\n")[0]]
+check("every compaction keeps the full conversation", len(archived) == 3 and any("2999" in a for a in archived), len(archived))
+
+# AGENTS.md from the repository root down, wherever in it pengu starts.
+nested = tmp / "above" / "repo"
+deep = nested / "src" / "ui"
+deep.mkdir(parents=True)
+(nested / ".git").mkdir()
+(tmp / "above" / "AGENTS.md").write_text("Rule above the repository.")
+(nested / "AGENTS.md").write_text("Rule from the root.\n")
+
+
+def run_in(where, *args):
+    return subprocess.run(base + list(args), cwd=where, env=env, capture_output=True, text=True, timeout=10)
+
+
+def rules_in(index):
+    """The working directory and its rules, without the orientation between."""
+    text = mock.requests[index][0]["messages"][0]["content"].split("\nWorking directory: ")[1]
+    at = text.find("\n\nProject instructions")
+    return text.split("\n")[0] + (text[at:] if at >= 0 else "")
+
+
+folder_trust("add", cwd=deep)
+mock.reset([execute("n0", "m.agent --shared <<<'look'"), reply("Child."), reply("Unread.")])
+r = run_in(deep, "-p", "hi")
+check("trusting a subfolder doesn't let the repository's AGENTS.md in, for subagents either",
+      r.returncode == 0 and f"folder not trusted: {nested}/AGENTS.md" in r.stderr
+      and [rules_in(i) for i in (0, 1)] == [str(deep)] * 2, (r, mock.requests))
+mock.reset([reply("Asked.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
+proc = spawn_tty(slave, argv=["env", "-C", str(deep)] + base)
+os.close(slave)
+buf = b""
+seen = read_until("folder not trusted")
+read_until("Ask pengu…")
+send("hi\r")
+read_until("Asked.")
+send("/quit\r")
+check("a session says which AGENTS.md needs its folder trusted, and leaves it out",
+      proc.wait(timeout=5) == 0 and b"Do you trust" not in seen and rules_in(0) == str(deep), (seen, rules_in(0)))
+for trusted in (nested, nested / "src"):
+    folder_trust("add", cwd=trusted)
+mock.reset([reply("One.")])
+r = run_in(deep, "-p", "hi")
+check("a subfolder gets a trusted repository's AGENTS.md, and nothing above it",
+      r.returncode == 0 and r.stderr == ""
+      and rules_in(0) == f"{deep}\n\nProject instructions ({nested}/AGENTS.md):\nRule from the root.\n", (r, rules_in(0)))
+(nested / "src" / "AGENTS.md").symlink_to("../AGENTS.md")
+(deep / "AGENTS.md").write_text("Rule for the UI.")
+both = (f"{deep}\n\nProject instructions, outermost first. Where they conflict, the deeper file wins."
+        f"\n\n{nested}/src/AGENTS.md:\nRule from the root.\n\n\n{deep}/AGENTS.md:\nRule for the UI.")
+mock.reset([execute("n1", "m.agent --shared <<<'look'"), reply("Child."), reply("Parent."), reply("Bare.")])
+r = run_in(deep, "-p", "hi")
+r_nt = run_in(deep, "--no-tools", "-p", "hi")
+check("nested AGENTS.md files are labelled in order, once each, for subagents too",
+      r.returncode == 0 and rules_in(0) == both and rules_in(1) == both
+      and "You are a subagent" in mock.requests[1][0]["messages"][0]["content"], (r, mock.requests))
+check("--no-tools leaves nested AGENTS.md out",
+      r_nt.returncode == 0 and "Rule" not in json.dumps(mock.requests[3][0]), mock.requests[3])
+(nested / "src" / "AGENTS.md").unlink()
+(nested / "AGENTS.md").write_text("r" * 200000)
+(deep / "AGENTS.md").write_text("u" * 100000)
+mock.reset([reply("Fits.")])
+r = run_in(deep, "-p", "hi")
+check("AGENTS.md files that don't fit together leave out the outer one and say so",
+      r.returncode == 0 and f"{nested}/AGENTS.md" in r.stderr and "Left out" in r.stderr
+      and rules_in(0) == f"{deep}\n\nProject instructions (AGENTS.md):\n" + "u" * 100000, r)
+mock.reset([reply("Before the edit."), reply("After the edit.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+proc = spawn_tty(slave, argv=["env", "-C", str(deep)] + base)
+os.close(slave)
+buf = b""
+read_until("Left out")
+read_until("Ask pengu…")
+send("first\r")
+read_until("Before the edit.")
+(nested / "AGENTS.md").write_text("Rule from the root.\n")
+(deep / "AGENTS.md").write_text("Rule for the UI, edited.")
+send("/reload\r")
+seen = read_until("Reloaded. The conversation continues.")
+send("second\r")
+read_until("After the edit.")
+send("/usage\r")
+report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("Local history, not remaining provider quota:"))
+send("/quit\r")
+check("/reload reads every AGENTS.md again, and /usage counts them",
+      proc.wait(timeout=5) == 0 and b"Left out" not in seen and b"AGENTS.md" in report
+      and rules_in(1) == f"{deep}\n\nProject instructions, outermost first. Where they conflict, the deeper file wins."
+      f"\n\n{nested}/AGENTS.md:\nRule from the root.\n\n\n{deep}/AGENTS.md:\nRule for the UI, edited.",
+      (seen, report, rules_in(1)))
+# What goes wrong around a session doesn't end it, or cost it anything saved.
+(nested / "AGENTS.md").unlink()
+(nested / "AGENTS.md").mkdir()
+mock.reset([reply("Skipped.")])
+r = run_in(deep, "-p", "hi")
+check("a bad AGENTS.md further up is skipped and named",
+      r.returncode == 0 and f"can't be read: {nested}/AGENTS.md (it's a directory)" in r.stderr
+      and rules_in(0).endswith("(AGENTS.md):\nRule for the UI, edited."), r)
+(nested / "AGENTS.md").rmdir()
+(deep / "AGENTS.md").write_text("u" * (256 * 1024))
+mock.reset([])
+r = run_in(deep, "-p", "hi")
+check("a bad AGENTS.md right here stops the start with the reason",
+      r.returncode == 1 and r.stderr == f"pengu: can't read {deep}/AGENTS.md: it's 256 KB or more\n" and not mock.requests, r)
+(deep / "AGENTS.md").write_text("Rule for the UI.")
+rough_env = {**resume_env, "XDG_STATE_HOME": str(tmp / "rough-state")}
+rough_dir = tmp / "rough-state" / "pengu" / "sessions"
+
+
+def rough_tty(*args):
+    global master, slave, buf
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
+    buf = b""
+    return spawn_tty(slave, argv=["env", "-C", str(deep), PENGU, *args], environ=rough_env)
+
+
+def rough_saves(count):
+    deadline = time.time() + 5
+    while True:
+        saves = {p.name: p.read_text() for p in rough_dir.glob("*.json")}
+        if len(saves) >= count or time.time() > deadline:
+            return saves
+        time.sleep(.02)
+
+
+mock.reset([
+    execute("w1", "seq 1 3000"), reply("Numbers read."), reply("SHORT-SUMMARY"), reply("After it."),
+    reply("Other talk."), reply("Back again."), reply("Still here."),
+])
+proc = rough_tty()
+read_until("Ask pengu…")
+send("count for me\r")
+read_until("Numbers read.")
+full = rough_saves(1)
+hidden = rough_dir.with_name("hidden")
+rough_dir.rename(hidden)
+rough_dir.write_text("in the way")           # so nothing can be saved, even as root
+send("/compact\r")
+read_until("the full conversation couldn't be saved")
+read_until("compacted from about")
+send("/resume\r")
+seen = read_until("couldn't be listed (")
+check("/resume says when the conversations can't be listed", b"saved conversations" in seen, seen)
+rough_dir.unlink()
+hidden.rename(rough_dir)
+send("go on\r")
+read_until("After it.")
+saves = rough_saves(2)
+check("a summary never replaces the full conversation when that couldn't be saved again",
+      len(full) == 1 and len(saves) == 2 and all(saves[name] == body for name, body in full.items())
+      and sum("SHORT-SUMMARY" in body for body in saves.values()) == 1
+      and [json.loads(body.split("\n")[0])["title"] for body in saves.values()] == ["count for me"] * 2, list(saves))
+send("/new\r")
+read_until("Ask pengu…")
+send("other topic\r")
+read_until("Other talk.")
+rough_saves(3)
+(deep / "AGENTS.md").unlink()
+(deep / "AGENTS.md").mkdir()
+send("/resume\r")
+read_until("Resume a conversation")
+send("\r")
+read_until("Resumed: count for me")
+seen = read_until("keeps the instructions it had")
+send("carry on\r")
+read_until("Back again.")
+check("/resume with a bad AGENTS.md keeps the rules it had and says so",
+      f"{deep}/AGENTS.md (it's a directory)".encode() in re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", seen)
+      and rules_in(-1).endswith("(AGENTS.md):\nRule for the UI."), (seen, rules_in(-1)))
+send("/resume\r")
+read_until("Resume a conversation")
+send("\r")
+seen = read_until("Resumed: ")
+send("and now\r")
+seen += read_until("Still here.")
+check("the same bad AGENTS.md is mentioned once",
+      b"instructions it had" not in seen and rules_in(-1).endswith("Rule for the UI."), seen)
+send("/quit\r")
+check("a session that met all of that exits 0", proc.wait(timeout=5) == 0)
+os.close(slave)
+(deep / "AGENTS.md").rmdir()
+shutil.rmtree(rough_dir)
+rough_dir.write_text("in the way")
+proc = rough_tty("--continue")
+seen = read_until("can't list the saved conversations in ")
+code = proc.wait(timeout=5)
+seen += collect(.2)
+check("--continue says when the conversations can't be listed", code == 1 and b"error:" not in seen, (code, seen))
+os.close(slave)
+rough_dir.unlink()
+
+for sig, codes in ((signal.SIGTERM, (130,)), (signal.SIGSEGV, (-signal.SIGSEGV, -signal.SIGABRT))):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    cooked = termios.tcgetattr(slave)
+    buf = b""
+    proc = spawn_tty(slave, environ={**env, "PENGU_MOUSE": "1"})
+    seen = read_until("Ask pengu…") + collect(.2)
+    raw_mode = termios.tcgetattr(slave) != cooked
+    proc.send_signal(sig)
+    code = proc.wait(timeout=20)
+    seen += collect(.2)
+    modes_off = all(seen.rfind(b"\x1b[?%dl" % mode) > seen.rfind(b"\x1b[?%dh" % mode) >= 0 for mode in (1003, 1004, 2004))
+    check(f"{sig.name} leaves the terminal as it was, pastes included",
+          raw_mode and code in codes and modes_off and termios.tcgetattr(slave) == cooked, (code, modes_off, seen[-300:]))
+    os.close(slave)
+
+# Notifications: only for a user who looked away from ten seconds of work, or
+# from a question. The long turns overlap, so they cost one wait between them.
+class Away:
+    sessions = []
+
+    def __init__(self, prompt, step, extra=None):
+        self.gate, self.raw, self.at = threading.Event(), b"", 0
+        def held(handler):
+            self.gate.wait(30)
+            handler.error(*step) if isinstance(step, tuple) else handler.sse(step)
+        mock.steps.append(held)
+        self.fd, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        self.proc = spawn_tty(slave, environ={**away_env, **(extra or {})})
+        os.close(slave)
+        self.sessions.append(self)
+        self.until("Ask pengu…")
+        count = len(mock.requests)
+        self.send(prompt + "\r")
+        wait_requests(count + 1)
+
+    def send(self, data):
+        os.write(self.fd, data.encode())
+
+    @classmethod
+    def drain(cls, seconds):
+        deadline = time.time() + seconds
+        while (left := deadline - time.time()) > 0:
+            for fd in select.select([s.fd for s in cls.sessions], [], [], min(left, .05))[0]:
+                session = next(s for s in cls.sessions if s.fd == fd)
+                try:
+                    session.raw += os.read(fd, 65536)
+                except OSError:
+                    cls.sessions.remove(session)
+
+    def until(self, needle):
+        deadline = time.time() + 8
+        while (found := self.raw.find(needle.encode(), self.at)) < 0:
+            if time.time() > deadline:
+                raise AssertionError(f"timed out waiting for {needle!r}; got {self.raw[-500:]!r}")
+            self.drain(.05)
+        start, self.at = self.at, found + len(needle.encode())
+        return self.raw[start:self.at]
+
+    def alerts(self):
+        return [x.decode() for x in re.findall(rb"\x1b\]9;(.*?)\x1b", self.raw)]
+
+
+away_env = {k: v for k, v in env.items()
+            if k not in ("TMUX", "STY", "LC_TERMINAL", "VTE_VERSION", "KONSOLE_VERSION")}
+away_env["TERM_PROGRAM"] = "iTerm.app"
+quiet_config = tmp / "quiet-config"
+r = subprocess.run([PENGU, "settings", "set", "notify", "off"], capture_output=True, text=True,
+                   env={**env, "PENGU_CONFIG_DIR": str(quiet_config)})
+check("notifications can be turned off from the shell",
+      r.returncode == 0 and json.loads((quiet_config / "settings.json").read_text()) == {"notify": False}, r.stderr)
+folder_trust("add", {**env, "PENGU_CONFIG_DIR": str(quiet_config)})
+mock.reset([])
+away = Away("long one", reply("Long done."))
+back = Away("came back", reply("Back done."))
+unsure = Away("no reports", reply("Unsure done."))
+stopped = Away("stop me", reply("Never shown."))
+failing = Away("fail", (403, "forbidden"), {"TMUX": "/tmp/none,1,1"})
+looping = Away("/goal loop it", reply("Turn one."))
+queueing = Away("first", reply("First done."))
+quiet = Away("say nothing", reply("Quiet done."), {"PENGU_CONFIG_DIR": str(quiet_config)})
+picking = Away("then pick", reply("Then pick."))
+# Both keys are read at the end of a long turn, the second by the check for
+# a late focus report rather than by the prompt.
+picking.send("/resume\r\r")
+for session in (away, back, stopped, failing, looping, queueing, quiet):
+    session.send("\x1b[O")
+back.send("\x1b[I")
+queueing.send("-> second\r")
+Away.drain(10.3)
+away.gate.set()
+away.until("Long done.")
+mock.steps.append(reply("Second done."))
+queueing.gate.set()
+queueing.until("Second done.")
+mock.steps.append(reply("GOAL: DONE"))
+looping.gate.set()
+looping.until("Goal done in 2 turns.")
+stopped.send("\x1b")
+stopped.until("interrupted")
+picking.gate.set()
+picking.until("Then pick.")
+picking.until("esumed: ")
+check("a choice typed ahead of a long turn's end needs no further key", True)
+for session, seen in ((back, "Back done."), (unsure, "Unsure done."), (failing, "forbidden"), (quiet, "Quiet done.")):
+    session.gate.set()
+    session.until(seen)
+Away.drain(.5)
+stopped.gate.set()
+here = f" · {tmp.name}"
+check("a long turn tells a user who looked away, once",
+      len(away.alerts()) == 1 and re.fullmatch(r"pengu: finished in 1\ds" + re.escape(here), away.alerts()[0])
+      and b"\x07" not in away.raw, away.alerts())
+check("no notification when focused, unknown, stopped or turned off",
+      not any(s.alerts() for s in (back, unsure, stopped, quiet)),
+      [s.alerts() for s in (back, unsure, stopped, quiet)])
+check("the setting also stops focus reports", b"\x1b[?1004h" in away.raw and b"\x1b[?1004" not in quiet.raw)
+check("tmux gets a wrapped notification and a bell",
+      re.search(rb"\x1bPtmux;\x1b\x1b\]9;pengu: failed after 1\ds.*?\x1b\x1b\\\x1b\\\x07", failing.raw), failing.raw[-600:])
+check("a goal notifies at its end, not between turns",
+      len(looping.alerts()) == 1 and looping.alerts()[0].startswith("pengu: goal done in 1"), looping.alerts())
+check("queued prompts notify once, after the last",
+      len(queueing.alerts()) == 1 and queueing.raw.index(b"Second done.") < queueing.raw.index(b"\x1b]9;"),
+      queueing.alerts())
+
+before = len(away.raw)
+away.send("\x1b[I\x1b[O")
+Away.drain(.4)
+check("focus reports don't redraw an idle prompt", len(away.raw) == before, away.raw[before:])
+mock.steps += [execute("n1", "x=$(m.ask 'Ship it?' yes no); echo \"got $x\""), reply("Asked.")]
+away.send("ask me\r")
+away.until("Ship it?")
+away.until("\x1b]9;pengu has a question" + here)
+away.send("\x1b[I\x1b[O\r")
+away.until("Asked.")
+Away.drain(.3)
+check("a question notifies at once and a short turn doesn't, with reports kept out of the answer",
+      len(away.alerts()) == 2 and "got yes" in mock.requests[-1][0]["messages"][-1]["content"],
+      (away.alerts(), mock.requests[-1][0]["messages"][-1]))
+away.send("/reload\r")
+seen = away.until("Reloaded. The conversation continues.")
+check("/reload turns focus reports off before it hands over",
+      0 <= seen.rfind(b"\x1b[?1004l") < seen.rfind(b"\x1b[?1004h"), seen[-600:])
+unsure.proc.send_signal(signal.SIGTERM)
+for session in (away, back, stopped, failing, looping, queueing, quiet, picking):
+    session.send("/quit\r")
+codes = [s.proc.wait(timeout=5) for s in (away, back, stopped, failing, looping, queueing, quiet, picking, unsure)]
+Away.drain(.3)
+check("focus reporting is off after every kind of exit",
+      codes == [0] * 8 + [130]
+      and all(s.raw.rfind(b"\x1b[?1004l") > s.raw.rfind(b"\x1b[?1004h") for s in (away, back, unsure, failing)), codes)
+mock.reset([reply("Headless.")])
+master, slave = pty.openpty()
+proc = spawn_tty(slave, argv=base + ["-p", "go"], environ=away_env)
+os.close(slave)
+buf = b""
+seen = read_until("Headless.")
+proc.wait(timeout=5)
+check("headless output on a terminal carries none of it", b"\x1b[?1004" not in seen + buf and b"\x1b]" not in seen + buf, seen)
+# /undo and /diff: what turns changed, by whatever means, without a request.
+undo_repo = tmp / "undo-repo"
+(undo_repo / "sub").mkdir(parents=True)
+undo_git = {**env, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+undo_state = tmp / "undo-state"
+undo_env = {**undo_git, "XDG_STATE_HOME": str(undo_state)}
+folder_trust("add", undo_env, undo_repo / "sub")
+
+
+def in_undo_repo(script):
+    return subprocess.run(["bash", "-euc", script], cwd=undo_repo, env=undo_git, check=True, capture_output=True).stdout
+
+
+def undo_tty(argv=base):
+    global master, slave, buf
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+    buf = b""
+
+    def claim():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    started = subprocess.Popen(argv, cwd=undo_repo / "sub", env=undo_env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=claim)
+    read_until("Ask pengu…")
+    return started
+
+
+def undo_plain(data):
+    return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", data).decode(errors="replace")
+
+
+in_undo_repo("""git init -q -b main; git config user.name t; git config user.email t@localhost
+printf '* text=auto eol=crlf\n' > .gitattributes; printf 'one\r\ntwo\r\n' > crlf; printf 'one\ntwo\n' > edited
+printf gone > gone; printf keep > mine; git add -A 2>/dev/null; git commit -qm one 2>/dev/null; printf loose > loose""")
+undo_look = "find . -path ./.git -prune -o -type f -printf '%m %P\\n' -exec sha256sum {} \\; | sort"
+undo_git_look = "find .git -type f -printf '%T@ %p\\n' -exec sha256sum {} \\; | sort"
+undo_before, undo_git_before = in_undo_repo(undo_look), in_undo_repo(undo_git_look)
+mock.reset([
+    execute("u1", "cd ..; sed -i 's/two/2/' crlf edited; rm gone loose; printf 'fresh\\n' > 'new file'; chmod +x mine"), reply("First pass."),
+    execute("u2", "cd ..; printf 'three\\n' >> edited; printf 'more\\n' > second"), reply("Second pass."),
+    reply("Only talk."), reply("Noted."),
+    execute("u3", "cd ..; sleep .4; printf 'late\\n' > late"), reply("Third pass."),
+])
+proc = undo_tty()
+send("/undo\r")
+read_until("Nothing to undo")
+send("first\r")
+read_until("First pass.")
+# Streamed text precedes the end of a turn. Wait for the idle prompt so
+# the next input starts a new undo record instead of steering this one.
+read_until("Ask pengu…")
+send("second\r")
+read_until("Second pass.")
+read_until("Ask pengu…")
+send("talk\r")
+read_until("Only talk.")
+undo_asked = len(mock.requests)
+send("/diff\r")
+seen = undo_plain(read_until("now executable") + collect(.5))
+check("/diff shows every change since the session started without a request",
+      len(mock.requests) == undo_asked and all(t in seen for t in
+      ("2 added, 3 changed, 2 deleted", "Edit edited", "Write new file", "deleted     loose", "+ fresh", "- two", "mine")), seen)
+# Somebody else gets to a file first.
+(undo_repo / "second").write_text("theirs\n")
+send("/undo\r")
+read_until("Undo the last turn")
+seen = undo_plain(read_until("Esc cancel"))
+check("/undo lists what it would do and what it won't", "edited" in seen and "left alone" in seen and "second" in seen, seen)
+send("\x1b")
+collect(.3)
+check("Esc leaves every file alone", "three" in (undo_repo / "edited").read_text())
+send("/undo\r")
+read_until("Undo the last turn")
+send("\r")
+read_until("Undid")
+seen = undo_plain(collect(.3))
+check("/undo reverts the last turn and leaves a file changed since",
+      (undo_repo / "edited").read_text() == "one\n2\n" and (undo_repo / "second").read_text() == "theirs\n")
+undo_backups = undo_state / "pengu" / "undo-backup"
+undo_kept = list(undo_backups.iterdir())
+check("/undo keeps what it replaced, privately, and says where",
+      len(undo_kept) == 1 and undo_kept[0].name in re.sub(r"\s", "", seen) and (undo_kept[0] / "edited").read_text() == "one\n2\nthree\n"
+      and all(p.stat().st_mode & 0o777 == (0o700 if p.is_dir() else 0o600) for p in [undo_backups, *undo_backups.rglob("*")]), seen)
+(undo_repo / "second").unlink()
+send("/undo\r")
+read_until("Undo the last turn")
+send("\r")
+read_until("Undid")
+collect(.3)
+check("/undo again steps back to the exact bytes the session started with",
+      in_undo_repo(undo_look) == undo_before, (in_undo_repo(undo_look), undo_before))
+check("/undo and /diff never touch .git", in_undo_repo(undo_git_look) == undo_git_before and len(mock.requests) == undo_asked)
+send("/diff\r")
+read_until("No files have changed since this session started")
+send("carry on\r")
+read_until("Noted.")
+noted = [m["content"] for m in mock.requests[-1][0]["messages"] if m["role"] == "user"]
+check("the next prompt tells the model what was undone",
+      noted[-1] == "carry on" and "I used /undo" in noted[-2] and "- new file (removed)" in noted[-2]
+      and "- edited (restored)" in noted[-3] and "- second (changed since)" in noted[-3], noted)
+send("third\r")
+wait_requests(undo_asked + 2)
+collect(.2)
+send("/undo\r")                              # typed during the turn
+read_until("Third pass.")
+read_until("Undo the last turn")
+send("\r")
+read_until("Undid")
+collect(.2)
+check("/undo typed during a turn waits for it", not (undo_repo / "late").exists())
+undo_private = undo_state / "pengu" / "undo"
+check("snapshots are private", undo_private.stat().st_mode & 0o777 == 0o700
+      and all(p.stat().st_mode & 0o777 == 0o700 for p in undo_private.iterdir() if p.is_dir()))
+proc.kill()
+proc.wait(timeout=5)
+os.close(slave)
+left_behind = {p.name for p in undo_private.iterdir()}
+undo_backed_up = sorted(p.name for p in undo_backups.iterdir())
+os.utime(undo_backups / undo_backed_up[0], (time.time() - 31 * 86400,) * 2)
+proc = undo_tty()
+check("backups outlive the session and go after 30 days",
+      len(undo_backed_up) == 3 and sorted(p.name for p in undo_backups.iterdir()) == undo_backed_up[1:], undo_backed_up)
+check("the next session clears what a killed one left", left_behind and not left_behind & {p.name for p in undo_private.iterdir()}, left_behind)
+send("/quit\r")
+check("a session deletes its own snapshots", proc.wait(timeout=5) == 0 and not list(undo_private.iterdir()), list(undo_private.iterdir()))
+os.close(slave)
+mock.reset([reply("Fine.")])
+proc = resume_tty()
+read_until("Ask pengu…")
+send("hello\r")
+read_until("Fine.")
+for name in ("undo", "diff"):
+    send(f"/{name}\r")
+    read_until("in a git repository")
+check("outside a repository both commands say so and turns run as before", len(mock.requests) == 1)
+send("/quit\r")
+proc.wait(timeout=5)
+os.close(slave)
+
+# A git that's slow, broken or missing holds up nothing but itself.
+undo_bin = tmp / "undo-bin"
+undo_bin.mkdir()
+(undo_bin / "git").write_text(f"""#!/bin/sh
+case $(cat {undo_bin}/mode) in
+slow) case "$*" in *exclude-standard*) sleep 1.2;; esac;;
+broken) echo 'fatal: out of luck' >&2; exit 1;;
+hold-*) case "$*" in *$(sed s/hold-// {undo_bin}/mode)*)
+    touch {undo_bin}/held
+    while grep -q hold- {undo_bin}/mode; do sleep .02; done;; esac;;
+esac
+exec {shutil.which("git")} "$@"
+""")
+(undo_bin / "git").chmod(0o755)
+(undo_bin / "mode").write_text("slow")
+undo_env["PATH"] = f"{undo_bin}:{env['PATH']}"
+mock.reset([
+    execute("s1", "cd ..; printf 'over\\n' > edited"), reply("Slow pass."),
+    execute("s2", "cd ..; printf 'again\\n' > edited"), reply("Broken pass."),
+    execute("s3", "cd ..; printf 'third\\n' > edited"), reply("Still broken."),
+])
+undo_started = time.time()
+proc = undo_tty()
+send("go\r")
+wait_requests(1)
+undo_waited = time.time() - undo_started
+read_until("Slow pass.")
+check("a slow first snapshot holds up neither the prompt nor the request", undo_waited < 1, undo_waited)
+send("/undo\r")
+read_until("Undo the last turn")
+send("\r")
+read_until("Undid")
+collect(.3)
+check("the first tool waited for the files as they were", in_undo_repo(undo_look) == undo_before)
+(undo_bin / "mode").write_text("broken")
+send("go\r")
+seen = undo_plain(read_until("Broken pass.") + collect(.5))
+send("go\r")
+seen += undo_plain(read_until("Still broken.") + collect(.5))
+send("/undo\r")
+seen += undo_plain(read_until("couldn't be recorded"))
+check("a failing snapshot is said once and never blocks a turn",
+      len(mock.requests) == 6 and seen.count("out of luck") == 1 and (undo_repo / "edited").read_text() == "third\n", seen)
+send("/quit\r")
+check("a session with failed snapshots exits 0", proc.wait(timeout=5) == 0)
+os.close(slave)
+
+
+# Snapshots held up at the worst moments. What isn't the turn's stays.
+def undo_until(what, ready):
+    deadline = time.time() + 8
+    while not ready():
+        if time.time() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        collect(.02)
+
+
+def undo_last():
+    send("/undo\r")
+    listed = undo_plain(read_until("Esc cancel"))
+    send("\r")
+    return listed + undo_plain(read_until("from the last turn") + collect(.3))
+
+
+def undo_file(name):
+    path = undo_repo / name
+    return path.read_text() if path.exists() else None
+
+
+def undo_hold(what):
+    """For a turn's script: the snapshot after it stops there."""
+    return f"rm -f {undo_bin}/held; echo hold-{what} > {undo_bin}/mode; "
+
+
+in_undo_repo("printf old > edited; printf old > zz; mkdir ro; printf old > ro/f")
+(undo_bin / "mode").write_text("fast")
+mock.reset([execute("t1", "cd ..; printf turn > edited"), reply("First turn.")])
+proc = undo_tty()
+undo_until("the first snapshot", lambda: list(undo_private.glob("*/reply")))
+collect(.3)
+(undo_repo / "zz").write_text("saved before the prompt")
+send("go\r")
+read_until("First turn.")
+undo_last()
+check("/undo keeps what was saved between the session's start and the prompt",
+      (undo_file("edited"), undo_file("zz")) == ("old", "saved before the prompt"), undo_file("zz"))
+send("/quit\r")
+proc.wait(timeout=5)
+os.close(slave)
+
+# The session's first snapshot is still busy when the prompt goes out. The
+# turn's own has to start and finish while the model answers, and only then
+# does somebody save a file, before the turn has run anything.
+undo_ready = []
+
+
+def undo_answer(script):
+    def step(handler):
+        deadline = time.time() + 4
+        while time.time() < deadline and not undo_ready:
+            began = [re.search(rb"\0b(\d+)\0", p.read_bytes()) for p in undo_private.glob("*/reply")]
+            if any(b and int(b[1]) > undo_sent for b in began): undo_ready.append(True)
+            time.sleep(.01)
+        (undo_repo / "zz").write_text("saved before the first tool")
+        handler.sse(execute("t0", script))
+    return step
+
+
+in_undo_repo("""mkdir -p pkg/deep; printf 1 > pkg/a; printf 2 > pkg/deep/b; : > pkg/empty; printf 3 > name; printf 4 > script; printf 5 > swap""")
+undo_whole = in_undo_repo(undo_look + "; find . -path ./.git -prune -o -type d -print | sort")
+(undo_bin / "mode").write_text("hold-write-tree")
+(undo_bin / "held").unlink(missing_ok=True)
+mock.reset([undo_answer("""cd ..; mv pkg lib; mv name lib/name; chmod +x script; rm swap; mkdir swap; printf 6 > swap/new
+sed -i s/old/new/ edited; printf 7 > added; rm mine; mv script edited2; cp edited2 script"""), reply("Many changes.")])
+proc = undo_tty()
+undo_until("the first snapshot to be busy", (undo_bin / "held").exists)
+undo_sent = time.time_ns()
+send("go\r")
+wait_requests(1)
+(undo_bin / "mode").write_text("fast")
+read_until("Many changes.")
+check("a turn's own snapshot runs while the model answers", undo_ready == [True])
+seen = undo_last()
+check("/undo keeps a file saved between the prompt and the first tool",
+      undo_file("zz") == "saved before the first tool" and "older than the turn's first tool" in seen, seen)
+(undo_repo / "zz").write_text("saved before the prompt")
+check("an ordinary turn's edits, additions, deletions and renames are undone completely",
+      in_undo_repo(undo_look + "; find . -path ./.git -prune -o -type d -print | sort") == undo_whole and "Undid" in seen, seen)
+send("/quit\r")
+proc.wait(timeout=5)
+os.close(slave)
+in_undo_repo("rm -r pkg name script swap")
+(undo_bin / "held").unlink(missing_ok=True)
+
+(undo_bin / "mode").write_text("hold-write-tree")
+mock.reset([
+    execute("t1", "cd ..; printf turn > edited"), reply("First turn."),
+    execute("t2", "cd ..; printf turn > edited; " + undo_hold("exclude-standard") + "sleep .4"), reply("Second turn."),
+    execute("t3", "cd ..; printf third > edited"), reply("Third turn."),
+    execute("t4", "cd ..; printf fourth > second; " + undo_hold("exclude-standard")), reply("Fourth turn."),
+    execute("t5", "cd ..; printf fifth > ro/f; chmod 555 ro"), reply("Fifth turn."),
+])
+install_reload(good_build)
+proc = undo_tty([str(reload_bin)] + base[1:])
+undo_until("a snapshot that has read the files", (undo_bin / "held").exists)
+(undo_repo / "zz").write_text("saved during the first snapshot")
+send("go\r")
+wait_requests(1)
+(undo_bin / "mode").write_text("fast")
+read_until("First turn.")
+undo_last()
+check("a snapshot started before the turn isn't used for it",
+      (undo_file("edited"), undo_file("zz")) == ("old", "saved during the first snapshot"), undo_file("zz"))
+(undo_bin / "held").unlink()
+send("go\r")
+wait_requests(3)
+collect(.2)
+send("!cd ..; printf mine > shell\r")        # typed during the turn
+undo_until("the snapshot after the turn", (undo_bin / "held").exists)
+(undo_repo / "zz").write_text("saved after the turn")
+collect(.5)
+check("a !command waits for the snapshot after the turn", undo_file("shell") is None)
+(undo_bin / "mode").write_text("fast")
+undo_until("the command", lambda: undo_file("shell") == "mine")
+seen = undo_last()
+check("/undo keeps the command's file and one saved while the snapshot was taken",
+      (undo_file("edited"), undo_file("shell"), undo_file("zz")) == ("old", "mine", "saved after the turn")
+      and "changed after the turn ended" in seen and "shell" not in seen, seen)
+send("go\r")
+read_until("Third turn.")
+send("go\r")
+read_until("Fourth turn.")
+undo_until("the snapshot after the turn", (undo_bin / "held").exists)
+install_reload(b"#!/bin/sh\nexit 1\n")
+send("/reload\r")
+read_until("Not reloaded:")
+install_reload(good_build)
+(undo_bin / "mode").write_text("fast")
+seen = undo_last()
+check("a refused /reload doesn't lose the last turn",
+      "second" in seen and (undo_file("second"), undo_file("edited")) == (None, "third"), seen)
+if os.geteuid() != 0:
+    send("go\r")
+    read_until("Fifth turn.")
+    first_try, second_try = undo_last(), undo_last()
+    check("a turn that can't be undone is given up on after a second try",
+          "Only undid 0 files" in first_try and "earlier contents are in the backup" in first_try and "/undo again" not in first_try
+          and "/undo again looks at the turn before it" in second_try, second_try)
+    undo_last()
+    check("and the turn before it is in reach", undo_file("edited") == "old", undo_file("edited"))
+    (undo_repo / "ro").chmod(0o755)
+send("/quit\r")
+proc.wait(timeout=5)
+os.close(slave)
+(undo_bin / "git").unlink()
+for tool in ("bash", "cat", "env"):
+    (undo_bin / tool).symlink_to(shutil.which(tool))
+undo_env["PATH"] = str(undo_bin)
+mock.reset([execute("n1", "echo fine"), reply("No git needed.")])
+proc = undo_tty()
+send("go\r")
+read_until("No git needed.")
+send("/undo\r")
+read_until("git isn't installed")
+send("/quit\r")
+check("without git a session works and /undo says why it can't", proc.wait(timeout=5) == 0)
+os.close(slave)
+# Evidence belongs to the files it was gathered on, and /undo to this tree.
+undo_env.update(PATH=env["PATH"], PENGU_GOAL_REVIEW="evidence")
+mock.reset([
+    execute("g1", "cd ..; printf goal > edited; m.verify goal1 true; m.verify goal2 true"), reply("Need you.\nGOAL: BLOCKED"),
+    execute("w1", "cd ..; m.agent --worktree 'edit apart'"), execute("w2", "printf child > isolated"), reply("Child done."),
+    reply("Apart pass."),
+])
+proc = undo_tty()
+send("/goal alpha works; beta works\r")
+read_until("Goal blocked")
+send("/goal\r")
+seen = undo_plain(read_until("goal2 [passed]"))
+undo_last()
+send("/goal\r")
+seen += undo_plain(read_until("goal2 [stale]"))
+check("/undo makes passed goal evidence stale", "goal1 [passed]" in seen and "goal1 [stale]" in seen, seen)
+send("/goal clear\r")
+send("go\r")
+read_until("Apart pass.")
+send("/undo\r")
+seen = undo_plain(read_until("Nothing to undo") + collect(.3))
+undo_trees = [x.split()[0] for x in in_undo_repo("git worktree list").decode().splitlines()[1:]]
+check("a subagent's isolated edit is neither in this tree nor claimed by /undo",
+      len(undo_trees) == 1 and (Path(undo_trees[0]) / "isolated").read_text() == "child"
+      and undo_file("isolated") is None and "isolated" not in seen, (undo_trees, seen))
+in_undo_repo(f"git worktree remove --force {undo_trees[0]}")
+send("/quit\r")
+proc.wait(timeout=5)
+os.close(slave)
+
 # /usage reads the same local records after each response, so the current
 # session is already in the transcript report and neither form costs a turn.
 usage_tty_state = tmp / "usage-tty-state"
@@ -1731,11 +2647,11 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "XDG_STATE_HOME": str(usage_tty_state)})
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("/us")
 completion = read_until("Show context and tokens")
 send(b"\x03")
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("/usage\r")
 empty_usage = read_until("Local history, not remaining provider quota:")
 send("go\r")
@@ -1748,10 +2664,10 @@ chart_records = [
     {"version": 1, "timestamp_ms": chart_now - 36 * 3600000,
      "provider": "old", "model": "model", "tokens": {}},
 ]
-(usage_tty_state / "mcode/usage").mkdir(parents=True, exist_ok=True)
-(usage_tty_state / "mcode/usage/seeded.jsonl").write_text(
+(usage_tty_state / "pengu/usage").mkdir(parents=True, exist_ok=True)
+(usage_tty_state / "pengu/usage/seeded.jsonl").write_text(
     "".join(json.dumps(x) + "\n" for x in chart_records))
-send("./usage\r")
+send("/usage\r")
 report = read_until("Local history, not remaining provider quota:")
 usage_raw = report
 report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", report)
@@ -1802,7 +2718,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("start\r")
 read_until("Enter steers")
 send("\x1b[200~use blue\nwith care\x1b[201~\rand keep testx\x7fs\runsent draft")
@@ -1871,7 +2787,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("show the work\r")
 seen = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", read_until("Inline done."))
 check("reads and edits show inline, a subagent's edits included",
@@ -1919,7 +2835,7 @@ for kind in ("works", "silent"):
     proc = spawn_tty(slave, environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}", "FAKE_LSP": kind, "FAKE_LSP_PID": str(lsp_pid)})
     os.close(slave)
     buf = b""
-    read_until("Ask mcode…")
+    read_until("Ask pengu…")
     send("colour it\r")
     seen = read_until("Coloured.")
     check(f"a language server that {kind} leaves the card readable, coloured when it answers",
@@ -1949,7 +2865,7 @@ for flags in (["-p"], ["--json"]):
 
 # A terminal outlives its script and turn, and the user can join the same one.
 if shutil.which("tmux"):
-    term_dir = tempfile.mkdtemp(prefix="mcode-tmux-")
+    term_dir = tempfile.mkdtemp(prefix="pengu-tmux-")
     term_env = {**env, "TMUX_TMPDIR": term_dir}
     try:
         mock.reset([
@@ -1964,18 +2880,59 @@ if shutil.which("tmux"):
               and "job\tdetached" in results[1] and 'no terminal "nope"' in results[1]
               and "m.term start NAME" in mock.requests[0][0]["messages"][0]["content"]
               and "m.browser" not in mock.requests[0][0]["messages"][0]["content"], (r.stderr, results))
+        # A background job reports to the agent that started it.
+        mock.reset([
+            execute("j1", "export WORD=blue\nm.term job build 'sleep .5; pwd; echo $WORD-$((40+2)); false | true'\n"
+                          "m.term job build true || true\nm.term list\nm.term wait build '' 5 >/dev/null\nm.term list\nm.inbox wait 5"),
+            execute("j2", "m.term job build 'seq 100'\nm.inbox wait 5"),
+            execute("j3", "m.term job job true || true\nm.term job slow 'sleep 60'\nm.term stop slow"),
+            reply("Built."),
+        ])
+        r = run("-p", "build in the background", environ=term_env, timeout=30)
+        last = mock.requests[-1][0]["messages"]
+        results = [m["content"] for m in last if m["role"] == "tool"]
+        reports = [m["content"] for m in last if m["role"] == "user" and "background job build" in m["content"]]
+        check("a job reports its status and output to its agent",
+              r.returncode == 0 and len(reports) == 2 and "The job failed with exit 1 after " in reports[0]
+              and str(tmp) in reports[0] and "blue-42" in reports[0], (r.stderr, results, reports))
+        check("a running job is listed, waited for and not replaced",
+              "\tjob running" in results[0] and "still running" in results[0]
+              and "\tjob failed with exit 1 after " in results[0], results)
+        check("a finished job's name can be reused, and only its last lines come back",
+              "The job finished after " in reports[1] and reports[1].endswith("\n99\n100")
+              and "\n70\n" not in reports[1] and "blue-42" not in reports[1], reports)
+        check("a job can't take over a terminal, and stopping one is silent",
+              "isn't a finished job" in results[2] and "stopped slow" in results[2]
+              and not any("background job slow" in str(m["content"]) for m in last), results)
+
+        mock.reset([execute("j4", "m.term job nightly 'sleep 1; echo compiled'"), reply("Started it."), reply("Saw the build.")])
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        proc = spawn_tty(slave, environ=term_env)
+        os.close(slave)
+        buf = b""
+        read_until("Ask pengu…")
+        send("start the build\r")
+        read_until("Started it.")
+        read_until("NIGHTLY > finished after")
+        read_until("Saw the build.")
+        check("a finished job starts a turn in an idle session",
+              len(mock.requests) == 3 and mock.requests[2][0]["messages"][-1]["content"].endswith("compiled"), mock.requests[-1])
+        collect(.3)
+        send("/quit\r")
+        check("a session with a job exits cleanly", proc.wait(timeout=5) == 0)
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        proc = spawn_tty(slave, [MCODE, "terminal", "job"], term_env)
+        proc = spawn_tty(slave, [PENGU, "terminal", "job"], term_env)
         os.close(slave)
         buf = b""
         read_until("got-blue")
         send("echo from-$((40+2))\r")
         read_until("from-42")
         send(b"\x02d")
-        check("mcode terminal joins the same terminal and can leave it", proc.wait(timeout=5) == 0)
+        check("pengu terminal joins the same terminal and can leave it", proc.wait(timeout=5) == 0)
     finally:
-        subprocess.run(["tmux", "-L", "mcode", "kill-server"], env=term_env, capture_output=True)
+        subprocess.run(["tmux", "-L", "pengu", "kill-server"], env=term_env, capture_output=True)
         shutil.rmtree(term_dir, ignore_errors=True)
 
 # Live work: a silent request, then parallel children blocked in their own
@@ -2007,7 +2964,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("delegate quietly\r")
 seen = read_until("inspect auth")
 read_until("inspect tools")
@@ -2048,15 +3005,15 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("start\r")
 read_until("-> queues")
 send("-> second task")
-read_until("runs after this turn")
+read_until("Queue · ")
 send("\r")
 read_until("1 queued")
 send("-> third task")
-read_until("runs after this turn")
+read_until("Queue · ")
 send("\r")
 read_until("2 queued")
 queue_gate.set()
@@ -2071,7 +3028,7 @@ check("queued tasks run after the turn, one turn each, in order",
 send("slow\r")
 read_until("-> queues")
 send("-> dropped task")
-read_until("runs after this turn")
+read_until("Queue · ")
 send("\r")
 read_until("1 queued")
 send(b"\x03")
@@ -2088,8 +3045,8 @@ master2, slave2 = pty.openpty()
 before = termios.tcgetattr(slave2)
 proc = spawn_tty(slave2)
 def drain2(seconds):
-    # A real terminal reads its frames; an unread PTY would fill with
-    # the banner's animation and block the editor before it saw a key.
+    # A real terminal reads its frames; an unread PTY would fill up
+    # and block the editor before it saw a key.
     deadline = time.time() + seconds
     while time.time() < deadline:
         ready, _, _ = select.select([master2], [], [], .02)
@@ -2165,7 +3122,7 @@ check("responses history shape",
 
 # --- credential store -----------------------------------------------------------
 def bare(*args, stdin=None):
-    return subprocess.run([MCODE, *args], cwd=tmp, env=env, input=stdin,
+    return subprocess.run([PENGU, *args], cwd=tmp, env=env, input=stdin,
                           capture_output=True, text=True, timeout=10)
 
 r = bare("login", "groq", "--base-url", mock.url, "--model", "mock-1", "--api-key", "-", stdin="secret-key\n")
@@ -2240,7 +3197,7 @@ check("all key and local providers log in and route credentials",
       (failures, mock.gets))
 
 # The reported bug: NVIDIA is the saved default and has a key, but no model
-# was ever chosen. Bare mcode must still open and use the catalog default.
+# was ever chosen. Bare pengu must still open and use the catalog default.
 r = bare("login", "nvidia", "--base-url", mock.url, "--api-key", "-",
          stdin="fake-nvidia\n")
 check("NVIDIA login needs no model",
@@ -2250,7 +3207,7 @@ check("NVIDIA login needs no model",
 mock.reset([reply("NVIDIA worked.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-proc = spawn_tty(slave, [MCODE])
+proc = spawn_tty(slave, [PENGU])
 os.close(slave)
 buf = b""
 header = read_until("nvidia/qwen/qwen4-35b-a3b")
@@ -2261,7 +3218,7 @@ time.sleep(0.2)
 send(b"\x03")
 # A tap that lands idle but before raw mode exits 130 from the signal
 # handler; the editor's double tap returns 0. Either way it exits.
-check("bare mcode opens with NVIDIA and no saved model",
+check("bare pengu opens with NVIDIA and no saved model",
       proc.wait(timeout=5) in (0, 130)
       and b"nvidia/qwen/qwen4-35b-a3b" in header
       and mock.requests[0][0]["model"] == "qwen/qwen4-35b-a3b"
@@ -2304,7 +3261,7 @@ finally:
 
 # --- inference modes ------------------------------------------------------------
 def run_usage(environ, *args):
-    return subprocess.run([MCODE, "usage", *args], cwd=tmp, env=environ,
+    return subprocess.run([PENGU, "usage", *args], cwd=tmp, env=environ,
                           capture_output=True, text=True, timeout=10)
 
 r = bare("modes")
@@ -2331,8 +3288,8 @@ check("each provider gets its own form of a mode", sent == {
     ("huggingface", "fast"): (0, "a/b:fastest", None, None)}, sent)
 mock.reset([(400, "unknown field stream_options"), execute("c1", "m.agent 'child task'"),
             reply("child"), reply("Parent done.")])
-r = run("--mode", "flex", "-p", "go", environ={**env, "MCODE_MODE": "spot"})
-check("the flag beats MCODE_MODE, survives the usage retry, and reaches subagents",
+r = run("--mode", "flex", "-p", "go", environ={**env, "PENGU_MODE": "spot"})
+check("the flag beats PENGU_MODE, survives the usage retry, and reaches subagents",
       r.returncode == 0 and len(mock.requests) == 4
       and all(b.get("service_tier") == "flex" for b, _ in mock.requests), (r.stderr, mock.requests))
 mock.reset([])
@@ -2361,7 +3318,7 @@ check("usage separates modes and downgrades",
       sorted((m.get("mode", ""), m.get("served", ""), m["requests"]) for m in split)
       == [("", "", 1), ("flex", "", 1), ("flex", "default", 1)]
       and "[flex, served default]" in run_usage(mode_env).stdout, split)
-r = subprocess.run([MCODE, "--mcode-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
+r = subprocess.run([PENGU, "--pengu-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
                    input=json.dumps({"url": mock.url + "/models", "model": "mock-1-fast",
                                      "base_model": "mock-1", "user_agent": "t", "headers": []}))
 check("an unlisted variant uses its base model's context limit", r.stdout == "200000\n", (r.stdout, r.stderr))
@@ -2376,7 +3333,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("one\r")
 read_until("First answer.")
 send("/mode flex\r")
@@ -2462,8 +3419,8 @@ check("Responses effort goes out and encrypted reasoning returns",
 # A subagent keeps its parent's level, and --thinking sets its own.
 mock.reset([execute("c1", "m.agent 'child'\nm.agent --thinking low 'quick'"),
             reply("child"), reply("quick"), reply("Parent done.")])
-r = run("--thinking", "high", "-p", "go", environ={**env, "MCODE_THINKING": "off"})
-check("the flag beats MCODE_THINKING, reaches subagents, and m.agent can lower it",
+r = run("--thinking", "high", "-p", "go", environ={**env, "PENGU_THINKING": "off"})
+check("the flag beats PENGU_THINKING, reaches subagents, and m.agent can lower it",
       r.returncode == 0
       and [b.get("reasoning_effort") for b, _ in mock.requests] == ["high", "high", "low", "high"],
       (r.stderr, mock.requests))
@@ -2472,7 +3429,7 @@ check("the flag beats MCODE_THINKING, reaches subagents, and m.agent can lower i
 mock.models = [{"id": "mock-1", "context_window": 200000,
                 "reasoning": {"supported_efforts": ["low", "high", "max"], "mandatory": False}},
                {"id": "mock-2"}]
-r = subprocess.run([MCODE, "--mcode-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
+r = subprocess.run([PENGU, "--pengu-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
                    input=json.dumps({"url": mock.url + "/models", "provider": "openrouter", "model": "mock-1",
                                      "base_model": "mock-1", "user_agent": "t", "headers": []}))
 check("the window lookup also brings published thinking levels",
@@ -2486,7 +3443,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("one")
 send("\x1b[Z\x1b[Z")          # auto -> off -> minimal
 read_until("Thinking: minimal")
@@ -2507,9 +3464,9 @@ check("Shift-Tab cycles thinking without touching the draft, and /thinking sets 
 
 
 # A saved level, a role's own, and a model change that can't keep it.
-think_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "thinking-config")}
+think_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "thinking-config")}
 def thought(*args):
-    return subprocess.run([MCODE, *args], cwd=tmp, env=think_env,
+    return subprocess.run([PENGU, *args], cwd=tmp, env=think_env,
                           capture_output=True, text=True, timeout=10)
 for args in (("settings", "set", "base-url", mock.url), ("settings", "set", "model", "mock-1"),
              ("settings", "set", "thinking", "high"),
@@ -2526,12 +3483,12 @@ check("a saved level runs the session and a role keeps its own",
 # An isolated config and state directory, so saved defaults can't borrow
 # the credential store above or leave traces in its state.
 settings_state = tmp / "settings-state"
-settings_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "settings-config"),
+settings_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "settings-config"),
                 "XDG_STATE_HOME": str(settings_state)}
 settings_file = tmp / "settings-config" / "settings.json"
 
 def configured(*args, stdin=None, environ=None):
-    return subprocess.run([MCODE, *args], cwd=tmp,
+    return subprocess.run([PENGU, *args], cwd=tmp,
                           env=settings_env if environ is None else environ,
                           input=stdin, capture_output=True, text=True, timeout=10)
 
@@ -2568,13 +3525,13 @@ check("saved endpoint and model run without a catalog key or traces",
 before = settings_file.read_text()
 mock.reset([reply("Flag."), reply("Environment.")])
 configured("--model", "flag-model", "-p", "go")
-configured("-p", "go", environ={**settings_env, "MCODE_MODEL": "env-model"})
+configured("-p", "go", environ={**settings_env, "PENGU_MODEL": "env-model"})
 check("flag and environment models win once without rewriting settings",
       [body["model"] for body, _ in mock.requests] == ["flag-model", "env-model"]
       and settings_file.read_text() == before, mock.requests)
 r = configured("settings", environ={
-    **settings_env, "MCODE_API_KEY": "env-secret",
-    "MCODE_BASE_URL": "https://user:url-secret@example.com/v1?key=query-secret"})
+    **settings_env, "PENGU_API_KEY": "env-secret",
+    "PENGU_BASE_URL": "https://user:url-secret@example.com/v1?key=query-secret"})
 check("settings list never prints environment credentials",
       r.returncode == 0 and "<private or invalid URL>" in r.stdout
       and "secret" not in r.stdout + r.stderr, (r.stdout, r.stderr))
@@ -2637,7 +3594,7 @@ try:
     configured("settings", "set", "model", "groq-model")
     mock.reset([reply("One-off."), reply("Environment selection.")])
     configured("--provider", "nvidia", "-p", "go")
-    configured("-p", "go", environ={**settings_env, "MCODE_PROVIDER": "nvidia"})
+    configured("-p", "go", environ={**settings_env, "PENGU_PROVIDER": "nvidia"})
     check("one-off selections don't inherit the saved model",
           [body["model"] for body, _ in mock.requests]
           == ["qwen/qwen4-35b-a3b", "qwen/qwen4-35b-a3b"], mock.requests)
@@ -2710,14 +3667,14 @@ mock.reset([gated_settings, reply("After overlay.")
             + [{"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 80}}]])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-proc = spawn_tty(slave, [MCODE], environ=settings_env)
+proc = spawn_tty(slave, [PENGU], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("/set")
 seen = read_until("Logins, theme and token stats")
 send(b"\x03")
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 # Both panels open from the composer's own input poll while the request
 # is gated. Typing in settings searches settings — roles aren't there
 # to find — and the model catalog comes from the endpoints in a child,
@@ -2740,7 +3697,7 @@ catalog = read_until("Type to filter") + collect(.3)
 catalog_in_flight = (not settings_gate.is_set() and len(mock.gets) == 2
                      and all(path == "/v1/models" for path, _ in mock.gets))
 send("\t")                                # roles, with the catalog kept
-screens += read_until("what mcode starts on") + collect(.2)
+screens += read_until("what pengu starts on") + collect(.2)
 send("\t")                                # and back to the picker
 read_until("Type to filter")
 collect(.2)
@@ -2765,7 +3722,7 @@ login_output = read_until("Type to filter")
 send("\x1b[B\r")
 read_until("Saved groq/mock-2")
 send(b"\x1b")
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("which model?\r")
 read_until("After overlay.")
 read_until("↑1.2k ↓80")
@@ -2775,11 +3732,15 @@ send("token")                             # typing searches settings, not models
 read_until("Search: token")
 collect(.2)
 send("\r")
+read_until("Enter toggle")
+send("\r")
 read_until("Token stats off")
+send(b"\x1b")                              # back to the settings search
+read_until("Search: token")
 send(b"\x1b")                              # clears "token"
 read_until("Provider login")
 send(b"\x1b")
-settled = (read_until("Ask mcode…") + collect(.3)).decode(errors="replace")
+settled = (read_until("Ask pengu…") + collect(.3)).decode(errors="replace")
 stats_hidden = "↑1.2k" not in settled and "━" not in settled
 interactive_asked = all("stream_options" in body for body, _ in mock.requests)
 send("/exit\r")
@@ -2791,7 +3752,7 @@ settings_checks = {
     "panel": all(x in panel for x in (b"Provider login", b"Search: type a setting", b"/model picks models and roles")),
     "no_roles_row": b"Model roles" not in panel,
     "searched": b"Search: roles" in searched,
-    "screens": b"what mcode starts on" in screens and b"custom/mock-1" in screens,
+    "screens": b"what pengu starts on" in screens and b"custom/mock-1" in screens,
     "grouped": all(x in catalog for x in (b"Custom endpoint", b"Groq", b"All", b"Tab roles", b"mock-1", b"mock-2")),
     "no_repeated_provider": b"groq/mock-1" not in catalog,
     "no_auto": b"picks one to suit" not in catalog and b"Thinking" in catalog,
@@ -2814,10 +3775,10 @@ before_roles = settings_file.read_text()
 mock.reset([reply("Knows roles.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-proc = spawn_tty(slave, [MCODE], environ=settings_env)
+proc = spawn_tty(slave, [PENGU], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")          # stats are off, so there's no meter to wait for
+read_until("Ask pengu…")          # stats are off, so there's no meter to wait for
 send("/settings roles\r")
 read_until("Add a role")
 send("a")
@@ -2833,7 +3794,7 @@ read_until("Saved groq/mock-1")
 send(b"\x1b")
 read_until("Add a role")
 send(b"\x1b")                              # /settings roles opened /model, so this closes
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("hello\r")
 read_until("Knows roles.")
 send("/exit\r")
@@ -2862,10 +3823,10 @@ bad_theme = configured("settings", "set", "theme", "chartreuse")
 mock.reset([reply("Themed.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
-proc = spawn_tty(slave, [MCODE], environ={**settings_env, "COLORTERM": "truecolor"})
+proc = spawn_tty(slave, [PENGU], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("!echo shell before the theme\r")
 read_until("shell before the theme")
 collect(.4)        # let the command settle before opening the panel
@@ -2876,7 +3837,7 @@ preview = read_until("Dark and vivid") + collect(.25)
 send(b"\x1b")                              # back without keeping it
 restored = read_until("colours for the chat") + collect(.25)
 send(b"\x1b")
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("/settings theme\r")
 read_until("fix the failing test")
 send("\x1b[B\x1b[B")
@@ -2886,15 +3847,15 @@ send("\r")
 read_until("Theme Dracula")
 collect(.25)
 send(b"\x1b")
-repainted = read_until("Ask mcode…") + collect(.25)
+repainted = read_until("Ask pengu…") + collect(.25)
 send("/exit\r")
 theme_exit = proc.wait(timeout=5)
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
-proc = spawn_tty(slave, [MCODE], environ={**settings_env, "COLORTERM": "truecolor"})
+proc = spawn_tty(slave, [PENGU], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-restarted = read_until("Ask mcode…")
+restarted = read_until("Ask pengu…")
 send("/exit\r")
 headless_themed = configured("-p", "go")
 # The submitted prompt is the real session, not the sample beside the
@@ -2913,7 +3874,7 @@ check("the panel previews a theme on the session itself, and the next start keep
       and b"48;2;" not in repainted and b"48;5;" not in repainted
       and theme_exit == 0 and proc.wait(timeout=5) == 0
       and json.loads(settings_file.read_text())["theme"] == "dracula"
-      and b"38;2;189;147;249" in restarted and "l a t e n c y".encode() in restarted
+      and b"38;2;189;147;249" in restarted and b"latency first" in restarted
       and headless_themed.returncode == 0 and "\x1b" not in headless_themed.stdout,
       (bad_theme.stdout, bad_theme.stderr, preview[-400:], restored[-400:], repainted[-400:],
        restarted[:400], headless_themed.stdout, settings_file.read_text()))
@@ -2992,26 +3953,25 @@ def pump(needle=None, settle=.2):
         if time.time() > deadline:
             if needle: raise AssertionError(f"no {needle!r} on screen: {screen.lines()}")
             return screen.lines()
-lines = pump("Ask mcode…")
-check("the banner centres above the idle composer",
-      "█" in lines[3] and lines[9].strip() == "l a t e n c y   f i r s t"
-      and lines[12].startswith("╭") and "Ask mcode…" in lines[13]
+lines = pump("Ask pengu…")
+check("the banner is one line above the idle composer",
+      any(x.rstrip() == "◆ Pengu  latency first" for x in lines[:12])
+      and lines[12].startswith("╭") and "Ask pengu…" in lines[13]
       and lines[14].startswith("╰") and "━" not in lines[14]
       and "Ctrl-C" not in lines[15] and "/help" not in lines[15], lines)
 send("go wide\r")
 lines = pump("Waiting for model")
-check("the spinner lives in the footer while the model waits",
-      "Waiting for model" in lines[15] and "Enter steers" in lines[15]
-      and lines[12].startswith("╭") and any(x.startswith("▎ go wide") for x in lines[:12]), lines)
+check("the composer's border says the model is waiting",
+      lines[12].startswith("╭─ Waiting for model") and "Enter steers" in lines[15] and any(x.startswith("▎ go wide") for x in lines[:12]), lines)
 bottom_gate.set()
 lines = pump("Running until")
-check("tools keep their row and the footer names the command",
-      "Running until" in lines[15] and lines[12].startswith("╭")
+check("tools keep their row and the border names the command",
+      lines[12].startswith("╭─ Running until")
       and any("Running" in x and "until" in x for x in lines[1:12]), lines)
 send("/")
 lines = pump("Start a fresh")
 check("a menu grows upward, never past the bottom",
-      "Running until" in lines[15] and any(x.startswith("╭") for x in lines[:12]), lines)
+      "Enter steers" in lines[15] and any(x.startswith("╭─ Running until") for x in lines[:12]), lines)
 send(b"\x1b")
 pump(settle=.3)
 send(b"\x7f")
@@ -3028,7 +3988,7 @@ check("a tall turn scrolls transcript, not padding, into scrollback",
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 80, 0, 0))
 screen.resize(10)
 proc.send_signal(signal.SIGWINCH)
-lines = pump("Ask mcode…")
+lines = pump("Ask pengu…")
 check("a height-only resize re-anchors the composer",
       lines[6].startswith("╭") and "━" in lines[8], lines)
 check("a resize keeps the end of the transcript above the composer",
@@ -3045,6 +4005,107 @@ tiny_gate.set()
 pump("Tiny answer.")
 send("/exit\r")
 check("the anchored session exits cleanly", proc.wait(timeout=5) == 0)
+
+# Hovering a folded write lights its fold row, and a click opens it in place.
+body = "\n".join(f"fold {n}" for n in range(1, 31))
+mock.reset([execute("w1", f"m.write folded.txt <<'EOF'\n{body}\nEOF\n"), reply("After the fold."),
+            execute("w2", "seq 9 > s; m.write small.txt < s; m.write last.txt <<<last; until [ -e go-fold ]; do sleep .02; done"),
+            reply("Small done.")])
+(tmp / "go-fold").unlink(missing_ok=True)
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+screen = Screen(24, 80)
+raw = modes = b""
+real_feed = screen.feed
+def noting(data):
+    global raw, modes
+    if isinstance(data, bytes): raw += data; modes += data
+    real_feed(data if isinstance(data, bytes) else data.encode())
+screen.feed = noting
+def mouse(button, row, up=False):
+    # A terminal reports nothing while the mode is off.
+    if modes.rfind(b"\x1b[?1003h") > modes.rfind(b"\x1b[?1003l"): send(f"\x1b[<{button};12;{row + 1}{'m' if up else 'M'}")
+def row_of(needle):
+    return next(i for i, x in enumerate(screen.lines()) if needle in x)
+def click(needle):
+    row = row_of(needle)
+    mouse(0, row)
+    mouse(0, row, up=True)
+pump("Ask pengu…")
+send(b"\x07settings")
+pump("Commands: settings")
+send("\r")
+lines = pump("/settings")
+check("the palette inserts a command without executing it",
+      not any("Provider login" in line or "Commands:" in line for line in lines), lines)
+send("\r")
+pump("Provider login")
+click("Token stats")
+lines = pump()
+check("a settings click selects without opening", "›" in lines[row_of("Token stats")] and any("Provider login" in line for line in lines), lines)
+mouse(64, row_of("Token stats"))
+lines = pump()
+check("the settings wheel moves selection", "›" not in lines[row_of("Token stats")], lines)
+send(b"\x1b")
+pump("Ask pengu…")
+send("write it\r")
+folded = pump("After the fold.", settle=.5)
+check("a long write folds", any("… 24 more lines" in x for x in folded), folded)
+mouse(35, row_of("24 more lines"))
+lines = pump("click to expand")
+changed = [i for i in range(24) if lines[i] != folded[i]]
+check("hovering a fold redraws that row alone", changed == [row_of("click to expand")], (changed, lines))
+mouse(35, 0)
+check("leaving a fold puts it back", pump() == folded, screen.lines())
+click("24 more lines")
+lines = pump("show less")
+history = screen.scrollback + lines
+check("a click opens the fold, whole and in order, through scrollback",
+      [x.split("+ ")[1] for x in history if "+ fold " in x] == body.split("\n")
+      and sum("Write folded.txt" in x for x in history) == 1
+      and sum("After the fold." in x for x in history) == 1
+      and lines[20].startswith("╭") and lines[22].startswith("╰"), history)
+mouse(64, 10)
+pump()
+click("show less")
+check("scrolling leaves clicks to the terminal for a moment", any("show less" in x for x in pump()))
+pump(settle=1.2)
+click("show less")
+lines = pump("24 more lines")
+check("a second click folds it again above the same composer",
+      not any("fold 15" in x for x in lines) and any("After the fold." in x for x in lines)
+      and lines[20].startswith("╭") and lines[22].startswith("╰"), lines)
+# While a tool runs, with rows after the card and live ones under it.
+send("again\r")
+pump("Write last.txt", settle=.5)
+rows = lambda: [x for x in screen.lines()[:19] if "Running" not in x]
+before = rows()
+click("… 3 more lines")
+lines = pump("show less", settle=.4)
+check("a card opens under a running tool and keeps the rows after it",
+      [x.split("+ ")[1] for x in lines[row_of("Write small.txt") + 1:row_of("show less")]] == list("123456789")
+      and row_of("Write last.txt") > row_of("show less") and lines[20].startswith("╭"), lines)
+click("show less")
+mouse(35, 0)
+pump("… 3 more lines", settle=.4)
+check("closing it brings back the same rows", [x for x in rows() if x] == [x for x in before if x][-len([x for x in rows() if x]):], (before, rows()))
+(tmp / "go-fold").write_text("")
+pump("Small done.", settle=.4)
+raw = b""
+mouse(64, 3)
+pump()
+check("the wheel hands the mouse back to the terminal", b"\x1b[?1003l" in raw and b"\x1b[?1003h" not in raw, raw)
+send("x")
+pump()
+check("a key takes the mouse again", b"\x1b[?1003h" in raw, raw)
+raw = b""
+proc.send_signal(signal.SIGTERM)
+proc.wait(timeout=5)
+try: pump()
+except OSError: pass                    # the pty closed with it
+check("a killed session leaves mouse reporting off", b"\x1b[?1003l" in raw, raw)
 
 # A truncated Anthropic tool_use gets one recovery request, not a blind loop.
 def anthropic_truncated_tool(ident="toolu_trunc"):
@@ -3063,7 +4124,7 @@ def anthropic_truncated_tool(ident="toolu_trunc"):
 
 mock.reset([anthropic_truncated_tool("toolu_trunc_1"), anthropic_truncated_tool("toolu_trunc_2")])
 r_trunc = subprocess.run(
-    [MCODE, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock", "--json", "-p", "go"],
+    [PENGU, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock", "--json", "-p", "go"],
     cwd=tmp, env=env, capture_output=True, text=True, timeout=15,
 )
 trunc_events = [json.loads(line) for line in r_trunc.stdout.splitlines() if line.strip()]
@@ -3098,10 +4159,10 @@ def anthropic_text(message):
 mock.reset([anthropic_truncated_tool("toolu_trunc_first"), gated_anthropic_truncated_tool, anthropic_text("Second answer.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
-proc = spawn_tty(slave, [MCODE, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
+proc = spawn_tty(slave, [PENGU, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask mcode…")
+pump("Ask pengu…")
 send("first turn\r")
 wait_requests(2)
 send("stale guidance\r")
@@ -3159,7 +4220,7 @@ for model, extra, cap in (("claude-opus-5-6", [], 128000),
                           ("claude-opus-5-6", ["--max-tokens", "77"], 77)):
     mock.reset([anthropic_text("Capped.")])
     capped = subprocess.run(
-        [MCODE, "--base-url", mock.url, "--protocol", "anthropic", "--model", model, *extra, "-p", "go"],
+        [PENGU, "--base-url", mock.url, "--protocol", "anthropic", "--model", model, *extra, "-p", "go"],
         cwd=tmp, env=env, capture_output=True, text=True, timeout=15)
     check(f"{model} {' '.join(extra)} sends max_tokens {cap}",
           capped.returncode == 0 and mock.requests[0][0]["max_tokens"] == cap,
@@ -3174,14 +4235,14 @@ cap_names = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 def caps(body):
     return {k: body[k] for k in cap_names if k in body}
 def capped_run(ident, *args):
-    return subprocess.run([MCODE, "--provider", ident, "--base-url", mock.url, "--model", "m", *args, "-p", "go"],
+    return subprocess.run([PENGU, "--provider", ident, "--base-url", mock.url, "--model", "m", *args, "-p", "go"],
                           cwd=tmp, env=cap_env, capture_output=True, text=True, timeout=15)
-cap_env = {**env, "MCODE_CONFIG_DIR": str(tmp / "cap-config")}
+cap_env = {**env, "PENGU_CONFIG_DIR": str(tmp / "cap-config")}
 wrong = []
 for ident in expected_providers[4:]:
     if ident == "anthropic":
         continue
-    login = subprocess.run([MCODE, "login", ident, "--base-url", mock.url, "--model", "m", "--api-key", "-"],
+    login = subprocess.run([PENGU, "login", ident, "--base-url", mock.url, "--model", "m", "--api-key", "-"],
                            cwd=tmp, env=cap_env, input="k\n", capture_output=True, text=True, timeout=15)
     name = "max_tokens" if ident in plain_name else "max_completion_tokens"
     for args, wanted in (((), {name: 32768} if ident in short else {}), (("--max-tokens", "77"), {name: 77})):
@@ -3242,16 +4303,16 @@ images = [a[i + 1] for i, x in enumerate(a) if x == "--image"]
 for p in images:  # the real muse refuses the whole turn over one of these
     try: open(p, "rb").read()
     except OSError as e: print(f"failed to read --image {p}: {e.strerror} (os error {e.errno})", file=sys.stderr); sys.exit(1)
-with open(log, "a") as f: f.write(json.dumps([o["--session-id"], o["--model"], prompt, "META_API_KEY" in os.environ, os.environ.get("MCODE_AGENT_ID", ""), os.environ.get("MCODE_EXE", ""), images, o.get("--reasoning-effort")]) + "\\n")
+with open(log, "a") as f: f.write(json.dumps([o["--session-id"], o["--model"], prompt, "META_API_KEY" in os.environ, os.environ.get("PENGU_AGENT_ID", ""), os.environ.get("PENGU_EXE", ""), images, o.get("--reasoning-effort")]) + "\\n")
 if "inbox-" in prompt:
     # Muse Code's own shell, which is the only way it can reach the inbox.
     import subprocess
-    exe = os.environ["MCODE_EXE"]
+    exe = os.environ["PENGU_EXE"]
     subprocess.run([exe, "inbox", "name", "muse-lexer-split", "Splitting from Muse"], check=True)
     if "inbox-send-test" in prompt:
         subprocess.run([exe, "inbox", "send", "fix-auth-refresh", "Token.tag from Muse"], check=True)
     if "inbox-self-test" in prompt:
-        shell = {k: v for k, v in os.environ.items() if k != "MCODE_AGENT_ID"}
+        shell = {k: v for k, v in os.environ.items() if k != "PENGU_AGENT_ID"}
         subprocess.run([exe, "inbox", "send", "muse-lexer-split", "shell mail while busy"], env=shell, check=True)
 def say(t, **p): print(json.dumps({"payload_type": t, "payload": p}), flush=True)
 if "fail" in prompt.split(): say("run.terminal.failed", reason="out of quota"); sys.exit(1)
@@ -3269,9 +4330,9 @@ say("run.terminal.completed", text=answer)
 (muse_bin / "muse").chmod(0o755)
 muse_log = tmp / "muse.log"
 muse_env = {**env, "PATH": f"{muse_bin}:{env['PATH']}", "MUSE_LOG": str(muse_log),
-            "META_API_KEY": "must-not-bill", "MCODE_CONFIG_DIR": str(tmp / "muse-config")}
+            "META_API_KEY": "must-not-bill", "PENGU_CONFIG_DIR": str(tmp / "muse-config")}
 def muse_run(*args, stdin=None, environ=None):
-    return subprocess.run([MCODE, *args], cwd=tmp, env=environ or muse_env, input=stdin,
+    return subprocess.run([PENGU, *args], cwd=tmp, env=environ or muse_env, input=stdin,
                           capture_output=True, text=True, timeout=20)
 def muse_calls():
     return [json.loads(line) for line in muse_log.read_text().splitlines()] if muse_log.exists() else []
@@ -3290,14 +4351,14 @@ check("muse gets the prompt without the billed key",
       and muse_calls()[0][2].endswith("read it") and not muse_calls()[0][3], muse_calls())
 # Muse's own prompt tells it to draw with text characters, since it can't
 # know this transcript renders Mermaid. Without this it hand-draws boxes.
-check("muse knows the transcript draws mermaid, without mcode's tools",
+check("muse knows the transcript draws mermaid, without pengu's tools",
       "```mmd works too" in muse_calls()[0][2] and "Don't hand-draw" in muse_calls()[0][2]
       and "execute's optional mmd" not in muse_calls()[0][2], muse_calls()[0][2])
-# A marker is plain text, so a pasted transcript can quote mcode's own
+# A marker is plain text, so a pasted transcript can quote pengu's own
 # example and name a file that never existed here. The readable picture
 # still goes, the missing and corrupt ones just warn, and the turn runs
 # instead of dying on --image and failing again on every `.` resend.
-image_dir = Path(env["XDG_STATE_HOME"]) / "mcode" / "images"
+image_dir = Path(env["XDG_STATE_HOME"]) / "pengu" / "images"
 image_dir.mkdir(parents=True, exist_ok=True)
 real_image = image_dir / "1111111111111111.png"
 real_image.write_bytes(png)
@@ -3328,10 +4389,10 @@ folder_trust("add", muse_env)
 muse_log.unlink()
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 90, 0, 0))
-proc = spawn_tty(slave, [MCODE], muse_env)
+proc = spawn_tty(slave, [PENGU], muse_env)
 os.close(slave)
 screen = Screen(20, 90)
-pump("Ask mcode…")
+pump("Ask pengu…")
 send("first question\r")
 lines = pump("Muse answer.")
 check("the TUI shows what muse ran", any("Read the data file" in x for x in screen.scrollback + lines)
@@ -3396,7 +4457,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask mcode…")
+pump("Ask pengu…")
 send("start tasks\r")
 lines = pump("Add refresh")
 # The progress line is the frame's bottom edge, so the composer sits
@@ -3426,7 +4487,7 @@ proc.send_signal(signal.SIGWINCH)
 lines = pump("Tasks 1/3")
 check("short screen compacts the task panel cleanly",
       any("Tasks 1/3 · Add refresh" in x for x in lines)
-      and any("Ask mcode…" in x for x in lines)
+      and any("Ask pengu…" in x for x in lines)
       and any(" 1/3 · 33% ─╯" in x for x in lines),
       lines)
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
@@ -3488,7 +4549,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask mcode…")
+pump("Ask pengu…")
 send("run parent\r")
 deadline = time.time() + 10
 while not (tmp / "todo-int").exists() and time.time() < deadline:
@@ -3574,7 +4635,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(20, 80)
-pump("Ask mcode…")
+pump("Ask pengu…")
 send("ask me\r")
 lines = pump("Which release should I prepare?")
 check("m.ask draws choices in the composer and search can find it",
@@ -3588,7 +4649,7 @@ lines = pump("Release done.")
 check("a choice resumes the same script and answering time doesn't time it out",
       "selected=preview" in ask_tools()[-1]
       and any("› preview" in x for x in screen.scrollback + lines)
-      and any("Ask mcode…" in x for x in lines),
+      and any("Ask pengu…" in x for x in lines),
       (ask_tools(), lines, screen.scrollback))
 
 send("color\r")
@@ -3687,15 +4748,15 @@ exited = proc.wait(timeout=5)
 check("the queued /exit runs after the answered turn",
       "last=keep" in ask_tools()[-1] and exited == 0, ask_tools())
 
-# A dead sign-in must not keep mcode from opening: /login is the fix, and
+# A dead sign-in must not keep pengu from opening: /login is the fix, and
 # the same session has to pick the new credential up.
 dead_dir = tmp / "dead-config"
 dead_dir.mkdir()
 (dead_dir / "auth.json").write_text(json.dumps({"default": "claude", "providers": {
     "claude": {"type": "oauth", "access": "dead", "expires": 1},
     "groq": {"type": "api_key", "key": "dead-key", "base_url": mock.url, "model": "mock-1"}}}))
-dead_env = {**settings_env, "MCODE_CONFIG_DIR": str(dead_dir)}
-for name in ("MCODE_PROVIDER", "MCODE_MODEL", "MCODE_BASE_URL", "MCODE_API_KEY"):
+dead_env = {**settings_env, "PENGU_CONFIG_DIR": str(dead_dir)}
+for name in ("PENGU_PROVIDER", "PENGU_MODEL", "PENGU_BASE_URL", "PENGU_API_KEY"):
     dead_env.pop(name, None)
 r = configured("-p", "hi", stdin="", environ=dead_env)
 check("a dead sign-in still fails a one-shot run",
@@ -3704,7 +4765,7 @@ folder_trust("add", dead_env)
 mock.reset([reply("Back online.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-proc = spawn_tty(slave, [MCODE, "first prompt"], environ=dead_env)
+proc = spawn_tty(slave, [PENGU, "first prompt"], environ=dead_env)
 os.close(slave)
 buf = b""
 opened = read_until("Type /login to sign in")
@@ -3721,8 +4782,12 @@ send("\r")
 read_until("Paste or type the API key")
 send("live-key\r")
 read_until("mock-2")
+(tmp / "AGENTS.md").mkdir()   # connecting reads it again, and can't
 send("\x1b[B\r")   # the model chosen here is the one this session uses
+read_until("(it's a directory)")
 read_until("groq/mock-2")
+(tmp / "AGENTS.md").rmdir()
+check("a sign-in with a bad AGENTS.md connects and says so without another key", proc.poll() is None)
 send("/model\r")
 read_until("groq/mock-2")
 send(b"\x1b")
@@ -3730,7 +4795,7 @@ collect(.2)
 send("hello again\r")
 read_until("Back online.")
 send("/exit\r")
-check("mcode opens with a dead sign-in and /login reconnects the session",
+check("pengu opens with a dead sign-in and /login reconnects the session",
       proc.wait(timeout=5) == 0 and b"sign-in expired" in opened
       and blocked_requests == 0 and len(mock.requests) == 1
       and mock.requests[0][1].get("Authorization") == "Bearer live-key"
@@ -3744,7 +4809,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("go\r")
 read_until("Rate limited, retrying in")
 send("draft kept")
@@ -3771,7 +4836,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(30, 100)
-pump("Ask mcode…")
+pump("Ask pengu…")
 send("/goal tidy up\r")
 lines = pump("Goal done in 2 turns.")
 nudged = [json.dumps(b["messages"][-1]) for b, _ in mock.requests]
@@ -3814,7 +4879,7 @@ def goal_prompt(i):
     return mock.requests[i][0]["messages"][-1]["content"]
 
 
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("/goal\r")
 read_until("No goal.")
 check("/goal alone costs no request", not mock.requests, mock.requests)
@@ -3877,7 +4942,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("/autoresearch\r")
 read_until("No autoresearch.")
 check("/autoresearch alone costs no request", not mock.requests, mock.requests)
@@ -3912,7 +4977,7 @@ proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
 read_until("plugin broken skipped")
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("/help\r")
 read_until("From plugins")
 read_until("Say it louder")
@@ -3927,7 +4992,7 @@ check("a session with plugins exits cleanly", proc.wait(timeout=5) == 0)
 
 # --- Messages between agents --------------------------------------------------
 def inbox_cli(*args, stdin=""):
-    return subprocess.run([MCODE, "inbox", *args], cwd=tmp, env=env, input=stdin,
+    return subprocess.run([PENGU, "inbox", *args], cwd=tmp, env=env, input=stdin,
                           capture_output=True, text=True, timeout=10)
 
 
@@ -3938,7 +5003,7 @@ def headless(prompt):
 # A busy agent gets a message with its next request, and wait stops for one.
 mock.reset([
     execute("i1", "m.inbox name 'Parser rewrite' 'Splitting the lexer'\nm.inbox list\n"
-                  "(sleep .3; env -u MCODE_AGENT_ID \"$__mcode_exe\" inbox send parser-rewrite 'from a shell') >/dev/null &\n"
+                  "(sleep .3; env -u PENGU_AGENT_ID \"$__pengu_exe\" inbox send parser-rewrite 'from a shell') >/dev/null &\n"
                   "m.inbox wait 5"),
     reply("Got it."),
 ])
@@ -3958,7 +5023,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("please fix the auth refresh\r")
 read_until("Ready.")
 collect(.3)
@@ -3974,7 +5039,7 @@ r = headless("tell the other agent")
 shown = read_until("[mailbox]") + read_until("LEXER_SPLIT > Token.kind is now Token.tag …")
 shown += read_until("Mail handled.")
 wait_requests(3)
-got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another mcode agent" in b["messages"][-1]["content"]]
+got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another pengu agent" in b["messages"][-1]["content"]]
 check("a message starts a turn in an idle session",
       r.returncode == 0 and len(got) == 1 and "lexer-split (id " in got[0]
       and got[0].endswith("Token.kind is now Token.tag\n\nThe parser moved with it.")
@@ -4017,7 +5082,7 @@ r = muse_run("-p", "inbox-self-test")
 calls = muse_calls()[before:]
 check("a headless muse-code agent names itself and reads its mail",
       r.returncode == 0 and len(calls) == 2
-      and '"$MCODE_EXE" inbox name' in calls[0][2] and "never poll" in calls[0][2]
+      and '"$PENGU_EXE" inbox name' in calls[0][2] and "never poll" in calls[0][2]
       and calls[0][4].isdigit() and calls[0][5].endswith("/exe")
       and calls[1][2].endswith("shell mail while busy") and calls[0][0] == calls[1][0],
       (r.returncode, r.stderr, calls))
@@ -4029,7 +5094,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask mcode…")
+read_until("Ask pengu…")
 send("please fix the auth refresh\r")
 read_until("Ready again.")
 collect(.3)
@@ -4040,7 +5105,7 @@ read_until("MUSE_LEXER_SPLIT > Token.tag from Muse")
 read_until("Muse mail handled.")
 got = mock.requests[-1][0]["messages"][-1]["content"]
 check("a muse-code agent's message carries its name and a way back",
-      r.returncode == 0 and "another mcode agent, muse-lexer-split (id " in got
+      r.returncode == 0 and "another pengu agent, muse-lexer-split (id " in got
       and "use m.inbox send " in got and got.endswith("Token.tag from Muse"), (r.stderr, got))
 collect(.3)
 send("/quit\r")
@@ -4055,14 +5120,14 @@ for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
     graphics_env = {**env, "TERM": term, "ANTHROPIC_API_KEY": "fake",
-                    "MCODE_CONFIG_DIR": str(tmp / "footer-config")}
+                    "PENGU_CONFIG_DIR": str(tmp / "footer-config")}
     folder_trust("add", graphics_env)
     graphics_env.pop("TMUX", None)
-    proc = spawn_tty(slave, [MCODE, "--provider", "anthropic", "--model", "claude-opus-5-6"],
+    proc = spawn_tty(slave, [PENGU, "--provider", "anthropic", "--model", "claude-opus-5-6"],
                      environ=graphics_env)
     os.close(slave)
     buf = b""
-    startup = read_until("Ask mcode…") + collect(.2)
+    startup = read_until("Ask pengu…") + collect(.2)
     if drawn:
         check("ghostty footer draws the logo beside a readable name",
               b"\x1b_Ga=T,U=1,q=2,f=32,s=64,v=64,c=2,r=1,i=" in startup

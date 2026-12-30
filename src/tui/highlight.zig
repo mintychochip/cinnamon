@@ -14,12 +14,25 @@ pub const keyword_style: Style = .{ .fg = .magenta };
 pub const string_style: Style = .{ .fg = .yellow };
 pub const comment_style: Style = .{ .dim = true };
 pub const type_style: Style = .{ .fg = .cyan };
+/// What an activity row did: looked, changed something, or ran it.
+pub const look_style: Style = .{ .fg = .cyan, .bold = true };
+pub const change_style: Style = .{ .fg = .{ .indexed = 215 }, .bold = true };
+pub const run_style: Style = .{ .fg = .green, .bold = true };
+/// How bad a line of program output says it is.
+pub const error_style: Style = .{ .fg = .red, .bold = true };
+pub const warning_style: Style = .{ .fg = .yellow, .bold = true };
+pub const note_style: Style = .{ .fg = .cyan };
+pub const pass_style: Style = .{ .fg = .green };
 
 pub const Lang = union(enum) {
     plain,
     /// Ordinary writing: only unmistakable file names.
     prose,
     shell,
+    /// An activity row: shell, plus the verbs a summary puts in its place.
+    action,
+    /// Compiler errors, stack traces and test output.
+    trace,
     /// A terminal session: only lines after a `$ ` prompt are commands.
     console,
     diff,
@@ -42,6 +55,7 @@ pub const Lang = union(enum) {
             .{ .shell, &.{ "sh", "bash", "zsh", "shell", "fish", "ksh", "nu", "nushell" } },
             .{ .console, &.{ "console", "shellsession", "shell-session", "sh-session", "terminal" } },
             .{ .diff, &.{ "diff", "patch" } },
+            .{ .trace, &.{ "log", "trace", "traceback", "stacktrace", "pytb" } },
             .{ .markup, &.{ "html", "htm", "xhtml", "xml", "svg", "vue", "svelte", "astro", "xaml", "plist", "rss", "xsl" } },
         };
         for (groups) |g| for (g[1]) |n| if (std.ascii.eqlIgnoreCase(name, n)) return g[0];
@@ -74,7 +88,8 @@ pub const Tokens = struct {
         const style = switch (t.lang) {
             .plain => t.all(.{}),
             .prose => t.prose(),
-            .shell => t.shell(),
+            .shell, .action => t.shell(),
+            .trace => t.trace(),
             .console => blk: {
                 if (!std.mem.startsWith(u8, t.text, "$ ")) break :blk t.all(.{});
                 break :blk t.shell();
@@ -170,6 +185,8 @@ pub const Tokens = struct {
             else => {},
         }
         t.i = std.mem.findAnyPos(u8, s, start + 1, " \t\r\n'\"|;&()<>$`") orelse s.len;
+        // A summary lists files with commas between them.
+        if (t.lang == .action and t.i > start + 1 and s[t.i - 1] == ',') t.i -= 1;
         const word = s[start..t.i];
         // Activity rows join a script's statements with a middle dot.
         if (std.mem.eql(u8, word, "·")) {
@@ -187,10 +204,71 @@ pub const Tokens = struct {
             };
             t.command = false;
             if (oneOf(word, &.{ "for", "case", "fi", "done", "esac", "function" })) return keyword_style;
-            if (isWord(c) and c < 0x80 or c == '.' or c == '/' or c == '~') return command_style;
+            if (t.lang == .action) {
+                if (oneOf(word, &.{ "read", "list", "search", "find", "count", "show", "web_search" })) return look_style;
+                if (oneOf(word, &.{ "edit", "write", "append", "patch", "sed", "rm", "mv", "cp", "mkdir", "touch", "chmod", "ln" })) return change_style;
+            }
+            if (isWord(c) and c < 0x80 or c == '.' or c == '/' or c == '~') return if (t.lang == .action) run_style else command_style;
             return .{};
         }
         return if (isPath(word, .shell)) path_style else .{};
+    }
+
+    /// Colours what a person looks for in a failure: where it happened
+    /// and how bad it is. Everything else keeps the terminal's colour.
+    fn trace(t: *Tokens) Style {
+        const breaks = " \t\r\n()[]{}<>\"'`,;|=\x1b";
+        const s = t.text;
+        const start = t.i;
+        const c = s[start];
+        if (start == 0) {
+            if (std.mem.startsWith(u8, s, "[timed out ")) return t.all(warning_style);
+            for ([_][]const u8{ "[exited ", "[terminated ", "[interrupted ", "[m.parallel ", "[job " }) |marker| {
+                if (std.mem.startsWith(u8, s, marker)) return t.all(comment_style);
+            }
+        }
+        // An escape sequence stays whole, so drawing can drop all of it.
+        if (c == 0x1b) {
+            if (start + 1 >= s.len or s[start + 1] != '[') return t.all(.{});
+            t.i = start + 2;
+            while (t.i < s.len and (s[t.i] < 0x40 or s[t.i] > 0x7e)) t.i += 1;
+            t.i = @min(t.i + 1, s.len);
+            return .{};
+        }
+        if (t.spaces()) return .{};
+        const before = std.mem.trimEnd(u8, s[0..start], " \t");
+        // The apostrophe in `can't` opens nothing.
+        const quote = c == '"' or c == '`' or (c == '\'' and (start == 0 or !isWord(s[start - 1])));
+        if (quote and std.mem.findScalar(u8, s[start..], 0x1b) == null and t.string())
+            return if (isPath(s[start + 1 .. t.i - 1], .code)) path_style else string_style;
+        t.i = start + 1;
+        if (std.mem.findScalar(u8, breaks, c) != null) return .{};
+        t.i = std.mem.findAnyPos(u8, s, start, breaks) orelse s.len;
+        while (t.i > start + 1 and std.mem.findScalar(u8, ".:!?", s[t.i - 1]) != null) t.i -= 1;
+        const word = s[start..t.i];
+        // The underline beneath a compiler's source line.
+        if (std.mem.findScalar(u8, word, '^') != null and std.mem.trim(u8, word, "^~").len == 0) return error_style;
+        if (isPath(word, .code)) return path_style;
+        const labels = t.i < s.len and s[t.i] == ':';
+        // `0 failed` is good news.
+        const none = std.mem.eql(u8, before, "0") or std.ascii.eqlIgnoreCase(before, "no") or
+            std.mem.endsWith(u8, before, " 0") or std.ascii.endsWithIgnoreCase(before, " no");
+        const words = struct {
+            const bad = "error errors fatal panic panicked fail fails failed failure failures exception traceback \u{2717} \u{2718} \u{d7}";
+            const wary = "warning warnings warn";
+            const good = "ok pass passed success \u{2713} \u{2714}";
+        };
+        if (listed(words.bad, word, true)) return if (none) .{} else error_style;
+        if (listed(words.wary, word, true)) return if (none) .{} else warning_style;
+        if (listed(words.good, word, true))
+            return if (none) .{} else if (std.ascii.eqlIgnoreCase(before, "not")) error_style else pass_style;
+        if (labels and listed("note hint help info", word, true)) return note_style;
+        // `TypeError`, `java.lang.NullPointerException`
+        const name = word[if (std.mem.findScalarLast(u8, word, '.')) |dot| dot + 1 else 0..];
+        if (name.len > 0 and std.ascii.isUpper(name[0])) for ([_][]const u8{ "Error", "Exception" }) |end| {
+            if (std.mem.endsWith(u8, name, end)) return error_style;
+        };
+        return .{};
     }
 
     /// Up to the closer, or the whole line with the state left open.
@@ -375,12 +453,12 @@ pub const Context = enum { prose, code, shell };
 
 pub fn isPath(raw: []const u8, context: Context) bool {
     var s = raw;
-    // file.zig:12:5 names a file too.
+    // file.zig:12:5 names a file too, and so does file.zig:12–20.
     for (0..2) |_| {
         const colon = std.mem.findScalarLast(u8, s, ':') orelse break;
         if (colon + 1 == s.len) break;
         for (s[colon + 1 ..]) |c| {
-            if ((c < '0' or c > '9') and c != '-') return false;
+            if ((c < '0' or c > '9') and c != '-' and std.mem.findScalar(u8, "–", c) == null) return false;
         }
         s = s[0..colon];
     }
@@ -450,7 +528,7 @@ const extensions = set("odin hpp hh cxx m mm v d nim jl erl hrl clj cljs ml mli 
     "json jsonl yaml yml toml ini cfg conf env lock xml html css scss svg png jpg jpeg gif pdf md mdx txt log csv tsv diff patch mmd proto tf cmake gradle");
 const programs = set("git gh zig cargo rustc go python python3 pip uv node npm npx pnpm yarn bun deno make cmake docker kubectl brew apt " ++
     "ls cd cat cp mv rm mkdir touch chmod chown ln grep rg sed awk find xargs head tail sort wc diff tar curl wget ssh scp rsync " ++
-    "sudo export source echo printf kill bash sh zsh systemctl journalctl pytest ruff jq tmux mcode");
+    "sudo export source echo printf kill bash sh zsh systemctl journalctl pytest ruff jq tmux pengu");
 fn styleOf(lang: Lang, text: []const u8, wanted: []const u8) !Style {
     var tokens: Tokens = .{ .text = text, .lang = lang };
     var covered: usize = 0;
@@ -477,6 +555,46 @@ test "shell lines tell commands, flags, strings and files apart" {
     try expect(comment_style, try styleOf(.shell, line, "# done"));
     try expect(Style{}, try styleOf(.shell, line, "1"));
     try expect(Style{}, try styleOf(.console, "git output", "git output"));
+}
+
+test "activity rows tell looking, changing and running apart" {
+    const line = "read src/a.zig:20–45, b.zig · edit c.zig · zig build test · sed -i s/a/b/ d.zig";
+    const expect = std.testing.expectEqual;
+    for ([_][]const u8{ "src/a.zig:20–45", "b.zig", "c.zig", "d.zig" }) |path| try expect(path_style, try styleOf(.action, line, path));
+    try expect(look_style, try styleOf(.action, line, "read"));
+    try expect(change_style, try styleOf(.action, line, "edit"));
+    try expect(change_style, try styleOf(.action, line, "sed"));
+    try expect(run_style, try styleOf(.action, line, "zig"));
+    try expect(Style{}, try styleOf(.action, line, "test"));
+}
+
+test "traces show where it failed and how badly" {
+    const Case = struct { []const u8, []const u8, Style };
+    for ([_]Case{
+        .{ "src/a.zig:12:5: error: no field 'x'", "src/a.zig:12:5", path_style },
+        .{ "src/a.zig:12:5: error: no field 'x'", "error", error_style },
+        .{ "src/a.zig:12:5: error: no field 'x'", "'x'", string_style },
+        .{ "error[E0425]: cannot find value", "error", error_style },
+        .{ "    ~~~^~~~", "~~~^~~~", error_style },
+        .{ "  File \"app/main.py\", line 3, in go", "\"app/main.py\"", path_style },
+        .{ "TypeError: can't read 'id'", "TypeError", error_style },
+        .{ "TypeError: can't read 'id'", "'id'", string_style },
+        .{ "    at go (/srv/app/x.js:3:9)", "/srv/app/x.js:3:9", path_style },
+        .{ "java.lang.NullPointerException: x", "java.lang.NullPointerException", error_style },
+        .{ "warning: unused", "warning", warning_style },
+        .{ "note: called here", "note", note_style },
+        .{ "take note of it", "note", .{} },
+        .{ "3 passed, 0 failed", "passed", pass_style },
+        .{ "3 passed, 0 failed", "failed", .{} },
+        .{ "10 failed", "failed", error_style },
+        .{ "not ok 3", "ok", error_style },
+        .{ "\x1b[31merror\x1b[0m", "error", error_style },
+        .{ "[exited with code 1]", "[exited with code 1]", comment_style },
+        .{ "[timed out after 120s and was killed]", "[timed out after 120s and was killed]", warning_style },
+    }) |case| std.testing.expectEqual(case[2], try styleOf(.trace, case[0], case[1])) catch |err| {
+        std.debug.print("{s}: '{s}'\n", .{ case[0], case[1] });
+        return err;
+    };
 }
 
 fn expectStyles(name: []const u8, line: []const u8, wanted: []const struct { []const u8, Style }) !void {
@@ -592,7 +710,7 @@ test "every language covers hostile input" {
         var words = std.mem.tokenizeScalar(u8, language.words, ' ');
         if (words.next()) |word| try std.testing.expectEqual(keyword_style, try styleOf(lang, word, word));
     }
-    for ([_]Lang{ .plain, .prose, .shell, .console, .diff, .markup }) |lang| for (hostile) |text| {
+    for ([_]Lang{ .plain, .prose, .shell, .action, .trace, .console, .diff, .markup }) |lang| for (hostile) |text| {
         var tokens: Tokens = .{ .text = text, .lang = lang };
         var covered: usize = 0;
         while (tokens.next()) |token| covered += token.text.len;

@@ -67,7 +67,7 @@ fn writeAll(fd: posix.fd_t, bytes: []const u8) bool {
     return true;
 }
 
-/// Runs in the script as `--mcode-tool ask`. Prints the answer, or fails:
+/// Runs in the script as `--pengu-tool ask`. Prints the answer, or fails:
 /// a cancelled question is an error the model reads, never an empty answer.
 pub fn request(arena: Allocator, io: Io, args: []const []const u8) error{OutOfMemory}!tools.Result {
     if (validate(args)) |reason| return tools.failure(arena, "{s}", .{reason});
@@ -76,7 +76,7 @@ pub fn request(arena: Allocator, io: Io, args: []const []const u8) error{OutOfMe
 
     var id: [16]u8 = undefined;
     io.random(&id);
-    const dir = try std.fmt.allocPrint(arena, "/tmp/mcode-ask-{s}", .{std.fmt.bytesToHex(id, .lower)});
+    const dir = try std.fmt.allocPrint(arena, "/tmp/pengu-ask-{s}", .{std.fmt.bytesToHex(id, .lower)});
     const dir_z = try arena.dupeSentinel(u8, dir, 0);
     if (posix.errno(linux.mkdir(dir_z, 0o700)) != .SUCCESS)
         return tools.failure(arena, "m.ask couldn't set up its reply channel", .{});
@@ -155,7 +155,7 @@ fn sendReply(path: []const u8, line: []const u8) void {
 /// Only the shape the worker creates. A script writing to fd 3 by hand
 /// can't point the terminal at arbitrary files.
 fn replyPathOk(path: []const u8) bool {
-    const prefix = "/tmp/mcode-ask-";
+    const prefix = "/tmp/pengu-ask-";
     if (!std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, "/answer")) return false;
     const id = path[prefix.len .. path.len - "/answer".len];
     if (id.len != 32) return false;
@@ -526,8 +526,8 @@ test "m.ask validates its question before anything reaches the terminal" {
     try testing.expect(validate(&.{ "Which?", "1", "2", "3", "4", "5", "6", "7" }) != null);
     try testing.expect(validate(&.{"What should I call it?"}) == null);
     try testing.expect(validate(&.{ "Which release?", "stable", "preview" }) == null);
-    try testing.expect(replyPathOk("/tmp/mcode-ask-0123456789abcdef0123456789abcdef/answer"));
-    try testing.expect(!replyPathOk("/tmp/mcode-ask-../etc/answer"));
+    try testing.expect(replyPathOk("/tmp/pengu-ask-0123456789abcdef0123456789abcdef/answer"));
+    try testing.expect(!replyPathOk("/tmp/pengu-ask-../etc/answer"));
     try testing.expect(!replyPathOk("/home/user/answer"));
 }
 
@@ -538,7 +538,7 @@ fn testQueue(q: *Queue, rest: []const u8) void {
 test "choices, typed answers, cancel and the queue keep their meanings" {
     var q: Queue = .{};
     defer q.deinit();
-    const dead = "/tmp/mcode-ask-0123456789abcdef0123456789abcdef/answer";
+    const dead = "/tmp/pengu-ask-0123456789abcdef0123456789abcdef/answer";
     testQueue(&q, dead ++ "\tWhich release?\tstable\tpreview");
     testQueue(&q, dead ++ "\tName it?");
     try testing.expect(q.active());
@@ -568,7 +568,7 @@ test "choices, typed answers, cancel and the queue keep their meanings" {
 test "the question draws inside small and ordinary terminals" {
     var q: Queue = .{};
     defer q.deinit();
-    testQueue(&q, "/tmp/mcode-ask-0123456789abcdef0123456789abcdef/answer\tWhich release should I prepare for the team?\tstable\tpreview");
+    testQueue(&q, "/tmp/pengu-ask-0123456789abcdef0123456789abcdef/answer\tWhich release should I prepare for the team?\tstable\tpreview");
     var canvas = tui.Canvas.init(testing.allocator);
     defer canvas.deinit();
     for ([_]tui.Size{ .{ .cols = 80, .rows = 16 }, .{ .cols = 40, .rows = 6 }, .{ .cols = 20, .rows = 3 }, .{ .cols = 10, .rows = 2 } }) |size| {

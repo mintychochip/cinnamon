@@ -1,16 +1,17 @@
 //! The predefined themes.
 //!
 //! A theme is a palette, not a coat of paint over the terminal. The
-//! canvas resolves mcode's named and indexed colours through it at
+//! canvas resolves pengu's named and indexed colours through it at
 //! write time, so the composer, syntax, links, usage charts and this
 //! picker all move together, and a transcript kept for resize comes
 //! back in the new scheme. The transcript keeps the terminal's own
-//! foreground and background, because mcode lives in scrollback rather
+//! foreground and background, because pengu lives in scrollback rather
 //! than on a screen of its own; a light theme therefore wants a light
 //! terminal, and the picker says which is which. The transcript paints
-//! no backgrounds of its own: icons, rails and syntax already say what
-//! each row is, and shading them too turned the whole session into
-//! slabs, worse when the terminal's background wasn't the theme's base.
+//! backgrounds only behind a diff's added and removed lines. Icons,
+//! rails and syntax already say what every other row is, and shading
+//! those too turned the whole session into slabs, worse when the
+//! terminal's background wasn't the theme's base.
 //!
 //! No theme is the default, and it isn't a scheme with the colours
 //! filled in: the terminal keeps deciding, exactly as it did before
@@ -22,7 +23,7 @@ const tui = @import("tui");
 /// How much colour the terminal claimed. A terminal that doesn't
 /// claim truecolor gets the nearest entry in the 256-colour cube
 /// instead of a colour it may only approximate or drop, and
-/// `NO_COLOR` stills the banner and drops the preview's page.
+/// `NO_COLOR` drops the preview's page.
 pub const Shading = enum {
     none,
     indexed,
@@ -60,7 +61,7 @@ pub const Theme = struct {
 };
 
 pub const terminal_id = "terminal";
-pub const terminal_about = "Your terminal decides · mcode paints no backgrounds";
+pub const terminal_about = "Your terminal decides · pengu paints no backgrounds";
 
 /// The schemes people already have in their editors, with their own
 /// published colours. A few run short of hues — Nord has no pink,
@@ -127,7 +128,7 @@ pub fn use(t: ?*const Theme) void {
     tui.setPalette(if (t) |theme| palette(theme) else null);
 }
 
-/// mcode's colours as a canvas palette. The indexed entries are the
+/// pengu's colours as a canvas palette. The indexed entries are the
 /// ones the interface actually draws with — the lavender frame, the
 /// pink headings, blue paths, syntax from a language server, the usage
 /// charts — and a scheme that missed one would leave a stray colour
@@ -166,31 +167,6 @@ pub fn ink(color: u24) tui.Color {
     return colorAt(channels(color), depth);
 }
 
-/// One colour of the banner's rainbow. The hue is the caller's, since
-/// the wave's shape belongs to the lettering; the theme decides how
-/// light a pastel can be and still read, because the same colour that
-/// glows on a dark base washes out on Latte. Terminals without
-/// truecolor get the nearest cube entry, which bands the wave a little
-/// rather than stopping it.
-pub fn bannerInk(hue: i64) tui.Color {
-    const light = if (active) |t| blk: {
-        const base = channels(t.base);
-        break :blk @as(u16, base[0]) + base[1] + base[2] > 384;
-    } else false;
-    // HSL with the saturation and lightness fixed: every channel is
-    // the same triangle wave, a third of a turn apart.
-    const turns: f64 = @as(f64, @floatFromInt(@mod(hue, 360))) / 360;
-    const saturation: f64 = if (light) 0.68 else 0.72;
-    const lightness: f64 = if (light) 0.42 else 0.72;
-    const swing = (1 - @abs(2 * lightness - 1)) * saturation;
-    var rgb: [3]u8 = undefined;
-    for (0..3) |k| {
-        const at = @mod(turns * 12 + @as(f64, @floatFromInt(([_]usize{ 0, 8, 4 })[k])), 12);
-        const v = lightness - swing / 2 * @max(-1, @min(@min(at - 3, 9 - at), 1));
-        rgb[k] = @intFromFloat(@round(v * 255));
-    }
-    return colorAt(rgb, depth);
-}
 fn colorAt(rgb: [3]u8, shading_: Shading) tui.Color {
     return if (shading_ == .rgb) .{ .rgb = rgb } else .{ .indexed = nearest(rgb) };
 }
@@ -203,6 +179,27 @@ pub fn page(t: ?*const Theme) ?tui.Shade {
     if (depth == .none) return null;
     const theme = t orelse return null;
     return .{ .bg = colorAt(channels(theme.base), depth), .fg = colorAt(channels(theme.text), depth) };
+}
+
+/// The highlight behind an added or removed line, and the text colour
+/// that reads on it. A theme's own base carries the tint. The cube is
+/// too coarse to blend in, so without truecolor the highlight is one of
+/// its fixed greens or reds. Null when `NO_COLOR` asked for none.
+pub fn diffShade(side: enum { added, removed }) ?tui.Shade {
+    if (depth == .none) return null;
+    const added = side == .added;
+    const base = channels(if (active) |t| t.base else 0x1a1a1a);
+    const light = @as(u16, base[0]) + base[1] + base[2] > 384;
+    const fg = ink(if (active) |t| t.text else 0xe6e6e6);
+    if (depth == .indexed) return .{ .bg = .{ .indexed = if (light)
+        (if (added) 194 else 224)
+    else
+        (if (added) 22 else 52) }, .fg = fg };
+    // Not the theme's own green and red: Rosé Pine's green is a blue.
+    const hue = channels(if (added) 0x2ea043 else 0xf85149);
+    var bg: [3]u8 = undefined;
+    for (&bg, base, hue) |*out, b, h| out.* = @intCast((@as(u16, b) * 7 + @as(u16, h) * 3) / 10);
+    return .{ .bg = .{ .rgb = bg }, .fg = fg };
 }
 
 fn channels(color: u24) [3]u8 {
@@ -282,12 +279,25 @@ test "themes are findable, readable in the preview, and leave the terminal alone
             std.debug.print("{s}: preview contrast {d:.2}\n", .{ t.id, luminance(s.fg.rgb, s.bg.rgb) });
             return error.TestUnexpectedResult;
         }
+        // A diff's two sides stay green and red on every base, and
+        // its text still reads.
+        const added = diffShade(.added).?;
+        const removed = diffShade(.removed).?;
+        try testing.expect(added.bg.rgb[1] > added.bg.rgb[0] and added.bg.rgb[1] > added.bg.rgb[2]);
+        try testing.expect(removed.bg.rgb[0] > removed.bg.rgb[1] and removed.bg.rgb[0] > removed.bg.rgb[2]);
+        for ([_]tui.Shade{ added, removed }) |shade| {
+            const ratio = luminance(shade.fg.rgb, shade.bg.rgb);
+            if (ratio < 3) {
+                std.debug.print("{s}: diff contrast {d:.2}\n", .{ t.id, ratio });
+                return error.TestUnexpectedResult;
+            }
+        }
         // Without truecolor the page lands in the cube, and NO_COLOR
         // drops it altogether.
         setShading(.indexed);
         try testing.expect(page(t).?.bg == .indexed);
         setShading(.none);
-        try testing.expect(page(t) == null);
+        try testing.expect(page(t) == null and diffShade(.added) == null);
         setShading(.rgb);
     }
 

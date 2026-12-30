@@ -9,6 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const optional_tool = @import("../core/optional_tool.zig");
 const tui = @import("tui");
 const config = @import("../config/config.zig");
 
@@ -156,7 +157,7 @@ pub const Clipboard = struct {
     }
 
     fn output(c: *Clipboard, arena: Allocator, argv: []const []const u8) ![]const u8 {
-        const result = try std.process.run(arena, c.io, .{
+        const result = try optional_tool.run(arena, c.io, .{
             .argv = argv,
             .stdout_limit = .limited(max_bytes),
             .stderr_limit = .limited(64 * 1024),
@@ -172,7 +173,7 @@ pub const Clipboard = struct {
 /// a reply shouldn't be able to make the terminal fetch anything, and
 /// the model can download a picture itself when it wants one shown.
 ///
-/// PNG, JPEG, GIF, BMP and SVG decode in the TUI library. Anything
+/// PNG, JPEG, GIF, BMP, SVG and CAD models decode in the TUI library. Anything
 /// else — WebP, AVIF, HEIC, TIFF — goes through `ffmpeg` when the
 /// machine has it, the way language servers are an optional extra,
 /// and stays a link when it doesn't. The conversion runs once, when
@@ -182,7 +183,21 @@ pub const Files = struct {
     home: ?[]const u8,
 
     pub fn source(f: *Files) tui.Pictures.Loader {
-        return .{ .ctx = f, .load = loadFile };
+        return .{ .ctx = f, .load = loadFile, .raw = loadRaw };
+    }
+
+    fn loadRaw(ctx: *anyopaque, gpa: Allocator, named: []const u8) ?[]u8 {
+        const f: *Files = @ptrCast(@alignCast(ctx));
+        const path = (f.resolve(gpa, named) catch return null) orelse return null;
+        defer gpa.free(path);
+        return f.contents(gpa, path);
+    }
+
+    fn contents(f: *Files, gpa: Allocator, path: []const u8) ?[]u8 {
+        const limit = tui.picture.max_file_bytes;
+        const stat = Io.Dir.cwd().statFile(f.io, path, .{}) catch return null;
+        if (stat.kind != .file or stat.size == 0 or stat.size > limit) return null;
+        return Io.Dir.cwd().readFileAlloc(f.io, path, gpa, .limited(limit + 1)) catch null;
     }
 
     fn loadFile(ctx: *anyopaque, gpa: Allocator, named: []const u8) ?[]u8 {
@@ -193,11 +208,10 @@ pub const Files = struct {
     fn read(f: *Files, gpa: Allocator, named: []const u8) !?[]u8 {
         const path = (try f.resolve(gpa, named)) orelse return null;
         defer gpa.free(path);
-        const stat = Io.Dir.cwd().statFile(f.io, path, .{}) catch return null;
-        if (stat.kind != .file or stat.size == 0 or stat.size > tui.picture.max_bytes) return null;
-        const bytes = Io.Dir.cwd().readFileAlloc(f.io, path, gpa, .limited(tui.picture.max_bytes)) catch return null;
+        const bytes = f.contents(gpa, path) orelse return null;
         if (tui.picture.native(bytes)) return bytes;
         defer gpa.free(bytes);
+        if (bytes.len > tui.picture.max_bytes) return null;
         return f.convert(gpa, path);
     }
 
@@ -230,7 +244,7 @@ pub const Files = struct {
             try std.fmt.allocPrint(arena, "./{s}", .{path})
         else
             path;
-        const result = std.process.run(arena, f.io, .{
+        const result = optional_tool.run(arena, f.io, .{
             .argv = &.{
                 "ffmpeg",  "-nostdin", "-v",        "error", "-protocol_whitelist", "file",
                 "-i",      named,      "-frames:v", "1",     "-f",                  "image2pipe",
@@ -265,6 +279,20 @@ fn unescape(gpa: Allocator, text: []const u8) ![]u8 {
         i += 1;
     }
     return out.toOwnedSlice(gpa);
+}
+
+test "missing clipboard tools leave no child behind" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const env = std.process.Environ.Map.init(gpa);
+    var clipboard: Clipboard = .{ .gpa = gpa, .io = io, .env = &env, .dir = null };
+    const children = "/proc/thread-self/children";
+    const before = try Io.Dir.cwd().readFileAlloc(io, children, gpa, .limited(4096));
+    defer gpa.free(before);
+    for (0..3) |_| try std.testing.expectError(error.FileNotFound, clipboard.output(gpa, &.{"/proc/self/no-such-pengu-command"}));
+    const after = try Io.Dir.cwd().readFileAlloc(io, children, gpa, .limited(4096));
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
 }
 
 test "only markers a paste could have made name a file" {

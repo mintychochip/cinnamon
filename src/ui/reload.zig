@@ -10,7 +10,7 @@ const auth = @import("../provider/auth.zig");
 /// What a binary prints when it can take over a session. Bump the number
 /// whenever `State` or the serialized history changes meaning, so an older
 /// or newer build is refused while the conversation is still safe.
-pub const handshake = "mcode-reload 3\n";
+pub const handshake = "pengu-reload 7\n";
 
 /// Travels in an anonymous file: conversations are private and can be far
 /// larger than argv allows. Credentials aren't here; the new process
@@ -21,11 +21,15 @@ pub const State = struct {
     pinned: ?auth.Auth.Choice = null,
     history: []const u8 = "",
     next_id: usize = 0,
+    recent_edits: @import("../core/evidence.zig").Recent = .{},
+    evidence_goal: ?@import("../agent/goal.zig").Saved = null,
     /// Prompts for Up, oldest first.
     inputs: []const []const u8 = &.{},
     unsent: ?[]const u8 = null,
     /// Raw terminal bytes typed after `/reload`.
     typed: []const u8 = "",
+    /// The saved conversation this one is, once it has been saved.
+    session: []const u8 = "",
 };
 
 pub fn pin(config: *const auth.Config) auth.Auth.Choice {
@@ -51,7 +55,7 @@ pub fn installedPath(arena: Allocator, io: Io) ![]const u8 {
 /// Null when the binary at `exe` can take over, otherwise why it can't.
 pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
     const result = std.process.run(arena, io, .{
-        .argv = &.{ exe, "--mcode-reload", "check" },
+        .argv = &.{ exe, "--pengu-reload", "check" },
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
@@ -66,7 +70,7 @@ pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
 
 /// The descriptor deliberately survives exec.
 pub fn store(arena: Allocator, io: Io, state: State) !i32 {
-    const fd = try std.posix.memfd_create("mcode-reload", 0);
+    const fd = try std.posix.memfd_create("pengu-reload", 0);
     errdefer _ = linux.close(fd);
     const text = try std.json.Stringify.valueAlloc(arena, state, .{});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fdPath(arena, fd), .data = text });
@@ -87,7 +91,7 @@ fn fdPath(arena: Allocator, fd: i32) ![]const u8 {
 /// Only returns if exec failed.
 pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Auth.Choice) !void {
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ exe, "--mcode-reload", try std.fmt.allocPrint(arena, "{d}", .{fd}) });
+    try argv.appendSlice(arena, &.{ exe, "--pengu-reload", try std.fmt.allocPrint(arena, "{d}", .{fd}) });
     if (launch.provider) |v| try argv.appendSlice(arena, &.{ "--provider", v });
     if (launch.model) |v| try argv.appendSlice(arena, &.{ "--model", v });
     if (launch.base_url) |v| try argv.appendSlice(arena, &.{ "--base-url", v });
@@ -102,7 +106,11 @@ test "reload state survives the trip, whatever bytes it holds" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var recent: @import("../core/evidence.zig").Recent = .{};
+    recent.remember(&.{"evicted"}, 1);
+    for (2..10) |turn| recent.remember(&.{"kept"}, turn);
     const fd = try store(arena, testing.io, .{
+        .recent_edits = recent,
         .pinned = .{ .model = "m", .base_url = "http://x", .protocol = .anthropic },
         .history = ",{\"role\":\"user\"}",
         .next_id = 7,
@@ -110,6 +118,7 @@ test "reload state survives the trip, whatever bytes it holds" {
         .typed = "\x1b[A\r",
     });
     const state = try load(arena, testing.io, fd);
+    try testing.expectEqualStrings(try recent.mail(arena, "ping"), try state.recent_edits.mail(arena, "ping"));
     try testing.expectEqual(auth.Protocol.anthropic, state.pinned.?.protocol.?);
     try testing.expectEqualStrings(",{\"role\":\"user\"}", state.history);
     try testing.expectEqual(@as(usize, 7), state.next_id);

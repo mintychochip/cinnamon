@@ -1,5 +1,6 @@
 //! SVG path (`d`) and polyline/polygon (`points`) parsing, flattened to
-//! straight edges in raw SVG coordinates for scanline rasterization.
+//! straight edges in raw SVG coordinates for scanline rasterization, and
+//! the boxes and matrices that place them.
 
 const std = @import("std");
 
@@ -14,9 +15,122 @@ pub const Edge = struct {
     fill_only: bool = false,
 };
 
+/// A vertex where a marker can go, with the path's direction arriving and
+/// leaving. Directions aren't normalized, and are zero where there's none.
+pub const Mark = struct {
+    p: Point,
+    in: Point = .{ .x = 0, .y = 0 },
+    out: Point = .{ .x = 0, .y = 0 },
+};
+
+pub const Rect = struct {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+
+    pub fn intersect(a: Rect, b: Rect) Rect {
+        return .{
+            .x0 = @max(a.x0, b.x0),
+            .y0 = @max(a.y0, b.y0),
+            .x1 = @min(a.x1, b.x1),
+            .y1 = @min(a.y1, b.y1),
+        };
+    }
+
+    /// Larger than any canvas and inside out, ready to be grown.
+    pub const nothing: Rect = .{ .x0 = 1e30, .y0 = 1e30, .x1 = -1e30, .y1 = -1e30 };
+
+    pub fn include(r: *Rect, p: Point) void {
+        r.x0 = @min(r.x0, p.x);
+        r.y0 = @min(r.y0, p.y);
+        r.x1 = @max(r.x1, p.x);
+        r.y1 = @max(r.y1, p.y);
+    }
+
+    pub fn empty(r: Rect) bool {
+        return r.x1 <= r.x0 or r.y1 <= r.y0;
+    }
+
+    pub fn corners(r: Rect) [4]Point {
+        return .{ .{ .x = r.x0, .y = r.y0 }, .{ .x = r.x1, .y = r.y0 }, .{ .x = r.x1, .y = r.y1 }, .{ .x = r.x0, .y = r.y1 } };
+    }
+
+    /// Map the unit square onto this box, as objectBoundingBox units do.
+    pub fn unit(r: Rect) Matrix {
+        return .{ .a = r.x1 - r.x0, .d = r.y1 - r.y0, .e = r.x0, .f = r.y0 };
+    }
+};
+
+/// Affine transform; `a b` / `c d` follow SVG's matrix(a,b,c,d,e,f).
+pub const Matrix = struct {
+    a: f64 = 1,
+    b: f64 = 0,
+    c: f64 = 0,
+    d: f64 = 1,
+    e: f64 = 0,
+    f: f64 = 0,
+
+    pub fn mul(m: Matrix, n: Matrix) Matrix {
+        return .{
+            .a = m.a * n.a + m.c * n.b,
+            .b = m.b * n.a + m.d * n.b,
+            .c = m.a * n.c + m.c * n.d,
+            .d = m.b * n.c + m.d * n.d,
+            .e = m.a * n.e + m.c * n.f + m.e,
+            .f = m.b * n.e + m.d * n.f + m.f,
+        };
+    }
+
+    pub fn apply(m: Matrix, p: Point) Point {
+        return .{ .x = m.a * p.x + m.c * p.y + m.e, .y = m.b * p.x + m.d * p.y + m.f };
+    }
+
+    pub fn delta(m: Matrix, p: Point) Point {
+        return .{ .x = m.a * p.x + m.c * p.y, .y = m.b * p.x + m.d * p.y };
+    }
+
+    pub fn scale(m: Matrix) f64 {
+        return @max(std.math.hypot(m.a, m.b), std.math.hypot(m.c, m.d));
+    }
+
+    /// Null when it flattens the plane, so nothing drawn through it shows.
+    pub fn inverse(m: Matrix) ?Matrix {
+        const det = m.a * m.d - m.b * m.c;
+        if (!std.math.isFinite(det) or det == 0) return null;
+        const out: Matrix = .{
+            .a = m.d / det,
+            .b = -m.b / det,
+            .c = -m.c / det,
+            .d = m.a / det,
+            .e = (m.c * m.f - m.d * m.e) / det,
+            .f = (m.b * m.e - m.a * m.f) / det,
+        };
+        return if (out.finite()) out else null;
+    }
+
+    /// Whether an upright box stays one.
+    pub fn upright(m: Matrix) bool {
+        return (m.b == 0 and m.c == 0) or (m.a == 0 and m.d == 0);
+    }
+
+    /// The upright box around a transformed one.
+    pub fn bounds(m: Matrix, r: Rect) Rect {
+        var out: Rect = .nothing;
+        for (r.corners()) |p| out.include(m.apply(p));
+        return out;
+    }
+
+    pub fn finite(m: Matrix) bool {
+        inline for (.{ m.a, m.b, m.c, m.d, m.e, m.f }) |v|
+            if (!std.math.isFinite(v)) return false;
+        return true;
+    }
+};
+
 const Error = error{ InvalidSvg, SvgTooLarge, OutOfMemory };
 
-const max_edges = 32768;
+const max_edges = 1 << 17;
 const max_magnitude: f64 = 1e9;
 
 fn isWs(c: u8) bool {
@@ -101,6 +215,17 @@ fn dist2ToSegment(p: Point, a: Point, b: Point) f64 {
     return ex * ex + ey * ey;
 }
 
+/// The direction from `p` to the first of `others` that isn't on it: how a
+/// curve sets off even when its nearest control point adds nothing.
+fn away(p: Point, others: []const Point) ?Point {
+    for (others) |q| if (!eql(p, q)) return .{ .x = q.x - p.x, .y = q.y - p.y };
+    return null;
+}
+
+fn flip(p: Point) Point {
+    return .{ .x = -p.x, .y = -p.y };
+}
+
 const Parser = struct {
     gpa: std.mem.Allocator,
     edges: *std.ArrayList(Edge),
@@ -114,6 +239,34 @@ const Parser = struct {
     drew: bool = false, // the open subpath has at least one segment
     prev: enum { none, cubic, quad } = .none,
     prev_control: Point = .{ .x = 0, .y = 0 },
+    marks: ?*std.ArrayList(Mark) = null,
+    first_mark: usize = 0, // of the current subpath
+
+    fn moveMark(self: *Parser, p: Point) Error!void {
+        const marks = self.marks orelse return;
+        self.first_mark = marks.items.len;
+        try marks.append(self.gpa, .{ .p = p });
+    }
+
+    /// End a segment at `p`, having left the last vertex towards `out` and
+    /// arrived here along `in`.
+    fn mark(self: *Parser, p: Point, out: Point, in: Point) Error!void {
+        const marks = self.marks orelse return;
+        if (marks.items.len > 0) marks.items[marks.items.len - 1].out = out;
+        try marks.append(self.gpa, .{ .p = p, .in = in });
+    }
+
+    /// Closing joins the ends, so both now see the corner there.
+    fn closeMark(self: *Parser) Error!void {
+        const marks = self.marks orelse return;
+        const last = marks.items[marks.items.len - 1];
+        const back = away(self.cur, &.{self.start}) orelse last.in;
+        try self.mark(self.start, back, back);
+        const first = &marks.items[self.first_mark];
+        first.in = back;
+        marks.items[marks.items.len - 1].out = first.out;
+        self.first_mark = marks.items.len - 1;
+    }
 
     fn add(self: *Parser, a: Point, b: Point, fill_only: bool) Error!void {
         if (self.edges.items.len - self.base >= max_edges) return error.SvgTooLarge;
@@ -156,6 +309,8 @@ const Parser = struct {
 
     fn lineTo(self: *Parser, p: Point) Error!void {
         try self.add(self.cur, p, false);
+        const d: Point = .{ .x = p.x - self.cur.x, .y = p.y - self.cur.y };
+        try self.mark(p, d, d);
         self.cur = p;
         self.drew = true;
     }
@@ -182,6 +337,8 @@ const Parser = struct {
 
     fn cubicTo(self: *Parser, c1: Point, c2: Point, end: Point) Error!void {
         try self.cubic(self.cur, c1, c2, end, 0);
+        const none: Point = .{ .x = 0, .y = 0 };
+        try self.mark(end, away(self.cur, &.{ c1, c2, end }) orelse none, flip(away(end, &.{ c2, c1, self.cur }) orelse none));
         self.cur = end;
         self.drew = true;
     }
@@ -261,6 +418,16 @@ const Parser = struct {
             try self.add(prev_pt, p, false);
             prev_pt = p;
         }
+        if (self.marks != null) {
+            const turn: f64 = if (sweep) 1 else -1;
+            var ends: [2]Point = undefined;
+            for ([_]f64{ a0, a0 + delta }, &ends) |t, *d| {
+                const ex = -rx * @sin(t) * turn;
+                const ey = ry * @cos(t) * turn;
+                d.* = .{ .x = cos * ex - sin * ey, .y = sin * ex + cos * ey };
+            }
+            try self.mark(end, ends[0], ends[1]);
+        }
         self.cur = end;
         self.drew = true;
     }
@@ -269,13 +436,14 @@ const Parser = struct {
 /// Parse a path `d` attribute, appending edges to `edges`. Curves are
 /// flattened so they stay within about `tolerance` raw units of the true
 /// curve. An empty path appends nothing. On error `edges` is restored to
-/// its original length.
-pub fn path(gpa: std.mem.Allocator, edges: *std.ArrayList(Edge), d: []const u8, tolerance: f64) !void {
+/// its original length. `marks`, when there, gets every vertex too.
+pub fn path(gpa: std.mem.Allocator, edges: *std.ArrayList(Edge), marks: ?*std.ArrayList(Mark), d: []const u8, tolerance: f64) !void {
     var p: Parser = .{
         .gpa = gpa,
         .edges = edges,
         .base = edges.items.len,
         .rest = d,
+        .marks = marks,
         .tol = if (std.math.isFinite(tolerance) and tolerance > 0) @min(tolerance, 1e12) else 0.25,
     };
     errdefer edges.shrinkRetainingCapacity(p.base);
@@ -294,6 +462,7 @@ pub fn path(gpa: std.mem.Allocator, edges: *std.ArrayList(Edge), d: []const u8, 
         p.rest = p.rest[1..];
         if (cmd == 'Z') {
             if (p.open) {
+                try p.closeMark();
                 if (p.drew and !eql(p.cur, p.start)) try p.add(p.cur, p.start, false);
                 p.cur = p.start;
                 p.open = false;
@@ -314,6 +483,7 @@ pub fn path(gpa: std.mem.Allocator, edges: *std.ArrayList(Edge), d: []const u8, 
                 try p.closeImplicit();
                 p.cur = pt;
                 p.start = pt;
+                try p.moveMark(pt);
                 p.have = true;
                 p.open = true;
                 p.prev = .none;
@@ -393,8 +563,8 @@ pub fn path(gpa: std.mem.Allocator, edges: *std.ArrayList(Edge), d: []const u8, 
 /// (`closed`) strokes its closing edge; a polyline's fill-only close
 /// still bounds its fill, as SVG requires. Empty or single-point lists
 /// append nothing. On error `edges` is restored to its original length.
-pub fn poly(gpa: std.mem.Allocator, edges: *std.ArrayList(Edge), points: []const u8, closed: bool) !void {
-    var p: Parser = .{ .gpa = gpa, .edges = edges, .base = edges.items.len, .rest = points };
+pub fn poly(gpa: std.mem.Allocator, edges: *std.ArrayList(Edge), marks: ?*std.ArrayList(Mark), points: []const u8, closed: bool) !void {
+    var p: Parser = .{ .marks = marks, .gpa = gpa, .edges = edges, .base = edges.items.len, .rest = points };
     errdefer edges.shrinkRetainingCapacity(p.base);
 
     p.rest = skipWs(p.rest);
@@ -402,15 +572,23 @@ pub fn poly(gpa: std.mem.Allocator, edges: *std.ArrayList(Edge), points: []const
     if (p.rest[0] == ',') return error.InvalidSvg;
     const origin: Point = .{ .x = 0, .y = 0 };
     const first = try p.coord(false, origin);
+    try p.moveMark(first);
     var prev_pt = first;
     var count: usize = 1;
     while (p.hasArgs()) {
         const pt = try p.coord(false, origin);
         try p.add(prev_pt, pt, false);
+        const d: Point = .{ .x = pt.x - prev_pt.x, .y = pt.y - prev_pt.y };
+        try p.mark(pt, d, d);
         prev_pt = pt;
         count += 1;
     }
     if (skipWs(p.rest).len > 0) return error.InvalidSvg;
+    if (closed) {
+        p.cur = prev_pt;
+        p.start = first;
+        try p.closeMark();
+    }
     if (count >= 2 and !eql(prev_pt, first)) try p.add(prev_pt, first, !closed);
 }
 
@@ -419,7 +597,7 @@ const testing = std.testing;
 fn parsed(d: []const u8) !std.ArrayList(Edge) {
     var edges: std.ArrayList(Edge) = .empty;
     errdefer edges.deinit(testing.allocator);
-    try path(testing.allocator, &edges, d, 0.25);
+    try path(testing.allocator, &edges, null, d, 0.25);
     return edges;
 }
 
@@ -566,20 +744,20 @@ test "arcs: sweep, large, scaled radii, packed flags, degenerates" {
 test "polyline fill close versus polygon close" {
     var line: std.ArrayList(Edge) = .empty;
     defer line.deinit(testing.allocator);
-    try poly(testing.allocator, &line, "0,0 10-5 10,10", false);
+    try poly(testing.allocator, &line, null, "0,0 10-5 10,10", false);
     try testing.expectEqual(@as(usize, 3), line.items.len);
     try expectEdge(line.items[0], 0, 0, 10, -5, false);
     try expectEdge(line.items[2], 10, 10, 0, 0, true);
 
     var gon: std.ArrayList(Edge) = .empty;
     defer gon.deinit(testing.allocator);
-    try poly(testing.allocator, &gon, "0 0 10 0 10 10", true);
+    try poly(testing.allocator, &gon, null, "0 0 10 0 10 10", true);
     try expectEdge(gon.items[2], 10, 10, 0, 0, false);
 
     var none: std.ArrayList(Edge) = .empty;
     defer none.deinit(testing.allocator);
-    try poly(testing.allocator, &none, " 5 5 ", true);
-    try poly(testing.allocator, &none, "", false);
+    try poly(testing.allocator, &none, null, " 5 5 ", true);
+    try poly(testing.allocator, &none, null, "", false);
     try testing.expectEqual(@as(usize, 0), none.items.len);
 }
 
@@ -593,13 +771,13 @@ test "malformed input is rejected and the list is restored" {
         var edges: std.ArrayList(Edge) = .empty;
         defer edges.deinit(testing.allocator);
         try edges.append(testing.allocator, .{ .a = .{ .x = 1, .y = 1 }, .b = .{ .x = 2, .y = 2 } });
-        try testing.expectError(error.InvalidSvg, path(testing.allocator, &edges, bad, 0.25));
+        try testing.expectError(error.InvalidSvg, path(testing.allocator, &edges, null, bad, 0.25));
         try testing.expectEqual(@as(usize, 1), edges.items.len);
     }
     for ([_][]const u8{ "0 0 10", "0 0,", ",0 0", "0 0 x" }) |bad| {
         var edges: std.ArrayList(Edge) = .empty;
         defer edges.deinit(testing.allocator);
-        try testing.expectError(error.InvalidSvg, poly(testing.allocator, &edges, bad, false));
+        try testing.expectError(error.InvalidSvg, poly(testing.allocator, &edges, null, bad, false));
         try testing.expectEqual(@as(usize, 0), edges.items.len);
     }
 }
@@ -609,7 +787,37 @@ test "edge bound" {
     defer edges.deinit(testing.allocator);
     try testing.expectError(
         error.SvgTooLarge,
-        path(testing.allocator, &edges, "M0 0 C0 1000 1000 1000 1000 0", 1e-12),
+        path(testing.allocator, &edges, null, "M0 0 C0 1000 1000 1000 1000 0", 1e-12),
     );
     try testing.expectEqual(@as(usize, 0), edges.items.len);
+}
+
+test "marks carry the direction at each vertex" {
+    var edges: std.ArrayList(Edge) = .empty;
+    defer edges.deinit(testing.allocator);
+    var marks: std.ArrayList(Mark) = .empty;
+    defer marks.deinit(testing.allocator);
+    try path(testing.allocator, &edges, &marks, "M0 0 H10 C10 0 20 0 20 10 A10 10 0 0 1 10 20", 0.25);
+    try testing.expectEqual(@as(usize, 4), marks.items.len);
+    try testing.expectEqual(Point{ .x = 0, .y = 0 }, marks.items[0].in);
+    try testing.expectEqual(Point{ .x = 10, .y = 0 }, marks.items[1].in);
+    try testing.expectEqual(Point{ .x = 10, .y = 0 }, marks.items[1].out); // past the idle control point
+    try testing.expectEqual(Point{ .x = 0, .y = 10 }, marks.items[2].in);
+    try testing.expectApproxEqAbs(@as(f64, 0), marks.items[2].out.x, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 10), marks.items[2].out.y, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, -10), marks.items[3].in.x, 1e-9);
+
+    marks.clearRetainingCapacity();
+    try poly(testing.allocator, &edges, &marks, "0 0 10 0 10 10", true);
+    try testing.expectEqual(@as(usize, 4), marks.items.len);
+    try testing.expectEqual(Point{ .x = -10, .y = -10 }, marks.items[0].in);
+    try testing.expectEqual(Point{ .x = 10, .y = 0 }, marks.items[3].out);
+}
+
+test "an inverse undoes its matrix" {
+    const m: Matrix = .{ .a = 2, .b = 1, .c = -1, .d = 3, .e = 5, .f = 7 };
+    const p = m.inverse().?.apply(m.apply(.{ .x = 3, .y = 4 }));
+    try testing.expectApproxEqAbs(@as(f64, 3), p.x, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 4), p.y, 1e-12);
+    try testing.expect((Matrix{ .a = 1, .b = 1, .c = 1, .d = 1 }).inverse() == null);
 }

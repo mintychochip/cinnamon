@@ -1,4 +1,6 @@
 const std = @import("std");
+const css = @import("svg_css.zig");
+const svg_path = @import("svg_path.zig");
 
 pub const Error = error{ InvalidSvg, UnsupportedSvg, SvgTooLarge, OutOfMemory };
 
@@ -17,10 +19,18 @@ pub const Tag = struct {
     text: []const u8,
     /// The validated attribute list, without the tag name or delimiters.
     attrs: []const u8 = "",
+    /// Set for a tag from a `Document`: its attributes already split, and
+    /// its stylesheet and inline declarations, weakest first.
+    list: ?[]const Attr = null,
+    decls: []const Attr = &.{},
 
     /// The raw value of attribute `key`, if present. Attribute names are
     /// case-sensitive, as XML requires.
     pub fn get(self: Tag, key: []const u8) ?[]const u8 {
+        if (self.list) |list| {
+            for (list) |attr| if (std.mem.eql(u8, attr.name, key)) return attr.value;
+            return null;
+        }
         var i: usize = 0;
         while (true) {
             skipWs(self.attrs, &i);
@@ -34,19 +44,35 @@ pub const Tag = struct {
     /// inline `style` declaration wins over the presentation attribute,
     /// and `!important` wins over a plainer declaration in the same style.
     pub fn property(self: Tag, key: []const u8) ?[]const u8 {
+        if (self.list != null) {
+            var i = self.decls.len;
+            while (i > 0) {
+                i -= 1;
+                if (std.ascii.eqlIgnoreCase(self.decls[i].name, key)) return self.decls[i].value;
+            }
+            return self.get(key);
+        }
         if (self.get("style")) |style| {
             if (styleValue(style, key)) |value| return value;
         }
         return self.get(key);
+    }
+
+    /// `href`, or the older `xlink:href` under whatever prefix it has.
+    pub fn href(self: Tag) ?[]const u8 {
+        if (self.get("href")) |v| return trim(v);
+        for (self.list orelse return null) |attr|
+            if (std.mem.endsWith(u8, attr.name, ":href")) return trim(attr.value);
+        return null;
     }
 };
 
 /// A bounded, nonallocating stream of XML tags over untrusted input.
 /// It validates each tag's syntax (quoted, non-duplicated attributes,
 /// well-formed entity references) but leaves nesting to the caller.
-/// A bare DOCTYPE is skipped without fetching its DTD; an internal
-/// subset or external stylesheet is rejected, so there is never
-/// anything external to fetch or expand.
+/// A bare DOCTYPE is skipped without fetching its DTD, and an external
+/// stylesheet is rejected, so there is never anything external to fetch.
+/// An internal subset has to go through `expand` first.
 pub const Reader = struct {
     rest: []const u8,
     started: bool = false,
@@ -139,10 +165,9 @@ pub const Reader = struct {
                 1 => {
                     if (std.ascii.eqlIgnoreCase(attr.value, "utf-8") or
                         std.ascii.eqlIgnoreCase(attr.value, "utf8"))
-                    {} else if (std.ascii.eqlIgnoreCase(attr.value, "us-ascii") or
-                        std.ascii.eqlIgnoreCase(attr.value, "ascii"))
-                    {
-                        for (s) |c| if (c >= 0x80) return error.InvalidSvg;
+                    {} else if (asciiSuperset(attr.value)) {
+                        // The same bytes as UTF-8, as long as that's all they are.
+                        for (s) |c| if (c >= 0x80) return error.UnsupportedSvg;
                     } else return error.UnsupportedSvg;
                 },
                 else => {
@@ -265,6 +290,12 @@ pub const Reader = struct {
     }
 };
 
+fn asciiSuperset(name: []const u8) bool {
+    for ([_][]const u8{ "ascii", "us-ascii", "iso-8859-", "windows-125", "cp125", "latin" }) |known|
+        if (std.ascii.startsWithIgnoreCase(name, known)) return true;
+    return false;
+}
+
 fn isWs(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
 }
@@ -305,7 +336,7 @@ fn scanName(s: []const u8, i: *usize) Error![]const u8 {
     return s[start..i.*];
 }
 
-const Attr = struct { name: []const u8, value: []const u8 };
+pub const Attr = struct { name: []const u8, value: []const u8 };
 
 fn parseAttr(s: []const u8, i: *usize) Error!Attr {
     const name = try scanName(s, i);
@@ -370,7 +401,7 @@ fn validateRefs(s: []const u8, in_attr: bool) Error!void {
     }
 }
 
-fn trim(s: []const u8) []const u8 {
+pub fn trim(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
 }
 
@@ -390,76 +421,641 @@ fn trimCss(s: []const u8) []const u8 {
     return v;
 }
 
-/// One pass over an inline style, honoring strings, parentheses, and
+/// One pass over a declaration block, honoring strings, parentheses, and
 /// comments, so a `;` inside `url(data:…;base64,…)` doesn't split a
 /// declaration. Malformed declarations are dropped, as CSS requires.
-fn styleValue(style: []const u8, key: []const u8) ?[]const u8 {
-    var normal: ?[]const u8 = null;
-    var important: ?[]const u8 = null;
-    var i: usize = 0;
-    while (true) {
-        // Trivia: whitespace, stray semicolons, comments.
-        while (i < style.len) {
-            if (isWs(style[i]) or style[i] == ';') {
-                i += 1;
-            } else if (std.mem.startsWith(u8, style[i..], "/*")) {
-                const end = std.mem.indexOf(u8, style[i + 2 ..], "*/") orelse return important orelse normal;
-                i += 2 + end + 2;
-            } else break;
-        }
-        if (i >= style.len) break;
-        const start = i;
-        var colon: ?usize = null;
-        var depth: usize = 0;
-        while (i < style.len) {
-            const c = style[i];
-            if (std.mem.startsWith(u8, style[i..], "/*")) {
-                const end = std.mem.indexOf(u8, style[i + 2 ..], "*/") orelse {
-                    i = style.len;
+pub const Declarations = struct {
+    style: []const u8,
+    i: usize = 0,
+
+    pub const Item = struct { name: []const u8, value: []const u8, important: bool };
+
+    pub fn next(self: *Declarations) ?Item {
+        const style = self.style;
+        var i = self.i;
+        defer self.i = i;
+        while (true) {
+            // Trivia: whitespace, stray semicolons, comments.
+            while (i < style.len) {
+                if (isWs(style[i]) or style[i] == ';') {
+                    i += 1;
+                } else if (std.mem.startsWith(u8, style[i..], "/*")) {
+                    const end = std.mem.indexOf(u8, style[i + 2 ..], "*/") orelse {
+                        i = style.len;
+                        return null;
+                    };
+                    i += 2 + end + 2;
+                } else break;
+            }
+            if (i >= style.len) return null;
+            const start = i;
+            var colon: ?usize = null;
+            var depth: usize = 0;
+            while (i < style.len) {
+                const c = style[i];
+                if (std.mem.startsWith(u8, style[i..], "/*")) {
+                    const end = std.mem.indexOf(u8, style[i + 2 ..], "*/") orelse {
+                        i = style.len;
+                        break;
+                    };
+                    i += 2 + end + 2;
+                    continue;
+                }
+                if (c == '"' or c == '\'') {
+                    i += 1;
+                    while (i < style.len and style[i] != c) i += if (style[i] == '\\') 2 else 1;
+                    if (i < style.len) i += 1;
+                    continue;
+                }
+                if (c == '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (c == '(' or c == '[' or c == '{') {
+                    depth += 1;
+                } else if (c == ')' or c == ']' or c == '}') {
+                    if (depth > 0) depth -= 1;
+                } else if (depth == 0 and c == ';') {
                     break;
-                };
-                i += 2 + end + 2;
-                continue;
-            }
-            if (c == '"' or c == '\'') {
+                } else if (depth == 0 and c == ':' and colon == null) {
+                    colon = i;
+                }
                 i += 1;
-                while (i < style.len and style[i] != c) i += if (style[i] == '\\') 2 else 1;
-                if (i < style.len) i += 1;
-                continue;
             }
-            if (c == '\\') {
-                i = @min(style.len, i + 2);
-                continue;
-            }
-            if (c == '(' or c == '[' or c == '{') {
-                depth += 1;
-            } else if (c == ')' or c == ']' or c == '}') {
-                if (depth > 0) depth -= 1;
-            } else if (depth == 0 and c == ';') {
-                break;
-            } else if (depth == 0 and c == ':' and colon == null) {
-                colon = i;
-            }
-            i += 1;
-        }
-        const end = i;
-        if (i < style.len) i += 1; // the semicolon
-        if (colon) |c| {
-            if (!std.ascii.eqlIgnoreCase(trimCss(style[start..c]), key)) continue;
+            i = @min(i, style.len); // an escape can step past the end
+            const end = i;
+            if (i < style.len) i += 1; // the semicolon
+            const c = colon orelse continue;
             var value = trimCss(style[c + 1 .. end]);
-            var is_important = false;
+            var important = false;
             if (value.len >= 9 and std.ascii.eqlIgnoreCase(value[value.len - 9 ..], "important")) {
                 const before = std.mem.trimEnd(u8, value[0 .. value.len - 9], " \t\r\n");
                 if (before.len > 0 and before[before.len - 1] == '!') {
                     value = trim(before[0 .. before.len - 1]);
-                    is_important = true;
+                    important = true;
                 }
             }
             if (value.len == 0) continue;
-            if (is_important) important = value else normal = value;
+            return .{ .name = trimCss(style[start..c]), .value = value, .important = important };
         }
     }
+};
+
+fn styleValue(style: []const u8, key: []const u8) ?[]const u8 {
+    var normal: ?[]const u8 = null;
+    var important: ?[]const u8 = null;
+    var it: Declarations = .{ .style = style };
+    while (it.next()) |d| {
+        if (!std.ascii.eqlIgnoreCase(d.name, key)) continue;
+        if (d.important) important = d.value else normal = d.value;
+    }
     return important orelse normal;
+}
+
+// --- Entities ----------------------------------------------------------
+
+const max_entities = 256;
+const max_entity_bytes = 64 << 10;
+
+/// Resolve a DOCTYPE's internal entities, which older Illustrator files
+/// use for namespaces and whole styles. The answer is `source` itself when
+/// there's no internal subset, and otherwise a copy in `out` with the
+/// subset gone and every reference replaced, never larger than a source
+/// may be. An entity sees only those declared before it, so nothing can
+/// recurse, and an external one is refused rather than fetched.
+pub fn expand(gpa: std.mem.Allocator, out: *std.ArrayList(u8), source: []const u8) Error![]const u8 {
+    if (source.len > max_source_bytes) return error.SvgTooLarge;
+    out.clearRetainingCapacity();
+    var i: usize = if (std.mem.startsWith(u8, source, "\xef\xbb\xbf")) 3 else 0;
+    while (true) {
+        skipWs(source, &i);
+        const rest = source[i..];
+        if (std.mem.startsWith(u8, rest, "<!DOCTYPE")) break;
+        const close: []const u8 = if (std.mem.startsWith(u8, rest, "<?")) "?>" else if (std.mem.startsWith(u8, rest, "<!--")) "-->" else return source;
+        i += (std.mem.indexOf(u8, rest, close) orelse return source) + close.len;
+    }
+    const head = i;
+    while (true) : (i += 1) {
+        if (i >= source.len or source[i] == '>') return source; // no subset, so the reader's business
+        if (source[i] == '[') break;
+        if (source[i] == '"' or source[i] == '\'')
+            i = std.mem.indexOfScalarPos(u8, source, i + 1, source[i]) orelse return source;
+    }
+    i += 1;
+
+    var entities: Entities = .{};
+    while (true) {
+        skipWs(source, &i);
+        const rest = source[i..];
+        if (rest.len == 0) return error.InvalidSvg;
+        if (rest[0] == ']') break;
+        if (rest[0] == '%') return error.UnsupportedSvg; // a parameter entity
+        if (std.mem.startsWith(u8, rest, "<!--")) {
+            i += (std.mem.indexOf(u8, rest, "-->") orelse return error.InvalidSvg) + 3;
+        } else if (std.mem.startsWith(u8, rest, "<?")) {
+            i += (std.mem.indexOf(u8, rest, "?>") orelse return error.InvalidSvg) + 2;
+        } else if (std.mem.startsWith(u8, rest, "<!ENTITY") and rest.len > 8 and isWs(rest[8])) {
+            i += 8;
+            skipWs(source, &i);
+            if (i < source.len and source[i] == '%') return error.UnsupportedSvg;
+            const name = try scanName(source, &i);
+            skipWs(source, &i);
+            if (i >= source.len) return error.InvalidSvg;
+            const quote = source[i];
+            if (quote != '"' and quote != '\'') return error.UnsupportedSvg; // SYSTEM or PUBLIC
+            const end = std.mem.indexOfScalarPos(u8, source, i + 1, quote) orelse return error.InvalidSvg;
+            const start = out.items.len;
+            try entities.substitute(gpa, out, source[i + 1 .. end], max_entity_bytes);
+            i = end + 1;
+            skipWs(source, &i);
+            if (i >= source.len or source[i] != '>') return error.InvalidSvg;
+            i += 1;
+            if (entities.count == max_entities) return error.SvgTooLarge;
+            entities.items[entities.count] = .{ .name = name, .start = start, .len = out.items.len - start };
+            entities.count += 1;
+        } else if (std.mem.startsWith(u8, rest, "<!")) {
+            // ELEMENT, ATTLIST and NOTATION say nothing about the picture.
+            while (i < source.len and source[i] != '>') : (i += 1) {
+                if (source[i] == '"' or source[i] == '\'')
+                    i = std.mem.indexOfScalarPos(u8, source, i + 1, source[i]) orelse return error.InvalidSvg;
+            }
+            if (i >= source.len) return error.InvalidSvg;
+            i += 1;
+        } else return error.InvalidSvg;
+    }
+    i += 1;
+    skipWs(source, &i);
+    if (i >= source.len or source[i] != '>') return error.InvalidSvg;
+    i += 1;
+
+    const base = out.items.len;
+    const limit = base + max_source_bytes;
+    try out.appendSlice(gpa, source[0..head]);
+    try out.appendSlice(gpa, "<!DOCTYPE svg>");
+    while (i < source.len) {
+        const next = std.mem.indexOfAnyPos(u8, source, i, "&<") orelse source.len;
+        const rest = source[next..];
+        // References mean nothing in a comment or CDATA section.
+        const close: ?[]const u8 = if (std.mem.startsWith(u8, rest, "<!--")) "-->" else if (std.mem.startsWith(u8, rest, "<![CDATA[")) "]]>" else null;
+        const stop = if (close) |c|
+            (std.mem.indexOfPos(u8, source, next, c) orelse return error.InvalidSvg) + c.len
+        else if (std.mem.startsWith(u8, rest, "&"))
+            (std.mem.indexOfScalarPos(u8, source, next, ';') orelse return error.InvalidSvg) + 1
+        else
+            @min(next + 1, source.len);
+        if (close == null) {
+            try entities.substitute(gpa, out, source[i..stop], limit);
+        } else {
+            if (out.items.len + (stop - i) > limit) return error.SvgTooLarge;
+            try out.appendSlice(gpa, source[i..stop]);
+        }
+        i = stop;
+    }
+    return out.items[base..];
+}
+
+/// Values live at the front of the output buffer, by offset because the
+/// buffer moves as it grows.
+const Entities = struct {
+    items: [max_entities]struct { name: []const u8, start: usize, len: usize } = undefined,
+    count: usize = 0,
+
+    fn substitute(self: *const Entities, gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, limit: usize) Error!void {
+        var i: usize = 0;
+        while (i < text.len) {
+            const amp = std.mem.indexOfScalarPos(u8, text, i, '&') orelse text.len;
+            const semi = std.mem.indexOfScalarPos(u8, text, amp, ';') orelse text.len;
+            const found = if (semi < text.len) self.find(text[amp + 1 .. semi]) else null;
+            // Anything else stays as written, for the reader to judge.
+            const keep = text[i..if (found == null) @min(semi + 1, text.len) else amp];
+            const len = if (found) |e| e[1] else 0;
+            if (out.items.len + keep.len + len > limit) return error.SvgTooLarge;
+            try out.ensureUnusedCapacity(gpa, keep.len + len);
+            out.appendSliceAssumeCapacity(keep);
+            if (found) |e| out.appendSliceAssumeCapacity(out.items[e[0]..][0..len]);
+            i = @min(semi + 1, text.len);
+        }
+    }
+
+    fn find(self: *const Entities, name: []const u8) ?[2]usize {
+        for (self.items[0..self.count]) |e| if (std.mem.eql(u8, e.name, name)) return .{ e.start, e.len };
+        return null;
+    }
+};
+
+// --- Document ------------------------------------------------------------
+
+pub const max_depth = 64;
+
+/// What a node is, as far as drawing cares. The last three are never
+/// spelled in a file: character data, another namespace, anything else.
+pub const Element = enum {
+    svg,
+    g,
+    a,
+    @"switch",
+    use,
+    symbol,
+    defs,
+    style,
+    title,
+    desc,
+    metadata,
+    /// Inkscape's editor settings, once something has lost their prefix.
+    namedview,
+    clipPath,
+    mask,
+    pattern,
+    linearGradient,
+    radialGradient,
+    stop,
+    filter,
+    marker,
+    view,
+    @"color-profile",
+    cursor,
+    font,
+    @"font-face",
+    text,
+    tspan,
+    rect,
+    circle,
+    ellipse,
+    line,
+    polyline,
+    polygon,
+    path,
+    image,
+    foreignObject,
+    chars,
+    foreign,
+    unknown,
+
+    fn of(name: []const u8) Element {
+        const e = std.meta.stringToEnum(Element, name) orelse return .unknown;
+        return if (e == .chars or e == .foreign) .unknown else e;
+    }
+
+    fn isResource(self: Element) bool {
+        return switch (self) {
+            .clipPath, .mask, .pattern, .linearGradient, .radialGradient, .filter, .marker => true,
+            else => false,
+        };
+    }
+
+    /// Definitions and descriptions: nothing to draw where they stand.
+    pub fn silent(self: Element) bool {
+        return switch (self) {
+            .title, .desc, .defs, .metadata, .namedview, .style, .symbol, .clipPath, .mask, .pattern, .linearGradient, .radialGradient, .filter, .marker, .view, .@"color-profile", .cursor, .font, .@"font-face", .foreign => true,
+            else => false,
+        };
+    }
+};
+
+pub const Node = struct {
+    element: Element,
+    name: []const u8 = "",
+    text: []const u8 = "",
+    parent: u32,
+    /// Just past this node's descendants, so a sibling is one step away.
+    end: u32,
+    attrs: [2]u32 = .{ 0, 0 },
+    decls: [2]u32 = .{ 0, 0 },
+};
+
+/// The whole source as nodes in document order, because references point
+/// forward and a stylesheet can follow what it styles. Everything borrows
+/// the source or these buffers, which keep their capacity between files.
+pub const Document = struct {
+    nodes: std.ArrayList(Node) = .empty,
+    attrs: std.ArrayList(Attr) = .empty,
+    decls: std.ArrayList(Attr) = .empty,
+    ids: std.StringHashMapUnmanaged(u32) = .empty,
+    definitions: std.StringHashMapUnmanaged(u32) = .empty,
+    expanded: std.ArrayList(u8) = .empty,
+    css_text: std.ArrayList(u8) = .empty,
+    sheet: css.Sheet = .{},
+    foreign: [32][]const u8 = undefined,
+    foreign_count: usize = 0,
+
+    pub fn deinit(self: *Document, gpa: std.mem.Allocator) void {
+        self.nodes.deinit(gpa);
+        self.attrs.deinit(gpa);
+        self.decls.deinit(gpa);
+        self.ids.deinit(gpa);
+        self.definitions.deinit(gpa);
+        self.expanded.deinit(gpa);
+        self.css_text.deinit(gpa);
+        self.sheet.deinit(gpa);
+    }
+
+    pub fn parse(self: *Document, gpa: std.mem.Allocator, given: []const u8) Error!void {
+        self.nodes.clearRetainingCapacity();
+        self.attrs.clearRetainingCapacity();
+        self.decls.clearRetainingCapacity();
+        self.ids.clearRetainingCapacity();
+        self.definitions.clearRetainingCapacity();
+        self.css_text.clearRetainingCapacity();
+        self.foreign_count = 0;
+
+        const source = try expand(gpa, &self.expanded, given);
+        var reader: Reader = .{ .rest = source };
+        var names: [max_depth][]const u8 = undefined;
+        var open: [max_depth]u32 = undefined;
+        var depth: usize = 0;
+        while (try reader.next()) |found| {
+            if (depth > 0 and found.text.len > 0) try self.characters(gpa, open[depth - 1], found.text);
+            if (found.kind == .close) {
+                if (depth == 0 or !std.mem.eql(u8, names[depth - 1], found.name)) return error.InvalidSvg;
+                depth -= 1;
+                self.nodes.items[open[depth]].end = @intCast(self.nodes.items.len);
+                continue;
+            }
+            const index: u32 = @intCast(self.nodes.items.len);
+            if (depth == 0 and (index != 0 or !std.mem.eql(u8, localName(found.name), "svg"))) return error.InvalidSvg;
+            if (depth >= max_depth) return error.SvgTooLarge;
+
+            const first: u32 = @intCast(self.attrs.items.len);
+            var id: ?[]const u8 = null;
+            var i: usize = 0;
+            while (true) {
+                skipWs(found.attrs, &i);
+                if (i >= found.attrs.len) break;
+                const attr = try parseAttr(found.attrs, &i);
+                try self.attrs.append(gpa, attr);
+                self.bind(attr);
+                if (std.mem.eql(u8, attr.name, "id")) id = trim(attr.value);
+            }
+            const kind = self.classify(found.name, self.attrs.items[first..], index == 0);
+            if (id) |key| {
+                const slot = try self.ids.getOrPut(gpa, key);
+                if (!slot.found_existing) slot.value_ptr.* = index;
+                if (kind.isResource()) {
+                    const def = try self.definitions.getOrPut(gpa, key);
+                    if (!def.found_existing) def.value_ptr.* = index;
+                }
+            }
+            try self.nodes.append(gpa, .{
+                .element = kind,
+                .name = localName(found.name),
+                .parent = if (depth == 0) 0 else open[depth - 1],
+                .end = index + 1,
+                .attrs = .{ first, @intCast(self.attrs.items.len) },
+            });
+            if (found.kind == .open) {
+                names[depth] = found.name;
+                open[depth] = index;
+                depth += 1;
+            }
+        }
+        if (self.nodes.items.len == 0 or depth != 0) return error.InvalidSvg;
+        try self.cascade(gpa);
+    }
+
+    pub fn tag(self: *const Document, index: u32) Tag {
+        const node = self.nodes.items[index];
+        return .{
+            .name = node.name,
+            .kind = .open,
+            .text = "",
+            .list = self.attrs.items[node.attrs[0]..node.attrs[1]],
+            .decls = self.decls.items[node.decls[0]..node.decls[1]],
+        };
+    }
+
+    pub fn element(self: *const Document, index: u32) Element {
+        return self.nodes.items[index].element;
+    }
+
+    /// The node a `<use>` names.
+    pub fn find(self: *const Document, id: []const u8) ?u32 {
+        return self.ids.get(id);
+    }
+
+    /// The gradient, clip or other resource a property names. Icon editors
+    /// give a shape and its gradient the same id, so shapes don't count.
+    pub fn definition(self: *const Document, id: []const u8) ?u32 {
+        return self.definitions.get(id);
+    }
+
+    pub fn contains(self: *const Document, outer: u32, inner: u32) bool {
+        return outer <= inner and inner < self.nodes.items[outer].end;
+    }
+
+    pub fn children(self: *const Document, index: u32) Children {
+        return .{ .nodes = self.nodes.items, .at = index + 1, .end = self.nodes.items[index].end };
+    }
+
+    pub const Children = struct {
+        nodes: []const Node,
+        at: u32,
+        end: u32,
+
+        pub fn next(self: *Children) ?u32 {
+            if (self.at >= self.end) return null;
+            defer self.at = self.nodes[self.at].end;
+            return self.at;
+        }
+    };
+
+    /// Text only matters inside `<text>`, or as a stylesheet.
+    fn characters(self: *Document, gpa: std.mem.Allocator, parent: u32, text: []const u8) Error!void {
+        switch (self.nodes.items[parent].element) {
+            .style => {
+                const sheet = self.tag(parent);
+                if (sheet.get("type")) |t| if (trim(t).len > 0 and !std.ascii.eqlIgnoreCase(trim(t), "text/css")) return;
+                if (sheet.get("media")) |media| if (std.mem.indexOf(u8, media, "all") == null and std.mem.indexOf(u8, media, "screen") == null) return;
+                try css.clean(gpa, &self.css_text, text);
+            },
+            .text, .tspan, .a => try self.nodes.append(gpa, .{
+                .element = .chars,
+                .text = text,
+                .parent = parent,
+                .end = @intCast(self.nodes.items.len + 1),
+            }),
+            else => {},
+        }
+    }
+
+    const svg_namespace = "http://www.w3.org/2000/svg";
+
+    /// Remember prefixes bound to something other than SVG. Real files
+    /// declare each once, so scoping isn't worth tracking.
+    fn bind(self: *Document, attr: Attr) void {
+        if (!std.mem.startsWith(u8, attr.name, "xmlns:") or std.mem.eql(u8, trim(attr.value), svg_namespace)) return;
+        const prefix = attr.name[6..];
+        if (self.foreign_count == self.foreign.len or self.isForeign(prefix)) return;
+        self.foreign[self.foreign_count] = prefix;
+        self.foreign_count += 1;
+    }
+
+    fn isForeign(self: *const Document, prefix: []const u8) bool {
+        for (self.foreign[0..self.foreign_count]) |p| if (std.mem.eql(u8, p, prefix)) return true;
+        return false;
+    }
+
+    fn classify(self: *const Document, name: []const u8, attrs: []const Attr, root: bool) Element {
+        if (root) return .svg;
+        const local = localName(name);
+        if (local.len < name.len) {
+            if (self.isForeign(name[0 .. name.len - local.len - 1])) return .foreign;
+        } else for (attrs) |attr| {
+            if (std.mem.eql(u8, attr.name, "xmlns") and attr.value.len > 0 and !std.mem.eql(u8, trim(attr.value), svg_namespace)) return .foreign;
+        }
+        return Element.of(local);
+    }
+
+    /// Resolve every element's declarations up front, so the slices a tag
+    /// hands out never move while the document is being drawn.
+    fn cascade(self: *Document, gpa: std.mem.Allocator) Error!void {
+        try self.sheet.parse(gpa, self.css_text.items);
+        var chain: [max_depth]Tag = undefined;
+        var ends: [max_depth]u32 = undefined;
+        var depth: usize = 0;
+        for (self.nodes.items, 0..) |*node, i| {
+            while (depth > 0 and ends[depth - 1] <= i) depth -= 1;
+            if (node.element == .chars) continue;
+            chain[depth] = self.tag(@intCast(i));
+            ends[depth] = node.end;
+            depth += 1;
+            const first: u32 = @intCast(self.decls.items.len);
+            try self.sheet.cascade(gpa, chain[0..depth], &self.decls);
+            node.decls = .{ first, @intCast(self.decls.items.len) };
+        }
+    }
+};
+
+fn localName(name: []const u8) []const u8 {
+    const colon = std.mem.lastIndexOfScalar(u8, name, ':') orelse return name;
+    return name[colon + 1 ..];
+}
+
+// --- Property values -------------------------------------------------------
+
+pub const Url = struct { id: []const u8, rest: []const u8 };
+
+/// `url(#id)` at the start of a value, quoted or not, and what follows it.
+/// Null when it isn't a url at all. One that leaves this file is refused.
+pub fn parseUrl(raw: []const u8) Error!?Url {
+    const v = trim(raw);
+    if (v.len < 4 or !std.ascii.eqlIgnoreCase(v[0..4], "url(")) return null;
+    const close = std.mem.indexOfScalar(u8, v, ')') orelse return error.InvalidSvg;
+    var inner = trim(v[4..close]);
+    for ([_][]const u8{ "\"", "'", "&quot;", "&apos;", "&#34;", "&#39;" }) |quote| {
+        if (inner.len >= 2 * quote.len and std.mem.startsWith(u8, inner, quote) and std.mem.endsWith(u8, inner, quote)) {
+            inner = trim(inner[quote.len .. inner.len - quote.len]);
+            break;
+        }
+    }
+    if (inner.len == 0 or inner[0] != '#') return error.UnsupportedSvg;
+    return .{ .id = inner[1..], .rest = trim(v[close + 1 ..]) };
+}
+
+/// What a relative length is relative to: percentages of `ref`, and the
+/// element's font size.
+pub const Context = struct { ref: f64 = 0, font: f64 = 16 };
+
+pub fn unitFactor(unit: []const u8, ref: f64, font: f64) Error!f64 {
+    if (unit.len == 0 or std.ascii.eqlIgnoreCase(unit, "px")) return 1;
+    if (std.mem.eql(u8, unit, "%")) return ref / 100;
+    const units = .{
+        .{ "in", 96.0 },        .{ "cm", 96.0 / 2.54 }, .{ "mm", 96.0 / 25.4 }, .{ "q", 96.0 / 101.6 },
+        .{ "pt", 96.0 / 72.0 }, .{ "pc", 16.0 },        .{ "rem", 16.0 },
+    };
+    inline for (units) |u| if (std.ascii.eqlIgnoreCase(unit, u[0])) return u[1];
+    if (std.ascii.eqlIgnoreCase(unit, "em")) return font;
+    if (std.ascii.eqlIgnoreCase(unit, "ex") or std.ascii.eqlIgnoreCase(unit, "ch")) return font / 2;
+    for (unit) |c| if (!std.ascii.isAlphabetic(c)) return error.InvalidSvg;
+    return error.UnsupportedSvg; // vw, vh, vmin and friends
+}
+
+pub fn parseLength(raw: []const u8, ref: f64, font: f64, list: bool) Error!f64 {
+    var rest = trim(raw);
+    const value = try svg_path.number(&rest);
+    var end: usize = 0;
+    while (end < rest.len and (std.ascii.isAlphabetic(rest[end]) or rest[end] == '%')) end += 1;
+    const factor = try unitFactor(rest[0..end], ref, font);
+    if (!list and trim(rest[end..]).len != 0) return error.InvalidSvg;
+    const out = value * factor;
+    if (!std.math.isFinite(out) or @abs(out) > 1e9) return error.SvgTooLarge;
+    return out;
+}
+
+pub fn parseTransform(raw: []const u8, viewport: [2]f64, font: f64) Error!svg_path.Matrix {
+    var rest = raw;
+    const Matrix = svg_path.Matrix;
+    var out: Matrix = .{};
+    while (true) {
+        rest = std.mem.trimStart(u8, rest, " \t\r\n,");
+        if (rest.len == 0) return out;
+        var end: usize = 0;
+        while (end < rest.len and std.ascii.isAlphabetic(rest[end])) end += 1;
+        const name = rest[0..end];
+        rest = std.mem.trimStart(u8, rest[end..], " \t\r\n");
+        if (rest.len == 0 or rest[0] != '(') return error.InvalidSvg;
+        rest = rest[1..];
+        const Arg = struct { v: f64, unit: []const u8 };
+        var args: [6]Arg = undefined;
+        var n: usize = 0;
+        while (true) {
+            rest = std.mem.trimStart(u8, rest, " \t\r\n");
+            if (rest.len > 0 and rest[0] == ')') {
+                rest = rest[1..];
+                break;
+            }
+            if (n >= 6) return error.InvalidSvg;
+            const v = try svg_path.number(&rest);
+            var u: usize = 0;
+            while (u < rest.len and (std.ascii.isAlphabetic(rest[u]) or rest[u] == '%')) u += 1;
+            args[n] = .{ .v = v, .unit = rest[0..u] };
+            rest = rest[u..];
+            n += 1;
+        }
+        const len = struct {
+            fn at(a: Arg, ref: f64, f: f64) Error!f64 {
+                return a.v * try unitFactor(a.unit, ref, f);
+            }
+            fn plain(a: Arg) Error!f64 {
+                if (std.mem.eql(u8, a.unit, "%")) return a.v / 100;
+                if (a.unit.len != 0) return error.InvalidSvg;
+                return a.v;
+            }
+            fn angle(a: Arg) Error!f64 {
+                if (a.unit.len == 0 or std.ascii.eqlIgnoreCase(a.unit, "deg")) return a.v * std.math.pi / 180;
+                if (std.ascii.eqlIgnoreCase(a.unit, "rad")) return a.v;
+                if (std.ascii.eqlIgnoreCase(a.unit, "grad")) return a.v * std.math.pi / 200;
+                if (std.ascii.eqlIgnoreCase(a.unit, "turn")) return a.v * 2 * std.math.pi;
+                return error.InvalidSvg;
+            }
+        };
+        const m: Matrix = if (std.mem.eql(u8, name, "matrix") and n == 6) .{
+            .a = try len.plain(args[0]),
+            .b = try len.plain(args[1]),
+            .c = try len.plain(args[2]),
+            .d = try len.plain(args[3]),
+            .e = try len.plain(args[4]),
+            .f = try len.plain(args[5]),
+        } else if (std.mem.eql(u8, name, "translate") and (n == 1 or n == 2)) .{
+            .e = try len.at(args[0], viewport[0], font),
+            .f = if (n == 2) try len.at(args[1], viewport[1], font) else 0,
+        } else if (std.mem.eql(u8, name, "translateX") and n == 1) .{
+            .e = try len.at(args[0], viewport[0], font),
+        } else if (std.mem.eql(u8, name, "translateY") and n == 1) .{
+            .f = try len.at(args[0], viewport[1], font),
+        } else if (std.mem.eql(u8, name, "scale") and (n == 1 or n == 2)) .{
+            .a = try len.plain(args[0]),
+            .d = if (n == 2) try len.plain(args[1]) else try len.plain(args[0]),
+        } else if (std.mem.eql(u8, name, "scaleX") and n == 1) .{ .a = try len.plain(args[0]) } else if (std.mem.eql(u8, name, "scaleY") and n == 1) .{ .d = try len.plain(args[0]) } else if (std.mem.eql(u8, name, "rotate") and (n == 1 or n == 3)) blk: {
+            const t = try len.angle(args[0]);
+            const rot: Matrix = .{ .a = @cos(t), .b = @sin(t), .c = -@sin(t), .d = @cos(t) };
+            if (n == 1) break :blk rot;
+            const cx = try len.at(args[1], viewport[0], font);
+            const cy = try len.at(args[2], viewport[1], font);
+            break :blk (Matrix{ .e = cx, .f = cy }).mul(rot).mul(.{ .e = -cx, .f = -cy });
+        } else if (std.mem.eql(u8, name, "skewX") and n == 1) .{ .c = @tan(try len.angle(args[0])) } else if (std.mem.eql(u8, name, "skewY") and n == 1) .{ .b = @tan(try len.angle(args[0])) } else return error.InvalidSvg;
+        if (!m.finite()) return error.InvalidSvg;
+        out = out.mul(m);
+    }
 }
 
 /// Inherited presentation state. `opacity` already includes every
@@ -485,8 +1081,17 @@ pub const Paint = struct {
     display_none: bool = false,
     /// This element's own opacity, for a child's `opacity:inherit`.
     element_opacity: f64 = 1,
+    /// The id of a gradient or pattern. `fill` and `stroke` then hold only
+    /// the fallback for a reference that leads nowhere.
+    fill_ref: ?[]const u8 = null,
+    stroke_ref: ?[]const u8 = null,
+    /// What `context-fill` and `context-stroke` mean inside a marker or a
+    /// `<use>`: the paint of whatever brought it here.
+    context: [2]Source = @splat(.{}),
 
-    pub fn inherit(self: Paint, tag: Tag) Error!Paint {
+    pub const Source = struct { color: ?[3]u8 = null, alpha: f64 = 1, ref: ?[]const u8 = null };
+
+    pub fn inherit(self: Paint, tag: Tag, about: Context) Error!Paint {
         var out = self;
         out.element_opacity = 1;
 
@@ -507,14 +1112,17 @@ pub const Paint = struct {
         }
         const current = Color{ .rgb = out.color, .alpha = out.color_alpha };
         if (tag.property("fill")) |raw|
-            try applyPaint(raw, current, &out.fill, &out.fill_alpha, .{ 0, 0, 0 });
+            try out.applyPaint(raw, current, .fill);
         if (tag.property("stroke")) |raw|
-            try applyPaint(raw, current, &out.stroke, &out.stroke_alpha, null);
+            try out.applyPaint(raw, current, .stroke);
         if (tag.property("stroke-width")) |raw| {
             const v = trim(raw);
             if (try wide(v)) |w| {
                 if (w == .initial) out.stroke_width = 1;
-            } else out.stroke_width = try parseLength(v);
+            } else {
+                out.stroke_width = try parseLength(v, about.ref, about.font, false);
+                if (out.stroke_width < 0) return error.InvalidSvg;
+            }
         }
         if (tag.property("fill-opacity")) |raw| try applyAlpha(raw, &out.fill_opacity);
         if (tag.property("stroke-opacity")) |raw| try applyAlpha(raw, &out.stroke_opacity);
@@ -560,6 +1168,49 @@ pub const Paint = struct {
         }
         return out;
     }
+
+    /// Give a child content that stands in for this element's paint.
+    pub fn sources(self: Paint) [2]Source {
+        return .{
+            .{ .color = self.fill, .alpha = self.fill_alpha, .ref = self.fill_ref },
+            .{ .color = self.stroke, .alpha = self.stroke_alpha, .ref = self.stroke_ref },
+        };
+    }
+
+    fn applyPaint(self: *Paint, raw: []const u8, current: Color, which: enum { fill, stroke }) Error!void {
+        var v = trim(raw);
+        var out: Source = .{};
+        if (try wide(v)) |w| {
+            if (w != .initial) return;
+            if (which == .fill) out.color = .{ 0, 0, 0 };
+        } else if (std.ascii.eqlIgnoreCase(v, "context-fill")) {
+            out = self.context[0];
+        } else if (std.ascii.eqlIgnoreCase(v, "context-stroke")) {
+            out = self.context[1];
+        } else {
+            if (try parseUrl(v)) |url| {
+                out.ref = url.id;
+                v = if (url.rest.len > 0) url.rest else "none";
+            }
+            if (!std.ascii.eqlIgnoreCase(v, "none")) {
+                const c = if (std.ascii.eqlIgnoreCase(v, "currentColor")) current else try parseColor(v);
+                out.color = c.rgb;
+                out.alpha = c.alpha;
+            }
+        }
+        switch (which) {
+            .fill => {
+                self.fill = out.color;
+                self.fill_alpha = out.alpha;
+                self.fill_ref = out.ref;
+            },
+            .stroke => {
+                self.stroke = out.color;
+                self.stroke_alpha = out.alpha;
+                self.stroke_ref = out.ref;
+            },
+        }
+    }
 };
 
 const Wide = enum { inherit, initial, unset };
@@ -579,25 +1230,6 @@ fn isIdentifier(v: []const u8) bool {
         if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80)) return false;
     }
     return true;
-}
-
-fn applyPaint(raw: []const u8, current: Color, target: *?[3]u8, alpha: *f64, initial: ?[3]u8) Error!void {
-    const v = trim(raw);
-    if (try wide(v)) |w| {
-        if (w == .initial) {
-            target.* = initial;
-            alpha.* = 1;
-        }
-        return;
-    }
-    if (std.ascii.eqlIgnoreCase(v, "none")) {
-        target.* = null;
-        alpha.* = 1;
-        return;
-    }
-    const c = if (std.ascii.eqlIgnoreCase(v, "currentColor")) current else try parseColor(v);
-    target.* = c.rgb;
-    alpha.* = c.alpha;
 }
 
 fn applyAlpha(raw: []const u8, target: *f64) Error!void {
@@ -639,7 +1271,7 @@ fn parseNumber(s: []const u8) Error!f64 {
     return v;
 }
 
-fn parseAlpha(s: []const u8) Error!f64 {
+pub fn parseAlpha(s: []const u8) Error!f64 {
     const v = if (std.mem.endsWith(u8, s, "%"))
         (try parseNumber(s[0 .. s.len - 1])) / 100
     else
@@ -647,32 +1279,9 @@ fn parseAlpha(s: []const u8) Error!f64 {
     return std.math.clamp(v, 0, 1);
 }
 
-/// Absolute lengths in user units (px), at CSS's 96 per inch. Relative
-/// and percentage lengths need context this layer doesn't have.
-fn parseLength(s: []const u8) Error!f64 {
-    const end = numberEnd(s) orelse return error.InvalidSvg;
-    const value = try parseNumber(s[0..end]);
-    const unit = s[end..];
-    const units = [_]struct { []const u8, f64 }{
-        .{ "", 1 },             .{ "px", 1 },           .{ "in", 96 },
-        .{ "cm", 96.0 / 2.54 }, .{ "mm", 96.0 / 25.4 }, .{ "q", 96.0 / 101.6 },
-        .{ "pt", 96.0 / 72.0 }, .{ "pc", 16 },
-    };
-    for (units) |u| {
-        if (std.ascii.eqlIgnoreCase(unit, u[0])) {
-            const result = value * u[1];
-            if (!std.math.isFinite(result) or @abs(result) > max_magnitude) return error.SvgTooLarge;
-            if (result < 0) return error.InvalidSvg;
-            return result;
-        }
-    }
-    if (std.mem.eql(u8, unit, "%") or isIdentifier(unit)) return error.UnsupportedSvg;
-    return error.InvalidSvg;
-}
+pub const Color = struct { rgb: [3]u8, alpha: f64 = 1 };
 
-const Color = struct { rgb: [3]u8, alpha: f64 = 1 };
-
-fn parseColor(v: []const u8) Error!Color {
+pub fn parseColor(v: []const u8) Error!Color {
     if (v.len == 0) return error.InvalidSvg;
     if (v[0] == '#') return parseHex(v[1..]);
     if (std.mem.indexOfScalar(u8, v, '(')) |open| {
@@ -871,7 +1480,7 @@ test "stream rejects externals, bad syntax, and unbounded input" {
         .{ "<!DOCTYPE svg><!DOCTYPE svg><svg/>", error.InvalidSvg },
         .{ "<svg/><!DOCTYPE svg>", error.InvalidSvg },
         .{ "<?xml-stylesheet href=\"x.css\"?><svg/>", error.UnsupportedSvg },
-        .{ "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><svg/>", error.UnsupportedSvg },
+        .{ "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><svg a=\"é\"/>", error.UnsupportedSvg },
         .{ "<svg>&nbsp;</svg>", error.InvalidSvg },
         .{ "<svg>&#0;</svg>", error.InvalidSvg },
         .{ "<svg>&#xD800;</svg>", error.InvalidSvg },
@@ -919,20 +1528,20 @@ test "inline style wins, important wins more, debris is dropped" {
 test "paint inherits, compounds opacity, and resolves currentColor late" {
     const group = try (Paint{}).inherit(try tagOf(
         "<g color=\"steelblue\" opacity=\"0.5\" stroke=\"#12345678\" stroke-width=\"0.5pt\" fill-rule=\"evenodd\">",
-    ));
+    ), .{});
     try std.testing.expect(group.evenodd);
     try std.testing.expectApproxEqAbs(@as(f64, 0.5 * 96.0 / 72.0), group.stroke_width, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0x78) / 255, group.stroke_alpha, 1e-9);
 
-    const child = try group.inherit(try tagOf("<rect fill=\"currentColor\" opacity=\"50%\"/>"));
+    const child = try group.inherit(try tagOf("<rect fill=\"currentColor\" opacity=\"50%\"/>"), .{});
     try std.testing.expectEqual([3]u8{ 0x46, 0x82, 0xb4 }, child.fill.?);
     try std.testing.expectEqual(@as(f64, 0.25), child.opacity);
     // A color declared alongside wins for currentColor, in any order;
     // a fresh color also sheds the inherited translucency.
-    const recolored = try group.inherit(try tagOf("<rect style=\"stroke:currentColor;color:rgb(1 2 3)\" />"));
+    const recolored = try group.inherit(try tagOf("<rect style=\"stroke:currentColor;color:rgb(1 2 3)\" />"), .{});
     try std.testing.expectEqual([3]u8{ 1, 2, 3 }, recolored.stroke.?);
     try std.testing.expectEqual(@as(f64, 1), recolored.stroke_alpha);
-    const reset = try group.inherit(try tagOf("<rect fill=\"none\" stroke=\"initial\" fill-rule=\"initial\"/>"));
+    const reset = try group.inherit(try tagOf("<rect fill=\"none\" stroke=\"initial\" fill-rule=\"initial\"/>"), .{});
     try std.testing.expect(reset.fill == null and reset.stroke == null and !reset.evenodd);
 }
 
@@ -944,28 +1553,88 @@ test "colors, lengths, and their failure modes" {
     try std.testing.expectEqual([3]u8{ 0, 128, 0 }, (try parseColor("hsl(120, 100%, 25%)")).rgb);
     try std.testing.expectEqual([3]u8{ 0, 128, 0 }, (try parseColor("GREEN")).rgb);
     try std.testing.expectEqual(@as(f64, 0), (try parseColor("transparent")).alpha);
-    try std.testing.expectEqual(@as(f64, 96), try parseLength("1in"));
-    try std.testing.expectEqual(@as(f64, 2), try parseLength("2.0PX"));
+    try std.testing.expectEqual(@as(f64, 96), try parseLength("1in", 0, 16, false));
+    try std.testing.expectEqual(@as(f64, 2), try parseLength("2.0PX", 0, 16, false));
+    try std.testing.expectEqual(@as(f64, 20), try parseLength("2em", 0, 10, false));
+    try std.testing.expectEqual(@as(f64, 5), try parseLength("10%", 50, 16, false));
     try std.testing.expectError(error.UnsupportedSvg, parseColor("url(#gradient) red"));
     try std.testing.expectError(error.UnsupportedSvg, parseColor("var(--c)"));
     try std.testing.expectError(error.UnsupportedSvg, parseColor("rgb(calc(1) 2 3)"));
-    try std.testing.expectError(error.UnsupportedSvg, parseLength("2em"));
-    try std.testing.expectError(error.UnsupportedSvg, parseLength("10%"));
+    try std.testing.expectError(error.UnsupportedSvg, parseLength("2vw", 0, 16, false));
+    try std.testing.expectError(error.InvalidSvg, (Paint{}).inherit(try tagOf("<g stroke-width=\"-1\"/>"), .{}));
     try std.testing.expectError(error.InvalidSvg, parseColor("#ab"));
     try std.testing.expectError(error.InvalidSvg, parseColor("banana"));
     try std.testing.expectError(error.InvalidSvg, parseNumber("inf"));
-    try std.testing.expectError(error.InvalidSvg, parseLength("-1"));
     try std.testing.expectError(error.SvgTooLarge, parseNumber("1e10"));
     try std.testing.expectError(error.SvgTooLarge, parseNumber("1e999"));
     try std.testing.expectEqual(@as(f64, 1), try parseAlpha("2")); // CSS clamps
 }
 
 test "display none is final, visibility can come back" {
-    const gone = try (Paint{}).inherit(try tagOf("<g style=\"display:none\">"));
-    const still = try gone.inherit(try tagOf("<rect display=\"inline\" visibility=\"visible\"/>"));
+    const gone = try (Paint{}).inherit(try tagOf("<g style=\"display:none\">"), .{});
+    const still = try gone.inherit(try tagOf("<rect display=\"inline\" visibility=\"visible\"/>"), .{});
     try std.testing.expect(still.hidden);
-    const unseen = try (Paint{}).inherit(try tagOf("<g visibility=\"hidden\">"));
+    const unseen = try (Paint{}).inherit(try tagOf("<g visibility=\"hidden\">"), .{});
     try std.testing.expect(unseen.hidden);
-    try std.testing.expect(!(try unseen.inherit(try tagOf("<rect visibility=\"visible\"/>"))).hidden);
-    try std.testing.expectError(error.UnsupportedSvg, (Paint{}).inherit(try tagOf("<rect fill=\"url(#g)\"/>")));
+    try std.testing.expect(!(try unseen.inherit(try tagOf("<rect visibility=\"visible\"/>"), .{})).hidden);
+}
+
+test "paint references keep their id and fallback" {
+    const plain = try (Paint{}).inherit(try tagOf("<rect fill=\"url( '#g' )\" stroke=\"url(#h) red\"/>"), .{});
+    try std.testing.expectEqualStrings("g", plain.fill_ref.?);
+    try std.testing.expect(plain.fill == null);
+    try std.testing.expectEqualStrings("h", plain.stroke_ref.?);
+    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, plain.stroke.?);
+    // A fresh colour sheds an inherited reference.
+    try std.testing.expect((try plain.inherit(try tagOf("<rect fill=\"blue\"/>"), .{})).fill_ref == null);
+    try std.testing.expectError(error.UnsupportedSvg, (Paint{}).inherit(try tagOf("<rect fill=\"url(other.svg#g)\"/>"), .{}));
+}
+
+test "internal entities expand within bounds and never reach outside" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const plain = "<!DOCTYPE svg PUBLIC \"[\" \"x\"><svg/>";
+    try std.testing.expectEqual(plain.ptr, (try expand(gpa, &out, plain)).ptr);
+    try std.testing.expectEqualStrings(
+        "<?xml version=\"1.0\"?><!DOCTYPE svg><svg a=\"xAy\"><!--&b;-->&amp;A</svg>",
+        try expand(gpa, &out, "<?xml version=\"1.0\"?><!DOCTYPE svg [<!-- ] --><!ENTITY a \"A\"><!ATTLIST svg b CDATA \">\">" ++
+            "<!ENTITY b 'x&a;y'>]><svg a=\"&b;\"><!--&b;-->&amp;&a;</svg>"),
+    );
+    const bad = [_]struct { []const u8, Error }{
+        .{ "<!DOCTYPE svg [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><svg/>", error.UnsupportedSvg },
+        .{ "<!DOCTYPE svg [<!ENTITY % x \"y\">]><svg/>", error.UnsupportedSvg },
+        .{ "<!DOCTYPE svg [<!ENTITY x \"y\"", error.InvalidSvg },
+        .{ "<!DOCTYPE svg [", error.InvalidSvg },
+        .{ "<!DOCTYPE svg [<!ELEMENT a", error.InvalidSvg },
+    };
+    for (bad) |case| try std.testing.expectError(case[1], expand(gpa, &out, case[0]));
+
+    // A billion laughs stops at the first bound; a cycle stays unresolved.
+    var bomb: std.Io.Writer.Allocating = .init(gpa);
+    defer bomb.deinit();
+    try bomb.writer.writeAll("<!DOCTYPE svg [<!ENTITY a0 \"ha\">");
+    for (1..30) |i| try bomb.writer.print("<!ENTITY a{d} \"&a{d};&a{d};&a{d};\">", .{ i, i - 1, i - 1, i - 1 });
+    try bomb.writer.writeAll("]><svg>&a29;</svg>");
+    try std.testing.expectError(error.SvgTooLarge, expand(gpa, &out, bomb.written()));
+    var doc: Document = .{};
+    defer doc.deinit(gpa);
+    try std.testing.expectError(error.InvalidSvg, doc.parse(gpa, "<!DOCTYPE svg [<!ENTITY a \"&b;\"><!ENTITY b \"&a;\">]><svg><text>&b;</text></svg>"));
+}
+
+test "a document knows ids, namespaces and siblings" {
+    const gpa = std.testing.allocator;
+    var doc: Document = .{};
+    defer doc.deinit(gpa);
+    try doc.parse(gpa, "<svg xmlns:i='urn:ink' xmlns:s='http://www.w3.org/2000/svg'><i:view><g/></i:view>" ++
+        "<s:g id='a' class='x'><text>hi<tspan>there</tspan></text></s:g><style>.x{fill:red}</style><chars/></svg>");
+    var it = doc.children(0);
+    try std.testing.expectEqual(.foreign, doc.element(it.next().?));
+    const g = it.next().?;
+    try std.testing.expectEqual(.g, doc.element(g));
+    try std.testing.expectEqual(g, doc.find("a").?);
+    try std.testing.expectEqualStrings("red", doc.tag(g).property("fill").?);
+    try std.testing.expectEqual(.style, doc.element(it.next().?));
+    try std.testing.expectEqual(.unknown, doc.element(it.next().?));
+    try std.testing.expect(it.next() == null);
 }

@@ -160,16 +160,43 @@ const Cell = struct {
     tail: bool = false,
 };
 
+// One page redraw can alternate a large journal item with many small ones.
+// Wait for sustained underuse before dropping a buffer, and keep headroom
+// for the busiest of those recent frames. No old contents need copying.
+const Retention = struct {
+    const window = 128;
+    quiet: usize = 0,
+    peak: usize = 0,
+
+    fn trim(self: *Retention, comptime T: type, list: *std.ArrayList(T), gpa: std.mem.Allocator) void {
+        self.peak = @max(self.peak, list.items.len);
+        if (list.capacity <= 1024 * 1024 / @sizeOf(T) or self.peak > list.capacity / 4) {
+            self.* = .{};
+            return;
+        }
+        self.quiet += 1;
+        if (self.quiet < window) return;
+        const keep = self.peak * 2;
+        self.* = .{};
+        const smaller = std.ArrayList(T).initCapacity(gpa, keep) catch return;
+        list.deinit(gpa);
+        list.* = smaller;
+    }
+};
+
 /// One frame's cells plus the bytes of every cluster drawn into them.
 ///
 /// A canvas copies the clusters it keeps, so text passed to a view may be
 /// freed or reused as soon as the call returns. `begin` clears the cells
-/// and bytes but keeps their capacity, which makes steady-state frames
-/// allocation-free after the largest one; bytes belonging to cells that a
+/// and bytes but reuses capacity except after sustained underuse of a
+/// large buffer. Steady frames need no allocations; bytes from cells a
 /// later draw overwrote stay orphaned until the next `begin`.
 pub const Canvas = struct {
     gpa: std.mem.Allocator,
     cells: std.ArrayList(Cell) = .empty,
+    cell_usage: Retention = .{},
+    byte_usage: Retention = .{},
+    setup_usage: Retention = .{},
     bytes: std.ArrayList(u8) = .empty,
     /// Trusted escape bytes the frame's cells need sent first — a
     /// graphics image transmission, say. `write` emits them ahead of
@@ -189,6 +216,8 @@ pub const Canvas = struct {
     /// forgetful of them.
     pub fn takeSetups(self: *Canvas, gpa: std.mem.Allocator, into: *std.ArrayList(u8)) !void {
         try into.appendSlice(gpa, self.setups.items);
+        // Account for setups drained before begin samples this frame.
+        self.setup_usage.peak = @max(self.setup_usage.peak, self.setups.items.len);
         self.setups.clearRetainingCapacity();
     }
 
@@ -208,7 +237,12 @@ pub const Canvas = struct {
     /// previous frame intact.
     pub fn begin(self: *Canvas, size: terminal.Size) !View {
         const count = std.math.mul(usize, size.cols, size.rows) catch return error.OutOfMemory;
+        // Only discard storage once the new frame is guaranteed to fit.
         try self.cells.resize(self.gpa, count);
+        self.cell_usage.trim(Cell, &self.cells, self.gpa);
+        self.byte_usage.trim(u8, &self.bytes, self.gpa);
+        self.setup_usage.trim(u8, &self.setups, self.gpa);
+        self.cells.items.len = count;
         self.cols = size.cols;
         self.rows = size.rows;
         @memset(self.cells.items, .{});
@@ -358,6 +392,7 @@ pub const View = struct {
         for (self.canvas.cells.items[row..][0..@min(cols, self.cols - x)]) |*cell| {
             if (style.fg != .default) cell.style.fg = style.fg;
             if (style.dim) cell.style.dim = true;
+            if (style.bold) cell.style.bold = true;
         }
     }
 
@@ -541,6 +576,39 @@ test "text keeps long clusters and drops controls and invalid bytes" {
     // clusters don't claim a cell.
     try std.testing.expectEqual(4, try view.text(0, 3, "👍\u{200d}\xffx\x07\u{301}\u{200b}y", .{}));
     try expectRender(&canvas, clusters ++ "\na[31mb\nab(cd e�\n👍xy");
+}
+
+test "large buffers survive mixed redraws but shrink after sustained small frames" {
+    const a = std.testing.allocator;
+    var canvas = Canvas.init(a);
+    defer canvas.deinit();
+    var drained: std.ArrayList(u8) = .empty;
+    defer drained.deinit(a);
+    const large = terminal.Size{ .cols = 200, .rows = 200 };
+    const small = terminal.Size{ .cols = 4, .rows = 1 };
+    const payload = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(payload);
+    @memset(payload, 'a');
+    for (0..2) |_| {
+        _ = try canvas.begin(large);
+        try canvas.bytes.appendSlice(a, payload);
+        try canvas.addSetup(payload);
+        drained.clearRetainingCapacity();
+        try canvas.takeSetups(a, &drained);
+        for (0..Retention.window - 1) |_| _ = try canvas.begin(small);
+        try std.testing.expect(canvas.cells.capacity >= large.cols * large.rows);
+        try std.testing.expect(canvas.bytes.capacity >= payload.len);
+        try std.testing.expect(canvas.setups.capacity >= payload.len);
+    }
+    var view = try canvas.begin(small);
+    _ = try view.text(0, 0, "abc", .{});
+    view = try canvas.begin(small);
+    _ = try view.text(0, 0, "界", .{});
+    try std.testing.expect(canvas.cells.capacity < large.cols * large.rows);
+    try std.testing.expect(canvas.bytes.capacity < payload.len);
+    try std.testing.expect(canvas.setups.capacity < payload.len);
+    try std.testing.expectEqualSlices(u8, payload, drained.items);
+    try expectRender(&canvas, "界");
 }
 
 test "empty frames, overflow, and allocation reuse across frames" {
