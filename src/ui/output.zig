@@ -147,26 +147,30 @@ pub const Output = struct {
             .tool_start => |t| {
                 try o.endLine();
                 try o.textDiagram(t.diagram);
-                try o.err.print("[{s}] ", .{t.name});
+                try o.err.writeAll("[");
+                try o.writeLabel(t.name);
+                try o.err.writeAll("] ");
                 try printable(o.err, firstLine(t.display, 160));
                 try o.err.writeByte('\n');
             },
             .tool_end => |t| if (!t.ok) {
-                try o.err.print("[{s} failed] ", .{t.name});
+                try o.err.writeAll("[");
+                try o.writeLabel(t.name);
+                try o.err.writeAll(" failed] ");
                 try printable(o.err, failureLine(t.output, 200));
                 try o.err.writeByte('\n');
             },
             .agent_start => |t| {
                 try o.endLine();
                 try indent(o.err, t.depth);
-                try o.err.writeAll("[subagent] ");
+                try o.err.writeAll("[Subagent] ");
                 try printable(o.err, firstLine(t.label, 100));
                 try o.err.writeByte('\n');
             },
             .agent_end => |t| {
                 try o.endLine();
                 try indent(o.err, t.depth);
-                try o.err.print("[subagent {s} ", .{if (t.ok) "done" else "failed"});
+                try o.err.print("[Subagent {s} ", .{if (t.ok) "done" else "failed"});
                 try duration(o.err, t.elapsed_ms);
                 try o.err.writeAll("] ");
                 try printable(o.err, firstLine(t.label, 100));
@@ -184,6 +188,14 @@ pub const Output = struct {
             },
             .done => try o.endLine(),
         }
+    }
+
+    /// A tool label for the headless log. The event keeps the machine
+    /// name, since JSON and the model still need that spelling.
+    fn writeLabel(o: *Output, name: []const u8) Writer.Error!void {
+        const copy = o.allocator.dupe(u8, name) catch return error.WriteFailed;
+        defer o.allocator.free(copy);
+        try printable(o.err, titleCase(copy));
     }
 
     /// Headless stdout stays the answer alone, so an execute diagram joins
@@ -333,6 +345,7 @@ pub const Output = struct {
             if (role.len > 0) {
                 try o.setBuffer(&entry.name, "subagent ");
                 entry.name.appendSlice(o.allocator, role) catch return error.WriteFailed;
+                entry.name.shrinkRetainingCapacity(titleCase(entry.name.items).len);
             }
             try o.prepare();
             try o.renderActivities();
@@ -1171,8 +1184,10 @@ pub const Output = struct {
         entry.about.clearRetainingCapacity();
         // Event slices die with the call that produced them, and a tool
         // outlives that call, so its row owns copies in reused buffers.
+        // The name becomes its label here, once, rather than on every redraw.
         try o.setBuffer(&entry.id, id);
         try o.setBuffer(&entry.name, name);
+        entry.name.shrinkRetainingCapacity(titleCase(entry.name.items).len);
         try o.setBuffer(&entry.detail, detail);
     }
 
@@ -1947,13 +1962,45 @@ const Activity = struct {
     context: u64 = 0,
     step: std.ArrayList(u8) = .empty,
     id: std.ArrayList(u8) = .empty,
+    /// The row label, already title-cased. Events and JSON keep the
+    /// machine name, so comparisons here use the label's spelling.
     name: std.ArrayList(u8) = .empty,
     detail: std.ArrayList(u8) = .empty,
     /// A subagent's role, model, system prompt and role prompt, tab-separated.
     about: std.ArrayList(u8) = .empty,
 };
 
-/// A role name shares the column with "subagent".
+/// A tool's machine name as the label a person reads: `bash` becomes
+/// `Bash`, and `read_file` becomes `Read File`. It rewrites the buffer in
+/// place and returns the label, which is shorter when separators collapse.
+/// Interior casing survives, since `Skill` and `readFile` already say how
+/// they want to look, and a few initialisms title case alone would mangle
+/// keep their capitals.
+fn titleCase(name: []u8) []u8 {
+    const separators = "_- \t\r\n";
+    var out: usize = 0;
+    var i: usize = 0;
+    while (i < name.len) {
+        while (i < name.len and std.mem.findScalar(u8, separators, name[i]) != null) i += 1;
+        if (i == name.len) break;
+        if (out > 0) {
+            name[out] = ' ';
+            out += 1;
+        }
+        const start = out;
+        while (i < name.len and std.mem.findScalar(u8, separators, name[i]) == null) : (i += 1) {
+            name[out] = name[i];
+            out += 1;
+        }
+        const word = name[start..out];
+        if (std.ascii.eqlIgnoreCase(word, "api") or std.ascii.eqlIgnoreCase(word, "lsp") or std.ascii.eqlIgnoreCase(word, "mcp")) {
+            for (word) |*c| c.* = std.ascii.toUpper(c.*);
+        } else word[0] = std.ascii.toUpper(word[0]);
+    }
+    return name[0..out];
+}
+
+/// A role name shares the column with "Subagent".
 fn nameRoom(entry: *const Activity, cols: usize) usize {
     return if (entry.kind == .agent) @max(16, @min(41, cols / 3)) else 16;
 }
@@ -2256,7 +2303,7 @@ fn drawDetail(view: tui.View, entry: *const Activity, detail: []const u8, line: 
         used = @max(used, at + 1);
     }
     // Task labels and search queries are writing, not commands.
-    const prose = entry.kind == .agent or std.mem.eql(u8, std.mem.trim(u8, entry.name.items, " \t\r\n"), "search");
+    const prose = entry.kind == .agent or std.mem.eql(u8, std.mem.trim(u8, entry.name.items, " \t\r\n"), "Search");
     const from = @intFromPtr(line.ptr) - @intFromPtr(detail.ptr);
     var tokens: tui.highlight.Tokens = .{ .text = detail, .lang = if (prose) .prose else .shell };
     var x: usize = 0;
@@ -2281,7 +2328,7 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
     var cursor = x + 2;
     if (cursor >= cols) return;
     const raw = std.mem.trim(u8, entry.name.items, " \t\r\n");
-    const name = if (running and std.mem.eql(u8, raw, "execute")) "Running" else raw;
+    const name = if (running and std.mem.eql(u8, raw, "Execute")) "Running" else raw;
     // The command is the news and the tool name is furniture, so the
     // emphasis follows the detail.
     cursor += tui.drawPreview(view.sub(cursor, row, @min(nameRoom(entry, cols), cols - cursor), 1), name, dim_style) catch return error.WriteFailed;
@@ -2861,6 +2908,72 @@ test "todo panel respects row budgets across normal, short, tiny, resized, and h
     try testing.expectEqual(@as(usize, 0), o.todoCount());
 }
 
+test "tool labels title-case everywhere a person reads them" {
+    const testing = std.testing;
+    for ([_][2][]const u8{
+        .{ "bash", "Bash" },
+        .{ "execute", "Execute" },
+        .{ "search", "Search" },
+        .{ "read_file", "Read File" },
+        .{ "bash_input", "Bash Input" },
+        .{ "web_search", "Web Search" },
+        .{ "read_code", "Read Code" },
+        .{ "patch_file", "Patch File" },
+        .{ "subagent review", "Subagent Review" },
+        .{ "mcp__lsp--api", "MCP LSP API" },
+        // Casing somebody already chose survives.
+        .{ "Skill", "Skill" },
+        .{ "readFile", "ReadFile" },
+        .{ "  bash  ", "Bash" },
+        .{ "", "" },
+    }) |case| {
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..case[0].len], case[0]);
+        try testing.expectEqualStrings(case[1], titleCase(buf[0..case[0].len]));
+    }
+
+    var out_buf: [32768]u8 = undefined;
+    var err_buf: [4096]u8 = undefined;
+    var plain_buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var err = Writer.fixed(&err_buf);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+
+    // A `!` command, an ordinary tool, and a settled row long enough to
+    // wrap, which draws its name away from the one-line path.
+    try o.beginCommand("git status");
+    try o.endCommand("clean\n");
+    try o.emit(.{ .tool_start = .{ .id = "1", .name = "search", .arguments = "{}", .display = "editing a file" } });
+    try o.emit(.{ .tool_end = .{ .id = "1", .name = "search", .ok = true, .output = "noise" } });
+    try o.emit(.{ .tool_start = .{ .id = "2", .name = "read_file", .arguments = "{}", .display = "src/ui/output.zig and enough detail that the settled row wraps onto a second line here" } });
+    try o.emit(.{ .tool_end = .{ .id = "2", .name = "read_file", .ok = true, .output = "noise" } });
+    try o.emit(.done);
+    const rendered = plainText(out.buffered(), &plain_buf);
+    try expectPlain(rendered, "Bash  git status");
+    try expectPlain(rendered, "✓ Search  editing a file");
+    try expectPlain(rendered, "✓ Read File  src/ui/output.zig");
+    for ([_][]const u8{ "read_file", "✓ search", "bash  git" }) |raw|
+        try testing.expectEqual(@as(?usize, null), std.mem.find(u8, rendered, raw));
+
+    // The headless log reads the same way, failures and subagents included.
+    out = Writer.fixed(&out_buf);
+    err = Writer.fixed(&err_buf);
+    o.mode = .text;
+    try o.emit(.{ .tool_start = .{ .id = "3", .name = "bash", .arguments = "{}", .display = "zig build" } });
+    try o.emit(.{ .tool_end = .{ .id = "3", .name = "read_file", .ok = false, .output = "nope\n[exited with code 1]" } });
+    try o.emit(.{ .agent_start = .{ .depth = 1, .label = "inspect parser" } });
+    try o.emit(.{ .agent_end = .{ .depth = 1, .ok = true, .elapsed_ms = 1200, .label = "inspect parser" } });
+    try testing.expectEqualStrings("[Bash] zig build\n[Read File failed] nope\n  [Subagent] inspect parser\n  [Subagent done 1.2s] inspect parser\n", err.buffered());
+
+    // JSON is for machines, so its name doesn't move.
+    out = Writer.fixed(&out_buf);
+    o.mode = .json;
+    try o.emit(.{ .tool_start = .{ .id = "4", .name = "read_file", .arguments = "{}", .display = "src/a.zig" } });
+    try testing.expect(std.mem.find(u8, out.buffered(), "\"name\":\"read_file\"") != null);
+}
+
 test "the terminal keeps the conversation and failure tails, not machinery" {
     const testing = std.testing;
     var out_buf: [16384]u8 = undefined;
@@ -2890,12 +3003,12 @@ test "the terminal keeps the conversation and failure tails, not machinery" {
     }
     try expectPlain(rendered, "  ⠋ thinking…");
     try expectPlain(rendered, "● Looking.\n");
-    try expectPlain(rendered, "  ⠋ execute  ls src …");
-    try expectPlain(rendered, "    ⠋ subagent  inspect parser");
-    try expectPlain(rendered, "    ✓ subagent  inspect parser · 1.2s\n");
-    try expectPlain(rendered, "  ✓ execute  ls src …\n");
+    try expectPlain(rendered, "  ⠋ Execute  ls src …");
+    try expectPlain(rendered, "    ⠋ Subagent  inspect parser");
+    try expectPlain(rendered, "    ✓ Subagent  inspect parser · 1.2s\n");
+    try expectPlain(rendered, "  ✓ Execute  ls src …\n");
     // The reply first appears live, then commits in the same place.
-    try expectPlain(rendered, "  ✗ execute  zig build\n    │ … src/a.zig:1: error: nope\n    │ const x = y;\n    │ [exited with code 3]\n\n● Fixed.");
+    try expectPlain(rendered, "  ✗ Execute  zig build\n    │ … src/a.zig:1: error: nope\n    │ const x = y;\n    │ [exited with code 3]\n\n● Fixed.");
     try testing.expect(std.mem.endsWith(u8, rendered, "● Fixed.\n\n"));
 }
 
@@ -2926,8 +3039,8 @@ test "interrupted turns defer to the notice and machine events stay complete" {
     try o.finishTurn();
     const rendered = plainText(out.buffered(), &plain_buf);
     try expectPlain(rendered, "● Working\n");
-    try expectPlain(rendered, "  ⠋ execute  zig build");
-    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, rendered, "✗ execute"));
+    try expectPlain(rendered, "  ⠋ Execute  zig build");
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, rendered, "✗ Execute"));
     try testing.expectEqual(@as(?usize, null), std.mem.find(u8, rendered, "[interrupted by"));
     try testing.expect(std.mem.endsWith(u8, rendered, "\n! interrupted\n\n"));
     // The blank owed to the tool left with it; the notice brought one.
@@ -3047,11 +3160,11 @@ test "activity gets room after narration and failure tails wrap" {
     try o.emit(.done);
 
     const rendered = plainText(out.buffered(), &plain_buf);
-    try testing.expect(std.mem.startsWith(u8, rendered, "  ⠋ execute  zig build"));
-    try expectPlain(rendered, "  ✗ execute  zig build\n    │ src/renderer.zig:123: error: the compiler diagnostic is much longer than\n    │ a narrow terminal can show\n    │ [exited with code 3]\n\n");
+    try testing.expect(std.mem.startsWith(u8, rendered, "  ⠋ Execute  zig build"));
+    try expectPlain(rendered, "  ✗ Execute  zig build\n    │ src/renderer.zig:123: error: the compiler diagnostic is much longer than\n    │ a narrow terminal can show\n    │ [exited with code 3]\n\n");
     // One blank after narration, then tools stay tight among themselves.
-    try expectPlain(rendered, "● Trying again.\n\n  ⠋ execute  one");
-    try expectPlain(rendered, "  ✓ execute  one\n  ⠋ execute  two");
+    try expectPlain(rendered, "● Trying again.\n\n  ⠋ Execute  one");
+    try expectPlain(rendered, "  ✓ Execute  one\n  ⠋ Execute  two");
     // Wrapped diagnostic and exit status, plus the huge line capped at
     // three rows and its exit status: seven railed rows and no flood.
     try testing.expectEqual(@as(usize, 7), std.mem.count(u8, rendered, "│"));
@@ -3084,8 +3197,8 @@ test "the unterminated line stays live and commits when the turn moves on" {
 
     rendered = plainText(out.buffered(), &plain_buf);
     try expectPlain(rendered, "● partial-done and bold\n  Next");
-    try expectPlain(rendered, "  Next\n\n  ⠋ execute  ls");
-    try expectPlain(rendered, "  ✓ execute  ls\n");
+    try expectPlain(rendered, "  Next\n\n  ⠋ Execute  ls");
+    try expectPlain(rendered, "  ✓ Execute  ls\n");
     // Once committed, an unclosed marker reads literally again.
     try expectPlain(rendered, "\n● tail without newline **unclosed\n\n");
 }
@@ -3176,7 +3289,7 @@ test "an execute Mermaid detail commits above its tool row" {
     const rendered = plainText(out.buffered(), &plain_buf);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "│ driver ├"));
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, "answer"));
-    try testing.expect(std.mem.find(u8, rendered, "compare │").? < std.mem.find(u8, rendered, "execute  zig build test").?);
+    try testing.expect(std.mem.find(u8, rendered, "compare │").? < std.mem.find(u8, rendered, "Execute  zig build test").?);
 
     // Headless keeps the same fallback on stderr, never in the answer.
     out = Writer.fixed(&out_buf);
@@ -3310,7 +3423,7 @@ test "silent work names its phase, tasks and current child command" {
     try o.emit(.{ .notice = "interrupted" });
     try o.finishTurn();
     try testing.expectEqual(@as(usize, 0), o.tty.active);
-    for ([_][]const u8{ "Running", "subagent", "Waiting" }) |stale|
+    for ([_][]const u8{ "Running", "Subagent", "Waiting" }) |stale|
         try testing.expectEqual(@as(?usize, null), std.mem.find(u8, liveFrame(&ed), stale));
 
     try o.beginTurn();
@@ -3519,7 +3632,7 @@ test "the composer holds the bottom through streaming, tools, menu and modal" {
     // The footer names the newest command; the subagent keeps its own
     // spinner, task and command above.
     try testing.expect(std.mem.find(u8, lastRow(liveFrame(&ed)), "Running grep") != null);
-    try expectPlain(liveFrame(&ed), "subagent");
+    try expectPlain(liveFrame(&ed), "Subagent");
     try expectPlain(liveFrame(&ed), "inspect parser");
 
     // A menu opening and closing doesn't move the bottom row.
@@ -3700,7 +3813,7 @@ test "a finished subagent shows its role, model and prompts" {
     try Output.childProgress(&o, "end\t101\t1\t1200");
     try testing.expect(std.mem.find(u8, out.written(), "\x1b[2J") == null);
     const seen = plainText(out.written(), &plain);
-    for ([_][]const u8{ "✓ subagent review  check the diff · 1.2s", "model          big-1", "system prompt  mcode built-in, 9.0 KB", "role prompt    Be strict." }) |wanted|
+    for ([_][]const u8{ "✓ Subagent Review  check the diff · 1.2s", "model          big-1", "system prompt  mcode built-in, 9.0 KB", "role prompt    Be strict." }) |wanted|
         try expectPlain(seen, wanted);
     for ([_]usize{ 1, 8, 20, 40 }) |cols| for (o.tty.journal.entries.items) |*entry| switch (entry.item) {
         .activity => |*a| try o.drawCommitted(cols, &a.entry, a.ok, a.suffix, a.top),

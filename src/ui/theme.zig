@@ -191,7 +191,7 @@ pub fn use(t: ?*const Theme) void {
 
 /// mcode's colours as a canvas palette. The indexed entries are the
 /// ones the interface actually draws with — the lavender frame, the
-/// pink banner, blue paths, syntax from a language server, the usage
+/// pink headings, blue paths, syntax from a language server, the usage
 /// charts — and a scheme that missed one would leave a stray colour
 /// from the terminal's cube sitting in the middle of it.
 fn palette(t: *const Theme) tui.Palette {
@@ -214,7 +214,7 @@ fn palette(t: *const Theme) tui.Palette {
         .{ 180, t.orange }, // parameters
         .{ 203, t.red }, // a usage chart part
         .{ 209, t.orange }, // a usage chart part
-        .{ 212, t.pink }, // banner, headings, shell frame
+        .{ 212, t.pink }, // headings, shell frame
         .{ 215, t.orange }, // running subagents, output tokens
         .{ 221, t.yellow }, // queued tasks, a usage chart part
         .{ 240, t.muted }, // free context

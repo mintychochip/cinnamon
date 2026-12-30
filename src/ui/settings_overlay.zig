@@ -1512,10 +1512,9 @@ fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
             _ = try tui.drawSpans(v.sub(0, row, v.cols, 1), spans, .{ .wrap = .none });
         }
     }.draw;
-    try line(view, 0, &.{.{ .text = " ◆ mcode", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }});
-    try line(view, 1, &.{ .{ .text = " › ", .style = .{ .fg = .green, .bold = true } }, .{ .text = "fix the failing test" } });
-    try line(view, 3, &.{ .{ .text = " ● ", .style = .{ .fg = .{ .indexed = 141 }, .bold = true } }, .{ .text = "Found it: the cache kept a stale entry." } });
-    try line(view, 4, &.{
+    try line(view, 0, &.{ .{ .text = " › ", .style = .{ .fg = .green, .bold = true } }, .{ .text = "fix the failing test" } });
+    try line(view, 2, &.{ .{ .text = " ● ", .style = .{ .fg = .{ .indexed = 141 }, .bold = true } }, .{ .text = "Found it: the cache kept a stale entry." } });
+    try line(view, 3, &.{
         .{ .text = "     " },
         .{ .text = "const", .style = .{ .fg = .magenta } },
         .{ .text = " ttl = " },
@@ -1523,8 +1522,8 @@ fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
         .{ .text = "; " },
         .{ .text = "// fresh", .style = dim },
     });
-    try line(view, 5, &.{ .{ .text = " ✓ ", .style = good }, .{ .text = "execute  ", .style = dim }, .{ .text = "zig build test" } });
-    try line(view, 6, &.{
+    try line(view, 4, &.{ .{ .text = " ✓ ", .style = good }, .{ .text = "Execute  ", .style = dim }, .{ .text = "zig build test" } });
+    try line(view, 5, &.{
         .{ .text = "   ● ", .style = good },
         .{ .text = "Edit ", .style = .{ .bold = true } },
         .{ .text = "src/cache.zig", .style = .{ .fg = .{ .indexed = 75 } } },
@@ -1533,25 +1532,25 @@ fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
         .{ .text = " " },
         .{ .text = "-1", .style = bad },
     });
-    try line(view, 7, &.{ .{ .text = " ✗ ", .style = bad }, .{ .text = "execute  ", .style = dim }, .{ .text = "zig build docs" } });
-    if (view.rows > 8) {
+    try line(view, 6, &.{ .{ .text = " ✗ ", .style = bad }, .{ .text = "Execute  ", .style = dim }, .{ .text = "zig build docs" } });
+    if (view.rows > 7) {
         // The composer frame is the colour somebody will look at most.
-        for ([_]struct { usize, []const u8, []const u8 }{ .{ 8, "╭", "╮" }, .{ 10, "╰", "╯" } }) |edge| {
+        for ([_]struct { usize, []const u8, []const u8 }{ .{ 7, "╭", "╮" }, .{ 9, "╰", "╯" } }) |edge| {
             if (edge[0] >= view.rows) continue;
             _ = try view.text(1, edge[0], edge[1], frame);
             for (2..view.cols -| 1) |x| _ = try view.text(x, edge[0], "─", frame);
             _ = try view.text(view.cols - 1, edge[0], edge[2], frame);
         }
-        try line(view, 9, &.{
+        try line(view, 8, &.{
             .{ .text = " │", .style = frame },
             .{ .text = " › ", .style = .{ .fg = .green, .bold = true } },
             .{ .text = "Ask mcode…", .style = .{ .italic = true } },
         });
-        if (view.rows > 9) _ = try view.text(view.cols - 1, 9, "│", frame);
+        if (view.rows > 8) _ = try view.text(view.cols - 1, 8, "│", frame);
     }
-    if (theme.shade(.user)) |s| view.sub(0, 1, view.cols, 1).tint(s);
-    if (theme.shade(.ok)) |s| view.sub(0, 5, view.cols, 2).tint(s);
-    if (theme.shade(.failed)) |s| view.sub(0, 7, view.cols, 1).tint(s);
+    if (theme.shade(.user)) |s| view.sub(0, 0, view.cols, 1).tint(s);
+    if (theme.shade(.ok)) |s| view.sub(0, 4, view.cols, 2).tint(s);
+    if (theme.shade(.failed)) |s| view.sub(0, 6, view.cols, 1).tint(s);
     // Last, so it only fills the cells no block claimed.
     if (theme.page(candidate)) |s| view.tint(s);
 }

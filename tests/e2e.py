@@ -211,7 +211,7 @@ check("one turn edited both files",
       and (tmp / "g.txt").read_text() == "two\n" and len(mock.requests) == 2,
       mock.requests)
 check("answer on stdout, tools on stderr",
-      r.stdout == "Looking. \nDone.\n" and "[execute]" in r.stderr, repr((r.stdout, r.stderr)))
+      r.stdout == "Looking. \nDone.\n" and "[Execute]" in r.stderr, repr((r.stdout, r.stderr)))
 body = mock.requests[1][0]
 messages = body["messages"]
 check("the model only sees execute and search",
@@ -237,7 +237,7 @@ r = run("-p", "show the harness")
 check("execute mmd draws above the tool line",
       r.stdout == "Diagram done.\n"
       and r.stderr.count("│ driver ├") == 1
-      and r.stderr.index("│ driver ├") < r.stderr.index("[execute]")
+      and r.stderr.index("│ driver ├") < r.stderr.index("[Execute]")
       and r.stderr.count("answer") == 2
       and mock.requests[1][0]["messages"][-1]["content"].endswith("checked\n"),
       repr((r.stdout, r.stderr, mock.requests)))
@@ -1329,8 +1329,8 @@ def send(data):
 
 
 startup = read_until("double Ctrl-C exits")
-check("interactive startup clears before the banner",
-      startup.index(b"\x1b[H\x1b[2J") < startup.index("◆ mcode".encode())
+check("interactive startup clears to an empty transcript",
+      b"\x1b[H\x1b[2J" in startup and "◆ mcode".encode() not in startup
       and b"\x1b[3J" not in startup, startup)
 send("asd")
 read_until("asd")
@@ -1397,8 +1397,8 @@ send("after clear\r")
 time.sleep(0.1)
 send(" ./new \r")                    # waits for the running turn, then resets
 read_until("Clear kept context.")
-read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
-read_until("◆ mcode")
+read_until("\x1b[H\x1b[2J")          # /new clears to an empty transcript
+read_until("Ask mcode…")
 check("paths, pasted commands and /clear keep context",
       mock.requests[6][0]["messages"][-1]["content"] == "/tmp/file"
       and mock.requests[7][0]["messages"][-1]["content"] == "/new\nplease explain"
@@ -1409,11 +1409,11 @@ check("paths, pasted commands and /clear keep context",
 send("fresh one\r")
 read_until("Fresh one.")
 send("/new\r")
-read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
-read_until("◆ mcode")
+read_until("\x1b[H\x1b[2J")          # /new clears to an empty transcript
+read_until("Ask mcode…")
 send("/new\r")                       # resetting an empty conversation is fine
-read_until("\x1b[H\x1b[2J")          # /new clears back to the banner
-read_until("◆ mcode")
+read_until("\x1b[H\x1b[2J")          # /new clears to an empty transcript
+read_until("Ask mcode…")
 send("fresh two\r")
 read_until("Fresh two.")
 first, fresh = mock.requests[0][0], mock.requests[10][0]
@@ -2605,7 +2605,7 @@ check("the panel previews a theme on the session itself, and the next start keep
       and b"48;2;51;53;68" in repainted and b"shell before the theme" in repainted
       and theme_exit == 0 and proc.wait(timeout=5) == 0
       and json.loads(settings_file.read_text())["theme"] == "dracula"
-      and b"38;2;255;121;198" in restarted
+      and b"38;2;189;147;249" in restarted and "◆ mcode".encode() not in restarted
       and headless_themed.returncode == 0 and "\x1b" not in headless_themed.stdout,
       (bad_theme.stdout, bad_theme.stderr, preview[-400:], restored[-400:], repainted[-400:],
        restarted[:400], headless_themed.stdout, settings_file.read_text()))
@@ -2685,19 +2685,19 @@ def pump(needle=None, settle=.2):
             if needle: raise AssertionError(f"no {needle!r} on screen: {screen.lines()}")
             return screen.lines()
 lines = pump("double Ctrl-C exits")
-check("the idle composer sits at the bottom under the banner",
-      "◆ mcode" in lines[0] and lines[12].startswith("╭") and "Ask mcode…" in lines[13]
+check("the idle composer sits at the bottom of an empty screen",
+      not any("◆ mcode" in x for x in lines) and lines[12].startswith("╭") and "Ask mcode…" in lines[13]
       and lines[14].startswith("╰") and "double Ctrl-C exits" in lines[15], lines)
 send("go wide\r")
 lines = pump("Waiting for model")
 check("the spinner lives in the footer while the model waits",
       "Waiting for model" in lines[15] and "Enter steers" in lines[15]
-      and lines[12].startswith("╭") and "› go wide" in lines[2], lines)
+      and lines[12].startswith("╭") and "› go wide" in lines[0], lines)
 bottom_gate.set()
 lines = pump("Running until")
 check("tools keep their row and the footer names the command",
       "Running until" in lines[15] and lines[12].startswith("╭")
-      and any("Running" in x and "until" in x for x in lines[3:12]), lines)
+      and any("Running" in x and "until" in x for x in lines[1:12]), lines)
 send("/")
 lines = pump("Start a fresh")
 check("a menu grows upward, never past the bottom",
@@ -3113,7 +3113,7 @@ check("completed task list settles to one summary line",
 send("leave stale\r")
 pump("Left unfinished.")
 send("/new\r")
-pump("◆ mcode")
+pump(settle=.4)
 send("after new\r")
 lines = pump("Fresh turn.")
 check("/new clears unfinished tasks",

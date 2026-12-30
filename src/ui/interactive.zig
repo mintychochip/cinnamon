@@ -89,13 +89,6 @@ const Printer = struct {
         p.ed.committed(rows);
         try p.out.recordSpans(spans, wrap);
     }
-
-    /// Just the name: the prompt footer carries the model and shortcuts,
-    /// and repeating them here made both places look like debug metadata.
-    fn banner(p: *Printer) !void {
-        try p.commit(&.{.{ .text = "◆ mcode\n\n", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .none);
-        try p.w.flush();
-    }
 };
 
 /// Names a plugin command can't take.
@@ -515,7 +508,6 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         try w.splatByteAll('\n', rows);
     }
     try ed.clearScreen();
-    try printer.banner();
     for (agent.plugins.problems) |problem| try printer.commit(&.{ .{ .text = "  " }, .{ .text = "✗ ", .style = .{ .fg = .red } }, .{ .text = problem } }, .words);
     if (agent.plugins.problems.len > 0) try ed.blankLine();
     try w.flush();
@@ -689,7 +681,6 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     agent.out.clearTodo();
                     agent.out.clearStats();
                     try ed.clearScreen();
-                    try printer.banner();
                     cleared = true;
                 },
                 .clear => {

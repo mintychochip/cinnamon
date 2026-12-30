@@ -17,10 +17,9 @@ Without arguments on a terminal it opens an interactive session. With
 
 At the interactive prompt, type `/help` to list commands. Both `/new` and
 `./new` start a fresh conversation with the same model and project
-instructions, clearing the screen back to the banner and clearing any active
-task list. `/todo` hides or shows the live task panel, even while a turn is
-running. Prompts are still available with Up, but the model no longer sees
-the previous turns.
+instructions, clearing the screen and any active task list. `/todo` hides or
+shows the live task panel, even while a turn is running. Prompts are still
+available with Up, but the model no longer sees the previous turns.
 
 Transcript blocks carry a quiet shade, and replies have none. Finished tools,
 subagents and `!` output share one neutral that barely lifts off the
