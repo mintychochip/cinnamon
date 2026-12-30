@@ -18,7 +18,7 @@ Non-interactive runs (including `-p`, `--json` and pipes) do not check
 folder trust. Only run them in folders you trust.
 
 Approving a folder says nothing about the ones above it. An `AGENTS.md`
-between the repository root and the folder you're in is used only if its own
+or `CLAUDE.md` between the repository root and the folder you're in is used only if its own
 folder is trusted too. Otherwise noah doesn't open it, and names it when it
 starts. This holds for non-interactive runs and subagents as well. To use the
 repository's instructions from its subfolders, run

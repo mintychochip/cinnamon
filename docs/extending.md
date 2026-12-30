@@ -21,12 +21,38 @@ project's skills, from the current directory up to the repository root. As with
 `AGENTS.md`, folders above the current one count only if you've trusted them,
 and the nearest skill wins when two share a name.
 
-`noah settings set skills all` adds your personal skills from
-`~/.agents/skills`, or from `NOAH_SKILLS_DIR`. They're off by default because
+Skills written for other coding agents work too. noah reads these folders, and
+the first one wins when a name repeats at the same level:
+
+- in a project: `.agents/skills`, `.claude/skills`, `.codex/skills`,
+  `.cursor/skills`, `.gemini/skills`, `.github/skills`, `.opencode/skills`
+- in your home folder: the same, but `~/.copilot/skills` and
+  `~/.config/opencode/skills` in place of the last two
+
+As in Claude Code, a skill in `.claude/skills` without a description uses its
+first paragraph. Older `.claude/commands/*.md` files aren't read.
+
+`noah settings set skills all` adds your personal skills from those home
+folders, or from only `NOAH_SKILLS_DIR` if it's set. They're off by default because
 the list goes out with every request, whether or not a skill applies: 38 of
 them added about 4,000 input tokens each time. Descriptions are cut at 300
 bytes, and past 12 KiB the rest are listed by name only.
 `noah settings set skills off` lists none.
+
+To keep a skill for certain [model roles](settings.md#model-roles), name them in its
+frontmatter:
+
+    ---
+    name: review-checklist
+    description: Use when reviewing a diff.
+    roles: review, scout
+    ---
+
+Only subagents started with one of those roles see it. `default` means the main
+agent and subagents without a role, so add it to include them. Without `roles`,
+every agent sees the skill. If the nearest of two skills with the same name is
+for other roles, the next one is listed instead. `roles` only decides what gets
+listed; it doesn't stop an agent from reading the file.
 
 Skills marked `disable-model-invocation: true` aren't listed. noah says which
 ones it left out because their `SKILL.md` can't be read or has no description.

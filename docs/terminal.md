@@ -8,6 +8,8 @@ instructions, clearing the screen and any active task list. `/todo` hides or
 shows the live task panel, even while a turn is running. Prompts are still
 available with Up, but the model no longer sees the previous turns.
 
+## Christmas mode and the pet
+
 Christmas mode starts automatically in December. Snow falls across the welcome
 screen around a centered Noah banner. Send a prompt and the banner shrinks
 to a single greeting in the transcript. To disable Christmas mode, choose **Off**
@@ -25,6 +27,8 @@ to send it rolling. With
 He blinks, wanders about and waves when clicked. The choice is saved; `noah
 settings set pet on` does the same. He steps out while a turn runs, while a
 preview is pinned, and in panes too short to spare his seven rows.
+
+## The transcript
 
 The transcript paints a background only behind the lines an edit or write
 adds (green) and removes (red), stronger behind the words that changed within
@@ -90,6 +94,8 @@ you: the model gets the same results as before, headless tool lines use the
 same readable display, and `--json` still carries every full event, exact
 command included in the arguments.
 
+## The prompt
+
 Press Ctrl-G at an empty prompt to search commands by name or description,
 including plugin commands. Arrows, clicks and the wheel select; Enter inserts
 the command without running it. Edit it or press Enter again to submit.
@@ -130,6 +136,8 @@ date, a routing variant, an internal codename — stays exactly as the
 provider spelled it. Other terminals, tmux included, and custom endpoints
 keep the exact `provider/model`, which `/model` also always shows in its
 picker.
+
+## Images, CAD models and video
 
 Ctrl-V pastes an image from the clipboard, using `wl-paste` on Wayland or
 `xclip` on X11. It shows as a small picture icon in your text, and
@@ -173,6 +181,8 @@ Pin again to replay or reconnect, or `/unpin` to stop.
 To try it, pin `/pin /tmp/bracket.step` and run
 `python3 examples/live-step/revisions.py bracket /tmp/bracket.step` from another
 shell. The same demo also accepts `enclosure` and `knob`.
+
+## Slash commands
 
 - `/clear` clears the screen without resetting the conversation (Ctrl-L).
 - `/handoff [next task]` starts a fresh conversation and immediately
@@ -391,6 +401,8 @@ shell. The same demo also accepts `enclosure` and `knob`.
   start, the running session stays as it was. The task panel isn't carried.
 - `/exit` or `/quit` closes noah. Esc or Ctrl-C stops the current turn;
   double Ctrl-C also exits.
+
+### Shortcuts
 
 Two shortcuts work without a slash:
 

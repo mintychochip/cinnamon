@@ -1,0 +1,26 @@
+# Model picker radar
+
+`/model` shows [Artificial Analysis](https://artificialanalysis.ai/) percentiles
+for the highlighted release when space and all four results are available.
+The initial snapshot comes from the [public leaderboard](https://artificialanalysis.ai/leaderboards/models).
+The picker reads embedded data, never calls an API, and needs no credentials.
+
+Clockwise from the top: Intelligence Index, output tokens per second, low
+Intelligence Index cost per task, and low time to first token. Higher ranks
+are better; 100 is best among complete releases, 0 is last, and ties share
+the midpoint. These are not raw scores or provider-specific measurements.
+If multiple configurations share a slug, all values come from the complete
+configuration with the highest intelligence, not the selected thinking setting.
+
+## Refresh
+
+Check [API usage and redistribution terms](https://artificialanalysis.ai/data-api/docs#attribution)
+before publishing. Without a key, the workflow reads the public leaderboard.
+To prefer the documented free API, set the repository Actions secret `AA_API_KEY`.
+If a configured key fails, the job fails rather than silently switching sources.
+Allow the workflow to push to the default branch. **Refresh model radar** runs Mondays at 05:17 UTC
+or manually under Actions. It commits `src/ui/model_radar.tsv` only on changes.
+Rebuild to pick up a new snapshot.
+
+Locally, run `python3 scripts/model_radar.py` (optionally with `AA_API_KEY` set).
+`python3 tests/model_radar.py` tests the refresh without credentials.

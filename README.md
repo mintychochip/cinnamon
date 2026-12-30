@@ -80,6 +80,10 @@ before it puts anything back.
 - [Extending noah](docs/extending.md): skills, plugins, language servers, editors and the browser
 - [How it works](docs/how-it-works.md): the two tools, subagents, traces and measurements
 
+`zig build docs` turns these pages into a searchable site in `zig-out/docs`, which
+opens straight from disk. It needs Python 3. A new page or `##` section also
+needs a line in `NAV` in `docs/build.py`, which sets the order.
+
 ## Not here yet
 
 Automatic compaction in subagents and `-p` runs (a full context window
@@ -94,6 +98,7 @@ prompts, and anything but Linux.
     python3 tests/skills.py  # which skills reach the prompt; needs pexpect
     python3 tests/lsp_rename.py  # mock language server; run after zig build
     tests/browser.sh      # real Chrome in a sandbox; needs bubblewrap
+    python3 docs/build.py --check  # broken links, undocumented slash commands
 
 The end-to-end script covers parallel scripts and subagents, search and guide stops,
 connection reuse, JSONL events, tool traces, usage across all three protocols,

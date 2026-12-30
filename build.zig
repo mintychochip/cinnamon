@@ -39,6 +39,11 @@ pub fn build(b: *std.Build) void {
     browser_ab.setCwd(b.path("tests"));
     b.step("test-browser-ab", "Check trusted E2E latency against Playwright").dependOn(&browser_ab.step);
 
+    const docs = b.addSystemCommand(&.{ "python3", "-B", "docs/build.py" });
+    docs.setCwd(b.path("."));
+    docs.has_side_effects = true;
+    b.step("docs", "Build the docs site into zig-out/docs").dependOn(&docs.step);
+
     const tests = b.addTest(.{
         .name = "noah-test",
         .root_module = b.createModule(.{

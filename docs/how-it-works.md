@@ -361,6 +361,11 @@ around: a model turn is the expensive unit, so independent work batches,
 dependent work waits for its join, and the next turn is saved for evidence
 that changes a decision.
 
+In a directory without an `AGENTS.md`, or with an empty one, noah reads its
+`CLAUDE.md` under the same rules. Where both have text, only `AGENTS.md` is
+used. `@path` imports in a `CLAUDE.md` aren't expanded, and
+`.claude/CLAUDE.md`, `CLAUDE.local.md` and `~/.claude/CLAUDE.md` aren't read.
+
 Commands run with your full permissions, without confirmation and without
 a sandbox.
 
@@ -399,7 +404,6 @@ shell form has no live conversation to show.
 The shell form reads no credentials and makes no network request. `/usage`
 never calls the model, but fetches that model list once for each connection,
 waiting at most 1.5 seconds. `/usage`
-graphs`/usage`
 graphs fourteen rolling 24-hour periods and scales each model against
 the largest, split into uncached input, cache reads and output; the shell form keeps the wider table.
 `NOAH_TRACE=0`, or `trace` set to `off` in settings, turns usage
