@@ -5,7 +5,7 @@ const std = @import("std");
 const tui = @import("tui");
 
 const christmas = [_]tui.Span{
-    .{ .text = "✦ Noah", .style = .{ .fg = .{ .indexed = 114 }, .bold = true } },
+    .{ .text = "✦ Cinnamon", .style = .{ .fg = .{ .indexed = 114 }, .bold = true } },
     .{ .text = "  Merry Christmas", .style = .{ .fg = .{ .indexed = 203 }, .bold = true } },
 };
 
@@ -21,11 +21,11 @@ pub fn drawChristmas(view: tui.View) !void {
 }
 
 const wordmark = [_][]const u8{
-    "██▄  ██ ▄█████▄ ▄█████▄ ██   ██",
-    "███▄ ██ ██   ██ ██   ██ ██   ██",
-    "██ █▄██ ██   ██ ███████ ███████",
-    "██  ███ ██   ██ ██   ██ ██   ██",
-    "██   ██ ▀█████▀ ██   ██ ██   ██",
+    "▄█████▄ ██ ██▄  ██ ██▄  ██ ▄█████▄ ██▄  ▄██ ▄█████▄ ██▄  ██",
+    "██   ▀▀ ██ ███▄ ██ ███▄ ██ ██   ██ ███▄▄███ ██   ██ ███▄ ██",
+    "██      ██ ██ █▄██ ██ █▄██ ███████ ██ ██ ██ ██   ██ ██ █▄██",
+    "██   ▄▄ ██ ██  ███ ██  ███ ██   ██ ██    ██ ██   ██ ██  ███",
+    "▀█████▀ ██ ██   ██ ██   ██ ██   ██ ██    ██ ▀█████▀ ██   ██",
 };
 const gold: tui.Style = .{ .fg = .{ .indexed = 221 }, .bold = true };
 const red: tui.Style = .{ .fg = .{ .indexed = 210 }, .bold = true };
@@ -59,7 +59,7 @@ pub fn welcome(view: tui.View) !void {
             try fir(view.sub(x + width + 3, y, 7, 5));
         }
     } else {
-        const name = "✦ Noah";
+        const name = "✦ Cinnamon";
         _ = try view.text((view.cols -| tui.textWidth(name)) / 2, y, name, .{ .fg = .{ .indexed = 114 }, .bold = true });
     }
     const greeting = "Merry Christmas";
@@ -95,7 +95,7 @@ test "Christmas welcome centers the wordmark and falls back to text in small pan
     for (wordmark) |line| try testing.expectEqual(tui.textWidth(wordmark[0]), tui.textWidth(line));
     for ([_]struct { cols: usize, height: usize, large: bool }{
         .{ .cols = 79, .height = 40, .large = true },
-        .{ .cols = 44, .height = 12, .large = true },
+        .{ .cols = 63, .height = 12, .large = true },
         .{ .cols = 33, .height = 15, .large = false },
         .{ .cols = 79, .height = 8, .large = false },
     }) |case| {
@@ -107,7 +107,7 @@ test "Christmas welcome centers the wordmark and falls back to text in small pan
         var lines = std.mem.splitScalar(u8, out.written(), '\n');
         const height: usize = if (case.large) 7 else 3;
         for (0..(case.height - height) / 2) |_| try testing.expectEqualStrings("", lines.next().?);
-        try testing.expect(std.mem.find(u8, lines.next().?, if (case.large) wordmark[0] else "✦ Noah") != null);
+        try testing.expect(std.mem.find(u8, lines.next().?, if (case.large) wordmark[0] else "✦ Cinnamon") != null);
         for (1..height - 1) |_| _ = lines.next();
         try testing.expect(std.mem.find(u8, lines.next().?, "Merry Christmas") != null);
     }

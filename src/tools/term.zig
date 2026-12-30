@@ -1,7 +1,7 @@
 //! `m.term`: terminals that outlive a script, for programs that need one.
 //!
-//! They live on noah's own tmux server, so nothing here can reach the
-//! user's other terminals or tmux sessions. `noah terminal` attaches the
+//! They live on cinnamon's own tmux server, so nothing here can reach the
+//! user's other terminals or tmux sessions. `cmn terminal` attaches the
 //! user to the same ones, which is how a terminal is shared.
 
 const std = @import("std");
@@ -17,7 +17,7 @@ const default_wait_s = 30;
 const wait_poll_ms = 200;
 
 pub const usage = "m.term start NAME [COMMAND] | job NAME COMMAND | send NAME TEXT | key NAME KEY... | read NAME [LINES] | wait NAME [TEXT [SECONDS]] | list | stop NAME";
-const session_format = "#{session_name}\t#{?session_attached,shared with the user,detached}\t#{pane_current_command}\t#{pane_current_path}#{?@noah_job,\tjob #{@noah_job},}";
+const session_format = "#{session_name}\t#{?session_attached,shared with the user,detached}\t#{pane_current_command}\t#{pane_current_path}#{?@cinnamon_job,\tjob #{@cinnamon_job},}";
 
 pub const Tmux = struct {
     arena: Allocator,
@@ -35,14 +35,14 @@ pub const Tmux = struct {
         });
     }
 };
-const base = [_][]const u8{ "tmux", "-L", "noah", "-f", "/dev/null" };
+const base = [_][]const u8{ "tmux", "-L", "cinnamon", "-f", "/dev/null" };
 
 /// A shell in here is a new root: it mustn't inherit a script's place in
 /// the agent tree, nor think it's nested in the user's tmux.
 pub fn cleanEnv(arena: Allocator, env: *const std.process.Environ.Map) !*std.process.Environ.Map {
     const copy = try arena.create(std.process.Environ.Map);
     copy.* = try env.clone(arena);
-    for ([_][]const u8{ "NOAH_AGENT_DEPTH", "NOAH_AGENT_ID", "NOAH_TRACE_RUN", "NOAH_TRACE_PARENT", "NOAH_STREAM_OPTIONS_REJECTED", "TMUX", "TMUX_PANE" }) |name|
+    for ([_][]const u8{ "CINNAMON_AGENT_DEPTH", "CINNAMON_AGENT_ID", "CINNAMON_TRACE_RUN", "CINNAMON_TRACE_PARENT", "CINNAMON_STREAM_OPTIONS_REJECTED", "TMUX", "TMUX_PANE" }) |name|
         _ = copy.swapRemove(name);
     return copy;
 }
@@ -87,7 +87,7 @@ fn command(t: Tmux, script_env: *const std.process.Environ.Map, args: []const []
             const r = try t.run(&.{ "new-session", "-d", "-s", name, "-x", "120", "-y", "40" });
             if (!r.term.success()) return failed(a, r);
             if (rest.len > 0) try typeLine(t, pane, try std.mem.join(a, " ", rest));
-            return done(a, "started {s}; the user can watch or type in it with: noah terminal {s}", .{ name, name });
+            return done(a, "started {s}; the user can watch or type in it with: cmn terminal {s}", .{ name, name });
         },
         .send => {
             if (rest.len != 1) return tools.failure(a, "usage: m.term send NAME TEXT", .{});
@@ -148,7 +148,7 @@ fn wait(t: Tmux, pane: []const u8, name: []const u8, rest: []const []const u8) !
             const shown = try screen(t, pane, 0);
             if (std.mem.find(u8, shown, text) != null) return .{ .ok = true, .text = shown };
         } else {
-            const r = try t.run(&.{ "display-message", "-p", "-t", pane, "#{pane_pid} #{@noah_job}" });
+            const r = try t.run(&.{ "display-message", "-p", "-t", pane, "#{pane_pid} #{@cinnamon_job}" });
             // A job shares its runner's process group, so ask the runner.
             const running = std.mem.endsWith(u8, std.mem.trimEnd(u8, r.stdout, "\n"), " " ++ job.running);
             idle = if (!running and try shellHasTerminal(t, r.stdout)) idle + 1 else 0;
@@ -182,11 +182,11 @@ pub fn shellHasTerminal(t: Tmux, described: []const u8) !bool {
     return std.mem.eql(u8, pgrp, fields.next() orelse return false);
 }
 
-/// `noah terminal [NAME]`: the user's end. Only returns on failure.
+/// `cmn terminal [NAME]`: the user's end. Only returns on failure.
 pub fn attach(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !u8 {
     if (!validName(name)) return error.InvalidName;
     const t: Tmux = .{ .arena = arena, .io = io, .env = try cleanEnv(arena, env) };
-    const hint = try std.fmt.allocPrint(arena, " noah can see and type here | {s} | Ctrl-B D leaves ", .{name});
+    const hint = try std.fmt.allocPrint(arena, " cinnamon can see and type here | {s} | Ctrl-B D leaves ", .{name});
     const target = try std.fmt.allocPrint(arena, "={s}:", .{name});
     if (!(try t.run(&.{ "has-session", "-t", target })).term.success()) {
         const r = try t.run(&.{ "new-session", "-d", "-s", name });

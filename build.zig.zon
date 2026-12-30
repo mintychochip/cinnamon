@@ -1,7 +1,7 @@
 .{
-    .name = .noah,
+    .name = .cinnamon,
     .version = "0.0.1",
     .minimum_zig_version = "0.17.0",
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
-    .fingerprint = 0x86b960bd7c48e42e,
+    .fingerprint = 0xba6e2523d2f761e7,
 }

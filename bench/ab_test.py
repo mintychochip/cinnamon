@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the default noah harness with one candidate on fresh fixtures.
+"""Compare the default cinnamon harness with one candidate on fresh fixtures.
 
 Measure elapsed time from the first launch through completion, including
 retries. Judge the final workspace separately, outside the latency clock.
@@ -47,7 +47,7 @@ class Task:
 
 @dataclass(frozen=True)
 class Config:
-    noah: Path
+    cinnamon: Path
     output: Path
     repeats: int = 3
     timeout: float = 300
@@ -336,7 +336,7 @@ def hashes(workspace: Path) -> dict[str, str]:
 def _root_tool_calls(run_dir: Path) -> int | None:
     """Root tool calls recorded so far; None when a trace line is mid-write."""
     count = 0
-    for f in (run_dir / "state/noah/traces").glob("*.jsonl"):
+    for f in (run_dir / "state/cinnamon/traces").glob("*.jsonl"):
         try:
             lines = f.read_text(errors="replace").splitlines()
         except OSError:
@@ -354,7 +354,7 @@ def _root_tool_calls(run_dir: Path) -> int | None:
 def _snapshotter(workspace: Path, run_dir: Path):
     """Copy the workspace at turn 0 and after each root tool call.
 
-    noah flushes a trace line when a tool result lands, and the next
+    cinnamon flushes a trace line when a tool result lands, and the next
     script can't start until the model answers, so polling the trace
     catches the workspace between turns without touching the product.
     Several calls landing inside one poll keep only the latest turn
@@ -406,20 +406,20 @@ def grade_progress(task: Task, run_dir: Path) -> list[dict]:
 def run_agent(config: Config, task: Task, workspace: Path, run_dir: Path, arm: str):
     env = dict(os.environ)
     # An inherited child-agent identity would corrupt both depth and traces.
-    for name in ("NOAH_AGENT_DEPTH", "NOAH_TRACE_RUN", "NOAH_TRACE_PARENT"):
+    for name in ("CINNAMON_AGENT_DEPTH", "CINNAMON_TRACE_RUN", "CINNAMON_TRACE_PARENT"):
         env.pop(name, None)
     env.update(
         # Skills are a setting rather than a harness. Every other arm leaves
         # them out, so A is the same prompt it always was.
-        NOAH_HARNESS="a" if arm == "skills" else arm,
-        NOAH_SKILLS="all" if arm == "skills" else "off",
-        NOAH_RETRIES="0",  # waits inside noah would count as wall time
-        NOAH_STATS_DIR=str(run_dir / "stats"),
+        CINNAMON_HARNESS="a" if arm == "skills" else arm,
+        CINNAMON_SKILLS="all" if arm == "skills" else "off",
+        CINNAMON_RETRIES="0",  # waits inside cinnamon would count as wall time
+        CINNAMON_STATS_DIR=str(run_dir / "stats"),
         XDG_STATE_HOME=str(run_dir / "state"),
         # Personal skills differ between machines, so they're opt-in here.
-        NOAH_SKILLS_DIR=str(config.skills_dir or ""),
+        CINNAMON_SKILLS_DIR=str(config.skills_dir or ""),
     )
-    command = [str(config.noah), *config.provider_args, "-p", task.prompt]
+    command = [str(config.cinnamon), *config.provider_args, "-p", task.prompt]
     snapshotter = _snapshotter(workspace, run_dir) if config.progress else None
     started_ms = time.time() * 1000
     started = time.perf_counter()
@@ -494,7 +494,7 @@ def _trace_records(path: Path) -> list[dict]:
 def read_tool_usage(run_dir: Path, expected_root_calls: int) -> dict | None:
     """Count completed root tool calls by name, never infer use from scripts."""
     try:
-        records = _trace_records(run_dir / "state/noah/traces")
+        records = _trace_records(run_dir / "state/cinnamon/traces")
         root = [record for record in records if record["depth"] == 0]
         if len(root) != expected_root_calls:
             return None
@@ -514,7 +514,7 @@ def read_tool_usage(run_dir: Path, expected_root_calls: int) -> dict | None:
 def count_skill_reads(run_dir: Path) -> int:
     """Root tool calls that named a SKILL.md. Listing the folder doesn't count."""
     return sum(r["depth"] == 0 and "SKILL.md" in json.dumps(r.get("arguments", ""))
-               for r in _trace_records(run_dir / "state/noah/traces"))
+               for r in _trace_records(run_dir / "state/cinnamon/traces"))
 
 
 def tool_usage_for_run(run_dir: Path, processes: list[dict]) -> dict | None:
@@ -590,8 +590,8 @@ def read_timing(run_dir: Path, run: dict) -> dict:
     if not run["stats_complete"]:
         return {}
     try:
-        tools = _trace_records(run_dir / "state/noah/traces")
-        requests = _trace_records(run_dir / "state/noah/requests")
+        tools = _trace_records(run_dir / "state/cinnamon/traces")
+        requests = _trace_records(run_dir / "state/cinnamon/requests")
         if len(tools) != run["tool_calls"]:
             return {}
         root_tools = [r for r in tools if r["depth"] == 0]
@@ -701,7 +701,7 @@ def read_tokens(run_dir: Path, requests: int) -> dict:
     totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     count = 0
     try:
-        for path in (run_dir / "state/noah/usage").glob("*.jsonl"):
+        for path in (run_dir / "state/cinnamon/usage").glob("*.jsonl"):
             with path.open() as stream:
                 for line in stream:
                     record = json.loads(line)
@@ -747,9 +747,9 @@ def grade(task: Task, workspace: Path) -> dict:
         # Require normal completion: importing a module that exits 0 early
         # must not silently skip the remaining assertions.
         program = ("import sys\nsys.path.insert(0, '.')\n" + code +
-                   "\nprint('noah: check completed')\n")
+                   "\nprint('cinnamon: check completed')\n")
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("PYTHON", "NOAH_"))}
+               if not k.startswith(("PYTHON", "CINNAMON_"))}
         process = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", program], cwd=workspace, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -757,7 +757,7 @@ def grade(task: Task, workspace: Path) -> dict:
         )
         try:
             output, _ = process.communicate(timeout=30)
-            ok = process.returncode == 0 and output.rstrip().endswith(b"noah: check completed")
+            ok = process.returncode == 0 and output.rstrip().endswith(b"cinnamon: check completed")
             detail = "" if ok else output[-2000:].decode(errors="replace") or "check exited early"
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
@@ -769,7 +769,7 @@ def grade(task: Task, workspace: Path) -> dict:
 
 def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
     run_dir = config.output / task.name / f"repeat-{repeat + 1}" / arm
-    # noah puts the cwd in the system prompt, so the agent must never work
+    # cinnamon puts the cwd in the system prompt, so the agent must never work
     # under a path that names the task, repeat, or arm. The labelled results
     # tree would also leave the other arm's solution and this runner (with
     # its checks) a few directories away in an unsandboxed shell. Work in an
@@ -791,10 +791,10 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
             attempts.append(finished - started)
             stderr = (scratch / "stderr.txt").read_bytes()
             failed = not timed_out and exit_code != 0
-            throttled = failed and re.search(rb"(?m)^noah: HTTP 429\b", stderr)
+            throttled = failed and re.search(rb"(?m)^cinnamon: HTTP 429\b", stderr)
             # provider.zig uses this exact prefix only for non-HTTP request
             # errors. Auth, protocol, and model failures don't get a restart.
-            transport = failed and re.search(rb"(?m)^noah: request failed: [A-Za-z]+$", stderr)
+            transport = failed and re.search(rb"(?m)^cinnamon: request failed: [A-Za-z]+$", stderr)
             if throttled and rate_limit_retries < config.rate_limit_retries:
                 rate_limit_retries += 1
                 print(f"  rate limited; waiting {config.rate_limit_wait:g}s "
@@ -898,7 +898,7 @@ def summarize(runs: list[dict], candidate: str) -> dict:
         if a and b and all(r["passed"] and r["stats_complete"] for r in (a, b)):
             pairs.append((a, b))
     # The runner invents sleeps and restarts after 429s and transport
-    # failures; noah itself had exited. Those failures don't erase a
+    # failures; cinnamon itself had exited. Those failures don't erase a
     # correct result, but they break the pair's timing conditions.
     latency_pairs = [(a, b) for a, b in pairs
                      if not any(r["rate_limit_retries"] or r["transport_retries"] for r in (a, b))]
@@ -956,12 +956,12 @@ def schedule(tasks, repeats: int, seed: int, candidate: str):
 def experiment(config: Config, tasks=TASKS, announce=print) -> dict:
     planned = schedule(tasks, config.repeats, config.seed, config.candidate)
     runs = []
-    binary_hash = sha256(config.noah.read_bytes())
+    binary_hash = sha256(config.cinnamon.read_bytes())
 
     def save() -> dict:
         result = {
             "created_utc": datetime.now(timezone.utc).isoformat(),
-            "noah": str(config.noah), "noah_sha256": binary_hash,
+            "cinnamon": str(config.cinnamon), "cinnamon_sha256": binary_hash,
             "provider_args": list(config.provider_args),
             "skills_dir": str(config.skills_dir) if config.skills_dir else None,
             "seed": config.seed, "repeats": config.repeats, "timeout": config.timeout,
@@ -1088,27 +1088,27 @@ def show(summary: dict) -> None:
 
 
 def self_test() -> None:
-    with tempfile.TemporaryDirectory(prefix="noah-ab-self-test-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="cinnamon-ab-self-test-") as tmp:
         root = Path(tmp)
-        stub = root / "noah"
+        stub = root / "cinnamon"
         stub.write_text(f'''#!{sys.executable}
 import json, os, sys, time
 from pathlib import Path
 marker = Path({str(root / "throttled-once")!r})
 if not marker.exists():
-    marker.touch(); print("noah: HTTP 429: Too Many Requests", file=sys.stderr); raise SystemExit(1)
+    marker.touch(); print("cinnamon: HTTP 429: Too Many Requests", file=sys.stderr); raise SystemExit(1)
 transport = Path({str(root / "transport-once")!r})
 if not transport.exists():
-    transport.touch(); Path("partial.txt").write_text("discard me\\n"); print("noah: request failed: NameServerFailure", file=sys.stderr); raise SystemExit(1)
+    transport.touch(); Path("partial.txt").write_text("discard me\\n"); print("cinnamon: request failed: NameServerFailure", file=sys.stderr); raise SystemExit(1)
 Path("result.txt").write_text("done\\n")
-state = Path(os.environ["XDG_STATE_HOME"]) / "noah"
+state = Path(os.environ["XDG_STATE_HOME"]) / "cinnamon"
 traces = state / "traces"; traces.mkdir(parents=True)
 requests_dir = state / "requests"; requests_dir.mkdir()
 base = int(time.time() * 1000)
 def rec(depth, ident, start, elapsed, **extra):
     return dict(depth=depth, id=ident, run_id="root", started_ms=base + start,
                 elapsed_ms=elapsed, ok=True, **extra)
-name = "read_code" if os.environ["NOAH_HARNESS"] == "explore" else "execute"
+name = "read_code" if os.environ["CINNAMON_HARNESS"] == "explore" else "execute"
 tools = [rec(0, "root:1", 3, 5, name=name),
          rec(1, "child:1", 6, 1, name="patch_file", parent_id="root:1")]
 def req(depth, ident, start, number, **extra):
@@ -1120,9 +1120,9 @@ calls = [req(0, "root:r1", 0, 1), req(1, "child:r1", 4, 1, parent_id="root:1"),
 (traces / "root.jsonl").write_text("".join(json.dumps(x) + "\\n" for x in tools))
 (requests_dir / "root.jsonl").write_text("".join(json.dumps(x) + "\\n" for x in calls))
 time.sleep(.02)
-stats = Path(os.environ["NOAH_STATS_DIR"]); stats.mkdir(parents=True)
-usage = Path(os.environ["XDG_STATE_HOME"]) / "noah/usage"; usage.mkdir(parents=True)
-input_tokens = 100 if os.environ["NOAH_HARNESS"] == "explore" else 200
+stats = Path(os.environ["CINNAMON_STATS_DIR"]); stats.mkdir(parents=True)
+usage = Path(os.environ["XDG_STATE_HOME"]) / "cinnamon/usage"; usage.mkdir(parents=True)
+input_tokens = 100 if os.environ["CINNAMON_HARNESS"] == "explore" else 200
 for name, depth, requests in (("root", 0, 2), ("child", 1, 1)):
     (stats / f"{{name}}.json").write_text(json.dumps({{
         "depth": depth, "model_requests": requests, "tool_calls": 1,
@@ -1157,7 +1157,7 @@ print(Path.cwd())
                            "tools": {"read_code": {"calls": 2, "failed": 0, "runs": 2}}}
         assert read_tool_usage(root / "missing", 1) is None
         assert read_tool_usage(root / "out" / runs[0]["run_dir"], 2) is None
-        trace_dir = root / "tool-case/state/noah/traces"
+        trace_dir = root / "tool-case/state/cinnamon/traces"
         trace_dir.mkdir(parents=True)
         trace_file = trace_dir / "root.jsonl"
         trace_file.write_text(json.dumps(dict(depth=0, started_ms=1, elapsed_ms=0,
@@ -1202,7 +1202,7 @@ print(Path.cwd())
         assert unreported["gate_passed"]
         assert unreported["paired_candidate_minus_a"]["median_input_tokens"] is None
         assert unreported["paired_candidate_minus_a"]["input_tokens_pairs"] == 0
-        usage_dir = root / "usage-case/state/noah/usage"
+        usage_dir = root / "usage-case/state/cinnamon/usage"
         usage_dir.mkdir(parents=True)
         (usage_dir / "one.jsonl").write_text(
             json.dumps({"version": 1, "tokens": {"input": 10, "output": 2}}) + "\n" +
@@ -1216,7 +1216,7 @@ print(Path.cwd())
         assert read_tokens(root / "usage-case", 0) == {
             "input_tokens": None, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None,
         }
-        timing_dir = root / "timing-case/state/noah"
+        timing_dir = root / "timing-case/state/cinnamon"
         (timing_dir / "traces").mkdir(parents=True)
         (timing_dir / "requests").mkdir()
         def trace(depth, ident, start, elapsed, **extra):
@@ -1313,7 +1313,7 @@ print(Path.cwd())
         assert sum(r["rate_limit_retries"] for r in runs) == 1
         assert sum(r["transport_retries"] for r in runs) == 1
         broken = root / "broken"
-        broken.write_text(f"#!{sys.executable}\nimport sys; print('noah: request failed: NameServerFailure', file=sys.stderr); raise SystemExit(1)\n")
+        broken.write_text(f"#!{sys.executable}\nimport sys; print('cinnamon: request failed: NameServerFailure', file=sys.stderr); raise SystemExit(1)\n")
         broken.chmod(0o755)
         persistent = experiment(Config(broken, root / "broken-out", repeats=1, timeout=5,
                                        transport_wait=0, transport_retries=2, candidate="explore"),
@@ -1346,7 +1346,7 @@ print(Path.cwd())
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--noah", default="zig-out/bin/noah")
+    parser.add_argument("--cinnamon", default="zig-out/bin/cinnamon")
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--base-url", help="don't put credentials in this URL; it is recorded")
@@ -1398,8 +1398,8 @@ def main() -> int:
             parser.error(f"unknown tasks {unknown}; choose from {sorted(known)}")
         tasks = tuple(known[name] for name in wanted)
 
-    found = shutil.which(args.noah) if "/" not in args.noah else args.noah
-    noah = Path(found or args.noah).resolve()
+    found = shutil.which(args.cinnamon) if "/" not in args.cinnamon else args.cinnamon
+    cinnamon = Path(found or args.cinnamon).resolve()
     output = (args.output or Path("bench/results") /
               datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
     provider_args = []
@@ -1407,7 +1407,7 @@ def main() -> int:
                         ("--base-url", args.base_url), ("--protocol", args.protocol)):
         if value:
             provider_args += [flag, value]
-    config = Config(noah, output, args.repeats, args.timeout, args.seed,
+    config = Config(cinnamon, output, args.repeats, args.timeout, args.seed,
                     tuple(provider_args), rate_limit_wait=args.rate_limit_wait,
                     rate_limit_retries=args.rate_limit_retries,
                     transport_retries=args.transport_retries, candidate=args.candidate,
@@ -1417,13 +1417,13 @@ def main() -> int:
     planned = schedule(tasks, args.repeats, args.seed, args.candidate)
     print(f"{len(planned)} unsandboxed model runs: {len(tasks)} tasks × "
           f"{args.repeats} repeats × 2 arms, timeout {args.timeout:g}s each.")
-    print(f"binary: {noah}\noutput: {output}")
+    print(f"binary: {cinnamon}\noutput: {output}")
     if args.dry_run:
         for task, repeat, arm in planned:
             print(f"  {task.name} repeat {repeat + 1} arm {arm}")
         return 0
-    if not noah.is_file() or not os.access(noah, os.X_OK):
-        parser.error(f"noah isn't executable: {noah} (build it first)")
+    if not cinnamon.is_file() or not os.access(cinnamon, os.X_OK):
+        parser.error(f"cinnamon isn't executable: {cinnamon} (build it first)")
     if output.exists() and any(output.iterdir()):
         parser.error(f"output already has results: {output}")
     output.mkdir(parents=True, exist_ok=True)

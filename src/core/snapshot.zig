@@ -1,7 +1,7 @@
 //! What the working tree held at one moment, for `/undo` and `/diff`.
 //!
 //! Git does the listing and keeps the copies, but in a git directory of
-//! noah's own: its index, objects, configuration and attributes are all
+//! cinnamon's own: its index, objects, configuration and attributes are all
 //! private. Nothing here writes to the user's `.git`, and nothing the user
 //! configured can run or change a byte on the way in or out.
 
@@ -188,7 +188,7 @@ fn covers(list: []const []const u8, path: []const u8) bool {
 
 const Format = enum { sha1, sha256 };
 
-/// `own` sees only noah's objects, because a git command that writes also
+/// `own` sees only cinnamon's objects, because a git command that writes also
 /// touches the times of files it finds in another store. `reader` may look
 /// in the user's objects too and is used for commands that only read.
 const As = enum { user, own, reader };
@@ -436,7 +436,7 @@ pub const Repo = struct {
 
         var exclude: std.ArrayList(u8) = .empty;
         try exclude.appendSlice(a, cwd.readFileAlloc(r.io, paths[2], a, .limited(max_exclude_bytes)) catch "");
-        // Someone's home directory can be a repository, and then noah's own
+        // Someone's home directory can be a repository, and then cinnamon's own
         // files are inside it. They change all the time.
         if (try insideRoot(r, std.fs.path.dirname(std.fs.path.dirname(r.dir) orelse "/") orelse "/")) |rel| try exclude.print(a, "\n{s}\n", .{rel});
         try r.write("git/info/exclude", exclude.items);
@@ -1351,13 +1351,13 @@ pub const Repo = struct {
         }
     }
 
-    /// A name to use for a moment, telling where it's from in case noah is
+    /// A name to use for a moment, telling where it's from in case cinnamon is
     /// killed right then.
     fn tempName(r: *Repo) [40:0]u8 {
         var raw: [8]u8 = undefined;
         r.io.random(&raw);
         var name: [40:0]u8 = @splat(0);
-        _ = std.fmt.bufPrint(&name, ".noah-undo-{s}", .{&std.fmt.bytesToHex(raw, .lower)}) catch unreachable;
+        _ = std.fmt.bufPrint(&name, ".cinnamon-undo-{s}", .{&std.fmt.bytesToHex(raw, .lower)}) catch unreachable;
         return name;
     }
 
@@ -1517,7 +1517,7 @@ pub const Repo = struct {
     /// Everything in the backup is private, so the modes are in a list.
     fn record(r: *Repo, mode: u32, path: []const u8) !void {
         if (r.backup.list == null) {
-            r.backup.list = try Io.Dir.cwd().createFile(r.io, try std.mem.concat(r.arena, u8, &.{ r.backup.path, "/.noah-undo.txt" }), .{ .exclusive = true, .permissions = private_file });
+            r.backup.list = try Io.Dir.cwd().createFile(r.io, try std.mem.concat(r.arena, u8, &.{ r.backup.path, "/.cinnamon-undo.txt" }), .{ .exclusive = true, .permissions = private_file });
             try r.backup.list.?.writeStreamingAll(r.io, try std.fmt.allocPrint(r.arena, "What /undo replaced, removed or couldn't put back in {s}, with the modes they had:\n", .{try shown(r.arena, r.root)}));
         }
         try r.backup.list.?.writeStreamingAll(r.io, try std.fmt.allocPrint(r.arena, "{o} {s}\n", .{ mode, try shown(r.arena, path) }));
@@ -2098,7 +2098,7 @@ pub fn shown(a: Allocator, path: []const u8) ![]const u8 {
 
 // -- The child ------------------------------------------------------------
 
-/// Snapshots run as `noah --noah-snapshot PHASE DIR [ENDED]`, because noah has
+/// Snapshots run as `cmn --cinnamon-snapshot PHASE DIR [ENDED]`, because cinnamon has
 /// one thread and the first one can take a while. The answer goes to a
 /// file; stdout says why there isn't one.
 pub fn worker(arena: Allocator, io: Io, env: *const Env, out: *Io.Writer, args: []const []const u8) !u8 {
@@ -2146,9 +2146,9 @@ const Fixture = struct {
         f.home = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}", .{ cwd, f.tmp.sub_path });
         f.root = try std.mem.concat(a, u8, &.{ f.home, "/repo" });
         f.from = f.root;
-        f.dir = try std.mem.concat(a, u8, &.{ f.home, "/state/noah/undo/1" });
+        f.dir = try std.mem.concat(a, u8, &.{ f.home, "/state/cinnamon/undo/1" });
         try f.tmp.dir.createDirPath(testing.io, "repo");
-        try f.tmp.dir.createDirPath(testing.io, "state/noah/undo/1");
+        try f.tmp.dir.createDirPath(testing.io, "state/cinnamon/undo/1");
         f.env = .init(a);
         try f.env.put("PATH", testing.environ.getPosix("PATH") orelse "/usr/bin:/bin");
         try f.env.put("HOME", f.home);
@@ -2278,10 +2278,10 @@ fn everything(lacks: @FieldType(Repo, "lacks")) !void {
         \\|e|changed
         \\|src/b|s2|q
     , try f.ask(
-        \\cd ../state/noah/undo-backup/*Z-????????
+        \\cd ../state/cinnamon/undo-backup/*Z-????????
         \\cat src/a swap/y; printf '|'; cat dir; printf '|'; cat other/place/moved; printf '|'; cat script; printf '|'
         \\cat empty/e; printf '|'; cat secret; printf '|'; readlink -n link; printf '|'; cat 'a b'; printf '|'; cat $'\xff'
-        \\test -z "$(find . -type d ! -perm 700 -o -type f ! -perm 600)"; grep -q '^100755 script$' .noah-undo.txt
+        \\test -z "$(find . -type d ! -perm 700 -o -type f ! -perm 600)"; grep -q '^100755 script$' .cinnamon-undo.txt
     ));
     // The index stayed warm, so the same tree has the same name.
     const now = try f.take(.after);
@@ -2391,7 +2391,7 @@ test "files in a folder the snapshot couldn't open aren't taken for new ones" {
     try expectPaths(&.{"tracked/f"}, shut.left);
 }
 
-test "a listing with a warning noah doesn't know fails the snapshot" {
+test "a listing with a warning cinnamon doesn't know fails the snapshot" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2438,7 +2438,7 @@ test "a write of the same size during the last check wins" {
     // Late enough for the clock files go by to have moved on.
     r.meddle = .{ .f = &f, .script = "sleep .02; printf 3 > a; printf 3 > new; printf 3 > gone" };
     const outcome = try r.restore(&before, plan.items);
-    try testing.expectEqualStrings("333", try f.ask("cat a new gone; test -z \"$(find . -name '.noah*')\""));
+    try testing.expectEqualStrings("333", try f.ask("cat a new gone; test -z \"$(find . -name '.cinnamon*')\""));
     try expectPaths(&.{ "a", "gone", "new" }, outcome.left.items);
 }
 
@@ -2604,7 +2604,7 @@ test "without a backup nothing is replaced or removed" {
     defer f.deinit();
     try f.sh("printf old > a; printf old > gone; git add -A; git commit -qm one");
     var before = try f.take(.before);
-    try f.sh("printf new > a; printf new > b; rm gone; printf x > ../state/noah/undo-backup");
+    try f.sh("printf new > a; printf new > b; rm gone; printf x > ../state/cinnamon/undo-backup");
     var after = try f.take(.after);
     _, const outcome = try f.undo(&before, &after);
     // Bringing a file back takes nothing away.
@@ -2644,7 +2644,7 @@ test "a file in the way of a folder, and the reverse, stays when that can't retu
     try f.sh("mv d/x t; rmdir d; mv t d; mv swap t; mkdir swap; mv t swap/y; printf 2 > swap/z; printf 2 > z");
     var after = try f.take(.after);
     const tree_after = try f.ask("rm z; " ++ Fixture.listing ++ "; printf 2 > z");
-    try f.sh("for x in one two; do o=$(printf $x | git hash-object --stdin); rm -f ../state/noah/undo/1/git/objects/${o:0:2}/${o:2}; done");
+    try f.sh("for x in one two; do o=$(printf $x | git hash-object --stdin); rm -f ../state/cinnamon/undo/1/git/objects/${o:0:2}/${o:2}; done");
     _, const outcome = try f.undo(&before, &after);
     try expectPaths(&.{"z"}, outcome.restored.items);
     try expectPaths(&.{ "d/x", "swap" }, outcome.failed.items);
@@ -2814,9 +2814,9 @@ test "running out of memory partway loses neither a file nor the account of it" 
         };
         try testing.expectEqual(plan.items.len, outcome.restored.items.len + outcome.left.items.len + outcome.failed.items.len);
         // What the turn wrote is in the tree or the backup, which is named.
-        const kept = try f.ask("cat $(find . ../state/noah/undo-backup -name .git -prune -o -type f ! -name .noah-undo.txt -print)");
+        const kept = try f.ask("cat $(find . ../state/cinnamon/undo-backup -name .git -prune -o -type f ! -name .cinnamon-undo.txt -print)");
         for ([_][]const u8{ "2", "3", "4", "move" }) |text| try testing.expect(std.mem.find(u8, kept, text) != null);
-        if (outcome.backup == null) try f.sh("test -z \"$(find ../state/noah/undo-backup -type f 2>/dev/null)\"");
+        if (outcome.backup == null) try f.sh("test -z \"$(find ../state/cinnamon/undo-backup -type f 2>/dev/null)\"");
         if (!failing.has_induced_failure) break;
         said += 1;
     }
@@ -2851,7 +2851,7 @@ test "a failure partway says which files came back and which didn't" {
     try f.sh("printf 2 > ro/a; printf 2 > b; printf 2 > z; chmod 555 ro");
     var after = try f.take(.after);
     _, const outcome = try f.undo(&before, &after);
-    try f.sh("chmod 755 ro; test -z \"$(find . -name '.noah*')\"");
+    try f.sh("chmod 755 ro; test -z \"$(find . -name '.cinnamon*')\"");
     try expectPaths(&.{ "b", "z" }, outcome.restored.items);
     try expectPaths(&.{"ro/a"}, outcome.failed.items);
     try testing.expect(std.mem.startsWith(u8, outcome.failed.items[0].why, "no permission"));

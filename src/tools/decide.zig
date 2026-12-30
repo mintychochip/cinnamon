@@ -237,7 +237,7 @@ fn send(a: *auth.Auth, target: Target, request: []const u8) !std.json.Value {
         },
         .url => {
             url = try endpoint(arena, target.url);
-            key = a.env.get("NOAH_DECIDER_API_KEY");
+            key = a.env.get("CINNAMON_DECIDER_API_KEY");
         },
         .openrouter => {
             const cfg = try a.resolveDefinition(auth.find("openrouter").?, target.model, null);
@@ -419,7 +419,7 @@ test "goal review requires both answers and full input" {
     }
 }
 
-/// `--noah-kind`: whether the work described on stdin is light or strong,
+/// `--cinnamon-kind`: whether the work described on stdin is light or strong,
 /// then who said so. Two wordings of one question, averaged, held up better
 /// on Laya than either alone.
 pub fn printKind(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer) !u8 {
@@ -457,7 +457,7 @@ fn child(value: std.json.Value, name: []const u8) ?std.json.Value {
 
 pub const Choice = struct { key: []const u8, meaning: []const u8 };
 
-/// One choice question for a caller inside noah, rather than a script.
+/// One choice question for a caller inside cinnamon, rather than a script.
 /// Local deciders only: the caller here is the browser, and a page the
 /// user is logged into shouldn't leave the machine because a harness
 /// experiment wanted a shortlist ranked. Null covers every way this can
@@ -497,7 +497,7 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     var saved = try settings.Settings.init(arena, io, env);
     saved.load() catch return .{ .ok = false, .text = saved.message };
     const target = resolve(&saved) orelse
-        return .{ .ok = false, .text = "no decision model is running; decide this yourself. The user can start laya-serve, or name another with noah settings set decider" };
+        return .{ .ok = false, .text = "no decision model is running; decide this yourself. The user can start laya-serve, or name another with cmn settings set decider" };
 
     const stdin = Io.File.stdin();
     if (try stdin.isTty(io)) return .{ .ok = false, .text = "pipe in the text to decide about" };

@@ -8,7 +8,7 @@
 //! `/models` reply where one publishes it. A published set always wins
 //! over both, because it's the only list that can't go stale.
 //!
-//! `auto` is noah's name for sending nothing, not a value any provider
+//! `auto` is cinnamon's name for sending nothing, not a value any provider
 //! accepts. That isn't always a middle setting: Claude 4.6 and Mistral
 //! Small don't think at all without a field, while GLM and Kimi default
 //! to their top level. The notes in the table say so where it matters.
@@ -68,7 +68,7 @@ const Row = struct {
 /// the providers' own documentation, December 2026.
 pub const table = [_]Row{
     .{ .id = "claude", .levels = &.{ .off, .low, .medium, .high, .xhigh, .max }, .note = "adaptive thinking plus effort; 4.6 doesn't think on auto, 5+ always does" },
-    .{ .id = "chatgpt", .levels = five, .note = "the Codex catalog names each model's levels; ultra is a client mode, so noah stops at max" },
+    .{ .id = "chatgpt", .levels = five, .note = "the Codex catalog names each model's levels; ultra is a client mode, so cinnamon stops at max" },
     .{ .id = "copilot", .levels = &.{ .low, .medium, .high, .xhigh, .max }, .note = "the catalog names each model's levels" },
     .{ .id = "muse-code", .levels = &.{ .off, .minimal, .low, .medium, .high, .xhigh, .max, .ultra }, .note = "Muse Code's own --reasoning-effort" },
     .{ .id = "antigravity", .levels = &.{ .low, .medium, .high, .xhigh }, .note = "agy's own --effort; its model list names each model's levels" },
@@ -165,7 +165,7 @@ pub fn list(arena: Allocator, levels: []const L) error{OutOfMemory}![]const u8 {
 // -- Model rules ----------------------------------------------------------
 //
 // Only families a provider documents. An unknown model keeps the
-// provider's row, because keeping a list of models is a job noah
+// provider's row, because keeping a list of models is a job cinnamon
 // doesn't do anywhere else, and a refusal names the level.
 
 fn modelLevels(id: []const u8, wire: Wire, model: []const u8) ?[]const L {
@@ -451,7 +451,7 @@ pub fn fields(arena: Allocator, id: []const u8, wire: Wire, model: []const u8, l
 }
 
 /// What Muse Code's client is told, or null to leave it to its own
-/// saved tier. Its spellings are noah's except for off.
+/// saved tier. Its spellings are cinnamon's except for off.
 pub fn museEffort(level: L) ?[]const u8 {
     return switch (level) {
         .auto => null,
@@ -491,7 +491,7 @@ pub fn replay(id: []const u8) Replay {
     return .none;
 }
 
-/// `noah thinking [provider]`.
+/// `cmn thinking [provider]`.
 pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []const []const u8) !void {
     try w.print("{s:<14} {s:<44} {s}\n", .{ "provider", "levels for its default model", "notes" });
     for (&table, models) |*r, model| {
@@ -502,7 +502,7 @@ pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []
         };
         try w.print("{s:<14} {s:<44} {s}\n", .{ r.id, try list(arena, offered(r.id, wire, model)), r.note });
     }
-    try w.writeAll("\nLevels follow the model, and a provider that publishes them per model\nwins over this table. Use one with --thinking, NOAH_THINKING, /thinking,\nShift-Tab in the composer or /model, or noah settings set thinking.\n");
+    try w.writeAll("\nLevels follow the model, and a provider that publishes them per model\nwins over this table. Use one with --thinking, CINNAMON_THINKING, /thinking,\nShift-Tab in the composer or /model, or cmn settings set thinking.\n");
     try w.flush();
 }
 
@@ -512,7 +512,7 @@ pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []
 // Hugging Face, Vercel and Venice all name a model's levels in their
 // model list, each in its own shape. That list is the only one that
 // can't go stale when a model gains xhigh overnight, so it wins over
-// the table wherever noah has it: in /model, and in a session once
+// the table wherever cinnamon has it: in /model, and in a session once
 // the context-window lookup has fetched the same reply.
 
 fn member(v: std.json.Value, name: []const u8) ?std.json.Value {

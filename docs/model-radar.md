@@ -4,6 +4,7 @@
 for the highlighted release when space and all four results are available.
 The initial snapshot comes from the [public leaderboard](https://artificialanalysis.ai/leaderboards/models).
 The picker reads embedded data, never calls an API, and needs no credentials.
+The chart is an SVG: real pixels in Kitty and Ghostty, half-blocks elsewhere.
 
 Clockwise from the top: Intelligence Index, output tokens per second, low
 Intelligence Index cost per task, and low time to first token. Higher ranks

@@ -56,7 +56,7 @@ const Picker = struct {
     saved: *settings.Settings,
     store: *auth.Store,
     parent: auth.Auth.Choice,
-    /// Where `--noah-catalog` writes each provider's models as soon as
+    /// Where `--cinnamon-catalog` writes each provider's models as soon as
     /// that provider answers, and whose command is which.
     stream: ?*Io.Writer = null,
     stream_ids: []const []const u8 = &.{},
@@ -65,7 +65,7 @@ const Picker = struct {
         return Io.Clock.real.now(p.io).toMilliseconds();
     }
 
-    /// Runs noah commands side by side; one that fails or is still going
+    /// Runs cinnamon commands side by side; one that fails or is still going
     /// at the deadline gives null.
     fn commands(p: *Picker, list: []const []const []const u8, input: ?[]const u8, seconds: i64) ![]const ?[]const u8 {
         const results = try p.arena.alloc(?[]const u8, list.len);
@@ -121,9 +121,9 @@ const Picker = struct {
     fn candidates(p: *Picker, ids: []const []const u8) ![]const Pick {
         const list = try p.arena.alloc([]const []const u8, ids.len);
         for (ids, list) |id, *args| args.* = if (std.mem.eql(u8, id, "custom"))
-            try p.arena.dupe([]const u8, &.{ "models", "--noah-levels", "--base-url", p.parent.base_url orelse "" })
+            try p.arena.dupe([]const u8, &.{ "models", "--cinnamon-levels", "--base-url", p.parent.base_url orelse "" })
         else
-            try p.arena.dupe([]const u8, &.{ "models", "--noah-levels", id });
+            try p.arena.dupe([]const u8, &.{ "models", "--cinnamon-levels", id });
         var out: std.ArrayList(Pick) = .empty;
         p.stream_ids = ids;
         for (ids, try p.commands(list, null, 10)) |id, result| {
@@ -158,7 +158,7 @@ const Picker = struct {
     fn kind(p: *Picker, role: settings.Role) !Judged {
         const text = role.description orelse role.prompt orelse role.name;
         var judged: Judged = .{};
-        if ((try p.commands(&.{&.{"--noah-kind"}}, text, 5))[0]) |answer| {
+        if ((try p.commands(&.{&.{"--cinnamon-kind"}}, text, 5))[0]) |answer| {
             var words = std.mem.tokenizeAny(u8, answer, " \n");
             const said = std.meta.stringToEnum(Kind, words.next() orelse "");
             judged.asked = words.next() orelse "";
@@ -251,7 +251,7 @@ const Picker = struct {
         var list: std.ArrayList([]const []const u8) = .empty;
         for ([_][]const u8{ "claude", "chatgpt", antigravity.id }) |id| if (p.store.get(id) != null) {
             try ids.append(p.arena, id);
-            try list.append(p.arena, try p.arena.dupe([]const u8, &.{ "--noah-limits", id }));
+            try list.append(p.arena, try p.arena.dupe([]const u8, &.{ "--cinnamon-limits", id }));
         };
         if (ids.items.len == 0) return &.{};
         var out: std.ArrayList(Limit) = .empty;
@@ -287,7 +287,7 @@ pub fn run(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, role: setti
     return .{ .role = result, .note = note };
 }
 
-/// `--noah-catalog`: every signed-in provider's models for the settings
+/// `--cinnamon-catalog`: every signed-in provider's models for the settings
 /// panel, one `provider<TAB>model<TAB>levels` a line, levels being what the catalog published. Providers that listed none are
 /// named on stderr.
 pub fn printCatalog(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, out: *Io.Writer, err: *Io.Writer) !u8 {
@@ -501,7 +501,7 @@ fn rank(arena: Allocator, kind: Kind, all: []const Pick, parent: auth.Auth.Choic
     return picks;
 }
 
-/// `--noah-limits ID`: the fullest window of a subscription, in percent.
+/// `--cinnamon-limits ID`: the fullest window of a subscription, in percent.
 pub fn printLimit(a: *auth.Auth, id: []const u8, out: *Io.Writer) !u8 {
     const def = auth.find(id) orelse return 2;
     if (def.kind == .antigravity) {

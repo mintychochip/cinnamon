@@ -1,11 +1,11 @@
 //! The predefined themes.
 //!
 //! A theme is a palette, not a coat of paint over the terminal. The
-//! canvas resolves noah's named and indexed colours through it at
+//! canvas resolves cinnamon's named and indexed colours through it at
 //! write time, so the composer, syntax, links, usage charts and this
 //! picker all move together, and a transcript kept for resize comes
 //! back in the new scheme. The transcript keeps the terminal's own
-//! foreground and background, because noah lives in scrollback rather
+//! foreground and background, because cinnamon lives in scrollback rather
 //! than on a screen of its own; a light theme therefore wants a light
 //! terminal, and the picker says which is which. The transcript paints
 //! backgrounds only behind a diff's added and removed lines. Icons,
@@ -61,7 +61,7 @@ pub const Theme = struct {
 };
 
 pub const terminal_id = "terminal";
-pub const terminal_about = "Your terminal decides · noah paints no backgrounds";
+pub const terminal_about = "Your terminal decides · cinnamon paints no backgrounds";
 
 /// The schemes people already have in their editors, with their own
 /// published colours. A few run short of hues — Nord has no pink,
@@ -128,7 +128,7 @@ pub fn use(t: ?*const Theme) void {
     tui.setPalette(if (t) |theme| palette(theme) else null);
 }
 
-/// noah's colours as a canvas palette. The indexed entries are the
+/// cinnamon's colours as a canvas palette. The indexed entries are the
 /// ones the interface actually draws with — the lavender frame, the
 /// pink headings, blue paths, syntax from a language server, the usage
 /// charts — and a scheme that missed one would leave a stray colour

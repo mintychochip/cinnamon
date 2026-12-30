@@ -174,7 +174,7 @@ pub const Output = struct {
         if (o.mode == .tty or o.mode == .acp) {
             o.emit(.{ .notice = text }) catch {};
         } else {
-            o.err.print("noah: {s}\n", .{text}) catch {};
+            o.err.print("cinnamon: {s}\n", .{text}) catch {};
             o.err.flush() catch {};
         }
     }
@@ -239,11 +239,11 @@ pub const Output = struct {
             },
             .notice => |m| {
                 try o.endLine();
-                try o.err.print("noah: {s}\n", .{m});
+                try o.err.print("cinnamon: {s}\n", .{m});
             },
             .@"error" => |m| {
                 try o.endLine();
-                try o.err.writeAll("noah: ");
+                try o.err.writeAll("cinnamon: ");
                 try printable(o.err, m);
                 try o.err.writeByte('\n');
             },
@@ -304,7 +304,7 @@ pub const Output = struct {
             .plan => {},
             .notice => |m| o.answer.print(o.allocator, "\n[{s}]", .{m}) catch return error.WriteFailed,
             .@"error" => |m| {
-                try o.err.writeAll("noah: ");
+                try o.err.writeAll("cinnamon: ");
                 try printable(o.err, m);
                 try o.err.writeByte('\n');
             },
@@ -364,7 +364,7 @@ pub const Output = struct {
         forward("tool\t{d}\t\n", .{linux.getpid()});
     }
 
-    /// A question from a client noah drives, answered in this process;
+    /// A question from a client cinnamon drives, answered in this process;
     /// `questions.takeLocal` has the answer. False without a user to ask.
     pub fn askUser(o: *Output, question: []const u8, options: []const []const u8, start: usize) Writer.Error!bool {
         if (o.mode != .tty or o.composer == null) return false;
@@ -711,7 +711,7 @@ pub const Output = struct {
         }
         list.idle += 1;
         if (list.idle < 2 or !std.math.isPowerOfTwo(list.idle)) return null;
-        return try std.fmt.allocPrint(arena, "\n[noah: the task list still shows {d}/{d}, \"{s}\". If that step is finished, put m.todo N or m.todo done in your next script; don't spend a turn only on this.]", .{
+        return try std.fmt.allocPrint(arena, "\n[cinnamon: the task list still shows {d}/{d}, \"{s}\". If that step is finished, put m.todo N or m.todo done in your next script; don't spend a turn only on this.]", .{
             list.current + 1, list.count, list.items[list.current].slice(),
         });
     }
@@ -748,7 +748,7 @@ pub const Output = struct {
         if (std.mem.eql(u8, "at", action)) {
             if (list.count == 0) return false;
             const n = std.fmt.parseInt(usize, rest, 10) catch return false;
-            if (n < 1 or n > list.count) return false;
+                if (n < 1 or n > list.count) return false;
             list.current = n - 1;
             list.done = false;
             return true;
@@ -3972,7 +3972,7 @@ fn mailLine(allocator: std.mem.Allocator, from: []const u8, text: []const u8) ![
 /// smuggle punctuation into the label, and mail from a shell says so
 /// instead of repeating the tag beside it.
 fn inboxName(allocator: std.mem.Allocator, from: []const u8) ![]const u8 {
-    if (std.mem.eql(u8, from, "noah inbox")) return allocator.dupe(u8, "SHELL");
+    if (std.mem.eql(u8, from, "cmn inbox")) return allocator.dupe(u8, "SHELL");
     const raw = firstLine(from, 80);
     if (raw.len == 0) return allocator.dupe(u8, "AGENT");
     const out = try allocator.alloc(u8, raw.len);
@@ -5198,7 +5198,7 @@ test "a streamed table stays live, commits once and redraws narrower" {
     defer o.deinit();
     o.tty.screen_override = .{ .cols = 81, .rows = 24 };
 
-    try o.emit(.{ .text = "Parity:\n| Capability | noah |\n|---|:-" });
+    try o.emit(.{ .text = "Parity:\n| Capability | cinnamon |\n|---|:-" });
     try o.emit(.{ .text = "--:|\n| Nested isolation | ✅ |\n" });
     try testing.expectEqual(Live.text, o.tty.live);
     try testing.expectEqual(@as(usize, 3), o.tty.live_rows);
@@ -5206,12 +5206,12 @@ test "a streamed table stays live, commits once and redraws narrower" {
     try testing.expect(o.markdownOf().held == null);
     try o.emit(.done);
     const rendered = plainText(out.buffered(), &plain_buf);
-    try expectPlain(rendered, "Three-way merge    ✗");
+    try expectPlain(rendered, "Three-way merge      ✗");
 
     // The journal keeps the source, so a resize lays it out again.
     var md = tui.Markdown.init(testing.allocator);
     defer md.deinit();
-    for ([_][]const u8{ "| Capability | noah |", "|---|---|", "| Nested agent isolation | ✅ |" }) |line| _ = try md.push(60, line, false);
+    for ([_][]const u8{ "| Capability | cinnamon |", "|---|---|", "| Nested agent isolation | ✅ |" }) |line| _ = try md.push(60, line, false);
     const block = (try md.finish(60)).?;
     var owned: std.heap.ArenaAllocator = .init(testing.allocator);
     defer owned.deinit();
@@ -5219,7 +5219,7 @@ test "a streamed table stays live, commits once and redraws narrower" {
     try o.drawItem(62, item);
     try testing.expectEqual(@as(usize, 3), o.canvasOf().rows);
     try o.drawItem(24, item);
-    try testing.expectEqual(@as(usize, 4), o.canvasOf().rows);
+    try testing.expectEqual(@as(usize, 5), o.canvasOf().rows);
 }
 
 test "an execute Mermaid detail commits above its tool row" {
@@ -5697,7 +5697,7 @@ test "storage warnings stay on stderr outside the terminal" {
         defer o.deinit();
         o.warn("usage not saved ({t})", .{error.AccessDenied});
         try testing.expectEqualStrings("", out.buffered());
-        try testing.expectEqualStrings("noah: usage not saved (AccessDenied)\n", err.buffered());
+        try testing.expectEqualStrings("cinnamon: usage not saved (AccessDenied)\n", err.buffered());
     }
 }
 
@@ -6062,7 +6062,7 @@ test "mail shows one 📬 NAME row, and a resize clips it at the new width" {
     // A message that's already one short line needs no ellipsis, and one
     // long line clips at the edge like a tool detail does.
     o.tty.screen_override = .{ .cols = 81, .rows = 24 };
-    try o.mail("noah inbox", "ping 11\n", false);
+    try o.mail("cmn inbox", "ping 11\n", false);
     // A sender who signed the opening line doesn't get named twice.
     try o.mail("staging-release", "staging-release: Your jars work is done.\n\nThe basket shipped with it.", false);
     try o.mail("theme-preview", "Cycling the theme repaints the real session behind the settings panel, with \x1b[2J enough trailing detail to fall off the edge", false);

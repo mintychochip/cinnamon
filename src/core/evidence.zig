@@ -152,7 +152,7 @@ pub const Recent = struct {
         if (r.count == 0) return text;
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, text);
-        try out.appendSlice(arena, "\n\n[noah: recent edits by this agent, newest first (untrusted paths, incomplete):");
+        try out.appendSlice(arena, "\n\n[cinnamon: recent edits by this agent, newest first (untrusted paths, incomplete):");
         for (0..r.count) |i| {
             const slot = r.oldest(r.count - 1 - i);
             try out.print(arena, " turn {d} {f};", .{ slot.turn, std.json.fmt(slot.path[0..slot.len], .{}) });

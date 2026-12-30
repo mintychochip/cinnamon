@@ -12,7 +12,7 @@
 // the block that directly holds it, never to its ancestors too, or a
 // paragraph would outvote the button beside it several times over.
 
-const noahTree = (() => {
+const cinnamonTree = (() => {
   // Guesses the fixtures and the A/B runs get to tune. A page that fits
   // in SMALL comes back whole: narrowing it would save nothing worth a
   // turn. BUDGET caps a goal read or a skeleton, PINNED keeps a huge
@@ -343,4 +343,4 @@ const noahTree = (() => {
   return { SMALL, BUDGET, tokens, index, prepare, search, read, shortlists, skeleton: page => skeleton(index(page.nodes)), diff };
 })();
 
-if (typeof module !== 'undefined') module.exports = noahTree;
+if (typeof module !== 'undefined') module.exports = cinnamonTree;

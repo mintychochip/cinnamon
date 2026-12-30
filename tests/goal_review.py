@@ -37,8 +37,8 @@ class Mock(Chat):
 def run_case(binary, name, script, report, *, weak=None, truncated=False,
              expected='Goal paused:', eval_text=None, post=True,
              goal='Verify addition; Verify subtraction'):
-    with tempfile.TemporaryDirectory(prefix='noah-goal-review-') as root:
-        env = dict(PATH=os.environ['PATH'], HOME=root, NOAH_CONFIG_DIR=root,
+    with tempfile.TemporaryDirectory(prefix='cinnamon-goal-review-') as root:
+        env = dict(PATH=os.environ['PATH'], HOME=root, CINNAMON_CONFIG_DIR=root,
                    XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root, TERM='xterm-256color')
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env,
                        check=True, stdout=subprocess.DEVNULL)
@@ -53,7 +53,7 @@ def run_case(binary, name, script, report, *, weak=None, truncated=False,
             try:
                 with pexpect.spawn(binary, args, env=env, cwd=root,
                                    dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
-                    proc.expect_exact('Ask noah')
+                    proc.expect_exact('Ask cinnamon')
                     proc.delaybeforesend = None
                     proc.send('/goal --review ' + goal + '\r')
                     proc.expect_exact(expected)
@@ -76,7 +76,7 @@ def run_case(binary, name, script, report, *, weak=None, truncated=False,
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/noah').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
     both = ("m.verify goal1 python3 -c 'assert 2 + 2 == 4'\n"
             "m.verify goal2 python3 -c 'assert 9 - 4 == 5'")
     report = 'Verified addition and subtraction; both commands passed.'

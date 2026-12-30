@@ -89,7 +89,7 @@ fn systemTool(io: std.Io, path: Word, name: Word) bool {
 }
 
 pub fn eligible(io: std.Io, env: *const Env, plan: *const Plan) bool {
-    if (mem.eql(u8, env.get("NOAH_FAST_SHELL") orelse "1", "0")) return false;
+    if (mem.eql(u8, env.get("CINNAMON_FAST_SHELL") orelse "1", "0")) return false;
     for ([_]Word{ "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "BASH_COMPAT", "BASH_XTRACEFD", "POSIXLY_CORRECT", "POSIX_PEDANTIC", "_POSIX2_VERSION", "QUOTING_STYLE", "LOCPATH", "GREP_OPTIONS", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH" }) |key| {
         if (env.contains(key)) return false;
     }
@@ -130,7 +130,7 @@ test "recheck PATH and Bash overrides for each invocation" {
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
     try std.testing.expect(eligible(std.testing.io, &env, &plan));
-    for ([_]Word{ "BASH_FUNC_wc%%", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "NOAH_FAST_SHELL", "PATH" }) |key| {
+    for ([_]Word{ "BASH_FUNC_wc%%", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "CINNAMON_FAST_SHELL", "PATH" }) |key| {
         try env.put(key, "0");
         try std.testing.expect(!eligible(std.testing.io, &env, &plan));
         _ = env.swapRemove(key);

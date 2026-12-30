@@ -42,14 +42,14 @@ def replay(server, binary, case, review, url):
     server.calls = 0
     server.report = case['report']
     with tempfile.TemporaryDirectory() as root:
-        env = {k: v for k, v in os.environ.items() if not k.startswith('NOAH_') and 'API_KEY' not in k}
-        env.update(NOAH_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   NOAH_GOAL_REVIEW=str(int(review)), LAYA_API_BASE=url, TERM='xterm-256color')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CINNAMON_') and 'API_KEY' not in k}
+        env.update(CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+                   CINNAMON_GOAL_REVIEW=str(int(review)), LAYA_API_BASE=url, TERM='xterm-256color')
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
         subprocess.run([binary, "settings", "trust", "add"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
         with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                            encoding='utf8', timeout=8) as proc:
-            proc.expect_exact('Ask noah')
+            proc.expect_exact('Ask cinnamon')
             proc.delaybeforesend = None
             start = time.monotonic()
             proc.send('/goal ' + case['objective'] + '\r')
@@ -63,7 +63,7 @@ def replay(server, binary, case, review, url):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/noah').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
     url = os.getenv('LAYA_API_BASE', 'http://127.0.0.1:8000')
     dataset = sys.argv[2] if len(sys.argv) > 2 else 'goal_cases.json'
     cases = json.loads(Path(__file__).with_name(dataset).read_text())

@@ -15,7 +15,7 @@ const inbox = @import("../agent/inbox.zig");
 const term = @import("term.zig");
 const tools = @import("tools.zig");
 
-/// The terminal's `@noah_job` option until the job ends; then the outcome.
+/// The terminal's `@cinnamon_job` option until the job ends; then the outcome.
 pub const running = "running";
 const tail_lines = 30;
 const tail_bytes = 4 * 1024;
@@ -46,7 +46,7 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
 
     const exists = (try t.run(&.{ "has-session", "-t", pane })).term.success();
     if (exists) {
-        const r = try t.run(&.{ "display-message", "-p", "-t", pane, "#{pane_pid} #{@noah_job}" });
+        const r = try t.run(&.{ "display-message", "-p", "-t", pane, "#{pane_pid} #{@cinnamon_job}" });
         const described = std.mem.trimEnd(u8, r.stdout, " \n");
         const space = std.mem.findScalar(u8, described, ' ') orelse
             return tools.failure(a, "the terminal \"{s}\" isn't a finished job; pick another name", .{name});
@@ -75,7 +75,7 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
     // This process outlasts the exec, since it waits for the file to go.
     const exe = try std.fmt.allocPrint(a, "/proc/{d}/exe", .{linux.getpid()});
     const cwd = try std.process.currentPathAlloc(t.io, a);
-    const runner = [_][]const u8{ exe, "--noah-tool", "term-job", path };
+    const runner = [_][]const u8{ exe, "--cinnamon-tool", "term-job", path };
     const r = try t.run(try std.mem.concat(a, []const u8, &.{
         // Respawning keeps a user who has the old job open attached.
         if (exists) &.{ "respawn-pane", "-k", "-t", pane, "-c", cwd } else &.{ "new-session", "-d", "-s", name, "-x", "120", "-y", "40", "-c", cwd },
@@ -84,7 +84,7 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
     if (!r.term.success()) return term.failed(a, r);
     for (0..start_tries) |_| {
         Io.Dir.cwd().access(t.io, path, .{}) catch
-            return term.done(a, "job {s} is running; a message will say how it ended. The user can watch it with: noah terminal {s}", .{ name, name });
+            return term.done(a, "job {s} is running; a message will say how it ended. The user can watch it with: cmn terminal {s}", .{ name, name });
         try t.io.sleep(.fromMilliseconds(start_poll_ms), .awake);
     }
     _ = try t.run(&.{ "kill-session", "-t", pane });
@@ -108,7 +108,7 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     const act: posix.Sigaction = .{ .handler = .{ .handler = leaveToCommand }, .mask = posix.sigemptyset(), .flags = linux.SA.RESTART };
     posix.sigaction(.INT, &act, null);
     posix.sigaction(.QUIT, &act, null);
-    _ = try t.run(&.{ "set-option", "-t", pane, "@noah_job", running });
+    _ = try t.run(&.{ "set-option", "-t", pane, "@cinnamon_job", running });
     // A reused terminal still has the previous job's output.
     _ = try t.run(&.{ "clear-history", "-t", pane });
     try Io.Dir.cwd().deleteFile(io, args[0]);
@@ -125,7 +125,7 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     try stdout.interface.print("\x1b[0m\n{s}\n", .{closing});
     try stdout.interface.flush();
     const output = lastOutput(t, pane, closing) catch "";
-    _ = t.run(&.{ "set-option", "-t", pane, "@noah_job", outcome }) catch {};
+    _ = t.run(&.{ "set-option", "-t", pane, "@cinnamon_job", outcome }) catch {};
 
     const said = if (output.len > 0) try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ outcome, output }) else outcome;
     // An agent that's gone can't be told; the terminal still shows it.

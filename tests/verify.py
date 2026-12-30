@@ -14,9 +14,9 @@ from goal_evidence import Chat
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/noah').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
     with tempfile.TemporaryDirectory() as root, HTTPServer(('127.0.0.1', 0), Chat) as server:
-        env = dict(HOME=root, NOAH_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+        env = dict(HOME=root, CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
                    TERM='xterm-256color', PATH=os.environ['PATH'], LAYA_API_BASE='http://127.0.0.1:9')
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
         subprocess.run([binary, 'settings', 'trust', 'add'], env=env, cwd=root, check=True,
@@ -27,7 +27,7 @@ def main():
         try:
             with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                                encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask noah')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('/verify\r')
                 proc.expect_exact('Usage: /verify')
                 assert server.calls == 0

@@ -184,7 +184,7 @@ pub const Config = struct {
     model: []const u8,
     headers: []const http.Header,
     oauth: bool = false,
-    user_agent: []const u8 = "noah",
+    user_agent: []const u8 = "cinnamon",
     mode: modes.Mode = .none,
     /// The chosen model, before a mode swapped in a faster or cheaper
     /// variant. Empty until a mode has been applied.
@@ -284,9 +284,9 @@ pub const Auth = struct {
         /// Null when the launch didn't say, so a saved protocol can fill
         /// it in and chat stays the final fallback.
         protocol: ?Protocol = null,
-        /// Null falls through to NOAH_MODE; `none` is a decision.
+        /// Null falls through to CINNAMON_MODE; `none` is a decision.
         mode: ?modes.Mode = null,
-        /// Null falls through to NOAH_THINKING; `auto` is a decision.
+        /// Null falls through to CINNAMON_THINKING; `auto` is a decision.
         thinking: ?thinking.Level = null,
         /// Levels the provider published for this model when it was
         /// picked, so a level the table hasn't heard of yet still runs.
@@ -298,17 +298,17 @@ pub const Auth = struct {
     pub fn resolve(a: *Auth, choice: Choice) !Config {
         a.mode_rejected = false;
         a.thinking_rejected = false;
-        const mode = choice.mode orelse if (a.env.get("NOAH_MODE")) |text|
+        const mode = choice.mode orelse if (a.env.get("CINNAMON_MODE")) |text|
             modes.Mode.parse(text) orelse {
                 a.mode_rejected = true;
-                return a.fail("NOAH_MODE must be " ++ modes.names, .{});
+                return a.fail("CINNAMON_MODE must be " ++ modes.names, .{});
             }
         else
             .none;
-        const level = choice.thinking orelse if (a.env.get("NOAH_THINKING")) |text|
+        const level = choice.thinking orelse if (a.env.get("CINNAMON_THINKING")) |text|
             thinking.Level.parse(text) orelse {
                 a.thinking_rejected = true;
-                return a.fail("NOAH_THINKING must be " ++ thinking.names, .{});
+                return a.fail("CINNAMON_THINKING must be " ++ thinking.names, .{});
             }
         else
             .auto;
@@ -384,19 +384,19 @@ pub const Auth = struct {
     }
 
     fn resolveBase(a: *Auth, choice: Choice) !Config {
-        const wanted_model = choice.model orelse a.env.get("NOAH_MODEL");
-        if (choice.base_url orelse a.env.get("NOAH_BASE_URL")) |url| {
-            if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run noah settings set model NAME", .{}), a.env.get("NOAH_API_KEY"), false);
+        const wanted_model = choice.model orelse a.env.get("CINNAMON_MODEL");
+        if (choice.base_url orelse a.env.get("CINNAMON_BASE_URL")) |url| {
+            if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run cmn settings set model NAME", .{}), a.env.get("CINNAMON_API_KEY"), false);
         }
         var def: *const Definition = undefined;
-        if (choice.provider orelse a.env.get("NOAH_PROVIDER")) |id| {
-            def = find(id) orelse return a.fail("unknown provider \"{s}\"; run noah providers", .{id});
+        if (choice.provider orelse a.env.get("CINNAMON_PROVIDER")) |id| {
+            def = find(id) orelse return a.fail("unknown provider \"{s}\"; run cmn providers", .{id});
         } else if (a.store.default_provider) |id| {
             def = find(id) orelse return a.fail("saved default \"{s}\" is not a provider", .{id});
         } else {
             def = for (&catalog) |*d| {
                 if (d.env_key) |k| if (a.env.get(k) != null) break d;
-            } else return a.fail("no provider yet: run noah login", .{});
+            } else return a.fail("no provider yet: run cmn login", .{});
         }
         return a.resolveDefinition(def, wanted_model, choice.base_url);
     }
@@ -433,20 +433,20 @@ pub const Auth = struct {
         if (key == null and def.kind != .local) {
             if (def.env_key) |k| key = a.env.get(k);
         }
-        if (key == null and def.kind != .local) return a.fail("not signed in to {s}: run noah login {s}", .{ def.name, def.id });
+        if (key == null and def.kind != .local) return a.fail("not signed in to {s}: run cmn login {s}", .{ def.name, def.id });
         _ = &credential;
         const model = wanted_model orelse (if (credential) |c| c.model else null) orelse def.default_model orelse
-            return a.fail("no model for {s}: pass --model, or run noah models {s}", .{ def.id, def.id });
+            return a.fail("no model for {s}: pass --model, or run cmn models {s}", .{ def.id, def.id });
         var cfg = try a.config(def.id, def.protocol, std.mem.trimEnd(u8, base, "/"), model, key, oauth);
         if (def.kind == .chatgpt) {
-            const account = (credential orelse return a.fail("run noah login chatgpt", .{})).account_id orelse
+            const account = (credential orelse return a.fail("run cmn login chatgpt", .{})).account_id orelse
                 return a.fail("the ChatGPT sign-in has no account id; log in again", .{});
             cfg.endpoint = try std.fmt.allocPrint(a.arena, "{s}/codex/responses", .{std.mem.trimEnd(u8, base, "/")});
             cfg.models_url = try std.fmt.allocPrint(a.arena, "{s}/codex/models?client_version=1.0.0", .{std.mem.trimEnd(u8, base, "/")});
             cfg.headers = try a.joinHeaders(cfg.headers, &.{
                 .{ .name = "chatgpt-account-id", .value = account },
                 .{ .name = "OpenAI-Beta", .value = "responses=experimental" },
-                .{ .name = "originator", .value = "noah" },
+                .{ .name = "originator", .value = "cinnamon" },
             });
         } else if (def.kind == .copilot) {
             // Inference must present the same identity the token was issued to.
@@ -496,7 +496,7 @@ pub const Auth = struct {
         headers: []const http.Header = &.{},
         body: ?[]const u8 = null,
         content_type: []const u8 = "application/json",
-        user_agent: []const u8 = "noah",
+        user_agent: []const u8 = "cinnamon",
         allow_error: bool = false,
     };
 
@@ -559,11 +559,11 @@ pub const Auth = struct {
         defer lock.close(a.io);
         try a.store.load(a.arena, a.io);
         const c = a.store.get(def.id) orelse
-            return a.fail("the {s} sign-in expired; run noah login {s}", .{ def.id, def.id });
+            return a.fail("the {s} sign-in expired; run cmn login {s}", .{ def.id, def.id });
         if (!std.mem.eql(u8, c.type, "oauth") or c.expires == 0 or c.expires > a.now() + 60) return c;
-        const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run noah login {s}", .{ def.id, def.id });
+        const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run cmn login {s}", .{ def.id, def.id });
         a.refreshTokens(def, c, refresh) catch |err| switch (err) {
-            error.Auth => return a.fail("couldn't refresh the {s} sign-in ({s}); run noah login {s}", .{ def.id, a.message, def.id }),
+            error.Auth => return a.fail("couldn't refresh the {s} sign-in ({s}); run cmn login {s}", .{ def.id, a.message, def.id }),
             else => |e| return e,
         };
         try a.store.save(a.arena, a.io);
@@ -662,7 +662,7 @@ pub const Auth = struct {
             .{ "response_type", "code" },                        .{ "client_id", chatgpt_client },          .{ "redirect_uri", redirect },
             .{ "scope", "openid profile email offline_access" }, .{ "code_challenge", pkce.challenge },     .{ "code_challenge_method", "S256" },
             .{ "state", state },                                 .{ "id_token_add_organizations", "true" }, .{ "codex_cli_simplified_flow", "true" },
-            .{ "originator", "noah" },
+            .{ "originator", "cinnamon" },
         })});
         const code = try a.authorize(ui, url, if (server) |*s| s else null, state);
         const v = try a.postForm("https://auth.openai.com/oauth/token", &.{
@@ -813,10 +813,10 @@ const Callback = struct {
             }
             const params = parseAuthorization(try arena.dupe(u8, target));
             if (params.code == null) {
-                respond(stream.socket.handle, "400 Bad Request", "No code in the redirect. Return to noah and try again.");
+                respond(stream.socket.handle, "400 Bad Request", "No code in the redirect. Return to cinnamon and try again.");
                 return error.NoCode;
             }
-            respond(stream.socket.handle, "200 OK", "Signed in. You can close this tab and return to noah.");
+            respond(stream.socket.handle, "200 OK", "Signed in. You can close this tab and return to cinnamon.");
             return .{ .code = params.code.?, .state = params.state };
         }
         return error.TimedOut;
@@ -923,7 +923,7 @@ fn copilotBase(arena: Allocator, token: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "https://api.{s}", .{api});
 }
 
-/// What the `--noah-window` child needs to ask for one model's limit
+/// What the `--cinnamon-window` child needs to ask for one model's limit
 /// and the thinking levels its catalog publishes.
 pub const WindowQuery = struct {
     url: []const u8,
@@ -1060,7 +1060,7 @@ fn testAuth(arena: Allocator, env: *const std.process.Environ.Map) Auth {
         .io = std.testing.io,
         .env = env,
         .client = .{ .allocator = arena, .io = std.testing.io },
-        .store = .{ .path = "/tmp/noah-test/auth.json" },
+        .store = .{ .path = "/tmp/cinnamon-test/auth.json" },
     };
 }
 
@@ -1133,7 +1133,7 @@ test "every provider answers for its modes, and switching leaves nothing behind"
     try std.testing.expectEqual(base.headers.ptr, back.headers.ptr);
 
     try env.put("MOONSHOT_API_KEY", "token");
-    try env.put("NOAH_MODE", "fast");
+    try env.put("CINNAMON_MODE", "fast");
     const variant = try a.resolve(.{ .provider = "moonshot" });
     try std.testing.expectEqualStrings("kimi-k3.1-pro-highspeed", variant.model);
     try std.testing.expectEqualStrings("kimi-k3.1-pro", variant.chosenModel());
@@ -1168,7 +1168,7 @@ test "every provider answers for its thinking, and a level in a gap is refused" 
     const published = try a.withPublishedLevels(deep, &.{ .low, .high });
     try std.testing.expectEqual(thinking.Level.max, published.thinking);
     try std.testing.expectEqual(@as(usize, 2), published.thinkingLevels().len);
-    try env.put("NOAH_THINKING", "sideways");
+    try env.put("CINNAMON_THINKING", "sideways");
     try std.testing.expectError(error.Auth, a.resolve(.{ .provider = "claude" }));
 }
 
@@ -1184,7 +1184,7 @@ test "NVIDIA model precedence" {
     try std.testing.expectEqualStrings("qwen/qwen4-35b-a3b", (try a.resolve(.{})).model);
     a.store.get("nvidia").?.model = "saved-model";
     try std.testing.expectEqualStrings("saved-model", (try a.resolve(.{})).model);
-    try env.put("NOAH_MODEL", "env-model");
+    try env.put("CINNAMON_MODEL", "env-model");
     try std.testing.expectEqualStrings("env-model", (try a.resolve(.{})).model);
     try std.testing.expectEqualStrings("explicit-model", (try a.resolve(.{ .model = "explicit-model" })).model);
 }

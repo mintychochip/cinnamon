@@ -149,7 +149,7 @@ pub const Goal = struct {
     }
 
     pub fn enableEvidence(g: *Goal, env: *const std.process.Environ.Map) void {
-        if (g.kind == .goal and std.mem.eql(u8, env.get("NOAH_GOAL_REVIEW") orelse "", "evidence"))
+        if (g.kind == .goal and std.mem.eql(u8, env.get("CINNAMON_GOAL_REVIEW") orelse "", "evidence"))
             g.checks = Checks.init(g.objective);
     }
 
@@ -183,7 +183,7 @@ pub const Goal = struct {
     /// earlier objective for the latest user instruction or starts a loop.
     pub fn chat(g: *Goal, arena: Allocator, env: *const std.process.Environ.Map, text: []const u8) ![]const u8 {
         if (g.state == .none) {
-            if (!std.mem.eql(u8, env.get("NOAH_GOAL_REVIEW") orelse "", "evidence") or
+            if (!std.mem.eql(u8, env.get("CINNAMON_GOAL_REVIEW") orelse "", "evidence") or
                 text.len > 4096 or !criteria.actionable(text)) return text;
             const parsed = Checks.parse(text, true);
             if (parsed.count == 0 or parsed.overflow) return text;
@@ -254,7 +254,7 @@ pub const Goal = struct {
     pub fn checkCompletion(g: *Goal, io: std.Io, env: ?*const std.process.Environ.Map, answer: []const u8) void {
         g.review = .off;
         if (g.kind != .goal or g.state != .active or verdict(answer) != .done) return;
-        const report_only = if (env) |vars| std.mem.eql(u8, vars.get("NOAH_GOAL_REVIEW") orelse "", "1") else false;
+        const report_only = if (env) |vars| std.mem.eql(u8, vars.get("CINNAMON_GOAL_REVIEW") orelse "", "1") else false;
         // Preserve the opt-in report-only comparison arm unless the user
         // explicitly requested verification for this goal.
         g.evaluation.validate(io);
@@ -297,7 +297,7 @@ pub const Goal = struct {
         if (state.len > buf.len) return .unavailable;
         // A restored goal can outlive the environment that enabled it.
         // Never route expanded checks through the report-only worker.
-        var job = try Job.start(g.gpa, io, env, &.{if (g.checks != null) "--noah-goal-checks" else "--noah-goal-review"});
+        var job = try Job.start(g.gpa, io, env, &.{if (g.checks != null) "--cinnamon-goal-checks" else "--cinnamon-goal-review"});
         defer job.deinit(g.gpa, io);
         try job.answer(io, state);
         const start = std.Io.Clock.awake.now(io);
@@ -480,7 +480,7 @@ test "a report cannot satisfy missing checks; resume preserves labels and replac
     defer g.deinit();
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
-    try env.put("NOAH_GOAL_REVIEW", "evidence");
+    try env.put("CINNAMON_GOAL_REVIEW", "evidence");
     try g.set(.goal, "Review diff; merge safely");
     g.enableEvidence(&env);
     g.checks.?.record("goal1", 0, "diff-test");
@@ -528,7 +528,7 @@ test "ordinary chat holds the original scope without automatic turns and keeps b
     const request = "Create alpha.txt and write beta.txt";
     try t.expectEqualStrings(request, try g.chat(a, &env, request));
     try t.expect(g.state == .none);
-    try env.put("NOAH_GOAL_REVIEW", "evidence");
+    try env.put("CINNAMON_GOAL_REVIEW", "evidence");
     _ = try g.chat(a, &env, request);
     g.checks.?.capture(t.io);
     try t.expect(g.settle("All done!", false) != null and g.state == .paused);

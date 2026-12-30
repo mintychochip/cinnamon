@@ -24,7 +24,7 @@ class Step:
 
 def register(playwright):
     """Call once before creating pages."""
-    playwright.selectors.register('noah', script=SOURCE, content_script=True)
+    playwright.selectors.register('cinnamon', script=SOURCE, content_script=True)
 
 
 def run(page, steps, *, batch=False, exact=False, timeout=2000):
@@ -35,7 +35,7 @@ def run(page, steps, *, batch=False, exact=False, timeout=2000):
     for step in steps:
         query = asdict(step)
         del query['value']
-        locator = page.locator('noah=' + json.dumps(query))
+        locator = page.locator('cinnamon=' + json.dumps(query))
         if step.action == 'select':
             locator.select_option(value=step.value, timeout=timeout)
         elif step.action == 'fill':

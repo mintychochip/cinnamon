@@ -1,4 +1,4 @@
-// Joined with the extension's pure noahTree inside a private closure.
+// Joined with the extension's pure cinnamonTree inside a private closure.
 const selectors = {
   click: 'button', check: 'input[type=checkbox]', select: 'select',
   fill: 'input:not([type]),input[type=text],input[type=email],textarea',
@@ -87,7 +87,7 @@ function choose(root, step, exact = false) {
   if (!eligible.length) return null;
   const target = eligible[0];
   if (!exact) {
-    index.search ??= noahTree.prepare(nodes);
+    index.search ??= cinnamonTree.prepare(nodes);
     const hits = index.search(`${step.name} ${step.context}`, 2);
     if (hits[0]?.id !== target.id || confidence(hits) < 0.5 ||
         (hits.length > 1 && hits[0].score <= hits[1].score * 1.05))

@@ -1,4 +1,4 @@
-//! Interactive noah session: local commands and agent turns.
+//! Interactive cinnamon session: local commands and agent turns.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -65,7 +65,7 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .pet, .description = "Show or hide the pixel pet" },
     .{ .action = .reload, .description = "Restart into the build on disk" },
     .{ .action = .help, .description = "List commands" },
-    .{ .action = .exit, .description = "Exit noah (also /quit)" },
+    .{ .action = .exit, .description = "Exit cinnamon (also /quit)" },
 };
 
 const choices = blk: {
@@ -74,7 +74,7 @@ const choices = blk: {
     for (commands, 0..) |cmd, i| {
         items[i] = .{ .text = "/" ++ @tagName(cmd.action), .description = cmd.description };
     }
-    items[commands.len] = .{ .text = "/quit", .description = "Exit noah" };
+    items[commands.len] = .{ .text = "/quit", .description = "Exit cinnamon" };
     break :blk items;
 };
 
@@ -503,7 +503,7 @@ pub const Connection = struct {
         var line: Writer.Allocating = .init(gpa);
         defer line.deinit();
         try std.json.Stringify.value(@import("../provider/auth.zig").WindowQuery.from(agent.config), .{}, &line.writer);
-        var job = try Job.start(gpa, agent.io, c.auth.env, &.{"--noah-window"});
+        var job = try Job.start(gpa, agent.io, c.auth.env, &.{"--cinnamon-window"});
         errdefer job.deinit(gpa, agent.io);
         try job.answer(agent.io, line.written());
         return job;
@@ -664,7 +664,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer project_arena.deinit();
     var project = try Project.init(project_arena.allocator(), agent.io, connection.auth.env.get("HOME"));
     ed.chrome = .{
-        .placeholder = "Ask noah…",
+        .placeholder = "Ask cinnamon…",
         .project = project.path,
         .branch = project.branch(),
         .border_style = .{ .fg = .{ .indexed = 141 } },
@@ -675,14 +675,14 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     try footer.apply(&ed, connection, agent);
     interrupt.editor = &ed;
     agent.out.composer = &ed;
-    agent.out.tty.typing.wpm = Typing.parse(connection.auth.env.get("NOAH_WPM") orelse "") orelse Typing.default_wpm;
+    agent.out.tty.typing.wpm = Typing.parse(connection.auth.env.get("CINNAMON_WPM") orelse "") orelse Typing.default_wpm;
     ed.transcript = agent.out.transcript();
     ed.splash = agent.out.splash();
     ed.idle_panel = agent.out.idlePanel();
     agent.out.pin_io = agent.io;
     // Writes unfold on a click. Costs the terminal's wheel and selection
     // until one of them is used, so it can be turned off.
-    if (!std.mem.eql(u8, connection.auth.env.get("NOAH_MOUSE") orelse "", "0")) {
+    if (!std.mem.eql(u8, connection.auth.env.get("CINNAMON_MOUSE") orelse "", "0")) {
         ed.mouse(true);
         agent.out.io = agent.io;
     }
@@ -1107,7 +1107,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         spans[2 + i * 2] = .{ .text = std.fmt.bufPrint(&names[i], "{s}  {s:<10} ", .{ if (i > 0) "\n" else "", item.text }) catch unreachable, .style = command_style };
                         spans[3 + i * 2] = .{ .text = item.description };
                     }
-                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while noah works.\n  /model, /login and /settings open over the composer, even while noah works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While noah works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.", .style = dim };
+                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while cinnamon works.\n  /model, /login and /settings open over the composer, even while cinnamon works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While cinnamon works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.", .style = dim };
                     try printer.commit(&spans, .words);
                     if (agent.plugins.commands.len > 0) {
                         try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
@@ -1590,7 +1590,7 @@ fn runShell(gpa: Allocator, agent: *Agent, ed: *tui.Editor, history: *undo_mod.H
     try agent.out.endCommand(result.text);
 }
 
-/// One turn noah starts by itself. Images in the goal go along until a
+/// One turn cinnamon starts by itself. Images in the goal go along until a
 /// request carrying them works, not again with every turn.
 fn goalTurn(gpa: Allocator, agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.History) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);

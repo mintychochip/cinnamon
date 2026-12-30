@@ -361,9 +361,9 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     // On its own line so that a syntax error in the command is captured too.
     // A composer means a user is there, which is the whole licence `m.ask`
     // needs; headless and subagent scripts never get the flag.
-    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__noah_interactive=1\n" else "", prelude, command });
+    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", prelude, command });
     var child = try std.process.spawn(io, .{
-        .argv = if (worker) |exe| &.{ exe, "--noah-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
+        .argv = if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,

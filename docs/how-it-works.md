@@ -68,7 +68,7 @@ redirections and stateful commands stay with Bash from the start.
 Unsupported forms, including streams and complex regexes, go to the system
 command. Workers can request fallback only before writing output. Existing
 functions and custom executables on `PATH` take precedence. Use `command ls`
-for an individual bypass or start noah with `NOAH_FAST_SHELL=0` to disable
+for an individual bypass or start cinnamon with `CINNAMON_FAST_SHELL=0` to disable
 command wrappers. Other commands still run normally in Bash.
 
 To check parity and rerun the local A/B experiment without a model:
@@ -90,7 +90,7 @@ For optional alternative shells, see [the comparison protocol](../bench/README.m
 
 The fast_shell benchmark compares the full helper setup with stock Bash/GNU commands
 against the optimized setup in C.UTF-8. It checks stdout, stderr and status
-before alternating timed batches. Pass `--baseline /path/to/previous/noah`
+before alternating timed batches. Pass `--baseline /path/to/previous/cinnamon`
 to compare two builds that support `shell-prelude`; both must still match
 stock commands. Use one call per shell for startup costs
 and the default batch for repeated commands. Times include Bash startup,
@@ -126,7 +126,7 @@ doesn't leave its work running.
 
 Choose **Isolation** in `/settings` (or open `/settings isolation`) to set the
 workspace for new subagents, including async jobs. This does not move the
-main session. From the terminal, use `noah settings set isolation worktree`.
+main session. From the terminal, use `cmn settings set isolation worktree`.
 The choices are `auto` (default), `worktree`, `vfs`, `snapshot`, and `shared`.
 An explicit `m.agent` workspace flag overrides this choice for one launch.
 `shared` writes directly into your files. In `auto`, non-Git directories are
@@ -170,7 +170,7 @@ edits; this default mode is not a frozen snapshot.
   remains the default outside Git.
 
 Empty agent layers are removed. After writes, even on failure, the result
-includes a workspace ID and its `/tmp/noah-vfs.*` path. The registry reads
+includes a workspace ID and its `/tmp/cinnamon-vfs.*` path. The registry reads
 metadata from each layer, so IDs survive session restarts, not `/tmp` cleanup.
 
     m.vfs list                 # this OS user’s layers across projects
@@ -183,9 +183,9 @@ metadata from each layer, so IDs survive session restarts, not `/tmp` cleanup.
     m.vfs ID cat src/main.zig  # shorthand for run; full layer paths also work
     m.vfs destroy ID           # permanently discard all private changes
 
-The separate `noah-vfs` binary installed by `zig build` manages these same
-layers from a terminal. Replace `m.vfs` with `noah-vfs` in the commands above;
-for example, `noah-vfs diff ID` works without starting a chat.
+The separate `cinnamon-vfs` binary installed by `zig build` manages these same
+layers from a terminal. Replace `m.vfs` with `cinnamon-vfs` in the commands above;
+for example, `cinnamon-vfs diff ID` works without starting a chat.
 
 `merge` uses Python 3 and Git for a three-way merge from a snapshot into
 its original parent. Review `diff` first. Select exact root-relative paths
@@ -242,7 +242,7 @@ calls are ignored so they cannot overwrite the parent list.
 
 Planning isn't a mode you enter, so there's no `/plan`. The model puts
 `m.plan` at the top of a script when it judges the work complex, risky or
-ambiguous enough to need an approach first, and noah suggests one in the
+ambiguous enough to need an approach first, and cinnamon suggests one in the
 cases it can see locally: a prompt that looks multi-part or risky, or says
 outright that you want a plan before execution, plus two failing scripts in
 a turn that had no plan. The suggestion rides the prompt or a tool result
@@ -251,7 +251,7 @@ list can't know the change is really one file. Questions, reviews, routine
 fixes and asking for a plan alone don't get one.
 
 If the model needs facts, its first script is read-only exploration. The
-plan then tops the first script that changes anything, and noah reads it
+plan then tops the first script that changes anything, and cinnamon reads it
 out of that script before the script runs: a sound plan appears in the
 transcript and its steps become the task list, while one missing an
 approach, real steps or a way to check the result runs nothing that
@@ -307,13 +307,13 @@ The composer numbers up to 16 questions and shows one at a time. Esc skips
 just that question. After the last prompt the script receives one ordered
 JSON array of `{question, answer}` objects, with `null` for skipped answers.
 
-`m.inbox` lets the noah agents you're running, in any directory, leave each
+`m.inbox` lets the cinnamon agents you're running, in any directory, leave each
 other messages. An agent is named after its first prompt, such as
 `fix-auth-refresh`, and the model can pick a better name of two or three words
 and a line about what it's doing. You can use it from a shell too:
 
-    noah inbox                                  # who's running, and on what
-    noah inbox send fix-auth-refresh "rebase before you build"
+    cmn inbox                                  # who's running, and on what
+    cmn inbox send fix-auth-refresh "rebase before you build"
 
 A busy agent reads its messages with its next request after a tool call, so
 they cost no extra turn. An idle session starts a turn for them and keeps your
@@ -325,10 +325,10 @@ transcript shows one row a message, `[mailbox] LEXER_SPLIT > Token.kind is
 now Token.tag …`, so agents are asked to lead with the point; the model
 still gets the whole text.
 
-Each agent listens on a private Unix socket in `$XDG_RUNTIME_DIR/noah/agents`,
-or in noah's state directory without one; there's no background service. Unread messages are
+Each agent listens on a private Unix socket in `$XDG_RUNTIME_DIR/cinnamon/agents`,
+or in cinnamon's state directory without one; there's no background service. Unread messages are
 lost when an agent exits or reloads. Muse Code runs its own tools, so its
-agents get the same inbox as a shell command, `"$NOAH_EXE" inbox …`, with
+agents get the same inbox as a shell command, `"$CINNAMON_EXE" inbox …`, with
 their identity in the environment. They can't be handed anything mid-turn,
 which means their mail arrives once the turn ends, in a session or headless.
 Agents using `--no-tools`, `--serve` or `--system-file` don't have an inbox.
@@ -339,7 +339,7 @@ provider (`PERPLEXITY_API_KEY`, `ANTHROPIC_SEARCH_API_KEY` or stored
 `EXA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`, `SEARXNG_ENDPOINT`, or a
 credential-free DuckDuckGo HTML fallback). Pass `--provider P` (including
 keyless `exa` MCP when explicitly requested), `--limit N` (1–20), and
-`--recency day|week|month|year` before the query; `NOAH_WEB_SEARCH_PROVIDER`
+`--recency day|week|month|year` before the query; `CINNAMON_WEB_SEARCH_PROVIDER`
 sets a default provider. Google-style directives (`site:`, `-site:`, `inurl:`,
 `intitle:`, `filetype:`, `after:`, `before:`) are mapped natively where
 supported and leniently post-filtered otherwise, relaxing any constraint that
@@ -347,12 +347,12 @@ would empty the results.
 
 Every `AGENTS.md` from the repository root down to the working directory is
 read at startup, if its folder is [trusted](settings.md#folder-trust) or is the working
-directory, and placed in the same system context as noah's own prompt,
+directory, and placed in the same system context as cinnamon's own prompt,
 in every protocol. Several are labelled with their paths, outermost first,
 and the model is told that the deeper file wins where they conflict. Outside
-a repository only the working directory counts. noah doesn't look in
+a repository only the working directory counts. cinnamon doesn't look in
 subfolders. Each file must be under 256 KB, and together they share 256 KB: the
-nearest files go first, and noah names any it left out when it starts. One
+nearest files go first, and cinnamon names any it left out when it starts. One
 it can't read is an error in the working directory and is left out and named
 further up. Switching models, signing in and `/resume` read them again; if
 the working directory's can't be read then, the session keeps the version it
@@ -361,7 +361,7 @@ around: a model turn is the expensive unit, so independent work batches,
 dependent work waits for its join, and the next turn is saved for evidence
 that changes a decision.
 
-In a directory without an `AGENTS.md`, or with an empty one, noah reads its
+In a directory without an `AGENTS.md`, or with an empty one, cinnamon reads its
 `CLAUDE.md` under the same rules. Where both have text, only `AGENTS.md` is
 used. `@path` imports in a `CLAUDE.md` aren't expanded, and
 `.claude/CLAUDE.md`, `CLAUDE.local.md` and `~/.claude/CLAUDE.md` aren't read.
@@ -371,11 +371,11 @@ a sandbox.
 
 ## Usage
 
-    /usage                 # inside noah
-    noah usage            # in the shell
-    noah usage --json
+    /usage                 # inside cinnamon
+    cmn usage            # in the shell
+    cmn usage --json
 
-noah records the token counts a provider reports for each completed model
+cinnamon records the token counts a provider reports for each completed model
 response, including plain answers, tool turns and subagents. The report
 groups the last 24 hours, the last seven days and all recorded history, then
 breaks all of it down by provider, model and inference mode, with a separate
@@ -389,7 +389,7 @@ This is local history, not a provider's remaining quota or bill. It can't
 backfill work from before recording existed, failed or interrupted responses
 don't get invented counts, and a provider that reports nothing still shows
 up as an unreported request. Records live in private JSONL files under the
-state directory described below, in `noah/usage/` rather than with tool
+state directory described below, in `cinnamon/usage/` rather than with tool
 traces, and carry only the time, provider, model, mode, any different tier served,
 and token counts.
 Inside a session, `/usage` starts with the context window as one block of
@@ -406,11 +406,11 @@ never calls the model, but fetches that model list once for each connection,
 waiting at most 1.5 seconds. `/usage`
 graphs fourteen rolling 24-hour periods and scales each model against
 the largest, split into uncached input, cache reads and output; the shell form keeps the wider table.
-`NOAH_TRACE=0`, or `trace` set to `off` in settings, turns usage
+`CINNAMON_TRACE=0`, or `trace` set to `off` in settings, turns usage
 recording off along with tool traces, and headless chat requests then
 don't ask the provider to include usage either. An interactive session
 still asks while token stats are on. Some strict chat endpoints reject
-that optional request field; when one returns 400 or 422, noah retries
+that optional request field; when one returns 400 or 422, cinnamon retries
 the request once without it and remembers the rejection for that process
 and its subagents if the retry works.
 
@@ -448,21 +448,21 @@ remove retained layers with `m.vfs destroy ID` when no longer needed.
 `m.inbox send-owner PATH TEXT` routes only to a unique matching editor, never
 to self or across working directories or VFS IDs. This is best-effort history,
 not a lock. Native edits and applied merges publish up to eight recent entries
-when tracing is enabled. Both commands also work as `noah inbox ...`.
+when tracing is enabled. Both commands also work as `cmn inbox ...`.
 
 ### Prompt cache routing
 
-    NOAH_PROMPT_CACHE_KEY=1 noah --provider chatgpt
-    noah trace analyze --last 5
+    CINNAMON_PROMPT_CACHE_KEY=1 cmn --provider chatgpt
+    cmn trace analyze --last 5
 
-Off by default. When enabled, noah adds a random `prompt_cache_key` to
+Off by default. When enabled, cinnamon adds a random `prompt_cache_key` to
 requests to the official ChatGPT Codex OAuth endpoint and the official OpenAI
 Chat Completions and Responses API endpoints only. Custom endpoints do not
 receive it. It stays stable across turns and compatible model switches at the
 same endpoint. New conversations, provider changes and restored sessions
 get fresh keys. The key is not saved in conversation history or request logs.
 
-If HTTP 400 or 422 names the field, noah retries without it. After a
+If HTTP 400 or 422 names the field, cinnamon retries without it. After a
 successful fallback, it warns once and omits the key for that connection
 configuration. This can cost one extra HTTP attempt on an unsupported endpoint.
 Routing does not guarantee cache hits or change provider retention settings.
@@ -485,8 +485,8 @@ same name can appear. Comments and strings are not matches. Pass at most 32
 files of up to 1 MiB each. Results are capped per category. No matches, a
 parse error or a skipped file gives a nonzero exit status.
 
-    noah trace analyze --last 5
-    noah trace analyze --last 20 --json
+    cmn trace analyze --last 5
+    cmn trace analyze --last 20 --json
 
 This offline report groups requests and tools by task (legacy files by run).
 It reads local history across projects, newest activity first; the default is
@@ -504,9 +504,9 @@ a diagnostic threshold, not a provider caching rule.
 
 A new user or idle inbox turn gets its own task ID. Goal continuations in
 one process reuse the goal ID. Synchronous and background children inherit
-`NOAH_TASK_ID` and keep their own span IDs. Task identity is trace-backed;
-turn numbers are process-local. `NOAH_TRACE=0` disables this recording.
-For tool-enabled noah prompts the startup hints include PATH availability
+`CINNAMON_TASK_ID` and keep their own span IDs. Task identity is trace-backed;
+turn numbers are process-local. `CINNAMON_TRACE=0` disables this recording.
+For tool-enabled cinnamon prompts the startup hints include PATH availability
 of git/rg and selected project names, not a recursive index or file bodies.
 
 Inside execute, `m.verify unit zig build test` runs the given command and
@@ -530,23 +530,23 @@ nothing merges automatically.
 ## Tool traces
 
 In v1, tool tracing is on by default while the format settles. That matters:
-scripts and their output can contain secrets, and noah keeps them in a local
-record for later inspection or export. Set `NOAH_TRACE=0` for one run,
-or run `noah settings set trace off` for every run, to turn traces and
+scripts and their output can contain secrets, and cinnamon keeps them in a local
+record for later inspection or export. Set `CINNAMON_TRACE=0` for one run,
+or run `cmn settings set trace off` for every run, to turn traces and
 usage recording off:
 
-    NOAH_TRACE=0 noah -p "fix the failing test"
+    CINNAMON_TRACE=0 cmn -p "fix the failing test"
 
 Each agent process that completes a tool call gets its own private
-(`0600`) JSONL file under `$XDG_STATE_HOME/noah/traces/`, or under
-`~/.local/state/noah/traces/` when `XDG_STATE_HOME` isn't an absolute
+(`0600`) JSONL file under `$XDG_STATE_HOME/cinnamon/traces/`, or under
+`~/.local/state/cinnamon/traces/` when `XDG_STATE_HOME` isn't an absolute
 path. One versioned object covers each model-visible `execute` or `search`
 call, including failed, malformed and interrupted calls. It carries the
 call's ID, run and parent IDs, depth, provider and model, start time and
 elapsed milliseconds, tool name, arguments, `ok`, and the output returned
 to the model — including the existing 50KB output bound and replacement of
 invalid UTF-8. The native functions inside a script don't get separate
-records; the script and what it returned are the record. noah doesn't add
+records; the script and what it returned are the record. cinnamon doesn't add
 prompts, reasoning or credentials, although a script or its output may
 contain sensitive text of its own — a spawning script, for instance,
 contains its subagent's task.
@@ -564,11 +564,11 @@ credentials.
 Subagents write separate files, so parallel work can't interleave lines.
 Their records share the root `run_id` and name the spawning call in
 `parent_id`. A future exporter can read the versioned JSONL directly;
-nothing is uploaded, and files stay until you delete them. If noah can't
+nothing is uploaded, and files stay until you delete them. If cinnamon can't
 write a trace, it warns once on stderr and continues the run.
 
-    jq -s 'sort_by(.started_ms)[] | {started_ms, depth, name, ok, elapsed_ms, output}' "${XDG_STATE_HOME:-$HOME/.local/state}/noah/traces/"*.jsonl
-    rm -r "${XDG_STATE_HOME:-$HOME/.local/state}/noah/traces"
+    jq -s 'sort_by(.started_ms)[] | {started_ms, depth, name, ok, elapsed_ms, output}' "${XDG_STATE_HOME:-$HOME/.local/state}/cinnamon/traces/"*.jsonl
+    rm -r "${XDG_STATE_HOME:-$HOME/.local/state}/cinnamon/traces"
 
 ## How it stays small
 
@@ -576,13 +576,13 @@ The request body grows in a single buffer until `/new` rewinds it. The system
 prompt, tool schemas and every message are serialized into it once, and
 sending a turn appends the closing brackets and hands the buffer to the
 TLS writer — nothing is copied or re-serialized per turn, and the
-byte-stable prefix is what providers cache. noah itself stays one blocking
+byte-stable prefix is what providers cache. cinnamon itself stays one blocking
 thread — parallel jobs are the script's child processes — tool output
 keeps only its last 50KB however long the command
 runs, and a scratch arena holding one reply and its tool results is reset
 each round trip.
 
-`/undo` needs to know the files before and after each turn. A child of noah
+`/undo` needs to know the files before and after each turn. A child of cinnamon
 takes those snapshots with a private git index that starts as a copy of
 yours, so on 10,000 files the first takes about 65 ms and later ones 12 to
 20 ms. They run beside the prompt and the model's request. A turn's first
@@ -597,7 +597,7 @@ Esc or Ctrl-C during a turn shuts down the live socket and kills the running
 command's process group from the signal handler, because the standard
 library retries reads that a signal interrupted. The history is then
 left in a state the next prompt can follow: partial replies are marked
-interrupted, and calls that never ran still get results. If noah itself
+interrupted, and calls that never ran still get results. If cinnamon itself
 crashes, it puts the terminal back before the usual panic message or core
 dump.
 
@@ -606,33 +606,33 @@ dump.
 On this machine, `--release=small`, after a live Groq turn that used a
 tool:
 
-| | noah | pi | jcode (published) |
+| | cinnamon | pi | jcode (published) |
 |:--|--:|--:|--:|
 | Binary | 4,015,392 B static | 165 MB package | — |
 | `--help` startup, median | 0.2 ms | 361 ms | — |
 | 1 session, PSS | 1.04 MiB | 113 MiB idle | 56.09 MiB |
 | Each additional session | 0.48 MiB | — | 0.67 MiB |
 
-Five concurrent noah sessions totaled 2.94 MiB PSS. The comparison isn't
+Five concurrent cinnamon sessions totaled 2.94 MiB PSS. The comparison isn't
 like-for-like: jcode's numbers come from its December 2026 five-turn
-scripted benchmark, and both jcode and pi do far more than noah does
-yet. noah needs no shared background server to get there, though — each
+scripted benchmark, and both jcode and pi do far more than cinnamon does
+yet. cinnamon needs no shared background server to get there, though — each
 session is an independent process, and the executable's pages are shared
 by the kernel.
 
-noah's binary size and startup were remeasured on December 30, 2026. The memory
+cinnamon's binary size and startup were remeasured on December 30, 2026. The memory
 figures come from an earlier, smaller build.
 
 ## The TUI library
 
 The terminal code is a standalone Zig library, exported as `tui` from
-`build.zig`, and noah's prompt and live output use it throughout. To use it
+`build.zig`, and cinnamon's prompt and live output use it throughout. To use it
 from another project, add this repository as a dependency in
 `build.zig.zon`, then wire the module up in `build.zig`:
 
 ```zig
-const noah = b.dependency("noah", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("tui", noah.module("tui"));
+const cinnamon = b.dependency("cinnamon", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("tui", cinnamon.module("tui"));
 ```
 
 `Session` owns raw modes and reads keyboard, mouse, paste, focus and resize
@@ -688,7 +688,7 @@ source stays readable as code. `Svg` is
 also usable directly for static diagrams with paths, shapes, transforms,
 strokes, transparency, and labels, gradients, style sheets, clips, masks,
 patterns, and markers, though it doesn't draw embedded images or animation. `Editor` is the
-multiline inline prompt noah uses, with history and completion. There's a
+multiline inline prompt cinnamon uses, with history and completion. There's a
 worked session example at the top of `src/tui.zig`.
 
 Everything runs on Linux with the Zig standard library alone: no libc, no

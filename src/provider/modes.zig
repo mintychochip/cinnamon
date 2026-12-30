@@ -1,6 +1,6 @@
 //! Inference modes: the cheaper or faster ways a provider will run the
 //! same model. Providers name and request them differently, so one table
-//! maps noah's names to each provider's documented request.
+//! maps cinnamon's names to each provider's documented request.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -239,14 +239,14 @@ pub fn fits(arena: Allocator, id: []const u8, anthropic: bool, model: []const u8
     return true;
 }
 
-/// `noah modes [provider]`.
+/// `cmn modes [provider]`.
 pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8) !void {
     try w.print("{s:<14} {s:<48} {s}\n", .{ "provider", "modes", "notes" });
     for (&table) |*r| {
         if (only) |id| if (!eql(id, r.id)) continue;
         try w.print("{s:<14} {s:<48} {s}\n", .{ r.id, try list(arena, r.id, false), r.note });
     }
-    try w.writeAll("\nUse one with --mode, NOAH_MODE, /mode, or noah settings set mode.\n");
+    try w.writeAll("\nUse one with --mode, CINNAMON_MODE, /mode, or cmn settings set mode.\n");
     try w.flush();
 }
 

@@ -10,7 +10,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/noah').resolve(strict=True)
+binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve(strict=True)
 barrier = None
 lock = threading.Lock()
 first_children = 0
@@ -77,8 +77,8 @@ def invoke(tasks, apply=True, jobs=2):
 with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}/v1'
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('NOAH_', 'GIT_')) and 'API_KEY' not in k}
-    env.update(NOAH_CONFIG_DIR=tmp + '/config', XDG_STATE_HOME=tmp + '/state',
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('CINNAMON_', 'GIT_')) and 'API_KEY' not in k}
+    env.update(CINNAMON_CONFIG_DIR=tmp + '/config', XDG_STATE_HOME=tmp + '/state',
                XDG_RUNTIME_DIR=tmp + '/runtime', TMUX_TMPDIR=tmp, TERM='xterm-256color')
     repo = Path(tmp) / 'repo'
     repo.mkdir()
@@ -116,5 +116,5 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0),
         print('ok batch concurrency, preview, apply, overlap rejection and undeclared-edit blocking')
     finally:
         for ident in layers:
-            subprocess.run([binary.with_name('noah-vfs'), 'destroy', ident], cwd=repo, env=env, check=True)
+            subprocess.run([binary.with_name('cinnamon-vfs'), 'destroy', ident], cwd=repo, env=env, check=True)
         server.shutdown()

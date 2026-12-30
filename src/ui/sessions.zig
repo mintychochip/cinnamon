@@ -1,4 +1,4 @@
-//! Saved conversations, for `noah --continue` and `/resume`.
+//! Saved conversations, for `cmn --continue` and `/resume`.
 //!
 //! Each is one private file: a header line that's cheap to list, then the
 //! same state `/reload` carries. Whoever has a conversation open holds a
@@ -33,8 +33,16 @@ pub const Entry = struct { id: Id, title: []const u8, updated_ms: i64 };
 const format = std.mem.trimEnd(u8, reload.handshake, "\n");
 
 fn compatible(saved: []const u8) bool {
-    // V6 lacks artifact baselines; V4/5 also lack goal state. Defaults are conservative.
-    return std.mem.eql(u8, saved, format) or std.mem.eql(u8, saved, "noah-reload 6") or std.mem.eql(u8, saved, "noah-reload 5") or std.mem.eql(u8, saved, "noah-reload 4");
+    if (std.mem.eql(u8, saved, format)) return true;
+    // The project used to be called noah; its conversations still open. V6
+    // lacks artifact baselines and V4/5 goal state. Defaults are conservative.
+    const number = std.mem.cutPrefix(u8, saved, "cinnamon-reload ") orelse std.mem.cutPrefix(u8, saved, "noah-reload ") orelse return false;
+    return number.len == 1 and number[0] >= '4' and number[0] <= '7';
+}
+
+test "conversations saved under the old name still open" {
+    for ([_][]const u8{ "noah-reload 4", "noah-reload 7", "cinnamon-reload 6" }) |saved| try std.testing.expect(compatible(saved));
+    for ([_][]const u8{ "noah-reload 3", "noah-reload 77", "other-reload 7", "" }) |saved| try std.testing.expect(!compatible(saved));
 }
 
 pub const Store = struct {
@@ -469,7 +477,7 @@ test "a conversation comes back only here, and only while nobody has it open" {
     const file = try b.path(arena, b.id.?, ".json");
     const id = b.id.?;
     b.reset();
-    try config.save(testing.io, file, "{\"format\":\"noah-reload 0\",\"cwd\":\"/work\"}\n{}");
+    try config.save(testing.io, file, "{\"format\":\"cinnamon-reload 0\",\"cwd\":\"/work\"}\n{}");
     try testing.expectEqual(@as(usize, 0), (try b.list(arena)).len);
     try testing.expectError(error.Unreadable, b.open(arena, id));
 }
@@ -623,7 +631,7 @@ test "recent edits belong only to the saved conversation; legacy and invalid met
     }) |metadata| {
         _ = try s.open(arena, id);
         try config.save(testing.io, file, try std.mem.concat(arena, u8, &.{
-            "{\"format\":\"noah-reload 4\",\"cwd\":\"/work\"}\n",
+            "{\"format\":\"cinnamon-reload 4\",\"cwd\":\"/work\"}\n",
             "{\"pinned\":{\"model\":\"m\"},\"history\":\"other\"",
             metadata,
             "}",
@@ -657,7 +665,7 @@ test "goal changes are saved even without a chat turn; v5 sessions have no goal"
     try testing.expect((try s.open(arena, id)).evidence_goal == null);
     s.reset();
     try config.save(testing.io, try s.path(arena, id, ".json"),
-        \\{"format":"noah-reload 5","cwd":"/work"}
+        \\{"format":"cinnamon-reload 5","cwd":"/work"}
         \\{"pinned":{"model":"m"},"history":"old"}
     );
     try testing.expect((try s.open(arena, id)).evidence_goal == null);

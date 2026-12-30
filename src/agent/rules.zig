@@ -182,7 +182,7 @@ fn format(arena: Allocator, files: []const File, cwd: []const u8) !Rules {
 const testing = std.testing;
 
 /// A tree under the test directory. Every case marks its own repository
-/// root, because the build directory sits inside noah's.
+/// root, because the build directory sits inside cinnamon's.
 const Tree = struct {
     tmp: std.testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,

@@ -52,7 +52,7 @@ const Plot = struct {
         for (&points, scores, directions) |*pt, score, d| {
             const radius = @divTrunc(@as(i32, score) * 12 + 50, 100);
             pt.* = .{ .x = 12 + d.x * radius, .y = 13 + d.y * radius };
-        }
+    }
         for (points, 0..) |pt, i| p.line(pt, points[(i + 1) % 4]);
     }
 };
@@ -100,11 +100,11 @@ test "embedded ranks resolve through provider namespaces and draw at full scale"
     try t.expect(lookup("auto") == null);
     var canvas = tui.Canvas.init(t.allocator);
     defer canvas.deinit();
-    const view = try canvas.begin(.{ .cols = cols, .rows = rows });
+            const view = try canvas.begin(.{ .cols = cols, .rows = rows });
     try draw(view, .{ 100, 0, 100, 25 });
-    var out: std.Io.Writer.Allocating = .init(t.allocator);
-    defer out.deinit();
-    try canvas.write(&out.writer);
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        try canvas.write(&out.writer);
     try t.expect(std.mem.find(u8, out.written(), "Intelligence 100") != null);
     try t.expect(std.mem.find(u8, out.written(), "Artificial Analysis") != null);
-}
+    }

@@ -35,7 +35,7 @@ const scratch_keep_bytes = 64 * 1024;
 const body_keep_bytes = 64 * 1024;
 
 const preamble =
-    \\You are noah, a coding agent working in the user's terminal.
+    \\You are cinnamon, a coding agent working in the user's terminal.
     \\Look at the relevant code before changing it. Prefer m.edit over m.write for existing files. Check your work when a quick check exists.
 ;
 const tail = "\nBe concise. Say what you did and anything that failed.";
@@ -111,7 +111,7 @@ pub const Agent = struct {
     /// switched under their own reasoning.
     pending_thinking: ?Config = null,
     in_turn: bool = false,
-    /// Replaces noah's built-in system prompt, cwd, and AGENTS.md.
+    /// Replaces cinnamon's built-in system prompt, cwd, and AGENTS.md.
     custom_system: ?[]const u8 = null,
     harness: script.Harness = .a,
     explored: bool = false,
@@ -176,7 +176,7 @@ pub const Agent = struct {
         no_tools: bool = false,
         json_object: bool = false,
         max_tokens: ?u32 = null,
-        /// Replaces noah's built-in system prompt, cwd, and AGENTS.md.
+        /// Replaces cinnamon's built-in system prompt, cwd, and AGENTS.md.
         system_prompt: ?[]const u8 = null,
         /// Where pasted images live; null leaves their markers as text.
         images_dir: ?[]const u8 = null,
@@ -396,7 +396,7 @@ pub const Agent = struct {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const why = rules_mod.reason(err);
             if (a.project == null) {
-                try a.out.err.print("noah: can't read {s}: {s}\n", .{ failed, why });
+                try a.out.err.print("cinnamon: can't read {s}: {s}\n", .{ failed, why });
                 try a.out.err.flush();
                 return error.BadRules;
             }
@@ -410,7 +410,7 @@ pub const Agent = struct {
         if (rules.unread.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, can't be read: {s}", .{try std.mem.join(arena, ", ", rules.unread)}));
         if (rules.untrusted.len > 0)
-            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run noah settings trust add in its folder, then start noah again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run cmn settings trust add in its folder, then start cinnamon again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
         const skills: skills_mod.Set = if (a.skills == .off) .{} else try skills_mod.load(arena, a.io, cwd, if (a.skills == .all) a.skills_dirs else &.{}, a.trust, a.role.name);
         if (skills.skipped.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Skills left out: {s}", .{try std.mem.join(arena, ", ", skills.skipped)}));
@@ -464,9 +464,9 @@ pub const Agent = struct {
                 .quant => quant_system_prompt,
                 .a, .explore, .cache, .compact, .web_vector, .web_decide => system_prompt,
             };
-            // Muse Code has its own prompt and tools, so noah's would only
+            // Muse Code has its own prompt and tools, so cinnamon's would only
             // describe things it can't call. The transcript is still
-            // noah's, though, and nothing in Muse's prompt knows it draws
+            // cinnamon's, though, and nothing in Muse's prompt knows it draws
             // Mermaid; left alone, it hand-draws the diagram in text.
             const own = !a.usesClient();
             break :sys try std.mem.concat(arena, u8, &.{
@@ -872,7 +872,7 @@ pub const Agent = struct {
             if (results.items.len != 0 and !interrupt.requested()) {
                 const last = &results.items[results.items.len - 1];
                 if (checklist_closed and a.planning.plans_this_turn > 0) if (a.planning.current) |plan| {
-                    if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[noah: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
+                    if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[cinnamon: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
                 };
                 if (try a.out.todoNudge(arena)) |nudge|
                     last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
@@ -1098,7 +1098,7 @@ pub const Agent = struct {
     }
 
     /// Muse Code runs its own tools, so it gets the inbox as a shell
-    /// command rather than one of noah's functions.
+    /// command rather than one of cinnamon's functions.
     pub fn inboxCommand(a: *const Agent) []const u8 {
         return if (a.usesClient()) inbox_mod.shell_command else "m.inbox";
     }
@@ -1215,7 +1215,7 @@ pub const Agent = struct {
                 return a.provider.fail("{s}", .{result.failure orelse "the client stopped without an answer"});
             }
             try a.message("assistant", result.text.items);
-            if (!a.usesAgy() and !result.model_used) a.out.warn("muse didn't report using {s}; noah models muse-code lists its models", .{a.config.model});
+            if (!a.usesAgy() and !result.model_used) a.out.warn("muse didn't report using {s}; cmn models muse-code lists its models", .{a.config.model});
             if (a.out.composer != null) {
                 try a.out.modelProgress(false, result.tokens.output);
                 a.out.modelDone(result.context orelse result.tokens.input);
@@ -2020,7 +2020,7 @@ test "default Anthropic arm emits valid JSON with bounded cache_control breakpoi
         .protocol = .anthropic,
         .oauth = true,
         .headers = &.{},
-        .user_agent = "noah-test",
+        .user_agent = "cinnamon-test",
     };
 
     var a_agent = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, oauth_cfg, 0, .{ .harness = .a });
@@ -2536,7 +2536,7 @@ test "a muse agent learns the transcript draws mermaid" {
     var sink: Io.Writer.Discarding = .init(&sink_buf);
     var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
     var dummy_provider: Provider = undefined;
-    // Muse Code skips noah's prompt, and its own tells it to draw with
+    // Muse Code skips cinnamon's prompt, and its own tells it to draw with
     // text characters. Without this piece it hand-draws the architecture
     // in a text fence, which is exactly what the user kept seeing.
     var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
@@ -2554,7 +2554,7 @@ test "a muse agent learns the transcript draws mermaid" {
     const system = a.body.writer.buffered();
     try testing.expect(std.mem.find(u8, system, "```mmd works too") != null);
     try testing.expect(std.mem.find(u8, system, "Don't hand-draw") != null);
-    // Not the rest of noah's prompt: those tools aren't Muse's to call.
+    // Not the rest of cinnamon's prompt: those tools aren't Muse's to call.
     try testing.expect(std.mem.find(u8, system, "execute's optional mmd") == null);
     try testing.expect(std.mem.find(u8, system, "m.parallel") == null);
 }
@@ -2628,7 +2628,7 @@ test "ChatGPT cache refusal retries unkeyed once and records only routing flags"
         try a.request(arena, &reply);
         try t.expect(a.prompt_cache_rejected);
     }
-    const record = try tmp.dir.readFileAlloc(t.io, "noah/requests/" ++ trace.agent_id ++ ".jsonl", arena, .limited(16384));
+    const record = try tmp.dir.readFileAlloc(t.io, "cinnamon/requests/" ++ trace.agent_id ++ ".jsonl", arena, .limited(16384));
     try t.expectEqual(1, std.mem.count(u8, record, "\"prompt_cache_routed\":true"));
     try t.expectEqual(2, std.mem.count(u8, record, "\"prompt_cache_routed\":false"));
     try t.expect(std.mem.find(u8, record, &a.prompt_cache_key.?) == null);

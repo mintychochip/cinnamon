@@ -11,20 +11,20 @@ available with Up, but the model no longer sees the previous turns.
 ## Christmas mode and the pet
 
 Christmas mode starts automatically in December. Snow falls across the welcome
-screen around a centered Noah banner. Send a prompt and the banner shrinks
+screen around a centered Cinnamon banner. Send a prompt and the banner shrinks
 to a single greeting in the transcript. To disable Christmas mode, choose **Off**
-in `/settings christmas` or run `noah settings set christmas off`. **Auto**
+in `/settings christmas` or run `cmn settings set christmas off`. **Auto**
 restores the December default; **On** enables it year-round. `/christmas`
 still toggles it just for the current session. When the saved setting is Auto,
-`NOAH_CHRISTMAS=1` or `0` can override the calendar for one launch.
+`CINNAMON_CHRISTMAS=1` or `0` can override the calendar for one launch.
 
 Snow piles up above the idle composer. Hover over the bank to pack nearby
 snow into a ball. Drag it along the bank to grow it, or flick it and let go
 to send it rolling. With
-`NOAH_MOUSE=0`, snow still falls but the bank is not interactive.
+`CINNAMON_MOUSE=0`, snow still falls but the bank is not interactive.
 
 `/pet` shows or hides a small pixel person who stands on the idle composer.
-He blinks, wanders about and waves when clicked. The choice is saved; `noah
+He blinks, wanders about and waves when clicked. The choice is saved; `cinnamon
 settings set pet on` does the same. He steps out while a turn runs, while a
 preview is pinned, and in panes too short to spare his seven rows.
 
@@ -64,7 +64,7 @@ as one live line and settles in place with its outcome; successful output
 doesn't enter scrollback, and failures keep their diagnostic tail. A shell
 row says what the work was rather than repeating the shell that did it.
 Muse Code already sends the model's short label with each Bash result, so
-that row settles as `Inspect footer metrics`, while noah's own scripts
+that row settles as `Inspect footer metrics`, while cinnamon's own scripts
 and any call without a usable label become actions such as `read
 src/tui.zig:2002–2145 · search "metrics" in src · zig build test`. Section
 markers, output caps and chatter redirections don't reach the row, an
@@ -88,7 +88,7 @@ visible text. Release to copy it in terminals that allow OSC 52 clipboard
 writes. The highlight holds the view still until you click, scroll, press
 Esc or type. In Ghostty, use Shift-drag for native selection and Shift-wheel
 for older terminal scrollback.
-`NOAH_MOUSE=0` leaves the mouse alone, and cards stay folded.
+`CINNAMON_MOUSE=0` leaves the mouse alone, and cards stay folded.
 Subagents show their edits and writes but not their reads. This is only for
 you: the model gets the same results as before, headless tool lines use the
 same readable display, and `--json` still carries every full event, exact
@@ -144,7 +144,7 @@ Ctrl-V pastes an image from the clipboard, using `wl-paste` on Wayland or
 the model gets the picture along with it. The icon needs a Nerd Font, which
 Ghostty has built in. You can paste several, and Backspace
 removes one whole. PNG, JPEG, WebP and GIF up to 3.75 MB work, and the
-model has to accept images. Copies stay in `~/.local/state/noah/images`
+model has to accept images. Copies stay in `~/.local/state/cinnamon/images`
 (under `$XDG_STATE_HOME` if set) until you delete them. Your terminal's own
 paste shortcut still pastes text.
 
@@ -188,16 +188,16 @@ shell. The same demo also accepts `enclosure` and `knob`.
 - `/handoff [next task]` starts a fresh conversation and immediately
   continues the work. For example, `/handoff test the parser on empty files`
   asks for a summary focused on that task, then sends the task as your next
-  prompt. Without a task, noah sends `continue`. The new conversation gets
+  prompt. Without a task, cinnamon sends `continue`. The new conversation gets
   the summary and the last request (up to 8 KiB), not raw tool results or
   old turns. The files and working directory stay the same. This costs one
   summary request plus the normal work turn. The original stays in `/resume`;
-  if it cannot be saved or the summary fails, noah does not switch.
+  if it cannot be saved or the summary fails, cinnamon does not switch.
 - `/shake` trims older tool output locally, without a model request. It keeps
   the two newest batches intact. For older results of at least 4 KiB, it
   keeps the beginning and end, marking the gap. Prompts, replies and tool
   calls stay intact. This can invalidate the prompt cache. As with `/compact`,
-  noah tries to save the full conversation for `/resume` first.
+  cinnamon tries to save the full conversation for `/resume` first.
 - `/compact` has the model summarize the older part of the conversation to
   free context. Add what matters most after it, as in
   `/compact keep the API decisions`. The latest request stays word for word,
@@ -211,12 +211,12 @@ shell. The same demo also accepts `enclosure` and `knob`.
   not launch a new task. Without a known window, `/compact auto` trims if
   possible and otherwise uses a normal summary.
   Each summary costs one request and a prompt cache miss. A summary can
-  lose details, so noah saves the full conversation first and lists it
+  lose details, so cinnamon saves the full conversation first and lists it
   in `/resume`. If that save fails,
-  noah says so, and an earlier one stays as it was. If the summary fails,
+  cinnamon says so, and an earlier one stays as it was. If the summary fails,
   the conversation stays as it was.
 - `/goal TEXT` works toward a goal across as many turns as it takes. When
-  the model stops without saying the goal is done or blocked, noah starts
+  the model stops without saying the goal is done or blocked, cinnamon starts
   the next turn. Steer it as usual by typing. Esc or Ctrl-C pauses it right away;
   `/goal pause` waits for the current turn. `/goal resume` or `.` continues,
   `/goal` shows the goal, and `/goal clear` drops it. If the model is blocked
@@ -231,7 +231,7 @@ shell. The same demo also accepts `enclosure` and `knob`.
   are tracked per goal; exceeding that pauses completion. Direct `true`, `:`,
   `echo` and `printf` are not evidence. This checks execution, not whether
   the command tests the right behavior. For a single explicit file objective
-  such as `/goal --verify Create result.txt`, Noah also checks the requested
+  such as `/goal --verify Create result.txt`, Cinnamon also checks the requested
   transition and compares file contents at verification and completion. Run
   `m.verify file test -s result.txt` from the project root, passing the path
   as a separate argument. This uses the same simple relative regular file
@@ -239,7 +239,7 @@ shell. The same demo also accepts `enclosure` and `knob`.
   Use evidence mode below for per-requirement review instead.
 - `/goal --review TEXT` opts into a local second opinion on completion.
   For example, `/goal --review Search returns relevant matches; empty queries show no results`.
-  Separate up to eight requirements with semicolons or newlines. Noah requires
+  Separate up to eight requirements with semicolons or newlines. Cinnamon requires
   a fresh `m.verify goalN` per requirement and settles direct file checks
   locally as in evidence mode below. Missing, failed, stale and trivial checks
   pause before model review. For other checks, one loopback Laya request asks
@@ -255,7 +255,7 @@ shell. The same demo also accepts `enclosure` and `knob`.
   non-destructive checks, not fixes, and shows observed `m.verify` results
   separately from the model’s report. It does not resume or complete a paused
   goal. This is an instruction to the model, not a read-only sandbox.
-- `NOAH_GOAL_REVIEW=1` selects report-only review instead of the default local
+- `CINNAMON_GOAL_REVIEW=1` selects report-only review instead of the default local
   policy (an explicit `--verify` still requires a check). A proposed
   `GOAL: DONE` in `/goal` sends the original objective and final report to
   the configured decision model (which may be remote). It asks about missing
@@ -265,7 +265,7 @@ shell. The same demo also accepts `enclosure` and `knob`.
   This experimental check can miss omissions: it reads claims, not files or
   tool results. It does not review ordinary chat or `/autoresearch`.
   `/new` starts without a goal. `/reload` drops ordinary goals; Up recalls them.
-- `NOAH_GOAL_REVIEW=evidence` tracks an objective in interactive chat.
+- `CINNAMON_GOAL_REVIEW=evidence` tracks an objective in interactive chat.
   For direct English requests like `Please create alpha.txt and write beta.txt`,
   local rules extract up to eight criteria from a prompt of at most 4096 bytes.
   There is no classification request or automatic next turn. Follow-ups carry
@@ -283,7 +283,7 @@ shell. The same demo also accepts `enclosure` and `knob`.
   later observed edits (`m.edit`, `m.write`) or failed tool calls invalidate
   prior passes. Missing checks pause completion without a model call.
   For a direct file instruction such as `Update README.md` or `Delete old.txt`,
-  noah compares the original file, its state at check exit, and its current
+  cinnamon compares the original file, its state at check exit, and its current
   contents. Only simple relative regular files up to 16 MiB are supported;
   symlinks are not followed. A matching `test -s`, `test -f`, `test -e` or
   negated deletion check can be settled locally. Other checks use one batched
@@ -292,7 +292,7 @@ shell. The same demo also accepts `enclosure` and `knob`.
   final report. Keep secrets out of arguments. Requires a loopback HTTP Laya
   endpoint; unavailable or truncated reviews pause. Checks survive pause and
   context compaction. An unfinished evidence goal follows its conversation
-  through `/reload`, `/resume` and `noah --continue`, even if the new shell
+  through `/reload`, `/resume` and `cmn --continue`, even if the new shell
   lacks the flag. It reopens paused, with old passes marked stale. Run `/goal`
   to inspect it, `/goal resume` to recheck, or `/goal clear` to discard it.
   Goal metadata stores the objective, statuses and file baseline hashes, not expanded arguments;
@@ -311,10 +311,10 @@ shell. The same demo also accepts `enclosure` and `knob`.
   instructions to the model, not a sandbox, and every turn uses tokens.
 - `/wpm` shows the reply speed. Set it for this session with `/wpm 180`
   (30–600 words per minute), or use `/wpm 0` for instant output. Set
-  `NOAH_WPM` to change the startup default of 180. Interactive replies
+  `CINNAMON_WPM` to change the startup default of 180. Interactive replies
   pause at punctuation and catch up on long bursts. Tools and piped output
   do not wait for playback.
-- `/model` opens the model picker itself, for the model noah starts on.
+- `/model` opens the model picker itself, for the model cinnamon starts on.
   Every signed-in provider sits under its own heading, typing filters, and
   Tab reaches the model roles. The highlighted model's thinking levels sit
   under the list, and Shift-Tab cycles them. `/model roles` starts at that list, and
@@ -324,11 +324,11 @@ shell. The same demo also accepts `enclosure` and `knob`.
 - `/login` picks a provider to sign in to, and `/login claude` goes straight
   to that provider's sign-in. Type to search the list; Ctrl-L there signs in
   again. Both use the same panel as `/settings`. If a saved
-  sign-in has expired or been revoked, noah still opens and says so; sign
+  sign-in has expired or been revoked, cinnamon still opens and says so; sign
   in with `/login` and the session connects right away. The highlighted
   provider's logo shows beside the list and its sign-in when the panel is
   wide enough.
-- `/settings` opens a panel over the composer, even while noah is
+- `/settings` opens a panel over the composer, even while cinnamon is
   working. It contains provider logins, the decision model, themes, and
   switches for token stats and notifications, and typing searches those settings. Models and
   roles live in `/model` instead. Choosing the default model there moves
@@ -338,14 +338,14 @@ shell. The same demo also accepts `enclosure` and `knob`.
   starts with `/new`.
 - `/resume` lists the other conversations saved from this directory, and
   Enter reopens one with its model and your prompts. Type to filter by title,
-  use ↑/↓ or Page Up/Down to choose, and Ctrl-U to clear the filter. `noah --continue` (`-c`)
+  use ↑/↓ or Page Up/Down to choose, and Ctrl-U to clear the filter. `cmn --continue` (`-c`)
   reopens the latest from the shell, skipping any that another terminal has
-  open. noah saves after each turn, so closing the terminal midway loses
+  open. cinnamon saves after each turn, so closing the terminal midway loses
   only the turn that was running. The transcript isn't redrawn. Evidence goals
   come back paused; ordinary goals and task panels do not. Sessions live in
-  `~/.local/state/noah/sessions` (under `$XDG_STATE_HOME` if set), including
+  `~/.local/state/cinnamon/sessions` (under `$XDG_STATE_HOME` if set), including
   whatever the model read. Ones untouched for 30 days are deleted. Turning
-  tracing off, with `NOAH_TRACE=0` or in settings, also stops saving. After an
+  tracing off, with `CINNAMON_TRACE=0` or in settings, also stops saving. After an
   update that changes the format, older ones aren't offered.
 - `/undo` puts files back as they were before the last turn that changed any,
   however it changed them: edits, `sed -i`, `rm`, or a subagent writing to
@@ -353,9 +353,9 @@ shell. The same demo also accepts `enclosure` and `knob`.
   what it will revert first; Enter goes ahead and Esc cancels. Typing it
   again goes back another turn. A file changed since that turn, by you or
   another program, is left alone and named, and each one is checked again
-  as it's taken out. Also left alone is anything new in a folder noah
+  as it's taken out. Also left alone is anything new in a folder cinnamon
   couldn't read before the turn, and any file older than the turn's first
-  tool call, unless it's one noah had a copy of that is going back under its
+  tool call, unless it's one cinnamon had a copy of that is going back under its
   old name. That can be one you saved meanwhile or an ignored one the turn
   moved, but also one it unpacked with its old date. `/undo` can't tell who
   changed a file after that first call or, with Muse Code, which runs its own
@@ -363,11 +363,11 @@ shell. The same demo also accepts `enclosure` and `knob`.
   only once its old name is back.
 
   Before a file is replaced or removed, it moves to a private backup in
-  `~/.local/state/noah/undo-backup`, with the same path as in the
+  `~/.local/state/cinnamon/undo-backup`, with the same path as in the
   repository; `/undo` says where. What couldn't be put back is there too.
-  `.noah-undo.txt` in each backup lists the modes files had. Without a
-  backup, a file isn't touched. Backups are deleted after 30 days. If noah
-  is killed right in between, a file can be left named `.noah-undo-` and
+  `.cinnamon-undo.txt` in each backup lists the modes files had. Without a
+  backup, a file isn't touched. Backups are deleted after 30 days. If cinnamon
+  is killed right in between, a file can be left named `.cinnamon-undo-` and
   some digits beside the original.
 
   If some files can't be put back, you can try once more before `/undo` moves
@@ -388,18 +388,18 @@ shell. The same demo also accepts `enclosure` and `knob`.
   left out, as are files over 10 MB that git doesn't have yet (100 MB for ones
   it does); `/undo` names a skipped file that changed. Contents, the
   executable bit and symlinks come back exactly, but other permissions, empty
-  folders and git's own state, such as commits, don't. noah keeps its copies
-  in `~/.local/state/noah/undo` (under `$XDG_STATE_HOME` if set), never in
+  folders and git's own state, such as commits, don't. cinnamon keeps its copies
+  in `~/.local/state/cinnamon/undo` (under `$XDG_STATE_HOME` if set), never in
   your `.git`, and deletes them when the session ends. If it was killed, the
   next session in a repository does. `/reload` starts over, so earlier turns
   can't be undone after it, and `/diff` begins from there.
-- `/reload` restarts into the noah binary now on disk, in the same terminal
+- `/reload` restarts into the cinnamon binary now on disk, in the same terminal
   and with the conversation, its model, and your prompt history intact. When
-  working on noah itself, run `!zig build --release=small`, then `/reload`.
+  working on cinnamon itself, run `!zig build --release=small`, then `/reload`.
   The system prompt, tools and `AGENTS.md` are read fresh, so the next
   request misses the provider's prompt cache once. If the new build doesn't
   start, the running session stays as it was. The task panel isn't carried.
-- `/exit` or `/quit` closes noah. Esc or Ctrl-C stops the current turn;
+- `/exit` or `/quit` closes cinnamon. Esc or Ctrl-C stops the current turn;
   double Ctrl-C also exits.
 
 ### Shortcuts
@@ -410,7 +410,7 @@ Two shortcuts work without a slash:
   before any reply, it sends that prompt again.
 - `!command` runs in Bash without a model turn. Its output appears in the
   transcript and joins the conversation, so your next prompt can refer to
-  it. There's no timeout; Esc or Ctrl-C cancels it. Each command starts in noah's
+  it. There's no timeout; Esc or Ctrl-C cancels it. Each command starts in cinnamon's
   directory with no stdin, so `cd` doesn't persist and full-screen programs
   won't work.
 

@@ -1,4 +1,4 @@
-//! `m.browser`: drives Chrome through noah's own extension.
+//! `m.browser`: drives Chrome through cinnamon's own extension.
 //!
 //! The extension starts this binary as its native messaging host. The host
 //! listens on a private Unix socket, and each `m.browser` call is one
@@ -163,7 +163,7 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
 const Arm = enum { control, vector, decide };
 
 fn arm(env: *const std.process.Environ.Map) Arm {
-    const name = env.get("NOAH_HARNESS") orelse "a";
+    const name = env.get("CINNAMON_HARNESS") orelse "a";
     if (std.mem.eql(u8, name, "web_vector")) return .vector;
     if (std.mem.eql(u8, name, "web_decide")) return .decide;
     return .control;
@@ -202,7 +202,7 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
         return tools.failure(arena, "usage: {s}", .{usage});
     }
     const fd = try connect(arena, io, try Trace.statePath(arena, env, "browser")) orelse
-        return tools.failure(arena, "no browser is connected. The user needs a running Chrome, Chromium or Brave with noah's extension; `noah browser install` sets it up", .{});
+        return tools.failure(arena, "no browser is connected. The user needs a running Chrome, Chromium or Brave with cinnamon's extension; `cmn browser install` sets it up", .{});
     defer _ = linux.close(fd);
     try writeFrame(fd, &.{try std.json.Stringify.valueAlloc(arena, args, .{})});
     const reply = try std.json.parseFromSliceLeaky(Reply, arena, try readFrame(arena, fd), .{ .ignore_unknown_fields = true });

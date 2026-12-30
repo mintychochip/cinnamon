@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>noah watch</title>
+<title>cmn watch</title>
 <link rel="icon" href="data:,">
 <style>
 :root {
@@ -74,7 +74,7 @@ td { min-width: 110px; overflow-wrap: anywhere; }
 </head>
 <body>
 <header>
-  <h1>noah watch</h1>
+  <h1>cmn watch</h1>
   <p id="decider" class="soft"></p>
   <p id="link" class="soft" role="status">Connecting…</p>
 </header>
@@ -83,9 +83,9 @@ td { min-width: 110px; overflow-wrap: anywhere; }
   <div id="empty" class="empty">
     <p>Nothing has run yet. This page fills in by itself when a subagent starts.</p>
     <ol>
-      <li>Optional: start Laya, then restart noah so it's used.
+      <li>Optional: start Laya, then restart cinnamon so it's used.
         <pre>LAYA_MODELS=english LAYA_PRELOAD=1 laya-serve</pre></li>
-      <li>In another terminal, start noah and paste this:
+      <li>In another terminal, start cinnamon and paste this:
         <pre>Run two subagents at once in one m.parallel. --role scout: which file defines the built-in roles? --role designer: in two sentences, how could the /settings roles list be clearer? Neither may change files.</pre></li>
     </ol>
   </div>
@@ -248,7 +248,7 @@ source.addEventListener("hello", () => {
 });
 source.onmessage = m => { const { at, event } = JSON.parse(m.data); handle(at, event); };
 source.onerror = () => {
-  $("link").textContent = "Disconnected. Is noah watch still running?";
+  $("link").textContent = "Disconnected. Is cmn watch still running?";
   $("link").className = "bad";
 };
 setInterval(() => { for (const c of live.values()) if (c.state) tick(c); }, 100);

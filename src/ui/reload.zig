@@ -10,7 +10,7 @@ const auth = @import("../provider/auth.zig");
 /// What a binary prints when it can take over a session. Bump the number
 /// whenever `State` or the serialized history changes meaning, so an older
 /// or newer build is refused while the conversation is still safe.
-pub const handshake = "noah-reload 7\n";
+pub const handshake = "cinnamon-reload 7\n";
 /// Shared with saved sessions, which use the same format.
 pub const max_state_bytes = 1 << 30;
 const max_check_output = 4096;
@@ -59,7 +59,7 @@ pub fn installedPath(arena: Allocator, io: Io) ![]const u8 {
 /// Null when the binary at `exe` can take over, otherwise why it can't.
 pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
     const result = std.process.run(arena, io, .{
-        .argv = &.{ exe, "--noah-reload", "check" },
+        .argv = &.{ exe, "--cinnamon-reload", "check" },
         .stdout_limit = .limited(max_check_output),
         .stderr_limit = .limited(max_check_output),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(check_wait_s), .clock = .awake } },
@@ -74,7 +74,7 @@ pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
 
 /// The descriptor deliberately survives exec.
 pub fn store(arena: Allocator, io: Io, state: State) !i32 {
-    const fd = try std.posix.memfd_create("noah-reload", 0);
+    const fd = try std.posix.memfd_create("cinnamon-reload", 0);
     errdefer _ = linux.close(fd);
     const text = try std.json.Stringify.valueAlloc(arena, state, .{});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fdPath(arena, fd), .data = text });
@@ -95,7 +95,7 @@ fn fdPath(arena: Allocator, fd: i32) ![]const u8 {
 /// Only returns if exec failed.
 pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Auth.Choice) !void {
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ exe, "--noah-reload", try std.fmt.allocPrint(arena, "{d}", .{fd}) });
+    try argv.appendSlice(arena, &.{ exe, "--cinnamon-reload", try std.fmt.allocPrint(arena, "{d}", .{fd}) });
     if (launch.provider) |v| try argv.appendSlice(arena, &.{ "--provider", v });
     if (launch.model) |v| try argv.appendSlice(arena, &.{ "--model", v });
     if (launch.base_url) |v| try argv.appendSlice(arena, &.{ "--base-url", v });

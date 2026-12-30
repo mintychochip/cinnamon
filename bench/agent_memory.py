@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline Linux RSS soak: python3 bench/agent_memory.py [binary] --waves 12 --children 4.
 
-Sample noah only, at synchronized request boundaries (not lifetime peaks).
+Sample cinnamon only, at synchronized request boundaries (not lifetime peaks).
 Summed child RSS counts shared pages once per process. No disk-size proxy.
 """
 import argparse
@@ -63,7 +63,7 @@ def sample():
         try:
             if entry.joinpath('cwd').readlink() != repo:
                 continue
-            if b'--noah-agent' in entry.joinpath('cmdline').read_bytes().split(b'\0'):
+            if b'--cinnamon-agent' in entry.joinpath('cmdline').read_bytes().split(b'\0'):
                 live.append(int(entry.name))
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
@@ -112,7 +112,7 @@ def reply(model, messages):
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('binary', type=Path, nargs='?', default=os.getenv('SOAK_EXE', 'zig-out/bin/noah'))
+parser.add_argument('binary', type=Path, nargs='?', default=os.getenv('SOAK_EXE', 'zig-out/bin/cinnamon'))
 parser.add_argument('--waves', type=int, default=12)
 parser.add_argument('--children', type=int, default=4)
 parser.add_argument('--calls', type=int, default=3, help='execute calls per child')
@@ -127,7 +127,7 @@ barrier = threading.Barrier(args.children, action=sample)
 with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
     repo = Path(tmp).resolve() / 'project'
     repo.mkdir()
-    env = dict(PATH=os.environ['PATH'], HOME=tmp, TMPDIR=tmp, NOAH_CONFIG_DIR=tmp + '/config',
+    env = dict(PATH=os.environ['PATH'], HOME=tmp, TMPDIR=tmp, CINNAMON_CONFIG_DIR=tmp + '/config',
                XDG_STATE_HOME=tmp + '/state', XDG_RUNTIME_DIR=tmp + '/runtime', TMUX_TMPDIR=tmp,
                TERM='xterm-256color')
     url = f'http://127.0.0.1:{server.server_port}/v1'

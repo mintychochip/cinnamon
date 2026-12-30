@@ -19,7 +19,7 @@ function load() {
 
 function find(words) {
   const hits = [];
-  for (const [page, title, url, text] of window.noahIndex) {
+  for (const [page, title, url, text] of window.cinnamonIndex) {
     const name = title.toLowerCase(), parent = page.toLowerCase(), body = text.toLowerCase();
     let score = 0;
     for (const word of words) {

@@ -11,7 +11,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/noah').resolve(strict=True)
+binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve(strict=True)
 requests = []
 steps = []
 
@@ -50,8 +50,8 @@ def run(script, *child):
 with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}/v1'
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('NOAH_', 'GIT_')) and 'API_KEY' not in k}
-    env.update(NOAH_CONFIG_DIR=tmp + '/config', XDG_STATE_HOME=tmp + '/state',
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('CINNAMON_', 'GIT_')) and 'API_KEY' not in k}
+    env.update(CINNAMON_CONFIG_DIR=tmp + '/config', XDG_STATE_HOME=tmp + '/state',
                XDG_RUNTIME_DIR=tmp + '/runtime', TMUX_TMPDIR=tmp, TERM='xterm-256color')
     repo = Path(tmp) / 'child project'
     repo.mkdir()
@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0),
         assert 'requires --vfs' in run('m.agent --deliverable patch nope')
         assert 'requires isolation' in run('m.agent --shared --deliverable patch nope')
         assert 'expects answer or patch' in run('m.agent --deliverable bad nope')
-        assert 'inside VFS is unsupported' in run('NOAH_VFS_ID=nested m.agent --async nested nope')
+        assert 'inside VFS is unsupported' in run('CINNAMON_VFS_ID=nested m.agent --async nested nope')
         assert 'answer ok' in run('m.agent --shared --deliverable answer review', 'answer ok')
         for args in [['init', '-q'], ['-c', 'user.name=test', '-c', 'user.email=t@example.org',
                                     'commit', '-qm', 'base', '--allow-empty']]:
@@ -94,15 +94,15 @@ m.inbox wait 12''', ['m.write file <<< new\nm.verify child test -s file'], 'chil
             (repo / 'file').write_text('before\n')
             for value, missing in [('before', True), ('after', False)]:
                 out = run('m.agent --snapshot --deliverable patch fix', [f'echo {value} > file'], 'done')
-                layer = re.search(r'kept VFS: (/tmp/noah-vfs\.\w{10});', out)
+                layer = re.search(r'kept VFS: (/tmp/cinnamon-vfs\.\w{10});', out)
                 assert layer and ('patch deliverable missing' in out) == missing, out
                 shutil.rmtree(layer[1])
                 assert (repo / 'file').read_text() == 'before\n'
             print('ok VFS actual changes vs copy-up')
     finally:
-        subprocess.run(['tmux', '-L', 'noah', 'kill-server'], env=env, stderr=subprocess.DEVNULL)
+        subprocess.run(['tmux', '-L', 'cinnamon', 'kill-server'], env=env, stderr=subprocess.DEVNULL)
         for entry in (repo / '.git/worktrees').glob('*/gitdir'):
             path = Path(entry.read_text().strip()).parent
-            if re.fullmatch(r'/tmp/noah-agent\.\w{10}', str(path)):
+            if re.fullmatch(r'/tmp/cinnamon-agent\.\w{10}', str(path)):
                 shutil.rmtree(path)
         server.shutdown()

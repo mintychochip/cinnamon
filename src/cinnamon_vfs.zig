@@ -10,7 +10,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (first.len == 0 or std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
         var buf: [256]u8 = undefined;
         var help = Io.File.stdout().writerStreaming(init.io, &buf);
-        try help.interface.writeAll("Usage: noah-vfs create [--snapshot|--source] | list | inspect ID | run ID COMMAND... | diff ID [-p] | merge ID [--apply] PATH... | destroy ID\n");
+        try help.interface.writeAll("Usage: cinnamon-vfs create [--snapshot|--source] | list | inspect ID | run ID COMMAND... | diff ID [-p] | merge ID [--apply] PATH... | destroy ID\n");
         try help.interface.flush();
         return if (first.len == 0) 2 else 0;
     }
@@ -20,13 +20,13 @@ pub fn main(init: std.process.Init) !u8 {
     var eb: [1024]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &ob);
     var stderr = Io.File.stderr().writerStreaming(init.io, &eb);
-    if (std.mem.eql(u8, first, "--noah-tool")) {
+    if (std.mem.eql(u8, first, "--cinnamon-tool")) {
         if (rest.items.len < 2 or !std.mem.eql(u8, rest.items[0], "vfs")) return 2;
         return vfs.run(arena, init.io, init.environ_map, &stdout.interface, &stderr.interface, rest.items[1..]);
     }
-    const script = try std.mem.concat(arena, u8, &.{ "__noah_exe=/proc/$PPID/exe\n", @embedFile("tools/vfs.bash"), "\nm.vfs \"$@\"\n" });
+    const script = try std.mem.concat(arena, u8, &.{ "__cinnamon_exe=/proc/$PPID/exe\n", @embedFile("tools/vfs.bash"), "\nm.vfs \"$@\"\n" });
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ "bash", "-o", "pipefail", "-c", script, "noah-vfs", first });
+    try argv.appendSlice(arena, &.{ "bash", "-o", "pipefail", "-c", script, "cinnamon-vfs", first });
     try argv.appendSlice(arena, rest.items);
     var child = try std.process.spawn(init.io, .{ .argv = argv.items, .environ_map = init.environ_map });
     return switch (try child.wait(init.io)) {

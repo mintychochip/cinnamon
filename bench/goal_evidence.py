@@ -94,11 +94,11 @@ def replay(server, binary, name, script, arm, url, clauses, report, *, inspect=N
     server.script = script
     server.report = report
     with tempfile.TemporaryDirectory() as root:
-        env = {k: v for k, v in os.environ.items() if not k.startswith('NOAH_') and 'API_KEY' not in k}
-        env.update(NOAH_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CINNAMON_') and 'API_KEY' not in k}
+        env.update(CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
                    LAYA_API_BASE=url, TERM='xterm-256color')
         if arm in ('A', 'B'):
-            env['NOAH_GOAL_REVIEW'] = '1' if arm == 'A' else 'evidence'
+            env['CINNAMON_GOAL_REVIEW'] = '1' if arm == 'A' else 'evidence'
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
         markers = ('Goal done in', 'Goal paused:') if arm == 'local' else (
             'Goal done in', 'Goal paused: evidence', 'Goal paused: review found',
@@ -106,7 +106,7 @@ def replay(server, binary, name, script, arm, url, clauses, report, *, inspect=N
         subprocess.run([binary, "settings", "trust", "add"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
         with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                            encoding='utf8', timeout=10) as proc:
-            proc.expect_exact('Ask noah')
+            proc.expect_exact('Ask cinnamon')
             proc.delaybeforesend = None
             start = time.monotonic()
             proc.send(('/goal --review ' if arm == 'C' else '/goal ') + clauses + '\r')
@@ -125,7 +125,7 @@ def replay(server, binary, name, script, arm, url, clauses, report, *, inspect=N
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'zig-out/bin/noah').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'zig-out/bin/cinnamon').resolve())
     url = os.getenv('LAYA_API_BASE', 'http://127.0.0.1:8000')
     arms = ('B', 'C') if '--review' in sys.argv else ('A', 'B')
     rows = {arm: [] for arm in arms}

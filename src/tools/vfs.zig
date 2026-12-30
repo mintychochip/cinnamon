@@ -3,7 +3,7 @@ const Io = std.Io;
 const linux = std.os.linux;
 const Str = []const u8;
 const Env = std.process.Environ.Map;
-const prefix = "noah-vfs.";
+const prefix = "cinnamon-vfs.";
 const registry = "registry.json";
 const limit = 64 * 1024;
 const eql = std.mem.eql;
@@ -110,8 +110,8 @@ fn execute(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, a
         .id = args[1],
         .root = args[2],
         .created_ms = Io.Clock.real.now(io).toMilliseconds(),
-        .owner = env.get("NOAH_AGENT_ID") orelse "",
-        .parent = env.get("NOAH_VFS_ID") orelse "",
+        .owner = env.get("CINNAMON_AGENT_ID") orelse "",
+        .parent = env.get("CINNAMON_VFS_ID") orelse "",
     } else null);
     if (cmd == .mode) try out.writeAll(if (rec.snapshot) "snapshot" else "live");
     if (cmd == .inspect) try out.print("path=/tmp/" ++ prefix ++ "{s}\n{f}\n", .{ rec.id, std.json.fmt(rec, .{ .whitespace = .indent_2 }) });

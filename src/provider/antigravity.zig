@@ -1,7 +1,7 @@
 //! Antigravity models, through the installed `agy` command. Google serves
 //! the plan to its own client, so that client does the work, unmodified:
 //! it holds the sign-in, runs its own tools under its own permission
-//! settings and keeps its own conversation. noah sends prompts and shows
+//! settings and keeps its own conversation. cinnamon sends prompts and shows
 //! what happens.
 //!
 //! Google's terms (https://antigravity.google/terms, read December 2026)
@@ -11,7 +11,7 @@
 //! using agy's credentials outside it, modifying or bypassing it, serving
 //! it as a raw model to an outside agent loop, or sharing an account. So
 //! nothing here may read agy's sign-in, turn its tools off, answer its
-//! tool calls from noah's loop, replace its prompt, or approve something
+//! tool calls from cinnamon's loop, replace its prompt, or approve something
 //! the user didn't.
 //!
 //! A session with a user in it goes through `agy_acp.zig`, where agy can
@@ -36,7 +36,7 @@ const Result = muse.Result;
 
 pub const id = "antigravity";
 
-pub const not_installed = "the agy command isn't installed; get the Antigravity CLI from https://antigravity.google, then run noah login antigravity";
+pub const not_installed = "the agy command isn't installed; get the Antigravity CLI from https://antigravity.google, then run cmn login antigravity";
 
 /// `agy` with its output captured, or null if it isn't installed.
 fn capture(arena: Allocator, io: Io, args: []const []const u8) !?std.process.RunResult {
@@ -129,7 +129,7 @@ pub fn fullest(all: []const Limit, others: bool) ?u8 {
 const depths = [_]Level{ .low, .medium, .high, .xhigh, .max };
 
 /// agy lists a model once per level, as `gemini-4-carbon-low`, and takes
-/// the level as `--effort` too. noah already has a control for that.
+/// the level as `--effort` too. cinnamon already has a control for that.
 pub fn splitLevel(model: []const u8) struct { []const u8, ?Level } {
     const dash = std.mem.findScalarLast(u8, model, '-') orelse return .{ model, null };
     for (depths) |level| if (std.mem.eql(u8, model[dash + 1 ..], @tagName(level))) return .{ model[0..dash], level };
@@ -172,7 +172,7 @@ pub const Turn = struct {
     agent_id: []const u8 = "",
     level: Level = .auto,
 
-    /// noah's own binary and this agent's name, for agy's shell to reach
+    /// cinnamon's own binary and this agent's name, for agy's shell to reach
     /// the inbox with, then `agy` itself.
     pub fn command(turn: Turn, arena: Allocator, args: []const []const u8) error{OutOfMemory}![]const []const u8 {
         return std.mem.concat(arena, []const u8, &.{ &.{
@@ -187,7 +187,7 @@ pub const Turn = struct {
 pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) !void {
     // A prompt can be larger than argv allows, and a file can't fill up
     // the way a pipe can while agy is still starting.
-    const fd = try posix.memfd_create("noah-agy", linux.MFD.CLOEXEC);
+    const fd = try posix.memfd_create("cinnamon-agy", linux.MFD.CLOEXEC);
     defer _ = linux.close(fd);
     const path = try std.fmt.allocPrint(arena, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try message(arena, turn) });
@@ -361,7 +361,7 @@ pub fn count(v: std.json.Value, name: []const u8) u64 {
     return if (found == .integer and found.integer >= 0) @intCast(found.integer) else 0;
 }
 
-/// The names noah's rows already know; the rest read well as they are.
+/// The names cinnamon's rows already know; the rest read well as they are.
 pub fn label(tool: []const u8) []const u8 {
     const names = [_][2][]const u8{
         .{ "run_command", "bash" },

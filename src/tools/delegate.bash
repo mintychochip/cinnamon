@@ -1,42 +1,42 @@
 # The synchronous and job paths share the same launch, error and retention rules.
-__noah_delegate() {
-  local workspace=$1 __noah_deliverable=$2 err status=0
+__cinnamon_delegate() {
+  local workspace=$1 __cinnamon_deliverable=$2 err status=0
   shift 2
   err=$(mktemp) || return 1
-  __noah_workspace "$workspace" "$__noah_exe" --noah-agent "$@" 2>"$err" || status=$?
+  __cinnamon_workspace "$workspace" "$__cinnamon_exe" --cinnamon-agent "$@" 2>"$err" || status=$?
   if (( status != 0 )); then tail -c 8192 "$err" >&2; fi
   rm -f "$err"
   return "$status"
 }
 
-__noah_delegate_job() {
+__cinnamon_delegate_job() {
   # An existing tmux server may live outside this mount namespace. Never
   # dispatch from a parent overlay into the host checkout by accident.
-  if [[ ${NOAH_VFS_ID-} ]]; then
+  if [[ ${CINNAMON_VFS_ID-} ]]; then
     printf "m.agent: --async inside VFS is unsupported; use a synchronous child\n" >&2
     return 2
   fi
   local name=$1 task=$2 defs launch
   shift 2
   # A job starts a clean Bash, without script functions or agent ancestry.
-  # Its parent is the noah job runner, still alive even after a rebuild.
-  defs=$(declare -f __noah_delegate __noah_workspace __noah_patch \
-    __noah_mount_view __noah_vfs_lock __noah_vfs_capture __noah_vfs_remove __noah_vfs_create m.vfs __noah_vfs) || return 1
-  printf -v launch 'export NOAH_AGENT_DEPTH=%q NOAH_AGENT_ID=%q NOAH_TRACE_RUN=%q NOAH_TRACE_PARENT=%q NOAH_TASK_ID=%q NOAH_STREAM_OPTIONS_REJECTED=%q\n' \
-    "$NOAH_AGENT_DEPTH" "${NOAH_AGENT_ID-}" "${NOAH_TRACE_RUN-}" "${NOAH_TRACE_PARENT-}" "${NOAH_TASK_ID-}" "${NOAH_STREAM_OPTIONS_REJECTED-0}"
+  # Its parent is the cinnamon job runner, still alive even after a rebuild.
+  defs=$(declare -f __cinnamon_delegate __cinnamon_workspace __cinnamon_patch \
+    __cinnamon_mount_view __cinnamon_vfs_lock __cinnamon_vfs_capture __cinnamon_vfs_remove __cinnamon_vfs_create m.vfs __cinnamon_vfs) || return 1
+  printf -v launch 'export CINNAMON_AGENT_DEPTH=%q CINNAMON_AGENT_ID=%q CINNAMON_TRACE_RUN=%q CINNAMON_TRACE_PARENT=%q CINNAMON_TASK_ID=%q CINNAMON_STREAM_OPTIONS_REJECTED=%q\n' \
+    "$CINNAMON_AGENT_DEPTH" "${CINNAMON_AGENT_ID-}" "${CINNAMON_TRACE_RUN-}" "${CINNAMON_TRACE_PARENT-}" "${CINNAMON_TASK_ID-}" "${CINNAMON_STREAM_OPTIONS_REJECTED-0}"
   local args
   printf -v args ' %q' "$@" -p -- "$task"
   m.term job "$name" "$defs
-__noah_exe=/proc/\$PPID/exe
-${launch}__noah_delegate$args </dev/null"
+__cinnamon_exe=/proc/\$PPID/exe
+${launch}__cinnamon_delegate$args </dev/null"
 }
 
 m.agent() {
-  if (( __noah_depth >= __noah_max_depth )); then
-    printf 'error: subagents stop at depth %d; do this work here or return it to your parent\n' "$__noah_max_depth" >&2
+  if (( __cinnamon_depth >= __cinnamon_max_depth )); then
+    printf 'error: subagents stop at depth %d; do this work here or return it to your parent\n' "$__cinnamon_max_depth" >&2
     return 1
   fi
-  local workspace=${__noah_isolation:-auto} async= deliverable=answer task flag
+  local workspace=${__cinnamon_isolation:-auto} async= deliverable=answer task flag
   local -a role=()
   while (( $# )); do
     case $1 in
@@ -47,8 +47,8 @@ m.agent() {
         shift 2 ;;
       --async=*) async=${1#*=}; [[ $async ]] || { printf 'm.agent: missing job name\n' >&2; return 2; }; shift ;;
       --deliverable=*) deliverable=${1#*=}; shift ;;
-      --role|--model|--provider|--thinking) role+=("--noah-${1#--}" "${2-}"); shift; if (( $# )); then shift; fi ;;
-      --role=*|--model=*|--provider=*|--thinking=*) flag=${1%%=*}; role+=("--noah-${flag#--}" "${1#*=}"); shift ;;
+      --role|--model|--provider|--thinking) role+=("--cinnamon-${1#--}" "${2-}"); shift; if (( $# )); then shift; fi ;;
+      --role=*|--model=*|--provider=*|--thinking=*) flag=${1%%=*}; role+=("--cinnamon-${flag#--}" "${1#*=}"); shift ;;
       *) break ;;
     esac
   done
@@ -66,29 +66,29 @@ m.agent() {
       fi ;;
     *) printf 'm.agent: --deliverable expects answer or patch\n' >&2; return 2 ;;
   esac
-  local -x NOAH_AGENT_DEPTH=$((__noah_depth + 1))
-  if [[ $async || $deliverable == patch || ${__noah_scope-} ]]; then
+  local -x CINNAMON_AGENT_DEPTH=$((__cinnamon_depth + 1))
+  if [[ $async || $deliverable == patch || ${__cinnamon_scope-} ]]; then
     if (( $# )); then task=$*; else task=$(cat) || return 1; fi
     if [[ ! ${task//[[:space:]]/} ]]; then printf 'm.agent: missing task\n' >&2; return 2; fi
-    if [[ ${__noah_scope-} ]]; then
-      task+=$'\n\nParent acceptance criteria (context only, not additional assignments). Report only your part; the parent must recheck results:'"$__noah_scope"
+    if [[ ${__cinnamon_scope-} ]]; then
+      task+=$'\n\nParent acceptance criteria (context only, not additional assignments). Report only your part; the parent must recheck results:'"$__cinnamon_scope"
     fi
     if [[ $deliverable == patch ]]; then
       task+=$'\n\nDeliverable: make file changes in your isolated workspace and report them. An answer alone fails.'
     fi
     if [[ $async ]]; then
-      __noah_delegate_job "$async" "$task" "$workspace" "$deliverable" "${__noah_agent_args[@]}" "${role[@]}"
+      __cinnamon_delegate_job "$async" "$task" "$workspace" "$deliverable" "${__cinnamon_agent_args[@]}" "${role[@]}"
       return
     fi
     set -- "$task"
   fi
   if (( $# )); then set -- -- "$*"; fi
-  __noah_delegate "$workspace" "$deliverable" "${__noah_agent_args[@]}" "${role[@]}" -p "$@"
+  __cinnamon_delegate "$workspace" "$deliverable" "${__cinnamon_agent_args[@]}" "${role[@]}" -p "$@"
 }
 
 # Compare actual files, not a child claim, index updates or overlay copy-ups.
 # Report the retained workspace, not a potentially sensitive patch in chat.
-__noah_patch() {
+__cinnamon_patch() {
   local files= rc=0
   case $1 in
     worktree)

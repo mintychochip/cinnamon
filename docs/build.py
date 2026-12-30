@@ -27,7 +27,7 @@ REPO = "https://github.com/mintychochip/noah/blob/main/"
 # A section missing here still gets a page, under "More"; --check reports it.
 NAV = [
     ("Start", [
-        ("Noah", "Overview"),
+        ("Cinnamon", "Overview"),
         ("Providers", None),
         ("Inside Paseo and other clients", "Paseo and other clients"),
         ("Upgrading from x2, mcode or pengu", "Upgrading"),
@@ -300,7 +300,7 @@ def read_commands():
 
 def read_help():
     source = (ROOT / "src/main.zig").read_text()
-    found = re.search(r"(?:^ *\\\\.*\n)*^ *\\\\usage: noah \[options\].*\n(?:^ *\\\\.*\n)*", source, re.M)
+    found = re.search(r"(?:^ *\\\\.*\n)*^ *\\\\usage: cinnamon \[options\].*\n(?:^ *\\\\.*\n)*", source, re.M)
     if not found:
         problems.append("no help text found in src/main.zig")
         return []
@@ -379,7 +379,7 @@ def layout(page, content, pages):
     source = page.source
     if page.shift and page.source.endswith(".md"):
         source += "#" + slug(page.heading)
-    title = "noah docs" if page.file == "index.html" else f"{page.title} · noah docs"
+    title = "cinnamon docs" if page.file == "index.html" else f"{page.title} · cinnamon docs"
     nav = sidebar(pages, page)
     return f"""<!doctype html>
 <html lang="en">
@@ -394,7 +394,7 @@ def layout(page, content, pages):
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header>
-<a class="brand" href="index.html">noah</a>
+<a class="brand" href="index.html">cinnamon</a>
 <search hidden><input type="search" placeholder="Search docs" aria-label="Search docs" autocomplete="off" spellcheck="false"><kbd>/</kbd><div class="results" hidden></div></search>
 </header>
 <div class="frame">
@@ -461,7 +461,7 @@ def build():
                 problems.append(f"{name}: broken link {target[0]}#{target[1]}")
     files = {p.file: layout(p, files[p.file], pages) for p in pages}
     data = json.dumps(index, ensure_ascii=False, separators=(",", ":"))
-    files["index.js"] = f"window.noahIndex={data}\n"
+    files["index.js"] = f"window.cinnamonIndex={data}\n"
     for asset in ("style.css", "search.js"):
         files[asset] = (HERE / asset).read_text()
     return {name: text.encode() for name, text in files.items()} | images

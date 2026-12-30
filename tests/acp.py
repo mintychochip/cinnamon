@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Drives `noah acp` as a client would, against a mock provider.
+"""Drives `cmn acp` as a client would, against a mock provider.
 
-Usage: python3 tests/acp.py [path-to-noah]
+Usage: python3 tests/acp.py [path-to-cinnamon]
 """
 import base64
 import json
@@ -17,7 +17,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-NOAH = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/noah").resolve())
+CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cinnamon").resolve())
 passed = 0
 
 
@@ -91,7 +91,7 @@ server.daemon_threads = True
 server.handle_error = lambda *args: None
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
-tmp = Path(tempfile.mkdtemp(prefix="noah-acp-")).resolve()
+tmp = Path(tempfile.mkdtemp(prefix="cinnamon-acp-")).resolve()
 (tmp / "a").mkdir()
 (tmp / "b").mkdir()
 (tmp / "b" / "marker.txt").write_text("here")
@@ -100,15 +100,15 @@ for args in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.ema
 plugin = tmp / "config" / "plugins" / "greet"
 plugin.mkdir(parents=True)
 (plugin / "plugin.json").write_text(json.dumps({"description": "d", "commands": [{"name": "greet", "description": "Say hello", "prompt": "Greet $ARGUMENTS warmly"}]}))
-env = {k: v for k, v in os.environ.items() if not k.startswith("NOAH_") and not k.endswith("_API_KEY")}
-env.update(HOME=str(tmp), NOAH_CONFIG_DIR=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"),
-           XDG_RUNTIME_DIR=str(tmp / "runtime"), NOAH_RETRIES="0", LAYA_API_BASE="http://127.0.0.1:9")
+env = {k: v for k, v in os.environ.items() if not k.startswith("CINNAMON_") and not k.endswith("_API_KEY")}
+env.update(HOME=str(tmp), CINNAMON_CONFIG_DIR=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"),
+           XDG_RUNTIME_DIR=str(tmp / "runtime"), CINNAMON_RETRIES="0", LAYA_API_BASE="http://127.0.0.1:9")
 url = f"http://127.0.0.1:{server.server_port}/v1"
 
 
 class Client:
     def __init__(self):
-        self.p = subprocess.Popen([NOAH, "acp", "--base-url", url, "--model", "mock-1"], cwd=tmp / "a", env=env,
+        self.p = subprocess.Popen([CINNAMON, "acp", "--base-url", url, "--model", "mock-1"], cwd=tmp / "a", env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.lines, self.next, self.updates = queue.Queue(), 0, []
         self.asked, self.answer, self.think = [], None, 0
@@ -231,7 +231,7 @@ try:
 
     # Commands answer without a model request.
     count = len(requests)
-    for words, expect in (("/help", "/goal"), ("/clear", "terminal's screen"), ("/login", "noah login"), ("/wat now", "Unknown command: /wat"),
+    for words, expect in (("/help", "/goal"), ("/clear", "terminal's screen"), ("/login", "cmn login"), ("/wat now", "Unknown command: /wat"),
                           ("/model", "custom/mock-1"), ("/thinking", "Thinking: auto"), ("/mode", "Mode: none"), ("/usage", "**Context:**"),
                           ("/goal", "Nothing running"), ("/eval", "No current goal"), ("/extensions", "greet"), ("/diff", "marker.txt")):
         r = c.ask(sid, words)

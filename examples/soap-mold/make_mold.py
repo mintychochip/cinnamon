@@ -116,7 +116,7 @@ def step(vertices, triangles):
     add(f"MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({styled}),{context})")
     return '\n'.join([
         'ISO-10303-21;', 'HEADER;', "FILE_DESCRIPTION(('Faceted one-piece soap mold'),'2;1');",
-        "FILE_NAME('soap-mold.step','2025-01-01T00:00:00',(''),(''),'Noah','Noah','');",
+        "FILE_NAME('soap-mold.step','2025-01-01T00:00:00',(''),(''),'Cinnamon','Cinnamon','');",
         "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));", 'ENDSEC;', 'DATA;', *records,
         'ENDSEC;', 'END-ISO-10303-21;', '',
     ])

@@ -1,8 +1,8 @@
-//! `noah acp`: an agent another program drives over the Agent Client
+//! `cmn acp`: an agent another program drives over the Agent Client
 //! Protocol, such as Paseo or Zed. JSON-RPC, one message per line, on stdin
 //! and stdout. One process holds one conversation at a time.
 //!
-//! noah is single-threaded and a turn blocks, so a forked child reads
+//! cinnamon is single-threaded and a turn blocks, so a forked child reads
 //! stdin. It signals a cancel before passing the line on: by the time the
 //! line is read here the signal has landed, so a cancel can neither be lost
 //! nor hit a later turn.
@@ -134,7 +134,7 @@ fn stops(line: []const u8) bool {
     return isStop(head.method);
 }
 
-const ask_dir = "/tmp/noah-ask-";
+const ask_dir = "/tmp/cinnamon-ask-";
 
 /// The answer to a question goes straight to the script waiting for it.
 /// The request's id names the script's reply path, so nothing is kept here.
@@ -296,7 +296,7 @@ pub const Server = struct {
             s.agent.newConversation();
             s.store.reset();
             try s.reply(id, "{}");
-        } else try s.fail(id, code.method, "noah doesn't support that method");
+        } else try s.fail(id, code.method, "cinnamon doesn't support that method");
         return true;
     }
 
@@ -305,7 +305,7 @@ pub const Server = struct {
         try s.w.writeAll("{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true," ++
             "\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true}," ++
             "\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{\"close\":{}}}," ++
-            "\"agentInfo\":{\"name\":\"noah\",\"title\":\"Noah\"");
+            "\"agentInfo\":{\"name\":\"cinnamon\",\"title\":\"Cinnamon\"");
         try json.field(s.w, "version", s.version);
         try s.w.writeAll("},\"authMethods\":[]}");
         try s.close();
@@ -371,7 +371,7 @@ pub const Server = struct {
         s.fresh();
         const state = s.store.openForSwitch(arena, s.arena, wanted[0..@sizeOf(sessions.Id)].*) catch |err| return switch (err) {
             error.OutOfMemory => err,
-            error.InUse => s.fail(id, code.internal, "that session is open in another noah"),
+            error.InUse => s.fail(id, code.internal, "that session is open in another cinnamon"),
             error.FileNotFound => s.fail(id, code.missing, "that session was never saved, or was cleaned up after 30 days"),
             else => s.fail(id, code.internal, "that session can't be read, or belongs to another directory"),
         };
@@ -516,7 +516,7 @@ pub const Server = struct {
         try s.pursue();
     }
 
-    /// Turns noah starts by itself, until the goal is settled. They all
+    /// Turns cinnamon starts by itself, until the goal is settled. They all
     /// belong to the prompt that set it off, so a cancel pauses the goal.
     fn pursue(s: *Server) !void {
         while (s.goal.state == .active) {
@@ -603,7 +603,7 @@ pub const Server = struct {
                 agent.newConversation();
                 s.goal.clear();
                 agent.out.clearTodo();
-                try s.say(if (kept) "Started fresh. The earlier conversation is saved: run noah here and use /resume." else "Started fresh.");
+                try s.say(if (kept) "Started fresh. The earlier conversation is saved: run cinnamon here and use /resume." else "Started fresh.");
             },
             .diff => try s.showRows(arena, try s.history.?.diff(arena)),
             .undo => {
@@ -691,10 +691,10 @@ pub const Server = struct {
                 try text.appendSlice(arena, "- `!command` Run a command yourself and share its output with the model\n- `.` Continue\n");
                 try s.say(text.items);
             },
-            .@"resume" => try s.say("Each saved conversation is its own agent here. To reopen one from the terminal, run noah in this directory and use /resume."),
-            .login => try s.say("Sign in from a terminal on this machine with `noah login`. New agents use it right away."),
-            .settings => try s.say("Change settings from a terminal on this machine: `noah settings`, or /settings inside noah. New agents pick them up."),
-            .reload => try s.say("Reload the agent from your client to restart it on the installed noah."),
+            .@"resume" => try s.say("Each saved conversation is its own agent here. To reopen one from the terminal, run cinnamon in this directory and use /resume."),
+            .login => try s.say("Sign in from a terminal on this machine with `cmn login`. New agents use it right away."),
+            .settings => try s.say("Change settings from a terminal on this machine: `cmn settings`, or /settings inside cinnamon. New agents pick them up."),
+            .reload => try s.say("Reload the agent from your client to restart it on the installed cinnamon."),
             .clear, .pin, .unpin, .wpm, .christmas, .pet => try s.sayf(arena, "/{t} changes the terminal's screen, so it does nothing here.", .{c}),
             .exit => try s.say("Archive or stop the agent from your client."),
         }
@@ -786,7 +786,7 @@ pub const Server = struct {
         try s.say(text.items);
     }
 
-    /// Asks the user something noah itself needs to know, between turns.
+    /// Asks the user something cinnamon itself needs to know, between turns.
     fn confirm(s: *Server, title: []const u8, detail: []const u8, yes: []const u8, no: []const u8) !bool {
         s.confirms += 1;
         const w = s.w;
@@ -837,7 +837,7 @@ pub const Server = struct {
         try s.updated();
     }
 
-    /// Something noah says itself; the model never sees it.
+    /// Something cinnamon says itself; the model never sees it.
     fn say(s: *Server, text: []const u8) !void {
         try s.chunk("agent_message_chunk", text);
     }
@@ -1034,7 +1034,7 @@ pub const Server = struct {
             s.models = try parseModels(s.arena, text);
         } else |_| {};
         if (s.models.len > 0 and age >= 0 and age < catalog_fresh_ms) return;
-        s.catalog = Job.start(s.gpa, s.io, s.env, &.{"--noah-catalog"}) catch return;
+        s.catalog = Job.start(s.gpa, s.io, s.env, &.{"--cinnamon-catalog"}) catch return;
         s.catalog.?.closeInput(s.io);
         if (s.models.len > 0) return;
         const deadline = now + catalog_wait_ms;
@@ -1084,7 +1084,7 @@ pub const Server = struct {
         var line: Writer.Allocating = .init(s.gpa);
         defer line.deinit();
         try std.json.Stringify.value(auth.WindowQuery.from(s.agent.config), .{}, &line.writer);
-        s.window_job = try Job.start(s.gpa, s.io, s.env, &.{"--noah-window"});
+        s.window_job = try Job.start(s.gpa, s.io, s.env, &.{"--cinnamon-window"});
         try s.window_job.?.answer(s.io, line.written());
     }
 
@@ -1512,10 +1512,10 @@ fn parseModels(arena: Allocator, text: []const u8) ![]const Model {
     return found.items;
 }
 
-/// A saved prompt without what noah put around it.
+/// A saved prompt without what cinnamon put around it.
 fn asTyped(text: []const u8) []const u8 {
     if (std.mem.startsWith(u8, text, compaction.context_mark)) return "";
-    return text[0 .. std.mem.find(u8, text, "\n\n[noah: ") orelse text.len];
+    return text[0 .. std.mem.find(u8, text, "\n\n[cinnamon: ") orelse text.len];
 }
 
 fn plain(arena: Allocator, content: ?Value) ![]const u8 {

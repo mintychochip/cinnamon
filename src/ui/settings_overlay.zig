@@ -1,6 +1,6 @@
 //! `/settings` and `/model` as one panel over the live composer, with
 //! two homes. `/model` opens straight on the picker for `default`, the
-//! saved selection noah starts on, listing every signed-in provider
+//! saved selection cinnamon starts on, listing every signed-in provider
 //! together, and Tab reaches the roles behind it. `/settings` is the
 //! shorter list — logins, the decision model, themes, isolation, compaction, token
 //! stats, notifications and Christmas mode —
@@ -9,7 +9,7 @@
 //! the sign-in step.
 //! Login and catalog requests run as child commands, so a
 //! browser callback or slow endpoint never blocks the agent behind it.
-//! Custom endpoints, protocols and tracing stay in `noah settings`.
+//! Custom endpoints, protocols and tracing stay in `cmn settings`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -75,7 +75,7 @@ const browse_rows = [_]BrowseRow{
 };
 const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Thinking", "Mode", "Remove" };
 /// Default isn't delegated work, so it has no description or instructions
-/// to edit, and noah always starts on something.
+/// to edit, and cinnamon always starts on something.
 const default_role_rows = [_][]const u8{ "Model", "Thinking", "Mode" };
 
 const model_height = 22;
@@ -303,7 +303,7 @@ pub const Overlay = struct {
         }
     }
 
-    /// `/model` starts at the picker itself, for the model noah starts
+    /// `/model` starts at the picker itself, for the model cinnamon starts
     /// on. Naming `roles` starts at the list instead, and naming a role
     /// starts at that role's picker, since somebody who knows the name
     /// shouldn't have to walk the list to change one model.
@@ -448,7 +448,7 @@ pub const Overlay = struct {
 
     fn fetchModels(o: *Overlay, return_mode: ?Mode) !void {
         o.picking_role = false;
-        var args: [3][]const u8 = .{ "models", "--noah-levels", undefined };
+        var args: [3][]const u8 = .{ "models", "--cinnamon-levels", undefined };
         var count: usize = 2;
         if (o.target_provider) |def| {
             args[2] = def.id;
@@ -618,7 +618,7 @@ pub const Overlay = struct {
     fn jobError(o: *Overlay, job: *const Job) !void {
         const raw = if (std.mem.trim(u8, job.errors.items, " \t\r\n").len > 0) job.errors.items else job.output.items;
         var text = std.mem.trim(u8, raw, " \t\r\n");
-        if (std.mem.startsWith(u8, text, "noah: ")) text = text["noah: ".len..];
+        if (std.mem.startsWith(u8, text, "cinnamon: ")) text = text["cinnamon: ".len..];
         o.status_bad = true;
         o.status.clearRetainingCapacity();
         if (text.len == 0) return o.status.appendSlice(o.gpa, "That didn't work; try again");
@@ -645,7 +645,7 @@ pub const Overlay = struct {
         o.tab = 0;
         if (o.picking_role) {
             // Auto falls back to the parent when nothing suits, which
-            // makes no sense for the model noah itself starts on.
+            // makes no sense for the model cinnamon itself starts on.
             if (!o.onDefault()) {
                 try o.models.append(o.gpa, "auto");
                 try o.model_levels.append(o.gpa, "");
@@ -957,7 +957,7 @@ pub const Overlay = struct {
         const choice = skills_choices[o.skills_index];
         _ = o.saved.setText(.skills, @tagName(choice)) catch return o.setStatus(true, o.saved.message);
         o.mode = .browse;
-        try o.setStatus(false, if (o.saved.skillsChoice() == choice) "Saved · applies from the next conversation" else "Saved · NOAH_SKILLS still overrides it here");
+        try o.setStatus(false, if (o.saved.skillsChoice() == choice) "Saved · applies from the next conversation" else "Saved · CINNAMON_SKILLS still overrides it here");
     }
 
     fn drawSkills(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
@@ -1227,7 +1227,7 @@ pub const Overlay = struct {
             .mode = o.saved.mode,
             .thinking = o.saved.thinking,
             .thinking_levels = o.saved.thinking_levels,
-            .description = "what noah starts on",
+            .description = "what cinnamon starts on",
         };
     }
 
@@ -1286,7 +1286,7 @@ pub const Overlay = struct {
             "auto"
         else
             try std.fmt.allocPrint(o.saved.arena, "{s}/{s}", .{ o.draft.provider orelse o.homeId(), o.draft.model });
-        try o.fetch(return_mode, &.{"--noah-catalog"});
+        try o.fetch(return_mode, &.{"--cinnamon-catalog"});
     }
 
     /// Default saves through the startup selection, so choosing from
@@ -1413,7 +1413,7 @@ pub const Overlay = struct {
             .name => {
                 o.saved.checkRoleName(text) catch return o.setStatus(true, "Use 1 to 32 letters, digits, - or _");
                 if (eql(text, settings_mod.default_role))
-                    return o.setStatus(true, "default is already there · it's the model noah starts on");
+                    return o.setStatus(true, "default is already there · it's the model cinnamon starts on");
                 for (o.saved.roles.items) |known| if (eql(known.name, text))
                     return o.setStatus(true, "There's already a role with that name");
                 o.draft = .{ .name = text, .model = "auto" };
@@ -1908,9 +1908,9 @@ pub const Overlay = struct {
                 .christmas => "Christmas mode · festive greeting and snow",
                 .providers => if (o.signing_in) "Choose a provider to sign in to" else "Choose a provider · Enter signs in when needed",
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
-                .roles => "Default is what noah starts on · the rest are for subagents",
+                .roles => "Default is what cinnamon starts on · the rest are for subagents",
                 .themes => if (themeAt(o.theme_index)) |t| t.about else theme.terminal_about,
-                .role => if (o.onDefault()) "Role default · what noah starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
+                .role => if (o.onDefault()) "Role default · what cinnamon starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
                 .field => if (o.field == .decider) "Decision model · judges roles and answers m.decide" else if (o.field == .name) "Add a role" else std.fmt.bufPrint(&buf, "{s} {s}", .{ if (o.adding) "Add role" else "Role", o.draft.name }) catch "Role",
                 .models => o.modelsSubtitle(&buf),
             };
@@ -2235,9 +2235,9 @@ pub const Overlay = struct {
         const entry_id = o.models.items[o.filtered.items[o.model_index]];
         const scores = if (list.cols >= radar.cols + 26 and list.rows >= radar.rows) radar.lookup(entry_id) else null;
         if (scores) |values| {
-            const split = list.cols - radar.cols;
+                const split = list.cols - radar.cols;
             try radar.draw(list.sub(split, 0, radar.cols, list.rows), values);
-            list = list.sub(0, 0, split, list.rows);
+                list = list.sub(0, 0, split, list.rows);
         } else if (!sidebar) list = try o.drawModelLogo(list);
         // All reads by provider, in the catalog's own order, rather
         // than repeating a provider on every row. Headings aren't
@@ -2572,7 +2572,7 @@ fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
         try line(view, 8, &.{
             .{ .text = " │", .style = frame },
             .{ .text = " › ", .style = .{ .fg = .green, .bold = true } },
-            .{ .text = "Ask noah…", .style = .{ .italic = true } },
+            .{ .text = "Ask cinnamon…", .style = .{ .italic = true } },
         });
         if (view.rows > 8) _ = try view.text(view.cols - 1, 8, "│", frame);
     }
@@ -2667,7 +2667,7 @@ test "Roles are added, given a model from any provider, edited and removed" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
     defer o.deinit();
@@ -2761,7 +2761,7 @@ test "Settings only logs in and chooses catalog models" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, std.testing.io, &env);
     _ = try saved.setText(.base_url, "https://example.com/v1");
     _ = try saved.setText(.model, "mock-1");
@@ -2940,7 +2940,7 @@ test "settings mouse selects only visible rows without opening or saving" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, t.io, &env);
     var o: Overlay = .{ .gpa = t.allocator, .saved = &saved, .open = true };
     defer o.deinit();
@@ -3010,7 +3010,7 @@ test "A catalog still loading keeps the filter and a moved cursor" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved, .picking_role = true, .mode = .models, .open = true };
     defer o.deinit();
@@ -3038,7 +3038,7 @@ test "Default is the first model role, and its picker spans providers without au
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     _ = try saved.setText(.base_url, "https://example.com/v1");
     _ = try saved.setText(.model, "mock-1");
@@ -3077,7 +3077,7 @@ test "Default is the first model role, and its picker spans providers without au
     try o.openText("/model roles");
     try testing.expect(o.mode == .roles and o.role_index == 0);
     try Do.shows(&o, &canvas, alloc, "custom/mock-1");
-    try Do.shows(&o, &canvas, alloc, "what noah starts on");
+    try Do.shows(&o, &canvas, alloc, "what cinnamon starts on");
 
     // Default edits only what belongs to it: the concrete model, its
     // thinking and its inference mode. Delegation text and removal
@@ -3090,7 +3090,7 @@ test "Default is the first model role, and its picker spans providers without au
     try testing.expect(saved.mode.? == .standard);
     try Do.press(&o, .home);
 
-    // The same picker as the other roles, apart from auto. A model noah
+    // The same picker as the other roles, apart from auto. A model cinnamon
     // starts on has to be one model, and another role using a listed
     // model still shows beside it.
     o.mode = .models;
@@ -3165,7 +3165,7 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     _ = try saved.setText(.base_url, "https://example.com/v1");
     _ = try saved.setText(.model, "mock-1");
@@ -3439,7 +3439,7 @@ test "Themes preview for real, Esc puts the saved one back, and Enter keeps one"
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
     defer o.deinit();

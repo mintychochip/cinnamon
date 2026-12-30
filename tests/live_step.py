@@ -70,10 +70,10 @@ def bmp(path, rgb):
 def run(binary, graphics):
     with tempfile.TemporaryDirectory() as folder, HTTPServer(('127.0.0.1', 0), Chat) as server:
         root = Path(folder)
-        env = dict(PATH=os.environ['PATH'], HOME=folder, NOAH_CONFIG_DIR=folder,
+        env = dict(PATH=os.environ['PATH'], HOME=folder, CINNAMON_CONFIG_DIR=folder,
                    XDG_STATE_HOME=folder, XDG_RUNTIME_DIR=folder,
                    TERM='xterm-kitty' if graphics else 'xterm-256color',
-                   NOAH_MOUSE='0', NOAH_CHRISTMAS='0', LAYA_API_BASE='http://127.0.0.1:9')
+                   CINNAMON_MOUSE='0', CINNAMON_CHRISTMAS='0', LAYA_API_BASE='http://127.0.0.1:9')
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env,
                        check=True, stdout=subprocess.DEVNULL)
@@ -90,7 +90,7 @@ def run(binary, graphics):
         try:
             with pexpect.spawn(str(binary), args, env=env, cwd=root, dimensions=(32, 90),
                                encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask noah')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('Pin and revise the bracket.\r')
                 proc.expect_exact('Waiting for draft bracket.step…')
                 (root / 'start-export').touch()
@@ -159,6 +159,6 @@ def run(binary, graphics):
 
 
 if __name__ == '__main__':
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'zig-out/bin/noah').resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'zig-out/bin/cinnamon').resolve()
     run(binary, False)
     run(binary, True)

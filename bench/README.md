@@ -6,7 +6,7 @@
     python3 bench/native_pipeline.py --compare-shells --rounds 39 --csv /tmp/shells.csv
 
 Use `--shell-dir DIR` (repeatable) for additional shell executables outside
-`/usr/bin:/bin`. Use `--baseline PATH` for an earlier ReleaseFast noah with
+`/usr/bin:/bin`. Use `--baseline PATH` for an earlier ReleaseFast cinnamon with
 `shell-native` support. The benchmark discovers Dash, mksh, ksh93, Yash,
 Zsh, Brush, gosh and BusyBox ash/hush. It never installs a shell. Except for
 `ash+apps`, shell arms use the same system PATH. `ash+apps` uses a temporary
@@ -19,7 +19,7 @@ in microseconds. Every run must match Bash stdout, stderr and status. Only
 successful portable workloads are compared; use the default pipeline suite
 for failure, override and fallback semantics. `mixed` runs six inspections;
 `skip` counts after dropping a header, `lines` counts the whole 224,000-byte
-file, `builtin` runs `cd src && pwd` via Bash for noah, and `fallback` forces
+file, `builtin` runs `cd src && pwd` via Bash for cinnamon, and `fallback` forces
 an oversized `cat` intermediate before `tail`. Do not extrapolate these
 results to arbitrary shell syntax or general interpreter performance.
 
@@ -28,8 +28,8 @@ results to arbitrary shell syntax or general interpreter performance.
 Build with `zig build -Doptimize=ReleaseFast`. These run against a loopback
 mock provider in temporary workspaces with no provider credentials:
 
-    python3 bench/session_memory.py zig-out/bin/noah --cycles 10 --turns 25
-    python3 bench/agent_memory.py zig-out/bin/noah --waves 12 --children 4
+    python3 bench/session_memory.py zig-out/bin/cinnamon --cycles 10 --turns 25
+    python3 bench/agent_memory.py zig-out/bin/cinnamon --waves 12 --children 4
 
 The session soak needs Python `pexpect` and `zls` on PATH. It samples the
 interactive process after each group of edits, then starts a new conversation.
@@ -43,7 +43,7 @@ With a local `laya-serve` running and Python `pexpect` installed:
 
     zig build
     python3 bench/goal_ab.py
-    python3 bench/goal_ab.py zig-out/bin/noah goal_holdout.json
+    python3 bench/goal_ab.py zig-out/bin/cinnamon goal_holdout.json
 
 `LAYA_API_BASE` overrides the default http://127.0.0.1:8000. Each pair runs
 fresh interactive sessions in alternating order, with identical scripted chat
@@ -66,7 +66,7 @@ report must not replace a paused goal’s evidence or trigger another goal turn.
 
 Run `python3 -B tests/goal_review.py` to check semantic review routing,
 rejection reasons and request counts with a scripted local reviewer. This tests
-how Noah handles judgments, not model accuracy. To compare with a real local
+how Cinnamon handles judgments, not model accuracy. To compare with a real local
 Laya model, add `--review` to `bench/goal_evidence.py` (also works with
 `--coding` or `--holdout`). This compares B (command relevance) with C
 (`/goal --review`, test relevance and report coverage in one request).
@@ -115,8 +115,8 @@ while `m.check` doesn't execute commands copied from a README.
 
 `skills` lists project skills from the current directory up to the repository
 root (folders above only when trusted), then personal ones from
-`~/.agents/skills` or `NOAH_SKILLS_DIR`. It is now the `skills` setting rather
-than a harness: this arm runs with `NOAH_SKILLS=all` and every other arm with
+`~/.agents/skills` or `CINNAMON_SKILLS_DIR`. It is now the `skills` setting rather
+than a harness: this arm runs with `CINNAMON_SKILLS=all` and every other arm with
 `off`. The benchmark leaves personal skills out unless `--skills-dir` names a
 folder. Use `--tasks skill-implied,skill-named`
 for work that needs a skill, and ordinary tasks with `--skills-dir` for the
@@ -209,13 +209,13 @@ don't put credentials in the URL, because the runner records its arguments.
 
 ## Latency
 
-`wall_seconds` is the comparative clock. It starts just before an noah
+`wall_seconds` is the comparative clock. It starts just before a cinnamon
 process launches and stops when that process exits, so it includes startup,
 exploration, provider waits, tools, and child agents. Artifact copying and
 grading happen afterward.
 
 `elapsed_seconds` is only descriptive runner time. When a provider returns
-429 or DNS fails, noah has exited (its own retries are off here); the runner invents the sleep, discarded
+429 or DNS fails, cinnamon has exited (its own retries are off here); the runner invents the sleep, discarded
 attempt, and retry fixture setup that elapsed time contains. A 75-second
 quota wait can easily swamp a harness effect in three repeats. The report
 therefore uses unretried attempts for paired medians and faster/slower
@@ -276,7 +276,7 @@ python3 bench/ab_test.py --report bench/results/RUN/results.json
 Each run starts in an opaque temporary directory, so the prompt doesn't reveal
 the task or arm and the other solution isn't nearby. After the clock stops,
 the runner grades a copied workspace with checks held outside the fixture.
-Every named check has to finish normally, noah has to exit successfully, and
+Every named check has to finish normally, cinnamon has to exit successfully, and
 the project suite has to contain and pass tests. Grading uses isolated Python,
 ignores inherited `PYTHON*` settings, times out hung processes, and rejects
 checks that exit before their assertions finish.
@@ -286,7 +286,7 @@ idempotency, rollback, CLI persistence, and new regression tests. Those tests
 must catch targeted mutations, so superficial tests won't satisfy the prompt.
 
 Infrastructure failures don't erase correctness. The runner restarts HTTP
-429s and noah's `request failed:` transport exits — DNS included — from a
+429s and cinnamon's `request failed:` transport exits — DNS included — from a
 fresh fixture, with separate bounds; transport gets three restarts by
 default, while auth, protocol, timeout, and model failures don't get
 restarted. If transport failure persists past the bound, the run stays
@@ -314,7 +314,7 @@ Chromium input. `zig build test-browser-ab` runs the same cases against
 Playwright and checks a 1.3× median suite speedup, excluding navigation.
 Both drivers use accelerated Chromium frames; pass `--paced` to the Python
 benchmark for the normal display-paced control.
-Run the timing gate on an idle host. See the [internal E2E package](../tests/noah_e2e/README.md)
+Run the timing gate on an idle host. See the [internal E2E package](../tests/cinnamon_e2e/README.md)
 for dependencies, the trained selector policy and synthetic controls.
 
 ## Browser reads

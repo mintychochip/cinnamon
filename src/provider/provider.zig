@@ -239,7 +239,7 @@ pub const Reply = struct {
                 // The finished item carries the encrypted content, and
                 // with store:false nothing else brings the reasoning
                 // back. It goes into the history exactly as it arrived,
-                // since noah doesn't know which of its fields the
+                // since cinnamon doesn't know which of its fields the
                 // backend checks.
                 if (done) {
                     seg.text.clearRetainingCapacity();

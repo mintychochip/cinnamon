@@ -1,11 +1,11 @@
-# Noah
+# Cinnamon
 
-Noah is a coding agent that runs in your terminal. You describe a change; it
+Cinnamon is a coding agent that runs in your terminal. You describe a change; it
 reads the project, edits files and runs your tests. It's written in Zig, builds
 to one static 4 MB binary, and works with Claude, ChatGPT, Copilot, most hosted
 APIs and local models.
 
-![Noah fixes an off-by-one bug in a small Python project and reruns its tests](docs/recordings/fix.gif)
+![Cinnamon fixes an off-by-one bug in a small Python project and reruns its tests](docs/recordings/fix.gif)
 
 ## Why another one
 
@@ -13,7 +13,7 @@ Most of the time you spend waiting on a coding agent goes to round trips. It
 asks to read a file, waits, asks to edit it, waits, asks to run the tests, and
 each step is another request to the model.
 
-Noah gives the model a Bash script to write instead of a menu of tools. In the
+Cinnamon gives the model a Bash script to write instead of a menu of tools. In the
 recording above, the fix, the test run and the diff were a single step, along
 these lines:
 
@@ -38,33 +38,33 @@ git clone https://github.com/mintychochip/noah
 cd noah
 zig build --release=small
 export PATH="$PWD/zig-out/bin:$PATH"
-noah login
+cmn login
 ```
 
-`noah login` lists the providers. Some use your existing account, others take an
+`cmn login` lists the providers. Some use your existing account, others take an
 API key, and Ollama, LM Studio and llama.cpp need neither. See
 [Providers](docs/providers.md).
 
 ## Use
 
-Run `noah` in a project and type what you want. You can keep typing while it
+Run `cmn` in a project and type what you want. You can keep typing while it
 works: Enter sends a correction into the current run, and starting a message
 with `->` saves it for afterwards. Esc stops the run. `/help` lists the commands.
 
 It also works in scripts and pipes:
 
 ```sh
-noah -p "fix the failing test"
-git diff | noah -p "review this"
-noah --json "summarize src/" | jq .
+cmn -p "fix the failing test"
+git diff | cmn -p "review this"
+cmn --json "summarize src/" | jq .
 ```
 
 Measurements come back as charts and control flow as diagrams, drawn in the
 terminal:
 
-![Noah times two Python functions and charts the results](docs/recordings/chart.gif)
+![Cinnamon times two Python functions and charts the results](docs/recordings/chart.gif)
 
-![Noah draws the branches of a checkout function as a flowchart](docs/recordings/diagram.gif)
+![Cinnamon draws the branches of a checkout function as a flowchart](docs/recordings/diagram.gif)
 
 All the recordings are real sessions, with model turns played at double speed.
 
@@ -78,7 +78,7 @@ the list before it does. It can't take back anything else a command did.
 
 ![/undo lists the file it would restore and waits for confirmation](docs/recordings/undo.gif)
 
-Noah is also young. It runs only on Linux, has no MCP support, and doesn't
+Cinnamon is also young. It runs only on Linux, has no MCP support, and doesn't
 compact long conversations in subagents or `-p` runs, so those fail when the
 context fills up.
 

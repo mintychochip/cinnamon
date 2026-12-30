@@ -300,7 +300,7 @@ test "missing clipboard tools leave no child behind" {
     const children = "/proc/thread-self/children";
     const before = try Io.Dir.cwd().readFileAlloc(io, children, gpa, .limited(4096));
     defer gpa.free(before);
-    for (0..3) |_| try std.testing.expectError(error.FileNotFound, clipboard.output(gpa, &.{"/proc/self/no-such-noah-command"}));
+    for (0..3) |_| try std.testing.expectError(error.FileNotFound, clipboard.output(gpa, &.{"/proc/self/no-such-cinnamon-command"}));
     const after = try Io.Dir.cwd().readFileAlloc(io, children, gpa, .limited(4096));
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);

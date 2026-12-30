@@ -2,10 +2,10 @@
 # Installs the extension into a real browser and drives a page with it.
 # Nothing outside a temporary directory changes: bubblewrap covers the
 # system extension folders, and a stand-in for pkexec writes to the cover.
-# Usage: tests/browser.sh [google-chrome|chromium|brave-browser] [noah]
+# Usage: tests/browser.sh [google-chrome|chromium|brave-browser] [cinnamon]
 set -euo pipefail
-browser=${1:-google-chrome} noah=$(realpath "${2:-zig-out/bin/noah}")
-if [[ -z ${NOAH_BROWSER_TEST-} ]]; then
+browser=${1:-google-chrome} cinnamon=$(realpath "${2:-zig-out/bin/cinnamon}")
+if [[ -z ${CINNAMON_BROWSER_TEST-} ]]; then
   d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
   mkdir -p "$d"/{home,bin,chrome,chromium}
   ln -s "$(command -v "$browser")" "$d/bin/$browser"
@@ -14,14 +14,14 @@ if [[ -z ${NOAH_BROWSER_TEST-} ]]; then
   [[ -d /usr/share/google-chrome/extensions ]] && binds+=(--bind "$d/chrome" /usr/share/google-chrome/extensions)
   [[ -d /usr/share/chromium/extensions ]] && binds+=(--bind "$d/chromium" /usr/share/chromium/extensions)
   bwrap --dev-bind / / "${binds[@]}" --unshare-pid --proc /proc --die-with-parent \
-    env NOAH_BROWSER_TEST="$d" HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" XDG_STATE_HOME="$d/home/state" \
-    PATH="$d/bin:/usr/bin:/bin" bash "$0" "$browser" "$noah"
+    env CINNAMON_BROWSER_TEST="$d" HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" XDG_STATE_HOME="$d/home/state" \
+    PATH="$d/bin:/usr/bin:/bin" bash "$0" "$browser" "$cinnamon"
   exit
 fi
-d=$NOAH_BROWSER_TEST
-b() { "$noah" --noah-tool browser "$@"; }
+d=$CINNAMON_BROWSER_TEST
+b() { "$cinnamon" --cinnamon-tool browser "$@"; }
 has() { [[ $1 == *"$2"* ]] || { printf 'FAILED: wanted %s in:\n%s\n' "$2" "$1" >&2; exit 1; }; echo "ok $2"; }
-"$noah" browser install; "$noah" browser install >/dev/null
+"$cinnamon" browser install; "$cinnamon" browser install >/dev/null
 [[ $(wc -l <"$d/asked") == 1 ]] && echo 'ok one password prompt, none when nothing changed'
 mkdir "$d/www"
 cat >"$d/www/index.html" <<'H'
@@ -76,7 +76,7 @@ python3 -m http.server -d "$d/www" --bind 127.0.0.1 8931 >/dev/null 2>&1 &
 # its default profile. This one uses the host manifest install just wrote.
 case $browser in google-chrome*) p=google-chrome ;; brave*) p=BraveSoftware/Brave-Browser ;; *) p=chromium ;; esac
 mkdir "$d/profile"; ln -s "$XDG_CONFIG_HOME/$p/NativeMessagingHosts" "$d/profile/NativeMessagingHosts"
-python3 "$d/browser.py" "$(cat "$XDG_STATE_HOME/noah/browser/id")" "$browser" --user-data-dir="$d/profile" --remote-debugging-pipe --enable-unsafe-extension-debugging --no-sandbox --ozone-platform=headless --ozone-override-screen-size=1600,1200 --window-size=1280,900 --no-first-run --no-default-browser-check http://127.0.0.1:8931/two.html >"$d/log" 2>&1 &
+python3 "$d/browser.py" "$(cat "$XDG_STATE_HOME/cinnamon/browser/id")" "$browser" --user-data-dir="$d/profile" --remote-debugging-pipe --enable-unsafe-extension-debugging --no-sandbox --ozone-platform=headless --ozone-override-screen-size=1600,1200 --window-size=1280,900 --no-first-run --no-default-browser-check http://127.0.0.1:8931/two.html >"$d/log" 2>&1 &
 driver=$!
 for _ in $(seq 60); do b tabs >/dev/null 2>&1 && break; sleep .5; done
 has "$(b tabs)" 'no tabs'
@@ -126,16 +126,16 @@ P
 b open http://127.0.0.1:8931/big.html >/dev/null
 page=$(b read); [[ ${#page} -gt 10000 ]] && echo "ok control read is the whole page (${#page} bytes)"
 has "$(b changes 2>&1 || true)" 'usage:'
-page=$(NOAH_HARNESS=web_vector b read 'delete invoice 42 Acme')
+page=$(CINNAMON_HARNESS=web_vector b read 'delete invoice 42 Acme')
 has "$page" 'Invoice 42'; has "$page" 'Cookies'
 [[ $page != *'Invoice 99'* && ${#page} -lt 7000 ]] && echo "ok goal read is narrow (${#page} bytes)"
-has "$(NOAH_HARNESS=web_vector b read)" 'outline'
-has "$(NOAH_HARNESS=web_vector b read 'quantum chromodynamics')" 'Nothing on the page matched'
+has "$(CINNAMON_HARNESS=web_vector b read)" 'outline'
+has "$(CINNAMON_HARNESS=web_vector b read 'quantum chromodynamics')" 'Nothing on the page matched'
 number=$(printf '%s' "$page" | grep -o '\[[0-9]* button "Delete"\]' | head -1 | grep -o '[0-9]*')
-NOAH_HARNESS=web_vector b read 'delete invoice 42 Acme' >/dev/null
+CINNAMON_HARNESS=web_vector b read 'delete invoice 42 Acme' >/dev/null
 b eval "document.querySelectorAll('tr')[41].remove();out.textContent='Invoice 42 was deleted.'" >/dev/null
-changed=$(NOAH_HARNESS=web_vector b changes)
+changed=$(CINNAMON_HARNESS=web_vector b changes)
 has "$changed" 'went away:'; [[ ${#changed} -lt 4000 ]] && echo "ok changes is a diff (${#changed} bytes)"
 [[ -n $number ]] && echo "ok goal read numbers its controls ($number)"
-"$noah" browser uninstall
+"$cinnamon" browser uninstall
 [[ -z $(ls "$d/chrome" "$d/chromium" | grep json || true) ]] && echo 'ok uninstall removes registration'

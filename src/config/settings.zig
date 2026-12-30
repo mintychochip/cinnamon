@@ -1,4 +1,4 @@
-//! User defaults in `settings.json`, shared by startup, `noah settings`,
+//! User defaults in `settings.json`, shared by startup, `cmn settings`,
 //! and `/settings`. Credentials deliberately stay in `auth.json`.
 
 const std = @import("std");
@@ -135,7 +135,7 @@ const Value = union(enum) {
     }
 };
 
-/// The role noah starts in. It isn't stored with the other roles: the
+/// The role cinnamon starts in. It isn't stored with the other roles: the
 /// saved provider or endpoint, model, mode and thinking are default.
 pub const default_role = "default";
 
@@ -153,7 +153,7 @@ pub const Role = struct {
     description: ?[]const u8 = null,
     /// Instructions added to the subagent's own system prompt.
     prompt: ?[]const u8 = null,
-    /// Ships with noah and isn't in the settings file.
+    /// Ships with cinnamon and isn't in the settings file.
     builtin: bool = false,
 
     /// No model of its own: `pick.zig` chooses one when it's launched.
@@ -231,7 +231,7 @@ pub const Settings = struct {
     christmas: Christmas = .auto,
     pet: ?bool = null,
     /// Keys this version doesn't know, kept intact across writes so a
-    /// newer noah's settings survive an older binary editing one value.
+    /// newer cinnamon's settings survive an older binary editing one value.
     extra: std.json.ObjectMap = .empty,
     /// Parsed from the `roles` object, whose raw form stays in `extra` so
     /// fields from another version survive a write.
@@ -401,7 +401,7 @@ pub const Settings = struct {
 
     pub fn setRole(s: *Settings, role: Role) !void {
         if (eql(role.name, default_role))
-            return s.fail("default is the model noah starts on; change provider and model, or pick it in /settings roles", .{});
+            return s.fail("default is the model cinnamon starts on; change provider and model, or pick it in /settings roles", .{});
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
@@ -438,7 +438,7 @@ pub const Settings = struct {
         if (eql(name, default_role)) {
             // Only an ignored entry from before can be cleared here.
             if (!roles.orderedRemove(name))
-                return s.fail("default is the model noah starts on, so it can't be removed", .{});
+                return s.fail("default is the model cinnamon starts on, so it can't be removed", .{});
             try s.extra.put(s.arena, "roles", .{ .object = roles });
             try s.save();
             return true;
@@ -454,11 +454,11 @@ pub const Settings = struct {
         return true;
     }
 
-    /// Puts a role that ships with noah back the way it came.
+    /// Puts a role that ships with cinnamon back the way it came.
     fn resetRole(s: *Settings, name: []const u8) !void {
         if (eql(name, default_role))
-            return s.fail("default is the model noah starts on, so there's no shipped one to go back to", .{});
-        if (builtinRole(name) == null) return s.fail("\"{s}\" doesn't ship with noah, so there's no default to go back to", .{shown(name)});
+            return s.fail("default is the model cinnamon starts on, so there's no shipped one to go back to", .{});
+        if (builtinRole(name) == null) return s.fail("\"{s}\" doesn't ship with cinnamon, so there's no default to go back to", .{shown(name)});
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
@@ -643,7 +643,7 @@ pub const Settings = struct {
         switch (key) {
             .provider => {
                 if (auth.find(text) == null)
-                    return s.fail("unknown provider \"{s}\"; run noah providers", .{shown(text)});
+                    return s.fail("unknown provider \"{s}\"; run cmn providers", .{shown(text)});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .model => {
@@ -694,12 +694,12 @@ pub const Settings = struct {
     /// subagents, which receive their parent's exact selection, unaffected.
     pub fn choose(s: *const Settings, launch: auth.Auth.Choice) auth.Auth.Choice {
         if (launch.provider != null or launch.base_url != null) return launch;
-        if (s.env.get("NOAH_PROVIDER") != null or s.env.get("NOAH_BASE_URL") != null) return launch;
+        if (s.env.get("CINNAMON_PROVIDER") != null or s.env.get("CINNAMON_BASE_URL") != null) return launch;
         var result = launch;
-        if (result.model == null and s.env.get("NOAH_MODEL") == null)
+        if (result.model == null and s.env.get("CINNAMON_MODEL") == null)
             result.model = s.model;
-        if (result.mode == null and s.env.get("NOAH_MODE") == null) result.mode = s.mode;
-        if (result.thinking == null and s.env.get("NOAH_THINKING") == null) result.thinking = s.thinking;
+        if (result.mode == null and s.env.get("CINNAMON_MODE") == null) result.mode = s.mode;
+        if (result.thinking == null and s.env.get("CINNAMON_THINKING") == null) result.thinking = s.thinking;
         // Published levels only describe the model they were read for.
         if (result.model != null and s.model != null and eql(result.model.?, s.model.?)) result.thinking_levels = s.thinking_levels;
         result.provider = s.provider;
@@ -748,7 +748,7 @@ pub const Settings = struct {
     }
 
     fn skillsOverride(s: *const Settings) ?Skills {
-        return std.meta.stringToEnum(Skills, s.env.get("NOAH_SKILLS") orelse return null);
+        return std.meta.stringToEnum(Skills, s.env.get("CINNAMON_SKILLS") orelse return null);
     }
 
     pub fn skillsChoice(s: *const Settings) Skills {
@@ -763,7 +763,7 @@ pub const Settings = struct {
         return switch (s.christmas) {
             .on => true,
             .off => false,
-            .auto => if (s.env.get("NOAH_CHRISTMAS")) |value| if (eql(value, "1")) true else if (eql(value, "0")) false else null else null,
+            .auto => if (s.env.get("CINNAMON_CHRISTMAS")) |value| if (eql(value, "1")) true else if (eql(value, "0")) false else null else null,
         };
     }
 
@@ -772,25 +772,25 @@ pub const Settings = struct {
     }
 
     pub fn traceEnabled(s: *const Settings) bool {
-        if (s.env.get("NOAH_TRACE")) |value| return !std.mem.eql(u8, value, "0");
+        if (s.env.get("CINNAMON_TRACE")) |value| return !std.mem.eql(u8, value, "0");
         return s.trace orelse true;
     }
 
     pub fn effective(s: *const Settings, key: Key) Effective {
-        const env_base = s.env.get("NOAH_BASE_URL");
-        const env_provider = s.env.get("NOAH_PROVIDER");
+        const env_base = s.env.get("CINNAMON_BASE_URL");
+        const env_provider = s.env.get("CINNAMON_PROVIDER");
         const custom = env_base != null or (env_provider == null and s.base_url != null);
         return switch (key) {
             .provider => if (env_base != null)
                 .{ .source = "custom endpoint" }
             else if (env_provider) |value|
-                .{ .value = shown(value), .source = "NOAH_PROVIDER" }
+                .{ .value = shown(value), .source = "CINNAMON_PROVIDER" }
             else if (s.provider) |value|
                 .{ .value = value, .source = "saved" }
             else
                 .{ .source = if (custom) "custom endpoint" else "login default" },
-            .model => if (s.env.get("NOAH_MODEL")) |value|
-                .{ .value = shown(value), .source = "NOAH_MODEL" }
+            .model => if (s.env.get("CINNAMON_MODEL")) |value|
+                .{ .value = shown(value), .source = "CINNAMON_MODEL" }
             else if (env_base != null or env_provider != null)
                 .{ .source = if (s.model != null) "saved value ignored for this selection" else if (custom) "required for the custom endpoint" else "provider default" }
             else if (s.model) |value|
@@ -798,9 +798,9 @@ pub const Settings = struct {
             else
                 .{ .source = if (custom) "required for the custom endpoint" else "provider default" },
             .base_url => if (env_base) |value|
-                .{ .value = safeUrl(value) orelse "<private or invalid URL>", .source = "NOAH_BASE_URL" }
+                .{ .value = safeUrl(value) orelse "<private or invalid URL>", .source = "CINNAMON_BASE_URL" }
             else if (env_provider != null)
-                .{ .source = if (s.base_url != null) "saved value ignored while NOAH_PROVIDER is set" else "provider default" }
+                .{ .source = if (s.base_url != null) "saved value ignored while CINNAMON_PROVIDER is set" else "provider default" }
             else if (s.base_url) |value|
                 .{ .value = value, .source = "saved" }
             else
@@ -809,24 +809,24 @@ pub const Settings = struct {
                 .{ .value = @tagName(s.protocol.?), .source = "saved · custom only" }
             else
                 .{ .value = "chat", .source = "default · custom only" },
-            .mode => if (s.env.get("NOAH_MODE")) |value|
-                .{ .value = shown(value), .source = "NOAH_MODE" }
+            .mode => if (s.env.get("CINNAMON_MODE")) |value|
+                .{ .value = shown(value), .source = "CINNAMON_MODE" }
             else if (s.mode != null and (env_base != null or env_provider != null))
                 .{ .source = "saved value ignored for this selection" }
             else if (s.mode) |value|
                 .{ .value = value.name(), .source = "saved" }
             else
                 .{ .value = "none", .source = "provider default" },
-            .thinking => if (s.env.get("NOAH_THINKING")) |value|
-                .{ .value = shown(value), .source = "NOAH_THINKING" }
+            .thinking => if (s.env.get("CINNAMON_THINKING")) |value|
+                .{ .value = shown(value), .source = "CINNAMON_THINKING" }
             else if (s.thinking != null and (env_base != null or env_provider != null))
                 .{ .source = "saved value ignored for this selection" }
             else if (s.thinking) |value|
                 .{ .value = @tagName(value), .source = "saved" }
             else
                 .{ .value = "auto", .source = "provider default" },
-            .trace => if (s.env.get("NOAH_TRACE")) |value|
-                .{ .value = if (std.mem.eql(u8, value, "0")) "off" else "on", .source = "NOAH_TRACE" }
+            .trace => if (s.env.get("CINNAMON_TRACE")) |value|
+                .{ .value = if (std.mem.eql(u8, value, "0")) "off" else "on", .source = "CINNAMON_TRACE" }
             else if (s.trace) |on|
                 .{ .value = if (on) "on" else "off", .source = "saved" }
             else
@@ -835,7 +835,7 @@ pub const Settings = struct {
             .isolation => .{ .value = @tagName(s.isolation orelse .auto), .source = if (s.isolation != null) "saved" else "default" },
             .skills => .{
                 .value = @tagName(s.skillsChoice()),
-                .source = if (s.skillsOverride() != null) "NOAH_SKILLS" else if (s.skills != null) "saved" else "default",
+                .source = if (s.skillsOverride() != null) "CINNAMON_SKILLS" else if (s.skills != null) "saved" else "default",
             },
             .stats => .{
                 .value = if (s.statsEnabled()) "on" else "off",
@@ -852,7 +852,7 @@ pub const Settings = struct {
             .decider => .{ .value = s.decider orelse "auto", .source = if (s.decider != null) "saved" else "default · a local laya-serve when it's up" },
             .christmas => .{
                 .value = if (s.christmasEnabled()) "on" else "off",
-                .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "NOAH_CHRISTMAS" else "default · December only",
+                .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "CINNAMON_CHRISTMAS" else "default · December only",
             },
             .pet => .{
                 .value = if (s.petEnabled()) "on" else "off",
@@ -866,33 +866,33 @@ pub const Settings = struct {
     }
 
     /// The catalog provider settings or the environment select, for the
-    /// marker in `noah providers`. Null means a custom endpoint or the
+    /// marker in `cmn providers`. Null means a custom endpoint or the
     /// login default decides.
     pub fn selectedProvider(s: *const Settings) ?[]const u8 {
-        if (s.env.get("NOAH_BASE_URL") != null) return null;
-        if (s.env.get("NOAH_PROVIDER")) |id| return id;
+        if (s.env.get("CINNAMON_BASE_URL") != null) return null;
+        if (s.env.get("CINNAMON_PROVIDER")) |id| return id;
         return s.provider;
     }
 
     pub fn customEndpoint(s: *const Settings) bool {
-        return s.env.get("NOAH_BASE_URL") != null or
-            (s.env.get("NOAH_PROVIDER") == null and s.base_url != null);
+        return s.env.get("CINNAMON_BASE_URL") != null or
+            (s.env.get("CINNAMON_PROVIDER") == null and s.base_url != null);
     }
 
     pub fn override(s: *const Settings, key: Key) ?[]const u8 {
-        const selection: ?[]const u8 = if (s.env.get("NOAH_BASE_URL") != null)
-            "NOAH_BASE_URL"
-        else if (s.env.get("NOAH_PROVIDER") != null)
-            "NOAH_PROVIDER"
+        const selection: ?[]const u8 = if (s.env.get("CINNAMON_BASE_URL") != null)
+            "CINNAMON_BASE_URL"
+        else if (s.env.get("CINNAMON_PROVIDER") != null)
+            "CINNAMON_PROVIDER"
         else
             null;
         return switch (key) {
             .provider, .base_url, .protocol => selection,
-            .model => if (s.env.get("NOAH_MODEL") != null) "NOAH_MODEL" else selection,
-            .mode => if (s.env.get("NOAH_MODE") != null) "NOAH_MODE" else selection,
-            .thinking => if (s.env.get("NOAH_THINKING") != null) "NOAH_THINKING" else selection,
-            .trace => if (s.env.get("NOAH_TRACE") != null) "NOAH_TRACE" else null,
-            .skills => if (s.skillsOverride() != null) "NOAH_SKILLS" else null,
+            .model => if (s.env.get("CINNAMON_MODEL") != null) "CINNAMON_MODEL" else selection,
+            .mode => if (s.env.get("CINNAMON_MODE") != null) "CINNAMON_MODE" else selection,
+            .thinking => if (s.env.get("CINNAMON_THINKING") != null) "CINNAMON_THINKING" else selection,
+            .trace => if (s.env.get("CINNAMON_TRACE") != null) "CINNAMON_TRACE" else null,
+            .skills => if (s.skillsOverride() != null) "CINNAMON_SKILLS" else null,
             .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .isolation, .compaction, .decider, .theme, .christmas, .pet => null,
         };
     }
@@ -1103,8 +1103,8 @@ fn shown(text: []const u8) []const u8 {
     return if (displayable(text)) text else "<invalid>";
 }
 
-/// A custom endpoint noah is willing to save or print. The key for one
-/// belongs in NOAH_API_KEY, never in the URL, where it would end up in
+/// A custom endpoint cinnamon is willing to save or print. The key for one
+/// belongs in CINNAMON_API_KEY, never in the URL, where it would end up in
 /// the settings file and in every listing of it.
 pub fn safeUrl(text: []const u8) ?[]const u8 {
     if (!displayable(text) or std.mem.findScalar(u8, text, ' ') != null) return null;
@@ -1121,14 +1121,14 @@ const Ui = struct {
     err: *Io.Writer,
 
     fn problem(ui: Ui, message: []const u8, status: u8, hint: bool) !u8 {
-        try ui.err.print("noah: {s}\n", .{message});
-        if (hint) try ui.err.writeAll("Try noah settings --help.\n");
+        try ui.err.print("cinnamon: {s}\n", .{message});
+        if (hint) try ui.err.writeAll("Try cmn settings --help.\n");
         try ui.err.flush();
         return status;
     }
 };
 
-/// `noah settings [list|get <key>|set <key> <value>|unset <key>]`.
+/// `cmn settings [list|get <key>|set <key> <value>|unset <key>]`.
 /// Chat gets the overlay in settings_overlay.zig instead of text.
 pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     const ui: Ui = .{ .out = out, .err = err };
@@ -1193,7 +1193,7 @@ pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Wri
         try out.flush();
         return 0;
     }
-    return ui.problem("usage: noah settings [list] | get <key> | set <key> <value> | unset <key>", 2, true);
+    return ui.problem("usage: cmn settings [list] | get <key> | set <key> <value> | unset <key>", 2, true);
 }
 
 /// The choice a subagent launches with once a role is laid over its
@@ -1214,7 +1214,7 @@ pub fn movesEndpoint(role: Role, parent: auth.Auth.Choice) bool {
     return parent.provider == null or !eql(parent.provider.?, id);
 }
 
-const role_usage = "usage: noah settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--thinking LEVEL] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
+const role_usage = "usage: cmn settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--thinking LEVEL] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
 
 fn roleCommand(s: *Settings, ui: Ui, args: []const []const u8) !u8 {
     if (args.len == 0 or (args.len == 1 and eql(args[0], "list"))) {
@@ -1282,9 +1282,9 @@ fn listRoles(s: *Settings, ui: Ui) !void {
     });
     if (s.effective(.mode).value) |mode| if (!eql(mode, "none")) try ui.out.print(", {s} mode", .{mode});
     if (s.effective(.thinking).value) |level| if (!eql(level, "auto")) try ui.out.print(", {s} thinking", .{level});
-    try ui.out.writeAll(") — what noah starts on\n");
+    try ui.out.writeAll(") — what cinnamon starts on\n");
     if (s.roles.items.len == 0)
-        try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with noah settings role set <name> --prompt TEXT.\n");
+        try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with cmn settings role set <name> --prompt TEXT.\n");
     for (s.roles.items) |role| {
         try ui.out.print("role {s}: {s} ({s}", .{ role.name, role.model, role.provider orelse if (role.auto()) "any signed-in provider" else "parent's provider" });
         if (role.mode) |mode| try ui.out.print(", {s} mode", .{mode.name()});
@@ -1313,31 +1313,31 @@ fn list(s: *Settings, ui: Ui) !u8 {
         });
     }
     try listRoles(s, ui);
-    try ui.out.print("\nFile: {s}\nChange one with noah settings set <key> <value>, or clear it with unset <key>.\n", .{s.path});
+    try ui.out.print("\nFile: {s}\nChange one with cmn settings set <key> <value>, or clear it with unset <key>.\n", .{s.path});
     try ui.out.flush();
     return 0;
 }
 
 fn help(s: *Settings, ui: Ui) !u8 {
     try ui.out.writeAll(
-        \\Usage: noah settings [list]
-        \\       noah settings get <key>
-        \\       noah settings set <key> <value>
-        \\       noah settings unset <key>
-        \\       noah settings trust [list|add|remove]   (add/remove the current folder)
-        \\       noah settings role [list]
-        \\       noah settings role set <name> [<model>] [--provider ID]
+        \\Usage: cmn settings [list]
+        \\       cmn settings get <key>
+        \\       cmn settings set <key> <value>
+        \\       cmn settings unset <key>
+        \\       cmn settings trust [list|add|remove]   (add/remove the current folder)
+        \\       cmn settings role [list]
+        \\       cmn settings role set <name> [<model>] [--provider ID]
         \\                               [--mode MODE] [--thinking LEVEL] [--description TEXT]
         \\                               [--prompt TEXT]
-        \\       noah settings role unset <name>
-        \\       noah settings role reset <name>
+        \\       cmn settings role unset <name>
+        \\       cmn settings role reset <name>
         \\
-        \\  provider   catalog provider id (noah providers)
+        \\  provider   catalog provider id (cmn providers)
         \\  model      model name, saved for the current provider or endpoint
         \\  base-url   custom http(s) endpoint, replacing the provider
         \\  protocol   chat, anthropic, or responses, for a custom endpoint
-        \\  mode       inference mode for the current provider (noah modes)
-        \\  thinking   how hard the saved model reasons (noah thinking)
+        \\  mode       inference mode for the current provider (cmn modes)
+        \\  thinking   how hard the saved model reasons (cmn thinking)
         \\  trace      on or off
         \\  compaction  automatic context cleanup: auto, shake, compact, handoff, or off
         \\  isolation  subagents: auto, worktree, vfs, snapshot, or shared (direct writes)
@@ -1354,16 +1354,16 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\             tokyo-night, nord, rose-pine, gruvbox-dark, one-dark,
         \\             solarized-dark, catppuccin-latte, or solarized-light
         \\
-        \\Default is the role noah starts in, so provider, base-url, model
+        \\Default is the role cinnamon starts in, so provider, base-url, model
         \\mode and thinking above are default rather than a role you can set or remove.
         \\The other roles name a model that subagents can be given for one kind
         \\of work. Without --provider one runs on the endpoint of the agent
-        \\that starts it. Leave its model out and noah picks one from its
+        \\that starts it. Leave its model out and cinnamon picks one from its
         \\description and prompt.
         \\
         \\Changing the provider or endpoint clears a model saved for the old
-        \\one. Flags and NOAH_PROVIDER, NOAH_MODEL, NOAH_BASE_URL,
-        \\NOAH_MODE, NOAH_THINKING and NOAH_TRACE win over saved values for one run. Keys and other
+        \\one. Flags and CINNAMON_PROVIDER, CINNAMON_MODEL, CINNAMON_BASE_URL,
+        \\CINNAMON_MODE, CINNAMON_THINKING and CINNAMON_TRACE win over saved values for one run. Keys and other
         \\credentials aren't settings; they stay in the environment or the
         \\credential file.
         \\
@@ -1386,7 +1386,7 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
     const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path});
-    try env.put("NOAH_CONFIG_DIR", dir);
+    try env.put("CINNAMON_CONFIG_DIR", dir);
     var s = try Settings.init(alloc, std.testing.io, &env);
 
     try s.load();
@@ -1454,10 +1454,10 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
         try again.load();
         try std.testing.expectEqual(choice, again.skills.?);
     }
-    try env.put("NOAH_SKILLS", "all");
+    try env.put("CINNAMON_SKILLS", "all");
     try std.testing.expect(again.skillsChoice() == .all and again.skills == .off);
-    try std.testing.expectEqualStrings("NOAH_SKILLS", again.effective(.skills).source);
-    _ = env.swapRemove("NOAH_SKILLS");
+    try std.testing.expectEqualStrings("CINNAMON_SKILLS", again.effective(.skills).source);
+    _ = env.swapRemove("CINNAMON_SKILLS");
     try std.testing.expect((try again.unset(.skills)).existed and again.skillsChoice() == .project);
     try std.testing.expectEqualStrings("auto", again.effective(.compaction).value.?);
     try std.testing.expectError(error.Settings, again.setText(.compaction, "unknown"));
@@ -1489,13 +1489,13 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     try std.testing.expectEqualStrings("off", again.savedValue(.notify).?);
     try std.testing.expect((try again.unset(.notify)).existed and again.notifyEnabled());
     try std.testing.expectError(error.Settings, again.setText(.christmas, "maybe"));
-    try env.put("NOAH_CHRISTMAS", "1");
+    try env.put("CINNAMON_CHRISTMAS", "1");
     try std.testing.expect(again.christmasEnabled());
     _ = try again.setText(.christmas, "off");
     try again.load();
     try std.testing.expectEqual(Christmas.off, again.christmas);
     try std.testing.expect(!again.christmasEnabled());
-    try env.put("NOAH_CHRISTMAS", "0");
+    try env.put("CINNAMON_CHRISTMAS", "0");
     _ = try again.setText(.christmas, "on");
     try again.load();
     try std.testing.expect(again.christmasEnabled());
@@ -1507,7 +1507,7 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     _ = try again.setText(.christmas, "auto");
     try again.load();
     try std.testing.expect(again.savedValue(.christmas) == null and !again.christmasEnabled());
-    try env.put("NOAH_CHRISTMAS", "1");
+    try env.put("CINNAMON_CHRISTMAS", "1");
     _ = try again.setText(.christmas, "off");
     try std.testing.expect((try again.unset(.christmas)).existed);
     try std.testing.expect(again.christmasEnabled());
@@ -1556,9 +1556,9 @@ test "flags and environment beat saved settings as a whole selection" {
     choice = s.choose(.{ .protocol = .anthropic });
     try std.testing.expectEqual(auth.Protocol.anthropic, choice.protocol.?);
 
-    try env.put("NOAH_PROVIDER", "nvidia");
-    try env.put("NOAH_MODEL", "env-model");
-    try env.put("NOAH_TRACE", "1");
+    try env.put("CINNAMON_PROVIDER", "nvidia");
+    try env.put("CINNAMON_MODEL", "env-model");
+    try env.put("CINNAMON_TRACE", "1");
     choice = s.choose(.{});
     try std.testing.expect(choice.provider == null and choice.base_url == null and choice.model == null);
     try std.testing.expect(s.traceEnabled());
@@ -1571,7 +1571,7 @@ test "roles round-trip, and replace the parent's choice without mixing endpoints
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("NOAH_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var s = try Settings.init(alloc, std.testing.io, &env);
     try s.load();
     // The built-in roles need no file, can be replaced or turned off, and

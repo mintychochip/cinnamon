@@ -1,4 +1,4 @@
-# Extending noah
+# Extending cinnamon
 
 [← Back to the README](../README.md)
 
@@ -15,13 +15,13 @@ when to use it:
     ---
     1. Create `migrations/NNNN_name.sql` ...
 
-noah lists each folder name and description in the system prompt, and the model
+cinnamon lists each folder name and description in the system prompt, and the model
 reads the file with `m.read` when the work fits. By default it lists the
 project's skills, from the current directory up to the repository root. As with
 `AGENTS.md`, folders above the current one count only if you've trusted them,
 and the nearest skill wins when two share a name.
 
-Skills written for other coding agents work too. noah reads these folders, and
+Skills written for other coding agents work too. cinnamon reads these folders, and
 the first one wins when a name repeats at the same level:
 
 - in a project: `.agents/skills`, `.claude/skills`, `.codex/skills`,
@@ -32,12 +32,12 @@ the first one wins when a name repeats at the same level:
 As in Claude Code, a skill in `.claude/skills` without a description uses its
 first paragraph. Older `.claude/commands/*.md` files aren't read.
 
-`noah settings set skills all` adds your personal skills from those home
-folders, or from only `NOAH_SKILLS_DIR` if it's set. They're off by default because
+`cmn settings set skills all` adds your personal skills from those home
+folders, or from only `CINNAMON_SKILLS_DIR` if it's set. They're off by default because
 the list goes out with every request, whether or not a skill applies: 38 of
 them added about 4,000 input tokens each time. Descriptions are cut at 300
 bytes, and past 12 KiB the rest are listed by name only.
-`noah settings set skills off` lists none.
+`cmn settings set skills off` lists none.
 
 To keep a skill for certain [model roles](settings.md#model-roles), name them in its
 frontmatter:
@@ -54,16 +54,16 @@ every agent sees the skill. If the nearest of two skills with the same name is
 for other roles, the next one is listed instead. `roles` only decides what gets
 listed; it doesn't stop an agent from reading the file.
 
-Skills marked `disable-model-invocation: true` aren't listed. noah says which
+Skills marked `disable-model-invocation: true` aren't listed. cinnamon says which
 ones it left out because their `SKILL.md` can't be read or has no description.
 Muse Code and Antigravity use their own prompts, so this list doesn't reach them.
 
 ## Plugins
 
-A plugin is a directory in `~/.config/noah/plugins` (or `plugins` under
-`$NOAH_CONFIG_DIR` or `$XDG_CONFIG_HOME/noah`) with a `plugin.json`:
+A plugin is a directory in `~/.config/cinnamon/plugins` (or `plugins` under
+`$CINNAMON_CONFIG_DIR` or `$XDG_CONFIG_HOME/cinnamon`) with a `plugin.json`:
 
-    ~/.config/noah/plugins/deploy/
+    ~/.config/cinnamon/plugins/deploy/
       plugin.json
       deploy.sh            # executable, in any language
 
@@ -97,28 +97,28 @@ Every field at the top is optional.
 
 Tool signatures and instructions are sent with every request, so keep them
 short; in return the model needs no extra turn to discover them. Run
-`noah extensions` (alias: `noah plugins`) or `./extensions` from the checkout
-to list plugins. In a `noah` chat, use `/extensions` or `./extensions` to see the
+`cmn extensions` (alias: `cmn plugins`) or `./extensions` from the checkout
+to list plugins. In a cinnamon chat, use `/extensions` or `./extensions` to see the
 current session’s plugins, tools, commands and loading errors without a model
 request. A plugin with a mistake, or with a name that's built in or
-already taken, is skipped whole and noah says why. `/reload` picks up changes.
+already taken, is skipped whole and cinnamon says why. `/reload` picks up changes.
 
-Plugins run as you, without a sandbox, so install only ones you trust. noah
+Plugins run as you, without a sandbox, so install only ones you trust. cinnamon
 never loads them from the project directory, so opening a repository can't
 install one. `--no-tools`, `--serve` and `--system-file` leave them out.
 
 ## Language servers
 
-    noah lsp                       # which servers are installed
-    noah lsp install               # add the missing ones
-    noah lsp install zig go        # or only these
+    cmn lsp                       # which servers are installed
+    cmn lsp install               # add the missing ones
+    cmn lsp install zig go        # or only these
 
 To rename a symbol and its references, run the following from the project
 root with the relevant language server installed:
 
 ```bash
-noah lsp rename src/config.zig 42 7 newName
-noah lsp rename --apply src/config.zig 42 7 newName
+cmn lsp rename src/config.zig 42 7 newName
+cmn lsp rename --apply src/config.zig 42 7 newName
 ```
 
 The first command previews the edits; the second requests them again and
@@ -130,38 +130,45 @@ operations are rejected. An apply is not a multi-file transaction.
 
 In a session, the lines an `m.edit` or `m.write` adds take their colours from a
 language server, which can tell a parameter from a local or a type from a value.
-noah uses `zls`, `rust-analyzer`, `gopls`, `typescript-language-server`,
+cinnamon uses `zls`, `rust-analyzer`, `gopls`, `typescript-language-server`,
 `basedpyright` and `clangd`, from your `PATH` first and then from its own state
 directory. A server starts when a script first touches a file it understands and
 stops with the session. Automatic highlighting only runs in interactive
 sessions, not in `-p`, `--json`, `--serve` or subagents. Starting may hold
 a card up for 0.4s and an answer for 0.25s; after a miss, cards stop
 waiting for 3s. Without an answer, and for removed lines, the built-in
-highlighter's colours stand. `NOAH_LSP=0` turns automatic highlighting off.
+highlighter's colours stand. `CINNAMON_LSP=0` turns automatic highlighting off.
 
-Nothing is installed until you run `noah lsp install`. It uses the toolchain
+Nothing is installed until you run `cmn lsp install`. It uses the toolchain
 each server belongs to: `zig`, `rustup`, `go`, `npm` and `uv`, skipping any you
-don't have. `rust-analyzer` goes into your Rust toolchain, the rest into noah's
+don't have. `rust-analyzer` goes into your Rust toolchain, the rest into cinnamon's
 state directory. The `zls` build is the one made for your Zig version.
 
 ## Inside Paseo and other clients
 
-`noah acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
+`cmn acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
 on stdin and stdout, so another program can be the interface. For
 [Paseo](https://paseo.sh), add this to `~/.paseo/config.json` and run
 `paseo reload`:
 
-    "agents": { "providers": { "noah": {
+    "agents": { "providers": { "cinnamon": {
       "extends": "acp",
-      "label": "noah",
-      "command": ["/home/you/.local/bin/noah", "acp"]
+      "label": "cinnamon",
+      "command": ["/home/you/.local/bin/cinnamon", "acp"]
     } } }
 
 The client gets streamed answers and thinking, each script with its output,
 the task list, edits as diffs, a row for each subagent, context use,
 cancelling, image attachments, model and thinking pickers, and saved sessions
-that resume in a new process. Sign in with `noah login` first. A key that's
+that resume in a new process. Sign in with `cmn login` first. A key that's
 only in your shell's environment has to reach the client's own process too.
+
+For cinnamon's own terminal interface in Paseo's new-tab menu, add a profile to
+`daemon.terminalProfiles`. That list replaces Paseo's defaults, so keep the
+ones you use in it:
+
+    { "id": "cinnamon", "name": "cinnamon", "command": "/home/you/.local/bin/cinnamon",
+      "args": ["--", "{{{prompt}}}"] }
 
 Slash commands appear in the client's menu, with those from plugins:
 `/goal`, `/autoresearch`, `/verify`, `/eval`, `/diff`, `/undo` (asks first),
@@ -176,38 +183,38 @@ to go instead, and none of them cost a model turn by accident.
 count toward the script's timeout. There's nowhere to type one, so open
 questions belong in the final answer.
 
-As everywhere in noah, commands run without asking. The client's MCP servers
+As everywhere in cinnamon, commands run without asking. The client's MCP servers
 aren't used. An
 `AGENTS.md` still needs its folder trusted.
 
 ## Browser and terminal
 
-    noah browser install      # once; asks for your password
-    noah browser uninstall
-    noah terminal [name]      # join a terminal noah is using
+    cmn browser install      # once; asks for your password
+    cmn browser uninstall
+    cmn terminal [name]      # join a terminal cinnamon is using
 
 `m.browser` drives your own Chrome, Chromium or Brave. Installing needs no
-developer mode or web store: the browser packs noah's extension with a key
+developer mode or web store: the browser packs cinnamon's extension with a key
 made on your machine, and the password prompt covers one file in the
 browser's system extension folder, which registers it for every user here.
-Restart the browser afterwards. Run install again after updating noah; it
+Restart the browser afterwards. Run install again after updating cinnamon; it
 asks for the password only when the extension changed.
 
-noah can drive only tabs it opens, in a window of its own, and tabs you share
+cinnamon can drive only tabs it opens, in a window of its own, and tabs you share
 by clicking its toolbar button. Click again, or press Cancel in the browser's
 debugging bar, to take one back. Both kinds use your logins. The model is told
 to ask before it buys, sends, publishes or deletes, but nothing enforces that.
 Password values are left out of what it reads, though `eval` can still reach
-them. The extension talks to noah through a private Unix socket, so no port is
+them. The extension talks to cinnamon through a private Unix socket, so no port is
 open. Visible embedded frames are read and driven like the page around them, even
 from other sites; their controls get numbers such as `1.2`. `eval` runs only in
 the page itself. Firefox, Flatpak browsers and custom `--user-data-dir` profiles
 aren't supported.
 
 `m.term` keeps terminals running between scripts, for servers, REPLs and
-full-screen programs. They live on noah's own tmux server, apart from your
-tmux sessions, and stay up until stopped, even after noah exits. It needs
-`tmux`. In `noah terminal`, you and the model share one screen and keyboard,
+full-screen programs. They live on cinnamon's own tmux server, apart from your
+tmux sessions, and stay up until stopped, even after cinnamon exits. It needs
+`tmux`. In `cmn terminal`, you and the model share one screen and keyboard,
 so don't type secrets there; Ctrl-B D leaves it running.
 
 `m.term job build 'zig build test'` runs a Bash command in such a terminal and
@@ -216,7 +223,7 @@ the exit status, the time it took and the last lines of output. The message
 arrives like any other: with the next request while the agent is busy, or as a
 new turn in an idle session, and it counts toward the same limit of 10 turns in
 a row. The job starts in the script's directory with its exported variables, and
-its terminal stays open afterwards, so `noah terminal build` shows the rest.
+its terminal stays open afterwards, so `cmn terminal build` shows the rest.
 Its name can be used again once it's done. Stopping a job sends no report, and
 neither does one whose agent has exited. A headless run doesn't wait for its
 jobs unless the model does, with `m.inbox wait`.

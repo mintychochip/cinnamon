@@ -107,7 +107,7 @@ fn askOne(arena: Allocator, io: Io, args: []const []const u8, batch: bool) error
 
     var id: [16]u8 = undefined;
     io.random(&id);
-    const dir = try std.fmt.allocPrint(arena, "/tmp/noah-ask-{s}", .{std.fmt.bytesToHex(id, .lower)});
+    const dir = try std.fmt.allocPrint(arena, "/tmp/cinnamon-ask-{s}", .{std.fmt.bytesToHex(id, .lower)});
     const dir_z = try arena.dupeSentinel(u8, dir, 0);
     if (posix.errno(linux.mkdir(dir_z, 0o700)) != .SUCCESS)
         return tools.failure(arena, "m.ask couldn't set up its reply channel", .{});
@@ -164,7 +164,7 @@ const Request = struct {
     reply: []u8,
     question: []u8,
     options: [][]u8,
-    /// Asked by noah itself for a client it drives, so the answer stays in
+    /// Asked by cinnamon itself for a client it drives, so the answer stays in
     /// this process and only the listed choices count.
     local: bool = false,
     batch: bool = false,
@@ -196,7 +196,7 @@ pub fn sendReply(path: []const u8, line: []const u8) void {
 /// Only the shape the worker creates. A script writing to fd 3 by hand
 /// can't point the terminal at arbitrary files.
 pub fn replyPathOk(path: []const u8) bool {
-    const prefix = "/tmp/noah-ask-";
+    const prefix = "/tmp/cinnamon-ask-";
     if (!std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, "/answer")) return false;
     const id = path[prefix.len .. path.len - "/answer".len];
     if (id.len != 32) return false;
@@ -651,8 +651,8 @@ test "m.ask validates its question before anything reaches the terminal" {
     try testing.expect(validate(&.{ "Which?", "1", "2", "3", "4", "5", "6", "7" }) != null);
     try testing.expect(validate(&.{"What should I call it?"}) == null);
     try testing.expect(validate(&.{ "Which release?", "stable", "preview" }) == null);
-    try testing.expect(replyPathOk("/tmp/noah-ask-0123456789abcdef0123456789abcdef/answer"));
-    try testing.expect(!replyPathOk("/tmp/noah-ask-../etc/answer"));
+    try testing.expect(replyPathOk("/tmp/cinnamon-ask-0123456789abcdef0123456789abcdef/answer"));
+    try testing.expect(!replyPathOk("/tmp/cinnamon-ask-../etc/answer"));
     try testing.expect(!replyPathOk("/home/user/answer"));
 }
 
@@ -669,7 +669,7 @@ test "batch validates later questions before prompting and marks skips" {
 
     var q: Queue = .{};
     defer q.deinit();
-    testQueue(&q, "/tmp/noah-ask-0123456789abcdef0123456789abcdef/answer\t\t1 of 2 — First?\tyes\tno");
+    testQueue(&q, "/tmp/cinnamon-ask-0123456789abcdef0123456789abcdef/answer\t\t1 of 2 — First?\tyes\tno");
     try testing.expect(q.current.?.batch);
     try q.handle(.{ .key = .{ .code = .escape } });
     try testing.expectEqualStrings("1 of 2 — First?\nSkipped.", q.settled.items[0]);
@@ -678,7 +678,7 @@ test "batch validates later questions before prompting and marks skips" {
 test "choices, typed answers, cancel and the queue keep their meanings" {
     var q: Queue = .{};
     defer q.deinit();
-    const dead = "/tmp/noah-ask-0123456789abcdef0123456789abcdef/answer";
+    const dead = "/tmp/cinnamon-ask-0123456789abcdef0123456789abcdef/answer";
     testQueue(&q, dead ++ "\tWhich release?\tstable\tpreview");
     testQueue(&q, dead ++ "\tName it?");
     try testing.expect(q.active());
@@ -733,7 +733,7 @@ test "a local question takes only its own choices and starts where it's told" {
 test "the question draws inside small and ordinary terminals" {
     var q: Queue = .{};
     defer q.deinit();
-    testQueue(&q, "/tmp/noah-ask-0123456789abcdef0123456789abcdef/answer\tWhich release should I prepare for the team?\tstable\tpreview");
+    testQueue(&q, "/tmp/cinnamon-ask-0123456789abcdef0123456789abcdef/answer\tWhich release should I prepare for the team?\tstable\tpreview");
     var canvas = tui.Canvas.init(testing.allocator);
     defer canvas.deinit();
     for ([_]tui.Size{ .{ .cols = 80, .rows = 16 }, .{ .cols = 40, .rows = 6 }, .{ .cols = 20, .rows = 3 }, .{ .cols = 10, .rows = 2 } }) |size| {

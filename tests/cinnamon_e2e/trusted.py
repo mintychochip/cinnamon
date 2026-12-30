@@ -11,7 +11,7 @@ def execute(page, steps, *, timeout=2000, diagnostics=None, presentation=None):
     try:
         frame = page.frame_id or page.send('Page.getFrameTree')['frameTree']['frame']['id']
         world = page.send('Page.createIsolatedWorld', {
-            'frameId': frame, 'worldName': 'noah-e2e',
+            'frameId': frame, 'worldName': 'cinnamon-e2e',
         })['executionContextId']
 
         def evaluate(expression):
@@ -26,21 +26,21 @@ def execute(page, steps, *, timeout=2000, diagnostics=None, presentation=None):
 
         # Fold installation into the first resolution and verify each input
         # before resolving its successor in the same renderer call.
-        prefix = 'globalThis.noah ??= ' + SOURCE + ';'
+        prefix = 'globalThis.cinnamon ??= ' + SOURCE + ';'
         for step in steps:
             query = json.dumps(asdict(step))
             if presentation:
-                preview = evaluate(prefix + f'noah.target({query}, {int(timeout)}, true)')
+                preview = evaluate(prefix + f'cinnamon.target({query}, {int(timeout)}, true)')
                 prefix = ''
                 if preview.get('skip'):
                     continue
                 presentation.move(page, preview)
                 if step.action == "fill":
-                    point = evaluate(f"noah.target({query}, {int(timeout)}, false, true)")
+                    point = evaluate(f"cinnamon.target({query}, {int(timeout)}, false, true)")
                     click(page, point, presentation, preview)
-                    evaluate("noah.verify({action: 'click'})")
+                    evaluate("cinnamon.verify({action: 'click'})")
             pointer_only = presentation is not None and step.action in ('click', 'check')
-            target = evaluate(prefix + f'noah.target({query}, {int(timeout)}, false, {json.dumps(pointer_only)})')
+            target = evaluate(prefix + f'cinnamon.target({query}, {int(timeout)}, false, {json.dumps(pointer_only)})')
             prefix = ''
             if target.get('skip'):
                 continue
@@ -55,8 +55,8 @@ def execute(page, steps, *, timeout=2000, diagnostics=None, presentation=None):
                 keypress(page, target['key'])
             else:
                 click(page, target, presentation, preview if presentation else None)
-            prefix = f'noah.verify({query});'
-        return evaluate(prefix + 'noah.stats')
+            prefix = f'cinnamon.verify({query});'
+        return evaluate(prefix + 'cinnamon.stats')
     except Exception as failure:
         if diagnostics:
             try:

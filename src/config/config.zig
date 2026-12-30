@@ -1,13 +1,13 @@
-//! Files in the user's noah configuration directory.
+//! Files in the user's cinnamon configuration directory.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 pub fn path(arena: Allocator, env: *const std.process.Environ.Map, comptime name: []const u8) ![]const u8 {
-    if (env.get("NOAH_CONFIG_DIR")) |d| return std.fmt.allocPrint(arena, "{s}/" ++ name, .{d});
-    if (env.get("XDG_CONFIG_HOME")) |d| if (d.len > 0) return std.fmt.allocPrint(arena, "{s}/noah/" ++ name, .{d});
+    if (env.get("CINNAMON_CONFIG_DIR")) |d| return std.fmt.allocPrint(arena, "{s}/" ++ name, .{d});
+    if (env.get("XDG_CONFIG_HOME")) |d| if (d.len > 0) return std.fmt.allocPrint(arena, "{s}/cinnamon/" ++ name, .{d});
     const home = env.get("HOME") orelse "/tmp";
-    return std.fmt.allocPrint(arena, "{s}/.config/noah/" ++ name, .{home});
+    return std.fmt.allocPrint(arena, "{s}/.config/cinnamon/" ++ name, .{home});
 }
 
 const private: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600));

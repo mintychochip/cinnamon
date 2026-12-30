@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Linux integration test; requires a built noah and Bubblewrap with overlay support.
+# Linux integration test; requires a built cinnamon and Bubblewrap with overlay support.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
-__noah_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/noah}")
-[[ -x $__noah_exe ]]
+__cinnamon_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/cinnamon}")
+[[ -x $__cinnamon_exe ]]
 source "$repo/src/tools/workspace.bash"
 source "$repo/src/tools/vfs.bash"
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX NOAH_VFS_ID
-suite=$(mktemp -d /tmp/noah-registry.XXXXXXXXXX)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX CINNAMON_VFS_ID
+suite=$(mktemp -d /tmp/cinnamon-registry.XXXXXXXXXX)
 owned= fake=
 cleanup() {
   if [[ -n $owned ]]; then m.vfs destroy "$owned" || :; fi
@@ -22,7 +22,7 @@ refuse() {
     exit 1
   fi
 }
-export NOAH_AGENT_ID="registry-test-$$"
+export CINNAMON_AGENT_ID="registry-test-$$"
 root="$suite/project with spaces"
 mkdir -p "$root/sub dir"
 cd "$root"
@@ -33,10 +33,10 @@ cd 'sub dir'
 id=$(m.vfs create)
 [[ $id =~ ^[a-zA-Z0-9]{10}$ ]]
 owned=$id
-layer=/tmp/noah-vfs.$id
+layer=/tmp/cinnamon-vfs.$id
 [[ -d $layer && -O $layer && ! -L $layer ]]
-creator=$NOAH_AGENT_ID
-export NOAH_AGENT_ID="reviewer-$$"
+creator=$CINNAMON_AGENT_ID
+export CINNAMON_AGENT_ID="reviewer-$$"
 info=$(m.vfs inspect "$id")
 [[ $info == *"$id"* && $info == *"$root"* && $info == *"$creator"* ]]
 row=$(m.vfs list | grep -F -- "$id")
@@ -44,11 +44,11 @@ row=$(m.vfs list | grep -F -- "$id")
 
 # Try destruction synchronously inside the live mount, without a sleep race.
 m.vfs run "$id" bash -euc '
-  [[ $PWD == "$1" && $NOAH_VFS_ID == "$2" && $(cat tracked) == original ]]
+  [[ $PWD == "$1" && $CINNAMON_VFS_ID == "$2" && $(cat tracked) == original ]]
   echo edited > tracked
   rm victim
   echo new > created
-  __noah_exe=$3
+  __cinnamon_exe=$3
   source "$4/src/tools/workspace.bash"
   source "$4/src/tools/vfs.bash"
   if m.vfs destroy "$2" >/dev/null 2>&1; then exit 1; fi
@@ -58,15 +58,15 @@ m.vfs run "$id" bash -euc '
   info=$(m.vfs inspect "$child")
   [[ $info == *"\"parent\": \"$2\""* ]]
   [[ $(m.vfs run "$child" cat tracked) == edited ]]
-' edit "$root" "$id" "$__noah_exe" "$repo"
+' edit "$root" "$id" "$__cinnamon_exe" "$repo"
 m.vfs "$id" bash -euc '
-  [[ $PWD == "$1" && $NOAH_VFS_ID == "$2" ]]
+  [[ $PWD == "$1" && $CINNAMON_VFS_ID == "$2" ]]
   [[ $(cat tracked) == edited && ! -e victim && $(cat created) == new ]]
 ' review "$root" "$id"
 [[ $(cat ../tracked) == original && $(cat ../victim) == keep && ! -e ../created ]]
 
 # A matching directory name alone must not authorize deletion.
-fake=$(mktemp -d /tmp/noah-vfs.XXXXXXXXXX)
+fake=$(mktemp -d /tmp/cinnamon-vfs.XXXXXXXXXX)
 touch "$fake/sentinel"
 for bad in "../$id" "${fake##*.}"; do
   refuse inspect "$bad"
