@@ -11,6 +11,10 @@ const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
 const themes = @import("../ui/theme.zig");
 
+const season = @import("season.zig");
+
+pub const Christmas = enum { auto, on, off };
+
 pub const Isolation = enum { auto, worktree, vfs, snapshot, shared };
 
 pub const Key = enum {
@@ -30,6 +34,8 @@ pub const Key = enum {
     decider,
     /// A predefined colour scheme for the chat. Interactive only.
     theme,
+    /// Snow and a festive greeting, on in December unless overridden.
+    christmas,
 
     pub fn parse(text: []const u8) ?Key {
         if (std.mem.eql(u8, text, "base-url")) return .base_url;
@@ -41,7 +47,7 @@ pub const Key = enum {
     }
 };
 
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats, .isolation, .decider, .theme };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats, .isolation, .decider, .theme, .christmas };
 
 const Value = union(enum) {
     text: []const u8,
@@ -51,6 +57,7 @@ const Value = union(enum) {
     trace: bool,
     stats: bool,
     isolation: Isolation,
+    christmas: Christmas,
 
     fn display(value: Value) []const u8 {
         return switch (value) {
@@ -59,6 +66,7 @@ const Value = union(enum) {
             .mode => |mode| @tagName(mode),
             .isolation => |mode| @tagName(mode),
             .thinking => |level| @tagName(level),
+            .christmas => |choice| @tagName(choice),
             .trace, .stats => |on| if (on) "on" else "off",
         };
     }
@@ -153,6 +161,7 @@ pub const Settings = struct {
     isolation: ?Isolation = null,
     decider: ?[]const u8 = null,
     theme: ?[]const u8 = null,
+    christmas: Christmas = .auto,
     /// Keys this version doesn't know, kept intact across writes so a
     /// newer mcode's settings survive an older binary editing one value.
     extra: std.json.ObjectMap = .empty,
@@ -199,6 +208,7 @@ pub const Settings = struct {
         s.isolation = null;
         s.decider = null;
         s.theme = null;
+        s.christmas = .auto;
         s.extra = .empty;
         s.roles = .empty;
 
@@ -455,6 +465,7 @@ pub const Settings = struct {
         if (s.stats) |value| try object.put(s.arena, "stats", .{ .bool = value });
         if (s.decider) |value| try object.put(s.arena, "decider", .{ .string = value });
         if (s.theme) |value| try object.put(s.arena, "theme", .{ .string = value });
+        if (s.christmas != .auto) try object.put(s.arena, "christmas", .{ .string = @tagName(s.christmas) });
         var it = s.extra.iterator();
         while (it.next()) |entry| try object.put(s.arena, entry.key_ptr.*, entry.value_ptr.*);
 
@@ -478,6 +489,7 @@ pub const Settings = struct {
             .isolation => s.isolation = value.isolation,
             .decider => s.decider = value.text,
             .theme => s.theme = value.text,
+            .christmas => s.christmas = value.christmas,
         }
     }
 
@@ -494,6 +506,7 @@ pub const Settings = struct {
             .isolation => s.isolation != null,
             .decider => s.decider != null,
             .theme => s.theme != null,
+            .christmas => s.christmas != .auto,
         };
         switch (key) {
             .provider => s.provider = null,
@@ -507,6 +520,7 @@ pub const Settings = struct {
             .isolation => s.isolation = null,
             .decider => s.decider = null,
             .theme => s.theme = null,
+            .christmas => s.christmas = .auto,
         }
         return existed;
     }
@@ -544,6 +558,8 @@ pub const Settings = struct {
                     return s.fail("theme must be " ++ themes.ids, .{});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
+            .christmas => return .{ .christmas = std.meta.stringToEnum(Christmas, text) orelse
+                return s.fail("christmas must be auto, on, or off", .{}) },
             .isolation => return .{ .isolation = std.meta.stringToEnum(Isolation, text) orelse
                 return s.fail("isolation must be auto, worktree, vfs, snapshot, or shared", .{}) },
             .trace, .stats => {
@@ -587,12 +603,25 @@ pub const Settings = struct {
             .stats => if (s.stats) |on| if (on) "on" else "off" else null,
             .decider => s.decider,
             .theme => s.theme,
+            .christmas => if (s.christmas == .auto) null else @tagName(s.christmas),
         };
     }
 
     /// Only the interactive session asks; headless modes draw nothing.
     pub fn statsEnabled(s: *const Settings) bool {
         return s.stats orelse true;
+    }
+
+    fn christmasOverride(s: *const Settings) ?bool {
+        return switch (s.christmas) {
+            .on => true,
+            .off => false,
+            .auto => if (s.env.get("PENGU_CHRISTMAS")) |value| if (eql(value, "1")) true else if (eql(value, "0")) false else null else null,
+        };
+    }
+
+    pub fn christmasEnabled(s: *const Settings) bool {
+        return s.christmasOverride() orelse season.december(s.io, s.env);
     }
 
     pub fn traceEnabled(s: *const Settings) bool {
@@ -661,6 +690,10 @@ pub const Settings = struct {
                 .source = if (s.stats != null) "saved · chat only" else "default · chat only",
             },
             .decider => .{ .value = s.decider orelse "auto", .source = if (s.decider != null) "saved" else "default · a local laya-serve when it's up" },
+            .christmas => .{
+                .value = if (s.christmasEnabled()) "on" else "off",
+                .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "PENGU_CHRISTMAS" else "default · December only",
+            },
             .theme => .{
                 .value = s.theme orelse themes.terminal_id,
                 .source = if (s.theme != null) "saved · chat only" else "default · your terminal's colours",
@@ -695,7 +728,7 @@ pub const Settings = struct {
             .mode => if (s.env.get("MCODE_MODE") != null) "MCODE_MODE" else selection,
             .thinking => if (s.env.get("MCODE_THINKING") != null) "MCODE_THINKING" else selection,
             .trace => if (s.env.get("MCODE_TRACE") != null) "MCODE_TRACE" else null,
-            .stats, .isolation, .decider, .theme => null,
+            .stats, .isolation, .decider, .theme, .christmas => null,
         };
     }
 
@@ -1104,7 +1137,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats, isolation, decider, or theme", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats, isolation, decider, theme, or christmas", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -1143,6 +1176,7 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  trace      on or off
         \\  isolation  subagents: auto, worktree, vfs, snapshot, or shared (direct writes)
         \\  stats      on or off: token counts and tok/s by the chat composer
+        \\  christmas  auto (December only), on, or off: festive greeting and snow
         \\  decider    decision model: auto, off, laya, typesafe,
         \\             openrouter/MODEL, or URL#MODEL
         \\  theme      chat colours: terminal, catppuccin-mocha, dracula,
@@ -1247,6 +1281,24 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     try again.load();
     try std.testing.expect(!again.statsEnabled() and again.trace == false);
     try std.testing.expect((try again.unset(.stats)).existed and again.statsEnabled());
+    try std.testing.expectError(error.Settings, again.setText(.christmas, "maybe"));
+    try env.put("PENGU_CHRISTMAS", "1");
+    try std.testing.expect(again.christmasEnabled());
+    _ = try again.setText(.christmas, "off");
+    try again.load();
+    try std.testing.expectEqual(Christmas.off, again.christmas);
+    try std.testing.expect(!again.christmasEnabled());
+    try env.put("PENGU_CHRISTMAS", "0");
+    _ = try again.setText(.christmas, "on");
+    try again.load();
+    try std.testing.expect(again.christmasEnabled());
+    _ = try again.setText(.christmas, "auto");
+    try again.load();
+    try std.testing.expect(again.savedValue(.christmas) == null and !again.christmasEnabled());
+    try env.put("PENGU_CHRISTMAS", "1");
+    _ = try again.setText(.christmas, "off");
+    try std.testing.expect((try again.unset(.christmas)).existed);
+    try std.testing.expect(again.christmasEnabled());
     // A theme is one of the predefined ids, and it belongs to the chat
     // rather than to a provider selection, so switching provider keeps it.
     try std.testing.expectError(error.Settings, again.parseValue(.theme, "chartreuse"));
