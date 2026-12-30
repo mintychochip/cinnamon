@@ -446,9 +446,7 @@ pub const Output = struct {
             .agent_end => |t| try o.agentEnd(t.id, t.depth, t.ok, t.elapsed_ms, t.label),
             .plan => |p| {
                 o.seedPlanTodo(p.plan);
-                const shown = plan_mod.render(o.allocator, p.plan, p.revision) catch return error.WriteFailed;
-                defer o.allocator.free(shown);
-                try o.message(shown, .{ .glyph = "◆", .style = .{ .fg = .cyan, .bold = true } }, .plain, false);
+                try o.showPlan(p.plan, p.revision);
             },
             .notice => |m| try o.message(m, .{ .glyph = "!", .style = .{ .fg = .yellow, .bold = true } }, .plain, false),
             .@"error" => |m| try o.message(m, .{ .glyph = "✗", .style = .{ .fg = .red, .bold = true } }, .plain, false),
@@ -1731,6 +1729,87 @@ pub const Output = struct {
         }
     }
 
+    /// A plan has a shape a notice doesn't: the goal leads, each step's
+    /// title stands over its quieter detail, and wrapped lines stay clear
+    /// of the numbers and labels. Headless output keeps `plan_mod.render`.
+    fn showPlan(o: *Output, plan: *const plan_mod.Plan, revision: usize) Writer.Error!void {
+        try o.flushPending();
+        o.endTextBlock();
+        o.tty.phase = null;
+        o.tty.activity_blank = false;
+        const accent: tui.Style = .{ .fg = .cyan, .bold = true };
+        const bold: tui.Style = .{ .bold = true };
+        var steps: [32]u8 = undefined;
+        try o.planRow(.{
+            .rule = true,
+            .marker = if (revision > 1) "Revised plan" else "Plan",
+            .marker_style = accent,
+            .text = std.fmt.bufPrint(&steps, "{d} steps", .{plan.count}) catch unreachable,
+            .style = dim_style,
+            .top = @intFromBool(o.tty.last != .none),
+        });
+        try o.planRow(.{ .text = plan.goal, .style = bold, .indent = 2 });
+        try o.planRow(.{ .text = plan.approach, .style = dim_style, .indent = 2 });
+        for (plan.items(), 1..) |step, n| {
+            var number: [20]u8 = undefined;
+            try o.planRow(.{
+                .marker = std.fmt.bufPrint(&number, "{d}", .{n}) catch unreachable,
+                .marker_x = 2,
+                .marker_style = accent,
+                .text = step.title,
+                .style = bold,
+                .indent = 5,
+                .top = @intFromBool(n == 1),
+            });
+            if (step.detail.len > 0) try o.planRow(.{ .text = step.detail, .style = dim_style, .indent = 5 });
+        }
+        try o.planRow(.{ .marker = "Verify", .marker_x = 2, .marker_style = .{ .fg = .green, .bold = true }, .text = plan.verify, .indent = 10, .top = 1 });
+        if (plan.risks.len > 0)
+            try o.planRow(.{ .marker = "Risks", .marker_x = 2, .marker_style = .{ .fg = .yellow, .bold = true }, .text = plan.risks, .indent = 10 });
+        try o.planRow(.{ .rule = true });
+        o.tty.last = .activity;
+        try o.renderActivities();
+    }
+
+    fn planRow(o: *Output, row: PlanRow) Writer.Error!void {
+        try o.record(.{ .plan_row = row });
+        try o.drawPlanRow(o.transcriptCols(), row);
+        try o.commitFrame();
+    }
+
+    fn drawPlanRow(o: *Output, cols: usize, row: PlanRow) Writer.Error!void {
+        if (row.rule) {
+            const view = try o.beginFrame(cols, row.top + 1);
+            for (0..cols) |x| _ = view.text(x, row.top, "─", dim_style) catch return error.WriteFailed;
+            // The title sits in the rule, and the count joins it only
+            // where both fit with some rule left between them.
+            const title = tui.textWidth(row.marker);
+            const count = tui.textWidth(row.text);
+            if (title > 0 and cols >= title + 5) {
+                _ = view.text(2, row.top, " ", .{}) catch return error.WriteFailed;
+                _ = view.text(3, row.top, row.marker, row.marker_style) catch return error.WriteFailed;
+                _ = view.text(3 + title, row.top, " ", .{}) catch return error.WriteFailed;
+            }
+            if (count > 0 and cols >= title + count + 12) {
+                const at = cols - count - 3;
+                _ = view.text(at - 1, row.top, " ", .{}) catch return error.WriteFailed;
+                _ = view.text(at, row.top, row.text, row.style) catch return error.WriteFailed;
+                _ = view.text(at + count, row.top, " ", .{}) catch return error.WriteFailed;
+            }
+            return;
+        }
+        // Too narrow for a column beside the marker: the marker takes a
+        // row of its own and the text gets the whole width under it.
+        const narrow = cols < row.indent + 12;
+        const x = if (narrow) 0 else row.indent;
+        const stacked = @intFromBool(narrow and row.marker.len > 0);
+        const rows = @max(1, tui.measureSpans(cols - x, &.{.{ .text = row.text }}, .{}));
+        const view = try o.beginFrame(cols, row.top + stacked + rows);
+        if (row.marker.len > 0)
+            _ = view.text(if (narrow) 0 else row.marker_x, row.top, row.marker, row.marker_style) catch return error.WriteFailed;
+        _ = tui.drawText(view.sub(x, row.top + stacked, cols - x, rows), row.text, .{ .style = row.style }) catch return error.WriteFailed;
+    }
+
     // -- Resize ---------------------------------------------------------
     // Committed rows are hard-wrapped, so the terminal can't reflow them
     // well. What they were drawn from is kept and drawn again instead.
@@ -1965,6 +2044,7 @@ pub const Output = struct {
                 _ = try o.beginFrame(cols, 0);
             },
             .message => |m| try o.drawMessage(cols, m.text, m.icon, m.top, m.class, m.clip),
+            .plan_row => |row| try o.drawPlanRow(cols, row),
             .todo => |t| try o.drawTodo(cols, t.list, t.top),
         }
     }
@@ -1989,6 +2069,7 @@ const Journal = struct {
         change: struct { text: []const u8, marks: []const u8, top: usize },
         failure: struct { indent: usize, text: []const u8 },
         message: struct { text: []const u8, icon: ?Icon, top: usize, class: Class, clip: bool = false },
+        plan_row: PlanRow,
         todo: struct { list: *const TodoList, top: usize },
     };
 
@@ -2033,6 +2114,10 @@ const Journal = struct {
             },
             .failure => |*f| f.text = try a.dupe(u8, f.text),
             .message => |*m| m.text = try a.dupe(u8, m.text),
+            .plan_row => |*row| {
+                row.marker = try a.dupe(u8, row.marker);
+                row.text = try a.dupe(u8, row.text);
+            },
             .todo => |*t| {
                 const list = try a.create(TodoList);
                 list.* = t.list.*;
@@ -2076,6 +2161,18 @@ const Phase = enum {
     }
 };
 const Icon = struct { glyph: []const u8, style: tui.Style };
+/// One part of a plan: a marker, and text that wraps in its own column.
+const PlanRow = struct {
+    marker: []const u8 = "",
+    marker_x: usize = 0,
+    marker_style: tui.Style = .{},
+    text: []const u8 = "",
+    style: tui.Style = .{},
+    indent: usize = 0,
+    top: usize = 0,
+    /// Drawn as a line across the pane, with the marker and text set in it.
+    rule: bool = false,
+};
 
 /// Whether a message is the user's own words. Those keep a rail, so
 /// a session's turns are findable in scrollback; notices, mail,
@@ -2998,9 +3095,18 @@ test "a plan shows in every mode and its steps become the tasks" {
     try o.beginTurn();
     try o.emit(.{ .plan = .{ .plan = &plan, .revision = 1 } });
     const shown = plainText(out.buffered(), &plain_buf);
-    try expectPlain(shown, "Plan — refresh tokens without logging anyone out");
-    try expectPlain(shown, "Approach: rotate on the provider path");
-    try expectPlain(shown, "Verify: zig build test");
+    for ([_][]const u8{
+        "── Plan ──",
+        "── 2 steps ──\n  refresh tokens without logging anyone out\n",
+        "\n  rotate on the provider path that owns credentials\n",
+        "\n  1  Rotate in the provider\n     src/provider/auth.zig checks expiry\n",
+        "\n  Verify  zig build test\n",
+        "\n  Risks   a racing refresh could spend the token twice\n────",
+    }) |wanted| try expectPlain(shown, wanted);
+    for ([_]usize{ 1, 2, 8, 9, 20, 50 }) |cols| {
+        try o.drawPlanRow(cols, .{ .marker = "Verify", .marker_x = 2, .text = plan.verify, .indent = 10, .top = 1 });
+        try o.drawPlanRow(cols, .{ .rule = true, .marker = "Plan", .text = "2 steps" });
+    }
     try expectPlain(shown, "Tasks 0/2");
     // Titles only, since a row can't hold the detail, and `m.todo N`
     // tracks them from there without the model writing the list twice.
