@@ -1,14 +1,19 @@
 //! A small terminal Mermaid flowchart renderer.
 //!
-//! The supported language is deliberately the useful acyclic core:
-//! `flowchart LR|TD|TB` (or `graph`), nodes with common shapes, chains,
-//! comments, and `-->` edges with either Mermaid label spelling. Anything
-//! else rejects the whole chart so Markdown can show the source instead of
-//! quietly drawing a graph that means something different. Nodes draw as
-//! cards joined by rounded wires when they fit, and as compact delimiters
-//! when they do not. Long edges get dummy lanes in the ranks they cross,
-//! and a chart that does not fit in its own direction tries the other one
-//! before giving up.
+//! The supported language is the useful acyclic core as models write it:
+//! `flowchart` in any direction (or `graph`), nodes with common shapes,
+//! chains and `&` groups, plain, dotted and thick edges with either label
+//! spelling, and comments. Dressing that doesn't change the graph —
+//! subgraphs, classes, styling, `<br/>` labels, frontmatter — flattens
+//! away, since losing a fill colour beats losing the drawing. A cycle or
+//! another diagram type still rejects the whole chart, so Markdown shows
+//! the source rather than a graph that means something different.
+//!
+//! Nodes draw as cards joined by rounded wires when they fit, and as
+//! compact delimiters when they do not. Long edges get dummy lanes in
+//! the ranks they cross, and a chart that does not fit in its own
+//! direction tries the other one. A pane too narrow for either gets the
+//! chart stacked downwards, with wrapped labels, rather than its source.
 
 const std = @import("std");
 const canvas = @import("canvas.zig");
@@ -94,6 +99,8 @@ pub const Chart = struct {
     height: usize = 0,
     grid: std.ArrayList(u8) = .empty,
     texts: std.ArrayList(Text) = .empty,
+    /// The source with `<br/>` flattened, when it had any.
+    plain: std.ArrayList(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Chart {
         return .{ .allocator = allocator };
@@ -102,12 +109,14 @@ pub const Chart = struct {
     pub fn deinit(c: *Chart) void {
         c.grid.deinit(c.allocator);
         c.texts.deinit(c.allocator);
+        c.plain.deinit(c.allocator);
     }
 
     /// Rows needed, or null when the source is outside the subset, cyclic,
-    /// ambiguous at this size, or wider than `cols` in both directions.
+    /// or too tall to be worth drawing. Width alone doesn't reject one.
     pub fn render(c: *Chart, source: []const u8, cols: usize) std.mem.Allocator.Error!?usize {
-        if (cols == 0 or !c.parse(source) or !c.prepare()) return null;
+        if (cols == 0 or source.len > max_bytes) return null;
+        if (!c.parse(try c.plainSource(source)) or !c.prepare()) return null;
         // Direction is the author's choice, so drop the cards before
         // turning the chart; source stays the last resort.
         const other: Orientation = if (c.requested == .horizontal) .vertical else .horizontal;
@@ -116,7 +125,34 @@ pub const Chart = struct {
                 if (try c.layout(orientation, cards, cols)) return c.height;
             }
         }
-        return null;
+        return if (try c.layoutStacked(cols)) c.height else null;
+    }
+
+    /// Labels sit on one row, so a `<br/>` a model wrote to wrap one
+    /// becomes the space it stood for. The copy lives in the chart, since
+    /// labels borrow the text they were parsed from.
+    fn plainSource(c: *Chart, source: []const u8) std.mem.Allocator.Error![]const u8 {
+        if (std.mem.findScalar(u8, source, '<') == null and std.mem.find(u8, source, "&nbsp;") == null) return source;
+        c.plain.clearRetainingCapacity();
+        try c.plain.ensureTotalCapacity(c.allocator, source.len);
+        var i: usize = 0;
+        while (i < source.len) {
+            if (std.mem.startsWith(u8, source[i..], "&nbsp;")) {
+                c.plain.appendAssumeCapacity(' ');
+                i += "&nbsp;".len;
+            } else if (source[i] == '<' and i + 3 < source.len and
+                std.ascii.eqlIgnoreCase(source[i + 1 .. i + 3], "br") and std.mem.findScalar(u8, ">/ \t", source[i + 3]) != null and
+                std.mem.findScalar(u8, source[i..@min(source.len, i + 10)], '>') != null)
+            {
+                const end = std.mem.findScalar(u8, source[i..], '>').?;
+                c.plain.appendAssumeCapacity(' ');
+                i += end + 1;
+            } else {
+                c.plain.appendAssumeCapacity(source[i]);
+                i += 1;
+            }
+        }
+        return c.plain.items;
     }
 
     pub fn draw(c: *const Chart, view: canvas.View) !void {
@@ -160,8 +196,16 @@ pub const Chart = struct {
         c.height = 0;
         c.requested = .vertical;
         var header = false;
+        var frontmatter = false;
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |line| {
+            // A title in frontmatter names the chart, and the reply around
+            // it already does that, so the block simply goes.
+            if (!header and std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), "---")) {
+                frontmatter = !frontmatter;
+                continue;
+            }
+            if (frontmatter) continue;
             var p: Parser = .{ .rest = std.mem.trim(u8, line, " \t\r") };
             while (true) {
                 p.rest = std.mem.trimStart(u8, p.rest, " \t");
@@ -387,6 +431,150 @@ pub const Chart = struct {
             const x = if (orientation == .horizontal) main else across;
             const y = if (orientation == .horizontal) across else main;
             if (!try c.addText(x, y, if (orientation == .horizontal) "▶" else "▼", 1, .{ .fg = .cyan })) return false;
+        }
+        return true;
+    }
+
+    const Branch = struct { x: usize, last: bool };
+
+    const Stack = struct {
+        cols: usize,
+        y: usize = 0,
+        shown: [max_nodes]bool = @splat(false),
+        spines: [max_nodes]usize = undefined,
+        spine_count: usize = 0,
+    };
+
+    /// A chart the pane is too narrow for, stacked downwards instead of
+    /// given up on. Cards side by side need the widest rank in full, which
+    /// a fifty-column agent pane rarely has once a model writes real
+    /// labels, and the source it fell back to was the worst reading of
+    /// all. A chain runs straight down, branches indent, and labels wrap,
+    /// so this fits any width worth reading in.
+    fn layoutStacked(c: *Chart, cols: usize) std.mem.Allocator.Error!bool {
+        if (cols < 20) return false;
+        c.grid.clearRetainingCapacity();
+        c.texts.clearRetainingCapacity();
+        c.width = 0;
+        c.height = 0;
+        var s: Stack = .{ .cols = cols };
+        var first = true;
+        for (0..c.count) |i| {
+            const fed = for (c.edges[0..c.links]) |edge| {
+                if (edge.to == i) break true;
+            } else false;
+            if (fed or s.shown[i]) continue;
+            if (!first) s.y += 1;
+            first = false;
+            if (!try c.stackNode(&s, i, 0, null)) return false;
+        }
+        if (s.y == 0 or c.width == 0) return false;
+        c.height = s.y;
+        try c.grid.resize(c.allocator, c.width * c.height);
+        @memset(c.grid.items, 0);
+        return true;
+    }
+
+    fn stackText(c: *Chart, s: *const Stack, x: usize, bytes: []const u8, style: canvas.Style) std.mem.Allocator.Error!void {
+        c.width = @max(c.width, x + terminal.textWidth(bytes));
+        try c.texts.append(c.allocator, .{ .x = x, .y = s.y, .bytes = bytes, .style = style });
+    }
+
+    /// Start a row with the branches still open above it. Whatever the row
+    /// itself draws at one of those columns lands afterwards and wins.
+    fn stackRow(c: *Chart, s: *const Stack) std.mem.Allocator.Error!bool {
+        if (s.y >= max_height) return false;
+        for (s.spines[0..s.spine_count]) |x| {
+            try c.stackText(s, x, "│", .{ .fg = .cyan });
+        }
+        return true;
+    }
+
+    fn stackNode(c: *Chart, s: *Stack, node: usize, indent: usize, branch: ?Branch) std.mem.Allocator.Error!bool {
+        const wire: canvas.Style = .{ .fg = .cyan };
+        var kids: [max_edges]usize = undefined;
+        var kid_count: usize = 0;
+        for (c.edges[0..c.links], 0..) |edge, e| if (edge.from == node) {
+            kids[kid_count] = e;
+            kid_count += 1;
+        };
+        const again = s.shown[node];
+        s.shown[node] = true;
+
+        var lines: [64][]const u8 = undefined;
+        const count = wrapLabel(c.nodes[node].label.text, s.cols - indent - 2, &lines) orelse return false;
+        for (lines[0..count], 0..) |line, i| {
+            if (!try c.stackRow(s)) return false;
+            if (i == 0) {
+                if (branch) |b| {
+                    try c.stackText(s, b.x, if (b.last) "╰" else "├", wire);
+                    try c.stackText(s, b.x + 1, "─", wire);
+                }
+                try c.stackText(s, indent, if (again) "○" else "●", wire);
+            } else if (kid_count != 0 and !again) {
+                // The spine to the children keeps running through a label
+                // that had to wrap.
+                try c.stackText(s, indent, "│", wire);
+            }
+            try c.stackText(s, indent + 2, line, .{ .bold = true, .dim = again });
+            if (again and i + 1 == count) {
+                const at = indent + 3 + terminal.textWidth(line);
+                if (at < s.cols) try c.stackText(s, at, "↑", wire);
+            }
+            s.y += 1;
+        }
+        // A join is one node, not two that share a label, so the second
+        // path to it points at the copy above and stops there.
+        if (again or kid_count == 0) return true;
+
+        if (kid_count == 1) {
+            const edge = c.edges[kids[0]];
+            if (!try c.stackEdge(s, edge.label, indent, null)) return false;
+            if (!try c.stackRow(s)) return false;
+            try c.stackText(s, indent, "▼", wire);
+            s.y += 1;
+            return c.stackNode(s, edge.to, indent, null);
+        }
+        // Deep branching stops indenting rather than squeezing the labels
+        // out of the pane.
+        const child = @min(indent + 3, s.cols - 18);
+        for (kids[0..kid_count], 0..) |e, i| {
+            const edge = c.edges[e];
+            const last = i + 1 == kid_count;
+            if (!last) {
+                s.spines[s.spine_count] = indent;
+                s.spine_count += 1;
+            }
+            const lead: Branch = .{ .x = indent, .last = last };
+            const drawn = if (edge.label.width != 0) blk: {
+                if (!try c.stackEdge(s, edge.label, child, lead)) break :blk false;
+                break :blk try c.stackNode(s, edge.to, child, null);
+            } else try c.stackNode(s, edge.to, child, lead);
+            if (!last) s.spine_count -= 1;
+            if (!drawn) return false;
+        }
+        return true;
+    }
+
+    /// An edge label on its own rows, beside the wire it names.
+    fn stackEdge(c: *Chart, s: *Stack, label: Label, x: usize, branch: ?Branch) std.mem.Allocator.Error!bool {
+        if (label.width == 0) return true;
+        const wire: canvas.Style = .{ .fg = .cyan };
+        // A straight edge labels beside its spine; a branch labels where
+        // its child will sit.
+        const at = if (branch == null) x + 2 else x;
+        var lines: [64][]const u8 = undefined;
+        const count = wrapLabel(label.text, s.cols - at, &lines) orelse return false;
+        for (lines[0..count], 0..) |line, i| {
+            if (!try c.stackRow(s)) return false;
+            if (branch) |b| {
+                if (i == 0) {
+                    try c.stackText(s, b.x, if (b.last) "╰" else "├", wire);
+                    try c.stackText(s, b.x + 1, "─", wire);
+                }
+            } else try c.stackText(s, x, "│", wire);
+            try c.stackText(s, at, line, .{ .italic = true });
+            s.y += 1;
         }
         return true;
     }
@@ -693,9 +881,14 @@ const Parser = struct {
         p.rest = std.mem.trimStart(u8, p.rest, " \t");
         if (p.rest.len == 0 or p.rest[0] == ';' or std.mem.startsWith(u8, p.rest, "%%")) return true;
         for ([_]struct { []const u8, Orientation }{
+            // Reversed directions keep their axis. The arrows still run
+            // from a node to the one it feeds, which is the part a reader
+            // needs, and the layout turns a chart that doesn't fit anyway.
             .{ "LR", .horizontal },
+            .{ "RL", .horizontal },
             .{ "TD", .vertical },
             .{ "TB", .vertical },
+            .{ "BT", .vertical },
         }) |direction| {
             if (!p.take(direction[0])) continue;
             if (p.rest.len != 0 and p.rest[0] != ' ' and p.rest[0] != '\t' and p.rest[0] != ';') return false;
@@ -705,33 +898,95 @@ const Parser = struct {
         return false;
     }
 
+    /// Dressing rather than graph: a subgraph's frame, a class, a style.
+    /// The terminal has one wire and one card to draw with, so the line
+    /// goes and the nodes it grouped or coloured stay.
+    fn directive(p: *Parser) bool {
+        const words = [_][]const u8{ "subgraph", "end", "direction", "classDef", "class", "style", "linkStyle", "click", "accTitle", "accDescr" };
+        for (words) |word| {
+            if (!std.mem.startsWith(u8, p.rest, word)) continue;
+            const after = p.rest[word.len..];
+            if (after.len != 0 and (std.ascii.isAlphanumeric(after[0]) or after[0] == '_' or after[0] == '-')) continue;
+            p.rest = if (std.mem.findScalar(u8, after, ';')) |at| after[at..] else "";
+            return true;
+        }
+        return false;
+    }
+
+    fn group(p: *Parser, c: *Chart, out: *[max_nodes]usize) ?usize {
+        var n: usize = 0;
+        while (true) {
+            if (n == max_nodes) return null;
+            out[n] = p.node(c) orelse return null;
+            n += 1;
+            if (!p.take("&")) return n;
+        }
+    }
+
     fn statement(p: *Parser, c: *Chart) bool {
-        var from = p.node(c) orelse return false;
+        if (p.directive()) return true;
+        var from_buf: [max_nodes]usize = undefined;
+        var from = p.group(c, &from_buf) orelse return false;
         while (true) {
             var label: Label = .{};
             const present = p.arrow(&label) orelse return false;
             if (!present) return true;
-            if (c.links == max_edges) return false;
-            const to = p.node(c) orelse return false;
-            c.edges[c.links] = .{ .from = from, .to = to, .label = label };
-            c.links += 1;
+            var to_buf: [max_nodes]usize = undefined;
+            const to = p.group(c, &to_buf) orelse return false;
+            for (from_buf[0..from]) |a| for (to_buf[0..to]) |b| {
+                // A repeated edge would draw its label twice in one place.
+                const seen = for (c.edges[0..c.links]) |edge| {
+                    if (edge.from == a and edge.to == b) break true;
+                } else false;
+                if (seen) continue;
+                if (c.links == max_edges) return false;
+                c.edges[c.links] = .{ .from = a, .to = b, .label = label };
+                c.links += 1;
+            };
+            from_buf = to_buf;
             from = to;
         }
     }
 
     /// Null means an edge spelling outside the subset; false means no edge.
+    /// Plain, dotted and thick edges all draw as the one wire the terminal
+    /// has, with or without a head: `-->` `---` `-.->` `-.-` `==>` `===`,
+    /// longer runs for a longer edge, and a label in bars or in the middle.
     fn arrow(p: *Parser, label: *Label) ?bool {
         p.rest = std.mem.trimStart(u8, p.rest, " \t");
-        if (!std.mem.startsWith(u8, p.rest, "--")) return false;
-        p.rest = p.rest[2..];
-        if (p.rest.len != 0 and (p.rest[0] == '>' or p.rest[0] == '-')) {
-            while (p.rest.len != 0 and p.rest[0] == '-') p.rest = p.rest[1..];
-            if (p.rest.len == 0 or p.rest[0] != '>') return null;
-            p.rest = p.rest[1..];
+        // Models write these too, however the prompt spelled the arrow.
+        for ([_][]const u8{ "→", "⟶", "➔", "➜", "—>", "–>", "->", "=>" }) |token| {
+            if (!p.take(token)) continue;
             if (p.take("|")) label.* = p.until("|") orelse return null;
-        } else {
-            label.* = p.until("-->") orelse return null;
+            return true;
         }
+        const opens = [_][]const u8{ "--", "-.", "==" };
+        const kind = for (opens, 0..) |open, i| {
+            if (std.mem.startsWith(u8, p.rest, open)) break i;
+        } else return false;
+        var n: usize = 0;
+        while (n < p.rest.len and std.mem.findScalar(u8, "-=.", p.rest[n]) != null) n += 1;
+        const pointed = n < p.rest.len and p.rest[n] == '>';
+        if (pointed or n >= 3) {
+            p.rest = p.rest[n + @intFromBool(pointed) ..];
+            if (p.take("|")) label.* = p.until("|") orelse return null;
+            return true;
+        }
+        // Two characters open a label, and the matching edge closes it.
+        p.rest = p.rest[n..];
+        const closes = [_][2][]const u8{ .{ "-->", "---" }, .{ ".->", ".-" }, .{ "==>", "===" } };
+        var at: ?usize = null;
+        var len: usize = 0;
+        for (closes[kind]) |close| if (std.mem.find(u8, p.rest, close)) |found| {
+            if (at == null or found < at.? or (found == at.? and close.len > len)) {
+                at = found;
+                len = close.len;
+            }
+        };
+        const end = at orelse return null;
+        label.* = Label.init(p.rest[0..end]) orelse return null;
+        p.rest = p.rest[end + len ..];
+        while (p.rest.len != 0 and std.mem.findScalar(u8, "-=.>", p.rest[0]) != null) p.rest = p.rest[1..];
         return true;
     }
 
@@ -741,7 +996,7 @@ const Parser = struct {
         while (n < p.rest.len) : (n += 1) {
             const ch = p.rest[n];
             if (std.ascii.isAlphanumeric(ch) or ch == '_') continue;
-            if (ch == '-' and n != 0 and !std.mem.startsWith(u8, p.rest[n..], "--")) continue;
+            if (ch == '-' and n != 0 and !std.mem.startsWith(u8, p.rest[n..], "--") and !std.mem.startsWith(u8, p.rest[n..], "->")) continue;
             break;
         }
         if (n == 0) return null;
@@ -775,9 +1030,48 @@ const Parser = struct {
             } else item.label = p.until(shape[1]) orelse return null;
             break;
         }
+        // A class names a style the terminal can't spend.
+        if (p.take(":::")) {
+            var m: usize = 0;
+            while (m < p.rest.len and (std.ascii.isAlphanumeric(p.rest[m]) or p.rest[m] == '_' or p.rest[m] == '-')) m += 1;
+            if (m == 0) return null;
+            p.rest = p.rest[m..];
+        }
         return index;
     }
 };
+
+/// Word-wrapped label lines, breaking a word by cells only when it can't
+/// fit whole. Null when a label needs more lines than a chart can carry.
+fn wrapLabel(text: []const u8, width: usize, out: *[64][]const u8) ?usize {
+    var rest = std.mem.trim(u8, text, " \t");
+    var n: usize = 0;
+    while (rest.len != 0) {
+        if (n == out.len) return null;
+        if (terminal.textWidth(rest) <= width) {
+            out[n] = rest;
+            return n + 1;
+        }
+        var at: usize = 0;
+        for (rest, 0..) |ch, i| {
+            if ((ch == ' ' or ch == '\t') and i != 0 and terminal.textWidth(rest[0..i]) <= width) at = i;
+        }
+        if (at == 0) {
+            var i: usize = 0;
+            var used: usize = 0;
+            while (terminal.nextVisible(rest, &i)) |g| {
+                if (at != 0 and used + g.width > width) break;
+                used += g.width;
+                at = g.start + g.len;
+            }
+            if (at == 0) return null;
+        }
+        out[n] = std.mem.trimEnd(u8, rest[0..at], " \t");
+        n += 1;
+        rest = std.mem.trimStart(u8, rest[at..], " \t");
+    }
+    return n;
+}
 
 fn rendered(source: []const u8, cols: usize) !?[]u8 {
     var chart = Chart.init(std.testing.allocator);
@@ -808,16 +1102,57 @@ test "Mermaid forks and joins share their endpoint nodes" {
     const narrow = (try rendered(source, 60)).?;
     defer std.testing.allocator.free(narrow);
     try std.testing.expect(std.mem.find(u8, narrow, "▼") != null);
-    try std.testing.expect(try rendered(source, 30) == null);
+    // Narrower still, it stacks rather than turning into source.
+    const stacked = (try rendered(source, 30)).?;
+    defer std.testing.allocator.free(stacked);
+    try std.testing.expect(std.mem.find(u8, stacked, "● driver") != null);
+    try std.testing.expect(std.mem.find(u8, stacked, "○ compare ↑") != null);
+}
+
+test "Mermaid draws the spelling models actually write" {
+    // An architecture chart as a model writes one unprompted: a subgraph,
+    // a <br/> label, a class, and dotted and thick edges. None of that
+    // changes the graph, so none of it costs the reader the drawing.
+    const chart = (try rendered(
+        \\flowchart TD
+        \\  script[model script] -->|argv in, text out| cli[browser.zig CLI]
+        \\  cli -->|socket| host[native host]
+        \\  subgraph ext[extension]
+        \\    direction TD
+        \\    host --> bg[background.js] --> state[tab state<br/>frame merge]
+        \\    state -.-> tree[tree.js]:::new
+        \\    page[page.js] ==>|nodes as JSON| tree
+        \\  end
+        \\  classDef new fill:#222,stroke:#888
+        \\  class tree new
+        \\  style tree stroke-width:2px
+        \\  linkStyle 0 stroke:#888
+    , 100)).?;
+    defer std.testing.allocator.free(chart);
+    for ([_][]const u8{ "model script", "tab state frame merge", "tree.js", "nodes as JSON" }) |wanted| {
+        try std.testing.expect(std.mem.find(u8, chart, wanted) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, chart, "subgraph") == null);
+
+    for ([_][]const u8{
+        "flowchart RL\n A --- B ==> C",
+        "flowchart BT\n A -. dotted .-> B\n B == thick ==> C",
+        "flowchart TD\n A -- plain --- B --> C",
+        "graph TD\n A & B --> C\n C --> D & E",
+        "flowchart LR; subgraph x; A --> B; end",
+        "---\ntitle: Browser driving\n---\nflowchart LR\n A -->|x| B\n A -->|x| B",
+    }) |source| {
+        const drawn = (try rendered(source, 80)) orelse return error.NotDrawn;
+        std.testing.allocator.free(drawn);
+    }
 }
 
 test "Mermaid keeps unsupported and cyclic charts as source" {
     for ([_][]const u8{
         "flowchart LR\n A --> B\n B --> A",
-        "flowchart LR\n subgraph x\n A --> B\n end",
         "sequenceDiagram\n A->>B: hi",
-        "flowchart RL\n A --> B",
-        "flowchart LR\n A --- B",
+        "flowchart LR\n A <--> B",
+        "flowchart LR\n A -->",
     }) |source| try std.testing.expect(try rendered(source, 80) == null);
 
     const chart = (try rendered("graph TD; A{\"ready?\"} -- yes --> B[ship it] %% note", 40)).?;
@@ -867,10 +1202,44 @@ test "Mermaid keeps vertical branches compact and aligned" {
         \\ ╰────────────╯    ╰───────────╯  ╰─────────────╯
     ) != null);
 
-    // Cards give way to compact nodes at the old minimum width, but the
-    // chart doesn't turn into source a column sooner.
+    // Cards give way to compact nodes, and then to a stack. Width never
+    // turns the chart back into source.
     const tight = (try rendered(source, 42)).?;
     defer std.testing.allocator.free(tight);
     try std.testing.expect(std.mem.find(u8, tight, "[provider.zig]") != null);
-    try std.testing.expect(try rendered(source, 41) == null);
+    const stacked = (try rendered(source, 41)).?;
+    defer std.testing.allocator.free(stacked);
+    try std.testing.expect(std.mem.find(u8, stacked, "● main.zig") != null);
+    try std.testing.expect(std.mem.find(u8, stacked, "○ agent.zig loop ↑") != null);
+}
+
+test "a chart too wide for the pane stacks instead of staying source" {
+    // The chart from the transcript that prompted this: the model wrote
+    // Unicode arrows, and its labels and three frames need about ninety
+    // columns as cards. The pane it landed in had roughly fifty.
+    const chart = (try rendered(
+        \\flowchart TD
+        \\  S[model script: m.browser click 'Sign in'] →|argv| C[mcode CLI: browser.zig]
+        \\  C →|Unix socket: args array| H[mcode host: browser.zig]
+        \\  H →|native messaging: id + args| B[extension: background.js + tree.js]
+        \\  B →|CDP via chrome.debugger| T[tab]
+        \\  T →|evaluate page.js| M[main frame: page.js]
+        \\  T →|evaluate page.js| F[same-process iframe: page.js]
+        \\  T →|child session, evaluate page.js| X[cross-site iframe: page.js]
+    , 50)).?;
+    defer std.testing.allocator.free(chart);
+    try std.testing.expect(std.mem.find(u8, chart, "flowchart") == null);
+    try std.testing.expect(std.mem.find(u8, chart, "● tab") != null);
+    try std.testing.expect(std.mem.find(u8, chart, "├─ evaluate page.js") != null);
+    try std.testing.expect(std.mem.find(u8, chart, "╰─ child session, evaluate page.js") != null);
+    try std.testing.expect(std.mem.find(u8, chart, "cross-site iframe: page.js") != null);
+    var lines = std.mem.splitScalar(u8, chart, '\n');
+    while (lines.next()) |line| try std.testing.expect(terminal.textWidth(line) <= 50);
+
+    // The other arrow spellings a model reaches for, and a join, which a
+    // stack must not present as two different nodes.
+    const joined = (try rendered("flowchart TD\n A ->|input| B[the oracle, running the real thing]\n A =>|input| C[the subject, which is our port]\n B ⟶|answer| D[compare]\n C →|answer| D", 40)).?;
+    defer std.testing.allocator.free(joined);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, joined, "● compare"));
+    try std.testing.expect(std.mem.find(u8, joined, "compare ↑") != null);
 }

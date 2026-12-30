@@ -147,8 +147,8 @@ pub const Markdown = struct {
                 return .{ .x = 0, .rows = rows, .chart = &o.chart };
             }
         }
-        // Unsupported, cyclic, oversized or simply too wide: the source is
-        // still more useful than a clipped drawing.
+        // Unsupported, cyclic or oversized: the source is still more
+        // useful than a drawing that means something different.
         try o.addSpan("mmd\n", dim_style);
         try o.addSpan(source[0..@min(source.len, mermaid.max_bytes)], .{});
         if (source.len > mermaid.max_bytes) try o.addSpan("\n…", dim_style);
@@ -1151,6 +1151,13 @@ test "Mermaid fences draw when they close and bad charts stay readable" {
     try std.testing.expect(std.mem.find(u8, result.bytes, "compare") != null);
     try std.testing.expect(std.mem.find(u8, result.bytes, "after") != null);
     try std.testing.expect(std.mem.find(u8, result.bytes, "flowchart") == null);
+
+    // The short name draws the same chart, rather than leaving the source
+    // in a code fence for an agent that picked it.
+    const short = try renderedMarkdown(allocator, 80, 12, "```mmd\nflowchart LR\n driver -->|input| oracle -->|answer| compare\n```");
+    defer allocator.free(short.bytes);
+    try std.testing.expect(std.mem.find(u8, short.bytes, "driver") != null);
+    try std.testing.expect(std.mem.find(u8, short.bytes, "flowchart") == null);
 
     const bad = try renderedMarkdown(allocator, 40, 12, "```mmd\nflowchart LR\n A --> B\n B --> A\n```");
     defer allocator.free(bad.bytes);

@@ -204,7 +204,11 @@ pub fn driversPrompt(arena: Allocator, has_term: bool, has_browser: bool, has_de
 /// rarely has a reason to search.
 const intro = "\nWork through execute; call search only when unsure what a script can do. execute is one fail-fast Bash script, with pipefail, containing:\n";
 const failures = " m.edit takes literal Bash strings: \\n inside single quotes is two characters, not a newline, so a multiline anchor needs a real multiline quoted string or heredoc variables. Discovery probes can legitimately miss: put || true on grep, git log, ls and other optional checks, so useful parallel output isn't reported as a failed script. Don't mask edits or tests.";
-const diagrams = "\nDiagrams draw as terminal characters. Put a ```mermaid fence in a reply, or the same source in execute's optional mmd detail when it belongs with that call. Use flowchart LR or TD, A[label], A{choice}, and A -->|label| B chains; keep labels short and graphs acyclic, because subgraphs, cycles and styling stay as source. A diagram has to earn its place over prose.\nWhen the user asks for metric results, or you compare measurements from tests, benchmarks or experiments, draw them with a ```chart fence in the reply: optional title:, unit: and better: lower|higher lines, then one `label: value` line per bar, up to 40, as in `simd scan: 98.2 ±1.5 kept`. The ±noise and short note are optional. With better: the first bar is the baseline and the rest show their change from it. Use one unit per chart and only measured numbers; a single number needs no chart.";
+/// What the transcript does with a diagram. Muse Code gets this piece
+/// on its own, since its own prompt can't know mcode draws Mermaid and
+/// tells it to draw with text characters instead.
+pub const mermaid_prompt = "\nPut diagrams in a ```mermaid fence (```mmd works too): mcode's transcript draws it as a terminal flowchart, and the user wants that drawing. Don't hand-draw architecture or data flow with box or ASCII characters in a text fence, whatever a general preference for text diagrams says — it doesn't know this transcript renders Mermaid. Use flowchart LR or TD, A[label], A{choice}, A -->|label| B chains with that ASCII arrow and labels of a few words, with the detail a label can't carry in the prose around it. Only acyclic flowcharts draw, so a feedback loop becomes a note under the chart, and subgraphs and styling flatten away. A diagram still has to earn its place over prose. Panes are often only about fifty columns wide, so a wide Markdown table below one wraps into noise; use a short list unless every cell is brief.";
+const diagrams = mermaid_prompt ++ " When one belongs with a call, the same source can go in execute's optional mmd detail instead.\nWhen the user asks for metric results, or you compare measurements from tests, benchmarks or experiments, draw them with a ```chart fence in the reply: optional title:, unit: and better: lower|higher lines, then one `label: value` line per bar, up to 40, as in `simd scan: 98.2 ±1.5 kept`. The ±noise and short note are optional. With better: the first bar is the baseline and the rest show their change from it. Use one unit per chart and only measured numbers; a single number needs no chart.";
 pub const prompt = blk: {
     var text: []const u8 = intro;
     for (catalog) |entry| text = text ++ "  " ++ entry.usage ++ "\n";
@@ -1490,7 +1494,13 @@ test "the model sees execute and search, in every protocol's shape" {
     }
     try testing.expect(std.mem.find(u8, decision_prompt, "next decision") != null);
     try testing.expect(std.mem.find(u8, prompt, "next decision") == null);
+    // Muse Code gets this piece alone, so it can't lean on tools it
+    // doesn't have, and it has to win against a preference for text.
+    try testing.expect(std.mem.find(u8, mermaid_prompt, "```mmd works too") != null);
+    try testing.expect(std.mem.find(u8, mermaid_prompt, "Don't hand-draw") != null);
+    try testing.expect(std.mem.find(u8, mermaid_prompt, "execute") == null);
     for ([_][]const u8{ prompt, decision_prompt }) |text| {
+        try testing.expect(std.mem.find(u8, text, mermaid_prompt) != null);
         try testing.expect(std.mem.find(u8, text, "execute's optional mmd") != null);
         try testing.expect(std.mem.find(u8, text, "Discovery probes can legitimately miss") != null);
     }

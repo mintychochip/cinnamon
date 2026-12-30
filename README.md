@@ -34,7 +34,8 @@ in a gutter at a readable measure, wrapped by words as they stream, while
 reasoning appears only as `thinking…` in the composer footer. A `mermaid` or
 `mmd` fence becomes a terminal flowchart when it closes, and `execute` can
 carry the same source in its optional `mmd` detail when the branches belong
-with that call. A `chart` fence becomes a bar chart, described
+with that call. Every agent gets told, Muse included, since its
+own prompt would otherwise have it hand-draw boxes in a text fence. A `chart` fence becomes a bar chart, described
 [below](#bar-charts). An `md` or `markdown` fence renders its contents, with
 nested code fences highlighted. Code fences colour keywords, types, strings
 and comments for the common languages, from Go, Odin, Zig, Rust and C to
@@ -764,9 +765,11 @@ status bars and checkboxes. `Markdown` handles complete documents and
 streamed lines, with headings, lists, quotes, tables, links, emphasis,
 and literal code; a fenced SVG diagram becomes half-block cells when it
 closes, while an acyclic Mermaid flowchart gets node cards joined by
-rounded connectors, and a `chart` fence becomes bars. Narrow terminals drop the flowchart cards first, then turn the
-chart before giving up on it. Bad,
-cyclic, or otherwise unsupported source stays readable as code. `Svg` is
+rounded connectors, and a `chart` fence becomes bars. A narrow pane drops
+the cards, turns the chart, and finally stacks it downwards with wrapped
+labels, so width alone never leaves the source behind. Subgraphs, classes and styling flatten away rather
+than costing the drawing, while bad, cyclic, or otherwise unsupported
+source stays readable as code. `Svg` is
 also usable directly for static diagrams with paths, shapes, transforms,
 strokes, transparency, and labels, though it doesn't fetch images or
 apply style sheets, gradients, clips, masks, or animation. `Editor` is the

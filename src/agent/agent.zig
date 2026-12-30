@@ -240,7 +240,9 @@ pub const Agent = struct {
                 .a, .explore, .cache, .compact => system_prompt,
             };
             // Muse Code has its own prompt and tools, so mcode's would only
-            // describe things it can't call.
+            // describe things it can't call. The transcript is still
+            // mcode's, though, and nothing in Muse's prompt knows it draws
+            // Mermaid; left alone, it hand-draws the diagram in text.
             const own = !a.usesMuse();
             break :sys try std.mem.concat(arena, u8, &.{
                 if (own) selected else "",
@@ -248,6 +250,7 @@ pub const Agent = struct {
                 if (own and a.depth < script.max_depth) a.roles else "",
                 if (own) a.drivers else "",
                 if (!own and a.inbox != null) inbox_mod.shell_prompt else "",
+                if (!own) "\n" ++ script.mermaid_prompt else "",
                 if (own) try a.plugins.prompt(arena) else "",
                 role,
                 if (a.role.prompt.len > 0) "\n\nInstructions the user wrote for your role, " else "",
@@ -1250,4 +1253,33 @@ test "muse only gets pasted images that can be read" {
     for (images) |given| try testing.expectEqualStrings(path, given);
     try testing.expect(std.mem.find(u8, written.written(), "image 0123456789abcdef.png not sent (FileNotFound)") != null);
     try testing.expect(std.mem.find(u8, written.written(), "image " ++ corrupt ++ " not sent (not a supported image)") != null);
+}
+
+test "a muse agent learns the transcript draws mermaid" {
+    const testing = std.testing;
+    var sink_buf: [64]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
+    var dummy_provider: Provider = undefined;
+    // Muse Code skips mcode's prompt, and its own tells it to draw with
+    // text characters. Without this piece it hand-draws the architecture
+    // in a text fence, which is exactly what the user kept seeing.
+    var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
+        .id = muse.id,
+        .model = "mock",
+        .endpoint = "",
+        .models_url = "",
+        .base_url = "",
+        .protocol = .chat,
+        .oauth = false,
+        .headers = &.{},
+        .user_agent = "test",
+    }, 0, .{});
+    defer a.deinit();
+    const system = a.body.writer.buffered();
+    try testing.expect(std.mem.find(u8, system, "```mmd works too") != null);
+    try testing.expect(std.mem.find(u8, system, "Don't hand-draw") != null);
+    // Not the rest of mcode's prompt: those tools aren't Muse's to call.
+    try testing.expect(std.mem.find(u8, system, "execute's optional mmd") == null);
+    try testing.expect(std.mem.find(u8, system, "m.parallel") == null);
 }

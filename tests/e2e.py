@@ -2951,9 +2951,10 @@ if "hang" in prompt.split():
 say("task.lifecycle.proposed", event={"task_id": "t", "task_kind": "tool.bash"})
 say("task.lifecycle.started", event={"task_id": "t", "background_target": {"tool_call_id": "c"}})
 say("tool.result", call_id="c", text=json.dumps({"command": "cat data.txt", "exit_code": 0, "output": "41"}), correlation_facts={"tool_name": "bash", "outcome": "success"})
-say("run.output.delta", text="Muse answer.")
+answer = "```mmd\\nflowchart LR\\n script -->|nodes| tree[tree.js]\\n```" if "draw-the-architecture" in prompt else "Muse answer."
+say("run.output.delta", text=answer)
 say("run.usage", models=[{"model": o["--model"], "input_tokens": 9, "output_tokens": 2}])
-say("run.terminal.completed", text="Muse answer.")
+say("run.terminal.completed", text=answer)
 """)
 (muse_bin / "muse").chmod(0o755)
 muse_log = tmp / "muse.log"
@@ -2976,6 +2977,11 @@ check("a muse-code turn shows its tools and answer",
 check("muse gets the prompt without the billed key",
       len(muse_calls()) == 1 and muse_calls()[0][1] == "muse-spark-1.3"
       and muse_calls()[0][2].endswith("read it") and not muse_calls()[0][3], muse_calls())
+# Muse's own prompt tells it to draw with text characters, since it can't
+# know this transcript renders Mermaid. Without this it hand-draws boxes.
+check("muse knows the transcript draws mermaid, without mcode's tools",
+      "```mmd works too" in muse_calls()[0][2] and "Don't hand-draw" in muse_calls()[0][2]
+      and "execute's optional mmd" not in muse_calls()[0][2], muse_calls()[0][2])
 # A marker is plain text, so a pasted transcript can quote mcode's own
 # example and name a file that never existed here. The readable picture
 # still goes, the missing and corrupt ones just warn, and the turn runs
@@ -3038,6 +3044,12 @@ deadline = time.time() + 8
 while len(muse_calls()) < 4 and time.time() < deadline:
     pump(settle=.1)
 check("/new starts another muse session", len(muse_calls()) == 4 and muse_calls()[3][0] != calls[0][0], muse_calls())
+pump(settle=.5)
+send("draw-the-architecture\r")
+lines = pump("tree.js")
+check("a muse mmd fence draws in the TUI instead of staying source",
+      any("tree.js" in x for x in screen.scrollback + lines)
+      and not any("flowchart" in x for x in screen.scrollback + lines), lines)
 pump(settle=.5)
 send("/exit\r")
 check("the muse-code session exits cleanly", proc.wait(timeout=5) == 0)
