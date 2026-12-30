@@ -1,0 +1,691 @@
+# How it works
+
+[← Back to the README](../README.md)
+
+## Two tools, and where the turns go
+
+The model sees `execute` and `search`. `execute` runs one Bash script with
+the native file tools inlined as `m.read`, `m.write` and `m.edit`, beside
+ordinary commands, so a batch of work doesn't cost a round trip per call.
+The prompt carries their signatures and nothing heavier, which is usually
+enough to write the script straight away. When it isn't, `search` ranks the
+same catalog by name and by meaning — "fix a typo" finds `edit` — and
+returns the usage, an example and the argument schema that the prompt left
+out. At four native tools that isn't a smaller prompt yet. It's a prompt
+that grows by a signature instead of a schema when a capability arrives,
+and a history that holds the output the script chose to print rather than
+every intermediate result.
+
+For line-based changes, run `m.read --hash PATH [OFFSET [LIMIT]]` and copy
+its `LINE#hhhh` anchors into `m.patch`. For example, using illustrative hashes:
+
+```bash
+m.read --hash src/config.zig 42 2
+m.patch src/config.zig <<'PATCH'
+@ 42#a3f1,43#0e2b
+const timeout = 60;
+PATCH
+```
+
+A bare anchor replaces one line; list consecutive anchors separated by
+commas to replace a block. Prefix with `-` to delete (`@ -42#a3f1`), or
+use `@ +42#a3f1` to insert after a line (`@ +0` prepends). Copy every
+changed line's anchor. The patch validates all hunks before writing;
+stale anchors fail with fresh context. These short fingerprints are an
+optimistic check, not a lock. Plain `m.read` and exact-text `m.edit` still work.
+
+Familiar commands don't get new names. `execute` loads only the fast paths
+mentioned by the script. Simple navigation like `cd src && ls` and literal
+pipelines like `grep -n needle data | head -1` skip parsing the agent and
+scheduling helpers. Bash still performs `cd` and `pwd` in process so
+`CDPATH`, symlinks and `cd -` work normally.
+
+For literal file inspections, one supervised Zig child can run up to eight
+newline-separated pipelines of up to four commands each. Stages exchange
+bytes in memory. In `grep -n needle file | head -20`, a simple literal scan
+stops after twenty matching lines. A miss still sets the pipeline status,
+even when a subsequent `wc -l` prints zero. The parent keeps its normal
+output limit, cancellation and timeout handling.
+
+The child checks the environment and command resolution. If a stage
+declines or the 128 KiB staging limit is exceeded, it discards the pending
+output and replaces itself with the original Bash invocation. Expansions,
+redirections and stateful commands stay with Bash from the start.
+
+- `basename` and `dirname` handle common single paths without a subprocess.
+- `ls` handles one directory with `-1`, `-a` or `-A` and bytewise sorting
+  (C, POSIX or C.UTF-8). Long listings and other locales use system `ls`.
+- Zig workers handle literal `grep`, `cat`, `head`, `tail`, `wc`, numeric
+  `sed -n` print ranges, bytewise `sort`, `uniq` and single-field `cut` on
+  small regular files (128 KiB total). `grep` lives in `src/tools/fast/grep`.
+- For larger files, `head`, `tail` and finite numeric `sed -n` ranges read
+  just the requested edge. Line reads start at 4 KiB and grow up to 128 KiB.
+  If the window cannot prove the answer, the original command takes over.
+- `wc -l file`, `cat file | wc -l` and `tail -n +N file | wc -l` count
+  newlines in 32 KiB chunks for regular files up to 64 MiB. These pipelines
+  never need to store the entire intermediate stream.
+
+Unsupported forms, including streams and complex regexes, go to the system
+command. Workers can request fallback only before writing output. Existing
+functions and custom executables on `PATH` take precedence. Use `command ls`
+for an individual bypass or start noah with `NOAH_FAST_SHELL=0` to disable
+command wrappers. Other commands still run normally in Bash.
+
+To check parity and rerun the local A/B experiment without a model:
+
+```sh
+zig build -Doptimize=ReleaseFast
+python3 bench/fast_shell.py --check
+python3 bench/fast_shell.py --repeat 1 --rounds 31
+python3 bench/fast_shell.py
+python3 bench/native_pipeline.py --rounds 21
+python3 bench/native_pipeline.py --compare-shells --rounds 39 --csv /tmp/shells.csv
+```
+
+The pipeline benchmark rotates three implementations: stock commands,
+the previous Bash wrappers and the single native child. It checks complete
+script output and exit status, including a mixed six-pipeline workload.
+It times process startup and command execution, not a whole model turn.
+For optional alternative shells, see [the comparison protocol](../bench/README.md#shell-comparison).
+
+The fast_shell benchmark compares the full helper setup with stock Bash/GNU commands
+against the optimized setup in C.UTF-8. It checks stdout, stderr and status
+before alternating timed batches. Pass `--baseline /path/to/previous/noah`
+to compare two builds that support `shell-prelude`; both must still match
+stock commands. Use one call per shell for startup costs
+and the default batch for repeated commands. Times include Bash startup,
+not model calls or prelude generation. Check both before widening a fast path.
+
+Scheduling sits in the script, because only the model knows which work is
+really independent. Jobs in an `m.parallel` block start together and their
+output comes back in the order written, however they finish. Statements
+fail fast, with pipefail, and a failed job ends the script after the block
+joins, so dependent work can't run on half a result. `head` closing a pipe
+isn't a failure, though: it asked for a prefix and got one. When
+a command's output has to decide what happens next, `m.guide` stops there
+and hands that evidence back for a turn:
+
+    m.parallel <<'JOBS'
+    m.edit src/a.zig 'old a' 'new a'
+    ---
+    m.edit src/b.zig 'old b' 'new b'
+    JOBS
+    out=$(zig build test 2>&1) || m.guide 'tests failed' <<<"$out"
+
+`m.agent` is the same idea taken one level up: it runs this binary again on
+a complete task, rather than maintaining a second agent loop in-process.
+The child uses the same provider and model, or those of a
+[role](settings.md#model-roles), and resolves its own credential,
+so the script never carries a key. It starts with the system prompt and
+`AGENTS.md` instead of the parent's conversation, can use every script
+function itself, and returns its final answer plus any retained workspace path. Several children in an
+`m.parallel` block work at the same time, while simple reads and commands
+stay in the parent script. Delegation stops two levels deep, and a child
+shares the script's timeout and process group, so cancelling the parent
+doesn't leave its work running.
+
+Choose **Isolation** in `/settings` (or open `/settings isolation`) to set the
+workspace for new subagents, including async jobs. This does not move the
+main session. From the terminal, use `noah settings set isolation worktree`.
+The choices are `auto` (default), `worktree`, `vfs`, `snapshot`, and `shared`.
+An explicit `m.agent` workspace flag overrides this choice for one launch.
+`shared` writes directly into your files. In `auto`, non-Git directories are
+shared; Git projects fall back to a detached worktree when overlay support
+is not advertised.
+
+In Git, `auto` prefers a **live copy-on-write workspace** when Bubblewrap
+advertises `--overlay`. Each child sees the same absolute project path,
+current directory, local edits, untracked files and ignored dependencies.
+Linux OverlayFS redirects writes and deletions into a private layer without
+copying the checkout. Parallel agents get independent layers. A nested agent
+starts from its parent's view. Unchanged files still reflect live parent
+edits; this default mode is not a frozen snapshot.
+
+- `m.agent --vfs 'test local edits'` requires this mode. Outside Git it
+  overlays the current directory. Requires Bubblewrap with `--overlay`,
+  user namespaces and kernel OverlayFS support. A failed mount stops the
+  launch; it never retries the task in a shared directory.
+- `m.agent --source 'review local edits'` or `m.vfs create --source` takes
+  a **Git source snapshot**. It copies tracked working files (including
+  dirty versions) and nonignored untracked files. Git metadata, nested
+  repositories and common untracked build/cache trees are omitted. Requires
+  Git and Python 3.8+. The copy budget is 512 MiB with at least 4 KiB charged
+  per entry. Pause concurrent writers; capture is not atomic. This is a
+  per-launch flag, not a change to the isolation setting.
+- `m.agent --snapshot 'review local edits'` captures a private starting tree
+  before launching the agent. `m.vfs create --snapshot` does the same for a
+  reusable workspace. This copies **everything**, including ignored files,
+  caches and `.git`, with GNU `cp -a --reflink=auto`. A preflight check rejects
+  trees over 512 MiB apparent size rather than silently switching to live mode.
+  Pause other writers during capture: copying is not atomic. After capture,
+  edits in the original tree no longer change the workspace. External symlink
+  targets and linked-worktree Git metadata are still outside the copy.
+- `m.agent --worktree 'review HEAD'` uses a detached Git worktree without
+  local edits. This is the Git default without Bubblewrap overlay support.
+  Changed worktrees are retained; review with `git -C PATH status` and
+  `git -C PATH diff BASE`, then `git worktree remove PATH` after saving work.
+  Started in a subfolder, its `AGENTS.md` files further up are left out, because
+  the copy's folders aren't ones you've trusted.
+- `m.agent --shared 'edit directly'` writes to the caller's files. This
+  remains the default outside Git.
+
+Empty agent layers are removed. After writes, even on failure, the result
+includes a workspace ID and its `/tmp/noah-vfs.*` path. The registry reads
+metadata from each layer, so IDs survive session restarts, not `/tmp` cleanup.
+
+    m.vfs list                 # this OS user’s layers across projects
+    m.vfs inspect ID           # root, creator agent, parent ID, creation time
+    m.vfs diff ID              # added, deleted and modified files
+    m.vfs diff ID -p           # patch for review, including ignored files
+    m.vfs merge ID src/main.zig          # preview a snapshot merge
+    m.vfs merge ID --apply src/main.zig  # explicitly update the parent
+    m.vfs run ID git status    # run at the original project root
+    m.vfs ID cat src/main.zig  # shorthand for run; full layer paths also work
+    m.vfs destroy ID           # permanently discard all private changes
+
+The separate `noah-vfs` binary installed by `zig build` manages these same
+layers from a terminal. Replace `m.vfs` with `noah-vfs` in the commands above;
+for example, `noah-vfs diff ID` works without starting a chat.
+
+`merge` uses Python 3 and Git for a three-way merge from a snapshot into
+its original parent. Review `diff` first. Select exact root-relative paths
+of regular text files. Additions and deletions require the directory to
+exist in all three views. Divergent add/add and edit/delete pairs conflict.
+Child mode changes, symlinks and `.git` paths are rejected. Without `--apply` it only reports what
+would merge. Conflicts during preflight leave the selection untouched.
+Replacement is atomic per file, not a transaction: avoid concurrent writers.
+Parent permission bits are preserved; ownership and extended metadata are
+not copied. The Git index and the snapshot stay unchanged.
+
+Check the mode with `m.vfs list`. `diff` compares the merged tree to the
+captured copy in snapshot mode, or to the **current** parent in live mode.
+It uses `git diff --no-index` with pathspec support (tested on Git 2.53),
+even outside repositories. It scans the tree, including ignored files but
+excluding `.git`. Check names before requesting patches: ignored files may
+contain secrets. Git does not report empty directories or all file metadata.
+
+To create a reusable layer without launching an agent, run `id=$(m.vfs create)`
+from the project. It uses the Git root or, outside Git, the current directory.
+`m.vfs run "$id" COMMAND` opens the layer for writing. `flock` prevents a
+second run or destruction while busy. Reopen nested layers from their parent
+view: the parent ID records provenance, not a saved copy of the lower files.
+Save wanted changes explicitly before destruction. Nothing merges automatically;
+never copy `upper/` wholesale because it contains OverlayFS deletion markers.
+
+This is project isolation, not a security sandbox. Paths outside the project
+(including symlink targets, external Git metadata and caches), host services
+and credentials remain shared. Interrupted runs can leave temporary layers.
+
+`m.todo` updates a read-only task panel shown between live tool rows and the
+composer during multi-step work (up to 12 short items). Pass one task per
+line on stdin to set or replace the list, a 1-based number to mark earlier
+items done and make that item current, or `done` when finished. Completed
+lists settle to a single summary line at turn end; unfinished lists print in
+full and persist until finished or cleared with `/new`. The composer's
+bottom edge doubles as the progress line, filling in heavy dashes from
+`0/3 · 0%` to a green `3/3 · 100%`, so it costs no row and stays put when
+`/todo` hides the panel or an unfinished list outlives its turn. A request
+with no list gets no line, because its percentage would be invented. If the
+list sits still for two rounds of tool calls, the model gets a one-line
+reminder with its next result, and again less often after that. When a
+`/goal` finishes, whatever is still open is ticked off. Subagents' `m.todo`
+calls are ignored so they cannot overwrite the parent list.
+
+    m.todo <<'LIST'
+    Read the auth code
+    Add token refresh
+    Run the tests
+    LIST
+    m.todo 2
+    zig build test
+    m.todo done
+
+Planning isn't a mode you enter, so there's no `/plan`. The model puts
+`m.plan` at the top of a script when it judges the work complex, risky or
+ambiguous enough to need an approach first, and noah suggests one in the
+cases it can see locally: a prompt that looks multi-part or risky, or says
+outright that you want a plan before execution, plus two failing scripts in
+a turn that had no plan. The suggestion rides the prompt or a tool result
+the model already has to read, and the call stays the model's, since a word
+list can't know the change is really one file. Questions, reviews, routine
+fixes and asking for a plan alone don't get one.
+
+If the model needs facts, its first script is read-only exploration. The
+plan then tops the first script that changes anything, and noah reads it
+out of that script before the script runs: a sound plan appears in the
+transcript and its steps become the task list, while one missing an
+approach, real steps or a way to check the result runs nothing that
+followed it. The work itself carries on in that same script, tracked with
+`m.todo N` against the plan's steps. A separate planning turn would add a
+round trip without adding any evidence for the model to choose from, since
+exploration already happened; the trade is that you don't get an approval
+stop, so a plan that turns up a choice only you can make uses `m.ask` after
+it instead. When evidence changes the approach, a revised `m.plan` tops a
+later script rather than the work drifting away from the old one, and two
+failures since the plan earn a reminder to do exactly that.
+
+    m.plan <<'PLAN'
+    goal: refresh tokens without logging anyone out
+    approach: rotate on the provider path that owns credentials
+    1. Rotate in the provider — src/provider/auth.zig checks expiry
+    2. Keep old sessions working — read the previous shape
+    verify: zig build test and the e2e refresh case
+    risks: a racing refresh could spend the token twice
+    PLAN
+    m.edit src/provider/auth.zig 'old' 'new'
+    m.todo 2
+
+A plan holds a goal, an approach, two to twelve steps as a short title and
+what changes where, how the result gets checked, and risks when something
+could go wrong. The plan outlives its turn, so a goal's next turn or your
+"keep going" continues it, and `/new` drops it with the conversation.
+Subagents can plan their own task without showing it to you or touching
+your task list, headless runs print the plan on stderr so stdout stays the
+answer, and `--json` carries a structured `plan` event before the tool call
+it gates. None of this is a sandbox: nothing forces the model to plan, and
+the gate covers the plan it's offered rather than what Bash can do.
+
+`m.ask` pauses an interactive script for one decision only you can make, and
+the same script carries on with your answer, so a question doesn't cost a
+model turn. Give it a question and up to six short choices, or no choices for
+a typed answer. Arrows or digits pick a choice, typing writes another answer
+instead, and Esc fails the command rather than answering it emptily. Time
+spent answering doesn't count against the script's timeout, and any chat
+draft or queued guidance waits untouched underneath. Headless runs and
+subagents have no user, so they don't see `m.ask` and can't call it; it also
+stays outside `m.parallel`, where several questions would fight for the
+keyboard.
+
+    target=$(m.ask 'Which release should I prepare?' stable preview)
+    printf 'Selected: %s\n' "$target"
+
+For a questionnaire, use one call with `--` between questions:
+
+    m.ask --batch "Which release?" stable preview -- "Branch name?" -- "Deploy?" yes no
+
+The composer numbers up to 16 questions and shows one at a time. Esc skips
+just that question. After the last prompt the script receives one ordered
+JSON array of `{question, answer}` objects, with `null` for skipped answers.
+
+`m.inbox` lets the noah agents you're running, in any directory, leave each
+other messages. An agent is named after its first prompt, such as
+`fix-auth-refresh`, and the model can pick a better name of two or three words
+and a line about what it's doing. You can use it from a shell too:
+
+    noah inbox                                  # who's running, and on what
+    noah inbox send fix-auth-refresh "rebase before you build"
+
+A busy agent reads its messages with its next request after a tool call, so
+they cost no extra turn. An idle session starts a turn for them and keeps your
+draft. After 10 such turns in a row, new messages wait, and then they ride
+your next prompt's first request rather than starting a turn of their own, so
+two agents can't keep each other going. The model is told that a message
+isn't from you and can't approve anything, but nothing enforces that. The
+transcript shows one row a message, `[mailbox] LEXER_SPLIT > Token.kind is
+now Token.tag …`, so agents are asked to lead with the point; the model
+still gets the whole text.
+
+Each agent listens on a private Unix socket in `$XDG_RUNTIME_DIR/noah/agents`,
+or in noah's state directory without one; there's no background service. Unread messages are
+lost when an agent exits or reloads. Muse Code runs its own tools, so its
+agents get the same inbox as a shell command, `"$NOAH_EXE" inbox …`, with
+their identity in the environment. They can't be handed anything mid-turn,
+which means their mail arrives once the turn ends, in a session or headless.
+Agents using `--no-tools`, `--serve` or `--system-file` don't have an inbox.
+
+`m.web_search` searches the web using the first available configured
+provider (`PERPLEXITY_API_KEY`, `ANTHROPIC_SEARCH_API_KEY` or stored
+`claude`/`anthropic`, stored `chatgpt` Codex, stored `xai` or `XAI_API_KEY`,
+`EXA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`, `SEARXNG_ENDPOINT`, or a
+credential-free DuckDuckGo HTML fallback). Pass `--provider P` (including
+keyless `exa` MCP when explicitly requested), `--limit N` (1–20), and
+`--recency day|week|month|year` before the query; `NOAH_WEB_SEARCH_PROVIDER`
+sets a default provider. Google-style directives (`site:`, `-site:`, `inurl:`,
+`intitle:`, `filetype:`, `after:`, `before:`) are mapped natively where
+supported and leniently post-filtered otherwise, relaxing any constraint that
+would empty the results.
+
+Every `AGENTS.md` from the repository root down to the working directory is
+read at startup, if its folder is [trusted](settings.md#folder-trust) or is the working
+directory, and placed in the same system context as noah's own prompt,
+in every protocol. Several are labelled with their paths, outermost first,
+and the model is told that the deeper file wins where they conflict. Outside
+a repository only the working directory counts. noah doesn't look in
+subfolders. Each file must be under 256 KB, and together they share 256 KB: the
+nearest files go first, and noah names any it left out when it starts. One
+it can't read is an error in the working directory and is left out and named
+further up. Switching models, signing in and `/resume` read them again; if
+the working directory's can't be read then, the session keeps the version it
+had and says so. This repo's copy states the principle the tools are built
+around: a model turn is the expensive unit, so independent work batches,
+dependent work waits for its join, and the next turn is saved for evidence
+that changes a decision.
+
+Commands run with your full permissions, without confirmation and without
+a sandbox.
+
+## Usage
+
+    /usage                 # inside noah
+    noah usage            # in the shell
+    noah usage --json
+
+noah records the token counts a provider reports for each completed model
+response, including plain answers, tool turns and subagents. The report
+groups the last 24 hours, the last seven days and all recorded history, then
+breaks all of it down by provider, model and inference mode, with a separate
+row when the provider reported serving a different tier. Cache reads and writes sit inside
+input, and reasoning sits inside output, so those subsets aren't counted
+twice. When a response doesn't report a count, the report marks the affected
+figure with `+` instead of treating the request as free; `--json` also gives
+the number of requests behind every figure.
+
+This is local history, not a provider's remaining quota or bill. It can't
+backfill work from before recording existed, failed or interrupted responses
+don't get invented counts, and a provider that reports nothing still shows
+up as an unreported request. Records live in private JSONL files under the
+state directory described below, in `noah/usage/` rather than with tool
+traces, and carry only the time, provider, model, mode, any different tier served,
+and token counts.
+Inside a session, `/usage` starts with the context window as one block of
+equal squares, coloured by the system prompt, `AGENTS.md`, tool definitions,
+user messages, replies, tool calls and tool results, with free space grey
+and a legend alongside or below. Providers count only whole requests, so the split is
+an estimate by size, scaled from the last reported input count or from four
+bytes per token before there is one. The limit comes from the provider's
+model list; if it doesn't give one, the grid shows only what's used. The
+shell form has no live conversation to show.
+
+The shell form reads no credentials and makes no network request. `/usage`
+never calls the model, but fetches that model list once for each connection,
+waiting at most 1.5 seconds. `/usage`
+graphs`/usage`
+graphs fourteen rolling 24-hour periods and scales each model against
+the largest, split into uncached input, cache reads and output; the shell form keeps the wider table.
+`NOAH_TRACE=0`, or `trace` set to `off` in settings, turns usage
+recording off along with tool traces, and headless chat requests then
+don't ask the provider to include usage either. An interactive session
+still asks while token stats are on. Some strict chat endpoints reject
+that optional request field; when one returns 400 or 422, noah retries
+the request once without it and remembers the rejection for that process
+and its subagents if the retry works.
+
+## Task runtime
+
+For independent edits with disjoint file sets, run one scheduler call inside
+`execute` at the Git root. Each line is data, not shell syntax:
+
+```bash
+m.batch --jobs 2 <<'TASKS'
+src/lexer.zig,tests/lexer.zig | Add support for escaped quotes with tests
+README.md | Document escaped quotes in lexer strings
+TASKS
+```
+
+`m.batch` runs up to four workers concurrently (default two). On Bash 5.1+
+it fills a free slot as soon as a worker finishes. Each task gets its own
+`--source` snapshot. It accepts one to eight lines, up to 64 simple exact
+paths in all (letters, digits, dots, underscores, slashes, internal `+`/`-`;
+no spaces). It needs Git, Python, and Bubblewrap overlay support, and cannot
+run inside VFS. It is not a sandbox. It checks declared paths for overlap
+before launching, requires a real patch per child and compares the resulting
+`m.vfs diff` file list with the allowed paths. Generated artifacts can fail
+this check; keep build outputs outside the source tree. Tasks must be
+independent: later workers do not see earlier patches.
+
+By default the batch previews merges and reports retained workspace IDs.
+Use `m.vfs diff ID -p` and selective `m.vfs merge ID --apply PATH...` after
+review. Alternatively, starting the batch with `--apply` preflights all
+results before applying in input order; a late write failure can leave
+earlier merges in place. Check the combined result with `m.verify` and
+remove retained layers with `m.vfs destroy ID` when no longer needed.
+
+`m.inbox owners PATH` lists other live agents with recent edits to a path.
+`m.inbox send-owner PATH TEXT` routes only to a unique matching editor, never
+to self or across working directories or VFS IDs. This is best-effort history,
+not a lock. Native edits and applied merges publish up to eight recent entries
+when tracing is enabled. Both commands also work as `noah inbox ...`.
+
+### Prompt cache routing
+
+    NOAH_PROMPT_CACHE_KEY=1 noah --provider chatgpt
+    noah trace analyze --last 5
+
+Off by default. When enabled, noah adds a random `prompt_cache_key` to
+requests to the official ChatGPT Codex OAuth endpoint and the official OpenAI
+Chat Completions and Responses API endpoints only. Custom endpoints do not
+receive it. It stays stable across turns and compatible model switches at the
+same endpoint. New conversations, provider changes and restored sessions
+get fresh keys. The key is not saved in conversation history or request logs.
+
+If HTTP 400 or 422 names the field, noah retries without it. After a
+successful fallback, it warns once and omits the key for that connection
+configuration. This can cost one extra HTTP attempt on an unsupported endpoint.
+Routing does not guarantee cache hits or change provider retention settings.
+
+With tracing enabled, `prompt_cache_routed` records only whether the attempt
+included the key. The analyzer separates routed and unrouted attempts for the
+parent and its children. Route-level cache ratios and first-content times use
+successful attempts only. Older records without the flag stay out of both
+buckets. Compare similar workloads with routing off and on; a routed attempt
+alone is not evidence that the provider served cached tokens.
+
+Inside `execute`, `m.inspect SYMBOL PATH.zig...` looks up a Zig identifier
+in explicit files using the Zig parser, without building the project:
+
+    m.inspect switchModel src/agent/agent.zig src/ui/interactive.zig
+
+It lists declarations, direct container members and candidate calls, references
+and tests. Matching uses tokens, not resolved types: unrelated symbols of the
+same name can appear. Comments and strings are not matches. Pass at most 32
+files of up to 1 MiB each. Results are capped per category. No matches, a
+parse error or a skipped file gives a nonzero exit status.
+
+    noah trace analyze --last 5
+    noah trace analyze --last 20 --json
+
+This offline report groups requests and tools by task (legacy files by run).
+It reads local history across projects, newest activity first; the default is
+20 tasks, maximum 1000. Root wall time spans the first to last root event.
+Child work is separate: do not add it to parent time. Request counts include
+retries. Cache percentages use only paired provider counts; shared prefix
+is an estimate from matching 512-byte blocks of consecutive request bodies
+(up to 1 MiB), not proof of provider caching. No body or hashes are logged.
+The report omits commands and output but may show sensitive file names.
+It separates root and delegated edit paths, and times the end of the first
+root script reporting a native write, not the precise instant of the edit.
+The shared-prefix counter counts zero cache reads among requests reporting
+both token counts and at least 8 KiB of identical serialized prefix. This is
+a diagnostic threshold, not a provider caching rule.
+
+A new user or idle inbox turn gets its own task ID. Goal continuations in
+one process reuse the goal ID. Synchronous and background children inherit
+`NOAH_TASK_ID` and keep their own span IDs. Task identity is trace-backed;
+turn numbers are process-local. `NOAH_TRACE=0` disables this recording.
+For tool-enabled noah prompts the startup hints include PATH availability
+of git/rg and selected project names, not a recursive index or file bodies.
+
+Inside execute, `m.verify unit zig build test` runs the given command and
+returns its status. Use a short non-sensitive label. Reports show observed
+exit codes, `m.write`/`m.edit` paths and `m.todo done` where available.
+These are best-effort shell reports, not an audit log: arbitrary shell writes
+are not tracked, child paths can be isolated, and a completed checklist does
+not certify that every requirement was met. Closing a checklist in the same
+turn as a plan echoes its short verification target to the model. With tracing
+on, incoming mail also carries up to eight recent native edit paths from
+this conversation, so a task switch need not erase attribution. This reminder follows the saved conversation on resume, reload and compatible
+model switches, and resets for a new conversation.
+
+`m.agent --async NAME --deliverable patch` launches a tmux job and reports
+completion and the output tail via inbox. Wait before ending a one-shot run.
+Async launch from inside VFS is unsupported. The default deliverable is
+`answer`; `patch` requires an isolated workspace and fails on no changes.
+Review retained files: a changed file is not evidence of correctness, and
+nothing merges automatically.
+
+## Tool traces
+
+In v1, tool tracing is on by default while the format settles. That matters:
+scripts and their output can contain secrets, and noah keeps them in a local
+record for later inspection or export. Set `NOAH_TRACE=0` for one run,
+or run `noah settings set trace off` for every run, to turn traces and
+usage recording off:
+
+    NOAH_TRACE=0 noah -p "fix the failing test"
+
+Each agent process that completes a tool call gets its own private
+(`0600`) JSONL file under `$XDG_STATE_HOME/noah/traces/`, or under
+`~/.local/state/noah/traces/` when `XDG_STATE_HOME` isn't an absolute
+path. One versioned object covers each model-visible `execute` or `search`
+call, including failed, malformed and interrupted calls. It carries the
+call's ID, run and parent IDs, depth, provider and model, start time and
+elapsed milliseconds, tool name, arguments, `ok`, and the output returned
+to the model — including the existing 50KB output bound and replacement of
+invalid UTF-8. The native functions inside a script don't get separate
+records; the script and what it returned are the record. noah doesn't add
+prompts, reasoning or credentials, although a script or its output may
+contain sensitive text of its own — a spawning script, for instance,
+contains its subagent's task.
+
+Request timing lives beside it under `requests/`, one record per HTTP
+attempt rather than per logical model request. It records when connection
+setup began and the monotonic offsets for response head, first SSE event,
+first text, reasoning or tool content, protocol finish, and attempt end.
+Refused, interrupted and transport-failed attempts stay in the log, with
+status when one arrived, planned retry delay, connection reuse, request
+size, token counts on success, and the same depth, run and parent IDs as
+tool traces. It doesn't contain prompts, reasoning, response text or
+credentials.
+
+Subagents write separate files, so parallel work can't interleave lines.
+Their records share the root `run_id` and name the spawning call in
+`parent_id`. A future exporter can read the versioned JSONL directly;
+nothing is uploaded, and files stay until you delete them. If noah can't
+write a trace, it warns once on stderr and continues the run.
+
+    jq -s 'sort_by(.started_ms)[] | {started_ms, depth, name, ok, elapsed_ms, output}' "${XDG_STATE_HOME:-$HOME/.local/state}/noah/traces/"*.jsonl
+    rm -r "${XDG_STATE_HOME:-$HOME/.local/state}/noah/traces"
+
+## How it stays small
+
+The request body grows in a single buffer until `/new` rewinds it. The system
+prompt, tool schemas and every message are serialized into it once, and
+sending a turn appends the closing brackets and hands the buffer to the
+TLS writer — nothing is copied or re-serialized per turn, and the
+byte-stable prefix is what providers cache. noah itself stays one blocking
+thread — parallel jobs are the script's child processes — tool output
+keeps only its last 50KB however long the command
+runs, and a scratch arena holding one reply and its tool results is reset
+each round trip.
+
+`/undo` needs to know the files before and after each turn. A child of noah
+takes those snapshots with a private git index that starts as a copy of
+yours, so on 10,000 files the first takes about 65 ms and later ones 12 to
+20 ms. They run beside the prompt and the model's request. A turn's first
+tool call waits for the one before it, which has to start after the prompt,
+and a `!command` for the one after the last turn. Either waits at most 10
+seconds, and then `/undo` doesn't cover that turn. By the time a model has
+answered there's normally nothing left but a few milliseconds until the clock
+that stamps files moves on, which tells what was saved before from what the
+tool writes.
+
+Esc or Ctrl-C during a turn shuts down the live socket and kills the running
+command's process group from the signal handler, because the standard
+library retries reads that a signal interrupted. The history is then
+left in a state the next prompt can follow: partial replies are marked
+interrupted, and calls that never ran still get results. If noah itself
+crashes, it puts the terminal back before the usual panic message or core
+dump.
+
+## Measured
+
+On this machine, `--release=small`, after a live Groq turn that used a
+tool:
+
+| | noah | pi | jcode (published) |
+|:--|--:|--:|--:|
+| Binary | 4,015,392 B static | 165 MB package | — |
+| `--help` startup, median | 0.2 ms | 361 ms | — |
+| 1 session, PSS | 1.04 MiB | 113 MiB idle | 56.09 MiB |
+| Each additional session | 0.48 MiB | — | 0.67 MiB |
+
+Five concurrent noah sessions totaled 2.94 MiB PSS. The comparison isn't
+like-for-like: jcode's numbers come from its December 2026 five-turn
+scripted benchmark, and both jcode and pi do far more than noah does
+yet. noah needs no shared background server to get there, though — each
+session is an independent process, and the executable's pages are shared
+by the kernel.
+
+noah's binary size and startup were remeasured on December 30, 2026. The memory
+figures come from an earlier, smaller build.
+
+## The TUI library
+
+The terminal code is a standalone Zig library, exported as `tui` from
+`build.zig`, and noah's prompt and live output use it throughout. To use it
+from another project, add this repository as a dependency in
+`build.zig.zon`, then wire the module up in `build.zig`:
+
+```zig
+const noah = b.dependency("noah", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("tui", noah.module("tui"));
+```
+
+`Session` owns raw modes and reads keyboard, mouse, paste, focus and resize
+events; it restores the terminal on the way out, including alternate screen,
+mouse reporting and bracketed paste. `Canvas` composes clipped cells with
+styles and wide characters, and presentation resends only rows that changed.
+Inline interfaces can take clicks on finished rows too: `Editor.mouse` reports
+the pointer to the transcript's owner, and `Region.patch` and `Region.rewind`
+redraw rows that are still on screen.
+`setPalette` installs a colour scheme the canvas resolves named and indexed
+colours through at write time, so rows composed before a scheme changed come
+back in the new one; the default colour and exact RGB stay where they were.
+Layout splits fixed, percentage and flexible areas, while the widgets cover
+wrapped text, panels, scrolling lists, tables, tabs, progress, scrollbars,
+status bars and checkboxes. `TextInput` edits a single UTF-8 line, and
+`SearchPicker` filters records by label while leaving row drawing to the caller.
+`List` and `Table` both accept keyboard navigation through `handleKey`;
+custom views can use `navigate` with their own page size. `List`, `Table`
+and `Tabs` take left clicks through `handleMouse(view, mouse)`; lists and
+tables also respond to the wheel. Pass the same view used for drawing and
+canvas-relative coordinates. `mouseIn` converts these to view-local cells.
+`Toggle` and `RadioGroup` use Space or Enter to commit a choice. `Dialog.draw`
+returns the body between the heading and footer for custom content;
+`Dialog.handleKey` accepts plain Enter and cancels on Escape or Ctrl+C.
+`TreeView` takes a flat list of nodes in preorder. Right expands or enters a
+branch; Left collapses it or moves to its parent. `MultiSelect` toggles the
+current item with Space and selects or clears all with Ctrl+A. Both update
+caller-owned data and use `handleKey` and `draw`. For custom rows without a
+selection, call `Viewport.resize(total, height)` and draw `top..end()`;
+`handleKey` scrolls by row or page, or jumps to either end.
+
+`Button`, `Dropdown.init(labels)` and `ContextMenu.init(labels)` return an
+`ActionResult` from `handleKey` and `handleMouse`. Read the committed menu
+index from `selected` on `.commit`; Escape cancels a preview. `SplitPane.draw`
+returns two child views. Send it axis arrows or divider drags, including the
+release even outside its bounds. `Breadcrumbs` navigates a clipped trail;
+`Accordion` toggles caller-owned sections by keyboard or header click.
+Draw `Tooltip` and `ToastStack` last, over the content. Tooltips take local
+anchor cells. Toasts borrow their text until expiry or eviction; pass absolute
+monotonic milliseconds to `push(text, deadline)` and `draw(view, now)`.
+
+`Markdown` handles complete documents and
+streamed lines, with headings, lists, quotes, tables, links, emphasis,
+and literal code; a fenced SVG diagram becomes half-block cells when it
+closes, while an acyclic Mermaid flowchart gets node cards joined by
+rounded connectors, and a `chart` fence becomes bars. A narrow pane drops
+the cards, turns the chart, and finally stacks it downwards with wrapped
+labels, so width alone never leaves the source behind. Subgraphs, classes and styling flatten away rather
+than costing the drawing. A table lines its columns up as its rows
+stream in, wraps the widest ones, and becomes one card per row when the
+pane can't hold them side by side. Bad, cyclic, or otherwise unsupported
+source stays readable as code. `Svg` is
+also usable directly for static diagrams with paths, shapes, transforms,
+strokes, transparency, and labels, gradients, style sheets, clips, masks,
+patterns, and markers, though it doesn't draw embedded images or animation. `Editor` is the
+multiline inline prompt noah uses, with history and completion. There's a
+worked session example at the top of `src/tui.zig`.
+
+Everything runs on Linux with the Zig standard library alone: no libc, no
+threads, no allocation per frame once the largest frame has been drawn.

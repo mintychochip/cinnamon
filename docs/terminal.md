@@ -1,0 +1,436 @@
+# Using the terminal
+
+[← Back to the README](../README.md)
+
+At the interactive prompt, type `/help` to list commands. Both `/new` and
+`./new` start a fresh conversation with the same model and project
+instructions, clearing the screen and any active task list. `/todo` hides or
+shows the live task panel, even while a turn is running. Prompts are still
+available with Up, but the model no longer sees the previous turns.
+
+Christmas mode starts automatically in December. Snow falls across the welcome
+screen around a centered Noah banner. Send a prompt and the banner shrinks
+to a single greeting in the transcript. To disable Christmas mode, choose **Off**
+in `/settings christmas` or run `noah settings set christmas off`. **Auto**
+restores the December default; **On** enables it year-round. `/christmas`
+still toggles it just for the current session. When the saved setting is Auto,
+`NOAH_CHRISTMAS=1` or `0` can override the calendar for one launch.
+
+Snow piles up above the idle composer. Hover over the bank to pack nearby
+snow into a ball. Drag it along the bank to grow it, or flick it and let go
+to send it rolling. With
+`NOAH_MOUSE=0`, snow still falls but the bank is not interactive.
+
+`/pet` shows or hides a small pixel person who stands on the idle composer.
+He blinks, wanders about and waves when clicked. The choice is saved; `noah
+settings set pet on` does the same. He steps out while a turn runs, while a
+preview is pinned, and in panes too short to spare his seven rows.
+
+The transcript paints a background only behind the lines an edit or write
+adds (green) and removes (red), stronger behind the words that changed within
+a replaced line; everything else sits on your terminal's. When a narrow row
+would clip the change, both lines skip ahead to it. Your prompts keep a rail in the composer's frame colour
+down their left edge, which is what makes a turn findable once it has
+scrolled away, and everything else leans on its marker: a spinner while
+work runs, a check or a red rail when it ends, an `[mailbox]` tag for mail,
+and syntax colours in code and commands. In a tool row the verb says what
+kind of work it was: cyan looked, orange changed something, green ran it,
+and file names are blue. Failure output colours locations blue, errors red,
+warnings yellow and passes green, and dims the exit line; a `log` or
+`traceback` fence in a reply gets the same. The theme picker's preview is
+the other exception, since a scheme should be judged on the terminal it
+asks for. Without `COLORTERM=truecolor` colours take the nearest
+256-colour entry, and `NO_COLOR` drops the diff backgrounds.
+
+The transcript keeps the conversation in front. Replies render as Markdown
+in a gutter across the terminal's width, wrapped by words as they stream, while
+reasoning appears only as `thinking…` in the composer footer. A `mermaid` or
+`mmd` fence becomes a terminal flowchart when it closes, and `execute` can
+carry the same source in its optional `mmd` detail when the branches belong
+with that call. Every agent gets told, Muse included, since its
+own prompt would otherwise have it hand-draw boxes in a text fence. A `chart` fence becomes a bar chart, described
+[below](#bar-charts). An `md` or `markdown` fence renders its contents, with
+nested code fences highlighted. Code fences colour keywords, types, strings
+and comments for the common languages, from Go, Odin, Zig, Rust and C to
+Python, TypeScript, SQL and HTML; `src/tui/languages.zig` has the whole list, and
+a new language is one entry there. In Ghostty and Kitty the fence's label is
+the language's colour icon, from `src/tui/language_icons.zig`; other terminals
+and languages without an icon show the name. A tool call runs
+as one live line and settles in place with its outcome; successful output
+doesn't enter scrollback, and failures keep their diagnostic tail. A shell
+row says what the work was rather than repeating the shell that did it.
+Muse Code already sends the model's short label with each Bash result, so
+that row settles as `Inspect footer metrics`, while noah's own scripts
+and any call without a usable label become actions such as `read
+src/tui.zig:2002–2145 · search "metrics" in src · zig build test`. Section
+markers, output caps and chatter redirections don't reach the row, an
+inline program gives the file it names and its size instead of its body,
+and a long batch counts what it left out while keeping the check it ended
+with. Changes aren't paraphrased, because the flags are the news: `sed
+-i`, `rm -rf` and `git reset --hard` stay exact, a redirection names its
+file, and a failed labelled call names its actions too, since a label
+alone can't be debugged. Muse only reports the label with the result, so
+a Bash row stays generic while it's still running. While a
+script runs, each `m.read` shows its file and line range, and each `m.edit`
+and `m.write` shows the lines it changed, up to 24 added and 16 removed.
+A write longer than 7 lines folds to its first and last three. Hover its
+header or fold row and click to open it in place, and click again to close it.
+Click a web link in a reply to open it in your default browser. Ctrl-click
+also works when the terminal forwards it. Dragging does not open links.
+The wheel scrolls recent transcript rows while links and cards stay clickable.
+While you’re scrolled up, new output waits without moving the rows you’re
+reading. Scroll back to the bottom or type to catch up. Drag to highlight
+visible text. Release to copy it in terminals that allow OSC 52 clipboard
+writes. The highlight holds the view still until you click, scroll, press
+Esc or type. In Ghostty, use Shift-drag for native selection and Shift-wheel
+for older terminal scrollback.
+`NOAH_MOUSE=0` leaves the mouse alone, and cards stay folded.
+Subagents show their edits and writes but not their reads. This is only for
+you: the model gets the same results as before, headless tool lines use the
+same readable display, and `--json` still carries every full event, exact
+command included in the arguments.
+
+Press Ctrl-G at an empty prompt to search commands by name or description,
+including plugin commands. Arrows, clicks and the wheel select; Enter inserts
+the command without running it. Edit it or press Enter again to submit.
+Escape closes the palette. In `/resume` and the main `/settings` lists,
+clicking a row selects it without activating it, and the wheel moves the
+selection. The wheel scrolls the `/undo` file preview; only plain Enter confirms.
+
+The prompt is a small inline editor. Alt- or Shift-Enter adds a line, the
+arrows move within a multiline draft before they reach history, and going
+back through history keeps the draft you were typing. Ctrl- and Alt-arrows
+move by word, pasted text keeps its line breaks, and a draft taller than the
+screen scrolls within the prompt instead of losing its top. The composer
+stays editable even while the model or a tool is silent. Press Enter to
+steer the current run: your messages go to the model in order with the
+next request, after any tool results. Start a prompt with `->` to
+queue it instead: the arrow leaves the text, the frame changes color and says
+so, and Backspace at the start of the draft turns it off again, leaving the `-` for
+the next Backspace. Waiting tasks
+are listed above the frame, and each queued task starts its own turn, in order, once the
+current run finishes. Esc, Ctrl-C or a failed run drops the queue, and Up recalls
+what it held. The composer stays fixed at the bottom
+of the terminal, idle and during turns alike, and its footer carries the
+spinner: the current phase or command, elapsed time, and the provider's
+token rate when reported. Tools and subagents keep their own live rows above
+it, and the gap that holds the composer down never reaches scrollback. The top
+edge of the frame names the project directory and its git branch. An unsent draft
+stays in place when the run ends. Local commands wait until the run finishes,
+except `/model`, `/login` and `/settings`, which open over the composer right
+away.
+
+While the session is idle, that footer names the connection on the left and
+its bottom edge shows how full the context is. Ghostty and
+kitty can draw real images, so there the provider's logo, in its own
+colours, stands in for its name and the model reads as a name rather than an ID: `claude-opus-5-6`
+becomes `Claude Opus 5.6`, and `accounts/fireworks/models/glm-5p3-flash`
+becomes `GLM-5.3 Flash`. An ID that doesn't have a plain shape — a snapshot
+date, a routing variant, an internal codename — stays exactly as the
+provider spelled it. Other terminals, tmux included, and custom endpoints
+keep the exact `provider/model`, which `/model` also always shows in its
+picker.
+
+Ctrl-V pastes an image from the clipboard, using `wl-paste` on Wayland or
+`xclip` on X11. It shows as a small picture icon in your text, and
+the model gets the picture along with it. The icon needs a Nerd Font, which
+Ghostty has built in. You can paste several, and Backspace
+removes one whole. PNG, JPEG, WebP and GIF up to 3.75 MB work, and the
+model has to accept images. Copies stay in `~/.local/state/noah/images`
+(under `$XDG_STATE_HOME` if set) until you delete them. Your terminal's own
+paste shortcut still pastes text.
+
+A reply can show a local file too: `![caption](path)` on its own line draws
+PNG, JPEG, GIF, BMP, SVG and CAD models in the transcript, as real pixels in
+Ghostty and kitty and as half-block cells elsewhere. STEP, IGES, STL, OBJ,
+PLY, OFF, AMF, 3MF and glTF models are drawn from the front right and above,
+in their own colours where the file has them; DXF and other flat drawings are
+seen straight on. Everything is read natively, so no CAD program is needed.
+Models can be up to 64 MB. A file that can't be drawn, DWG and SolidWorks
+or other native CAD files included, stays a link.
+
+For an export that changes while the agent works, use `/pin path/to/part.step`
+(or have the agent call `m.pin path/to/part.step` in an interactive script).
+One fixed image area above the composer follows saves at that path, even
+between turns. Only the image changes: updates add no captions, revision
+labels or transcript entries. Ghostty and kitty draw real pixels; other
+terminals use half-block cells. Pin before exporting if you like. Missing or
+incomplete saves leave the last good image in place.
+`/unpin` or `m.pin --clear` removes it. A pin follows files visible to this
+terminal, not unmerged edits in an isolated subagent workspace. Use ordinary
+image Markdown for a snapshot you want in the transcript.
+
+You can also pin a changing PNG, JPEG or BMP, or play a local video with
+`/pin demo.mp4` (also WebM, MOV, MKV, AVI, TS, M4V and animated GIF).
+For a live feed, type `/pin http://localhost:8080/live.m3u8` with a direct
+HTTP(S) media URL, not a web page. Only the slash command accepts URLs;
+`m.pin` stays local. Video needs `ffmpeg` on PATH and plays silently at
+8 frames per second. Outside tmux, Kitty and Ghostty get 384×192 pixel frames; other
+terminals use up to 80×40 half-block pixels, depending on window size.
+The final frame stays visible.
+Pin again to replay or reconnect, or `/unpin` to stop.
+
+To try it, pin `/pin /tmp/bracket.step` and run
+`python3 examples/live-step/revisions.py bracket /tmp/bracket.step` from another
+shell. The same demo also accepts `enclosure` and `knob`.
+
+- `/clear` clears the screen without resetting the conversation (Ctrl-L).
+- `/handoff [next task]` starts a fresh conversation and immediately
+  continues the work. For example, `/handoff test the parser on empty files`
+  asks for a summary focused on that task, then sends the task as your next
+  prompt. Without a task, noah sends `continue`. The new conversation gets
+  the summary and the last request (up to 8 KiB), not raw tool results or
+  old turns. The files and working directory stay the same. This costs one
+  summary request plus the normal work turn. The original stays in `/resume`;
+  if it cannot be saved or the summary fails, noah does not switch.
+- `/shake` trims older tool output locally, without a model request. It keeps
+  the two newest batches intact. For older results of at least 4 KiB, it
+  keeps the beginning and end, marking the gap. Prompts, replies and tool
+  calls stay intact. This can invalidate the prompt cache. As with `/compact`,
+  noah tries to save the full conversation for `/resume` first.
+- `/compact` has the model summarize the older part of the conversation to
+  free context. Add what matters most after it, as in
+  `/compact keep the API decisions`. The latest request stays word for word,
+  unless it exceeds 8 KiB. Small recent turns also stay intact.
+- `/compact auto` chooses a method now. With a known context window, the
+  same selector runs by default at 80% usage, between turns or mid-turn.
+  It tries `/shake` first. If trimming would bring usage to 70% or less,
+  no model request is needed. Otherwise it summarizes the original context:
+  below 90% it keeps small recent turns, and at 90% or above it uses a
+  handoff brief without replaying old turns. Unlike `/handoff`, this does
+  not launch a new task. Without a known window, `/compact auto` trims if
+  possible and otherwise uses a normal summary.
+  Each summary costs one request and a prompt cache miss. A summary can
+  lose details, so noah saves the full conversation first and lists it
+  in `/resume`. If that save fails,
+  noah says so, and an earlier one stays as it was. If the summary fails,
+  the conversation stays as it was.
+- `/goal TEXT` works toward a goal across as many turns as it takes. When
+  the model stops without saying the goal is done or blocked, noah starts
+  the next turn. Steer it as usual by typing. Esc or Ctrl-C pauses it right away;
+  `/goal pause` waits for the current turn. `/goal resume` or `.` continues,
+  `/goal` shows the goal, and `/goal clear` drops it. If the model is blocked
+  on you, your next prompt continues the goal. It also pauses after a
+  provider error, two turns without a tool call, or 50 turns. The model
+  normally judges completion itself, but an unresolved failed `m.verify`
+  pauses a completion claim. Rerun the same label to resolve it.
+- `/goal --verify TEXT` also requires at least one fresh passing `m.verify`
+  from the parent after the last observed edit. `/eval` or `./eval` shows the
+  current checks or the last completed local checks until the next goal or
+  reset. Neither command requests another model turn. Up to 32 distinct labels
+  are tracked per goal; exceeding that pauses completion. Direct `true`, `:`,
+  `echo` and `printf` are not evidence. This checks execution, not whether
+  the command tests the right behavior. For a single explicit file objective
+  such as `/goal --verify Create result.txt`, Noah also checks the requested
+  transition and compares file contents at verification and completion. Run
+  `m.verify file test -s result.txt` from the project root, passing the path
+  as a separate argument. This uses the same simple relative regular file
+  limits as evidence mode below. Other raw shell edits can go undetected.
+  Use evidence mode below for per-requirement review instead.
+- `/goal --review TEXT` opts into a local second opinion on completion.
+  For example, `/goal --review Search returns relevant matches; empty queries show no results`.
+  Separate up to eight requirements with semicolons or newlines. Noah requires
+  a fresh `m.verify goalN` per requirement and settles direct file checks
+  locally as in evidence mode below. Missing, failed, stale and trivial checks
+  pause before model review. For other checks, one loopback Laya request asks
+  whether each command exercises the requested behavior and whether the report
+  accounts for it. Both scores must reach 0.7; this threshold is experimental.
+  `/eval` shows the first weak check or report gap; `/goal resume` continues.
+  The reviewer receives the criteria, shell-expanded commands and final report,
+  not stdout, source code or chat history. Keep secrets out of those fields.
+  A missing reviewer, timeout, oversized input or incomplete response pauses
+  the goal. A passing review is not independent execution of the tests.
+- `/verify [TEXT]` requests a single verification turn in this conversation.
+  Without text it checks the current goal or most recent task. It requests
+  non-destructive checks, not fixes, and shows observed `m.verify` results
+  separately from the model’s report. It does not resume or complete a paused
+  goal. This is an instruction to the model, not a read-only sandbox.
+- `NOAH_GOAL_REVIEW=1` selects report-only review instead of the default local
+  policy (an explicit `--verify` still requires a check). A proposed
+  `GOAL: DONE` in `/goal` sends the original objective and final report to
+  the configured decision model (which may be remote). It asks about missing
+  work and coverage in one request. A disputed claim, unavailable model,
+  timeout (2 seconds), or oversized/truncated input pauses the goal instead
+  of clearing it. Use `/goal resume` to continue or `/goal clear` to drop it.
+  This experimental check can miss omissions: it reads claims, not files or
+  tool results. It does not review ordinary chat or `/autoresearch`.
+  `/new` starts without a goal. `/reload` drops ordinary goals; Up recalls them.
+- `NOAH_GOAL_REVIEW=evidence` tracks an objective in interactive chat.
+  For direct English requests like `Please create alpha.txt and write beta.txt`,
+  local rules extract up to eight criteria from a prompt of at most 4096 bytes.
+  There is no classification request or automatic next turn. Follow-ups carry
+  the original criteria until completion or `/goal clear`; `/goal pause` stops
+  attaching them. `/goal resume` or `.` explicitly starts the goal loop.
+  The heuristic can miss requests or split a phrase incorrectly. Set an
+  explicit `/goal` to replace the scope or when the prompt exceeds the limits.
+  Direct `m.agent` children receive the criteria as context (up to 2 KiB,
+  including when using another provider), never the authority to complete them.
+  The parent must run its own checks.
+  Separate up to eight requirements with semicolons or newlines, e.g.
+  `/goal Verify registry creation; verify merge conflict detection`.
+  The agent gets stable labels `goal1`, `goal2`, etc. `/goal` shows the
+  latest check status for each. `m.verify goal1 COMMAND ...` must exit zero;
+  later observed edits (`m.edit`, `m.write`) or failed tool calls invalidate
+  prior passes. Missing checks pause completion without a model call.
+  For a direct file instruction such as `Update README.md` or `Delete old.txt`,
+  noah compares the original file, its state at check exit, and its current
+  contents. Only simple relative regular files up to 16 MiB are supported;
+  symlinks are not followed. A matching `test -s`, `test -f`, `test -e` or
+  negated deletion check can be settled locally. Other checks use one batched
+  Laya request to judge relevance, not to establish that the command ran.
+  This sends criteria and shell-expanded check arguments, not stdout or the
+  final report. Keep secrets out of arguments. Requires a loopback HTTP Laya
+  endpoint; unavailable or truncated reviews pause. Checks survive pause and
+  context compaction. An unfinished evidence goal follows its conversation
+  through `/reload`, `/resume` and `noah --continue`, even if the new shell
+  lacks the flag. It reopens paused, with old passes marked stale. Run `/goal`
+  to inspect it, `/goal resume` to recheck, or `/goal clear` to discard it.
+  Goal metadata stores the objective, statuses and file baseline hashes, not expanded arguments;
+  the normal chat history can still contain commands and their output.
+  Shell reports are not tamper-proof:
+  raw shell writes may go unnoticed and a passing command may test too little.
+- `/autoresearch TEXT` improves something you can measure, such as
+  `/autoresearch make the parser benchmark faster without breaking the tests`.
+  The model picks a metric and measures a baseline, then tries one idea at a
+  time, keeping only changes that beat the noise and pass the checks. It's told
+  to work on an `autoresearch/` branch in its own git worktree, and to log
+  every result, failures included, in `autoresearch.md` there. It runs on the
+  `/goal` loop, so steering, `pause`, `resume`, `clear`, Esc and the
+  50-turn pause work the same, and only one of the two can be active. Without a target
+  or limit in TEXT it keeps experimenting until it pauses. These rules are
+  instructions to the model, not a sandbox, and every turn uses tokens.
+- `/wpm` shows the reply speed. Set it for this session with `/wpm 180`
+  (30–600 words per minute), or use `/wpm 0` for instant output. Set
+  `NOAH_WPM` to change the startup default of 180. Interactive replies
+  pause at punctuation and catch up on long bursts. Tools and piped output
+  do not wait for playback.
+- `/model` opens the model picker itself, for the model noah starts on.
+  Every signed-in provider sits under its own heading, typing filters, and
+  Tab reaches the model roles. The highlighted model's thinking levels sit
+  under the list, and Shift-Tab cycles them. `/model roles` starts at that list, and
+  `/model review` starts at that role's picker.
+- `/usage` shows what fills the current context, then recorded token use,
+  including responses from the current session.
+- `/login` picks a provider to sign in to, and `/login claude` goes straight
+  to that provider's sign-in. Type to search the list; Ctrl-L there signs in
+  again. Both use the same panel as `/settings`. If a saved
+  sign-in has expired or been revoked, noah still opens and says so; sign
+  in with `/login` and the session connects right away. The highlighted
+  provider's logo shows beside the list and its sign-in when the panel is
+  wide enough.
+- `/settings` opens a panel over the composer, even while noah is
+  working. It contains provider logins, the decision model, themes, and
+  switches for token stats and notifications, and typing searches those settings. Models and
+  roles live in `/model` instead. Choosing the default model there moves
+  this session to it, mid-turn from the next prompt, and keeps the
+  conversation. A model on a different API (say Anthropic to OpenAI), or a
+  move to or from Muse Code or Antigravity, can't read it, so that one
+  starts with `/new`.
+- `/resume` lists the other conversations saved from this directory, and
+  Enter reopens one with its model and your prompts. Type to filter by title,
+  use ↑/↓ or Page Up/Down to choose, and Ctrl-U to clear the filter. `noah --continue` (`-c`)
+  reopens the latest from the shell, skipping any that another terminal has
+  open. noah saves after each turn, so closing the terminal midway loses
+  only the turn that was running. The transcript isn't redrawn. Evidence goals
+  come back paused; ordinary goals and task panels do not. Sessions live in
+  `~/.local/state/noah/sessions` (under `$XDG_STATE_HOME` if set), including
+  whatever the model read. Ones untouched for 30 days are deleted. Turning
+  tracing off, with `NOAH_TRACE=0` or in settings, also stops saving. After an
+  update that changes the format, older ones aren't offered.
+- `/undo` puts files back as they were before the last turn that changed any,
+  however it changed them: edits, `sed -i`, `rm`, or a subagent writing to
+  this working tree. It lists
+  what it will revert first; Enter goes ahead and Esc cancels. Typing it
+  again goes back another turn. A file changed since that turn, by you or
+  another program, is left alone and named, and each one is checked again
+  as it's taken out. Also left alone is anything new in a folder noah
+  couldn't read before the turn, and any file older than the turn's first
+  tool call, unless it's one noah had a copy of that is going back under its
+  old name. That can be one you saved meanwhile or an ignored one the turn
+  moved, but also one it unpacked with its old date. `/undo` can't tell who
+  changed a file after that first call or, with Muse Code, which runs its own
+  tools, after your prompt went out, so look at the list. A renamed file goes
+  only once its old name is back.
+
+  Before a file is replaced or removed, it moves to a private backup in
+  `~/.local/state/noah/undo-backup`, with the same path as in the
+  repository; `/undo` says where. What couldn't be put back is there too.
+  `.noah-undo.txt` in each backup lists the modes files had. Without a
+  backup, a file isn't touched. Backups are deleted after 30 days. If noah
+  is killed right in between, a file can be left named `.noah-undo-` and
+  some digits beside the original.
+
+  If some files can't be put back, you can try once more before `/undo` moves
+  on to the turn before. The next prompt tells the model what was undone. A
+  `!command` you ran between turns isn't part of one, so it stays.
+
+  Work that doesn't land in this tree during a turn isn't covered. A subagent
+  in a workspace of its own changes nothing here until its edits are merged,
+  and undoing a merge leaves the workspace as it was. What an async subagent
+  or a background job writes between turns belongs to no turn and stays; what
+  it writes during a later one counts as that turn's. `/undo` also marks a
+  goal's passed evidence as stale, since it was gathered on the files before.
+- `/diff` shows everything that changed since the session started, whoever
+  changed it, without asking the model.
+
+  Both cover the whole git repository, tracked and untracked files alike, and
+  work only inside one. Ignored files, submodules and nested repositories are
+  left out, as are files over 10 MB that git doesn't have yet (100 MB for ones
+  it does); `/undo` names a skipped file that changed. Contents, the
+  executable bit and symlinks come back exactly, but other permissions, empty
+  folders and git's own state, such as commits, don't. noah keeps its copies
+  in `~/.local/state/noah/undo` (under `$XDG_STATE_HOME` if set), never in
+  your `.git`, and deletes them when the session ends. If it was killed, the
+  next session in a repository does. `/reload` starts over, so earlier turns
+  can't be undone after it, and `/diff` begins from there.
+- `/reload` restarts into the noah binary now on disk, in the same terminal
+  and with the conversation, its model, and your prompt history intact. When
+  working on noah itself, run `!zig build --release=small`, then `/reload`.
+  The system prompt, tools and `AGENTS.md` are read fresh, so the next
+  request misses the provider's prompt cache once. If the new build doesn't
+  start, the running session stays as it was. The task panel isn't carried.
+- `/exit` or `/quit` closes noah. Esc or Ctrl-C stops the current turn;
+  double Ctrl-C also exits.
+
+Two shortcuts work without a slash:
+
+- `.` on its own continues the conversation. If the last prompt failed
+  before any reply, it sends that prompt again.
+- `!command` runs in Bash without a model turn. Its output appears in the
+  transcript and joins the conversation, so your next prompt can refer to
+  it. There's no timeout; Esc or Ctrl-C cancels it. Each command starts in noah's
+  directory with no stdin, so `cd` doesn't persist and full-screen programs
+  won't work.
+
+Typed during a turn, both wait until it finishes.
+
+All commands accept either `/` or `./` and run locally. A mistyped name
+such as `/comamnd` gets a local error instead of costing a model turn.
+Paths such as `/tmp/file` or `./README.md`, multiline prompts, and prompts
+passed on the command line or piped in are still sent to the model as written.
+
+## Bar charts
+
+A `chart` fence in a reply draws as horizontal bars. The model is told to use
+one when you ask for metric results or it compares measurements, and
+`/autoresearch` asks for one with the results so far after each kept change:
+
+````
+```chart
+title: Parse time
+unit: ms
+better: lower
+baseline: 142.0 ±3.1
+simd scan: 98.2 ±1.5 kept
+arena reuse: 141.0 dropped
+```
+````
+
+Each bar is `label: value`, with an optional `±noise` and a short note.
+`title:`, `unit:` and `better:` are optional. With `better:`, the first bar is
+the baseline and the others show their change from it: green for better, red
+for worse, dim when the change is within the larger of the two noises. Bars
+start at zero, a chart holds up to 40, and all share one unit. Narrow
+terminals drop the notes, then the changes. A chart that still
+doesn't fit, or doesn't parse, stays as source. Headless output keeps the
+source too.

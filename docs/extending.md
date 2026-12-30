@@ -1,0 +1,198 @@
+# Extending noah
+
+[← Back to the README](../README.md)
+
+## Skills
+
+A skill is a folder with a `SKILL.md` that starts with a short description of
+when to use it:
+
+    .agents/skills/add-migration/SKILL.md
+
+    ---
+    name: add-migration
+    description: Use when changing the database schema.
+    ---
+    1. Create `migrations/NNNN_name.sql` ...
+
+noah lists each folder name and description in the system prompt, and the model
+reads the file with `m.read` when the work fits. By default it lists the
+project's skills, from the current directory up to the repository root. As with
+`AGENTS.md`, folders above the current one count only if you've trusted them,
+and the nearest skill wins when two share a name.
+
+`noah settings set skills all` adds your personal skills from
+`~/.agents/skills`, or from `NOAH_SKILLS_DIR`. They're off by default because
+the list goes out with every request, whether or not a skill applies: 38 of
+them added about 4,000 input tokens each time. Descriptions are cut at 300
+bytes, and past 12 KiB the rest are listed by name only.
+`noah settings set skills off` lists none.
+
+Skills marked `disable-model-invocation: true` aren't listed. noah says which
+ones it left out because their `SKILL.md` can't be read or has no description.
+Muse Code and Antigravity use their own prompts, so this list doesn't reach them.
+
+## Plugins
+
+A plugin is a directory in `~/.config/noah/plugins` (or `plugins` under
+`$NOAH_CONFIG_DIR` or `$XDG_CONFIG_HOME/noah`) with a `plugin.json`:
+
+    ~/.config/noah/plugins/deploy/
+      plugin.json
+      deploy.sh            # executable, in any language
+
+    {
+      "description": "Deploys and release notes",
+      "instructions": "Deploy to staging before production.",
+      "tools": [{
+        "name": "deploy",
+        "usage": "ENV",
+        "description": "deploys the current branch and prints its URL",
+        "run": "deploy.sh",
+        "concepts": "ship release publish"
+      }],
+      "commands": [{
+        "name": "notes",
+        "description": "Draft release notes",
+        "prompt": "Draft release notes for $ARGUMENTS from the git log."
+      }]
+    }
+
+Every field at the top is optional.
+
+- **Tools** become `m.NAME` inside `execute`, for subagents too. The program
+  gets the arguments and stdin, runs in the script's current directory, and
+  fails the script if it exits nonzero. `usage` lists its arguments, and
+  `concepts` and `example` help `search` find it.
+- **Commands** become `/NAME` in the interactive prompt and send their
+  `prompt` as your message. `$ARGUMENTS` is what you typed after the name;
+  without it, that text goes at the end. Commands take a single line.
+- **Instructions** join the system prompt.
+
+Tool signatures and instructions are sent with every request, so keep them
+short; in return the model needs no extra turn to discover them. Run
+`noah extensions` (alias: `noah plugins`) or `./extensions` from the checkout
+to list plugins. In a `noah` chat, use `/extensions` or `./extensions` to see the
+current session’s plugins, tools, commands and loading errors without a model
+request. A plugin with a mistake, or with a name that's built in or
+already taken, is skipped whole and noah says why. `/reload` picks up changes.
+
+Plugins run as you, without a sandbox, so install only ones you trust. noah
+never loads them from the project directory, so opening a repository can't
+install one. `--no-tools`, `--serve` and `--system-file` leave them out.
+
+## Language servers
+
+    noah lsp                       # which servers are installed
+    noah lsp install               # add the missing ones
+    noah lsp install zig go        # or only these
+
+To rename a symbol and its references, run the following from the project
+root with the relevant language server installed:
+
+```bash
+noah lsp rename src/config.zig 42 7 newName
+noah lsp rename --apply src/config.zig 42 7 newName
+```
+
+The first command previews the edits; the second requests them again and
+applies them. Inside `execute`, use `m.rename` with the same arguments.
+Line and UTF-8 byte column are both 1-based. Rename uses a separate server
+from highlighting and works in headless scripts too. Only text edits to
+existing workspace files are supported; file create, move and delete
+operations are rejected. An apply is not a multi-file transaction.
+
+In a session, the lines an `m.edit` or `m.write` adds take their colours from a
+language server, which can tell a parameter from a local or a type from a value.
+noah uses `zls`, `rust-analyzer`, `gopls`, `typescript-language-server`,
+`basedpyright` and `clangd`, from your `PATH` first and then from its own state
+directory. A server starts when a script first touches a file it understands and
+stops with the session. Automatic highlighting only runs in interactive
+sessions, not in `-p`, `--json`, `--serve` or subagents. Starting may hold
+a card up for 0.4s and an answer for 0.25s; after a miss, cards stop
+waiting for 3s. Without an answer, and for removed lines, the built-in
+highlighter's colours stand. `NOAH_LSP=0` turns automatic highlighting off.
+
+Nothing is installed until you run `noah lsp install`. It uses the toolchain
+each server belongs to: `zig`, `rustup`, `go`, `npm` and `uv`, skipping any you
+don't have. `rust-analyzer` goes into your Rust toolchain, the rest into noah's
+state directory. The `zls` build is the one made for your Zig version.
+
+## Inside Paseo and other clients
+
+`noah acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
+on stdin and stdout, so another program can be the interface. For
+[Paseo](https://paseo.sh), add this to `~/.paseo/config.json` and run
+`paseo reload`:
+
+    "agents": { "providers": { "noah": {
+      "extends": "acp",
+      "label": "noah",
+      "command": ["/home/you/.local/bin/noah", "acp"]
+    } } }
+
+The client gets streamed answers and thinking, each script with its output,
+the task list, edits as diffs, a row for each subagent, context use,
+cancelling, image attachments, model and thinking pickers, and saved sessions
+that resume in a new process. Sign in with `noah login` first. A key that's
+only in your shell's environment has to reach the client's own process too.
+
+Slash commands appear in the client's menu, with those from plugins:
+`/goal`, `/autoresearch`, `/verify`, `/eval`, `/diff`, `/undo` (asks first),
+`/compact`, `/shake`, `/handoff`, `/new`, `/usage`, `/model`, `/thinking`,
+`/mode`, `/todo`, `/extensions` and `/help`. `!command` and `.` work too. A
+goal's turns all belong to the prompt that started it, so cancelling pauses
+it. `/handoff`, `/new` and compacting leave the full conversation saved for
+`/resume` in the terminal. Commands about the terminal or sign-in say where
+to go instead, and none of them cost a model turn by accident.
+
+`m.ask` shows up as a choice to tap, and waiting for the answer doesn't
+count toward the script's timeout. There's nowhere to type one, so open
+questions belong in the final answer.
+
+As everywhere in noah, commands run without asking. The client's MCP servers
+aren't used. An
+`AGENTS.md` still needs its folder trusted.
+
+## Browser and terminal
+
+    noah browser install      # once; asks for your password
+    noah browser uninstall
+    noah terminal [name]      # join a terminal noah is using
+
+`m.browser` drives your own Chrome, Chromium or Brave. Installing needs no
+developer mode or web store: the browser packs noah's extension with a key
+made on your machine, and the password prompt covers one file in the
+browser's system extension folder, which registers it for every user here.
+Restart the browser afterwards. Run install again after updating noah; it
+asks for the password only when the extension changed.
+
+noah can drive only tabs it opens, in a window of its own, and tabs you share
+by clicking its toolbar button. Click again, or press Cancel in the browser's
+debugging bar, to take one back. Both kinds use your logins. The model is told
+to ask before it buys, sends, publishes or deletes, but nothing enforces that.
+Password values are left out of what it reads, though `eval` can still reach
+them. The extension talks to noah through a private Unix socket, so no port is
+open. Visible embedded frames are read and driven like the page around them, even
+from other sites; their controls get numbers such as `1.2`. `eval` runs only in
+the page itself. Firefox, Flatpak browsers and custom `--user-data-dir` profiles
+aren't supported.
+
+`m.term` keeps terminals running between scripts, for servers, REPLs and
+full-screen programs. They live on noah's own tmux server, apart from your
+tmux sessions, and stay up until stopped, even after noah exits. It needs
+`tmux`. In `noah terminal`, you and the model share one screen and keyboard,
+so don't type secrets there; Ctrl-B D leaves it running.
+
+`m.term job build 'zig build test'` runs a Bash command in such a terminal and
+returns at once. When it ends, the agent that started it gets a message with
+the exit status, the time it took and the last lines of output. The message
+arrives like any other: with the next request while the agent is busy, or as a
+new turn in an idle session, and it counts toward the same limit of 10 turns in
+a row. The job starts in the script's directory with its exported variables, and
+its terminal stays open afterwards, so `noah terminal build` shows the rest.
+Its name can be used again once it's done. Stopping a job sends no report, and
+neither does one whose agent has exited. A headless run doesn't wait for its
+jobs unless the model does, with `m.inbox wait`.
+
+The model hears about each only on machines that have it.
