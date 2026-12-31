@@ -4,8 +4,10 @@
 // Cancel there releases them.
 importScripts('page.js', 'tree.js', 'mark.js');
 
-// tab id -> { worlds: frame -> context, sessions: child -> parent, numbers: frame -> number, focus, note, baseline, doing, until, marks, queued, shooting, owner, used, asked, landed, failed }
+// tab id -> { worlds: frame -> context, sessions: child -> parent, numbers: frame -> number, focus, note, baseline, doing, until, marks, queued, shooting, owner, shared, used, asked, landed, before, failed, dropped }
 const driven = new Map();
+const last = new Map(); // agent -> the tab it last used
+const gone = new Map(); // tab id -> { why, agents }, for tabs no longer driven
 let port, current, windowId, uses = 0;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const cdp = (tabId, method, params, sessionId) => chrome.debugger.sendCommand({ tabId, ...(sessionId && { sessionId }) }, method, params);
@@ -17,7 +19,7 @@ function connect() {
   mine.onMessage.addListener(async ({ id, args }) => {
     let reply;
     try { reply = { id, ok: true, ...await run(args) }; }
-    catch (e) { reply = { id, ok: false, text: String(e?.message ?? e) }; }
+    catch (e) { reply = { id, ok: false, text: FOREIGN.test(e?.message) ? BLOCKED : String(e?.message ?? e) }; }
     rest();
     if (port === mine) mine.postMessage(reply);
   });
@@ -78,28 +80,89 @@ setInterval(() => {
   }
 }, RENEW);
 
+async function prepare(tabId) {
+  await cdp(tabId, 'Page.enable');
+  await cdp(tabId, 'Target.setAutoAttach', FRAMES);
+  await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+}
 async function drive(tabId) {
   if (!driven.has(tabId)) {
     await chrome.debugger.attach({ tabId }, '1.3');
-    driven.set(tabId, { worlds: new Map(), sessions: new Map(), numbers: new Map() });
-    await cdp(tabId, 'Page.enable');
-    await cdp(tabId, 'Target.setAutoAttach', FRAMES);
-    await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    driven.set(tabId, { worlds: new Map(), sessions: new Map(), numbers: new Map(), drops: [] });
+    gone.delete(tabId);
+    await prepare(tabId);
     badge(tabId, true);
     void mark(tabId);
   }
   current = tabId;
 }
-function forget(tabId) {
-  driven.delete(tabId);
+function forget(tabId, why) {
+  if (!driven.delete(tabId)) return;
+  const agents = [...last].filter(([, id]) => id === tabId).map(([owner]) => owner);
+  for (const owner of agents) last.delete(owner);
+  gone.set(tabId, { why, agents });
+  if (gone.size > 50) gone.delete(gone.keys().next().value);
   if (current === tabId) current = [...driven.keys()].at(-1);
   badge(tabId, false);
 }
-chrome.debugger.onDetach.addListener(({ tabId }) => forget(tabId));
+// Chrome drops the debugger from a page that gains another extension's frame,
+// such as a password manager's, and refuses it until the frame is gone. It says
+// the target closed though the tab is still there, so the tab stays its agent's
+// and the next command goes back to it. Cancel is the user's word, and final.
+const FOREIGN = /URL of different extension/;
+const BLOCKED = "another extension, often a password manager, has a frame in this page, and the browser lets nothing else drive a page with one. The tab is still yours: open another address in it or go back, but opening this page again won't help. If the page is needed, ask the user to turn that extension off for this site";
+async function reach(tabId) {
+  const tab = driven.get(tabId);
+  for (let tries = 0; tab?.dropped; tries++) {
+    try {
+      // Still attached from a try that got no further is fine too.
+      await chrome.debugger.attach({ tabId }, '1.3').catch(e => { if (!/already attached/.test(e.message)) throw e; });
+      if (driven.get(tabId) !== tab) { await chrome.debugger.detach({ tabId }).catch(() => {}); throw new Error('the tab was taken back'); }
+      tab.dropped = false;
+      await prepare(tabId);
+    } catch (e) {
+      tab.dropped = true;
+      if (!FOREIGN.test(e.message) || tries === 3) throw e;
+      await sleep(250); // Some frames only pass through.
+    }
+  }
+}
+// Whether another extension's frame keeps cinnamon out of the page.
+async function blocked(tabId) {
+  try { await reach(tabId); await cdp(tabId, 'Page.getFrameTree'); return false; }
+  catch (e) { if (!FOREIGN.test(e.message)) throw e; return true; }
+}
+// The browser's own way back skips pages nobody clicked in, which is most of
+// what an agent opens, so this goes by the history itself. A page cinnamon is
+// shut out of keeps its history too, leaving only the address from before.
+async function goBack(tabId) {
+  const tab = driven.get(tabId);
+  if (await blocked(tabId)) {
+    try { await chrome.tabs.goBack(tabId); }
+    catch (e) {
+      if (!tab.before || (await chrome.tabs.get(tabId)).url !== tab.landed) throw e;
+      await chrome.tabs.update(tabId, { url: tab.before });
+    }
+    tab.worlds.clear();
+    return;
+  }
+  const { currentIndex, entries } = await cdp(tabId, 'Page.getNavigationHistory');
+  const entry = entries[currentIndex - 1];
+  if (!entry || entry.url === 'about:blank') throw new Error('there is no page to go back to');
+  await cdp(tabId, 'Page.navigateToHistoryEntry', { entryId: entry.id });
+}
+chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
+  const tab = driven.get(tabId);
+  if (!tab) return;
+  if (reason !== 'target_closed') return forget(tabId, reason === 'canceled_by_user' ? 'the user took it back' : `the browser detached cinnamon from it: ${reason}`);
+  tab.dropped = true;
+  tab.worlds.clear(); tab.sessions.clear(); tab.focus = undefined;
+});
+chrome.tabs.onRemoved.addListener(tabId => forget(tabId, 'it was closed'));
 chrome.action.onClicked.addListener(async ({ id }) => {
   connect();
-  if (driven.has(id)) { await mark(id, 'off'); await chrome.debugger.detach({ tabId: id }).catch(() => {}); forget(id); }
-  else await drive(id).catch(() => chrome.action.setBadgeText({ tabId: id, text: '!' }));
+  if (driven.has(id)) { await mark(id, 'off'); await chrome.debugger.detach({ tabId: id }).catch(() => {}); forget(id, 'the user took it back'); }
+  else await drive(id).then(() => { driven.get(id).shared = true; }).catch(() => chrome.action.setBadgeText({ tabId: id, text: '!' }));
 });
 chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
   const tab = driven.get(tabId);
@@ -177,6 +240,7 @@ async function page(tabId, frame, ...args) {
       worlds.delete(frame.id); // The page navigated underneath us.
       if (e.final || attempt === 2) throw e;
       await sleep(200);
+      await reach(tabId);
     }
   }
 }
@@ -215,7 +279,10 @@ function webURL(value) {
   return url.href;
 }
 
-const NOT_DRIVEN = 'no such driven tab; use m.browser open URL, or ask the user to click the cinnamon button on theirs';
+function notDriven(owner, tabId) {
+  const [id, lost] = [...gone].findLast(([id, tab]) => tabId === undefined ? tab.agents.includes(owner) : id === tabId) ?? [];
+  return new Error(`no such driven tab${lost ? ` (tab ${id}: ${lost.why})` : ''}; use m.browser open URL, or ask the user to click the cinnamon button on theirs`);
+}
 const KEYS = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, PageUp: 33, PageDown: 34, Home: 36, End: 35 };
 const COUNT = { open: 1, tabs: 0, read: 0, nread: 0, shortlist: 1, changes: 0, click: 1, click_in: 2, type: 2, type_in: 3, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
 
@@ -258,6 +325,11 @@ function ownTab(owner) {
   if (owner) for (const [id, tab] of driven) if (tab.owner === owner && !(driven.get(best)?.used > tab.used)) best = id;
   return best;
 }
+// Where a command that names no tab goes: this agent's last, or else one the
+// user shared. Never another agent's, which may be busy with something else.
+function mine(owner) {
+  return last.get(owner) ?? ownTab(owner) ?? [...driven].filter(([, tab]) => tab.shared).at(-1)?.[0];
+}
 // Whether the tab still shows what opening `url` would. A redirect counts,
 // and a page that failed doesn't.
 async function showing(tabId, url) {
@@ -275,9 +347,18 @@ async function reopen(tabId, url, reload) {
   current = tabId;
   tab.used = ++uses;
   busy(tabId, 'open');
-  if (!reload && await showing(tabId, url)) return where(tabId, 'already open, and left as it was; --reload loads it again');
+  const shut = await blocked(tabId);
+  if (!reload && await showing(tabId, url)) return where(tabId, `already open, and left as it was; ${shut ? BLOCKED : '--reload loads it again'}`);
+  const { url: from } = await chrome.tabs.get(tabId);
+  if (from !== url) tab.before = /^https?:/.test(from) ? from : undefined;
+  if (shut) {
+    // Leaving the page takes no debugger, and leaves the other frame behind.
+    tab.failed = false;
+    if (reload && (await chrome.tabs.get(tabId)).url === url) await chrome.tabs.reload(tabId);
+    else await chrome.tabs.update(tabId, { url });
+    tab.worlds.clear();
   // Navigating to the same address with a # in it wouldn't load anything.
-  if (reload && (await chrome.tabs.get(tabId)).url === url) await cdp(tabId, 'Page.reload');
+  } else if (reload && (await chrome.tabs.get(tabId)).url === url) await cdp(tabId, 'Page.reload');
   else {
     const { errorText } = await cdp(tabId, 'Page.navigate', { url });
     tab.failed = !!errorText;
@@ -290,10 +371,13 @@ async function reopen(tabId, url, reload) {
 }
 
 async function run(args) {
-  let tabId = current, named = false;
+  // Who is asking comes first. An extension too old to know refuses it, which
+  // is how cinnamon finds out. Someone at a shell is no agent, and has no name.
+  let owner = '', named = false;
+  if (args[0] === 'as') { owner = args[1]; args = args.slice(2); }
+  let tabId = owner ? mine(owner) : current;
   if (args[0] === '-t') { named = true; tabId = Number(args[1]); args = args.slice(2); }
   let [op, a, b, within] = args;
-  const owner = op === 'open' ? within : undefined;
   if (!Object.hasOwn(COUNT, op) || args.length - 1 < COUNT[op]) throw new Error('see m.browser usage');
   // Scoped actions have names of their own, so that an extension too old
   // to know about scopes refuses them instead of ignoring the scope.
@@ -302,15 +386,18 @@ async function run(args) {
   else within = undefined;
   const inside = within === undefined ? '' : ` in "${within}"`;
   if (op === 'tabs') {
-    const list = await Promise.all([...driven.keys()].map(id => chrome.tabs.get(id)));
-    return { text: list.map(t => `${t.id}${t.id === current ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the cinnamon button on theirs' };
+    const list = (await Promise.all([...driven.keys()].map(id => chrome.tabs.get(id).catch(() => null)))).filter(Boolean);
+    return { text: list.map(t => `${t.id}${t.id === tabId ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the cinnamon button on theirs' };
   }
   if (op === 'open') {
-    // An older cinnamon sends no owner, and gets a new tab as it always did.
+    // Without an owner there's no tab to go on in, so it gets a new one.
     const url = webURL(a), mode = b;
     const reuse = named ? tabId : mode === 'new' ? undefined : ownTab(owner);
-    if (named && !driven.has(reuse)) throw new Error(NOT_DRIVEN);
-    if (reuse !== undefined) return reopen(reuse, url, mode === 'reload');
+    if (named && !driven.has(reuse)) throw notDriven(owner, tabId);
+    if (reuse !== undefined) {
+      if (owner) last.set(owner, reuse);
+      return reopen(reuse, url, mode === 'reload');
+    }
     // Its own window, so the user's isn't taken over.
     if (windowId && !await chrome.windows.get(windowId).catch(() => null)) windowId = undefined;
     let tab;
@@ -318,12 +405,15 @@ async function run(args) {
     else { const w = await chrome.windows.create({ url: 'about:blank', focused: false, width: 1280, height: 900 }); windowId = w.id; [tab] = w.tabs; }
     await drive(tab.id);
     driven.get(tab.id).owner = owner;
+    if (owner) last.set(owner, tab.id);
     return reopen(tab.id, url);
   }
-  if (!driven.has(tabId)) throw new Error(NOT_DRIVEN);
+  if (!driven.has(tabId)) throw notDriven(owner, named ? tabId : undefined);
   current = tabId;
+  if (owner) last.set(owner, tabId);
   driven.get(tabId).used = ++uses;
   busy(tabId, op);
+  if (op !== 'back' && op !== 'close') await reach(tabId);
   switch (op) {
   case 'read': {
     const tab = driven.get(tabId), { list: [main, ...inner] } = await frames(tabId);
@@ -413,6 +503,7 @@ async function run(args) {
     const seconds = b === undefined ? 15 : Number(b);
     if (!(seconds >= 0 && seconds <= 100)) throw new Error('SECONDS must be 0 to 100');
     for (const end = Date.now() + seconds * 1000; ;) {
+      await reach(tabId);
       const { list } = await frames(tabId);
       const seen = await Promise.all(list.map(f => page(tabId, f, 'has', a).catch(e => { if (!f.prefix) throw e; return false; })));
       if (seen.includes(true)) return where(tabId, `found "${a}"`);
@@ -435,12 +526,12 @@ async function run(args) {
     return { text: typeof result.value === 'string' ? result.value : JSON.stringify(result.value) ?? 'undefined' };
   }
   case 'back':
-    await chrome.tabs.goBack(tabId);
+    await goBack(tabId);
     await settle(tabId);
     return where(tabId, 'went back');
   case 'close':
     await chrome.tabs.remove(tabId);
-    forget(tabId);
+    forget(tabId, 'it was closed');
     return { text: `closed tab ${tabId}` };
   }
 }

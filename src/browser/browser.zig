@@ -205,9 +205,8 @@ fn aim(arena: Allocator, args: [][]const u8) !union(enum) { ok: [][]const u8, ba
     return .{ .ok = scoped };
 }
 
-/// Tells the extension who is opening a page, so that it goes on in that
-/// agent's own tab. An extension too old to know ignores the extra words.
-fn opening(arena: Allocator, args: [][]const u8, named: bool, owner: []const u8) !union(enum) { ok: [][]const u8, bad: []const u8 } {
+/// Checks an open, and turns its flag into the word the extension takes.
+fn opening(arena: Allocator, args: [][]const u8, named: bool) !union(enum) { ok: [][]const u8, bad: []const u8 } {
     if (!std.mem.eql(u8, args[0], "open")) return .{ .ok = args };
     const bad = "usage: m.browser [-t TAB] open URL [--new | --reload]; --new takes no TAB";
     if (args.len < 2 or args.len > 3) return .{ .bad = bad };
@@ -215,8 +214,19 @@ fn opening(arena: Allocator, args: [][]const u8, named: bool, owner: []const u8)
     if (args.len == 3) {
         if (std.mem.eql(u8, args[2], "--new") and !named) mode = "new" else if (std.mem.eql(u8, args[2], "--reload")) mode = "reload" else return .{ .bad = bad };
     }
-    return .{ .ok = try arena.dupe([]const u8, &.{ "open", args[1], mode, owner }) };
+    return .{ .ok = try arena.dupe([]const u8, &.{ "open", args[1], mode }) };
 }
+
+/// Sends one command and waits for its reply, or null without a browser.
+fn ask(arena: Allocator, io: Io, dir: []const u8, args: []const []const u8) !?Reply {
+    const fd = try connect(arena, io, dir) orelse return null;
+    defer _ = linux.close(fd);
+    try writeFrame(fd, &.{try std.json.Stringify.valueAlloc(arena, args, .{})});
+    return try std.json.parseFromSliceLeaky(Reply, arena, try readFrame(arena, fd), .{ .ignore_unknown_fields = true });
+}
+
+/// What an extension says to a command it doesn't know, having done nothing.
+const unknown = "see m.browser usage";
 
 fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, given: []const []const u8) !tools.Result {
     if (given.len == 0) return tools.failure(arena, "usage: {s}", .{usage});
@@ -230,7 +240,7 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
             args = try std.mem.concat(arena, []const u8, &.{ args[0..at], rest });
         },
     }
-    switch (try opening(arena, args[at..], at > 0, env.get(inbox.id_variable) orelse "")) {
+    switch (try opening(arena, args[at..], at > 0)) {
         .bad => |text| return tools.failure(arena, "{s}", .{text}),
         .ok => |rest| args = try std.mem.concat(arena, []const u8, &.{ args[0..at], rest }),
     }
@@ -249,14 +259,22 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
     } else if (std.mem.eql(u8, args[at], "changes") and which == .control) {
         return tools.failure(arena, "usage: {s}", .{usage_full});
     }
-    const fd = try connect(arena, io, try Trace.statePath(arena, env, "browser")) orelse
-        return tools.failure(arena, "no browser is connected. The user needs a running Chrome, Chromium or Brave with cinnamon's extension; `cmn browser install` sets it up", .{});
-    defer _ = linux.close(fd);
-    try writeFrame(fd, &.{try std.json.Stringify.valueAlloc(arena, args, .{})});
-    const reply = try std.json.parseFromSliceLeaky(Reply, arena, try readFrame(arena, fd), .{ .ignore_unknown_fields = true });
-    if (!reply.ok and scoped and std.mem.eql(u8, reply.text, "see m.browser usage"))
+    const dir = try Trace.statePath(arena, env, "browser");
+    const owner = env.get(inbox.id_variable) orelse "";
+    const no_browser = "no browser is connected. The user needs a running Chrome, Chromium or Brave with cinnamon's extension; `cmn browser install` sets it up";
+    // Each agent has a tab of its own, so the command says whose it is.
+    const signed = if (owner.len == 0) args else try std.mem.concat(arena, []const u8, &.{ &.{ "as", owner }, args });
+    var reply = try ask(arena, io, dir, signed) orelse return tools.failure(arena, no_browser, .{});
+    var old = false;
+    if (owner.len > 0 and !reply.ok and std.mem.eql(u8, reply.text, unknown)) {
+        old = true;
+        reply = try ask(arena, io, dir, args) orelse return tools.failure(arena, no_browser, .{});
+    }
+    if (!reply.ok and scoped and std.mem.eql(u8, reply.text, unknown))
         return tools.failure(arena, "the browser has an older cinnamon extension without --in, so nothing was done. The user can run `cmn browser install` and restart the browser; until then, use a number from read", .{});
     if (!reply.ok) return tools.failure(arena, "{s}", .{reply.text});
+    if (old and std.mem.eql(u8, args[at], "open"))
+        return .{ .ok = true, .text = try std.fmt.allocPrint(arena, "{s}\nThe browser has an older cinnamon extension, where every open makes another tab. Stay in this one with click, back and eval, and close it when you're done. Tell the user that running `cmn browser install` and restarting the browser fixes this.", .{reply.text}) };
     if (deciding) return chosen(gpa, arena, io, env, reply.text);
     const image = reply.image orelse return .{ .ok = true, .text = reply.text };
     const decoder = std.base64.standard.Decoder;
@@ -350,7 +368,7 @@ test "a scoped action gets a name old extensions refuse, and loose words are err
         try testing.expect(try aim(arena, try arena.dupe([]const u8, bad)) == .bad);
 }
 
-test "opening a page says whose tab it is, and loose words are errors" {
+test "opening a page takes one flag, and loose words are errors" {
     const testing = std.testing;
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -360,12 +378,12 @@ test "opening a page says whose tab it is, and loose words are errors" {
         .{ &.{ "open", "a.test", "--new" }, false, "new" },
         .{ &.{ "open", "a.test", "--reload" }, true, "reload" },
     }) |case| {
-        const got = (try opening(arena, try arena.dupe([]const u8, case[0]), case[1], "me")).ok;
-        for ([_][]const u8{ "open", "a.test", case[2], "me" }, got) |want, word| try testing.expectEqualStrings(want, word);
+        const got = (try opening(arena, try arena.dupe([]const u8, case[0]), case[1])).ok;
+        for ([_][]const u8{ "open", "a.test", case[2] }, got) |want, word| try testing.expectEqualStrings(want, word);
     }
     for ([_][]const []const u8{ &.{"open"}, &.{ "open", "a.test", "b.test" }, &.{ "open", "a.test", "--new", "--reload" } }) |bad|
-        try testing.expect(try opening(arena, try arena.dupe([]const u8, bad), false, "me") == .bad);
-    try testing.expect(try opening(arena, try arena.dupe([]const u8, &.{ "open", "a.test", "--new" }), true, "me") == .bad);
+        try testing.expect(try opening(arena, try arena.dupe([]const u8, bad), false) == .bad);
+    try testing.expect(try opening(arena, try arena.dupe([]const u8, &.{ "open", "a.test", "--new" }), true) == .bad);
 }
 
 test "node ids and goals tell apart, and form values stay out" {

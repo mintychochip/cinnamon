@@ -280,7 +280,16 @@ the model reads.
 `open` goes on in the tab the agent last used of those it opened. A page that's
 already showing is left as it is, with whatever is filled in; `--reload` loads
 it again, and `--new` opens a second tab. Each agent has its own tab, and one you
-shared is navigated only when the agent names it with `-t`.
+shared is navigated only when the agent names it with `-t`. Commands without `-t`
+stay in the agent's own last tab, or use a shared one if it has none, so agents
+working at once don't land on each other's pages. This needs the current extension:
+with an older one, `open` still makes a tab each time and says so. Run `cmn browser
+install` and restart the browser to update it.
+
+The browser lets nothing drive a page that holds another extension's frame, which
+some password managers add. The agent keeps the tab and is told why the page is out
+of reach; it can open another address there or go back, and carries on by itself if
+the frame goes away. To let it use such a page, turn that extension off for the site.
 
 On a large page, `read` takes a goal, such as `m.browser read 'invoice 42'`, and
 returns only the parts whose words match; without one it returns an outline, and

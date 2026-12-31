@@ -14,7 +14,7 @@ if [[ -z ${CINNAMON_BROWSER_TEST-} ]]; then
   [[ -d /usr/share/google-chrome/extensions ]] && binds+=(--bind "$d/chrome" /usr/share/google-chrome/extensions)
   [[ -d /usr/share/chromium/extensions ]] && binds+=(--bind "$d/chromium" /usr/share/chromium/extensions)
   bwrap --dev-bind / / "${binds[@]}" --unshare-pid --proc /proc --die-with-parent \
-    env CINNAMON_BROWSER_TEST="$d" HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" XDG_STATE_HOME="$d/home/state" \
+    env -u CINNAMON_AGENT_ID CINNAMON_BROWSER_TEST="$d" HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" XDG_STATE_HOME="$d/home/state" \
     PATH="$d/bin:/usr/bin:/bin" bash "$0" "$browser" "$cinnamon"
   exit
 fi
@@ -43,6 +43,17 @@ cat >"$d/www/card.html" <<'H'
 <button onclick="out.textContent='paid '+n.value+event.isTrusted">Pay</button><p id=out></p>
 <iframe title=Deep src="http://127.0.0.1:8931/inner.html" width=300 height=80></iframe>
 H
+# Another extension, which puts a frame of its own in some pages.
+mkdir "$d/other"
+cat >"$d/other/manifest.json" <<'H'
+{"manifest_version":3,"name":"Other","version":"1","content_scripts":[{"matches":["http://127.0.0.1/foreign*"],"js":["c.js"]}],"web_accessible_resources":[{"resources":["f.html"],"matches":["<all_urls>"]}]}
+H
+echo '<p>Vault</p>' >"$d/other/f.html"
+cat >"$d/other/c.js" <<'H'
+const add = () => { const f = document.createElement('iframe'); f.src = chrome.runtime.getURL('f.html'); document.body.append(f); return f; };
+setTimeout(() => { const f = add(); if (location.search === '?brief') setTimeout(() => f.remove(), 1500); }, 1000);
+H
+echo '<title>Foreign</title><label>Email <input></label><button onclick="this.textContent=event.isTrusted">Send</button>' >"$d/www/foreign.html"
 cat >"$d/browser.py" <<'P'
 # Starts the browser on a debugging pipe; SIGUSR1 presses the toolbar button,
 # and SIGUSR2 looks at the page named in `ask` the way the user would see it.
@@ -77,6 +88,7 @@ def look(*_):
     call("Target.detachFromTarget", sessionId=session)
     open(f"{here}/look.part", "wb").write(base64.b64decode(image))
     os.rename(f"{here}/look.part", f"{here}/look.png")
+print(call("Extensions.loadUnpacked", path=os.path.dirname(sys.argv[0]) + "/other"), flush=True)
 signal.signal(signal.SIGUSR1, press)
 signal.signal(signal.SIGUSR2, look)
 while True: signal.pause()
@@ -107,7 +119,7 @@ has "$(look two.html)" b5541c
 shared=$(b tabs); [[ $shared == *Two* ]] || tail -c 1500 "$d/log"; has "$shared" 'Two'; has "$(b read)" 'Second page'
 kill -USR1 $driver; sleep 1
 has "$(look two.html)" ffffff
-has "$(b tabs)" 'no tabs'; has "$(b -t "${shared%%[ :]*}" read 2>&1 || true)" 'no such driven tab'
+has "$(b tabs)" 'no tabs'; has "$(b -t "${shared%%[ :]*}" read 2>&1 || true)" 'the user took it back'
 has "$(b open http://127.0.0.1:8931/)" 'Shop'
 has "$(b read)" 'Inner page'; b click Inner >/dev/null; has "$(b read)" 'pressed'
 page=$(b read); has "$page" '# Order'; has "$page" 'text "Email"'; has "$page" '(filled)'
@@ -213,7 +225,10 @@ as ann type Email half@done >/dev/null
 again=$(as ann open http://127.0.0.1:8931/); has "$again" 'left as it was'; same "$(tab "$again")" "$ann" 'the same page stays in its tab'
 has "$(as ann read)" 'half@done'
 bob=$(tab "$(as bob open http://127.0.0.1:8931/two.html)"); other "$bob" "$ann" 'another agent gets a tab of its own'
-has "$(as ann -t "$ann" read)" 'half@done'
+has "$(as ann read)" 'half@done'; has "$(as bob read)" 'Second page'
+has "$(as ann tabs)" "$ann (current)"; has "$(as bob tabs)" "$bob (current)"
+has "$(as eve read 2>&1 || true)" 'no such driven tab'
+has "$(as bob -t "$ann" read)" 'half@done'; has "$(as bob read)" 'half@done'; has "$(as bob -t "$bob" read)" 'Second page'
 again=$(as ann open http://127.0.0.1:8931/ --reload); same "$(tab "$again")" "$ann" 'a reload stays in the tab'
 [[ $(as ann read) != *half@done* ]] || { echo 'FAILED: it did not reload'; exit 1; }
 as ann type Email hash@x >/dev/null; as ann eval 'location.hash="part"' >/dev/null
@@ -226,12 +241,49 @@ as ann open http://127.0.0.1:1/ >/dev/null 2>&1 && { echo 'FAILED: opened a dead
 as ann open http://127.0.0.1:1/ >/dev/null 2>&1 && { echo 'FAILED: took a failed page for an open one'; exit 1; }
 has "$(as ann open http://127.0.0.1:8931/missing.html)" 'opened'; has "$(as ann open http://127.0.0.1:8931/missing.html)" 'opened'
 as ann -t "$second" close >/dev/null; same "$(tab "$(as ann open http://127.0.0.1:8931/)")" "$ann" 'a closed tab gives way to the one before'
+as hal open http://127.0.0.1:8931/two.html >/dev/null; as hal open http://127.0.0.1:8931/aim.html >/dev/null
+has "$(as hal back)" 'Two'; has "$(as hal read)" 'Second page'; has "$(as hal back 2>&1 || true)" 'no page to go back to'; as hal close >/dev/null
+# Another extension's frame shuts cinnamon out of the page, but costs no tab.
+foreign=$(tab "$(as fay open http://127.0.0.1:8931/foreign.html)"); sleep 2
+count=$(b tabs | wc -l)
+has "$(as fay read 2>&1 || true)" 'another extension'; has "$(as fay tabs)" "$foreign (current)"
+again=$(as fay open http://127.0.0.1:8931/foreign.html); has "$again" 'another extension'; same "$(tab "$again")" "$foreign" 'opening it again makes no tab'
+same "$(tab "$(as fay open http://127.0.0.1:8931/two.html)")" "$foreign" 'the next page opens in the same tab'; has "$(as fay read)" 'Second page'
+as fay open http://127.0.0.1:8931/foreign.html >/dev/null; sleep 2; has "$(as fay back)" 'Two'; has "$(as fay read)" 'Second page'
+as fay open http://127.0.0.1:8931/foreign.html >/dev/null; sleep 2
+same "$(tab "$(as fay open http://127.0.0.1:8931/foreign.html --reload)")" "$foreign" 'a reload stays there too'
+as fay open 'http://127.0.0.1:8931/foreign.html?brief' >/dev/null; as fay type Email kept@x >/dev/null; sleep 1.2
+has "$(as fay read 2>&1 || true)" 'another extension'; sleep 2
+has "$(as fay read)" 'kept@x'; as fay click Send >/dev/null; has "$(as fay read)" 'button "true"'
+same "$(b tabs | wc -l)" "$count" 'none of that added a tab'
+as fay close >/dev/null; has "$(as fay read 2>&1 || true)" "tab $foreign: it was closed"
 # A tab the user shares is theirs, even when it's the current one.
 [[ -n $(b tabs) ]] && for id in $(b tabs | grep 'two.html' | sed 's/[ :].*//'); do b -t "$id" close >/dev/null; done
 kill -USR1 $driver; sleep 2
 theirs=$(b tabs | grep 'two.html' | sed 's/[ :].*//'); has "$(b tabs)" "$theirs (current)"
+has "$(as ann read)" 'Shop'; has "$(as dan read)" 'Second page'
 same "$(tab "$(as ann open http://127.0.0.1:8931/aim.html)")" "$ann" 'a shared tab is not taken over'
 other "$(tab "$(as cy open http://127.0.0.1:8931/aim.html)")" "$theirs" 'nor by an agent without a tab'
 has "$(b tabs)" "$theirs: Two"
+# An extension from before agents had names refuses the name, having done nothing.
+mkdir -p "$d/old/cinnamon/browser"
+python3 - "$d/old/cinnamon/browser/1.sock" "$d/old/asked" <<'P' &
+import json, socket, struct, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen()
+while True:
+    c, _ = s.accept()
+    head = c.recv(4, socket.MSG_WAITALL)
+    if len(head) < 4: continue
+    args = json.loads(c.recv(struct.unpack("<I", head)[0], socket.MSG_WAITALL))
+    open(sys.argv[2], "a").write(json.dumps(args) + "\n")
+    ok = args[0] in ("open", "nread")
+    reply = json.dumps({"id": 1, "ok": ok, "text": "opened\ntab 5: Old http://a.test/" if ok else "see m.browser usage"}).encode()
+    c.sendall(struct.pack("<I", len(reply)) + reply); c.close()
+P
+for _ in $(seq 50); do [[ -S $d/old/cinnamon/browser/1.sock ]] && break; sleep .1; done
+aged() { XDG_STATE_HOME="$d/old" as ann "$@"; }
+has "$(aged open http://a.test/)" 'older cinnamon extension'
+[[ $(grep -c '^\["open"' "$d/old/asked") == 1 ]] || { echo 'FAILED: an old extension opened twice'; exit 1; }
+[[ $(aged read) != *older* ]] && echo 'ok only open mentions an old extension'
 "$cinnamon" browser uninstall
 [[ -z $(ls "$d/chrome" "$d/chromium" | grep json || true) ]] && echo 'ok uninstall removes registration'
