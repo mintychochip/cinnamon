@@ -129,3 +129,7 @@ To release, set the same version in `build.zig.zon` and `version_string` in
 workflow by hand builds and packs without publishing.
 `zig build docs` builds the docs as a website in `zig-out/docs`; new pages and
 sections also need a line in `nav` in `docs/build.zig`.
+
+## License
+
+[MIT](LICENSE)

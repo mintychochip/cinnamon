@@ -44,6 +44,7 @@ def main():
     (out / "package.json").write_text(json.dumps(package, indent=2) + "\n")
     shutil.copy(ROOT / "npm/cmn.sh", out)
     shutil.copy(ROOT / "README.md", out)
+    shutil.copy(ROOT / "LICENSE", out)
     print(f"{package['name']}@{package['version']}")
 
 
