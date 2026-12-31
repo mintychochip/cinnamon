@@ -861,11 +861,14 @@ pub const Repo = struct {
         /// used again once its file is gone. One made after git looked is
         /// another file.
         fn is(e: Indexed, stat: linux.Statx) bool {
-            // As the C library packs a device's two numbers.
-            const major: u64 = stat.dev_major;
-            const minor: u64 = stat.dev_minor;
-            const dev = (major & 0xfff) << 8 | minor & 0xff | (minor & ~@as(u64, 0xff)) << 12;
-            return e.ino == @as(u32, @truncate(stat.ino)) and e.dev == @as(u32, @truncate(dev)) and nanoseconds(stat.btime) <= e.ctime;
+            return e.ino == @as(u32, @truncate(stat.ino)) and e.dev == device(stat.dev_major, stat.dev_minor) and nanoseconds(stat.btime) <= e.ctime;
+        }
+
+        /// As the C library packs a device's two numbers, in the half the
+        /// index keeps. `&` and `|` bind equally here, so each mask needs its
+        /// own parentheses.
+        fn device(major: u64, minor: u64) u32 {
+            return @truncate(((major & 0xfff) << 8) | (minor & 0xff) | ((minor & ~@as(u64, 0xff)) << 12));
         }
     };
 
@@ -2665,6 +2668,13 @@ test "what was saved before the turn's first tool isn't the turn's" {
     try expectPaths(&.{ "b", "c", "mode" }, plan.left);
     try testing.expectEqual(@as(usize, 5), outcome.restored.items.len);
     try testing.expectEqualStrings("mine1mine.git b c mode src ", try f.ask("cat b src/a c; test -x mode; ls -A | tr '\\n' ' '"));
+}
+
+test "a disk's number matches the one git keeps" {
+    try testing.expectEqual(@as(u32, 45), Repo.Indexed.device(0, 45));
+    try testing.expectEqual(@as(u32, 2049), Repo.Indexed.device(8, 1));
+    try testing.expectEqual(@as(u32, 66305), Repo.Indexed.device(259, 1));
+    try testing.expectEqual(@as(u32, 0x100801), Repo.Indexed.device(8, 257));
 }
 
 test "a file the turn renamed and then edited goes once its old name is back" {
