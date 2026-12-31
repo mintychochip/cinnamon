@@ -1061,6 +1061,7 @@ test {
     _ = @import("tools/job.zig");
     _ = sandbox;
     _ = lsp;
+    _ = @import("tools/lsp_diagnostics.zig");
     _ = mcp;
     _ = @import("browser/browser_install.zig");
     _ = script;

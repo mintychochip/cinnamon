@@ -674,6 +674,17 @@ on, incoming mail also carries up to eight recent native edit paths from
 this conversation, so a task switch need not erase attribution. This reminder follows the saved conversation on resume, reload and compatible
 model switches, and resets for a new conversation.
 
+In an interactive session, a result can also end with up to five compiler or
+type errors its edits caused, from the [language servers](extending.md#language-servers)
+already running for colours. Only errors the file didn't have before are called
+new. A file with nothing to compare against gets its errors as they are now.
+The wait is under 250 ms for all files together, and there is none without an
+edited file that a running server handles, or while that server is resting. An
+answer that is late or about older text is left out, so no note doesn't mean no
+errors. `typescript-language-server` waits about 350 ms before it checks, so
+its errors show when the script runs that long after its edit, as with a
+check. A server that keeps missing the wait is waited for less and less often.
+
 `m.agent --async NAME --deliverable patch` launches a tmux job and reports
 completion and the output tail via inbox. Wait before ending a one-shot run.
 Async launch from inside VFS is unsupported. The default deliverable is

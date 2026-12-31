@@ -1,4 +1,5 @@
-//! Language servers for file-card colours and explicit semantic renames.
+//! Language servers for file-card colours, the errors an edit causes and
+//! explicit semantic renames.
 //!
 //! A server starts when a script first touches a file it understands and
 //! stays up for the session. Every wait is short and every failure means the
@@ -14,6 +15,7 @@ const posix = @import("platform").posix;
 const tui = @import("tui");
 const change = @import("change.zig");
 const rename = @import("lsp_rename.zig");
+const Diagnostics = @import("lsp_diagnostics.zig");
 const Trace = @import("../core/trace.zig");
 
 const Def = struct {
@@ -75,6 +77,15 @@ const answer_ms = 250;
 /// After a missed answer the cards stop waiting for a while, so a server
 /// that's still indexing costs one pause rather than one per edit.
 const rest_ms = 3000;
+/// The most a tool result waits for errors, over every file and server.
+const errors_ms = 220;
+/// Then what has already arrived is read, all of it inside 250.
+const reading_ms = 15;
+/// Other files' errors tend to come right behind the edited one's.
+const trailing_ms = 15;
+/// Too little time left to send a file: running out half way ends the server.
+const send_floor_ms = 120;
+const max_unopened = 16;
 const max_source = 1024 * 1024;
 const max_message = 32 * 1024 * 1024;
 const read_bytes = 64 * 1024;
@@ -97,8 +108,14 @@ const Server = struct {
     ready: bool = false,
     resting_until: i64 = 0,
     next_id: i64 = 2,
-    /// Open files and their versions.
-    open: std.StringHashMapUnmanaged(i64) = .empty,
+    /// Open files, their versions and what's wrong with them.
+    files: Diagnostics,
+    /// Tool results in a row that waited for errors and got none, and when
+    /// one may wait again. Slow servers are still heard if they're done.
+    misses: u6 = 0,
+    no_wait_until: i64 = 0,
+    /// Files read before the server was up, to open once it is.
+    unopened: std.ArrayList([]const u8) = .empty,
 };
 
 pub const Pool = struct {
@@ -108,6 +125,8 @@ pub const Pool = struct {
     servers: [defs.len]?Server = @splat(null),
     /// Missing or broken; not tried again this session.
     failed: [defs.len]bool = @splat(false),
+    /// Time `beforeTools` took out of the next result's wait.
+    spent_ms: i64 = 0,
 
     /// Stops every server. A later card starts them again.
     pub fn stop(p: *Pool) void {
@@ -118,6 +137,7 @@ pub const Pool = struct {
         const s = if (p.servers[i]) |*s| s else return;
         s.child.kill(p.io);
         s.in.deinit(p.gpa);
+        s.files.deinit();
         s.arena.deinit();
         p.servers[i] = null;
     }
@@ -144,8 +164,14 @@ pub const Pool = struct {
         const resting = now < s.resting_until;
         if (!s.ready) {
             const wait: i64 = if (reading or resting) 0 else start_ms;
-            const reply = p.receive(TokenResult, arena, s, 1, now + wait, false) catch |err|
-                return if (err == error.Timeout and (reading or resting)) "" else err;
+            const reply = p.receive(TokenResult, arena, s, 1, now + wait, false) catch |err| {
+                if (err != error.Timeout or !(reading or resting)) return err;
+                if (reading and s.unopened.items.len < max_unopened) {
+                    const a = s.arena.allocator();
+                    try s.unopened.append(a, try std.fs.path.resolve(a, &.{ try workingDir(arena, p.io), report.path }));
+                }
+                return "";
+            };
             try p.initialized(arena, s, reply);
         }
         if (!reading and report.added == 0) return "";
@@ -154,25 +180,17 @@ pub const Pool = struct {
         // comparing the lines below catches a file of the same name.
         const cwd = try workingDir(arena, p.io);
         const path = try std.fs.path.resolve(arena, &.{ cwd, report.path });
-        const uri = try fileUri(arena, path);
-        const open_version = s.open.getPtr(uri);
-        if (reading and open_version != null) return "";
+        const doc = try s.files.get(path);
+        if (reading and doc.open) return "";
+        const stamp: Diagnostics.Stamp = .of(Io.Dir.cwd().statFile(p.io, path, .{}) catch return "");
         const text = Io.Dir.cwd().readFileAlloc(p.io, path, arena, .limited(max_source)) catch return "";
         if (!std.unicode.utf8ValidateSlice(text)) return "";
+        // What it said about the text this replaces.
+        try p.pump(arena, s, nowMs(), nowMs() + trailing_ms, false);
         const deadline = nowMs() + answer_ms;
-        if (open_version) |version| {
-            version.* += 1;
-            try p.send(arena, s, .{ .method = "textDocument/didChange", .params = .{
-                .textDocument = .{ .uri = uri, .version = version.* },
-                .contentChanges = .{.{ .text = text }},
-            } }, deadline);
-        } else {
-            const a = s.arena.allocator();
-            try s.open.put(a, try a.dupe(u8, uri), 1);
-            try p.send(arena, s, .{ .method = "textDocument/didOpen", .params = .{
-                .textDocument = .{ .uri = uri, .languageId = language, .version = 1, .text = text },
-            } }, deadline);
-        }
+        const uri = try fileUri(arena, path);
+        doc.language = language;
+        try p.sendText(arena, s, doc, text, stamp, if (reading) .read else .edit, deadline);
         if (reading or resting) return "";
         const id = s.next_id;
         s.next_id += 1;
@@ -180,6 +198,162 @@ pub const Pool = struct {
         const reply = try p.receive(TokenResult, arena, s, id, deadline, false);
         const data = (reply.result orelse return "").data orelse return "";
         return lineMarks(arena, text, try classify(arena, text, data, s.legend, s.utf8), report);
+    }
+
+    /// Opens the file or replaces the text the server has.
+    fn sendText(p: *Pool, arena: Allocator, s: *Server, doc: *Diagnostics.Doc, text: []const u8, stamp: Diagnostics.Stamp, why: Diagnostics.Why, deadline: i64) !void {
+        const uri = try fileUri(arena, doc.path);
+        const opening = !doc.open;
+        try s.files.sending(doc, text, stamp, why, nowMs());
+        if (opening) try p.send(arena, s, .{ .method = "textDocument/didOpen", .params = .{
+            .textDocument = .{ .uri = uri, .languageId = doc.language, .version = doc.version, .text = text },
+        } }, deadline) else try p.send(arena, s, .{ .method = "textDocument/didChange", .params = .{
+            .textDocument = .{ .uri = uri, .version = doc.version },
+            .contentChanges = .{.{ .text = text }},
+        } }, deadline);
+    }
+
+    /// Opens the files read while a server was starting, before a script can
+    /// change them, so the errors they came with aren't put down to it.
+    /// Waits for nothing.
+    pub fn beforeTools(p: *Pool, arena: Allocator) void {
+        const from = nowMs();
+        for (0..defs.len) |i| {
+            const s = if (p.servers[i]) |*s| s else continue;
+            if (from < s.resting_until or s.unopened.items.len == 0) continue;
+            p.openRead(arena, s, from + send_floor_ms + reading_ms) catch |err| p.giveUp(i, err);
+        }
+        p.spent_ms = nowMs() - from;
+    }
+
+    fn openRead(p: *Pool, arena: Allocator, s: *Server, deadline: i64) !void {
+        if (!s.ready) try p.initialized(arena, s, try p.receive(TokenResult, arena, s, 1, nowMs(), false));
+        while (s.unopened.pop()) |path| {
+            const doc = try s.files.get(path);
+            _, doc.language = serverFor(path) orelse continue;
+            if (!doc.open) try p.refresh(arena, s, doc, .read, deadline);
+        }
+    }
+
+    /// A note on the errors these edits caused, for the end of their tool
+    /// result. Null when there are none, or no answer in time. It starts no
+    /// server: only one already running for colours is asked.
+    pub fn newErrors(p: *Pool, arena: Allocator, edited: []const []const u8) ?[]const u8 {
+        const deadline = nowMs() + errors_ms - p.spent_ms;
+        p.spent_ms = 0;
+        var asked: [defs.len]bool = @splat(false);
+        for (edited) |path| {
+            const i, _ = serverFor(path) orelse continue;
+            const s = if (p.servers[i]) |*s| s else continue;
+            asked[i] = s.ready and nowMs() >= s.resting_until;
+        }
+        if (std.mem.findScalar(bool, &asked, true) == null) return null;
+        const root = workingDir(arena, p.io) catch return null;
+        // Every server gets the files before any is waited for.
+        for (&asked, 0..) |*ask_it, i| if (ask_it.*) p.sendEdited(arena, i, root, edited, deadline) catch |err| {
+            ask_it.* = false;
+            p.giveUp(i, err);
+        };
+        var new: std.ArrayList(Diagnostics.Found) = .empty;
+        var now: std.ArrayList(Diagnostics.Found) = .empty;
+        for (asked, 0..) |ask_it, i| if (ask_it) {
+            const s = &p.servers[i].?;
+            p.awaitErrors(arena, s, root, deadline) catch |err| {
+                p.giveUp(i, err);
+                continue;
+            };
+            s.files.collect(arena, &new, &now) catch return null;
+        };
+        return Diagnostics.note(arena, root, new.items, now.items) catch null;
+    }
+
+    fn giveUp(p: *Pool, i: usize, err: anyerror) void {
+        if (err == error.Timeout) return;
+        p.drop(i);
+        p.failed[i] = true;
+    }
+
+    /// Brings the server up to date with the disk, then has it answer for
+    /// each edited file with every other change in place.
+    fn sendEdited(p: *Pool, arena: Allocator, i: usize, root: []const u8, edited: []const []const u8, deadline: i64) !void {
+        const s = &p.servers[i].?;
+        for (s.files.docs.values()) |doc| doc.wanted = false;
+        try p.pump(arena, s, nowMs(), deadline + reading_ms, false);
+        // Commands change files too, and an error from their old text would
+        // be a false one.
+        for (s.files.docs.values()) |doc| if (doc.open) {
+            try p.refresh(arena, s, doc, .edit, deadline);
+        };
+        var docs: std.ArrayList(*Diagnostics.Doc) = .empty;
+        for (edited) |name| {
+            const at, const language = serverFor(name) orelse continue;
+            if (at != i) continue;
+            const doc = try s.files.get(try std.fs.path.resolve(arena, &.{ root, name }));
+            doc.language = language;
+            if (!doc.open) try p.refresh(arena, s, doc, .edit, deadline);
+            if (doc.open) try docs.append(arena, doc);
+        }
+        for (docs.items) |doc| {
+            if (doc.epoch != s.files.epoch) try p.refresh(arena, s, doc, .again, deadline);
+            doc.wanted = doc.open;
+        }
+    }
+
+    /// Sends the file as it is on disk, unless an `edit` left it alone.
+    fn refresh(p: *Pool, arena: Allocator, s: *Server, doc: *Diagnostics.Doc, why: Diagnostics.Why, deadline: i64) !void {
+        if (deadline - nowMs() < send_floor_ms) return error.Timeout;
+        const stat = Io.Dir.cwd().statFile(p.io, doc.path, .{}) catch |err| {
+            if (err != error.FileNotFound or !doc.open) return;
+            s.files.closed(doc);
+            return p.send(arena, s, .{ .method = "textDocument/didClose", .params = .{
+                .textDocument = .{ .uri = try fileUri(arena, doc.path) },
+            } }, deadline);
+        };
+        const stamp: Diagnostics.Stamp = .of(stat);
+        if (why == .edit and doc.open and std.meta.eql(stamp, doc.stamp)) return;
+        if (stat.kind != .file) return;
+        const text = Io.Dir.cwd().readFileAlloc(p.io, doc.path, arena, .limited(max_source)) catch return error.Timeout;
+        if (!std.unicode.utf8ValidateSlice(text)) return error.Timeout;
+        if (deadline - nowMs() < send_floor_ms) return error.Timeout;
+        try p.sendText(arena, s, doc, text, stamp, why, deadline);
+    }
+
+    fn awaitErrors(p: *Pool, arena: Allocator, s: *Server, root: []const u8, deadline: i64) !void {
+        const limit = deadline + reading_ms;
+        const patient = nowMs() >= s.no_wait_until;
+        try p.pump(arena, s, if (patient) deadline else nowMs(), limit, true);
+        if (!patient) return;
+        if (s.files.waiting()) {
+            s.no_wait_until = nowMs() + (@as(i64, rest_ms) << @min(s.misses, 6));
+            s.misses +|= 1;
+            return;
+        }
+        s.misses = 0;
+        try p.pump(arena, s, @min(deadline, nowMs() + trailing_ms), limit, false);
+        for (try s.files.others(arena, root)) |doc| {
+            _, doc.language = serverFor(doc.path) orelse .{ 0, "" };
+            if (doc.language.len > 0) p.refresh(arena, s, doc, .again, deadline) catch |err|
+                if (err == error.Timeout) break else return err;
+            doc.wanted = doc.open;
+            if (!doc.open) Diagnostics.forget(doc);
+        }
+        try p.pump(arena, s, deadline, limit, true);
+    }
+
+    /// Takes in what the server sends until `until`, or until it has
+    /// answered for every wanted file. What has already arrived is read
+    /// even without a wait, but never past `limit`.
+    fn pump(p: *Pool, arena: Allocator, s: *Server, until: i64, limit: i64, comptime for_answers: bool) !void {
+        while (true) {
+            while (try takeMessage(arena, p.gpa, &s.in)) |message| {
+                if (message.method) |method| try p.respond(arena, s, message, method, limit + 10, false);
+                if (nowMs() >= limit) return;
+            }
+            if (for_answers and !s.files.waiting()) return;
+            var fds = [_]posix.pollfd{.{ .fd = s.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, @intCast(@max(0, until - nowMs()))) == 0) return;
+            try p.fill(s);
+        }
     }
 
     fn start(p: *Pool, arena: Allocator, i: usize, comptime for_rename: bool, deadline: i64) !void {
@@ -200,7 +374,7 @@ pub const Pool = struct {
             child.kill(p.io);
             return error.NoPipe;
         }
-        p.servers[i] = .{ .child = child, .arena = .init(p.gpa) };
+        p.servers[i] = .{ .child = child, .arena = .init(p.gpa), .files = .{ .gpa = p.gpa } };
         const root = try fileUri(arena, try workingDir(arena, p.io));
         try p.send(arena, &p.servers[i].?, .{ .id = 1, .method = "initialize", .params = .{
             .processId = linux.getpid(),
@@ -214,7 +388,7 @@ pub const Pool = struct {
             } else .{
                 .general = .{ .positionEncodings = .{ "utf-8", "utf-16" } },
                 .workspace = .{ .configuration = true },
-                .textDocument = .{ .semanticTokens = .{
+                .textDocument = .{ .publishDiagnostics = .{ .versionSupport = true }, .semanticTokens = .{
                     .requests = .{ .full = true },
                     .tokenTypes = classes.keys(),
                     .tokenModifiers = [0][]const u8{},
@@ -273,39 +447,46 @@ pub const Pool = struct {
     }
 
     /// The reply to `id`. What the server asks meanwhile gets an answer, and
-    /// its notifications and late replies are dropped.
+    /// its late replies are dropped.
     fn receive(p: *Pool, comptime Result: type, arena: Allocator, s: *Server, id: i64, deadline: i64, comptime for_rename: bool) !Message(Result) {
         while (true) {
             if (for_rename and nowMs() >= deadline) return error.Timeout;
             while (try takeResult(Result, arena, p.gpa, &s.in)) |message| {
                 if (for_rename and nowMs() >= deadline) return error.Timeout;
-                const its_id = message.id;
                 if (message.method) |method| {
-                    if (its_id == .null) continue;
-                    const items = field(message.params, "items");
-                    const until = if (for_rename) deadline else nowMs() + answer_ms;
-                    if (items == .array and (!for_rename or std.mem.eql(u8, method, "workspace/configuration"))) {
-                        const nulls = try arena.alloc(?u8, items.array.items.len);
-                        @memset(nulls, null);
-                        try p.send(arena, s, .{ .id = its_id, .result = nulls }, until);
-                    } else if (for_rename and std.mem.eql(u8, method, "workspace/applyEdit")) {
-                        try p.send(arena, s, .{ .id = its_id, .result = .{
-                            .applied = false,
-                            .failureReason = "Return the edits in the rename response instead",
-                        } }, until);
-                    } else if (for_rename and std.mem.eql(u8, method, "workspace/workspaceFolders")) {
-                        const root = try fileUri(arena, try workingDir(arena, p.io));
-                        try p.send(arena, s, .{ .id = its_id, .result = .{.{ .uri = root, .name = "project" }} }, until);
-                    } else if (for_rename) {
-                        try p.send(arena, s, .{ .id = its_id, .@"error" = .{ .code = -32601, .message = "Method not supported" } }, until);
-                    } else {
-                        try p.send(arena, s, .{ .id = its_id, .result = @as(?u8, null) }, until);
-                    }
-                } else if (its_id == .integer and its_id.integer == id) return message;
+                    try p.respond(arena, s, message, method, if (for_rename) deadline else nowMs() + answer_ms, for_rename);
+                } else if (message.id == .integer and message.id.integer == id) return message;
             }
             var fds = [_]posix.pollfd{.{ .fd = s.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
             if (try posix.poll(&fds, @intCast(@max(0, deadline - nowMs()))) == 0) return error.Timeout;
             try p.fill(s);
+        }
+    }
+
+    /// Answers what the server asks, and keeps the errors it announces.
+    fn respond(p: *Pool, arena: Allocator, s: *Server, message: anytype, method: []const u8, until: i64, comptime for_rename: bool) !void {
+        const its_id = message.id;
+        if (its_id == .null) {
+            if (!for_rename and std.mem.eql(u8, method, "textDocument/publishDiagnostics")) try s.files.published(arena, message.params);
+            return;
+        }
+        const items = field(message.params, "items");
+        if (items == .array and (!for_rename or std.mem.eql(u8, method, "workspace/configuration"))) {
+            const nulls = try arena.alloc(?u8, items.array.items.len);
+            @memset(nulls, null);
+            try p.send(arena, s, .{ .id = its_id, .result = nulls }, until);
+        } else if (for_rename and std.mem.eql(u8, method, "workspace/applyEdit")) {
+            try p.send(arena, s, .{ .id = its_id, .result = .{
+                .applied = false,
+                .failureReason = "Return the edits in the rename response instead",
+            } }, until);
+        } else if (for_rename and std.mem.eql(u8, method, "workspace/workspaceFolders")) {
+            const root = try fileUri(arena, try workingDir(arena, p.io));
+            try p.send(arena, s, .{ .id = its_id, .result = .{.{ .uri = root, .name = "project" }} }, until);
+        } else if (for_rename) {
+            try p.send(arena, s, .{ .id = its_id, .@"error" = .{ .code = -32601, .message = "Method not supported" } }, until);
+        } else {
+            try p.send(arena, s, .{ .id = its_id, .result = @as(?u8, null) }, until);
         }
     }
 };

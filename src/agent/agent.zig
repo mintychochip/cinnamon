@@ -859,6 +859,7 @@ pub const Agent = struct {
             var failed_scripts: usize = 0;
             var checklist_closed = false;
             if (reply.calls.items.len > 0) if (a.before_tools) |hook| hook.run(hook.ctx);
+            if (reply.calls.items.len > 0) if (a.out.servers) |servers| servers.beforeTools(arena);
             for (reply.calls.items) |*c| {
                 var list_was_done = a.out.todoDone();
                 // Each time, since compaction can reload the project.
@@ -944,6 +945,10 @@ pub const Agent = struct {
                 if (!list_was_done and a.out.todoDone()) checklist_closed = true;
                 try results.append(arena, result);
                 try a.out.emit(.{ .tool_end = .{ .id = c.id.items, .name = c.name.items, .ok = result.ok, .output = result.text } });
+                if (a.out.servers) |servers| if (!interrupt.requested()) if (servers.newErrors(arena, evidence.edited_files.items)) |errors| {
+                    const kept = &results.items[results.items.len - 1];
+                    kept.text = try std.mem.concat(arena, u8, &.{ kept.text, errors });
+                };
             }
             // Only the model needs the nudge: the terminal and trace already
             // have the result as it was.

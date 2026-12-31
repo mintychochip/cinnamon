@@ -205,7 +205,8 @@ stops with the session. Automatic highlighting only runs in interactive
 sessions, not in `-p`, `--json`, `--serve` or subagents. Starting may hold
 a card up for 0.4s and an answer for 0.25s; after a miss, cards stop
 waiting for 3s. Without an answer, and for removed lines, the built-in
-highlighter's colours stand. `CINNAMON_LSP=0` turns automatic highlighting off.
+highlighter's colours stand. The same servers tell the model about
+[errors its edits cause](how-it-works.md). `CINNAMON_LSP=0` turns both off.
 
 Nothing is installed until you run `cmn lsp install`. It uses the toolchain
 each server belongs to: `zig`, `rustup`, `go`, `npm` and `uv`, skipping any you

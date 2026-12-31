@@ -104,6 +104,7 @@ python3 tests/skills.py        # skill loading; needs pexpect
 python3 tests/secrets.py       # hidden keys; needs pexpect
 python3 tests/secret_sources.py  # keys used by location
 python3 tests/lsp_rename.py    # language server renames
+python3 tests/lsp_errors.py    # errors after an edit; needs pexpect
 python3 tests/mcp.py           # MCP servers, mocked
 python3 tests/trace_replay.py  # run timelines from made-up logs
 tests/browser.sh               # real Chrome; needs bubblewrap
