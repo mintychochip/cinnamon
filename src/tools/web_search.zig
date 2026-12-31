@@ -18,6 +18,7 @@ const auth = @import("../provider/auth.zig");
 const json = @import("../core/json.zig");
 const sse = @import("../provider/sse.zig");
 const tools = @import("tools.zig");
+const change = @import("change.zig");
 const Trace = @import("../core/trace.zig");
 const Tokens = @import("../core/usage.zig").Tokens;
 const spending = @import("../core/spending.zig");
@@ -150,6 +151,8 @@ pub const Env = struct {
     /// `defaultTimeoutMs(provider)` (60s LLM-backed, 20s direct API/scraper).
     timeout_ms: ?u32 = null,
     record_usage: bool = false,
+    /// Tell the transcript what was found, over the script's progress pipe.
+    report: bool = false,
 };
 
 const SearchError = error{ OutOfMemory, Search, WriteFailed };
@@ -303,6 +306,7 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         .env = env,
         .auth = &a,
         .record_usage = true,
+        .report = true,
     };
     return run(&search_env, opts);
 }
@@ -354,6 +358,7 @@ pub fn run(e: *const Env, opts: Options) error{OutOfMemory}!tools.Result {
             continue;
         }
 
+        if (e.report) change.sendLine(e.arena, try encodeReport(e.arena, opts.query, final_resp.sources));
         return .{
             .ok = true,
             .text = try formatForLlm(e.arena, &final_resp, filtered.dropped),
@@ -373,6 +378,64 @@ pub fn run(e: *const Env, opts: Options) error{OutOfMemory}!tools.Result {
         try out.print(e.arena, "{s}: {s}", .{ @tagName(f.provider), f.message });
     }
     return .{ .ok = false, .text = out.items };
+}
+
+/// Sources a search row has room to list.
+pub const max_reported = 5;
+
+/// `web`, pid, how many sources, the query, then a title and URL for each
+/// of the first few. The limits keep the line inside one 4096-byte write.
+/// It goes to whoever is watching, so a search still shows its results
+/// when the script pipes or captures the text.
+fn encodeReport(arena: Allocator, query: []const u8, sources: []const Source) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "web\t{d}\t{d}\t", .{ linux.getpid(), sources.len });
+    try appendReportField(&out, arena, query, 300);
+    for (sources[0..@min(sources.len, max_reported)]) |source| {
+        try out.append(arena, '\t');
+        try appendReportField(&out, arena, source.title, 160);
+        try out.append(arena, '\t');
+        // Half a URL opens the wrong page, so a huge one leaves its site.
+        const url = source.url;
+        const site = if (std.mem.find(u8, url, "://")) |at| std.mem.findAnyPos(u8, url, at + 3, "/?#") orelse url.len else 0;
+        try appendReportField(&out, arena, if (url.len <= 500) url else url[0..site], 500);
+    }
+    return out.items;
+}
+
+fn appendReportField(out: *std.ArrayList(u8), arena: Allocator, text: []const u8, limit: usize) error{OutOfMemory}!void {
+    const start = out.items.len;
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        if (out.items.len > start) try out.append(arena, ' ');
+        try out.appendSlice(arena, word);
+        if (out.items.len - start > limit) break;
+    }
+    if (out.items.len - start <= limit) return;
+    var end = start + limit - "…".len;
+    while (end > start and out.items[end] & 0xC0 == 0x80) end -= 1;
+    out.shrinkRetainingCapacity(end);
+    try out.appendSlice(arena, "…");
+}
+
+test "a search report fits one pipe write" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var long: std.ArrayList(u8) = .empty;
+    for (0..400) |_| try long.appendSlice(a, "é");
+    const path: [600]u8 = @splat('x');
+    const huge: Source = .{
+        .title = try std.mem.concat(a, u8, &.{ "a\tb\n", long.items }),
+        .url = try std.mem.concat(a, u8, &.{ "https://example.com/", &path }),
+    };
+    const sources: [9]Source = @splat(huge);
+    const line = try encodeReport(a, long.items, &sources);
+    try std.testing.expect(line.len < 4096);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+    try std.testing.expectEqual(3 + 2 * max_reported, std.mem.countScalar(u8, line, '\t'));
+    try std.testing.expect(std.mem.endsWith(u8, line, "\thttps://example.com"));
+    try std.testing.expect(std.mem.find(u8, line, "\t9\t") != null);
 }
 
 fn hasUsage(t: Tokens) bool {

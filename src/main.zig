@@ -107,8 +107,8 @@ const usage =
     \\model, endpoint, protocol, isolation and tracing defaults; flags and
     \\environment variables win for one run, and credentials aren't settings.
     \\cmn usage reports provider-reported token counts recorded locally; it
-    \\doesn't show a provider's remaining quota. CINNAMON_TRACE=0 or trace off
-    \\in settings turns recording off. Trace analysis shows the 20 most recently
+    \\doesn't show a provider's remaining quota; /usage in a session does.
+    \\CINNAMON_TRACE=0 or trace off in settings turns recording off. Trace analysis shows the 20 most recently
     \\active tasks by default; use --last N to select up to 1000. Trace replay
     \\shows a timeline of the latest run in this directory, or of RUN from cmn
     \\trace list, and where it lost time. --full adds scripts and their output,
@@ -320,7 +320,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer a.deinit();
 
-    // `/usage` asks for the model's context limit in a child it can abandon.
+    // `/context` asks for the model's context limit in a child it can abandon.
     if (first) |word| if (eql(word, "--cinnamon-window")) {
         var in_buf: [4096]u8 = undefined;
         var in = Io.File.stdin().readerStreaming(io, &in_buf);
@@ -367,7 +367,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     // A subscription's use, asked for by a picker that can stop waiting.
-    if (first) |word| if (eql(word, "--cinnamon-limits")) return pick.printLimit(&a, args.next() orelse return 2, out);
+    if (first) |word| if (eql(word, "--cinnamon-plan")) return @import("provider/plans.zig").print(&a, args.next() orelse return 2, out);
 
     if (first) |word| for (commands) |command| if (eql(word, command)) {
         var ui: login.Ui = .{ .out = out, .err = err, .io = io, .arena = arena };
@@ -673,6 +673,7 @@ pub fn main(init: std.process.Init) !u8 {
         try err.flush();
     };
 
+    agent.agy_approval = &saved.agy_approval;
     var inherited: secrets.Store = .{ .gpa = init.gpa, .io = io, .base = init.environ_map, .setting = &saved.secrets };
     defer inherited.deinit();
     // The interactive session puts its own store in place of this one.
@@ -1039,7 +1040,10 @@ test {
     _ = @import("ui/project.zig");
     _ = secrets;
     _ = @import("ui/output.zig");
+    _ = @import("ui/browsing.zig");
+    _ = @import("ui/pulse.zig");
     _ = @import("provider/limits.zig");
+    _ = @import("provider/plans.zig");
     _ = @import("provider/muse.zig");
     _ = @import("provider/antigravity.zig");
     _ = @import("provider/agy_acp.zig");

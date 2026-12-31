@@ -5,8 +5,8 @@ const std = @import("std");
 const tui = @import("tui");
 
 const christmas = [_]tui.Span{
-    .{ .text = "✦ Cinnamon", .style = .{ .fg = .{ .indexed = 114 }, .bold = true } },
-    .{ .text = "  Merry Christmas", .style = .{ .fg = .{ .indexed = 203 }, .bold = true } },
+    .{ .text = "✦ Cinnamon", .style = .{ .fg = tui.colors.festive_green, .bold = true } },
+    .{ .text = "  Merry Christmas", .style = .{ .fg = tui.colors.chart_red, .bold = true } },
 };
 
 /// A blank row either side of the line.
@@ -27,16 +27,16 @@ const wordmark = [_][]const u8{
     "██   ▄▄ ██ ██  ███ ██  ███ ██   ██ ██    ██ ██   ██ ██  ███",
     "▀█████▀ ██ ██   ██ ██   ██ ██   ██ ██    ██ ▀█████▀ ██   ██",
 };
-const gold: tui.Style = .{ .fg = .{ .indexed = 221 }, .bold = true };
-const red: tui.Style = .{ .fg = .{ .indexed = 210 }, .bold = true };
+const gold: tui.Style = .{ .fg = tui.colors.queued, .bold = true };
+const red: tui.Style = .{ .fg = tui.colors.festive_red, .bold = true };
 
 fn fir(view: tui.View) !void {
     const branches = [_][]const u8{ "▄█▄", "▄███▄", "▄█████▄" };
     _ = try view.text(3, 0, "✦", gold);
     for (branches, 0..) |line, i| {
-        _ = try view.text(2 - i, i + 1, line, .{ .fg = .{ .indexed = if (i == 0) 121 else if (i == 1) 79 else 36 } });
+        _ = try view.text(2 - i, i + 1, line, .{ .fg = if (i == 0) tui.colors.fir_light else if (i == 1) tui.colors.command else tui.colors.fir_dark });
     }
-    _ = try view.text(3, 4, "▀", .{ .fg = .{ .indexed = 180 } });
+    _ = try view.text(3, 4, "▀", .{ .fg = tui.colors.parameter });
 }
 
 /// Keep two rows below the greeting free for the snowbank. Smaller
@@ -60,7 +60,7 @@ pub fn welcome(view: tui.View) !void {
         }
     } else {
         const name = "✦ Cinnamon";
-        _ = try view.text((view.cols -| tui.textWidth(name)) / 2, y, name, .{ .fg = .{ .indexed = 114 }, .bold = true });
+        _ = try view.text((view.cols -| tui.textWidth(name)) / 2, y, name, .{ .fg = tui.colors.festive_green, .bold = true });
     }
     const greeting = "Merry Christmas";
     if (height == 1 or view.cols < greeting.len) return;

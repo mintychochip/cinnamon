@@ -25,6 +25,7 @@ const Settings = @import("../config/settings.zig").Settings;
 const SettingsOverlay = @import("settings_overlay.zig").Overlay;
 const theme = @import("theme.zig");
 const usage = @import("../core/usage.zig");
+const plans = @import("../provider/plans.zig");
 const notify = @import("notify.zig");
 const secrets = @import("secrets.zig");
 const image = @import("image.zig");
@@ -37,11 +38,11 @@ const window_wait_ms = 1500; // how long a command holds up for the answer
 const window_poll_ms = 10;
 
 const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = true } };
-const command_style: tui.Style = .{ .fg = .{ .indexed = 79 } };
+const command_style: tui.Style = .{ .fg = tui.colors.command };
 const dim: tui.Style = .{ .dim = true };
 
 const Typing = @import("typing.zig");
-pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, model, mode, wpm, thinking, usage, login, settings, extensions, christmas, pet, reload, help, exit };
+pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, model, mode, wpm, thinking, context, usage, login, settings, extensions, christmas, pet, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .@"resume", .description = "Reopen a saved conversation" },
@@ -63,7 +64,8 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .wpm, .description = "Reply speed: " ++ Typing.range },
     .{ .action = .mode, .description = "Show or switch inference mode" },
     .{ .action = .thinking, .description = "Show or switch thinking level (Shift-Tab)" },
-    .{ .action = .usage, .description = "Show context and tokens" },
+    .{ .action = .context, .description = "Show what fills the context window" },
+    .{ .action = .usage, .description = "Show plan limits and token use" },
     .{ .action = .login, .description = "Sign in to a provider" },
     .{ .action = .settings, .description = "Logins, theme and token stats" },
     .{ .action = .extensions, .description = "List loaded plugins, tools, commands and errors" },
@@ -487,12 +489,14 @@ const ModalRouter = struct {
         if (o.picked) {
             o.picked = false;
             self.connection.pending = true;
-            self.connection.told = false;
             if (!interrupt.idle.load(.seq_cst)) return o.note(" · from the next prompt");
             switch (try self.connection.switchPicked(self.agent, o.saved)) {
                 .none => {},
-                .switched => try o.note(" · in use now"),
-                .waits => try o.note(" · starts with /new (this chat uses another API)"),
+                .switched => {
+                    try o.note(" · in use now");
+                    var buf: [160]u8 = undefined;
+                    try o.note(switchNote(&buf, self.connection.moved));
+                },
                 .failed => {
                     try o.note(" · this session couldn't switch to it");
                     if (self.connection.problem) |why| if (!o.open) try o.reopen(why);
@@ -542,12 +546,12 @@ pub const Connection = struct {
     carried: ?reload.State = null,
     /// A model picked in `/model` that the session hasn't moved to yet.
     pending: bool = false,
-    /// Whether the transcript already says why it's still waiting.
-    told: bool = false,
+    /// What the last switch did to the conversation.
+    moved: Agent.Switch = .{},
 
     /// Moves to the saved selection. It was picked here, so it outranks
     /// the flags and variables the session was launched with.
-    fn switchPicked(c: *Connection, agent: *Agent, saved: *Settings) !enum { none, switched, waits, failed } {
+    fn switchPicked(c: *Connection, agent: *Agent, saved: *Settings) !enum { none, switched, failed } {
         if (!c.pending) return .none;
         saved.load() catch return .failed;
         c.auth.store.load(c.auth.arena, c.auth.io) catch return .failed;
@@ -572,14 +576,13 @@ pub const Connection = struct {
             },
             else => |e| return e,
         };
-        const moved = agent.switchModel(config) catch |err| switch (err) {
+        c.moved = agent.switchModel(config) catch |err| switch (err) {
             error.UnexpectedCharacter, error.InvalidFormat, error.InvalidPort => {
                 c.pending = false;
                 return .failed;
             },
             else => |e| return e,
         };
-        if (!moved) return .waits;
         c.pending = false;
         c.choice = choice;
         c.label = try label(c.auth.arena, &config);
@@ -590,7 +593,7 @@ pub const Connection = struct {
         return .switched;
     }
 
-    /// Asks the provider's model list the first time `/usage` needs it. A
+    /// Asks the provider's model list the first time `/context` needs it. A
     /// child does the request, so a silent endpoint costs a bounded wait
     /// rather than the session; a failed lookup is tried again next time.
     fn contextWindow(c: *Connection, gpa: Allocator, agent: *Agent) ?u64 {
@@ -650,7 +653,7 @@ pub const Connection = struct {
 
     fn lookUpWindow(c: *Connection, gpa: Allocator, agent: *Agent) !void {
         // The composer's meter may already have this running. Waiting on
-        // that child keeps `/usage` to the one request it always made,
+        // that child keeps `/context` to the one request it always made,
         // rather than asking the same endpoint twice at once.
         if (c.window_job == null) {
             c.window_tried = true;
@@ -754,7 +757,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     ed.showPet(saved.petEnabled());
     // The overlay lives in the editor, so it opens from the same input
     // poll that runs during a turn. Work behind it never waits.
-    var settings: SettingsOverlay = .{ .gpa = gpa, .saved = saved, .signed_out = connection.problem != null, .active_label = connection.label };
+    var settings: SettingsOverlay = .{ .gpa = gpa, .saved = saved, .signed_out = connection.problem != null, .active_label = connection.label, .graphics = logos.graphics(connection.auth.env) };
     defer settings.deinit();
     var footer = Footer.init(gpa, connection.auth.env);
     defer footer.deinit();
@@ -813,10 +816,10 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         .placeholder = "Ask cinnamon…",
         .project = project.path,
         .branch = project.branch(),
-        .border_style = .{ .fg = .{ .indexed = 141 } },
+        .border_style = .{ .fg = tui.colors.accent },
         .footer_left = connection.label,
-        .shell_style = .{ .fg = .{ .indexed = 212 } },
-        .queue_style = .{ .fg = .{ .indexed = 221 }, .bold = true },
+        .shell_style = .{ .fg = tui.colors.heading },
+        .queue_style = .{ .fg = tui.colors.queued, .bold = true },
     };
     try footer.apply(&ed, connection, agent);
     interrupt.editor = &ed;
@@ -870,6 +873,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     // Read now: once a rebuild replaces the file, Linux only has a guess.
     const exe = try reload.installedPath(exe_arena.allocator(), agent.io);
     agent.out.file_links = .init(agent.io, connection.auth.env.get("HOME"), exe);
+    const started_as = buildStamp(agent.io, exe);
     defer agent.out.file_links = null;
     try ed.beginOutput();
     if (carried != null and !continued) {
@@ -903,7 +907,13 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         unsent = state.unsent;
         try goal.restore(state.evidence_goal);
         var note_buf: [256]u8 = undefined;
-        var note: []const u8 = if (continued) resumedNote(&note_buf, store) else "  Reloaded. The conversation continues.";
+        var note: []const u8 = if (continued) resumedNote(&note_buf, store) else reloadedNote(
+            &note_buf,
+            connection.auth.env.get(reload.from_build),
+            if (started_as) |stamp| stamp[1] else null,
+            std.Io.Timestamp.now(agent.io, .real).nanoseconds,
+            state.history.len == 0,
+        );
         if (connection.problem != null) {
             if (state.pinned != null) connection.carried = state;
             if (connection.carried) |*kept| {
@@ -953,17 +963,18 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         }
         // A pick made during the last turn lands here, and says so if it
         // couldn't.
-        const unmoved: ?[]const u8 = switch (try connection.switchPicked(agent, saved)) {
+        var switch_buf: [192]u8 = undefined;
+        const switched_note: ?[]const u8 = switch (try connection.switchPicked(agent, saved)) {
             .none => null,
             .switched => switched: {
                 try footer.apply(&ed, connection, agent);
-                break :switched null;
+                if (!connection.moved.cold) break :switched null;
+                var buf: [160]u8 = undefined;
+                break :switched std.fmt.bufPrint(&switch_buf, "  Model switched{s}", .{switchNote(&buf, connection.moved)}) catch unreachable;
             },
-            .waits => if (connection.told) null else "  The model you picked uses another API; /new starts it.",
             .failed => "  Couldn't switch to the model you picked; /model tries again.",
         };
-        if (unmoved) |text| {
-            connection.told = true;
+        if (switched_note) |text| {
             try printer.commit(&.{.{ .text = text, .style = dim }}, .words);
             try ed.blankLine();
             try w.flush();
@@ -1155,7 +1166,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     var arena: std.heap.ArenaAllocator = .init(gpa);
                     defer arena.deinit();
                     const details = if (show and goal.checks != null) try goal.checks.?.summary(arena.allocator()) else "";
-                    try printer.commit(&.{ .{ .text = note, .style = dim }, .{ .text = if (show) goal.objective else "" }, .{ .text = details } }, .words);
+                    try printer.commit(&.{ .{ .text = note, .style = dim }, .{ .text = if (show) goal.objective else "" }, .{ .text = details }, .{ .text = if (show) if (agent.budget) |b| b.goalStatus(&goal) else "" else "", .style = dim } }, .words);
                 }
             } else if (std.mem.findAny(u8, text, " \t") != null) {
                 try printer.commit(&.{ .{ .text = "  Usage: /" }, .{ .text = @tagName(input.known) } }, .none);
@@ -1193,8 +1204,19 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     agent.out.clearTodo();
                     agent.out.clearStats();
                     try ed.clearScreen();
-                    try agent.out.banner();
-                    cleared = true;
+                    // A rebuild since this process started takes over here.
+                    const built = buildStamp(agent.io, exe);
+                    if (built != null and !std.meta.eql(built, started_as)) {
+                        var arena: std.heap.ArenaAllocator = .init(gpa);
+                        defer arena.deinit();
+                        const why = try restart(arena.allocator(), agent, &ed, connection, &goal, &history, exe, started_as, null, "");
+                        try agent.out.banner();
+                        try printer.commit(&.{ .{ .text = marker_margin }, .{ .text = "✗", .style = .{ .fg = .red } }, .{ .text = " Still on the old build: " }, .{ .text = why } }, .words);
+                        cleared = false;
+                    } else {
+                        try agent.out.banner();
+                        cleared = true;
+                    }
                 },
                 .clear => {
                     try ed.clearScreen();
@@ -1219,7 +1241,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         "  Task panel hidden.";
                     try printer.commit(&.{.{ .text = note, .style = dim }}, .none);
                 },
-                .usage => {
+                .context, .usage => {
                     // Captured, then wrapped as one canvas: the report
                     // shapes itself to the width, but its error lines and
                     // paths don't, and the anchor needs the row count.
@@ -1229,17 +1251,20 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     var captured: Writer.Allocating = .init(gpa);
                     defer captured.deinit();
                     const width = size.usable();
-                    if (agent.usesAgy()) {
-                        const agy = @import("../provider/antigravity.zig");
-                        try usage.writeAgy(arena.allocator(), &captured.writer, agent.agy_context, agent.agy_window, agy.limits(arena.allocator(), agent.io, 5));
+                    if (input.known == .usage) {
+                        const ids = try plans.signedIn(arena.allocator(), &connection.auth.store, connection.auth.env, agent.config.id);
+                        const list = try plans.load(gpa, arena.allocator(), agent.io, connection.auth.env, ids);
+                        try usage.writePlans(arena.allocator(), &captured.writer, list, plans.clock(agent.io));
+                        if (usage_path) |path| {
+                            _ = try usage.run(gpa, arena.allocator(), agent.io, &captured.writer, &captured.writer, path, .{ .transcript = width });
+                        } else try captured.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
+                    } else if (agent.usesAgy()) {
+                        try usage.writeAgy(arena.allocator(), &captured.writer, agent.agy_context, agent.agy_window);
                     } else {
                         var context = try agent.contextUse(arena.allocator());
                         context.window = connection.contextWindow(gpa, agent);
                         try usage.writeContext(arena.allocator(), &captured.writer, context, width);
                     }
-                    if (usage_path) |path| {
-                        _ = try usage.run(gpa, arena.allocator(), agent.io, &captured.writer, &captured.writer, path, .{ .transcript = width });
-                    } else try captured.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
                     try printer.commit(try usage.spans(arena.allocator(), captured.written()), .words);
                 },
                 .eval => {
@@ -1254,7 +1279,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                 },
                 .extensions => {
                     const set = agent.plugins;
-                    try printer.commit(&.{.{ .text = "  Extensions", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
+                    try printer.commit(&.{.{ .text = "  Extensions", .style = .{ .fg = tui.colors.heading, .bold = true } }}, .words);
                     if (set.path.len == 0) {
                         try printer.commit(&.{.{ .text = "  Plugins are disabled for this session.", .style = dim }}, .words);
                     } else {
@@ -1271,7 +1296,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     var names: [commands.len][20]u8 = undefined;
                     var spans: [2 + commands.len * 2 + 1]tui.Span = undefined;
                     spans[0] = .{ .text = "\n" };
-                    spans[1] = .{ .text = "  Commands\n", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } };
+                    spans[1] = .{ .text = "  Commands\n", .style = .{ .fg = tui.colors.heading, .bold = true } };
                     for (choices[0..commands.len], 0..) |item, i| {
                         // One long name runs past the column rather than
                         // widening it, which would wrap narrow terminals.
@@ -1281,14 +1306,14 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while cinnamon works.\n  /model, /login and /settings open over the composer, even while cinnamon works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While cinnamon works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.", .style = dim };
                     try printer.commit(&spans, .words);
                     if (agent.plugins.commands.len > 0) {
-                        try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
+                        try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = tui.colors.heading, .bold = true } }}, .words);
                         for (agent.plugins.commands) |cmd| try printer.commit(&.{ .{ .text = "  /", .style = command_style }, .{ .text = cmd.name, .style = command_style }, .{ .text = "  " }, .{ .text = cmd.description } }, .words);
                     }
                 },
                 .reload => {
                     var arena: std.heap.ArenaAllocator = .init(gpa);
                     defer arena.deinit();
-                    const why = try restart(arena.allocator(), agent, &ed, connection, &goal, &history, exe, unsent, if (store.id) |*id| id else "");
+                    const why = try restart(arena.allocator(), agent, &ed, connection, &goal, &history, exe, started_as, unsent, if (store.id) |*id| id else "");
                     try printer.commit(&.{ .{ .text = marker_margin }, .{ .text = "✗", .style = .{ .fg = .red } }, .{ .text = " Not reloaded: " }, .{ .text = why } }, .words);
                 },
                 .exit => return,
@@ -1599,7 +1624,6 @@ fn reopen(pending: *std.heap.ArenaAllocator, store: *sessions.Store, id: session
     try agent.out.banner();
     for (state.inputs) |line| try ed.remember(line);
     connection.pending = false;
-    connection.told = false;
     connection.carried = state;
     try goal.restore(state.evidence_goal);
     var buf: [256]u8 = undefined;
@@ -1625,9 +1649,54 @@ fn reopen(pending: *std.heap.ArenaAllocator, store: *sessions.Store, id: session
     return .{ .unsent = state.unsent };
 }
 
+const BuildStamp = struct { std.Io.File.INode, i96, u64 };
+
+/// What to say after a reload: whether the build changed, and how old the
+/// one now running is. A sender that didn't name its build predates this.
+fn reloadedNote(buf: []u8, from: ?[]const u8, built: ?i96, now: i96, empty: bool) []const u8 {
+    const same = if (from) |text| if (built) |at| (std.fmt.parseInt(i96, text, 10) catch null) == at else false else false;
+    var age_buf: [48]u8 = undefined;
+    const age = if (built) |at| age: {
+        const minutes: u64 = @intCast(@max(0, @divFloor(now - at, std.time.ns_per_min)));
+        break :age if (minutes == 0)
+            " installed just now"
+        else if (minutes < 120)
+            std.fmt.bufPrint(&age_buf, " installed {d} min ago", .{minutes}) catch unreachable
+        else if (minutes < 48 * 60)
+            std.fmt.bufPrint(&age_buf, " installed {d} h ago", .{minutes / 60}) catch unreachable
+        else
+            std.fmt.bufPrint(&age_buf, " installed {d} days ago", .{minutes / (24 * 60)}) catch unreachable;
+    } else "";
+    const rest = if (empty) "New conversation." else "The conversation continues.";
+    return std.fmt.bufPrint(buf, "  {s}{s}. {s}", .{ if (same) "Reloaded · same build," else "Updated · now on the build", age, rest }) catch unreachable;
+}
+
+test "a reload says whether the build changed" {
+    var buf: [256]u8 = undefined;
+    const minute = std.time.ns_per_min;
+    try std.testing.expectEqualStrings("  Updated · now on the build installed 3 min ago. New conversation.", reloadedNote(&buf, "1", 2, 2 + 3 * minute, true));
+    try std.testing.expectEqualStrings("  Reloaded · same build, installed just now. The conversation continues.", reloadedNote(&buf, "2", 2, 3, false));
+    try std.testing.expectEqualStrings("  Updated · now on the build installed 2 h ago. The conversation continues.", reloadedNote(&buf, null, 0, 125 * minute, false));
+}
+
+/// Which build is on disk. Null when it can't be read, such as halfway
+/// through an install.
+fn buildStamp(io: std.Io, exe: []const u8) ?BuildStamp {
+    const stat = std.Io.Dir.cwd().statFile(io, exe, .{}) catch return null;
+    return .{ stat.inode, stat.mtime.nanoseconds, stat.size };
+}
+
+/// What a switch did to the conversation, to follow "switched".
+fn switchNote(buf: []u8, moved: Agent.Switch) []const u8 {
+    if (!moved.cold) return "";
+    const how = if (moved.as_text) " · conversation carried over as text" else "";
+    if (moved.freed < 500) return std.fmt.bufPrint(buf, " · prompt cache starts over{s}", .{how}) catch unreachable;
+    return std.fmt.bufPrint(buf, " · prompt cache starts over{s} · ~{d}k fewer tokens", .{ how, (moved.freed + 500) / 1000 }) catch unreachable;
+}
+
 /// Hands the session to the binary on disk. Returning at all means it
 /// didn't happen, with the reason; the session carries on as it was.
-fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connection, goal: *const Goal, history: *undo_mod.History, exe: []const u8, unsent: ?[]const u8, session: []const u8) ![]const u8 {
+fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connection, goal: *const Goal, history: *undo_mod.History, exe: []const u8, started_as: ?BuildStamp, unsent: ?[]const u8, session: []const u8) ![]const u8 {
     // Ctrl-C at an idle prompt exits; here it would take the session along.
     interrupt.idle.store(false, .seq_cst);
     defer interrupt.idle.store(true, .seq_cst);
@@ -1656,7 +1725,9 @@ fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connec
     // The next process captures these settings as the ones to restore.
     ed.term.stop();
     ed.restore();
-    reload.exec(arena, agent.io, exe, fd, connection.choice) catch |err| {
+    var env = try connection.auth.env.clone(arena);
+    if (started_as) |stamp| try env.put(reload.from_build, try std.fmt.allocPrint(arena, "{d}", .{stamp[1]})) else _ = env.swapRemove(reload.from_build);
+    reload.exec(arena, agent.io, exe, fd, connection.choice, &env) catch |err| {
         try ed.beginOutput();
         return std.fmt.allocPrint(arena, "{s} doesn't start ({t})", .{ exe, err });
     };
@@ -1925,6 +1996,7 @@ test "slash commands reserve command-shaped single-line names" {
     try testing.expectEqual(Command.todo, command("./todo").?.known);
     try testing.expectEqual(Command.model, command("./model").?.known);
     try testing.expectEqual(Command.mode, command("/mode flex").?.known);
+    try testing.expectEqual(Command.context, command("./context").?.known);
     try testing.expectEqual(Command.usage, command("/usage").?.known);
     try testing.expectEqual(Command.usage, command("./usage --json").?.known);
     try testing.expectEqual(Command.login, command("/login").?.known);

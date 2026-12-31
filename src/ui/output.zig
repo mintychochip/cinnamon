@@ -19,12 +19,16 @@ const plan_mod = @import("../agent/plan.zig");
 const thinking = @import("../provider/thinking.zig");
 const Writer = std.Io.Writer;
 const Pin = @import("pin.zig").Pin;
+const Browsing = @import("browsing.zig");
+const pulse = @import("pulse.zig");
 
 pub const Event = union(enum) {
     text: []const u8,
     reasoning: []const u8,
     tool_start: struct { id: []const u8, name: []const u8, arguments: []const u8, display: []const u8, diagram: []const u8 = "" },
-    tool_end: struct { id: []const u8, name: []const u8, ok: bool, output: []const u8 },
+    /// `shell` is what a labelled shell call ran, as actions. Setting it
+    /// asks for the title, actions and output row.
+    tool_end: struct { id: []const u8, name: []const u8, ok: bool, output: []const u8, shell: ?[]const u8 = null },
     agent_start: struct { id: []const u8 = "", depth: u8, label: []const u8 },
     agent_end: struct { id: []const u8 = "", depth: u8, ok: bool, elapsed_ms: u64, label: []const u8 },
     usage: struct { model: []const u8, input: ?u64 = null, output: ?u64 = null, total: ?u64 = null },
@@ -437,7 +441,7 @@ pub const Output = struct {
         if (o.mode == .agent) {
             // A subagent has no user: its own task list, questions and
             // STEP pins stop here instead of taking over the parent.
-            if (std.mem.startsWith(u8, line, "todo\t") or std.mem.startsWith(u8, line, "ask\t") or std.mem.startsWith(u8, line, "pin\t")) return;
+            if (std.mem.startsWith(u8, line, "todo\t") or std.mem.startsWith(u8, line, "ask\t") or std.mem.startsWith(u8, line, "pin\t") or std.mem.startsWith(u8, line, "web\t")) return;
             return forward("{s}\n", .{line});
         }
         var fields = std.mem.splitScalar(u8, line, '\t');
@@ -451,6 +455,26 @@ pub const Output = struct {
             return;
         }
         if (std.meta.stringToEnum(change.Kind, kind) != null) return o.fileChange(line);
+        if (std.mem.eql(u8, "web", kind)) {
+            if (o.mode != .tty or WebReport.parse(fields.rest()) == null) return;
+            // They settle with the running script's row, under the search
+            // that found them.
+            for (o.tty.activities.items[0..o.tty.active]) |*entry| {
+                if (entry.kind != .tool or entry.preview != null) continue;
+                if (entry.results.items.len + fields.rest().len > 64 * 1024) return;
+                entry.results.print(o.allocator, "{s}\n", .{fields.rest()}) catch return error.WriteFailed;
+                return;
+            }
+            return;
+        }
+        if (std.mem.eql(u8, "browser", kind)) {
+            if (o.mode != .tty or o.tty.started == null) return;
+            if (!o.tty.browsing.apply(line[kind.len + 1 ..], tui.session.milliseconds())) return;
+            try o.prepare();
+            try o.showLive();
+            try o.out.flush();
+            return;
+        }
         if (std.mem.eql(u8, "ask", kind)) {
             if (o.mode != .tty or o.composer == null or o.findActivity(.agent, id) != null) return;
             if (!o.questions.enqueue(o.allocator, fields.rest())) return;
@@ -599,7 +623,7 @@ pub const Output = struct {
                 try o.fillActivity(entry, .tool, 0, t.id, if (t.name.len == 0) "tool" else t.name, t.display);
                 try o.renderActivities();
             },
-            .tool_end => |t| try o.toolEnd(t.id, t.name, t.ok, t.output),
+            .tool_end => |t| try o.toolEnd(t.id, t.name, t.ok, t.output, t.shell),
             .agent_start => |t| {
                 try o.flushPending();
                 o.endTextBlock();
@@ -627,6 +651,7 @@ pub const Output = struct {
         if (o.mode != .tty) return;
         o.tty.composer_shown = o.composer != null;
         o.tty.started = tui.session.milliseconds();
+        o.tty.browsing = .{};
         o.clearStats();
         try o.prepare();
         try o.showLive();
@@ -738,13 +763,11 @@ pub const Output = struct {
             const len = sanitizeTodoLabel(&next[count].buf, step.title);
             if (len == 0) continue;
             next[count].len = len;
+            next[count].after = step.after;
             count += 1;
         }
         if (count == 0) return;
-        list.items = next;
-        list.count = count;
-        list.current = 0;
-        list.done = false;
+        list.load(next, count);
         list.touched = true;
         list.idle = 0;
         o.syncProgress();
@@ -768,8 +791,12 @@ pub const Output = struct {
         }
         list.idle += 1;
         if (list.idle < 2 or !std.math.isPowerOfTwo(list.idle)) return null;
+        const at = list.focus();
+        if (list.branched()) return try std.fmt.allocPrint(arena, "\n[cinnamon: the task list still shows {d}/{d} done, with \"{s}\" {s}. If that changed, put m.todo N, m.todo done N or m.todo done in your next script; don't spend a turn only on this.]", .{
+            list.doneCount(), list.count, list.items[at].slice(), if (list.active != 0) "in progress" else "ready to start",
+        });
         return try std.fmt.allocPrint(arena, "\n[cinnamon: the task list still shows {d}/{d}, \"{s}\". If that step is finished, put m.todo N or m.todo done in your next script; don't spend a turn only on this.]", .{
-            list.current + 1, list.count, list.items[list.current].slice(),
+            at + 1, list.count, list.items[at].slice(),
         });
     }
 
@@ -790,30 +817,35 @@ pub const Output = struct {
             var items = std.mem.splitScalar(u8, rest, '\t');
             while (items.next()) |raw| {
                 if (count >= max_todos) break;
-                const len = sanitizeTodoLabel(&next[count].buf, raw);
+                const step = plan_mod.waits(raw, count);
+                const len = sanitizeTodoLabel(&next[count].buf, step.text);
                 if (len == 0) continue;
                 next[count].len = len;
+                next[count].after = if (step.bad) plan_mod.chained(count) else step.after orelse plan_mod.chained(count);
                 count += 1;
             }
             if (count == 0) return false;
-            list.items = next;
-            list.count = count;
-            list.current = 0;
-            list.done = false;
+            list.load(next, count);
             return true;
         }
-        if (std.mem.eql(u8, "at", action)) {
-            if (list.count == 0) return false;
-            const n = std.fmt.parseInt(usize, rest, 10) catch return false;
-            if (n < 1 or n > list.count) return false;
-            list.current = n - 1;
-            list.done = false;
+        const finishing = std.mem.eql(u8, "finish", action);
+        if (finishing or std.mem.eql(u8, "at", action)) {
+            // Nothing changes unless every number is one of the steps.
+            var numbers = std.mem.splitScalar(u8, rest, '\t');
+            while (numbers.next()) |number| {
+                const n = std.fmt.parseInt(usize, number, 10) catch return false;
+                if (n < 1 or n > list.count) return false;
+            }
+            numbers.reset();
+            while (numbers.next()) |number| {
+                const i = (std.fmt.parseInt(usize, number, 10) catch unreachable) - 1;
+                if (finishing) list.finish(i) else list.start(i);
+            }
             return true;
         }
         if (std.mem.eql(u8, "done", action)) {
             if (list.count == 0 or rest.len != 0) return false;
-            list.done = true;
-            list.current = list.count - 1;
+            list.finishAll();
             return true;
         }
         return false;
@@ -838,7 +870,10 @@ pub const Output = struct {
         o.dropLive();
         o.tty.active = 0;
         o.tty.activity_blank = false;
-        if (was_active) try o.commitTodo();
+        if (was_active) {
+            try o.commitBrowsing();
+            try o.commitTodo();
+        }
         if (o.tty.last != .none) {
             try o.record(.blank);
             _ = try o.beginFrame(o.transcriptCols(), 1);
@@ -847,6 +882,20 @@ pub const Output = struct {
         o.tty.last = .none;
         o.endTextBlock();
         try o.showLive();
+    }
+
+    /// What the turn did in the browser, as one line in place of the panel.
+    fn commitBrowsing(o: *Output) Writer.Error!void {
+        var buf: [512]u8 = undefined;
+        const settled = o.tty.browsing.settle(&buf);
+        o.tty.browsing = .{};
+        const s = settled orelse return;
+        const entry = try o.appendActivity();
+        o.tty.active -= 1;
+        try o.fillActivity(entry, .tool, 0, "", "browser", s.text);
+        o.armActivityBlank();
+        try o.commitActivity(o.transcriptCols(), entry, s.ok, "");
+        o.tty.last = .activity;
     }
 
     fn commitTodo(o: *Output) Writer.Error!void {
@@ -863,10 +912,32 @@ pub const Output = struct {
         o.syncProgress();
     }
 
+    /// The moving mark for the model and tasks in progress: SVG dots where the terminal
+    /// draws pictures, the tool rows' spinner elsewhere. Every step goes
+    /// up before the first is shown, and again only after a clear.
+    fn runningMark(o: *Output) Writer.Error!RunningMark {
+        const spinner: RunningMark = .{ .glyph = o.tty.frame(), .style = .{ .fg = tui.colors.running } };
+        const store = o.pictures orelse return spinner;
+        if (!store.graphics) return spinner;
+        const view = try o.beginFrame(Gutter.step, 1);
+        var shown: ?*tui.Picture = null;
+        const now = pulse.at(o.tty.now - o.tty.frameStart());
+        for (pulse.frames, 0..) |source, i| {
+            const picture = (store.icon(source) catch return error.WriteFailed) orelse return spinner;
+            if (!picture.resident) picture.draw(view) catch return error.WriteFailed;
+            if (i == now) shown = picture;
+        }
+        if (o.canvasOf().uploads.items.len > 0) {
+            try o.out.writeAll(o.canvasOf().setups.items);
+            try o.landed();
+        }
+        return .{ .picture = shown };
+    }
+
     fn drawTodo(o: *Output, cols: usize, list: *const TodoList, top: usize) Writer.Error!void {
         const rows = if (list.done) 1 else 1 + list.count;
         const view = try o.beginFrame(cols, top + rows);
-        try drawTodoPanel(view.sub(0, top, cols, rows), list, rows);
+        try drawTodoPanel(view.sub(0, top, cols, rows), list, rows, .{});
     }
 
     pub fn beginRequest(o: *Output) Writer.Error!void {
@@ -1162,7 +1233,11 @@ pub const Output = struct {
         }
         if (o.composer) |ed| {
             if (ed.modalActive()) ed.clearSelection() catch return error.WriteFailed;
-            if (!ed.holdingView() and (ed.transcript_pending or ed.browsing)) try o.follow();
+            if (!ed.holdingView()) {
+                // New output replaces a finished highlight.
+                ed.clearSelection() catch return error.WriteFailed;
+                if (ed.transcript_pending or ed.browsing) try o.follow();
+            }
         }
         // Work is about to become permanent, so the banner settles
         // above it first. A prompt submitted from the composer has
@@ -1222,7 +1297,7 @@ pub const Output = struct {
     /// the frame itself is gone.
     fn railStyle(o: *const Output) tui.Style {
         if (o.composer) |ed| if (ed.chrome) |c| return c.border_style;
-        return .{ .fg = .{ .indexed = 141 } };
+        return .{ .fg = tui.colors.accent };
     }
 
     /// The rail down a prompt's left edge. Only a diff's added and
@@ -1277,9 +1352,14 @@ pub const Output = struct {
         var metrics_buf: [80]u8 = undefined;
         var queue_buf: [64]u8 = undefined;
         // Without a composer the activity rows already are the indicator.
-        const work = if (ed != null or o.tty.phase != null) o.status(&text_buf, &metrics_buf, o.transcriptCols()) else null;
+        var work = if (ed != null or o.tty.phase != null) o.status(&text_buf, &metrics_buf, o.transcriptCols()) else null;
+        // The model at work gets the dots; a tool has its own row's spinner.
+        if (ed != null and o.tty.phase != null and o.tty.phase != .retrying) if (work) |*w| {
+            w.mark = (try o.runningMark()).picture;
+        };
         const has_todo = o.tty.todo.count > 0 and o.tty.todo.visible and o.tty.started != null;
-        if (ed == null and o.tty.live_rows == 0 and work == null and !has_todo) {
+        const browsing = if (o.tty.started != null) o.tty.browsing.rows() else 0;
+        if (ed == null and o.tty.live_rows == 0 and work == null and !has_todo and browsing == 0) {
             try region.erase(o.out);
             o.tty.presented = null;
             return;
@@ -1325,20 +1405,23 @@ pub const Output = struct {
         const can_pin = if (ed) |e| !e.modalActive() else false;
         const graphics = if (o.pictures) |pictures| pictures.graphics else false;
         if (can_pin) if (o.pin_io) |io| o.pin.refresh(o.allocator, io, o.tty.now, graphics);
-        const pin_rows = if (can_pin) o.pin.rows(o.transcriptCols(), height, room -| @intFromBool(live_rows > 0) -| @intFromBool(has_todo) -| 1, graphics) else 0;
-        const spaced = draft != null and (live_rows > 0 or has_todo or o.tty.last != .none or pin_rows > 0);
+        // The browser panel outranks every live row but the last, and folds
+        // to one row before it goes.
+        const web_rows = @min(browsing, room -| @intFromBool(live_rows > 0) -| @intFromBool(has_todo));
+        const pin_rows = if (can_pin) o.pin.rows(o.transcriptCols(), height, room -| web_rows -| @intFromBool(live_rows > 0) -| @intFromBool(has_todo) -| 1, graphics) else 0;
+        const spaced = draft != null and (live_rows > 0 or has_todo or o.tty.last != .none or pin_rows > 0 or web_rows > 0);
         const full = if (has_todo) 1 + o.tty.todo.count else 0;
         var given: [3]usize = undefined;
         // Live rows, tasks, then that blank. Without tasks it has no
         // minimum, so it only takes a row the live ones leave over.
-        tui.layout.allocate(room - pin_rows, &.{
+        tui.layout.allocate(room - pin_rows - web_rows, &.{
             .{ .want = live_rows, .priority = 2 },
             .{ .want = full, .priority = 1 },
             .{ .want = @intFromBool(spaced), .min = @intFromBool(has_todo), .priority = 0 },
         }, &given);
         const shown = given[0];
         const blank = given[2];
-        var left = room - pin_rows - blank - shown;
+        var left = room - pin_rows - web_rows - blank - shown;
         var todo_rows: usize = 0;
         var todo_gap: usize = 0;
         if (has_todo and left > 0) {
@@ -1348,13 +1431,14 @@ pub const Output = struct {
             }
             todo_rows = @min(full, left);
             left -= todo_rows;
-        }
-        const above = shown + todo_rows + pin_rows;
+        } else if (web_rows > 0 and shown > 0 and left > 0) todo_gap = 1;
+        const seated = todo_rows > 0 or pin_rows > 0 or web_rows > 0;
+        const above = shown + web_rows + todo_rows + pin_rows;
         const pad = if (draft) |d| region.padding(above + todo_gap + blank + d.rows) + todo_gap else todo_gap;
-        // Tasks and the image pin sit on the composer, below the padding.
-        // Without either, padding stays under the live rows.
-        const lead = if (todo_rows > 0 or pin_rows > 0) pad else 0;
-        const tail = blank + (if (todo_rows > 0 or pin_rows > 0) 0 else pad);
+        // The browser, tasks and image pin sit on the composer, below the
+        // padding. Without any of them, padding stays under the live rows.
+        const lead = if (seated) pad else 0;
+        const tail = blank + (if (seated) 0 else pad);
 
         const w = region.begin();
         if (shown > 0) {
@@ -1374,16 +1458,25 @@ pub const Output = struct {
                 try o.canvasOf().write(w);
             }
         }
-        if (todo_rows > 0) {
+        if (web_rows > 0) {
             if (shown > 0) try w.writeByte('\n');
             for (0..lead) |_| try w.writeByte('\n');
+            const cols = o.transcriptCols();
+            const view = try o.beginFrame(cols, web_rows);
+            o.tty.browsing.draw(view, Gutter.marker(cols, 0), web_rows, tui.session.milliseconds()) catch return error.WriteFailed;
+            try o.canvasOf().write(w);
+        }
+        if (todo_rows > 0) {
+            if (shown > 0 or web_rows > 0) try w.writeByte('\n');
+            if (web_rows == 0) for (0..lead) |_| try w.writeByte('\n');
+            const mark = if (todo_rows > 1 and o.tty.todo.active != 0) try o.runningMark() else RunningMark{};
             const view = try o.beginFrame(o.transcriptCols(), todo_rows);
-            try drawTodoPanel(view, &o.tty.todo, todo_rows);
+            try drawTodoPanel(view, &o.tty.todo, todo_rows, mark);
             try o.canvasOf().write(w);
         }
         if (pin_rows > 0) {
-            if (shown > 0 or todo_rows > 0) try w.writeByte('\n');
-            if (todo_rows == 0) for (0..lead) |_| try w.writeByte('\n');
+            if (shown > 0 or web_rows > 0 or todo_rows > 0) try w.writeByte('\n');
+            if (web_rows == 0 and todo_rows == 0) for (0..lead) |_| try w.writeByte('\n');
             const pixels = o.pin.frame(o.allocator, o.canvasOf(), o.transcriptCols(), pin_rows) catch return error.WriteFailed;
             // Graphics setup is not a row. Do not feed escape payloads to
             // the region diff: only the placeholder cells belong there.
@@ -1493,7 +1586,8 @@ pub const Output = struct {
     fn drawCaret(o: *Output, gap: usize) Writer.Error!void {
         const w = &o.tty.live_frame.?.writer;
         try w.splatByteAll(32, gap);
-        try w.writeAll("\x1b[38;2;92;224;188m█\x1b[0m");
+        try caret_style.start(w);
+        try w.writeAll("█\x1b[0m");
     }
 
     fn renderPartial(o: *Output) Writer.Error!void {
@@ -1585,12 +1679,20 @@ pub const Output = struct {
         var scratch = std.heap.ArenaAllocator.init(o.allocator);
         defer scratch.deinit();
         var block = original;
-        if (o.file_links) |links| block.spans = links.attach(scratch.allocator(), block.spans) catch return error.WriteFailed;
+        try o.attachLinks(scratch.allocator(), &block);
         try o.record(.{ .block = .{ .block = block, .source = source, .top = o.blockTop(block), .gutter = o.tty.gutter } });
         _ = try o.drawBlock(cols, block);
         try o.commitFrame();
         o.tty.last = .text;
         o.tty.gutter = false;
+    }
+
+    /// A table keeps its cells in the grid rather than in the block's
+    /// spans, so resolving only the spans left every link in one dead.
+    fn attachLinks(o: *Output, arena: std.mem.Allocator, block: *tui.markdown.Block) Writer.Error!void {
+        const links = o.file_links orelse return;
+        block.spans = links.attach(arena, block.spans) catch return error.WriteFailed;
+        if (block.table) |grid| grid.spans = links.attach(arena, grid.spans) catch return error.WriteFailed;
     }
 
     fn contentCols(cols: usize) usize {
@@ -1611,7 +1713,7 @@ pub const Output = struct {
         return view.rows;
     }
 
-    const caret_style: tui.Style = .{ .fg = .{ .rgb = .{ 92, 224, 188 } } };
+    const caret_style: tui.Style = .{ .fg = tui.colors.caret };
 
     fn replyShade(o: *const Output) ?tui.Shade {
         const known = o.background_color orelse return null;
@@ -1648,7 +1750,7 @@ pub const Output = struct {
                 _ = view.text(marker, y, if (node) "●" else "│", if (node) .{ .fg = .cyan } else dim_style) catch return error.WriteFailed;
             }
         }
-        if (gutter and cols > 2) _ = view.text(marker, top, "●", .{ .fg = .{ .indexed = 141 }, .bold = true }) catch return error.WriteFailed;
+        if (gutter and cols > 2) _ = view.text(marker, top, "●", .{ .fg = tui.colors.accent, .bold = true }) catch return error.WriteFailed;
         const width = contentCols(cols);
         block.draw(view.sub(cols - width, top, width, block.rows)) catch return error.WriteFailed;
         return view;
@@ -1766,6 +1868,7 @@ pub const Output = struct {
         entry.context = 0;
         entry.step.clearRetainingCapacity();
         entry.model.clearRetainingCapacity();
+        entry.results.clearRetainingCapacity();
         entry.logo = null;
         entry.preview = null;
         // Event slices die with the call that produced them, and a tool
@@ -1824,7 +1927,7 @@ pub const Output = struct {
         for (o.tty.activities.items[0..o.tty.active]) |*entry| {
             const end = try o.drawMetrics(view, row, entry, window);
             const queued = entry.preview != null and o.tty.phase == null;
-            try drawActivity(view, end, row, entry, if (queued) "○" else o.tty.frame(), if (queued) dim_style else .{ .fg = .{ .indexed = 215 } }, tool_style, "", o.tty.started != null and entry.preview == null);
+            try drawActivity(view, end, row, entry, if (queued) "○" else o.tty.frame(), if (queued) dim_style else .{ .fg = tui.colors.running }, tool_style, "", o.tty.started != null and entry.preview == null);
             row += activityRows(entry);
         }
         try o.setLive(rows, .activity);
@@ -1841,6 +1944,67 @@ pub const Output = struct {
         try o.record(.{ .activity = .{ .entry = entry.*, .ok = ok, .suffix = suffix, .top = top } });
         try o.drawCommitted(cols, entry, ok, suffix, top);
         try o.commitFrame();
+    }
+
+    /// A finished shell call: its title, what ran, and the start of what
+    /// came back.
+    fn commitShell(o: *Output, cols: usize, entry: *const Activity, ran: []const u8, output: []const u8) Writer.Error!void {
+        const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
+        const summary = std.mem.trim(u8, ran, " \t\r\n");
+        // Without a label the row's detail already is the actions.
+        const title = if (std.mem.eql(u8, detail, summary)) "" else detail;
+        if (title.len == 0 and summary.len == 0) return o.commitActivity(cols, entry, true, "");
+        const clean = o.allocator.dupe(u8, output) catch return error.WriteFailed;
+        defer o.allocator.free(clean);
+        const shell: Journal.Shell = .of(title, summary, withoutEscapes(clean), entry.depth, @intFromBool(o.tty.activity_blank));
+        o.tty.activity_blank = false;
+        try o.record(.{ .shell = shell });
+        try o.drawShell(cols, shell);
+        try o.commitFrame();
+    }
+
+    fn drawShell(o: *Output, cols: usize, shell: Journal.Shell) Writer.Error!void {
+        const x = Gutter.body(cols, shell.depth);
+        const room = cols -| x;
+        const title = [_]tui.Span{.{ .text = shell.title, .style = .{ .bold = true } }};
+        const title_rows = tui.measureSpans(room, &title, .{ .wrap = .words });
+        var wrapped: [2][]const u8 = undefined;
+        const ran = wrapped[0..wrapActivityDetail(shell.actions, room, 0, &wrapped)];
+        const shown = shell.shown();
+        const unkept = if (shell.fold.open) shell.total - shell.kept else 0;
+        const view = try o.beginFrame(cols, shell.top + title_rows + ran.len + shown + @intFromBool(unkept > 0) + @intFromBool(shell.folds()));
+        _ = view.text(Gutter.marker(cols, shell.depth), shell.top, "✓", dim_style) catch return error.WriteFailed;
+        _ = tui.drawSpans(view.sub(x, shell.top, room, title_rows), &title, .{ .wrap = .words }) catch return error.WriteFailed;
+        var row = shell.top + title_rows;
+        const plain: Activity = .{};
+        for (ran) |line| {
+            _ = drawDetail(view.sub(x, row, room, 1), &plain, shell.actions, line) catch return error.WriteFailed;
+            row += 1;
+        }
+        const text_x = @min(x + Gutter.step, cols -| 1);
+        var lines: Journal.Shell.Lines = .{ .rest = shell.output };
+        for (0..shown) |_| {
+            const line = lines.next() orelse break;
+            _ = view.text(x, row, if (row + 1 == view.rows) "└" else "│", dim_style) catch return error.WriteFailed;
+            _ = tui.drawPreview(view.sub(text_x, row, cols -| text_x, 1), line, dim_style) catch return error.WriteFailed;
+            row += 1;
+        }
+        var buf: [80]u8 = undefined;
+        if (unkept > 0) {
+            _ = view.text(x, row, "│", dim_style) catch return error.WriteFailed;
+            const note = std.fmt.bufPrint(&buf, "… {d} more line{s} not kept", .{ unkept, if (unkept == 1) "" else "s" }) catch unreachable;
+            _ = view.text(text_x, row, note, dim_style) catch return error.WriteFailed;
+            row += 1;
+        }
+        if (shell.folds()) {
+            _ = view.text(x, row, "└", dim_style) catch return error.WriteFailed;
+            const more = if (shell.fold.open) "▴ show less" else std.fmt.bufPrint(&buf, "+{d} lines{s}", .{
+                shell.total - shown,
+                if (shell.fold.hover) " · click to expand" else "",
+            }) catch unreachable;
+            const style: tui.Style = if (shell.fold.hover) .{ .fg = .cyan, .underline = true } else dim_style;
+            _ = view.text(text_x, row, more, style) catch return error.WriteFailed;
+        }
     }
 
     fn drawCommitted(o: *Output, cols: usize, entry: *const Activity, ok: bool, suffix: []const u8, top: usize) Writer.Error!void {
@@ -1860,7 +2024,7 @@ pub const Output = struct {
             duration(&w, ms) catch unreachable;
             break :text w.buffered();
         } else "";
-        if (suffix.len == 0 and cols >= looks_x + 12 and isLooking(entry, detail)) {
+        if (suffix.len == 0 and cols >= looks_x + 12 and (entry.results.items.len > 0 or isLooking(entry, detail))) {
             var looks: [16]ActionLine = undefined;
             const room = cols - looks_x;
             var shown = actionLines(detail, room, &looks);
@@ -1870,10 +2034,21 @@ pub const Output = struct {
             } else false;
             if (ran) shown = actionLines(detail, room - took.len - 2, &looks);
             var timed = !ran;
-            const view = try o.beginFrame(cols, top + shown.len);
+            var reports: [16]WebReport = undefined;
+            const found = WebReport.all(entry.results.items, &reports);
+            // A script that searches a lot keeps each one short.
+            const limit: usize = if (found.len > 2) 3 else 5;
+            var rows = shown.len;
+            for (found) |report| rows += report.rows(limit);
+            for (shown) |*line| line.report = WebReport.claim(found, line.query);
+            // A hidden or computed query gets a line of its own.
+            for (found) |report| rows += @intFromBool(!report.claimed);
+            const view = try o.beginFrame(cols, top + rows);
             _ = view.text(x, top, icon, style) catch return error.WriteFailed;
-            for (shown, top..) |line, row| {
-                _ = view.text(x + Gutter.step, row, line.label, if (row == top) verb_style else tool_style) catch return error.WriteFailed;
+            var row = top;
+            var note_buf: [32]u8 = undefined;
+            for (shown, 0..) |line, i| {
+                _ = view.text(x + Gutter.step, row, line.label, if (i == 0) verb_style else tool_style) catch return error.WriteFailed;
                 const place = view.sub(looks_x, row, room, 1);
                 var used = if (line.text.len > 0) drawDetail(place, entry, detail, line.text) catch return error.WriteFailed else 0;
                 if (line.note.len > 0 and line.note[0] != '+') {
@@ -1886,6 +2061,22 @@ pub const Output = struct {
                     drawNote(place, 0, used, noteEdge(cols) - looks_x, took) catch return error.WriteFailed;
                     timed = true;
                 }
+                row += 1;
+                const report = line.report orelse continue;
+                if (line.note.len == 0) report.drawCount(place, used, noteEdge(cols) - looks_x, &note_buf) catch return error.WriteFailed;
+                row = report.draw(view, looks_x, row, limit) catch return error.WriteFailed;
+            }
+            var labelled = false;
+            for (found) |report| {
+                if (report.claimed) continue;
+                if (!labelled) _ = view.text(x + Gutter.step, row, actions.Look.Kind.label(.web), tool_style) catch return error.WriteFailed;
+                labelled = true;
+                const place = view.sub(looks_x, row, room, 1);
+                var quoted_buf: [400]u8 = undefined;
+                const quoted = std.fmt.bufPrint(&quoted_buf, "\"{s}\"", .{firstLine(report.query, 360)}) catch unreachable;
+                const used = drawDetail(place, entry, quoted, quoted) catch return error.WriteFailed;
+                report.drawCount(place, used, noteEdge(cols) - looks_x, &note_buf) catch return error.WriteFailed;
+                row = report.draw(view, looks_x, row + 1, limit) catch return error.WriteFailed;
             }
             return;
         }
@@ -2025,7 +2216,7 @@ pub const Output = struct {
             const rows = try o.rowsOf(cols, &entries[i]);
             defer below += rows;
             if (below + rows <= offset) continue;
-            if (entries[i].item == .block) {
+            if (entries[i].item == .block or entries[i].item == .activity) {
                 const row = if (p.above) |above| if (above > below and above <= below + rows) rows - (above - below) else null else null;
                 if (try o.linkHit(&entries[i], cols, rows, below, row, p)) on_link = true;
             }
@@ -2038,6 +2229,10 @@ pub const Output = struct {
                 .plan_row => |*r| blk: {
                     if (r.detail.len == 0) continue;
                     break :blk .{ .state = &r.fold, .header = r.top, .row = r.top };
+                },
+                .shell => |*c| blk: {
+                    if (!c.folds()) continue;
+                    break :blk .{ .state = &c.fold, .header = c.top, .row = rows - 1 };
                 },
                 .block => |*b| blk: {
                     if (b.block.notes == null) continue;
@@ -2072,11 +2267,14 @@ pub const Output = struct {
         if (!p.click and inside) if (old) |run| {
             if (row.? == run.row and col.? >= run.start and col.? < run.end) return true;
         };
-        const block = entry.item.block.block;
-        if (block.table == null) {
-            for (block.spans) |span| {
-                if (span.style.link_url.len != 0) break;
-            } else return false;
+        switch (entry.item) {
+            .block => |b| if (b.block.table == null) {
+                for (b.block.spans) |span| {
+                    if (span.style.link_url.len != 0) break;
+                } else return false;
+            },
+            .activity => |a| if (a.entry.results.items.len == 0) return false,
+            else => return false,
         }
         try o.drawItem(cols, entry.item);
         const frame = o.canvasOf();
@@ -2123,6 +2321,7 @@ pub const Output = struct {
         const state, const first = switch (entries[at].item) {
             .change => |*c| .{ &c.fold, c.top + 1 + change.Report.parse(c.text).?.gap() },
             .plan_row => |*r| .{ &r.fold, r.top },
+            .shell => |*c| .{ &c.fold, c.top },
             // Columns change width with their notes, so all of it redraws.
             .block => |*b| .{ &b.fold, b.top },
             else => unreachable,
@@ -2310,7 +2509,7 @@ pub const Output = struct {
     /// directories go first when the row is too narrow.
     fn drawPath(view: tui.View, x: usize, y: usize, room: usize, path: []const u8) Writer.Error!usize {
         const name = if (std.mem.findScalarLast(u8, path, '/')) |i| i + 1 else 0;
-        const name_style: tui.Style = .{ .fg = .{ .indexed = 75 } };
+        const name_style: tui.Style = .{ .fg = tui.colors.path };
         var from: usize = 0;
         while (from < name and tui.textWidth(path[from..]) + @as(usize, if (from > 0) 2 else 0) > room)
             from = 1 + (std.mem.findScalarPos(u8, path, from, '/') orelse unreachable);
@@ -2382,7 +2581,7 @@ pub const Output = struct {
         for (scores) |s| {
             if (s < score) rank += 2 else if (s == score) rank += 1;
         }
-        const stops = [_][3]u8{ .{ 239, 82, 92 }, .{ 255, 130, 99 }, .{ 245, 206, 88 }, .{ 143, 211, 103 }, .{ 48, 205, 139 } };
+        const stops = theme.scoreStops();
         const scale = scores.len - 1;
         const pos = (rank -| 1) * 2;
         const index: usize = @min(pos / scale, stops.len - 2);
@@ -2450,8 +2649,9 @@ pub const Output = struct {
         }
     }
 
-    fn toolEnd(o: *Output, id: []const u8, name: []const u8, ok: bool, output: []const u8) Writer.Error!void {
+    fn toolEnd(o: *Output, id: []const u8, name: []const u8, ok: bool, output: []const u8, shell: ?[]const u8) Writer.Error!void {
         o.tty.changes = 0;
+        o.tty.browsing.stop();
         try o.flushPending();
         o.endTextBlock();
         o.armActivityBlank();
@@ -2492,7 +2692,7 @@ pub const Output = struct {
             const ms = o.tty.now - entry.started;
             if (ms >= std.time.ms_per_s) entry.took = @intCast(ms);
         }
-        try o.commitActivity(cols, entry, ok, "");
+        if (ok and shell != null) try o.commitShell(cols, entry, shell.?, output) else try o.commitActivity(cols, entry, ok, "");
         if (!ok) try o.failureTail(cols, entry.depth, trimmed);
         if (ok and std.mem.startsWith(u8, entry.detail.items, "Find \"") and
             std.mem.startsWith(u8, trimmed, "Find \"") and std.mem.find(u8, trimmed, "\n[quant: ") != null)
@@ -2651,6 +2851,17 @@ pub const Output = struct {
         const at = view.sub(x, top, width, rows);
         if (clip) {
             _ = tui.drawPreview(at, line, .{}) catch return error.WriteFailed;
+        } else if (class == .user) {
+            var spans: std.ArrayList(tui.Span) = .empty;
+            defer spans.deinit(o.allocator);
+            var tokens: tui.highlight.Tokens = .{ .text = line, .lang = .prose };
+            // One quiet colour throughout, file names aside, so who is
+            // talking shows at a glance and no word is singled out.
+            while (tokens.next()) |token| spans.append(o.allocator, .{
+                .text = token.text,
+                .style = if (token.style.fg == .default and !token.style.dim) tui.highlight.prompt_style else token.style,
+            }) catch return error.WriteFailed;
+            _ = tui.drawSpans(at, spans.items, .{}) catch return error.WriteFailed;
         } else _ = tui.drawText(at, line, .{}) catch return error.WriteFailed;
         // The rail continues down wrapped rows and the blank between
         // two paragraphs, so the prompt reads as one block.
@@ -2683,15 +2894,22 @@ pub const Output = struct {
         try o.planRow(.{ .text = plan.approach, .style = dim_style, .indent = 2 });
         for (plan.items(), 1..) |step, n| {
             var number: [20]u8 = undefined;
+            var label_buf: [64]u8 = undefined;
+            const label = plan_mod.waitsLabel(&label_buf, step.after, n - 1);
+            const title = if (label) |l|
+                std.fmt.allocPrint(o.allocator, "{s} · {s}", .{ step.title, if (step.after == 0) "any time" else l }) catch return error.WriteFailed
+            else
+                step.title;
+            defer if (label != null) o.allocator.free(title);
             try o.planRow(.{
                 .marker = std.fmt.bufPrint(&number, "{d}.", .{n}) catch unreachable,
                 .marker_x = 2,
                 .marker_style = accent,
-                .text = step.title,
+                .text = title,
                 .style = bold,
                 .indent = if (plan.count >= 10) 6 else 5,
                 .top = @intFromBool(n == 1),
-                .connect_next = n < plan.count,
+                .connect_next = n < plan.count and plan.steps[n].after & plan_mod.bit(n - 1) != 0,
                 .detail = step.detail,
             });
         }
@@ -3092,6 +3310,7 @@ pub const Output = struct {
             switch (entry.item) {
                 .change => |*c| c.fold.hover = false,
                 .plan_row => |*r| r.fold.hover = false,
+                .shell => |*c| c.fold.hover = false,
                 .block => |*b| b.fold.hover = false,
                 else => {},
             }
@@ -3201,6 +3420,8 @@ pub const Output = struct {
                 const md = &o.tty.replay.?;
                 md.pictures = o.pictures;
                 const width = contentCols(cols);
+                var scratch = std.heap.ArenaAllocator.init(o.allocator);
+                defer scratch.deinit();
                 var block = b.block;
                 if (block.picture) |shown| {
                     // The decoded picture outlives the stream, so a
@@ -3220,6 +3441,10 @@ pub const Output = struct {
                     md.notes = o.tableNotes(b.fold.open);
                     md.note_hover = b.fold.hover;
                     block = (md.tableBlock(width, b.source, block.x, block.bars) catch return error.WriteFailed) orelse return error.WriteFailed;
+                    // The canvas owns each target it draws, so the
+                    // scratch spans only have to last this draw. Other
+                    // blocks kept their resolved spans in the journal.
+                    try o.attachLinks(scratch.allocator(), &block);
                 } else if (!block.rule) {
                     block.x = @min(block.x, width - 1);
                     block.rows = tui.measureSpans(width - block.x, block.spans, .{ .wrap = block.wrap, .hanging = block.hanging });
@@ -3229,6 +3454,7 @@ pub const Output = struct {
                 _ = try o.drawBlockAt(cols, block, b.top, b.gutter);
             },
             .activity => |a| try o.drawCommitted(cols, &a.entry, a.ok, a.suffix, a.top),
+            .shell => |shell| try o.drawShell(cols, shell),
             .change => |c| {
                 var report = change.Report.parse(c.text);
                 if (report) |*r| {
@@ -3287,6 +3513,67 @@ const Journal = struct {
         fold: Fold = .{},
         usage: ResponseStats = .{},
     };
+    /// A settled shell call. Blank output lines are neither counted nor
+    /// drawn, and a long output keeps only its start.
+    const Shell = struct {
+        title: []const u8,
+        actions: []const u8,
+        output: []const u8,
+        /// Lines in `output`, and in all that was printed.
+        kept: usize,
+        total: usize,
+        depth: u8,
+        top: usize,
+        fold: Fold = .{},
+
+        const max_lines = 200;
+        const max_output = 32 * 1024;
+        const preview_lines = 2;
+
+        const Lines = struct {
+            rest: []const u8,
+
+            fn next(lines: *Lines) ?[]const u8 {
+                while (lines.rest.len > 0) {
+                    const end = std.mem.findScalar(u8, lines.rest, '\n') orelse lines.rest.len;
+                    const line = std.mem.trimEnd(u8, lines.rest[0..end], " \t\r");
+                    lines.rest = lines.rest[@min(end + 1, lines.rest.len)..];
+                    if (std.mem.trim(u8, line, " \t\r").len > 0 and tui.textWidth(line) > 0) return line;
+                }
+                return null;
+            }
+        };
+
+        fn of(title: []const u8, ran: []const u8, output: []const u8, depth: u8, top: usize) Shell {
+            var shell: Shell = .{ .title = title, .actions = ran, .output = "", .kept = 0, .total = 0, .depth = depth, .top = top };
+            var lines: Lines = .{ .rest = output };
+            while (lines.next()) |line| {
+                shell.total += 1;
+                if (shell.kept + 1 != shell.total or shell.kept == max_lines) continue;
+                var end = @intFromPtr(line.ptr) - @intFromPtr(output.ptr) + line.len;
+                if (end > max_output) {
+                    // One enormous first line still has a start to show.
+                    if (shell.kept > 0) continue;
+                    end = max_output;
+                    while (end > 0 and output[end] & 0xC0 == 0x80) end -= 1;
+                    var start: Lines = .{ .rest = output[0..end] };
+                    if (start.next() == null) continue;
+                }
+                shell.output = output[0..end];
+                shell.kept += 1;
+            }
+            return shell;
+        }
+
+        /// A fold that hides one line would take the row it saves.
+        fn folds(shell: Shell) bool {
+            return shell.total > preview_lines + 1;
+        }
+
+        fn shown(shell: Shell) usize {
+            return if (shell.fold.open or !shell.folds()) shell.kept else @min(shell.kept, preview_lines);
+        }
+    };
     const Item = union(enum) {
         blank,
         banner,
@@ -3295,6 +3582,7 @@ const Journal = struct {
         /// `source` matters only to a drawn image, chart or table.
         block: struct { block: tui.markdown.Block, source: []const u8, top: usize, gutter: bool, fold: Fold = .{} },
         activity: struct { entry: Activity, ok: bool, suffix: []const u8, top: usize },
+        shell: Shell,
         change: Change,
         failure: struct { depth: u8, text: []const u8 },
         message: struct { text: []const u8, icon: ?Icon, top: usize, class: Class, clip: bool = false },
@@ -3345,11 +3633,18 @@ const Journal = struct {
                 const name = try a.dupe(u8, v.entry.name.items);
                 const detail = try a.dupe(u8, v.entry.detail.items);
                 const model = try a.dupe(u8, v.entry.model.items);
+                const results = try a.dupe(u8, v.entry.results.items);
                 v.entry = .{ .kind = v.entry.kind, .depth = v.entry.depth, .logo = v.entry.logo };
                 v.entry.name = .fromOwnedSlice(name);
                 v.entry.detail = .fromOwnedSlice(detail);
                 v.entry.model = .fromOwnedSlice(model);
+                v.entry.results = .fromOwnedSlice(results);
                 v.suffix = try a.dupe(u8, v.suffix);
+            },
+            .shell => |*c| {
+                c.title = try a.dupe(u8, c.title);
+                c.actions = try a.dupe(u8, c.actions);
+                c.output = try a.dupe(u8, c.output);
             },
             .change => |*c| {
                 c.text = try a.dupe(u8, c.text);
@@ -3489,6 +3784,8 @@ const max_todo_bytes = 120;
 const TodoItem = struct {
     buf: [max_todo_bytes]u8 = undefined,
     len: usize = 0,
+    /// The earlier items this one waits for, one bit each.
+    after: u16 = 0,
 
     fn slice(self: *const TodoItem) []const u8 {
         return self.buf[0..self.len];
@@ -3498,20 +3795,91 @@ const TodoItem = struct {
 const TodoList = struct {
     items: [max_todos]TodoItem = undefined,
     count: usize = 0,
-    current: usize = 0,
+    /// Items finished and in progress, one bit each.
+    finished: u16 = 0,
+    active: u16 = 0,
     done: bool = false,
     visible: bool = true,
     /// Updated during this round of tool calls, and rounds since then.
     touched: bool = false,
     idle: usize = 0,
 
+    const State = enum { done, active, ready, waiting };
+
+    fn load(self: *TodoList, items: [max_todos]TodoItem, count: usize) void {
+        self.items = items;
+        self.count = count;
+        self.finished = 0;
+        self.active = 1; // the first item can't wait for anything
+        self.done = false;
+    }
+
+    pub fn state(self: *const TodoList, i: usize) State {
+        const mine = plan_mod.bit(i);
+        if (self.done or self.finished & mine != 0) return .done;
+        if (self.active & mine != 0) return .active;
+        return if (self.items[i].after & ~self.finished == 0) .ready else .waiting;
+    }
+
+    /// Whatever a started item waited for must be finished, and whatever
+    /// waits for it isn't yet. Items on other branches keep their state,
+    /// and in a plain list there are none, so one item is ever current.
+    fn start(self: *TodoList, i: usize) void {
+        const mine = plan_mod.bit(i);
+        var later = mine;
+        for (i + 1..self.count) |j| {
+            if (self.items[j].after & later != 0) later |= plan_mod.bit(j);
+        }
+        self.finished = (self.finished | self.before(i)) & ~later;
+        self.active = (self.active & ~(later | self.finished)) | mine;
+        self.done = false;
+    }
+
+    fn finish(self: *TodoList, i: usize) void {
+        self.finished |= self.before(i) | plan_mod.bit(i);
+        self.active &= ~self.finished;
+        self.done = self.doneCount() == self.count;
+    }
+
+    fn finishAll(self: *TodoList) void {
+        for (0..self.count) |i| self.finish(i);
+    }
+
+    /// Everything item `i` waits for, directly or not.
+    fn before(self: *const TodoList, i: usize) u16 {
+        var all = self.items[i].after;
+        var j = i;
+        while (j > 0) {
+            j -= 1;
+            if (all & plan_mod.bit(j) != 0) all |= self.items[j].after;
+        }
+        return all;
+    }
+
+    /// The item to name when there's only room for one.
+    fn focus(self: *const TodoList) usize {
+        for ([_]State{ .active, .ready }) |wanted| {
+            for (0..self.count) |i| if (self.state(i) == wanted) return i;
+        }
+        return self.count -| 1;
+    }
+
+    /// Whether any item does more than follow the one above it.
+    fn branched(self: *const TodoList) bool {
+        for (self.items[0..self.count], 0..) |*item, i| {
+            if (item.after != plan_mod.chained(i)) return true;
+        }
+        return false;
+    }
+
     fn doneCount(self: *const TodoList) usize {
-        return if (self.done) self.count else self.current;
+        return @popCount(self.finished);
     }
 
     fn clear(self: *TodoList) void {
         self.count = 0;
-        self.current = 0;
+        self.finished = 0;
+        self.active = 0;
         self.done = false;
     }
 };
@@ -3535,6 +3903,8 @@ const Activity = struct {
     /// What a subagent runs on, once it has said.
     model: std.ArrayList(u8) = .empty,
     logo: ?*const logos.Icon = null,
+    /// What a script's web searches found, a `WebReport` to a line.
+    results: std.ArrayList(u8) = .empty,
     /// How long a finished command ran, once that is worth saying.
     took: ?u64 = null,
 };
@@ -3617,7 +3987,7 @@ fn roleStyle(role: []const u8) tui.Style {
         .{ "designer", .magenta },
     };
     for (known) |k| if (std.ascii.eqlIgnoreCase(role, k[0])) return .{ .fg = k[1], .bold = true };
-    const others = [_]tui.Color{ .{ .indexed = 215 }, .{ .indexed = 212 }, .{ .indexed = 75 }, .{ .indexed = 141 }, .green };
+    const others = [_]tui.Color{ tui.colors.running, tui.colors.heading, tui.colors.path, tui.colors.accent, .green };
     var sum: usize = 0;
     for (role) |c| sum = sum *% 31 +% std.ascii.toLower(c);
     return .{ .fg = others[sum % others.len], .bold = true };
@@ -3648,6 +4018,60 @@ fn writeContext(w: *Writer, tokens: u64, window: ?u64) Writer.Error!void {
     };
     try w.writeAll("ctx ");
     try writeCompact(w, tokens);
+}
+
+test "driving a browser shows above the composer until the turn settles it" {
+    const testing = std.testing;
+    var out_buf: [262144]u8 = undefined;
+    var err_buf: [256]u8 = undefined;
+    var plain_buf: [16384]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var err = Writer.fixed(&err_buf);
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+
+    try o.beginTurn();
+    try o.emit(.{ .tool_start = .{ .id = "t1", .name = "execute", .arguments = "{}", .display = "browser open shop.test" } });
+    try Output.childProgress(&o, "browser\t10\t0\tstart\topen\t\tshop.test");
+    try expectPlain(plainText(liveFrame(&ed), &plain_buf), "◉ Browser  opening shop.test");
+    try Output.childProgress(&o, "browser\t10\t0\tdone\topen\t7\tshop.test\t1\tshop.test/cart\tMy\x1b[2J Shop\t");
+    try Output.childProgress(&o, "todo\t10\tset\tFirst\tSecond");
+    try Output.childProgress(&o, "browser\t11\t1\tstart\tclick\t\t\"Buy\"");
+    try testing.expect(std.mem.find(u8, liveFrame(&ed), "\x1b[2J") == null);
+    const both = plainText(liveFrame(&ed), &plain_buf);
+    try expectPlain(both, "Browser (subagent)  clicking \"Buy\"");
+    try expectPlain(both, "    shop.test/cart · My[2J Shop");
+    try testing.expect(std.mem.find(u8, both, "Browser").? < std.mem.find(u8, both, "Tasks 0/2").?);
+
+    // Every size fits the screen, and a short one keeps one row of it.
+    for ([_]u16{ 1, 2, 5, 12, 31, 40, 60, 81 }) |cols| for (1..16) |rows| {
+        o.tty.screen_override = .{ .cols = cols, .rows = @intCast(rows) };
+        try o.prepare();
+        try o.showLive();
+        try testing.expect(ed.region().height <= rows);
+        if (cols == 81 and rows == 7) try expectPlain(plainText(liveFrame(&ed), &plain_buf), "clicking \"Buy\" · shop.test/cart");
+        out.end = 0;
+    };
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+
+    // A killed script can't report, and the tab outlives it all the same.
+    try o.emit(.{ .tool_end = .{ .id = "t1", .name = "execute", .ok = false, .output = "[timed out after 1s and was killed]" } });
+    try o.beginRequest();
+    const held = plainText(liveFrame(&ed), &plain_buf);
+    try expectPlain(held, "stopped clicking \"Buy\"");
+    try expectPlain(held, "shop.test/cart");
+    out.end = 0;
+    try o.finishTurn();
+    try expectPlain(plainText(out.buffered(), &plain_buf), "✓ Browser  shop.test/cart · 1 step · tab still connected");
+    try testing.expect(std.mem.find(u8, liveFrame(&ed), "clicking") == null);
+    out.end = 0;
+    try o.beginTurn();
+    try o.finishTurn();
+    try testing.expect(std.mem.find(u8, out.buffered(), "Browser") == null);
 }
 
 test "subagent context shows a percent, or tokens without a limit" {
@@ -3760,6 +4184,8 @@ const Tty = struct {
     activities: std.ArrayList(Activity) = .empty,
     active: usize = 0,
     todo: TodoList = .{},
+    /// The browser this turn is driving, if it is.
+    browsing: Browsing = .{},
     journal: Journal = .{},
     scroll_rows: usize = 0,
     deferred_entries: usize = 0,
@@ -3829,6 +4255,7 @@ const Tty = struct {
             entry.detail.deinit(allocator);
             entry.step.deinit(allocator);
             entry.model.deinit(allocator);
+            entry.results.deinit(allocator);
         }
         t.activities.deinit(allocator);
     }
@@ -3947,6 +4374,41 @@ fn wrapActivityDetail(detail: []const u8, room: usize, suffix_w: usize, out: [][
     return count;
 }
 
+/// Output without its terminal escapes, in place. Drawing drops only the
+/// escape byte, which would leave `[31m` behind as text.
+fn withoutEscapes(text: []u8) []u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] != 0x1b) {
+            text[n] = text[i];
+            n += 1;
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i == text.len) break;
+        switch (text[i]) {
+            '[' => {
+                i += 1;
+                while (i < text.len and text[i] >= 0x20 and text[i] < 0x40) i += 1;
+                if (i < text.len and text[i] >= 0x40 and text[i] <= 0x7e) i += 1;
+            },
+            // A title or link runs to BEL or ST. One left open ends with
+            // its line, so it can't swallow the rest of the output.
+            ']', 'P', '_', '^', 'X' => {
+                while (i < text.len and text[i] != 0x07 and text[i] != 0x1b and text[i] != '\n') i += 1;
+                if (i < text.len and text[i] == 0x07) i += 1 else if (i + 1 < text.len and text[i] == 0x1b and text[i + 1] == '\\') i += 2;
+            },
+            else => {
+                while (i < text.len and text[i] >= 0x20 and text[i] < 0x30) i += 1;
+                if (i < text.len and text[i] >= 0x30 and text[i] <= 0x7e) i += 1;
+            },
+        }
+    }
+    return text[0..n];
+}
+
 /// One line of an activity's detail. Tokens come from the whole detail, so
 /// a wrapped line doesn't take its first word for a command.
 fn drawDetail(view: tui.View, entry: *const Activity, detail: []const u8, line: []const u8) !usize {
@@ -4009,6 +4471,9 @@ const ActionLine = struct {
     /// Always a slice of the row's detail, so highlighting keeps its place.
     text: []const u8 = "",
     note: []const u8 = "",
+    /// What a web search looked for, on the last line of its action.
+    query: []const u8 = "",
+    report: ?*const WebReport = null,
 
     fn gap(line: ActionLine) []const u8 {
         if (line.text.len == 0 or line.note.len == 0) return "";
@@ -4016,9 +4481,115 @@ const ActionLine = struct {
     }
 };
 
-/// Splits a script's summary into Read, Search and List sections with an
+/// What one `m.web_search` found. The line comes over a pipe the script can
+/// write to, so nothing in it is trusted to be well formed.
+const WebReport = struct {
+    total: usize,
+    query: []const u8,
+    /// Titles and URLs, alternating.
+    sources: []const u8,
+    claimed: bool = false,
+
+    fn parse(line: []const u8) ?WebReport {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const total = std.fmt.parseInt(u16, fields.first(), 10) catch return null;
+        const query = fields.next() orelse return null;
+        if (query.len == 0) return null;
+        return .{ .total = total, .query = query, .sources = fields.rest() };
+    }
+
+    fn all(text: []const u8, out: *[16]WebReport) []WebReport {
+        var n: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (n == out.len) break;
+            out[n] = parse(line) orelse continue;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// The report for the query a row shows, which may be clipped.
+    fn claim(reports: []WebReport, query: []const u8) ?*const WebReport {
+        if (query.len == 0) return null;
+        for (reports) |*report| {
+            if (report.claimed) continue;
+            const same = if (std.mem.cutSuffix(u8, query, "…")) |start| std.mem.startsWith(u8, report.query, start) else std.mem.eql(u8, report.query, query);
+            if (!same) continue;
+            report.claimed = true;
+            return report;
+        }
+        return null;
+    }
+
+    const Source = struct { title: []const u8, url: []const u8, site: []const u8 };
+    const Sources = struct {
+        fields: std.mem.SplitIterator(u8, .scalar),
+
+        fn next(it: *Sources) ?Source {
+            while (it.fields.next()) |title| {
+                const url = it.fields.next() orelse return null;
+                const rest = std.mem.cutPrefix(u8, url, "https://") orelse std.mem.cutPrefix(u8, url, "http://") orelse continue;
+                for (url) |c| {
+                    if (c <= ' ' or c == 0x7f) break;
+                } else {
+                    const host = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
+                    if (host.len == 0) continue;
+                    const bare = title.len == 0 or std.mem.eql(u8, title, url);
+                    return .{ .title = if (bare) rest else title, .url = url, .site = std.mem.cutPrefix(u8, host, "www.") orelse host };
+                }
+            }
+            return null;
+        }
+    };
+
+    fn iterator(r: WebReport) Sources {
+        return .{ .fields = std.mem.splitScalar(u8, r.sources, '\t') };
+    }
+
+    fn listed(r: WebReport, limit: usize) usize {
+        var it = r.iterator();
+        var n: usize = 0;
+        while (n < limit and it.next() != null) n += 1;
+        return n;
+    }
+
+    fn rows(r: WebReport, limit: usize) usize {
+        const n = r.listed(limit);
+        return n + @intFromBool(n > 0 and r.total > n);
+    }
+
+    fn drawCount(r: *const WebReport, place: tui.View, used: usize, edge: usize, buf: *[32]u8) !void {
+        const count = if (r.total == 0) "no sources" else std.fmt.bufPrint(buf, "{d} source{s}", .{ r.total, if (r.total == 1) "" else "s" }) catch unreachable;
+        if (used + 2 + count.len <= place.cols) try drawNote(place, 0, used, edge, count);
+    }
+
+    /// A title to a line with its site beside it. Returns the next row.
+    fn draw(r: *const WebReport, view: tui.View, left: usize, top: usize, limit: usize) !usize {
+        const x = left + 2;
+        const room = view.cols - x;
+        const n = r.listed(limit);
+        var it = r.iterator();
+        var row = top;
+        while (row - top < n) : (row += 1) {
+            const source = it.next().?;
+            const site_width = tui.textWidth(source.site);
+            const beside = room >= site_width + 2 + 16;
+            const used = try tui.drawPreview(view.sub(x, row, if (beside) room - site_width - 2 else room, 1), source.title, .{ .fg = .cyan, .link_url = source.url });
+            if (beside) _ = try view.text(x + used + 2, row, source.site, dim_style);
+        }
+        if (n > 0 and r.total > n) {
+            var buf: [32]u8 = undefined;
+            _ = try view.text(x, row, std.fmt.bufPrint(&buf, "+{d} more", .{r.total - n}) catch unreachable, dim_style);
+            row += 1;
+        }
+        return row;
+    }
+};
+
+/// Splits a script's summary into Read, Search, Web and List sections with an
 /// action to a line. Everything else wraps together under Execute.
-fn actionLines(detail: []const u8, room: usize, out: *[16]ActionLine) []const ActionLine {
+fn actionLines(detail: []const u8, room: usize, out: *[16]ActionLine) []ActionLine {
     var n: usize = 0;
     var section: []const u8 = "";
     var it: actions.Iterator = .{ .text = detail };
@@ -4028,8 +4599,10 @@ fn actionLines(detail: []const u8, room: usize, out: *[16]ActionLine) []const Ac
         var label: []const u8 = "Execute";
         var text = item;
         var note: []const u8 = "";
+        var query: []const u8 = "";
         if (actions.look(item)) |found| {
             label = found.kind.label();
+            if (found.kind == .web) query = std.mem.trim(u8, found.text, "\"");
             text = found.text;
             if (std.mem.endsWith(u8, text, ")")) if (std.mem.findLast(u8, text, " (")) |at| {
                 note = text[at + 2 .. text.len - 1];
@@ -4065,6 +4638,7 @@ fn actionLines(detail: []const u8, room: usize, out: *[16]ActionLine) []const Ac
         }
         if (n > first and !std.mem.eql(u8, section, label)) out[first].label = label;
         section = label;
+        if (n > first) out[n - 1].query = query;
         if (note.len > 0 and n > first) {
             if (tui.textWidth(out[n - 1].text) + 2 + tui.textWidth(note) <= room) {
                 out[n - 1].note = note;
@@ -4135,7 +4709,7 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
 }
 
 const FailureSpans = struct {
-    buf: [48]tui.Span = undefined,
+    buf: [64]tui.Span = undefined,
     len: usize = 0,
     hanging: usize = 0,
 
@@ -4244,6 +4818,13 @@ fn emitJson(w: *Writer, event: Event, provider_status: ?u16) Writer.Error!void {
                 try w.writeAll("{\"title\":");
                 try json.string(w, step.title);
                 if (step.detail.len > 0) try json.field(w, "detail", step.detail);
+                try w.writeAll(",\"after\":[");
+                var first = true;
+                for (0..plan_mod.max_steps) |n| if (step.after & plan_mod.bit(n) != 0) {
+                    try w.print("{s}{d}", .{ if (first) "" else ",", n + 1 });
+                    first = false;
+                };
+                try w.writeByte(']');
                 try w.writeByte('}');
             }
             try w.writeByte(']');
@@ -4389,7 +4970,14 @@ fn plainText(rendered: []const u8, buf: []u8) []const u8 {
     return buf[0..n];
 }
 
-fn drawTodoPanel(view: tui.View, list: *const TodoList, rows: usize) Writer.Error!void {
+/// What stands beside a task in progress. Scrollback gets the still one.
+const RunningMark = struct {
+    glyph: []const u8 = "▸",
+    style: tui.Style = .{ .fg = .cyan, .bold = true },
+    picture: ?*tui.Picture = null,
+};
+
+fn drawTodoPanel(view: tui.View, list: *const TodoList, rows: usize, mark: RunningMark) Writer.Error!void {
     if (rows == 0 or list.count == 0) return;
     const cols = view.cols;
     const x: usize = Gutter.marker(cols, 0);
@@ -4407,29 +4995,51 @@ fn drawTodoPanel(view: tui.View, list: *const TodoList, rows: usize) Writer.Erro
         const used = tui.drawPreview(view.sub(x, 0, width, 1), hdr, dim_style) catch return error.WriteFailed;
         if (width > used + 3) {
             _ = view.text(x + used, 0, " · ", dim_style) catch return error.WriteFailed;
-            _ = tui.drawPreview(view.sub(x + used + 3, 0, width - used - 3, 1), list.items[list.current].slice(), .{}) catch return error.WriteFailed;
+            const more = @popCount(list.active) -| 1;
+            var more_buf: [8]u8 = undefined;
+            const tail = if (more > 0) std.fmt.bufPrint(&more_buf, " +{d}", .{more}) catch unreachable else "";
+            const room = width - used - 3;
+            const named = tui.drawPreview(view.sub(x + used + 3, 0, @max(1, room -| tail.len), 1), list.items[list.focus()].slice(), .{}) catch return error.WriteFailed;
+            if (more > 0 and room > named + tail.len) _ = view.text(x + used + 3 + named, 0, tail, dim_style) catch return error.WriteFailed;
         }
         return;
     }
-    const hdr = std.fmt.bufPrint(&hdr_buf, "Tasks {d}/{d}", .{ list.doneCount(), list.count }) catch unreachable;
-    _ = tui.drawPreview(view.sub(x, 0, width, 1), hdr, dim_style) catch return error.WriteFailed;
+    const running: usize = @popCount(list.active);
+    var hdr = Writer.fixed(&hdr_buf);
+    hdr.print("Tasks {d}/{d}", .{ list.doneCount(), list.count }) catch unreachable;
+    if (running > 1) hdr.print(" · {d} running", .{running}) catch unreachable;
+    _ = tui.drawPreview(view.sub(x, 0, width, 1), hdr.buffered(), dim_style) catch return error.WriteFailed;
+    // What waits for what stays out of the panel: it's there to show what
+    // is being worked on, so running tasks get the rows first when the
+    // list doesn't fit, then whatever surrounds the current one.
     const body = @min(rows - 1, list.count);
-    var start: usize = 0;
-    if (body < list.count) {
-        const half = body / 2;
-        start = if (list.current > half) list.current - half else 0;
-        if (start + body > list.count) start = list.count - body;
-    }
-    for (0..body) |i| {
-        const idx = start + i;
-        const row = 1 + i;
-        const is_done = list.done or idx < list.current;
-        const is_curr = !list.done and idx == list.current;
-        const glyph = if (is_done) "✓" else if (is_curr) "▸" else "·";
-        const gstyle: tui.Style = if (is_done) .{ .fg = .green } else if (is_curr) .{ .fg = .cyan, .bold = true } else dim_style;
-        const tstyle: tui.Style = if (is_curr) .{} else dim_style;
-        _ = view.text(x, row, glyph, gstyle) catch return error.WriteFailed;
-        if (width > Gutter.step) _ = tui.drawPreview(view.sub(x + Gutter.step, row, width - Gutter.step, 1), list.items[idx].slice(), tstyle) catch return error.WriteFailed;
+    const start = @min(list.focus() -| body / 2, list.count - body);
+    var picked: u16 = 0;
+    var left = body;
+    for (0..list.count) |i| if (left > 0 and list.state(i) == .active) {
+        picked |= plan_mod.bit(i);
+        left -= 1;
+    };
+    for (start..start + body) |i| if (left > 0 and picked & plan_mod.bit(i) == 0) {
+        picked |= plan_mod.bit(i);
+        left -= 1;
+    };
+    var row: usize = 0;
+    for (0..list.count) |i| {
+        if (picked & plan_mod.bit(i) == 0) continue;
+        row += 1;
+        const glyph, const gstyle: tui.Style, const tstyle: tui.Style = switch (list.state(i)) {
+            .done => .{ "✓", .{ .fg = .green }, dim_style },
+            .active => .{ mark.glyph, mark.style, .{ .bold = true } },
+            .ready, .waiting => .{ "·", dim_style, dim_style },
+        };
+        const picture = if (list.state(i) == .active and width >= Gutter.step) mark.picture else null;
+        if (picture) |p|
+            p.drawHeld(view.sub(x, row, Gutter.step, 1), .{ .cols = Gutter.step, .rows = 1 }) catch return error.WriteFailed
+        else
+            _ = view.text(x, row, glyph, gstyle) catch return error.WriteFailed;
+        if (width <= Gutter.step) continue;
+        _ = tui.drawPreview(view.sub(x + Gutter.step, row, width - Gutter.step, 1), list.items[i].slice(), tstyle) catch return error.WriteFailed;
     }
 }
 
@@ -4563,7 +5173,7 @@ test "todo updates validate untrusted input, ignore subagents, and settle cleanl
     try Output.childProgress(&o, "start\t200\t1\tchild task");
     try Output.childProgress(&o, "todo\t200\tset\tHijacked");
     try testing.expectEqual(@as(usize, 3), o.tty.todo.count);
-    try testing.expectEqual(@as(usize, 0), o.tty.todo.current);
+    try testing.expectEqual(@as(usize, 0), o.tty.todo.focus());
     try testing.expectEqualStrings("Read auth", o.tty.todo.items[0].slice());
 
     // Cap >12 items at 12 and truncate long UTF-8 labels cleanly.
@@ -4622,6 +5232,65 @@ test "OSC 8 hyperlinks take no cursor columns" {
     try std.testing.expectEqual(7, lastRowCols(row));
     var buf: [7]u8 = undefined;
     try std.testing.expectEqualStrings("Google!", plainText(row, &buf));
+}
+
+test "local links open folders and table cells, and dead links lose their underline" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try dir.dir.createDirPath(t.io, "src/example-dir");
+    try dir.dir.createDirPath(t.io, "src/table-dir");
+    try dir.dir.writeFile(t.io, .{ .sub_path = "src/table-test.zig", .data = "" });
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = t.allocator, .composer = &ed };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 110, .rows = 24 };
+    o.file_links = @import("file_links.zig").init(t.io, root, try std.fs.path.join(a, &.{ root, "zig-out/bin/cinnamon" }));
+    const text = try std.fmt.allocPrint(a, "- [src/]({s}/src) and [folder](src/example-dir) and [gone](~/src/no-file.zig) and <mailto:a@example.org>\n\n| Place | What |\n|---|---|\n| [table folder](~/src/table-dir) | [table file](~/src/table-test.zig) |\n", .{root});
+    try o.emit(.{ .text = text });
+    try o.emit(.done);
+    // The bullet's folders and both table cells reach the terminal as
+    // real targets, not just as underlined words.
+    for ([_][]const u8{ "src", "src/example-dir", "src/table-dir", "src/table-test.zig" }) |name| {
+        const osc = try std.fmt.allocPrint(a, "\x1b]8;;file://{s}/{s}\x1b\\", .{ root, name });
+        try t.expect(std.mem.find(u8, out.written(), osc) != null);
+    }
+    for ([_][]const u8{ "gone", "a@example.org" }) |label| {
+        var found: ?tui.Span = null;
+        for (o.tty.journal.entries.items) |entry| {
+            if (entry.item != .block) continue;
+            for (entry.item.block.block.spans) |span| if (std.mem.eql(u8, span.text, label)) {
+                found = span;
+            };
+        }
+        try t.expect(!found.?.style.underline);
+        try t.expectEqualStrings("", found.?.style.link_url);
+    }
+    // A table is parsed again at each width, so its links have to be
+    // resolved on that path too, where hover and click look for them.
+    const entry = for (o.tty.journal.entries.items) |*one| {
+        if (one.item == .block and one.item.block.block.table != null) break one;
+    } else return error.TestUnexpectedResult;
+    const bytes = try o.itemBytes(70, entry.item);
+    for ([_][]const u8{ "src/table-dir", "src/table-test.zig" }) |name| {
+        const osc = try std.fmt.allocPrint(a, "\x1b]8;;file://{s}/{s}\x1b\\", .{ root, name });
+        try t.expect(std.mem.find(u8, bytes, osc) != null);
+    }
+    const frame = o.canvasOf();
+    var at: ?struct { row: usize, col: usize } = null;
+    for (frame.cells.items, 0..) |cell, i| if (std.mem.endsWith(u8, cell.style.link_url, "/src/table-dir")) {
+        at = .{ .row = i / frame.cols, .col = i % frame.cols };
+        break;
+    };
+    try t.expect(try o.linkHit(entry, 70, frame.rows, 0, at.?.row, .{ .above = frame.rows - at.?.row, .visible = 20, .hover_col = at.?.col }));
 }
 
 test "hover highlights web links once and restores the text pointer on leave" {
@@ -4849,6 +5518,59 @@ test "plan step details unfold by click and stay folded after resize" {
     try expectPlain(resized.bytes, "zig build test");
 }
 
+test "a shell row shows its title, actions and output, and unfolds by click" {
+    const testing = std.testing;
+    var out_buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = testing.allocator, .composer = &ed };
+    defer o.deinit();
+    const screen: tui.Size = .{ .cols = 60, .rows = 24 };
+    o.tty.screen = screen;
+    const ran = "search \"linux\" in src · git status";
+    const printed_text = "one\n\x1b[0m\n  \x1b[31mtwo\x1b[0m\n\x1b]8;;http://a.b\x1b\\three\x1b]8;;\x07\nfour\n";
+    var entry: Activity = .{};
+    defer entry.detail.deinit(testing.allocator);
+    try entry.detail.appendSlice(testing.allocator, "Audit linux usage");
+    try o.commitShell(o.transcriptCols(), &entry, ran, printed_text);
+    const call = o.tty.journal.entries.items[0].item.shell;
+    try testing.expectEqual(@as(usize, 4), call.total);
+    try testing.expectEqualStrings("one\n\n  two\nthree\nfour", call.output);
+
+    var plain: [8192]u8 = undefined;
+    const folded = try o.composePage(screen);
+    try testing.expectEqual(@as(usize, 5), folded.rows);
+    try expectPlain(plainText(folded.bytes, &plain), "  ✓ Audit linux usage\n    search \"linux\" in src · git status\n    │ one\n    │   two\n    └ +2 lines");
+
+    try o.pointer(screen, .{ .above = 1, .visible = 20, .click = true });
+    const open = try o.composePage(screen);
+    try testing.expectEqual(@as(usize, 7), open.rows);
+    try expectPlain(plainText(open.bytes, &plain), "    │ four\n    └ ▴ show less");
+    // The title is a control too, and the row still fits a narrow pane.
+    try o.pointer(screen, .{ .above = 7, .visible = 20, .click = true });
+    try testing.expectEqual(@as(usize, 5), (try o.composePage(screen)).rows);
+    for (1..30) |cols| try o.drawShell(cols, call);
+
+    // Nothing printed, nothing drawn; three lines need no fold.
+    try testing.expectEqual(@as(usize, 0), Journal.Shell.of("t", "a", " \n\n", 0, 0).total);
+    try testing.expect(!Journal.Shell.of("t", "a", "1\n2\n3\n", 0, 0).folds());
+    var printed: std.ArrayList(u8) = .empty;
+    defer printed.deinit(testing.allocator);
+    for (0..500) |_| try printed.appendSlice(testing.allocator, "x\n");
+    const long = Journal.Shell.of("t", "a", printed.items, 0, 0);
+    try testing.expectEqual(@as(usize, Journal.Shell.max_lines), long.kept);
+    try testing.expectEqual(@as(usize, 500), long.total);
+    // An odd start puts the byte limit inside a character.
+    printed.clearRetainingCapacity();
+    try printed.append(testing.allocator, 'x');
+    for (0..Journal.Shell.max_output) |_| try printed.appendSlice(testing.allocator, "é");
+    const wide = Journal.Shell.of("t", "a", printed.items, 0, 0);
+    try testing.expectEqual(@as(usize, 1), wide.kept);
+    try testing.expect(std.unicode.utf8ValidateSlice(wide.output));
+}
+
 test "a plan shows in every mode and its steps become the tasks" {
     const testing = std.testing;
     var plan = plan_mod.leading(
@@ -4892,7 +5614,7 @@ test "a plan shows in every mode and its steps become the tasks" {
     // tracks them from there without the model writing the list twice.
     try testing.expectEqualStrings("Rotate in the provider", o.tty.todo.items[0].slice());
     try Output.childProgress(&o, "todo\t100\tat\t2");
-    try testing.expectEqual(@as(usize, 1), o.tty.todo.current);
+    try testing.expectEqual(@as(usize, 1), o.tty.todo.focus());
 
     // Headless stdout stays the answer, JSON carries the structure, and a
     // subagent's plan never reaches its parent.
@@ -4942,7 +5664,7 @@ test "activity details highlight commands and files, wrapped or clipped" {
     var buf: [256]u8 = undefined;
     var out: Writer = .fixed(&buf);
     try surface.write(&out);
-    for ([_][]const u8{ "\x1b[1;32mcat", "\x1b[38;5;75msrc/a.zig", "\x1b[38;5;75msrc/b.\x1b[0m…" }) |wanted| {
+    for ([_][]const u8{ "\x1b[1;32mcat", "\x1b[38;5;75ma.zig", "\x1b[38;5;75mb.\x1b[0m…" }) |wanted| {
         try testing.expect(std.mem.find(u8, out.buffered(), wanted) != null);
     }
 }
@@ -5054,6 +5776,139 @@ test "the composer's progress line follows the task list to 100% and back to not
     try testing.expectEqual(@as(?tui.Editor.Progress, null), ed.progress);
 }
 
+test "a task list branches when its items name what they wait for" {
+    const testing = std.testing;
+    var surface = tui.Canvas.init(testing.allocator);
+    defer surface.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var plain_buf: [8192]u8 = undefined;
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator };
+    defer o.deinit();
+    const list = &o.tty.todo;
+    const Panel = struct {
+        fn expect(s: *tui.Canvas, l: *const TodoList, buf: []u8, rows: usize, wanted: []const u8) !void {
+            try drawTodoPanel(try s.begin(.{ .cols = 72, .rows = rows }), l, rows, .{});
+            var w: Writer.Allocating = .init(testing.allocator);
+            defer w.deinit();
+            try s.write(&w.writer);
+            var got: Writer.Allocating = .init(testing.allocator);
+            defer got.deinit();
+            var lines = std.mem.splitScalar(u8, plainText(w.written(), buf), '\n');
+            while (lines.next()) |line| try got.writer.print("{s}\n", .{std.mem.trim(u8, line, " ")});
+            try testing.expectEqualStrings(wanted, std.mem.trimEnd(u8, got.written(), "\n"));
+        }
+    };
+
+    try testing.expect(o.applyTodo("set", "Bridge checkout\tVerify bridge\tRelease Core\tRelease frontend [after 2]\tVerify production [after 3 4]"));
+    try testing.expect(o.applyTodo("at", "3\t4"));
+    try Panel.expect(&surface, list, &plain_buf, 6,
+        \\Tasks 2/5 · 2 running
+        \\✓ Bridge checkout
+        \\✓ Verify bridge
+        \\▸ Release Core
+        \\▸ Release frontend
+        \\· Verify production
+    );
+    try Panel.expect(&surface, list, &plain_buf, 1, "Tasks 2/5 · Release Core +1");
+    try testing.expect(o.applyTodo("finish", "4"));
+    try Panel.expect(&surface, list, &plain_buf, 6,
+        \\Tasks 3/5
+        \\✓ Bridge checkout
+        \\✓ Verify bridge
+        \\▸ Release Core
+        \\✓ Release frontend
+        \\· Verify production
+    );
+    try testing.expect(o.applyTodo("finish", "3"));
+    try testing.expect(list.state(4) == .ready and list.focus() == 4);
+    try Panel.expect(&surface, list, &plain_buf, 1, "Tasks 4/5 · Verify production");
+    // Going back reopens what waited for the step, and only that.
+    try testing.expect(o.applyTodo("at", "3"));
+    try testing.expect(list.state(3) == .done and list.state(4) == .waiting);
+    // One bad number changes nothing.
+    try testing.expect(!o.applyTodo("finish", "3\t6"));
+    try testing.expect(list.state(2) == .active);
+    try testing.expect(o.applyTodo("finish", "5"));
+    try testing.expect(list.done and list.doneCount() == 5);
+
+    // A plain list keeps one current item, whichever way it moves.
+    try testing.expect(o.applyTodo("set", "One\tTwo\tThree"));
+    try testing.expect(!list.branched());
+    try testing.expect(o.applyTodo("at", "3"));
+    try testing.expect(o.applyTodo("at", "2"));
+    try Panel.expect(&surface, list, &plain_buf, 4, "Tasks 1/3\n✓ One\n▸ Two\n· Three");
+
+    // Running tasks keep their rows when the list doesn't fit.
+    try testing.expect(o.applyTodo("set", "One\tTwo\tThree\tFour [after none]\tFive\tSix [after none]"));
+    try testing.expect(o.applyTodo("at", "1\t4\t6"));
+    try Panel.expect(&surface, list, &plain_buf, 5,
+        \\Tasks 0/6 · 3 running
+        \\▸ One
+        \\· Two
+        \\▸ Four
+        \\▸ Six
+    );
+    // Every width draws, down to a sliver.
+    for (1..40) |cols| try drawTodoPanel(try surface.begin(.{ .cols = cols, .rows = 5 }), list, 5, .{});
+}
+
+test "running tasks animate from pictures the terminal already holds" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var pictures = tui.Pictures.init(testing.allocator, true);
+    defer pictures.deinit();
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator, .composer = &ed, .pictures = &pictures };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    try o.beginTurn();
+    try Output.childProgress(&o, "todo\t10\tset\tFirst\tSecond [after none]\tThird");
+    try Output.childProgress(&o, "todo\t10\tat\t1\t2");
+    try o.showLive();
+    const upload = "\x1b_Ga=t";
+    const placeholder = "\u{10eeee}";
+    try testing.expectEqual(pulse.frames.len, std.mem.count(u8, out.written(), upload));
+    // Two running tasks, two cells each, and no escapes among the rows.
+    try testing.expectEqual(4, std.mem.count(u8, liveFrame(&ed), placeholder));
+    try testing.expect(std.mem.find(u8, liveFrame(&ed), "\x1b_G") == null);
+
+    // The next step redraws those rows without sending any pixels.
+    var sent = out.written().len;
+    o.tty.now += pulse.step_ms;
+    try o.showLive();
+    try testing.expectEqual(4, std.mem.count(u8, out.written()[sent..], placeholder));
+    try testing.expect(std.mem.find(u8, out.written()[sent..], "\x1b_G") == null);
+    try testing.expect(std.mem.find(u8, out.written()[sent..], "Third") == null);
+
+    // A clear takes the pictures with it, so they go up again.
+    o.forgetUploads();
+    sent = out.written().len;
+    try o.showLive();
+    try testing.expectEqual(pulse.frames.len, std.mem.count(u8, out.written()[sent..], upload));
+
+    // The model's own phase wears them too, before its name in the frame.
+    try testing.expect(!o.toggleTodo());
+    for ([_]Phase{ .waiting, .thinking, .retrying }) |phase| {
+        o.tty.phase = phase;
+        try o.showLive();
+        const held: usize = if (phase == .retrying) 0 else 2;
+        try testing.expectEqual(held, std.mem.count(u8, liveFrame(&ed), placeholder));
+        try testing.expect(std.mem.find(u8, liveFrame(&ed), "\x1b_G") == null);
+        try testing.expect(std.mem.find(u8, liveFrame(&ed), if (phase == .retrying) "retrying in" else phase.label()) != null);
+    }
+    o.tty.phase = null;
+    try testing.expect(o.toggleTodo());
+
+    // What settles into scrollback stands still.
+    sent = out.written().len;
+    try o.commitTodo();
+    try testing.expect(std.mem.find(u8, out.written()[sent..], "▸") != null);
+}
+
 test "todo panel respects row budgets across normal, short, tiny, resized, and hidden states" {
     const testing = std.testing;
     var out_buf: [65536]u8 = undefined;
@@ -5075,7 +5930,7 @@ test "todo panel respects row budgets across normal, short, tiny, resized, and h
     const normal = plainText(liveFrame(&ed), &plain_buf);
     try expectPlain(normal, "zig build test");
     try expectPlain(normal, "Tasks 2/3");
-    try expectPlain(normal, "▸ Third");
+    try expectPlain(normal, "⠋ Third");
     try expectPlain(normal, "Ask…");
 
     // Short screen (draft=4 with chrome, live=1, left=1 -> height=6): compacts to one Tasks X/Y · label line.
@@ -5114,7 +5969,7 @@ test "todo panel respects row budgets across normal, short, tiny, resized, and h
     try o.showLive();
     const windowed = plainText(liveFrame(&ed), &plain_buf);
     try expectPlain(windowed, "Tasks 7/12");
-    try expectPlain(windowed, "▸ T8");
+    try expectPlain(windowed, "⠋ T8");
     try expectPlain(windowed, "Ask…");
 
     // Many live rows on a 24-row screen still keep the compact task line.
@@ -5804,7 +6659,7 @@ test "parsed calls stream as provisional rows, then queue behind running work" {
     try testing.expectEqualStrings("Execute", o.tty.activities.items[0].name.items);
     try expectPlain(liveFrame(&ed), "Preparing tool call");
     try expectPlain(liveFrame(&ed), "Read");
-    try expectPlain(liveFrame(&ed), "src/a.zig");
+    try expectPlain(liveFrame(&ed), "a.zig");
     try o.updateToolPreview(1, "", "execute", "git status");
     try o.emit(.{ .tool_start = .{ .id = "", .name = "execute", .arguments = "{}", .display = "read src/a.zig" } });
     try o.emit(.{ .agent_start = .{ .id = "child", .depth = 1, .label = "inspect child" } });
@@ -5825,6 +6680,59 @@ test "parsed calls stream as provisional rows, then queue behind running work" {
     try o.emit(.{ .text = "Newer prose" });
     try testing.expectEqual(@as(usize, 0), o.tty.active);
     try expectPlain(liveFrame(&ed), "Newer prose");
+}
+
+test "a search result redraws at every width and its title is a link" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .out = &out.writer, .err = &out.writer, .mode = .tty, .allocator = testing.allocator, .composer = &ed };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 72, .rows = 24 };
+    try o.emit(.{ .tool_start = .{ .id = "1", .name = "execute", .arguments = "{}", .display = "web_search \"zig 0.16\"" } });
+    try Output.childProgress(&o, "web\t7\t1\tzig 0.16\tRelease Notes\thttps://ziglang.org/download/");
+    try o.emit(.{ .tool_end = .{ .id = "1", .name = "execute", .ok = true, .output = "noise" } });
+    const entry = for (o.tty.journal.entries.items) |*one| {
+        if (one.item == .activity) break one;
+    } else return error.TestUnexpectedResult;
+    for (1..100) |cols| try o.drawItem(cols, entry.item);
+    const cols = o.transcriptCols();
+    const rows = try o.rowsOf(cols, entry);
+    const over = try o.linkHit(entry, cols, rows, 0, rows - 1, .{ .above = 1, .visible = 20, .hover_col = 16 });
+    try testing.expect(over);
+    try testing.expect(!try o.linkHit(entry, cols, rows, 0, rows - 2, .{ .above = 2, .visible = 20, .hover_col = 16 }));
+}
+
+test "a web search settles with the sources it found" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var plain_buf: [32768]u8 = undefined;
+    var o: Output = .{ .out = &out.writer, .err = &out.writer, .mode = .tty, .allocator = testing.allocator };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 72, .rows = 24 };
+    try o.emit(.{ .tool_start = .{ .id = "1", .name = "execute", .arguments = "{}", .display = "web_search \"zig 0.16\" · zig build" } });
+    try Output.childProgress(&o, "web\t7\t7\tzig 0.16\tRelease Notes\thttps://www.ziglang.org/download/\tBad\tjavascript:alert(1)\t\thttps://lwn.net/Articles/1/");
+    // The script computed this query, so its row couldn't name it.
+    try Output.childProgress(&o, "web\t8\t0\tzig async");
+    try Output.childProgress(&o, "web\t9\tnonsense");
+    try o.emit(.{ .tool_end = .{ .id = "1", .name = "execute", .ok = true, .output = "noise" } });
+    const rendered = plainText(out.written(), &plain_buf);
+    try expectPlain(rendered, "  ✓ Web      \"zig 0.16\"                                       7 sources\n" ++
+        "               Release Notes  ziglang.org\n" ++
+        "               lwn.net/Articles/1/  lwn.net\n" ++
+        "               +5 more\n" ++
+        "    Execute  zig build\n" ++
+        "    Web      \"zig async\"                                     no sources\n");
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b]8;;https://www.ziglang.org/download/") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "javascript") == null);
+    // The next row starts clean.
+    try o.emit(.{ .tool_start = .{ .id = "2", .name = "execute", .arguments = "{}", .display = "web_search \"zig 0.16\"" } });
+    try o.emit(.{ .tool_end = .{ .id = "2", .name = "execute", .ok = true, .output = "noise" } });
+    try testing.expect(std.mem.endsWith(u8, plainText(out.written(), &plain_buf), "✓ Web      \"zig 0.16\"\n"));
 }
 
 test "a script that only looks says Read and Search, not Execute" {
@@ -6355,6 +7263,7 @@ test "only diffs paint backgrounds, and prompts keep a rail" {
         try expectPlain(seen, "💬 Which release? stable");
         try expectPlain(seen, "▎ fix the shading");
         try expectPlain(seen, "▎ and keep the progress line");
+        try testing.expect(std.mem.find(u8, out.written(), "\x1b[38;5;246mfix the shading") != null or theme.current() != null);
         try testing.expect(std.mem.find(u8, out.written(), "48;2;") == null);
         try testing.expect(std.mem.find(u8, out.written(), "48;5;") == null);
         try testing.expect(std.mem.find(u8, out.written(), "\x1b[7m") == null);
@@ -6681,11 +7590,23 @@ test "SGR drag stays highlighted across streaming commits and copies the origina
     const release = "\x1b[<0;4;1m";
     _ = linux.write(fds[1], release.ptr, release.len);
     try ed.pollInput();
-    try t.expectEqualStrings("\x1b]52;c;YmNk\x1b\\", out.buffered()[before..]);
+    try t.expect(std.mem.find(u8, out.buffered()[before..], "\x1b]52;c;YmNk\x1b\\") != null);
+    try t.expect(ed.selection == null);
+    // Still scrolled up from the wheel, until a key returns to the bottom.
     const typed = "x";
     _ = linux.write(fds[1], typed.ptr, typed.len);
     try ed.pollInput();
     try t.expect(!ed.holdingView());
+    try t.expect(std.mem.find(u8, out.buffered()[before..], "new output") != null);
+    // At the bottom, letting go of a highlight is enough: no key needed.
+    const again = "\x1b[<0;2;1M\x1b[<32;4;1M\x1b[<0;4;1m";
+    _ = linux.write(fds[1], again.ptr, again.len);
+    try ed.pollInput();
+    try t.expect(!ed.holdingView());
+    const released = out.end;
+    try o.message("later output", .{ .glyph = "!", .style = .{} }, .plain, false);
+    try o.showLive();
+    try t.expect(std.mem.find(u8, out.buffered()[released..], "later output") != null);
     try t.expect(std.mem.find(u8, out.buffered()[before..], "new output") != null);
 }
 

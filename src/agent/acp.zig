@@ -25,6 +25,7 @@ const tools = @import("../tools/tools.zig");
 const tui = @import("tui");
 const undo = @import("../ui/undo.zig");
 const usage_mod = @import("../core/usage.zig");
+const plans = @import("../provider/plans.zig");
 const ask = @import("../ui/ask.zig");
 const change = @import("../tools/change.zig");
 const config_file = @import("../config/config.zig");
@@ -685,6 +686,7 @@ pub const Server = struct {
                 }) catch |err| return err;
                 try s.sayf(arena, "Mode: {s}", .{agent.config.mode.name()});
             },
+            .context => try s.showContext(arena),
             .usage => try s.showUsage(arena),
             .extensions => {
                 var listing: Writer.Allocating = .init(arena);
@@ -764,23 +766,33 @@ pub const Server = struct {
         if (interrupt.requested()) return error.Interrupted;
     }
 
-    fn showUsage(s: *Server, arena: Allocator) !void {
+    fn showContext(s: *Server, arena: Allocator) !void {
         var out: Writer.Allocating = .init(arena);
         if (s.agent.usesAgy()) {
-            const agy = @import("../provider/antigravity.zig");
-            var plan: Writer.Allocating = .init(arena);
-            try usage_mod.writeAgy(arena, &plan.writer, s.agent.agy_context, s.agent.agy_window, agy.limits(arena, s.io, 5));
-            const text = try plainSpans(arena, try usage_mod.spans(arena, plan.written()));
-            try out.writer.print("````text\n{s}\n````\n\n", .{std.mem.trim(u8, text, "\n")});
-        } else {
-            var context = try s.agent.contextUse(arena);
-            context.window = windowNow(s);
-            try usage_mod.writeContextList(arena, &out.writer, context);
+            try usage_mod.writeAgy(arena, &out.writer, s.agent.agy_context, s.agent.agy_window);
+            return s.sayReport(arena, out.written(), "");
         }
+        var context = try s.agent.contextUse(arena);
+        context.window = windowNow(s);
+        try usage_mod.writeContextList(arena, &out.writer, context);
+        try s.say(if (out.written().len > 0) out.written() else "Nothing in the context yet.");
+    }
+
+    fn showUsage(s: *Server, arena: Allocator) !void {
+        const ids = try plans.signedIn(arena, &s.auth.store, s.env, s.agent.config.id);
+        var limits: Writer.Allocating = .init(arena);
+        try usage_mod.writePlans(arena, &limits.writer, try plans.load(s.gpa, arena, s.io, s.env, ids), plans.clock(s.io));
+        var totals: Writer.Allocating = .init(arena);
         if (Trace.statePath(arena, s.env, "usage")) |path| {
-            try usage_mod.writeTotals(s.gpa, arena, s.io, &out.writer, path);
+            try usage_mod.writeTotals(s.gpa, arena, s.io, &totals.writer, path);
         } else |_| {}
-        try s.say(if (out.written().len > 0) out.written() else "Nothing used yet.");
+        try s.sayReport(arena, limits.written(), totals.written());
+    }
+
+    /// A terminal report as preformatted text, then any Markdown.
+    fn sayReport(s: *Server, arena: Allocator, report: []const u8, after: []const u8) !void {
+        const text = try plainSpans(arena, try usage_mod.spans(arena, report));
+        try s.sayf(arena, "````text\n{s}\n````\n\n{s}", .{ std.mem.trim(u8, text, "\n"), after });
     }
 
     fn showRows(s: *Server, arena: Allocator, rows: []const undo.Row) !void {
@@ -974,7 +986,7 @@ pub const Server = struct {
             choice.thinking = level;
             config = try s.auth.resolve(choice);
         }
-        if (!try s.agent.switchModel(config)) return false;
+        _ = try s.agent.switchModel(config);
         s.forgetWindow();
         return true;
     }
@@ -1383,7 +1395,11 @@ pub const Server = struct {
             try s.w.writeAll("{\"content\":");
             try json.string(s.w, item.buf[0..item.len]);
             try json.field(s.w, "priority", "medium");
-            try json.field(s.w, "status", if (list.done or i < list.current) "completed" else if (i == list.current) "in_progress" else "pending");
+            try json.field(s.w, "status", switch (list.state(i)) {
+                .done => "completed",
+                .active => "in_progress",
+                .ready, .waiting => "pending",
+            });
             try s.w.writeByte('}');
         }
         try s.w.writeByte(']');
@@ -1497,7 +1513,8 @@ const offered = [_]Offer{
     .{ .command = .shake, .about = "Trim old tool output without a model request" },
     .{ .command = .handoff, .about = "Continue from a short summary", .hint = "[next task]" },
     .{ .command = .new, .about = "Start fresh in this agent, keeping a saved copy" },
-    .{ .command = .usage, .about = "Show context and tokens" },
+    .{ .command = .context, .about = "Show what fills the context window" },
+    .{ .command = .usage, .about = "Show plan limits and token use" },
     .{ .command = .model, .about = "Show or switch the model", .hint = "[provider/name]" },
     .{ .command = .thinking, .about = "Show or switch the thinking level", .hint = "[level]" },
     .{ .command = .mode, .about = "Show or switch the inference mode", .hint = "[name | none]" },

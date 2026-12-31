@@ -1,6 +1,7 @@
 //! Line-oriented Markdown for both complete documents and live streams.
 const std = @import("std");
 const canvas = @import("canvas.zig");
+const colors = @import("colors.zig");
 const widgets = @import("widgets.zig");
 const terminal = @import("terminal.zig");
 const highlight = @import("highlight.zig");
@@ -11,6 +12,7 @@ const table = @import("table.zig");
 const picture = @import("picture.zig");
 const language_icons = @import("language_icons.zig");
 const dim_style: canvas.Style = .{ .dim = true };
+const reply_accent: canvas.Color = colors.accent;
 
 /// Reusable parser and layout buffers. A block borrows its input and the
 /// renderer until the next call. Draw it before advancing the stream.
@@ -620,7 +622,7 @@ pub const Markdown = struct {
             const level = @min(ind.cols / 2, 4);
             const bullets = [_][]const u8{ "•", "◦", "▪", "◦", "▪" };
             const marker = if (it.checkbox) |done| (if (done) "✓" else "○") else if (it.ordered) it.marker else bullets[level];
-            const marker_style: canvas.Style = if (it.checkbox orelse false) .{ .fg = .green } else dim_style;
+            const marker_style: canvas.Style = if (it.checkbox orelse false) .{ .fg = .green } else if (level == 0 and !ctx.quoted) .{ .fg = reply_accent } else dim_style;
             try o.addSpan(marker, marker_style);
             if (it.content.len > 0) {
                 try o.addSpan(" ", base);
@@ -656,8 +658,25 @@ pub const Markdown = struct {
             parsed.list_cont = x;
             return;
         };
-        try o.parseInline(std.mem.trimEnd(u8, rest, " \t"), .{ .style = base }, provisional, 0);
+        var prose = std.mem.trimEnd(u8, rest, " \t");
+        if (!ctx.quoted and (o.first or o.blank_pending)) {
+            const n = labelLength(prose);
+            if (n > 0) {
+                try o.addSpan(prose[0..n], .{ .bold = true, .fg = reply_accent });
+                prose = prose[n..];
+            }
+        }
+        try o.parseInline(prose, .{ .style = base }, provisional, 0);
         parsed.plan = o.finishPlan(cols, .{ .x = ctx.base_x, .bars = ctx.bars });
+    }
+
+    // Plain paragraph leads like “Worth knowing:”. Leave markup, URLs,
+    // paths and sentence-length introductions to the inline parser.
+    fn labelLength(text: []const u8) usize {
+        const end = std.mem.findScalar(u8, text[0..@min(text.len, 32)], ':') orelse return 0;
+        if (end < 2 or (end + 1 < text.len and text[end + 1] != ' ')) return 0;
+        for (text[0..end]) |c| if (!std.ascii.isAlphabetic(c) and c != ' ') return 0;
+        return end + 1;
     }
 
     // -- Inline Markdown ------------------------------------------------
@@ -692,6 +711,7 @@ pub const Markdown = struct {
             var styled = st;
             if (token.style.fg != .default) styled.style.fg = token.style.fg;
             if (token.style.dim) styled.style.dim = true;
+            if (styled.style.link_url.len == 0) styled.style.link_url = token.path;
             if (!std.meta.eql(styled, run)) {
                 const at = tokens.i - token.text.len;
                 try o.addStyled(text[start..at], run);
@@ -760,7 +780,21 @@ pub const Markdown = struct {
                     var code = st;
                     code.style.fg = .cyan;
                     code.style.dim = false;
-                    if (highlight.isPath(content, .code)) code.style.fg = highlight.path_style.fg;
+                    if (highlight.pathLength(content, .code)) |len| {
+                        // The name alone gets the colour, not its folder or
+                        // line numbers. Both parts link to the whole path.
+                        code.style.fg = .default;
+                        code.style.dim = true;
+                        var folder = code;
+                        if (folder.style.link_url.len == 0) folder.style.link_url = content[0..len];
+                        var name = folder;
+                        name.style.fg = highlight.path_style.fg;
+                        name.style.dim = false;
+                        const split = highlight.nameStart(content[0..len]);
+                        try o.addTokens(content[0..split], .plain, folder);
+                        try o.addTokens(content[split..len], .plain, name);
+                        content = content[len..];
+                    }
                     try o.addTokens(content, if (highlight.isCommand(content)) .shell else .plain, code);
                     i = if (close) |cl| cl + n else s.len;
                     plain = i;
@@ -778,9 +812,9 @@ pub const Markdown = struct {
                     try o.addTokens(s[plain..i], .prose, st);
                     var link_style = st;
                     link_style.style.fg = .cyan;
-                    link_style.style.underline = true;
                     link_style.style.dim = false;
-                    link_style.style.link_url = if (highlight.isPath(link.url, .code)) link.url else webUrl(link.url);
+                    link_style.style.link_url = linkTarget(link.url);
+                    link_style.style.underline = link_style.style.link_url.len > 0;
                     if (link.text.len > 0) {
                         try o.parseInline(link.text, link_style, link.open, depth + 1);
                     } else try o.addStyled(link.url, link_style);
@@ -814,7 +848,7 @@ pub const Markdown = struct {
                         var link_style = st;
                         link_style.style.link_url = webUrl(inside);
                         link_style.style.fg = .cyan;
-                        link_style.style.underline = true;
+                        link_style.style.underline = link_style.style.link_url.len > 0;
                         link_style.style.dim = false;
                         try o.addStyled(if (std.mem.startsWith(u8, inside, "mailto:")) inside[7..] else inside, link_style);
                         i = close + 1;
@@ -883,9 +917,9 @@ pub const Markdown = struct {
                     try o.addTokens(s[plain..i], .prose, st);
                     var link_style = st;
                     link_style.style.fg = .cyan;
-                    link_style.style.underline = true;
                     link_style.style.dim = false;
                     link_style.style.link_url = webUrl(url);
+                    link_style.style.underline = link_style.style.link_url.len > 0;
                     try o.addStyled(url, link_style);
                     i += url.len;
                     plain = i;
@@ -982,7 +1016,9 @@ pub const Block = struct {
     max_rows: usize = 0,
     chart: ?*const mermaid.Chart = null,
     bar_chart: ?*const plot.BarChart = null,
-    table: ?*const table.Grid = null,
+    /// Borrowed from the parser, so the caller can resolve the links
+    /// in its cells before drawing it.
+    table: ?*table.Grid = null,
     /// Set when a table's notes fold; its last row is the control.
     notes: ?NoteRow = null,
 
@@ -1294,6 +1330,16 @@ fn parseEntity(s: []const u8) ?struct { text: []const u8, len: usize } {
 
 const webUrl = canvas.webUrl;
 
+/// What a link the model wrote on purpose may point at. A local target
+/// stays raw here, because only the transcript knows what's on disk;
+/// the canvas won't emit it until that check has turned it into a
+/// file URI. Other schemes never become targets at all.
+fn linkTarget(url: []const u8) []const u8 {
+    const web = webUrl(url);
+    if (web.len > 0) return web;
+    return if (highlight.localTarget(url) != null) url else "";
+}
+
 fn bareUrl(s: []const u8, at: usize) ?[]const u8 {
     if (at > 0 and (isAlnum(s[at - 1]) or s[at - 1] == '/')) return null;
     if (!std.mem.startsWith(u8, s[at..], "http://") and !std.mem.startsWith(u8, s[at..], "https://")) return null;
@@ -1385,11 +1431,37 @@ test "Markdown documents measure, wrap, and keep code literal" {
     try std.testing.expect(std.mem.findScalar(u8, result.bytes, 0x07) == null);
 }
 
+test "reply labels and bullets accent only the lead, directories keep their links" {
+    var md = Markdown.init(std.testing.allocator);
+    defer md.deinit();
+    _ = try md.push(52, "The main idea: less waiting", false);
+    try std.testing.expectEqualStrings("The main idea:", md.spans.items[0].text);
+    try std.testing.expect(md.spans.items[0].style.bold);
+    try std.testing.expect(md.spans.items[1].style.fg == .default);
+    _ = try md.push(52, "- src/agent/: planning", false);
+    try std.testing.expectEqual(reply_accent, md.spans.items[0].style.fg);
+    // The dim folder and the bright name are apart, but open the same place.
+    for ([_][]const u8{ "src/", "agent/" }, md.spans.items[2..4]) |text, span| {
+        try std.testing.expectEqualStrings(text, span.text);
+        try std.testing.expectEqualStrings("src/agent/", span.style.link_url);
+    }
+    try std.testing.expectEqualStrings(": planning", md.spans.items[4].text);
+    _ = try md.push(52, "in `src/ui/a.zig:12`", false);
+    var linked: usize = 0;
+    for (md.spans.items) |span| {
+        if (span.style.link_url.len == 0) continue;
+        try std.testing.expectEqualStrings("src/ui/a.zig", span.style.link_url);
+        linked += 1;
+    }
+    try std.testing.expectEqual(2, linked);
+    try std.testing.expectEqual(0, Markdown.labelLength("https://example.org"));
+}
+
 test "replies highlight fences, inline commands and file names" {
     const allocator = std.testing.allocator;
     const result = try renderedMarkdown(allocator, 60, 12, "See src/a.zig and `b.zig`, run `git log -3`.\n```bash\nzig build --release\n```\n```zig\nconst x = 1;\n```");
     defer allocator.free(result.bytes);
-    for ([_][]const u8{ "\x1b[38;5;75msrc/a.zig", "\x1b[38;5;75mb.zig", "\x1b[32mgit", "\x1b[35m-3", "\x1b[32mzig", "\x1b[35m--release", "\x1b[35mconst" }) |wanted| {
+    for ([_][]const u8{ "\x1b[38;5;75ma.zig", "\x1b[38;5;75mb.zig", "\x1b[32mgit", "\x1b[35m-3", "\x1b[32mzig", "\x1b[35m--release", "\x1b[35mconst" }) |wanted| {
         try std.testing.expect(std.mem.find(u8, result.bytes, wanted) != null);
     }
 }

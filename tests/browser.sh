@@ -115,6 +115,12 @@ page=$(b read); has "$page" '# Order'; has "$page" 'text "Email"'; has "$page" '
 b type Email a@b.c >/dev/null; b type Size Large >/dev/null
 has "$(b click Send)" 'dismissed it'
 has "$(b read)" 'sent a@b.ctrue'; has "$(b read)" '= "Large"'
+# What the terminal's browser panel hears, on fd 3: the control, never its value.
+heard() { { b "$@" >/dev/null 2>&1; } 3>&1 | tr '\t' '|'; }
+told=$(heard click 'Send'); has "$told" 'done|click|'; has "$told" 'button "Send"|1|127.0.0.1:8931|Shop|'
+told=$(heard type Email private@b.c); has "$told" 'text "Email"|1|127.0.0.1:8931|Shop|'
+[[ $told != *private* ]] && echo 'ok typed text stays out of the panel'
+has "$(heard read)" '|1|127.0.0.1:8931|Shop|'
 b click Deep >/dev/null; has "$(b read)" 'deep'
 has "$(b click Nope 2>&1 || true)" 'disabled'
 has "$(b click Missing 2>&1 || true)" 'nothing to use'

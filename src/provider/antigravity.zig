@@ -11,12 +11,12 @@
 //! using agy's credentials outside it, modifying or bypassing it, serving
 //! it as a raw model to an outside agent loop, or sharing an account. So
 //! nothing here may read agy's sign-in, turn its tools off, answer its
-//! tool calls from cinnamon's loop, replace its prompt, or approve something
-//! the user didn't.
+//! tool calls from cinnamon's loop, or replace its prompt.
 //!
-//! A session with a user in it goes through `agy_acp.zig`, where agy can
-//! ask for permission. Everything else runs headless, here, where agy
-//! refuses whatever its settings don't already allow.
+//! What agy may do without asking is the user's `agy-approval` setting,
+//! passed on through agy's own flag and modes. A session with a user in it
+//! goes through `agy_acp.zig`, where agy can ask. Everything else runs
+//! headless, here, where agy 1.6.7 runs ordinary commands whatever it's set to.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -34,6 +34,13 @@ const string = muse.string;
 const Result = muse.Result;
 
 pub const id = "antigravity";
+
+/// What agy runs without asking: what its own settings allow, what its
+/// reviewer finds safe, or everything, as cinnamon's own tools do.
+pub const Approval = enum { ask, auto, full };
+
+/// agy's own switch for `full`. It only works at launch.
+pub const approve_all = "--dangerously-skip-permissions";
 
 pub const not_installed = "the agy command isn't installed; get the Antigravity CLI from https://antigravity.google, then run cmn login antigravity";
 
@@ -116,15 +123,6 @@ fn parseLimits(arena: Allocator, text: []const u8) ![]const Limit {
     return out.items;
 }
 
-/// The fullest limit a kind of model is under, or null without a report.
-pub fn fullest(all: []const Limit, others: bool) ?u8 {
-    var most: ?u8 = null;
-    for (all) |limit| if (limit.others == others) {
-        most = @max(most orelse 0, limit.used);
-    };
-    return most;
-}
-
 const depths = [_]Level{ .low, .medium, .high, .xhigh, .max };
 
 /// agy lists a model once per level, as `gemini-4-carbon-low`, and takes
@@ -170,6 +168,7 @@ pub const Turn = struct {
     /// Who this agent is to the inbox; empty without one.
     agent_id: []const u8 = "",
     level: Level = .auto,
+    approval: Approval = .full,
 
     /// cinnamon's own binary and this agent's name, for agy's shell to reach
     /// the inbox with, then `agy` itself.
@@ -191,6 +190,11 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, try turn.command(arena, &.{ "--input-format=stream-json", "--output-format=stream-json", "--disable-slash-commands" }));
+    switch (turn.approval) {
+        .ask => {},
+        .auto => try argv.append(arena, "--mode=auto"),
+        .full => try argv.append(arena, approve_all),
+    }
     // A model that names its level refuses a different `--effort`.
     const model = if (turn.level == .auto) turn.model else splitLevel(turn.model)[0];
     try argv.append(arena, try std.fmt.allocPrint(arena, "--model={s}", .{model}));
@@ -421,10 +425,9 @@ test "agy's plan limits keep Gemini and the rest apart" {
     try testing.expectEqual(3, all.len);
     try testing.expectEqualStrings("Weekly Limit", all[0].name);
     try testing.expectEqualStrings("3 days, 2 hours", all[0].refresh);
-    try testing.expectEqual(2, fullest(all, false).?);
-    try testing.expectEqual(95, fullest(all, true).?);
+    try testing.expect(!all[0].others and all[all.len - 1].others);
+    try testing.expectEqual(95, all[all.len - 1].used);
     try testing.expect(spendsOthers("claude-opus-5-5") and !spendsOthers("gemini-4-carbon"));
-    try testing.expect(fullest(&.{}, true) == null);
 }
 
 test "an agy turn becomes rows, an answer and usage" {

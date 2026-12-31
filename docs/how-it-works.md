@@ -287,6 +287,29 @@ calls are ignored so they cannot overwrite the parent list.
     zig build test
     m.todo done
 
+Each task waits for the line above it. When that isn't true, end the line
+with the earlier tasks it does need, or `[after none]`, and several can be
+in progress at once:
+
+    m.todo <<'LIST'
+    Bridge checkout
+    Verify and promote bridge
+    Release Core
+    Release frontend [after 2]
+    Verify production [after 3,4]
+    LIST
+    m.todo 3 4
+    m.todo done 4
+
+Running tasks move: three circling dots in Ghostty and Kitty (the composer's
+frame shows the same ones while the model thinks), the tool rows'
+spinner elsewhere, and a still `▸` once the list is in scrollback. The panel
+leaves the dependencies out. When
+it's short on rows, running tasks are shown first. Starting a task ticks off what it
+waited for and leaves other branches alone. Tasks can only wait for earlier
+lines, so a list can't wait on itself in a circle. Plan steps take the same
+marker. This tracks the work; it doesn't start anything by itself.
+
 Planning isn't a mode you enter, so there's no `/plan`. The model puts
 `m.plan` at the top of a script when it judges the work complex, risky or
 ambiguous enough to need an approach first, and cinnamon suggests one in the
@@ -418,7 +441,8 @@ a sandbox, unless you turn on the [optional one](settings.md#sandbox).
 
 ## Usage
 
-    /usage                 # inside cinnamon
+    /usage                 # inside cinnamon, with plan limits
+    /context               # what fills the context window
     cmn usage            # in the shell
     cmn usage --json
 
@@ -432,14 +456,23 @@ twice. When a response doesn't report a count, the report marks the affected
 figure with `+` instead of treating the request as free; `--json` also gives
 the number of requests behind every figure.
 
-This is local history, not a provider's remaining quota or bill. It can't
+The recorded counts are local history, not a provider's remaining quota or bill. It can't
 backfill work from before recording existed, failed or interrupted responses
 don't get invented counts, and a provider that reports nothing still shows
 up as an unreported request. Records live in private JSONL files under the
 state directory described below, in `cinnamon/usage/` rather than with tool
 traces, and carry only the time, provider, model, mode, any different tier served,
 and token counts.
-Inside a session, `/usage` starts with the context window as one block of
+
+Inside a session, `/usage` starts with what providers say is left of your
+plans: Claude, ChatGPT, Copilot and Antigravity sign-ins, and an OpenRouter
+key's limit and spending. It asks them side by side, waits at most six
+seconds, and keeps the answers for five minutes in `cinnamon/picks/` under the
+state directory, shared by every session and by roles set to `auto`. When one
+fails, its last answer stays with its age, and it isn't asked again for a
+minute. Muse Code and other API keys aren't asked.
+
+`/context` shows the context window as one block of
 equal squares, coloured by the system prompt, `AGENTS.md`, tool definitions,
 user messages, replies, tool calls and tool results, with free space grey
 and a legend alongside or below. Providers count only whole requests, so the split is
@@ -448,7 +481,7 @@ bytes per token before there is one. The limit comes from the provider's
 model list; if it doesn't give one, the grid shows only what's used. The
 shell form has no live conversation to show.
 
-The shell form reads no credentials and makes no network request. `/usage`
+The shell form reads no credentials and makes no network request. `/context`
 never calls the model, but fetches that model list once for each connection,
 waiting at most 1.5 seconds. `/usage`
 graphs fourteen rolling 24-hour periods and scales each model against

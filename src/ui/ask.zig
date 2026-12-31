@@ -210,7 +210,7 @@ pub fn replyPathOk(path: []const u8) bool {
 
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
 // The composer's frame colour; cyan stays for the chosen answer.
-const border: tui.Style = .{ .fg = .{ .indexed = 141 } };
+const border: tui.Style = .{ .fg = tui.colors.accent };
 const dim: tui.Style = .{ .dim = true };
 
 /// A question for a client that draws it itself. Slices into the report.

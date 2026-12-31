@@ -36,16 +36,32 @@ mid-turn waits for the turn to end. `cmn login muse-code` uses the sign-in
 
 `antigravity` works the same way for a Google Antigravity plan, through the
 installed and unmodified `agy` command. A session keeps one `agy acp` process
-open and talks to it over the Agent Client Protocol. When agy wants to run or
-change something its own settings don't already allow, cinnamon shows the request
-with Deny selected, so Enter alone never approves. `-p`, `--json` and
-subagents use agy's headless mode instead, where agy refuses whatever would
-need approval; add rules under `permissions.allow` in agy's settings for
-those. `cmn login antigravity` uses the sign-in `agy` already has, or
-starts one, and `cmn models antigravity` lists each model once, since
+open and talks to it over the Agent Client Protocol; `-p`, `--json` and
+subagents use agy's headless mode instead.
+
+What agy does without asking is the `agy-approval` setting, or the Antigravity
+row in `/settings`:
+
+- `full` (default) runs every command and edit, through agy's own
+  `--dangerously-skip-permissions`. agy may skip its `PreToolUse` hooks here.
+- `auto` is agy's Auto mode, which runs edits and commands it judges safe
+  and asks about the rest.
+- `ask` leaves it to the permission rules in agy's own settings.
+
+In a session, cinnamon shows each request with Deny selected, so Enter alone
+never approves. A change applies from agy's next turn and keeps the
+conversation.
+
+Don't count on `ask` or `auto` outside a session. With `-p`, `--json` and
+subagents there is nobody to ask, and agy 1.6.7 ran ordinary shell commands
+under both.
+
+    cmn settings set agy-approval auto
+
+`cmn login antigravity` uses the sign-in `agy` already has, or starts one, and `cmn models antigravity` lists each model once, since
 `--thinking` picks the level. `/model` offers the same list with each
-model's levels, and moving between them keeps the conversation. `/usage`
-shows agy's own count of the context and what's left of the plan; Gemini
+model's levels, and moving between them keeps the conversation. `/context`
+shows agy's own count of the context and `/usage` what's left of the plan; Gemini
 models and the others have separate limits, and a role set to `auto` treats
 them that way.
 
@@ -54,9 +70,8 @@ permit wrapping the unmodified harness in another interface over ACP, headless
 mode, and calling it as a subagent. They forbid using Antigravity credentials
 outside agy, bypassing agy, using it as a raw model behind another agent loop,
 and sharing an account. So agy runs its own loop, tools and prompt; cinnamon
-never reads its credentials, never passes `--dangerously-skip-permissions`,
-and doesn't offer `--no-tools` or `--serve` with it. For Gemini models with
-cinnamon's own tools, use `google` with an API key.
+never reads its credentials and doesn't offer `--no-tools` or `--serve` with
+it. For Gemini models with cinnamon's own tools, use `google` with an API key.
 
 `muse` reaches the same models with cinnamon's own tools, through Meta's
 pay-as-you-go Model API and a key from dev.meta.ai.

@@ -12,6 +12,7 @@ const posix = @import("platform").posix;
 const tools = @import("../tools/tools.zig");
 const decide = @import("../tools/decide.zig");
 const Trace = @import("../core/trace.zig");
+const Browsing = @import("../ui/browsing.zig");
 
 pub const usage_full = "m.browser [-t TAB] open URL | read | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
 pub const usage = "m.browser [-t TAB] open URL | read [GOAL ... | rN | css=SELECTOR | full] | changes | click ELEMENT [--in TEXT] | type ELEMENT TEXT [--in TEXT] | key KEY | wait TEXT|css=SELECTOR [SECONDS] | tabs | shot PATH | eval JS | back | close";
@@ -150,11 +151,15 @@ fn connect(arena: Allocator, io: Io, dir_path: []const u8) !?posix.fd_t {
 const Reply = struct { ok: bool, text: []const u8 = "", image: ?[]const u8 = null };
 
 pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) error{OutOfMemory}!tools.Result {
-    return call(gpa, arena, io, env, args) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Closed => tools.failure(arena, "the browser closed before it answered", .{}),
-        else => tools.failure(arena, "m.browser: {t}", .{err}),
+    const action = try Browsing.Action.parse(arena, args);
+    if (action) |a| Browsing.started(arena, env, a);
+    const result = call(gpa, arena, io, env, args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Closed => try tools.failure(arena, "the browser closed before it answered", .{}),
+        else => try tools.failure(arena, "m.browser: {t}", .{err}),
     };
+    if (action) |a| Browsing.ended(arena, env, a, result.ok, result.text);
+    return result;
 }
 
 /// How `read` works. Ranking the page against a goal is the default;
@@ -291,8 +296,7 @@ fn chosen(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Envi
             choice.* = .{ .key = candidate.id, .meaning = clean[0..@min(220, clean.len)] };
         }
         const state = try std.fmt.allocPrint(arena, "Goal: {s}\nPage: {s} {s}", .{ query.query, list.title, list.url });
-        const picked = if (pool.len == 1) pool[0].id else try decide.choose(gpa, arena, io, env, state,
-            "Which part of the page is the one the goal needs?", choices, 0.4);
+        const picked = if (pool.len == 1) pool[0].id else try decide.choose(gpa, arena, io, env, state, "Which part of the page is the one the goal needs?", choices, 0.4);
         var wanted = pool[0..@min(3, pool.len)];
         if (picked) |id| for (pool, 0..) |candidate, i| {
             if (std.mem.eql(u8, candidate.id, id)) wanted = pool[i .. i + 1];
@@ -335,6 +339,5 @@ test "node ids and goals tell apart, and form values stay out" {
     const arena = state.allocator();
     for ([_][]const u8{ "12", "r4", "1.2", "1.r4", "1.frame" }) |id| try testing.expect(nodeId(id));
     for ([_][]const u8{ "checkout", "read full", "r", "1.2.3", "" }) |word| try testing.expect(!nodeId(word));
-    try testing.expectEqualStrings("[3 text \"Email\"] [4 button \"Go\"]",
-        try redact(arena, "[3 text \"Email\" = \"a@example.com\"] [4 button \"Go\"]"));
+    try testing.expectEqualStrings("[3 text \"Email\"] [4 button \"Go\"]", try redact(arena, "[3 text \"Email\" = \"a@example.com\"] [4 button \"Go\"]"));
 }

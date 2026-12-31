@@ -326,7 +326,7 @@ pub fn age(buf: []u8, ms: i64) []const u8 {
 }
 
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
-const border: tui.Style = .{ .fg = .{ .indexed = 141 } };
+const border: tui.Style = .{ .fg = tui.colors.accent };
 const dim: tui.Style = .{ .dim = true };
 
 /// `/resume`, over the composer.

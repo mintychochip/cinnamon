@@ -8,6 +8,7 @@ const decide = @import("../tools/decide.zig");
 const auth = @import("../provider/auth.zig");
 const config_file = @import("config.zig");
 const modes = @import("../provider/modes.zig");
+const AgyApproval = @import("../provider/antigravity.zig").Approval;
 const thinking = @import("../provider/thinking.zig");
 const rules = @import("../agent/rules.zig");
 const themes = @import("../ui/theme.zig");
@@ -41,6 +42,8 @@ pub const StatsDisplay = struct {
 pub const Key = enum {
     compaction,
     isolation,
+    /// What Antigravity's own client may do without asking.
+    agy_approval,
     skills,
     provider,
     model,
@@ -81,6 +84,7 @@ pub const Key = enum {
     pub fn parse(text: []const u8) ?Key {
         if (std.mem.eql(u8, text, "base-url")) return .base_url;
         if (std.mem.eql(u8, text, "sandbox-network")) return .sandbox_network;
+        if (std.mem.eql(u8, text, "agy-approval")) return .agy_approval;
         if (std.mem.eql(u8, text, "limit-tokens")) return .limit_tokens;
         if (std.mem.eql(u8, text, "limit-cost")) return .limit_cost;
         inline for (stats_option_keys) |key| {
@@ -93,6 +97,7 @@ pub const Key = enum {
         return switch (key) {
             .base_url => "base-url",
             .sandbox_network => "sandbox-network",
+            .agy_approval => "agy-approval",
             .limit_tokens => "limit-tokens",
             .limit_cost => "limit-cost",
             .stats_input => "stats-input",
@@ -119,7 +124,7 @@ pub const Key = enum {
 };
 
 const stats_option_keys = [_]Key{ .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context };
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .secrets, .sandbox, .sandbox_network, .isolation, .skills, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .skills, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost };
 
 const Value = union(enum) {
     text: []const u8,
@@ -131,6 +136,7 @@ const Value = union(enum) {
     stats: bool,
     compaction: Compaction,
     isolation: Isolation,
+    agy_approval: AgyApproval,
     skills: Skills,
     notify: bool,
     secrets: bool,
@@ -144,6 +150,7 @@ const Value = union(enum) {
             .mode => |mode| mode.name(),
             .compaction => |mode| @tagName(mode),
             .isolation => |mode| @tagName(mode),
+            .agy_approval => |choice| @tagName(choice),
             .skills => |choice| @tagName(choice),
             .thinking => |level| @tagName(level),
             .christmas => |choice| @tagName(choice),
@@ -243,6 +250,7 @@ pub const Settings = struct {
     stats_options: std.EnumArray(StatsDisplay.Option, ?bool) = .initFill(null),
     compaction: ?Compaction = null,
     isolation: ?Isolation = null,
+    agy_approval: ?AgyApproval = null,
     skills: ?Skills = null,
     notify: ?bool = null,
     secrets: ?bool = null,
@@ -301,6 +309,7 @@ pub const Settings = struct {
         s.stats_options = .initFill(null);
         s.compaction = null;
         s.isolation = null;
+        s.agy_approval = null;
         s.skills = null;
         s.notify = null;
         s.secrets = null;
@@ -575,6 +584,7 @@ pub const Settings = struct {
         if (s.sandbox_network) |value| try object.put(s.arena, "sandbox_network", .{ .bool = value });
         if (s.compaction) |value| try object.put(s.arena, "compaction", .{ .string = @tagName(value) });
         if (s.isolation) |value| try object.put(s.arena, "isolation", .{ .string = @tagName(value) });
+        if (s.agy_approval) |value| try object.put(s.arena, "agy_approval", .{ .string = @tagName(value) });
         if (s.skills) |value| try object.put(s.arena, "skills", .{ .string = @tagName(value) });
         if (s.stats) |value| try object.put(s.arena, "stats", .{ .bool = value });
         for (stats_option_keys) |key| {
@@ -613,6 +623,7 @@ pub const Settings = struct {
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.set(key.statsOption().?, value.stats),
             .compaction => s.compaction = value.compaction,
             .isolation => s.isolation = value.isolation,
+            .agy_approval => s.agy_approval = value.agy_approval,
             .skills => s.skills = value.skills,
             .notify => s.notify = value.notify,
             .secrets => s.secrets = value.secrets,
@@ -640,6 +651,7 @@ pub const Settings = struct {
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.get(key.statsOption().?) != null,
             .compaction => s.compaction != null,
             .isolation => s.isolation != null,
+            .agy_approval => s.agy_approval != null,
             .skills => s.skills != null,
             .notify => s.notify != null,
             .secrets => s.secrets != null,
@@ -664,6 +676,7 @@ pub const Settings = struct {
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.set(key.statsOption().?, null),
             .compaction => s.compaction = null,
             .isolation => s.isolation = null,
+            .agy_approval => s.agy_approval = null,
             .skills => s.skills = null,
             .notify => s.notify = null,
             .secrets => s.secrets = null,
@@ -736,6 +749,8 @@ pub const Settings = struct {
                 return s.fail("compaction must be auto, shake, compact, handoff, or off", .{}) },
             .isolation => return .{ .isolation = std.meta.stringToEnum(Isolation, text) orelse
                 return s.fail("isolation must be auto, worktree, vfs, snapshot, or shared", .{}) },
+            .agy_approval => return .{ .agy_approval = std.meta.stringToEnum(AgyApproval, text) orelse
+                return s.fail("agy-approval must be ask, auto, or full", .{}) },
             .skills => return .{ .skills = std.meta.stringToEnum(Skills, text) orelse
                 return s.fail("skills must be project, all, or off", .{}) },
             .trace, .sandbox, .sandbox_network, .stats, .notify, .secrets, .pet, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
@@ -779,6 +794,7 @@ pub const Settings = struct {
             .sandbox_network => if (s.sandbox_network) |on| if (on) "on" else "off" else null,
             .compaction => if (s.compaction) |mode| @tagName(mode) else null,
             .isolation => if (s.isolation) |mode| @tagName(mode) else null,
+            .agy_approval => if (s.agy_approval) |choice| @tagName(choice) else null,
             .skills => if (s.skills) |choice| @tagName(choice) else null,
             .stats => if (s.stats) |on| if (on) "on" else "off" else null,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => if (s.stats_options.get(key.statsOption().?)) |on| if (on) "on" else "off" else null,
@@ -909,6 +925,7 @@ pub const Settings = struct {
             .sandbox_network => .{ .value = if (s.sandbox_network orelse true) "on" else "off", .source = if (s.sandbox_network != null) "saved · in the sandbox" else "default · in the sandbox" },
             .compaction => .{ .value = @tagName(s.compaction orelse .auto), .source = if (s.compaction != null) "saved" else "default" },
             .isolation => .{ .value = @tagName(s.isolation orelse .auto), .source = if (s.isolation != null) "saved" else "default" },
+            .agy_approval => .{ .value = @tagName(s.agy_approval orelse .full), .source = if (s.agy_approval != null) "saved · Antigravity only" else "default · Antigravity only" },
             .skills => .{
                 .value = @tagName(s.skillsChoice()),
                 .source = if (s.skillsOverride() != null) "CINNAMON_SKILLS" else if (s.skills != null) "saved" else "default",
@@ -977,7 +994,7 @@ pub const Settings = struct {
             .thinking => if (s.env.get("CINNAMON_THINKING") != null) "CINNAMON_THINKING" else selection,
             .trace => if (s.env.get("CINNAMON_TRACE") != null) "CINNAMON_TRACE" else null,
             .skills => if (s.skillsOverride() != null) "CINNAMON_SKILLS" else null,
-            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .sandbox, .sandbox_network, .isolation, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost => null,
+            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost => null,
         };
     }
 
@@ -1386,7 +1403,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, secrets, sandbox, sandbox-network, isolation, skills, compaction, decider, theme, christmas, pet, limit-tokens, or limit-cost", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, secrets, sandbox, sandbox-network, isolation, agy-approval, skills, compaction, decider, theme, christmas, pet, limit-tokens, or limit-cost", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -1427,6 +1444,9 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  sandbox    on or off: limit commands' writes to the project and /tmp
         \\  sandbox-network  on or off: network for sandboxed commands
         \\  isolation  subagents: auto, worktree, vfs, snapshot, or shared (direct writes)
+        \\  agy-approval  what Antigravity runs without asking: ask (what its own
+        \\             settings allow), auto (what it judges safe), or full (everything);
+        \\             only a session can ask
         \\  skills     listed for the model: project, all (project and personal), or off
         \\  stats      on or off: master switch for chat usage displays
         \\  stats-input, stats-output, stats-rate      on or off: individual metrics
@@ -1535,6 +1555,12 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
         try std.testing.expectEqual(mode, again.isolation.?);
     }
     _ = try again.unset(.isolation);
+    try std.testing.expectEqualStrings("full", again.effective(.agy_approval).value.?);
+    try std.testing.expectError(error.Settings, again.setText(.agy_approval, "always"));
+    _ = try again.setText(.agy_approval, "ask");
+    try again.load();
+    try std.testing.expectEqual(AgyApproval.ask, again.agy_approval.?);
+    _ = try again.unset(.agy_approval);
     try std.testing.expect(again.isolation == null);
     try std.testing.expectEqual(Skills.project, again.skillsChoice());
     try std.testing.expectError(error.Settings, again.setText(.skills, "personal"));

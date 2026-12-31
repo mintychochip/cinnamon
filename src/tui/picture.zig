@@ -126,6 +126,13 @@ pub const Picture = struct {
             "\x1b_Ga=p,U=1,q=2,i={d},p=1,c={d},r={d}\x1b\\",
             .{ p.id, size.cols, size.rows },
         ) catch unreachable);
+        try p.drawHeld(view, size);
+    }
+
+    /// Only the cells, for a picture the terminal already holds and has
+    /// placed at this size. Animation frames take turns this way without
+    /// putting an escape payload among the rows.
+    pub fn drawHeld(p: *const Picture, view: canvas.View, size: terminal.Size) !void {
         const style: canvas.Style = .{ .fg = .{ .rgb = .{
             @intCast(p.id >> 16), @truncate(p.id >> 8), @truncate(p.id),
         } } };

@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("json.zig");
 const tui = @import("tui");
+const plans = @import("../provider/plans.zig");
 
 /// Transcript colours travel through the captured text as a shift-out byte
 /// and a palette letter. `spans` turns them into styles; the shell and JSON
@@ -25,7 +26,7 @@ const output_ink = "\x0ej";
 
 /// Fixed 256-colour entries: distinct hues whatever the theme does to the
 /// basic sixteen, and no need for truecolor.
-const part_colors = [_]u8{ 141, 212, 75, 78, 221, 209, 203 };
+const part_colors = [_]tui.Color{ tui.colors.accent, tui.colors.heading, tui.colors.path, tui.colors.chart_green, tui.colors.queued, tui.colors.chart_orange, tui.colors.chart_red };
 const free_ink = "\x0ek";
 
 fn partInk(i: usize) [2]u8 {
@@ -34,13 +35,13 @@ fn partInk(i: usize) [2]u8 {
 
 fn inkStyle(c: u8) tui.Style {
     return switch (c) {
-        'a'...'g' => .{ .fg = .{ .indexed = part_colors[c - 'a'] } },
-        'h' => .{ .fg = .{ .indexed = 75 } },
-        'i' => .{ .fg = .{ .indexed = 79 } },
-        'j' => .{ .fg = .{ .indexed = 215 } },
-        'k' => .{ .fg = .{ .indexed = 240 } },
+        'a'...'g' => .{ .fg = part_colors[c - 'a'] },
+        'h' => .{ .fg = tui.colors.input_tokens },
+        'i' => .{ .fg = tui.colors.cache_tokens },
+        'j' => .{ .fg = tui.colors.output_tokens },
+        'k' => .{ .fg = tui.colors.free_context },
         'w' => .{ .bold = true },
-        'x' => .{ .fg = .{ .indexed = 212 }, .bold = true },
+        'x' => .{ .fg = tui.colors.heading, .bold = true },
         'y' => .{ .dim = true },
         else => .{},
     };
@@ -469,9 +470,9 @@ fn squares(weights: [8]u64, cells: usize) [8]usize {
     return out;
 }
 
-/// `/usage` for a session agy runs: its own count of the context, since
-/// what fills it isn't ours to see, and what's left of the plan.
-pub fn writeAgy(arena: Allocator, w: *Io.Writer, used: u64, window: ?u64, limits: []const @import("../provider/antigravity.zig").Limit) !void {
+/// `/context` for a session agy runs: its own count, since what fills the
+/// window isn't ours to see.
+pub fn writeAgy(arena: Allocator, w: *Io.Writer, used: u64, window: ?u64) !void {
     try w.writeAll(title_ink ++ "  Context window" ++ plain_ink);
     if (used == 0)
         try w.writeAll("  reported after the next reply\n")
@@ -479,27 +480,90 @@ pub fn writeAgy(arena: Allocator, w: *Io.Writer, used: u64, window: ?u64, limits
         try w.print("  {s} of {s} tokens · {s} used\n", .{ try compact(arena, used), try compact(arena, whole), try percent(arena, used, @max(1, whole)) })
     else
         try w.print("  {s} tokens used\n", .{try compact(arena, used)});
-    try w.writeAll(dim_ink ++ "  Antigravity manages it and doesn't say what fills it.\n\n" ++ plain_ink);
-    try w.writeAll(title_ink ++ "  Antigravity plan" ++ plain_ink);
-    if (limits.len == 0) return w.writeAll("  agy didn't report its limits\n\n");
-    try w.writeByte('\n');
-    var group: []const u8 = "";
-    for (limits) |limit| {
-        if (!std.mem.eql(u8, group, limit.group)) {
-            group = limit.group;
-            try w.print("  {s}\n", .{try clean(arena, group)});
-        }
-        try w.writeAll("    ");
-        try left(w, try clean(arena, limit.name), 18);
-        try right(w, try std.fmt.allocPrint(arena, "{d}%", .{100 - limit.used}), 5);
-        try w.writeAll(" left");
-        if (limit.refresh.len > 0) try w.print(dim_ink ++ " · refreshes in {s}" ++ plain_ink, .{try clean(arena, limit.refresh)});
+    try w.writeAll(dim_ink ++ "  Antigravity manages it and doesn't say what fills it.\n" ++ plain_ink);
+}
+
+const meter_cells = 10;
+
+/// What providers say is left of their plans, for `/usage`.
+pub fn writePlans(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64) !void {
+    try w.writeAll(title_ink ++ "  Plan limits" ++ plain_ink ++ "\n");
+    if (list.len == 0)
+        try w.writeAll(dim_ink ++ "  No provider you're signed in to reports any.\n" ++ plain_ink);
+    for (list) |plan| {
+        const def = @import("../provider/auth.zig").find(plan.provider);
+        try w.print("\n  " ++ bold_ink ++ "{s}" ++ plain_ink, .{if (def) |d| d.name else try clean(arena, plan.provider)});
+        if (plan.note.len > 0) try w.print(" · {s}", .{try clean(arena, plan.note)});
+        if (plan.at > 0 and now_ms - plan.at >= std.time.ms_per_min)
+            try w.print(dim_ink ++ " · checked {s} ago" ++ plain_ink, .{try duration(arena, @divFloor(now_ms - plan.at, 1000))});
         try w.writeByte('\n');
+        var group: []const u8 = "";
+        for (plan.windows) |window| {
+            if (!std.mem.eql(u8, group, window.group)) {
+                group = window.group;
+                try w.print("    {s}\n", .{try clean(arena, group)});
+            }
+            const name = try clean(arena, window.name);
+            const remaining = 100 - @min(100, window.used);
+            const full = (@as(usize, remaining) * meter_cells + 50) / 100;
+            try w.print("    {s}", .{name});
+            try w.splatByteAll(' ', 18 -| name.len);
+            try w.writeAll(if (remaining <= 20) output_ink else cache_ink);
+            try w.splatBytesAll("▆", full);
+            try w.writeAll(free_ink);
+            try w.splatBytesAll("▆", meter_cells - full);
+            try w.writeAll(plain_ink);
+            try right(w, try std.fmt.allocPrint(arena, "{d}%", .{remaining}), 5);
+            try w.writeAll(" left" ++ dim_ink);
+            const until = window.resets_at - @divFloor(now_ms, 1000);
+            if (window.resets_at > 0 and until <= 0)
+                try w.writeAll(" · has reset since")
+            else if (window.resets_at > 0)
+                try w.print(" · resets in {s}", .{try duration(arena, until)})
+            else if (window.refresh.len > 0)
+                try w.print(" · refreshes in {s}", .{try clean(arena, window.refresh)});
+            try w.writeAll(plain_ink ++ "\n");
+        }
+        if (plan.problem.len > 0)
+            try w.print(dim_ink ++ "    Couldn't check: {s}\n" ++ plain_ink, .{try clean(arena, plan.problem)});
     }
     try w.writeByte('\n');
 }
 
-/// The live conversation, for `/usage`: the context window as one grid of
+/// "2d 3h", "3h 12m" or "5m", never less than a minute.
+fn duration(arena: Allocator, seconds: i64) ![]const u8 {
+    const minutes: u64 = @intCast(@max(1, @divFloor(seconds, 60)));
+    if (minutes < 60) return std.fmt.allocPrint(arena, "{d}m", .{minutes});
+    if (minutes < 24 * 60) return std.fmt.allocPrint(arena, "{d}h {d}m", .{ minutes / 60, minutes % 60 });
+    return std.fmt.allocPrint(arena, "{d}d {d}h", .{ minutes / (24 * 60), minutes / 60 % 24 });
+}
+
+test "plans show what's left, when it resets and what failed" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = 1_000_000_000;
+    var out: Io.Writer.Allocating = .init(arena);
+    try writePlans(arena, &out.writer, &.{
+        .{ .provider = "claude", .at = now - 7 * std.time.ms_per_min, .problem = "HTTP 429", .windows = &.{
+            .{ .name = "5-hour", .used = 12, .resets_at = 1_000_000 + 3 * 3600 + 720 },
+            .{ .name = "A name longer than its column", .used = 100, .resets_at = 5 },
+        } },
+        .{ .provider = "antigravity", .at = now, .windows = &.{.{ .group = "Gemini", .name = "Weekly", .used = 60, .refresh = "3 days" }} },
+    }, now);
+    var text: std.ArrayList(u8) = .empty;
+    for (try spans(arena, out.written())) |part| try text.appendSlice(arena, part.text);
+    for ([_][]const u8{
+        "Claude Pro/Max · checked 7m ago",
+        "88% left · resets in 3h 12m",
+        "0% left · has reset since",
+        "Couldn't check: HTTP 429",
+        "    Gemini\n",
+        "40% left · refreshes in 3 days",
+    }) |wanted| try std.testing.expect(std.mem.find(u8, text.items, wanted) != null);
+}
+
+/// The live conversation, for `/context`: the context window as one grid of
 /// equal squares beside its legend. Providers count the whole request,
 /// never its parts, so the split is marked as an estimate.
 pub fn writeContext(arena: Allocator, w: *Io.Writer, c: Context, width: usize) !void {
@@ -566,7 +630,7 @@ pub fn writeContext(arena: Allocator, w: *Io.Writer, c: Context, width: usize) !
         "  Estimated at 4 bytes per token until a count is reported.\n");
     if (c.window == null)
         try w.writeAll("  No limit found for this model, so the grid shows only what's used.\n");
-    try w.writeAll("\n" ++ plain_ink);
+    try w.writeAll(plain_ink);
 }
 
 /// The same split as a Markdown list, for clients without a terminal's

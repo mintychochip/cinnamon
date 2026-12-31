@@ -51,9 +51,9 @@ pub fn styleOf(mark: u8) tui.Style {
         .function => tui.highlight.command_style,
         .string => tui.highlight.string_style,
         .comment => tui.highlight.comment_style,
-        .parameter => .{ .fg = .{ .indexed = 180 } },
-        .property => .{ .fg = .{ .indexed = 110 } },
-        .constant => .{ .fg = .{ .indexed = 79 } },
+        .parameter => .{ .fg = tui.colors.parameter },
+        .property => .{ .fg = tui.colors.property },
+        .constant => .{ .fg = tui.colors.constant },
     };
 }
 

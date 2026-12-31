@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const antigravity = @import("../provider/antigravity.zig");
 const auth = @import("../provider/auth.zig");
+const plans = @import("../provider/plans.zig");
 const config_file = @import("config.zig");
 const settings = @import("settings.zig");
 const Job = @import("settings_job.zig").Job;
@@ -24,7 +25,6 @@ const thinking = @import("../provider/thinking.zig");
 const ranking_ms = 24 * 60 * 60 * 1000;
 const guessed_ms = 60 * 60 * 1000;
 const partial_ms = 5 * 60 * 1000;
-const limits_ms = 5 * 60 * 1000;
 const max_picks = 6;
 const max_cache_bytes = 1024 * 1024;
 const poll_ms = 10;
@@ -46,7 +46,6 @@ const Word = struct { word: []const u8, strong: bool };
 const Judged = struct { kind: Kind = .strong, by: []const u8 = "", asked: []const u8 = "", score: ?f64 = null, words: []const Word = &.{} };
 /// `others` marks the limit Antigravity's non-Gemini models share.
 const Limit = struct { provider: []const u8, used: u8, others: bool = false };
-const Limits = struct { at: i64 = 0, limits: []const Limit = &.{} };
 
 const Picker = struct {
     gpa: Allocator,
@@ -191,11 +190,6 @@ const Picker = struct {
         config_file.save(p.io, path orelse return, text) catch {};
     }
 
-    fn fresh(p: *Picker, at: i64, ttl: i64) bool {
-        const age = p.now() - at;
-        return age >= 0 and age < ttl;
-    }
-
     fn report(p: *Picker, judged: Judged, picks: []const Pick, saved: bool) !void {
         watch.send("judge", .{ .kind = judged.kind, .by = judged.by, .asked = judged.asked, .score = judged.score, .words = judged.words[0..@min(judged.words.len, 24)], .saved = saved });
         const Sized = struct { provider: []const u8, model: []const u8, size: Tier };
@@ -241,28 +235,17 @@ const Picker = struct {
         return .{ picks, by };
     }
 
-    /// Only subscription sign-ins report how much of the plan is used.
+    /// Only subscriptions are weighed: a key's spending cap isn't a plan.
     fn limits(p: *Picker) ![]const Limit {
-        // A role name can't contain a dot, so this can't be a role's file.
-        const path = p.cachePath("plan.limits");
-        const kept = p.cached(Limits, path);
-        if (p.fresh(kept.at, limits_ms)) return kept.limits;
         var ids: std.ArrayList([]const u8) = .empty;
-        var list: std.ArrayList([]const []const u8) = .empty;
-        for ([_][]const u8{ "claude", "chatgpt", antigravity.id }) |id| if (p.store.get(id) != null) {
-            try ids.append(p.arena, id);
-            try list.append(p.arena, try p.arena.dupe([]const u8, &.{ "--cinnamon-limits", id }));
-        };
-        if (ids.items.len == 0) return &.{};
+        for ([_][]const u8{ "claude", "chatgpt", antigravity.id }) |id| if (p.store.get(id) != null) try ids.append(p.arena, id);
         var out: std.ArrayList(Limit) = .empty;
-        for (ids.items, try p.commands(list.items, null, 5)) |id, result| {
-            // One line, or a second for the models with their own limit.
-            var lines = std.mem.tokenizeScalar(u8, result orelse continue, '\n');
-            var others = false;
-            while (lines.next()) |line| : (others = true)
-                try out.append(p.arena, .{ .provider = id, .others = others, .used = std.fmt.parseInt(u8, std.mem.trim(u8, line, " "), 10) catch continue });
+        for (try plans.load(p.gpa, p.arena, p.io, p.env, ids.items)) |plan| {
+            // An answer kept from before a failure may have reset since.
+            if (!plan.fresh(p.now())) continue;
+            for ([_]plans.Scope{ .all, .others }) |scope| if (plan.fullest(scope)) |used|
+                try out.append(p.arena, .{ .provider = plan.provider, .others = scope == .others, .used = used });
         }
-        p.keep(path, Limits{ .at = p.now(), .limits = out.items });
         return out.items;
     }
 };
@@ -501,50 +484,8 @@ fn rank(arena: Allocator, kind: Kind, all: []const Pick, parent: auth.Auth.Choic
     return picks;
 }
 
-/// `--cinnamon-limits ID`: the fullest window of a subscription, in percent.
-pub fn printLimit(a: *auth.Auth, id: []const u8, out: *Io.Writer) !u8 {
-    const def = auth.find(id) orelse return 2;
-    if (def.kind == .antigravity) {
-        const all = antigravity.limits(a.arena, a.io, 5);
-        try out.print("{d}\n{d}\n", .{ antigravity.fullest(all, false) orelse return 1, antigravity.fullest(all, true) orelse 0 });
-        try out.flush();
-        return 0;
-    }
-    const cfg = a.resolveDefinition(def, "placeholder", null) catch return 1;
-    if (!cfg.oauth) return 1;
-    const url = switch (def.kind) {
-        .claude => try std.fmt.allocPrint(a.arena, "{s}/api/oauth/usage", .{std.mem.cutSuffix(u8, cfg.base_url, "/v1") orelse cfg.base_url}),
-        .chatgpt => try std.fmt.allocPrint(a.arena, "{s}/wham/usage", .{cfg.base_url}),
-        else => return 1,
-    };
-    const value = a.fetchJson(url, .{ .headers = cfg.headers, .user_agent = cfg.user_agent }) catch return 1;
-    try out.print("{d}\n", .{percentUsed(value) orelse return 1});
-    try out.flush();
-    return 0;
-}
-
-fn percentUsed(value: std.json.Value) ?u8 {
-    if (value != .object) return null;
-    const windows = if (value.object.get("rate_limit")) |limit| if (limit == .object) limit.object else return null else value.object;
-    var most: ?f64 = null;
-    for ([_][]const u8{ "five_hour", "seven_day", "primary_window", "secondary_window" }) |name| {
-        const window = windows.get(name) orelse continue;
-        if (window != .object) continue;
-        const used: f64 = switch (window.object.get("utilization") orelse window.object.get("used_percent") orelse continue) {
-            .integer => |n| @floatFromInt(n),
-            .float => |n| n,
-            else => continue,
-        };
-        most = @max(most orelse 0, used);
-    }
-    return if (most) |used| @intFromFloat(std.math.clamp(used, 0, 100)) else null;
-}
-
 test "a nearly spent plan gives way" {
     const testing = std.testing;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const picks = &[_]Pick{ .{ .provider = "claude", .model = "big" }, .{ .provider = "groq", .model = "openai/small" }, .{ .provider = "chatgpt", .model = "mid" } };
     try testing.expectEqual(0, available(picks, &.{.{ .provider = "claude", .used = 79 }}));
     try testing.expectEqual(1, available(picks, &.{.{ .provider = "claude", .used = 80 }}));
@@ -554,13 +495,6 @@ test "a nearly spent plan gives way" {
     const agy = &[_]Pick{ .{ .provider = "antigravity", .model = "claude-opus-5-5" }, .{ .provider = "antigravity", .model = "gemini-4-carbon" } };
     try testing.expectEqual(1, available(agy, &.{ .{ .provider = "antigravity", .used = 5 }, .{ .provider = "antigravity", .others = true, .used = 99 } }));
     try testing.expectEqual(0, available(agy, &.{ .{ .provider = "antigravity", .used = 99 }, .{ .provider = "antigravity", .others = true, .used = 5 } }));
-
-    for ([_]struct { []const u8, ?u8 }{
-        .{ "{\"five_hour\":{\"utilization\":12.5},\"seven_day\":{\"utilization\":83},\"seven_day_opus\":null}", 83 },
-        .{ "{\"rate_limit\":{\"primary_window\":{\"used_percent\":41},\"secondary_window\":null}}", 41 },
-        .{ "{\"five_hour\":null}", null },
-        .{ "[]", null },
-    }) |case| try testing.expectEqual(case[1], percentUsed(try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{})));
 }
 
 test "names rank models, and words judge a role when no decision model is up" {

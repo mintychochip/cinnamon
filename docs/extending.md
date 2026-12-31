@@ -240,7 +240,7 @@ ones you use in it:
 
 Slash commands appear in the client's menu, with those from plugins:
 `/goal`, `/autoresearch`, `/verify`, `/eval`, `/diff`, `/undo` (asks first),
-`/compact`, `/shake`, `/handoff`, `/new`, `/usage`, `/model`, `/thinking`,
+`/compact`, `/shake`, `/handoff`, `/new`, `/context`, `/usage`, `/model`, `/thinking`,
 `/mode`, `/todo`, `/extensions` and `/help`. `!command` and `.` work too. A
 goal's turns all belong to the prompt that started it, so cancelling pauses
 it. `/handoff`, `/new` and compacting leave the full conversation saved for
@@ -294,9 +294,9 @@ error that lists the candidates:
     m.browser wait css=.toast
 
 `--in` matches whole words, so `Invoice 4` isn't Invoice 42. After updating
-cinnamon, run `cmn browser install` again to get new abilities in the browser.
-
-Both kinds use your logins. The model is told
+cinnamon, run `cmn browser install` again to get new abilities in the browser. The terminal
+[shows the page and each action](terminal.md#while-it-drives-a-browser) as it
+happens. Both kinds use your logins. The model is told
 to ask before it buys, sends, publishes or deletes, but nothing enforces that.
 Password values are left out of what it reads, though `eval` can still reach
 them. The extension talks to cinnamon through a private Unix socket, so no port is

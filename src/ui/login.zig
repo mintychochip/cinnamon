@@ -206,6 +206,7 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
     try a.store.load(a.arena, a.io);
     try a.store.put(a.arena, def.id, credential);
     try a.store.save(a.arena, a.io);
+    @import("../provider/plans.zig").forget(a.arena, a.io, a.env, def.id);
     // The claim below has to be true on the next run, so settings move
     // with the sign-in: a saved endpoint and its model don't outrank it.
     saved.selectProvider(def.id) catch {

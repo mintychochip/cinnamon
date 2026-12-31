@@ -145,21 +145,40 @@ fn palette(t: *const Theme) tui.Palette {
         .white = ink(t.text),
     };
     const entries = .{
-        .{ 75, t.blue }, // file paths, input tokens
-        .{ 78, t.green }, // a usage chart part
-        .{ 79, t.teal }, // commands, constants, cache
-        .{ 110, t.lavender }, // properties
-        .{ 141, t.lavender }, // frames, prompt rail, reply bullet
-        .{ 180, t.orange }, // parameters
-        .{ 203, t.red }, // a usage chart part
-        .{ 209, t.orange }, // a usage chart part
-        .{ 212, t.pink }, // headings, shell frame
-        .{ 215, t.orange }, // running subagents, output tokens
-        .{ 221, t.yellow }, // queued tasks, a usage chart part
-        .{ 240, t.muted }, // free context
+        .{ tui.colors.path, t.blue }, // file paths, input tokens
+        .{ tui.colors.chart_green, t.green }, // a usage chart part
+        .{ tui.colors.command, t.teal }, // commands, constants, cache
+        .{ tui.colors.property, t.lavender }, // properties
+        .{ tui.colors.accent, t.lavender }, // frames, prompt rail, reply bullet
+        .{ tui.colors.parameter, t.orange }, // parameters
+        .{ tui.colors.chart_red, t.red }, // a usage chart part
+        .{ tui.colors.chart_orange, t.orange }, // a usage chart part
+        .{ tui.colors.heading, t.pink }, // headings, shell frame
+        .{ tui.colors.running, t.orange }, // running subagents, output tokens
+        .{ tui.colors.queued, t.yellow }, // queued tasks, a usage chart part
+        .{ tui.colors.free_context, t.muted }, // free context
+        .{ tui.colors.prompt, between(t.text, t.muted) }, // the user's messages
+        .{ tui.colors.festive_green, t.green }, // the banner's name
+        .{ tui.colors.festive_red, t.red }, // the banner's greeting
+        .{ tui.colors.fir_light, t.green }, // the banner's trees
+        .{ tui.colors.fir_dark, t.teal },
     };
-    inline for (entries) |entry| p.indexed[entry[0]] = ink(entry[1]);
+    inline for (entries) |entry| p.indexed[entry[0].indexed] = ink(entry[1]);
     return p;
+}
+
+/// Search scores from worst to best, which the transcript blends between.
+pub fn scoreStops() [5][3]u8 {
+    const t = active orelse return .{ .{ 239, 82, 92 }, .{ 255, 130, 99 }, .{ 245, 206, 88 }, .{ 143, 211, 103 }, .{ 48, 205, 139 } };
+    return .{ channels(t.red), channels(t.orange), channels(t.yellow), channels(between(t.yellow, t.green)), channels(t.green) };
+}
+
+/// Halfway between two colours. Muted alone is too faint for a whole
+/// message in the low-contrast schemes.
+fn between(a: u24, b: u24) u24 {
+    var mixed: u24 = 0;
+    for (channels(a), channels(b)) |x, y| mixed = mixed << 8 | @as(u24, @intCast((@as(u16, x) + y) / 2));
+    return mixed;
 }
 
 /// A theme colour at the depth this terminal claimed.
@@ -194,6 +213,16 @@ pub fn replyShade(background: [3]u8) ?tui.Shade {
         out.* = if (light) c -| step else c +| step;
     }
     return .{ .bg = .{ .rgb = bg }, .fg = .default };
+}
+
+test "every interface colour follows the theme" {
+    const p = palette(&themes[0]);
+    inline for (comptime std.meta.declarations(tui.colors)) |name| {
+        if (p.indexed[@field(tui.colors, name).indexed] == null) {
+            std.debug.print("{s} has no theme colour\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "a reply's surface stays one step off the terminal's own background" {
@@ -338,7 +367,7 @@ test "themes are findable, readable in the preview, and leave the terminal alone
         for ([_]tui.Shade{ added, removed, wordShade(.added).?, wordShade(.removed).? }) |shade| {
             const ratio = luminance(shade.fg.rgb, shade.bg.rgb);
             if (ratio < 3) {
-                std.debug.print("{s}: diff contrast {d:.2}\n", .{ t.id, ratio });
+                std.debug.print("{s}: shade contrast {d:.2}\n", .{ t.id, ratio });
                 return error.TestUnexpectedResult;
             }
         }

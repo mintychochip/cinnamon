@@ -37,7 +37,7 @@ const private_file: Io.File.Permissions = @fromBackingInt(@as(posix.mode_t, 0o60
 
 const dim: tui.Style = .{ .dim = true };
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
-const border: tui.Style = .{ .fg = .{ .indexed = 141 } };
+const border: tui.Style = .{ .fg = tui.colors.accent };
 
 /// Something for the transcript: a line, or a card in the look of an edit.
 pub const Row = union(enum) {

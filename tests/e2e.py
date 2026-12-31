@@ -85,6 +85,7 @@ class Mock:
 
     def __init__(self):
         self.steps, self.requests, self.gets, self.connections = [], [], [], 0
+        self.plan = {}
         self.models = [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]
         mock = self
 
@@ -120,6 +121,7 @@ class Mock:
             def do_GET(self):
                 mock.gets.append((self.path, dict(self.headers)))
                 body = json.dumps({"status": "ok", "loaded": ["english"]} if self.path == "/health"
+                                  else mock.plan if self.path == "/api/oauth/usage"
                                   else {"data": mock.models}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -342,7 +344,7 @@ check("a thin plan runs nothing, then the model's own plan carries the work",
       and (tmp / "plan2.txt").read_text() == "new\n"
       and len(plans) == 1 and plans[0]["revision"] == 1
       and plans[0]["steps"][0] == {"title": "Change the seam",
-                                    "detail": "plan2.txt holds the value"}
+                                    "detail": "plan2.txt holds the value", "after": []}
       and events.index(plans[0]) < max(i for i, e in enumerate(events)
                                         if e.get("type") == "tool_start"),
       (r.returncode, r.stdout, r.stderr, mock.requests))
@@ -1620,7 +1622,7 @@ check("/help, ./model, bad usage and unknown commands stay local",
       len(mock.requests) == 6 and b"Tab roles" in model_panel
       and all(s in seen for s in (b"Start a fresh conversation", b"Clear screen",
                                   b"Pick a model and edit", b"Logins, theme and token",
-                                  b"Show context and tokens", b"for roles) and searches settings",
+                                  b"Show what fills the", b"for roles) and searches settings",
                                   b"List commands",
                                   b"Exit cinnamon (also /quit)")), seen)
 
@@ -1794,7 +1796,7 @@ read_until("Not reloaded:")
 read_until("broken build")
 install_reload(good_build)
 send("/reload\rtyped ahead\r")        # the second prompt crosses the exec
-read_until("Reloaded. The conversation continues.")
+read_until("Updated · now on the build")
 read_until("After reload.")
 before, after = mock.requests[2][0], mock.requests[3][0]
 check("/reload refuses a broken build, then keeps the conversation and typeahead",
@@ -1802,7 +1804,7 @@ check("/reload refuses a broken build, then keeps the conversation and typeahead
       and after["messages"][-1] == {"role": "user", "content": "typed ahead"}
       and after["model"] == before["model"], after["messages"])
 send("/reload\r")
-read_until("Reloaded. The conversation continues.")
+read_until("Reloaded · same build")
 send("\x1b[A")
 read_until("typed ahead")
 send("\r")
@@ -1812,6 +1814,33 @@ check("/reload repeats and keeps prompt history",
 send("/quit\r")
 check("a reloaded session exits 0 with the terminal restored",
       proc.wait(timeout=5) == 0 and termios.tcgetattr(slave) == cooked)
+os.close(slave)
+
+# /new takes a rebuild along, and stays in the process without one.
+install_reload(good_build)
+mock.reset([reply("Old talk."), reply("Same build."), reply("New build.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
+buf = b""
+read_until("Ask cinnamon…")
+send("forget me\r")
+read_until("Old talk.")
+buf = b""
+send("/new\r")
+send("unchanged\r")
+read_until("Same build.")
+check("/new without a rebuild doesn't restart", "Updated · now on".encode() not in buf, buf[-2000:])
+install_reload(good_build)
+time.sleep(.5)                        # the last turn has to be over
+send("/new\r")
+read_until("Updated · now on the build installed just now. New conversation.")
+send("fresh\r")
+read_until("New build.")
+said = [m["content"] for m in mock.requests[-1][0]["messages"] if m["role"] == "user"]
+check("/new restarts into a rebuilt binary with an empty conversation", said == ["fresh"], said)
+send("/quit\r")
+check("the restarted session exits 0", proc.wait(timeout=5) == 0)
 os.close(slave)
 
 # Conversations outlive their terminal: --continue and /resume.
@@ -1893,7 +1922,7 @@ said = [m["content"] for m in mock.requests[3][0]["messages"][1:]]
 check("/resume swaps in the chosen conversation once it's free",
       said == ["alpha topic", "First answer.", "more alpha", "Second answer.", "still alpha"], said)
 send("/reload\r")
-read_until("Reloaded. The conversation continues.")
+read_until("Reloaded · same build")
 send("after reload\r")
 read_until("Fourth answer.")
 send("/quit\r")
@@ -2126,13 +2155,13 @@ read_until("Before the edit.")
 (nested / "AGENTS.md").write_text("Rule from the root.\n")
 (deep / "AGENTS.md").write_text("Rule for the UI, edited.")
 send("/reload\r")
-seen = read_until("Reloaded. The conversation continues.")
+seen = read_until("Reloaded · same build")
 send("second\r")
 read_until("After the edit.")
-send("/usage\r")
-report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("Local history, not remaining provider quota:"))
+send("/context\r")
+report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("Estimated at 4 bytes per token"))
 send("/quit\r")
-check("/reload reads every AGENTS.md again, and /usage counts them",
+check("/reload reads every AGENTS.md again, and /context counts them",
       proc.wait(timeout=5) == 0 and b"Left out" not in seen and b"AGENTS.md" in report
       and rules_in(1) == f"{deep}\n\nProject instructions, outermost first. Where they conflict, the deeper file wins."
       f"\n\n{nested}/AGENTS.md:\nRule from the root.\n\n\n{deep}/AGENTS.md:\nRule for the UI, edited.",
@@ -2380,7 +2409,7 @@ check("a question notifies at once and a short turn doesn't, with reports kept o
       len(away.alerts()) == 2 and "got yes" in mock.requests[-1][0]["messages"][-1]["content"],
       (away.alerts(), mock.requests[-1][0]["messages"][-1]))
 away.send("/reload\r")
-seen = away.until("Reloaded. The conversation continues.")
+seen = away.until("Reloaded · same build")
 check("/reload turns focus reports off before it hands over",
       0 <= seen.rfind(b"\x1b[?1004l") < seen.rfind(b"\x1b[?1004h"), seen[-600:])
 unsure.proc.send_signal(signal.SIGTERM)
@@ -2807,9 +2836,11 @@ os.close(slave)
 buf = b""
 read_until("Ask cinnamon…")
 send("/us")
-completion = read_until("Show context and tokens")
+completion = read_until("Show plan limits and token use")
 send(b"\x03")
 read_until("Ask cinnamon…")
+send("/context\r")
+empty_context = read_until("Estimated at 4 bytes per token")
 send("/usage\r")
 empty_usage = read_until("Local history, not remaining provider quota:")
 send("go\r")
@@ -2825,25 +2856,27 @@ chart_records = [
 (usage_tty_state / "cinnamon/usage").mkdir(parents=True, exist_ok=True)
 (usage_tty_state / "cinnamon/usage/seeded.jsonl").write_text(
     "".join(json.dumps(x) + "\n" for x in chart_records))
+send("/context\r")
+context_raw = read_until("Estimated by size from the last reported input count.")
+context_report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", context_raw)
 send("/usage\r")
 report = read_until("Local history, not remaining provider quota:")
-usage_raw = report
+usage_raw = context_raw + report
 report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", report)
 send("/usage --json\r")
 read_until("Usage: /usage")
 send("/exit\r")
-check("/usage completes, stays local and includes the current session",
+check("/context shows the window; /usage completes and includes the current session",
       proc.wait(timeout=5) == 0 and len(mock.requests) == 1
       and b"/usage" in completion
       and b"No usage recorded yet." in empty_usage
-      and b"Estimated at 4 bytes per token" in empty_usage
-      and b"User messages" not in empty_usage
-      and b"of 200k tokens" in report and b"Free space" in report
+      and b"No provider you're signed in to reports any." in empty_usage
+      and b"User messages" not in empty_context and b"Context window" not in report
+      and b"of 200k tokens" in context_report and b"Free space" in context_report
       and len(mock.gets) == 1 and mock.gets[0][0] == "/v1/models"
-      and all(x in report for x in (b"System prompt", b"Tool definitions", b"User messages", b"Replies"))
+      and all(x in context_report for x in (b"System prompt", b"Tool definitions", b"User messages", b"Replies"))
       and all(b"\x1b[38;5;%dm" % c in usage_raw for c in (141, 75, 78, 221, 240, 79, 215))
       and all(x.encode() in report for x in ("▆▆ ▆▆ ▆▆", "▆▆ cache read", "▆▆ output"))
-      and b"Estimated by size from the last reported input count." in report
       and "13,023 last 24h · 19,523+ last 7d · 19,523+ all time · 3 requests".encode() in report
       and b"13k" in report and "█".encode() in report and b"?" in report
       and b"-13d" in report and b"-7d" in report and b"now" in report
@@ -2854,6 +2887,48 @@ check("/usage completes, stays local and includes the current session",
       and "custom/mock-1 · 1 request · 13,023 tokens".encode() in report
       and "old/model · 2 requests · 6,500+ tokens".encode() in report,
       (completion, empty_usage, report, mock.requests))
+
+# /usage asks a signed-in provider about its plan, then leaves it alone.
+plan_config, plan_state = tmp / "plan-config", tmp / "plan-state"
+plan_config.mkdir()
+(plan_config / "auth.json").write_text(json.dumps({"default": "claude", "providers": {
+    "claude": {"type": "oauth", "access": "plan-token", "base_url": mock.url}}}))
+plan_cache = plan_state / "cinnamon/picks/plan.usage.json"
+def plan_usage():
+    global buf
+    master_fd, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+    globals()["master"] = master_fd
+    child = spawn_tty(slave, environ={**env, "CINNAMON_CONFIG_DIR": str(plan_config), "XDG_STATE_HOME": str(plan_state)})
+    os.close(slave)
+    buf = b""
+    read_until("Ask cinnamon…")
+    send("/usage\r")
+    seen = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("Local history, not remaining provider quota:"))
+    send("/exit\r")
+    child.wait(timeout=5)
+    return seen.decode()
+def plan_gets():
+    return [headers for path, headers in mock.gets if path == "/api/oauth/usage"]
+mock.reset([])
+mock.plan = {"five_hour": {"utilization": 12, "resets_at": "2999-01-01T00:00:00Z"}, "seven_day": {"utilization": 83, "resets_at": None}}
+seen = plan_usage()
+again = plan_usage()
+check("/usage shows plan limits and sessions share one answer",
+      all("Claude Pro/Max" in x and "88% left · resets in" in x and "17% left" in x for x in (seen, again))
+      and len(plan_gets()) == 1 and plan_gets()[0]["Authorization"] == "Bearer plan-token"
+      and "plan-token" not in plan_cache.read_text(), (seen, again, mock.gets))
+kept = json.loads(plan_cache.read_text())
+for plan in kept["plans"]:
+    plan["at"] -= 10 * 60000
+    plan["tried"] = 0
+plan_cache.write_text(json.dumps(kept))
+mock.plan = {}
+stale = plan_usage()
+plan_usage()
+check("a failed plan check keeps the last answer, says its age and backs off",
+      "checked 10m ago" in stale and "88% left" in stale and "Couldn't check: reported no limits" in stale
+      and len(plan_gets()) == 2, (stale, mock.gets))
 
 # Steering: the socket and child waits both watch stdin, so the composer
 # refreshes during silence instead of on the next provider/tool event.
@@ -4730,23 +4805,29 @@ check("antigravity lists each model once", agy_run("models", "antigravity").stdo
 r = agy_run("models", "--cinnamon-levels", "antigravity")
 check("the picker gets each antigravity model's levels",
       r.stdout == "gemini-4-carbon\tlow,medium\nclaude-opus-5-5\thigh\n", (r.stdout, r.stderr))
-r = agy_run("--cinnamon-limits", "antigravity")
-check("agy's two sets of limits stay apart", r.stdout == "60\n0\n", (r.stdout, r.stderr))
+r = agy_run("--cinnamon-plan", "antigravity")
+check("agy's two sets of limits stay apart", {(w["scope"], w["used"]) for w in json.loads(r.stdout)["windows"]} >= {("all", 60), ("others", 0)}, (r.stdout, r.stderr))
 r = agy_run("--json", "-p", "read it")
 events = [json.loads(line) for line in r.stdout.splitlines()]
 check("an antigravity turn shows its tools and answer",
       r.returncode == 0 and [e["type"] for e in events] == ["tool_start", "tool_end", "text", "done"]
       and json.loads(events[0]["arguments"]) == {"CommandLine": "cat data.txt"}
       and events[1]["output"] == "41\n" and events[2]["text"] == "Agy answer.", (r.stdout, r.stderr))
-check("agy starts its own conversation, under its own permissions",
+check("agy starts its own conversation, approving everything by default",
       len(agy_calls()) == 1 and agy_calls()[0][0]["model"] == "gemini-4-carbon"
       and not {"conversation", "effort"} & agy_calls()[0][0].keys()
-      and not any("skip-permissions" in x for x in agy_calls()[0][1])
+      and "--dangerously-skip-permissions" in agy_calls()[0][1]
       and agy_calls()[0][2].endswith("read it"), agy_calls())
 r = agy_run("--model", "gemini-4-carbon-low", "--thinking", "high", "-p", "think")
 check("a level replaces the one in an antigravity model's name",
       r.returncode == 0 and agy_calls()[-1][0]["model"] == "gemini-4-carbon"
       and agy_calls()[-1][0]["effort"] == "high", (r.stderr, agy_calls()))
+for approval, wanted in (("ask", []), ("auto", ["--mode=auto"]), ("full", ["--dangerously-skip-permissions"])):
+    agy_run("settings", "set", "agy-approval", approval)
+    agy_run("-p", "approvals")
+    given = [x for x in agy_calls()[-1][1] if x.startswith("--mode=") or "skip-permissions" in x]
+    check(f"headless agy gets {approval} approval", given == wanted, given)
+agy_run("settings", "unset", "agy-approval")
 r = agy_run("-p", "please fail now")
 check("a failed antigravity turn says why", r.returncode == 1 and "weekly limit reached" in r.stderr
       and "second line" not in r.stderr, (r.stdout, r.stderr))
@@ -4806,7 +4887,7 @@ check("one agy process and conversation carry the session, and only news is sent
       len(asked) == 4 and len({c["pid"] for c in asked}) == 1 and len({c["sid"] for c in asked}) == 1
       and asked[1]["prompt"] == "permit second" and asked[0]["settings"] == {"model": "gemini-4-carbon"}, asked)
 start = agy_seen("init")[0]
-check("cinnamon names itself to agy and turns nothing off", start["args"] == ["acp"]
+check("cinnamon names itself to agy, which approves everything by default", start["args"] == ["acp", "--dangerously-skip-permissions"]
       and start["init"]["clientInfo"]["name"] == "cinnamon" and "_meta" not in start["init"]
       and agy_seen("new")[0]["new"]["mcpServers"] == [], start)
 # The picker moves the live conversation to another model, levels included.
@@ -4831,10 +4912,12 @@ pump("Thinking: high")
 send("with a level\r")
 agy_until(lambda: agy_seen("prompt")[-1]["prompt"] == "with a level")
 check("Shift-Tab sets agy's thinking level", agy_seen("prompt")[-1]["settings"].get("thought_level", "high") == "high", agy_calls())
+send("/context\r")
+pump("18k of 1m tokens", settle=.4)
 send("/usage\r")
 lines = pump("Local history, not remaining", settle=.4)
 shown = [x for x in screen.scrollback + lines if "left" in x or "tokens" in x and "used" in x]
-check("/usage shows agy's own context and plan limits", any("18k of 1m tokens" in x for x in shown)
+check("/context shows agy's own count and /usage its plan limits", any("18k of 1m tokens" in x for x in shown)
       and any("40% left · refreshes in 3 days, 2 hours" in x for x in shown) and any("100% left" in x for x in shown), shown[-30:])
 send("vanish now\r")
 pump("agy stopped before the turn was complete")
@@ -4844,6 +4927,25 @@ pump("Ran it.")
 pump(settle=.5)
 check("a new agy process picks the conversation up again",
       agy_seen("resumed")[-1]["resumed"] == asked[0]["sid"] and agy_seen("prompt")[-1]["pid"] != asked[0]["pid"], agy_calls())
+# Leaving full approval takes a new process; ask and auto share one.
+def approve(choice, moves):
+    send("/settings agy\r")
+    pump("What Antigravity runs without asking", settle=.3)
+    send(moves + "\r")
+    pump("Saved · applies from", settle=.3)
+    send(b"\x1b")
+    pump(settle=.5)
+    send(f"now {choice}\r")
+    agy_until(lambda: agy_seen("prompt")[-1]["prompt"] == f"now {choice}")
+    return agy_seen("prompt")[-1]
+full = agy_seen("prompt")[-1]
+asks, autos, again = approve("ask", "\x1b[A\x1b[A"), approve("auto", "\x1b[B"), approve("full", "\x1b[B")
+check("changing agy's approvals keeps the conversation",
+      {c["sid"] for c in (full, asks, autos, again)} == {full["sid"]}
+      and asks["pid"] != full["pid"] and autos["pid"] == asks["pid"] and again["pid"] != autos["pid"], agy_calls())
+check("agy is told each approval choice",
+      asks["args"] == ["acp"] and asks["settings"]["mode"] == "default" and autos["settings"]["mode"] == "auto"
+      and again["args"] == ["acp", "--dangerously-skip-permissions"] and "mode" not in again["settings"], agy_calls())
 send("/new\r")
 pump(settle=.5)
 send("fresh start\r")
@@ -4898,11 +5000,14 @@ send("start tasks\r")
 lines = pump("Add refresh")
 # The progress line is the frame's bottom edge, so the composer sits
 # exactly where it sat without a list: frame at 12, edge at 14.
+def running(line, task):
+    # A live task turns with the tool rows' spinner.
+    return any(f"{glyph} {task}" in line for glyph in "⠋⠙⠸⢰⣠⣄⡆⠇")
 check("m.todo renders live panel above the composer and progress in its bottom edge",
       any("Tasks 1/3" in x for x in lines[6:12])
-      and "▸ Add refresh" in "".join(lines[9:12])
+      and any(running(x, "Add refresh") for x in lines[9:12])
       and any("✓ Read auth code" in x for x in lines[:12])
-      and any("▸ Add refresh" in x for x in lines[:12])
+      and any(running(x, "Add refresh") for x in lines[:12])
       and lines[12].startswith("╭")
       and lines[14].startswith("╰━━━━") and " 1/3 · 33% ─╯" in lines[14],
       lines)
@@ -4913,7 +5018,7 @@ todo_hidden_ok = (not any("Tasks 1/3" in x for x in lines) and lines[12].startsw
                   and " 1/3 · 33% ─╯" in lines[14])
 send("/todo\r")
 lines = pump("Tasks 1/3")
-todo_shown_ok = any("▸ Add refresh" in x for x in lines[:12])
+todo_shown_ok = any(running(x, "Add refresh") for x in lines[:12])
 check("/todo hides and shows the panel while a turn is running",
       todo_hidden_ok and todo_shown_ok, lines)
 # Short resize compacts the panel to a single line while keeping the composer anchored.
@@ -4954,6 +5059,103 @@ check("/new clears unfinished tasks",
       lines)
 send("/exit\r")
 check("the todo session exits cleanly", proc.wait(timeout=5) == 0)
+
+# Driving a browser shows above the composer: what it does, then where. The
+# stand-in below answers on the socket the browser extension's host opens.
+browser_dir = tmp / "state/cinnamon/browser"
+browser_dir.mkdir(parents=True, exist_ok=True)
+browser_click = threading.Event()
+browser_read = threading.Event()
+browser_server = socket.socket(socket.AF_UNIX)
+browser_server.bind(str(browser_dir / "1.sock"))
+browser_server.listen()
+
+
+def fake_browser():
+    while True:
+        try: conn, _ = browser_server.accept()
+        except OSError: return
+        with conn:
+            head = conn.recv(4)
+            if len(head) < 4: continue
+            args = json.loads(conn.recv(struct.unpack("<I", head)[0]))
+            page = "\ntab 7: My Shop http://shop.test/cart?token=sekrit"
+            if args[0] == "click": browser_click.wait(8)
+            said = {"open": "opened" + page, "type": 'filled [2 text "Email"]' + page,
+                    "click": 'clicked [3 button "Buy"]' + page}.get(args[0], "ok")
+            body = json.dumps({"id": 1, "ok": True, "text": said}).encode()
+            conn.sendall(struct.pack("<I", len(body)) + body)
+
+
+threading.Thread(target=fake_browser, daemon=True).start()
+
+
+def after_click(handler):
+    browser_read.wait(8)
+    handler.sse(reply("Bought it."))
+
+
+mock.reset([
+    execute("b1", "m.browser open 'http://me:pw@shop.test/cart?token=sekrit'\nm.browser type Email hunter2\nm.browser click 3"),
+    after_click,
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+screen = Screen(18, 80)
+pump("Ask cinnamon…")
+send("buy it\r")
+lines = pump("clicking control 3")
+at = next(i for i, x in enumerate(lines) if "clicking control 3" in x)
+check("a browser being driven shows its action and page above the composer",
+      "Browser" in lines[at] and "shop.test/cart · My Shop" in lines[at + 1]
+      and lines[at + 3].startswith("╭"), lines)
+browser_click.set()
+lines = pump('clicked button "Buy"')
+check("the browser stays on screen while the model thinks",
+      any("shop.test/cart · My Shop" in x and "Browser" not in x for x in lines)
+      and any("3 steps" in x for x in lines), lines)
+browser_read.set()
+lines = pump("Bought it.", settle=.4)
+seen = screen.scrollback + lines
+check("the browser settles to one line and shows no typed text or URL secrets",
+      sum("Browser" in x for x in seen) == 1
+      and any("✓ Browser  shop.test/cart · 3 steps · tab still connected" in x for x in seen)
+      and not any(s in x for x in seen for s in ("hunter2", "sekrit", "me:pw")), seen)
+send("/exit\r")
+check("the browser session exits cleanly", proc.wait(timeout=5) == 0)
+browser_server.close()
+(browser_dir / "1.sock").unlink(missing_ok=True)
+
+# Steps that name what they wait for run side by side, and the panel shows
+# what's running without the dependencies behind it.
+(tmp / "graph-go").unlink(missing_ok=True)
+mock.reset([
+    execute("tg1", "m.todo <<'LIST'\nBridge\nCore\nFrontend [after 1]\nVerify [after 2,3]\nLIST\nm.todo 2 3\n"
+                   "until [ -e graph-go ]; do sleep .02; done\nm.todo done 3"),
+    reply("Core is left."),
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+screen = Screen(18, 80)
+pump("Ask cinnamon…")
+send("release it\r")
+lines = pump("2 running")
+check("independent tasks are in progress together",
+      any("Tasks 1/4 · 2 running" in x for x in lines) and any(running(x, "Core") for x in lines)
+      and any(running(x, "Frontend") for x in lines), lines)
+(tmp / "graph-go").touch()
+lines = pump("Core is left.")
+shown = screen.scrollback + lines
+check("finishing one branch leaves the other running",
+      any("Tasks 2/4" in x for x in shown) and any("✓ Frontend" in x for x in shown)
+      and any("▸ Core" in x for x in shown) and any(x.rstrip().endswith("· Verify") for x in shown), shown)
+send("/exit\r")
+proc.wait(timeout=5)
+os.close(master)
 
 # Interrupted turn retains unfinished tasks, and a subagent calling m.todo
 # cannot overwrite the parent's list.

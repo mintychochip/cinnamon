@@ -18,6 +18,10 @@ pub const max_state_bytes = 1 << 30;
 const max_check_output = 4096;
 const check_wait_s = 5;
 
+/// Tells the next process which build it replaced. It's in the environment
+/// because `State` must stay readable by older builds.
+pub const from_build = "CINNAMON_RELOADED_FROM";
+
 /// Travels in an anonymous file: conversations are private and can be far
 /// larger than argv allows. Credentials aren't here; the new process
 /// resolves them itself.
@@ -94,7 +98,7 @@ pub fn load(arena: Allocator, io: Io, fd: i32) !State {
 }
 
 /// Only returns if exec failed.
-pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Auth.Choice) !void {
+pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Auth.Choice, env: *const std.process.Environ.Map) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ exe, "--cinnamon-reload", try std.fmt.allocPrint(arena, "{d}", .{fd}) });
     if (launch.provider) |v| try argv.appendSlice(arena, &.{ "--provider", v });
@@ -109,7 +113,7 @@ pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Aut
     try argv.appendSlice(arena, try sandbox.flags(arena));
     // The next process takes every repository it finds as an old one.
     sandbox.report(io);
-    return std.process.replace(io, .{ .argv = argv.items });
+    return std.process.replace(io, .{ .argv = argv.items, .environ_map = env });
 }
 
 test "reload state survives the trip, whatever bytes it holds" {

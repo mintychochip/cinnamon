@@ -47,6 +47,7 @@ const modal_poll_ms = 50;
 pub const events = @import("tui/events.zig");
 pub const session = @import("tui/session.zig");
 pub const canvas = @import("tui/canvas.zig");
+pub const colors = @import("tui/colors.zig");
 pub const widgets = @import("tui/widgets.zig");
 pub const layout = @import("tui/layout.zig");
 pub const markdown = @import("tui/markdown.zig");
@@ -248,6 +249,8 @@ pub const Status = struct {
     tick: usize = 0,
     text: []const u8,
     metrics: []const u8 = "",
+    /// A two-cell picture before the title, already held by the terminal.
+    mark: ?*const Picture = null,
 };
 
 test {
@@ -638,7 +641,7 @@ pub const Editor = struct {
     }
 
     pub fn holdingView(e: *const Editor) bool {
-        return !e.modalActive() and (e.browsing or e.selection != null or e.pressed != null or e.term.mouse_lent);
+        return !e.modalActive() and (e.browsing or e.pressed != null or e.term.mouse_lent);
     }
 
     fn discardSelection(e: *Editor) void {
@@ -678,6 +681,9 @@ pub const Editor = struct {
             e.pressed = null;
             e.pressed_col = null;
             try s.copy(e.w);
+            // A highlight that outlived the drag would hold every repaint
+            // until the next key, and the whole screen would look frozen.
+            try e.clearSelection();
         }
         return true;
     }
@@ -711,7 +717,7 @@ pub const Editor = struct {
         if (m.action == .press or e.modalActive()) try e.clearSelection();
         if (!e.modalActive() and try e.drag(m)) return;
         if (e.selection != null) {
-            if (m.action == .motion and m.button == .none) e.pressed = null;
+            if (m.action == .motion and m.button == .none) try e.clearSelection(); // release lost
             return;
         }
         // The live region can include padding and tool output above the
@@ -1108,6 +1114,7 @@ pub const Editor = struct {
             .focus => |on| {
                 e.term.focused = on;
                 if (!on) e.pressed = null;
+                if (!on) try e.clearSelection();
                 if (!on and e.term.link_pointer) try e.point(null, false, null);
                 if (!on) if (e.snow) |*snow| snow.leave();
                 return null;
@@ -1261,11 +1268,11 @@ pub const Editor = struct {
             if (next > 0 and (c.footer_detail.len > 0 or c.footer_detail_icon != null))
                 splash = if (splash < 0) next else @min(splash, next);
         }
-        if (e.pet) |*pet| if (pet.field != null and e.term.focused != false) {
+        if (e.pet) |*pet| if (pet.field != null) {
             const next = pet.interval(session.milliseconds());
             splash = if (splash < 0) next else @min(splash, next);
         };
-        if (e.snow) |*snow| if (snow.field != null and e.term.focused != false) {
+        if (e.snow) |*snow| if (snow.field != null) {
             const next = snow.interval(session.milliseconds());
             return if (splash < 0) next else @min(splash, next);
         };
@@ -1906,7 +1913,7 @@ pub const Editor = struct {
             (e.term.region.height > 0 and ((e.drawn_cols != 0 and e.drawn_cols != screen.cols) or
                 (e.drawn_rows != 0 and e.drawn_rows != screen.rows))))
             try e.resized(screen);
-        if (!full and e.holdingView()) return;
+        if (!full and (e.holdingView() or e.selection != null)) return;
         if (e.transcript_pending) try e.scrollTranscript(.live);
         if (!full and e.gapped(screen)) try e.resized(screen);
         e.drawn_cols = screen.cols;
@@ -2078,7 +2085,11 @@ pub const Editor = struct {
                 const status = e.status.?;
                 const title = view.sub(2, 0, cols - 4, 1);
                 const queue = if (queue_draft and cols >= 36) " Queue · " else " ";
-                const lead = try title.text(0, 0, queue, c.border_style);
+                var lead = try title.text(0, 0, queue, c.border_style);
+                if (status.mark) |mark| if (title.cols >= lead + 12) {
+                    try mark.drawHeld(title.sub(lead, 0, 2, 1), .{ .cols = 2, .rows = 1 });
+                    lead += 2;
+                };
                 const metrics = textWidth(status.metrics);
                 const reserve = if (metrics > 0 and title.cols >= lead + metrics + 10) metrics + 2 else 0;
                 const used = try drawPreview(title.sub(lead, 0, title.cols - lead - reserve - 1, 1), status.text[status.spinner_bytes..], .{ .bold = true });
@@ -4033,6 +4044,23 @@ test "focus reports update the session and reach neither the draft nor a modal" 
     try testing.expectEqualStrings("next", e.text.items);
     try testing.expectEqual(true, e.term.focused.?);
     try testing.expectEqual(@as(usize, 0), fake.events);
+}
+
+test "the pet and snow keep their timers when the terminal loses focus" {
+    const testing = std.testing;
+    var w = Writer.fixed(&.{});
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    e.term.focused = false;
+    e.pet = .{};
+    try testing.expectEqual(-1, e.idleInterval());
+    e.pet.?.field = std.mem.zeroes(@typeInfo(@TypeOf(e.pet.?.field)).optional.child);
+    try testing.expect(e.idleInterval() > 0);
+    e.pet = null;
+    e.snow = .{};
+    try testing.expectEqual(-1, e.idleInterval());
+    e.snow.?.field = std.mem.zeroes(@typeInfo(@TypeOf(e.snow.?.field)).optional.child);
+    try testing.expect(e.idleInterval() > 0);
 }
 
 test "focus reporting stays on through output and goes off with the session" {

@@ -25,8 +25,9 @@ const member = muse.member;
 const string = muse.string;
 const count = antigravity.count;
 
-/// No approval flag, ever: a request agy makes is the user's to answer.
-const args = [_][]const u8{"acp"};
+fn launch(approval: antigravity.Approval) []const []const u8 {
+    return if (approval == .full) &.{ "acp", antigravity.approve_all } else &.{"acp"};
+}
 
 const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"cinnamon\",\"title\":\"Cinnamon\",\"version\":\"1\"}}";
 
@@ -46,6 +47,8 @@ pub const Link = struct {
     model: ?[]u8 = null,
     /// The model's own thinking level, to return to on `auto`.
     level: ?[]u8 = null,
+    /// Whether this process was started approving everything.
+    unasked: bool = false,
 
     /// Lets agy end by itself, which closing its input does. Nothing waits:
     /// this runs when cinnamon exits or moves to another provider.
@@ -98,15 +101,18 @@ pub const Link = struct {
             if (!settled) _ = l.stop(gpa, arena, io);
             interrupt.clearChild();
         }
-        if (l.hungUp()) _ = l.stop(gpa, arena, io);
+        // The conversation resumes in the new process.
+        const unasked = turn.approval == .full;
+        if (l.hungUp() or l.child != null and l.unasked != unasked) _ = l.stop(gpa, arena, io);
         if (l.child == null) {
             l.child = try std.process.spawn(io, .{
-                .argv = try turn.command(arena, &args),
+                .argv = try turn.command(arena, launch(turn.approval)),
                 .stdin = .pipe,
                 .stdout = .pipe,
                 .stderr = .ignore,
                 .pgid = 0,
             });
+            l.unasked = unasked;
             _ = try t.call("initialize", initialize) orelse return;
         }
 
@@ -219,6 +225,12 @@ const Exchange = struct {
     /// about an unknown one is the error to show.
     fn configure(t: *Exchange, session: []const u8, turn: antigravity.Turn) !bool {
         const l = t.link;
+        // A resumed conversation can come back in either mode, so say which.
+        switch (turn.approval) {
+            .ask => _ = try t.option(session, "mode", "default") orelse return false,
+            .auto => _ = try t.option(session, "mode", "auto") orelse return false,
+            .full => {},
+        }
         const model, const named = antigravity.splitLevel(turn.model);
         const reply = try t.option(session, "model", model) orelse return false;
         const now = currentLevel(reply);
@@ -521,14 +533,19 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-test "agy is never started with its approvals off" {
+test "only full approval starts agy with its prompts off" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const turn: antigravity.Turn = .{ .conversation = null, .model = "m", .prompt = "hi", .own_group = true };
-    const argv = try turn.command(arena_state.allocator(), &args);
-    try testing.expectEqualStrings("agy", argv[argv.len - 2]);
-    try testing.expectEqualStrings("acp", argv[argv.len - 1]);
+    const argv = try turn.command(arena_state.allocator(), launch(.full));
+    try testing.expectEqualStrings("agy", argv[argv.len - 3]);
+    try testing.expectEqualStrings("acp", argv[argv.len - 2]);
+    try testing.expectEqualStrings("--dangerously-skip-permissions", argv[argv.len - 1]);
+    for ([_]antigravity.Approval{ .ask, .auto }) |approval| {
+        try testing.expectEqual(1, launch(approval).len);
+        try testing.expectEqualStrings("acp", launch(approval)[0]);
+    }
     // No replacement prompt or tool bridge is claimed either.
     try testing.expect(std.mem.find(u8, initialize, "_meta") == null);
 }

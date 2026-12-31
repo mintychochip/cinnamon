@@ -34,7 +34,7 @@ const wheel_rows = 3;
 
 const dim: tui.Style = .{ .dim = true };
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
-const border: tui.Style = .{ .fg = .{ .indexed = 141 } };
+const border: tui.Style = .{ .fg = tui.colors.accent };
 
 const Choice = enum { open, yes, no };
 

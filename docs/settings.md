@@ -153,8 +153,8 @@ var put it somewhere else. You never have to know or enter a model ID.
 The list opens at once and fills in as each provider answers; you can
 filter and choose while the rest are loading.
 
-`/settings` has twelve rows: provider login, decision model, theme, isolation,
-token stats, notifications, Christmas mode, compaction, skills, hidden secrets, and the sandbox and its network. Typing searches those settings by name, by the words kept for
+`/settings` has thirteen rows: provider login, decision model, theme, isolation,
+token stats, notifications, Christmas mode, compaction, skills, hidden secrets, the sandbox and its network, and [Antigravity approvals](providers.md). Typing searches those settings by name, by the words kept for
 them, and by what they currently say, so `decider`, `api key`, `token` and
 a theme's own name all land on the right row. Arrows and Tab move through
 the matches, Enter opens one, Esc clears a query before a second Esc
@@ -200,7 +200,8 @@ as before.
 
 A theme is a palette rather than a coat of paint, so the composer, syntax,
 links, diffs, usage charts, and the rail beside your prompts all move
-together, while the transcript keeps your terminal's own background.
+together. Replies and diffs get shading to match, and the rest of the
+transcript keeps your terminal's own background.
 That's why the two light schemes want a light terminal, and why provider
 logos and diagrams keep their own colours. `cmn settings set theme dracula`
 does the same from the shell, `terminal` hands the colours back, and headless
@@ -216,7 +217,7 @@ including the wait for the first token, not time spent running tools.
 The composer's bottom edge fills up as the context does, heavy
 dashes in the frame's colour with the thin ones showing what's left, and
 no label on it. That size comes from the last reported input count,
-scaled by how the conversation has grown since — the same total `/usage`
+scaled by how the conversation has grown since — the same total `/context`
 splits by source, without parsing the request back to get it. The model's
 limit is looked up in the background after the first reply, once per
 connection, so a session that never sends a prompt never asks for it and
@@ -261,7 +262,7 @@ each one came from:
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
 `anthropic`, or `responses`, for a custom endpoint), `mode`, `thinking`, `trace` (`on`
-or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `sandbox` and `sandbox-network` (`on` or `off`), `isolation`, `skills` (`project`, `all`, or `off`), `compaction`, `limit-tokens` and `limit-cost` ([spending limits](#spending-limits)), `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
+or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `sandbox` and `sandbox-network` (`on` or `off`), `isolation`, `agy-approval` (`ask`, `auto`, or `full`), `skills` (`project`, `all`, or `off`), `compaction`, `limit-tokens` and `limit-cost` ([spending limits](#spending-limits)), `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and

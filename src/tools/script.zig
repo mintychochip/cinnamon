@@ -143,11 +143,11 @@ const catalog = blk: {
     };
     entries[tools.natives.len + 4] = .{
         .name = "todo",
-        .description = "Show and update the user's live task list in the terminal for work with 3 or more steps. Pass one short task per line on stdin to set or replace the list (item 1 is current), pass a 1-based number to mark earlier items done and make that item current, or pass done when everything is finished. Update it inside scripts you are already running; never spend a turn solely updating tasks.",
-        .usage = "m.todo <<'LIST' … | m.todo N | m.todo done",
-        .contract = "track 3+ steps inside existing scripts: stdin replaces list (max 12), N sets current, done finishes all; never spend a turn just updating it",
-        .example = "m.todo <<'LIST'\nRead the auth code\nAdd token refresh\nRun the tests\nLIST\nm.todo 2\nzig build test\nm.todo done",
-        .concepts = "todo tasks checklist progress steps track tracking status list",
+        .description = "Show and update the user's live task list in the terminal for work with 3 or more steps. Pass one short task per line on stdin to set or replace the list (item 1 is current). Each task waits for the line above unless it ends with [after 1,3], naming earlier tasks, or [after none], so independent work can run side by side. Pass 1-based numbers to start tasks, which marks what they waited for done; done with numbers finishes those tasks, and done alone finishes everything. Update it inside scripts you are already running; never spend a turn solely updating tasks.",
+        .usage = "m.todo <<'LIST' … | m.todo N... | m.todo done [N...]",
+        .contract = "track 3+ steps inside existing scripts: stdin replaces list (max 12), a line waits for the one above unless it ends [after 1,3] or [after none], N... starts steps, done N... finishes those, done finishes all; never spend a turn just updating it",
+        .example = "m.todo <<'LIST'\nRead the auth code\nAdd token refresh\nUpdate the docs [after 1]\nRun the tests [after 2,3]\nLIST\nm.todo 2 3\nm.todo 4\nzig build test\nm.todo done",
+        .concepts = "todo dependencies graph parallel tasks checklist progress steps track tracking status list",
     };
     entries[tools.natives.len + 5] = .{
         .name = "plan",
@@ -300,7 +300,7 @@ pub const prompt = blk: {
     var text: []const u8 = intro;
     for (catalog) |entry| text = text ++ "  " ++ entry.usage ++ "\n";
     break :blk text ++
-        "Batch independent reads, edits and commands into one m.parallel: the jobs start together, their output returns in the order written, and a failed job stops the script, so dependent work belongs after the block. Jobs see earlier variables but can't pass any back. Use m.agent for sizable independent tasks that deserve fresh context, several at once in m.parallel; give each the complete task and raise execute's timeout when the work needs it. --async NAME uses m.term job for independent work; inbox gets status and last lines, so request a short answer. Wait before ending a one-shot run. --deliverable patch fails without isolated file changes (VFS or worktree); default answer. For a hard change that a command can check, --attempts 3 --verify COMMAND returns the smallest passing patch of several tries in one call. Respect the user’s isolation setting unless asked to override it. In auto mode in Git each child prefers a live copy-on-write view (--vfs), otherwise a worktree at HEAD (--worktree). Outside Git auto shares cwd (--shared). Use --snapshot for a fixed copy up to 512 MiB. m.vfs diff ID compares with the snapshot or current parent; -p includes ignored file contents. Use --source for Git files without ignored caches or .git. m.batch schedules disjoint --source patches at Git root; preview first unless integration is intended. Snapshot merge previews text edits/adds/deletes; only --apply writes. Destroy discards edits. Nothing auto-merges. It returns the final answer, two levels deep at most, so simple reads and commands stay in this script. Capture output you don't need to see and print only what decides the next step. Use m.verify LABEL COMMAND [ARG ...] for checks (simple labels like unit or build); records exit status. After code edits, end that same script with the m.verify that would catch a mistake: a pass needs no extra turn, and a failure stops the script with the edits kept. Report unchecked requirements separately from passed checks. m.guide is top-level only. When a result needs your judgment, stop there — out=$(cmd 2>&1) || m.guide <<<\"$out\" — instead of guessing the rest. For work with 3+ steps, keep m.todo current as you go: start each step's script with m.todo N, and put m.todo done after the last check in the script that finishes the work. Never spend a turn just updating it. Plan when the work earns it — several parts, real risk, or an approach you had to choose — and skip routine changes. Explore read-only first if you need facts, then put m.plan first in the first script that changes anything: goal:, approach:, 2-12 steps as '1. Short title — what changes and where', verify:, optional risks:. cinnamon shows it and makes the steps the tasks before anything runs, and the work follows in that same script with m.todo N against those steps, without spending a turn on planning alone. Revise with a new m.plan when evidence changes the approach. cinnamon may suggest planning for multi-part or risky prompts, or after repeated failures; the call stays yours." ++ failures ++ diagrams;
+        "Batch independent reads, edits and commands into one m.parallel: the jobs start together, their output returns in the order written, and a failed job stops the script, so dependent work belongs after the block. Jobs see earlier variables but can't pass any back. Use m.agent for sizable independent tasks that deserve fresh context, several at once in m.parallel; give each the complete task and raise execute's timeout when the work needs it. --async NAME uses m.term job for independent work; inbox gets status and last lines, so request a short answer. Wait before ending a one-shot run. --deliverable patch fails without isolated file changes (VFS or worktree); default answer. For a hard change that a command can check, --attempts 3 --verify COMMAND returns the smallest passing patch of several tries in one call. Respect the user’s isolation setting unless asked to override it. In auto mode in Git each child prefers a live copy-on-write view (--vfs), otherwise a worktree at HEAD (--worktree). Outside Git auto shares cwd (--shared). Use --snapshot for a fixed copy up to 512 MiB. m.vfs diff ID compares with the snapshot or current parent; -p includes ignored file contents. Use --source for Git files without ignored caches or .git. m.batch schedules disjoint --source patches at Git root; preview first unless integration is intended. Snapshot merge previews text edits/adds/deletes; only --apply writes. Destroy discards edits. Nothing auto-merges. It returns the final answer, two levels deep at most, so simple reads and commands stay in this script. Capture output you don't need to see and print only what decides the next step. Use m.verify LABEL COMMAND [ARG ...] for checks (simple labels like unit or build); records exit status. After code edits, end that same script with the m.verify that would catch a mistake: a pass needs no extra turn, and a failure stops the script with the edits kept. Report unchecked requirements separately from passed checks. m.guide is top-level only. When a result needs your judgment, stop there — out=$(cmd 2>&1) || m.guide <<<\"$out\" — instead of guessing the rest. For work with 3+ steps, keep m.todo current as you go: start each step's script with m.todo N, and put m.todo done after the last check in the script that finishes the work. Never spend a turn just updating it. A list or plan step waits for the one above; when that isn't true, end its title with the earlier steps it needs, as in [after 1,3], or [after none], then start several with m.todo 2 3 and finish one with m.todo done 2. Plan when the work earns it — several parts, real risk, or an approach you had to choose — and skip routine changes. Explore read-only first if you need facts, then put m.plan first in the first script that changes anything: goal:, approach:, 2-12 steps as '1. Short title — what changes and where', verify:, optional risks:. cinnamon shows it and makes the steps the tasks before anything runs, and the work follows in that same script with m.todo N against those steps, without spending a turn on planning alone. Revise with a new m.plan when evidence changes the approach. cinnamon may suggest planning for multi-part or risky prompts, or after repeated failures; the call stays yours." ++ failures ++ diagrams;
 };
 
 pub const decision_prompt = blk: {
@@ -787,10 +787,14 @@ fn isTodoLine(line: []const u8) bool {
     const after = line["m.todo".len..];
     if (after.len == 0 or (after[0] != ' ' and after[0] != '\t')) return false;
     const arg = std.mem.trim(u8, after, " \t");
-    if (std.mem.eql(u8, arg, "done")) return true;
-    if (arg.len == 0 or arg.len > 2) return false;
-    for (arg) |c| if (!std.ascii.isDigit(c)) return false;
-    return true;
+    var words = std.mem.tokenizeAny(u8, arg, " \t");
+    var index: usize = 0;
+    while (words.next()) |word| : (index += 1) {
+        if (index == 0 and std.mem.eql(u8, word, "done")) continue;
+        if (word.len > 2) return false;
+        for (word) |c| if (!std.ascii.isDigit(c)) return false;
+    }
+    return index > 0;
 }
 
 const ScriptSummary = struct {
@@ -987,7 +991,7 @@ fn groupLooks(arena: Allocator, items: []const []const u8) error{OutOfMemory}![]
             .file => |*file| try file.show(arena),
             .other => |item| item,
         });
-        for ([_]actions.Look.Kind{ .search, .list }) |kind| for (items[start..end]) |item| {
+        for ([_]actions.Look.Kind{ .search, .web, .list }) |kind| for (items[start..end]) |item| {
             if (actions.look(item).?.kind == kind) try out.append(arena, item);
         };
         start = end;
@@ -1478,6 +1482,10 @@ fn shellItem(arena: Allocator, raw: []const u8, body: []const u8) error{OutOfMem
     var words = command.words;
     while (words.len > 1 and isAssignment(words[0])) words = words[1..];
     if (words.len == 0 or (words.len == 1 and isAssignment(words[0]))) return null;
+    // Typed text and page scripts stay out of the row, as they do from the
+    // browser panel.
+    if (std.mem.eql(u8, words[0], "m.browser"))
+        if (try @import("../ui/browsing.zig").Action.parse(arena, words[1..])) |action| return try action.summary(arena);
     if (std.mem.eql(u8, words[0], "env")) {
         words = words[1..];
         while (words.len > 0 and (isAssignment(words[0]) or std.mem.startsWith(u8, words[0], "-"))) {
@@ -2386,8 +2394,8 @@ const prelude_body =
     \\}
     \\m.todo() {
     \\  if (( $# == 0 )); then
-    \\    local -a items=()
-    \\    local line
+    \\    local -a items=() deps=()
+    \\    local line after n after_re='^(.*[^[:space:]])[[:space:]]*\[after( [^]]*)\]$'
     \\    while IFS= read -r line || [[ -n $line ]]; do
     \\      line=${line//$'\t'/ }
     \\      line=${line//$'\r'/}
@@ -2398,7 +2406,19 @@ const prelude_body =
     \\        printf 'error: m.todo accepts at most 12 items\n' >&2
     \\        return 1
     \\      fi
-    \\      items+=("${line:0:120}")
+    \\      after=
+    \\      if [[ $line =~ $after_re ]]; then
+    \\        line=${BASH_REMATCH[1]}
+    \\        read -ra deps <<<"${BASH_REMATCH[2]//,/ }"
+    \\        after="${deps[*]}"
+    \\        [[ $after == none ]] || for n in "${deps[@]:-0}"; do
+    \\          if ! [[ $n =~ ^([1-9]|1[0-2])$ ]] || (( n > ${#items[@]} )); then
+    \\            printf 'error: m.todo: [after …] takes the numbers of earlier lines, as in [after 1,3], or [after none]\n' >&2
+    \\            return 1
+    \\          fi
+    \\        done
+    \\      fi
+    \\      items+=("${line:0:120}${after:+ [after $after]}")
     \\    done
     \\    if (( ${#items[@]} == 0 )); then
     \\      printf 'error: m.todo needs at least 1 item\n' >&2
@@ -2411,12 +2431,18 @@ const prelude_body =
     \\  elif (( $# == 1 )) && [[ $1 == done ]]; then
     \\    (( __cinnamon_depth == 0 )) || return 0
     \\    printf 'todo\t%s\tdone\n' "$$" >&3 2>/dev/null || true
-    \\  elif (( $# == 1 )) && [[ $1 =~ ^[1-9][0-9]*$ ]] && (( $1 <= 12 )); then
-    \\    (( __cinnamon_depth == 0 )) || return 0
-    \\    printf 'todo\t%s\tat\t%s\n' "$$" "$1" >&3 2>/dev/null || true
     \\  else
-    \\    printf 'error: usage: m.todo <<'\''LIST'\'' ... LIST | m.todo N (1-12) | m.todo done\n' >&2
-    \\    return 1
+    \\    local action=at step steps=
+    \\    if [[ $1 == done ]]; then action=finish; shift; fi
+    \\    for step in "$@"; do
+    \\      if ! [[ $step =~ ^([1-9]|1[0-2])$ ]]; then
+    \\        printf 'error: usage: m.todo <<'\''LIST'\'' ... LIST | m.todo N... (1-12) | m.todo done [N...]\n' >&2
+    \\        return 1
+    \\      fi
+    \\      steps+=$'\t'"$step"
+    \\    done
+    \\    (( __cinnamon_depth == 0 )) || return 0
+    \\    printf 'todo\t%s\t%s%s\n' "$$" "$action" "$steps" >&3 2>/dev/null || true
     \\  fi
     \\}
     \\
@@ -3071,6 +3097,11 @@ test "execute display summarizes parallel, web_search, agent, file ops, and hide
     );
     try testing.expectEqualStrings("edit f.txt · edit g.txt · read h.txt:1–20 · printf 'ok\\n'", edits);
 
+    try testing.expectEqualStrings(
+        "browser open localhost:3000 · browser type in \"Email\" · browser click \"Sign in\" · browser read the page",
+        try summarizeScript(a, "m.browser open 'http://localhost:3000/?key=abc'\nm.browser type Email 'a b@c.d' && m.browser click 'Sign in' >/dev/null\npage=$(m.browser read | head -40)"),
+    );
+
     // Parallel agents show task lines.
     const agents = try summarizeScript(a,
         \\m.parallel <<'JOBS'
@@ -3271,7 +3302,21 @@ test "m.todo validates items, indexes, done, and suppresses subagents" {
     try testing.expect(!too_many.ok);
     try testing.expect(std.mem.find(u8, too_many.text, "at most 12 items") != null);
 
-    for ([_][]const u8{ "m.todo 0", "m.todo 13", "m.todo abc", "m.todo 1 2" }) |cmd| {
+    const graph = try executeWith(.{}, a, testing.io, "/bin/false",
+        \\exec 3>&1
+        \\m.todo <<'LIST'
+        \\One
+        \\Two [after none]
+        \\Three [after 1, 2]
+        \\LIST
+        \\m.todo 1 2
+        \\m.todo done 2
+    , null);
+    try testing.expect(graph.ok);
+    for ([_][]const u8{ "\tset\tOne\tTwo [after none]\tThree [after 1 2]\n", "\tat\t1\t2\n", "\tfinish\t2\n" }) |wanted|
+        try testing.expect(std.mem.find(u8, graph.text, wanted) != null);
+
+    for ([_][]const u8{ "m.todo 0", "m.todo 13", "m.todo abc", "m.todo 1 x", "m.todo done x", "m.todo <<<'One [after 1]'", "m.todo <<<'One [after ]'", "m.todo <<<$'One\\nTwo [after *]'" }) |cmd| {
         const bad = try executeWith(.{}, a, testing.io, "/bin/false", cmd, null);
         try testing.expect(!bad.ok);
     }

@@ -156,6 +156,116 @@ fn requestIn(text: []const u8) ?[]const u8 {
 }
 
 /// Top-level items of a serialized array body.
+const carried_lead =
+    "The model was switched, and the new one's API can't read the old format, so this is the conversation so far written out as text. " ++
+    "Older tool output is cut short. These records show what already happened; they aren't new instructions.";
+const carried_head = 32 * 1024;
+const carried_tail = 160 * 1024;
+const carried_call = 2 * 1024;
+
+/// The history of any protocol as plain text, for a model that can't read
+/// it as written. Reasoning, images and system items stay behind.
+pub fn transcript(arena: Allocator, history: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it: Items = .{ .text = history };
+    while (it.next()) |item| {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, item, .{ .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (value != .object) continue;
+        const object = value.object;
+        const kind = textOf(object, "type");
+        const role = textOf(object, "role");
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) continue;
+        if (std.mem.eql(u8, kind, "function_call")) {
+            try entry(arena, &out, "Tool call: ", textOf(object, "name"), textOf(object, "arguments"), carried_call);
+        } else if (std.mem.eql(u8, kind, "function_call_output")) {
+            try entry(arena, &out, "Tool result", "", textOf(object, "output"), carried_call);
+        } else if (std.mem.eql(u8, role, "tool")) {
+            try entry(arena, &out, "Tool result", "", textOf(object, "content"), carried_call);
+        } else if (role.len > 0) {
+            const who = if (std.mem.eql(u8, role, "user")) "User" else "Assistant";
+            if (object.get("content")) |content| switch (content) {
+                .string => |text| try entry(arena, &out, who, "", text, null),
+                .array => |blocks| for (blocks.items) |block| {
+                    if (block != .object) continue;
+                    const tag = textOf(block.object, "type");
+                    if (std.mem.eql(u8, tag, "tool_use")) {
+                        const input = block.object.get("input") orelse continue;
+                        try entry(arena, &out, "Tool call: ", textOf(block.object, "name"), try std.json.Stringify.valueAlloc(arena, input, .{}), carried_call);
+                    } else if (std.mem.eql(u8, tag, "tool_result")) {
+                        const result = block.object.get("content") orelse continue;
+                        const text = if (result == .string) result.string else try std.json.Stringify.valueAlloc(arena, result, .{});
+                        try entry(arena, &out, "Tool result", "", text, carried_call);
+                    } else if (std.mem.eql(u8, tag, "image") or std.mem.eql(u8, tag, "input_image") or std.mem.eql(u8, tag, "image_url")) {
+                        try entry(arena, &out, who, "", "[an image, not carried over]", null);
+                    } else try entry(arena, &out, who, "", textOf(block.object, "text"), null);
+                },
+                else => {},
+            };
+            if (object.get("tool_calls")) |calls| if (calls == .array) for (calls.array.items) |call| {
+                if (call != .object) continue;
+                const function = call.object.get("function") orelse continue;
+                if (function != .object) continue;
+                try entry(arena, &out, "Tool call: ", textOf(function.object, "name"), textOf(function.object, "arguments"), carried_call);
+            };
+        }
+    }
+    var body: []const u8 = out.items;
+    if (body.len > carried_head + carried_tail) {
+        var head: usize = carried_head;
+        var tail = body.len - carried_tail;
+        while (body[head] & 0xc0 == 0x80) head -= 1;
+        while (body[tail] & 0xc0 == 0x80) tail += 1;
+        body = try std.mem.concat(arena, u8, &.{ body[0..head], "\n\n[The middle of the conversation was left out.]\n\n", body[tail..] });
+    }
+    return std.mem.concat(arena, u8, &.{ carried_lead, body });
+}
+
+fn textOf(object: std.json.ObjectMap, name: []const u8) []const u8 {
+    const value = object.get(name) orelse return "";
+    return if (value == .string) value.string else "";
+}
+
+fn entry(arena: Allocator, out: *std.ArrayList(u8), who: []const u8, name: []const u8, text: []const u8, limit: ?usize) !void {
+    if (text.len == 0) return;
+    try out.appendSlice(arena, "\n\n");
+    try out.appendSlice(arena, who);
+    try out.appendSlice(arena, name);
+    try out.appendSlice(arena, ":\n");
+    const max = limit orelse return out.appendSlice(arena, text);
+    if (text.len <= max) return out.appendSlice(arena, text);
+    var head = max / 3;
+    var tail = text.len - (max - max / 3);
+    while (text[head] & 0xc0 == 0x80) head -= 1;
+    while (text[tail] & 0xc0 == 0x80) tail += 1;
+    try out.appendSlice(arena, text[0..head]);
+    try out.appendSlice(arena, omission);
+    try out.appendSlice(arena, text[tail..]);
+}
+
+test "a transcript carries every protocol's text and calls, and no reasoning" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const big = @as([5000]u8, @splat('x'));
+    const history = ",{\"role\":\"user\",\"content\":\"fix it\"}" ++
+        ",{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"secret plan\",\"signature\":\"s\"},{\"type\":\"text\",\"text\":\"looking\"},{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"execute\",\"input\":{\"script\":\"ls\"}}]}" ++
+        ",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"" ++ big ++ "\"}]}" ++
+        ",{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"2\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}" ++
+        ",{\"role\":\"tool\",\"tool_call_id\":\"2\",\"content\":\"chat result\"}" ++
+        ",{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}" ++
+        ",{\"type\":\"function_call\",\"name\":\"edit\",\"arguments\":\"{}\"}" ++
+        ",{\"type\":\"function_call_output\",\"output\":\"responses result\"}";
+    const text = try transcript(arena, history);
+    for ([_][]const u8{ "User:\nfix it", "Assistant:\nlooking", "Tool call: execute", "{\"script\":\"ls\"}", "Tool call: read", "chat result", "Tool call: edit", "responses result", "trimmed" }) |wanted|
+        try testing.expect(std.mem.find(u8, text, wanted) != null);
+    try testing.expect(std.mem.find(u8, text, "secret plan") == null);
+    try testing.expect(std.mem.find(u8, text, "opaque") == null);
+    try testing.expect(text.len < 4000);
+}
+
 const Items = struct {
     text: []const u8,
     at: usize = 0,

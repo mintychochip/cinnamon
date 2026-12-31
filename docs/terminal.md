@@ -6,7 +6,16 @@ At the interactive prompt, type `/help` to list commands. Both `/new` and
 `./new` start a fresh conversation with the same model and project
 instructions, clearing the screen and any active task list. `/todo` hides or
 shows the live task panel, even while a turn is running. Prompts are still
-available with Up, but the model no longer sees the previous turns.
+available with Up, but the model no longer sees the previous turns. If the
+binary cinnamon started from has been rebuilt or reinstalled since, `/new`
+also restarts into it. After that, or `/reload`, a line says whether the build
+changed and how long ago it was installed.
+
+Picking another model in `/model` keeps the conversation. The new model has
+nothing cached, so older tool output is trimmed and the previous model's
+reasoning is dropped. If it speaks another API, the conversation goes over as
+a plain-text record with long tool calls and results cut short. `/resume` has
+the full original.
 
 ## Christmas mode and the pet
 
@@ -54,6 +63,11 @@ the other exception, since a scheme should be judged on the terminal it
 asks for. Without `COLORTERM=truecolor` colours take the nearest
 256-colour entry, and `NO_COLOR` drops the reply and diff backgrounds.
 
+Your own messages are one soft grey, with file names in blue, so they sit back
+from the replies. Replies are plain text, and the model is asked to bold the
+one phrase worth seeing if you read nothing else. The composer stays plain
+while you type.
+
 The transcript keeps the conversation in front. Replies render as Markdown
 in a gutter across the terminal's width, wrapped by words as they stream, while
 reasoning appears only as `thinking…` in the composer footer. A `mermaid` or
@@ -69,16 +83,22 @@ a new language is one entry there. In Ghostty and Kitty the fence's label is
 the language's colour icon, from `src/tui/language_icons.zig`; other terminals
 and languages without an icon show the name. A tool call runs
 as one live line and settles in place with its outcome; successful output
-doesn't enter scrollback, and failures keep their diagnostic tail. A shell
+doesn't enter scrollback, except under a Muse Code Bash row, and failures keep their diagnostic tail. A shell
 row says what the work was rather than repeating the shell that did it.
 Muse Code already sends the model's short label with each Bash result, so
-that row settles as `Inspect footer metrics`, while cinnamon's own scripts
+that row settles with `Inspect footer metrics` as its title, the actions it
+ran under that, and the first two lines it printed. Click the title or
+`+12 lines` to open the rest, up to 200 lines. Meanwhile cinnamon's own scripts
 and any call without a usable label become actions such as `read
 src/tui.zig:2002–2145 · search "metrics" in src · zig build test`.
 Reads, searches and listings settle under their own `Read`, `Search` and
 `List` labels, one to a line, and only what's left says `Execute`. Several
 slices of one file become one line, as in `src/tui.zig  5 parts, 702 lines`,
-counting the lines asked for, and a single slice keeps its range. Section
+counting the lines asked for, and a single slice keeps its range. A web
+search settles as `Web` with the titles it found under it, each a link, and
+its site beside it: five to a search, or three once a script runs more than
+two. They come from the search itself, so they show even when the script
+pipes or captures its text. A subagent's searches stay with the subagent. Section
 markers, output caps and chatter redirections don't reach the row, an
 inline program gives the file it names and its size instead of its body,
 and a long batch counts what it left out while keeping the check it ended
@@ -91,8 +111,11 @@ script runs, each `m.read` shows its file and line range, and each `m.edit`
 and `m.write` shows the lines it changed, up to 24 added and 16 removed.
 A write longer than 7 lines folds to its first and last three. Hover its
 header or fold row and click to open it in place, and click again to close it.
-Click a web link in a reply to open it in your default browser. Ctrl-click
-also works when the terminal forwards it. Dragging does not open links.
+Click a link in a reply to open it: web links go to your default browser,
+while files and folders go to whatever your system opens them with, in
+tables as well as in prose. A link whose target isn't there, or which
+names a program, doesn't keep its underline. Ctrl-click also works when
+the terminal forwards it. Dragging does not open links.
 The wheel scrolls recent transcript rows while links and cards stay clickable.
 While you’re scrolled up, new output waits without moving the rows you’re
 reading. Scroll back to the bottom or type to catch up. Drag to highlight
@@ -105,6 +128,33 @@ Subagents show their edits and writes but not their reads. This is only for
 you: the model gets the same results as before, headless tool lines use the
 same readable display, and `--json` still carries every full event, exact
 command included in the arguments.
+
+## While it drives a browser
+
+When an agent uses [`m.browser`](extending.md#browser-and-terminal), two rows
+above the composer say what it's doing and where:
+
+```text
+  ◉ Browser  clicking "Sign in"                       4s
+    localhost:3000/login · My Shop
+```
+
+A blinking `◉` means a call is running: cyan while it looks (reading, waiting,
+taking a screenshot), orange while it acts (opening, clicking, typing, pressing
+keys, running JavaScript). The rows stay between calls, dimmed, because the
+agent still has the tab while it thinks. A red `✗` says what it couldn't do and
+why, and `(subagent)` marks a call one of its agents made. Parallel calls take
+turns in the browser, so the first shows and the rest are counted as queued.
+A short terminal folds this to one row.
+
+When the turn ends, one line stays in the transcript, such as `✓ Browser
+localhost:3000/cart · 5 steps · tab still connected`. Still connected means the
+tab can be driven again next turn; click cinnamon's toolbar button on it to take
+it back.
+
+These rows name a field but never what's typed into it. They also leave out the
+JavaScript being run and a URL's login, query and fragment. The names of
+buttons and pages do show.
 
 ## The prompt
 
@@ -332,8 +382,9 @@ shell. The same demo also accepts `enclosure` and `knob`.
   Tab reaches the model roles. The highlighted model's thinking levels sit
   under the list, and Shift-Tab cycles them. `/model roles` starts at that list, and
   `/model review` starts at that role's picker.
-- `/usage` shows what fills the current context, then recorded token use,
-  including responses from the current session.
+- `/context` shows what fills the current context window.
+- `/usage` shows what's left of the plans you're signed in to and when each
+  limit resets, then recorded token use, including the current session's.
 - `/login` picks a provider to sign in to, and `/login claude` goes straight
   to that provider's sign-in. Type to search the list; Ctrl-L there signs in
   again. Both use the same panel as `/settings`. If a saved

@@ -14,12 +14,14 @@ pub const Look = struct {
     pub const Kind = enum {
         read,
         search,
+        web,
         list,
 
         pub fn label(kind: Kind) []const u8 {
             return switch (kind) {
                 .read => "Read",
                 .search => "Search",
+                .web => "Web",
                 .list => "List",
             };
         }
@@ -27,7 +29,7 @@ pub const Look = struct {
         pub fn running(kind: Kind) []const u8 {
             return switch (kind) {
                 .read => "Reading",
-                .search => "Searching",
+                .search, .web => "Searching",
                 .list => "Listing",
             };
         }
@@ -43,7 +45,7 @@ pub fn look(item: []const u8) ?Look {
     // A subshell's summary arrives already joined, and may hold anything.
     var it: Iterator = .{ .text = item };
     if ((it.next() orelse return null).len != item.len) return null;
-    const verbs = [_]struct { []const u8, Look.Kind }{ .{ "read ", .read }, .{ "search ", .search }, .{ "find ", .search }, .{ "list ", .list } };
+    const verbs = [_]struct { []const u8, Look.Kind }{ .{ "read ", .read }, .{ "search ", .search }, .{ "find ", .search }, .{ "web_search ", .web }, .{ "list ", .list } };
     for (verbs) |verb| if (std.mem.cutPrefix(u8, item, verb[0])) |text| {
         if (text.len == 0 or text[0] == '-') return null;
         if (std.mem.eql(u8, verb[0], "find ")) {

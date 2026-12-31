@@ -182,7 +182,7 @@ try:
     check("a new session lists its model and thinking levels",
           option(r, "model")["currentValue"] == "custom/mock-1" and option(r, "thinking")["currentValue"] == "auto", r)
     listed = {x["name"]: x for x in c.until("available_commands_update")["availableCommands"]}
-    check("commands follow the session, plugins included", {"goal", "undo", "diff", "compact", "usage", "help", "greet"} <= set(listed)
+    check("commands follow the session, plugins included", {"goal", "undo", "diff", "compact", "context", "usage", "help", "greet"} <= set(listed)
           and "clear" not in listed and listed["goal"]["input"]["hint"], listed)
 
     steps[:] = [execute("call_0", "m.todo <<'L'\nlook\nreport\nL\ncat marker.txt; m.todo done"), [text("It says "), text("here."), finish()]]
@@ -232,7 +232,7 @@ try:
     # Commands answer without a model request.
     count = len(requests)
     for words, expect in (("/help", "/goal"), ("/clear", "terminal's screen"), ("/login", "cmn login"), ("/wat now", "Unknown command: /wat"),
-                          ("/model", "custom/mock-1"), ("/thinking", "Thinking: auto"), ("/mode", "Mode: none"), ("/usage", "**Context:**"),
+                          ("/model", "custom/mock-1"), ("/thinking", "Thinking: auto"), ("/mode", "Mode: none"), ("/context", "**Context:**"), ("/usage", "Plan limits"),
                           ("/goal", "Nothing running"), ("/eval", "No current goal"), ("/extensions", "greet"), ("/diff", "marker.txt")):
         r = c.ask(sid, words)
         check(f"{words} answers by itself", expect in c.said() and r["result"]["stopReason"] == "end_turn", (r, c.said()))

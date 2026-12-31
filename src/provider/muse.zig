@@ -297,6 +297,7 @@ const Stream = struct {
                 .name = name,
                 .ok = ok,
                 .output = if (shell) |v| string(v, "output") orelse body else body,
+                .shell = if (ran) |command_text| try script.summarizeShell(s.arena, command_text) else null,
             } });
             s.active -|= 1;
             if (s.active == 0 and s.out.composer != null) try s.out.beginRequest();
@@ -576,7 +577,8 @@ test "a Bash row wears the label Muse sent, and keeps the command in its argumen
         "\"display\":\"Inspect metrics closely\"",
     }) |wanted| try testing.expect(std.mem.find(u8, written.written(), wanted) != null);
 
-    // The transcript itself gets the label, not the shell behind it.
+    // The transcript gets the label, the actions and the output, not the
+    // shell behind them.
     var screen: Io.Writer.Allocating = .init(arena);
     var tty: Output = .{ .mode = .tty, .out = &screen.writer, .err = &screen.writer, .allocator = arena };
     defer tty.deinit();
@@ -585,9 +587,7 @@ test "a Bash row wears the label Muse sent, and keeps the command in its argumen
         \\{"payload_type":"tool.result","payload":{"call_id":"c9","text":"{\"command\":\"sed -n '2002,2145p' src/tui.zig; echo ===STATS; grep -rn metrics src | head -n 60\",\"description\":\"Inspect footer metrics\",\"exit_code\":0,\"output\":\"ok\"}","correlation_facts":{"tool_name":"bash","outcome":"success"}}}
         \\
     );
-    // The verb carries command colouring, so the words aren't adjacent
-    // in the bytes even though they are on the screen.
-    for ([_][]const u8{ "Inspect", "footer metrics" }) |shown|
+    for ([_][]const u8{ "Inspect footer metrics", "tui.zig", "└" }) |shown|
         try testing.expect(std.mem.find(u8, screen.written(), shown) != null);
     try testing.expect(std.mem.find(u8, screen.written(), "sed -n") == null);
     try testing.expect(std.mem.find(u8, screen.written(), "===STATS") == null);

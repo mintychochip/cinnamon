@@ -49,7 +49,7 @@ fn draw(view: tui.View, path: []const u8, trust: bool) !bool {
         return false;
     }
     const screen: tui.Rect = .{ .cols = view.cols, .rows = view.rows };
-    const panel: tui.Panel = .{ .title = "cinnamon", .border = .rounded, .style = .{ .fg = .{ .indexed = 141 } } };
+    const panel: tui.Panel = .{ .title = "cinnamon", .border = .rounded, .style = .{ .fg = tui.colors.accent } };
     const inner = try panel.draw(screen.centered(width, height).view(view));
     const body = inner.sub(2, 1, cols, inner.rows - 2);
     _ = try body.text(0, 0, "Do you trust this folder?", .{ .bold = true });
