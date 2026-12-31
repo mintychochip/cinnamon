@@ -66,7 +66,11 @@ row says what the work was rather than repeating the shell that did it.
 Muse Code already sends the model's short label with each Bash result, so
 that row settles as `Inspect footer metrics`, while cinnamon's own scripts
 and any call without a usable label become actions such as `read
-src/tui.zig:2002–2145 · search "metrics" in src · zig build test`. Section
+src/tui.zig:2002–2145 · search "metrics" in src · zig build test`.
+Reads, searches and listings settle under their own `Read`, `Search` and
+`List` labels, one to a line, and only what's left says `Execute`. Several
+slices of one file become one line, as in `src/tui.zig  5 parts, 702 lines`,
+counting the lines asked for, and a single slice keeps its range. Section
 markers, output caps and chatter redirections don't reach the row, an
 inline program gives the file it names and its size instead of its body,
 and a long batch counts what it left out while keeping the check it ended

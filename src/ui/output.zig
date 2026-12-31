@@ -11,6 +11,7 @@ const line_diff = @import("line_diff.zig");
 const theme = @import("theme.zig");
 const banner_art = @import("banner.zig");
 const change = @import("../tools/change.zig");
+const actions = @import("../tools/actions.zig");
 const watch = @import("watch.zig");
 const image_files = @import("image.zig");
 const lsp = @import("../tools/lsp.zig");
@@ -1740,6 +1741,21 @@ pub const Output = struct {
         const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
         const detail_x = x + Gutter.step + name_width + 2;
         const suffix_width = tui.textWidth(suffix);
+        const looks_x = x + Gutter.step + "Execute".len + 2;
+        if (suffix.len == 0 and cols >= looks_x + 12 and isLooking(entry, detail)) {
+            var looks: [16]ActionLine = undefined;
+            const shown = actionLines(detail, cols - looks_x, &looks);
+            const view = try o.beginFrame(cols, top + shown.len);
+            _ = view.text(x, top, icon, style) catch return error.WriteFailed;
+            for (shown, top..) |line, row| {
+                _ = view.text(x + Gutter.step, row, line.label, dim_style) catch return error.WriteFailed;
+                const place = view.sub(looks_x, row, cols - looks_x, 1);
+                const used = if (line.text.len > 0) drawDetail(place, entry, detail, line.text) catch return error.WriteFailed else 0;
+                _ = place.text(used, 0, line.gap(), dim_style) catch return error.WriteFailed;
+                _ = place.text(used + tui.textWidth(line.gap()), 0, line.note, dim_style) catch return error.WriteFailed;
+            }
+            return;
+        }
         const room = if (cols > detail_x) cols - detail_x else 0;
         // A subagent's task is a whole prompt, so only its start shows.
         const fits_one = entry.kind == .agent or detail.len == 0 or room == 0 or
@@ -3770,6 +3786,106 @@ fn drawDetail(view: tui.View, entry: *const Activity, detail: []const u8, line: 
     return used;
 }
 
+/// Whether a script's row has a read, search or listing to label.
+fn isLooking(entry: *const Activity, detail: []const u8) bool {
+    if (entry.kind != .tool or !std.mem.eql(u8, std.mem.trim(u8, entry.name.items, " \t\r\n"), "Execute")) return false;
+    var it: actions.Iterator = .{ .text = detail };
+    while (it.next()) |item| if (actions.look(item) != null) return true;
+    return false;
+}
+
+/// A script that does nothing but look, in one line.
+const Glance = struct {
+    first: actions.Look,
+    others: usize = 0,
+
+    fn of(detail: []const u8) ?Glance {
+        var it: actions.Iterator = .{ .text = detail };
+        var glance: Glance = .{ .first = actions.look(it.next() orelse return null) orelse return null };
+        while (it.next()) |item| {
+            if (actions.isCount(item)) {
+                glance.others += std.fmt.parseInt(usize, item[1 .. item.len - " more".len], 10) catch return null;
+            } else if (actions.look(item) != null) glance.others += 1 else return null;
+        }
+        return glance;
+    }
+};
+
+/// One line of a settled script row that has something to look at.
+const ActionLine = struct {
+    /// Only on the first line of its section.
+    label: []const u8 = "",
+    /// Always a slice of the row's detail, so highlighting keeps its place.
+    text: []const u8 = "",
+    note: []const u8 = "",
+
+    fn gap(line: ActionLine) []const u8 {
+        if (line.text.len == 0 or line.note.len == 0) return "";
+        return if (line.note[0] == '+') actions.separator else "  ";
+    }
+};
+
+/// Splits a script's summary into Read, Search and List sections with an
+/// action to a line. Everything else wraps together under Execute.
+fn actionLines(detail: []const u8, room: usize, out: *[16]ActionLine) []const ActionLine {
+    var n: usize = 0;
+    var section: []const u8 = "";
+    var it: actions.Iterator = .{ .text = detail };
+    while (n < out.len) {
+        const start = it.at;
+        const item = it.next() orelse break;
+        var label: []const u8 = "Execute";
+        var text = item;
+        var note: []const u8 = "";
+        if (actions.look(item)) |found| {
+            label = found.kind.label();
+            text = found.text;
+            if (std.mem.endsWith(u8, text, ")")) if (std.mem.findLast(u8, text, " (")) |at| {
+                note = text[at + 2 .. text.len - 1];
+                text = text[0..at];
+            };
+        } else if (n > 0 and actions.isCount(item)) {
+            const line = &out[n - 1];
+            const used = tui.textWidth(line.text) + tui.textWidth(line.gap()) + tui.textWidth(line.note);
+            // The count shares the last line when it fits there.
+            if (line.note.len == 0 and used + tui.textWidth(actions.separator) + item.len <= room) {
+                line.note = item;
+            } else {
+                out[n] = .{ .note = item };
+                n += 1;
+            }
+            continue;
+        } else {
+            while (true) {
+                const before = it.at;
+                const next = it.next() orelse break;
+                if (actions.look(next) != null) {
+                    it.at = before;
+                    break;
+                }
+                text = detail[start .. @intFromPtr(next.ptr) - @intFromPtr(detail.ptr) + next.len];
+            }
+        }
+        const first = n;
+        var wrapped: [16][]const u8 = undefined;
+        for (wrapped[0..wrapActivityDetail(text, room, 0, wrapped[0 .. out.len - n])]) |line| {
+            out[n] = .{ .text = line };
+            n += 1;
+        }
+        if (n > first and !std.mem.eql(u8, section, label)) out[first].label = label;
+        section = label;
+        if (note.len > 0 and n > first) {
+            if (tui.textWidth(out[n - 1].text) + 2 + tui.textWidth(note) <= room) {
+                out[n - 1].note = note;
+            } else if (n < out.len) {
+                out[n] = .{ .note = note };
+                n += 1;
+            }
+        }
+    }
+    return out[0..n];
+}
+
 /// One activity row that fits in cells however long or hostile the
 /// model's tool name and summary are, with the suffix kept when there's
 /// room for it to mean anything.
@@ -3779,7 +3895,11 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
     var cursor = x + Gutter.step;
     if (cursor >= cols) return;
     const raw = std.mem.trim(u8, entry.name.items, " \t\r\n");
-    const name = if (running and std.mem.eql(u8, raw, "Execute")) "Running" else raw;
+    const whole = std.mem.trim(u8, entry.detail.items, " \t\r\n");
+    // A live row has one line, so it names the first thing looked at and
+    // counts the rest until the settled row lists them.
+    const glance: ?Glance = if (std.mem.eql(u8, raw, "Execute")) Glance.of(whole) else null;
+    const name = if (glance) |g| (if (running) g.first.kind.running() else g.first.kind.label()) else if (running and std.mem.eql(u8, raw, "Execute")) "Running" else raw;
     // The command is the news and the tool name is furniture, so the
     // emphasis follows the detail.
     const name_room = @min(nameRoom(entry, cols), cols - cursor);
@@ -3787,7 +3907,7 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
     cursor += tui.drawPreview(view.sub(cursor, row, name_room, 1), name[0..role_at], dim_style) catch return error.WriteFailed;
     if (role_at < name.len and name_room > role_at)
         cursor += tui.drawPreview(view.sub(cursor, row, name_room - role_at, 1), name[role_at..], roleStyle(std.mem.trim(u8, name[role_at..], "()"))) catch return error.WriteFailed;
-    const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
+    const detail = if (glance) |g| g.first.text else whole;
     if (entry.kind == .agent) {
         const room = (cols - cursor) -| tui.textWidth(suffix);
         cursor += drawModel(view.sub(cursor, row, room, 1), entry) catch return error.WriteFailed;
@@ -3804,13 +3924,20 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
         const room = cols - cursor;
         if (running and entry.step.items.len > 0 and room >= 24) {
             const width = @min(tui.textWidth(detail), room / 2);
-            _ = drawDetail(view.sub(cursor, row, width, 1), entry, detail, detail) catch return error.WriteFailed;
+            _ = drawDetail(view.sub(cursor, row, width, 1), entry, whole, detail) catch return error.WriteFailed;
             _ = view.text(cursor + width, row, " · ", dim_style) catch return error.WriteFailed;
             _ = tui.drawPreview(view.sub(cursor + width + 3, row, room - width - 3, 1), entry.step.items, dim_style) catch return error.WriteFailed;
         } else if (suffix.len > 0 and room > suffix_width + 4) {
-            cursor += drawDetail(view.sub(cursor, row, room - suffix_width, 1), entry, detail, detail) catch return error.WriteFailed;
+            cursor += drawDetail(view.sub(cursor, row, room - suffix_width, 1), entry, whole, detail) catch return error.WriteFailed;
             _ = view.text(cursor, row, suffix, dim_style) catch return error.WriteFailed;
-        } else _ = drawDetail(view.sub(cursor, row, room, 1), entry, detail, detail) catch return error.WriteFailed;
+        } else {
+            cursor += drawDetail(view.sub(cursor, row, room, 1), entry, whole, detail) catch return error.WriteFailed;
+            if (glance) |g| if (g.others > 0) {
+                var buf: [32]u8 = undefined;
+                const count = std.fmt.bufPrint(&buf, " · +{d} more", .{g.others}) catch unreachable;
+                if (cursor + tui.textWidth(count) <= cols) _ = view.text(cursor, row, count, dim_style) catch return error.WriteFailed;
+            };
+        }
     } else if (suffix.len > 0 and cursor < cols) {
         _ = view.text(cursor, row, suffix, dim_style) catch return error.WriteFailed;
     }
@@ -5411,7 +5538,7 @@ test "parsed calls stream as provisional rows, then queue behind running work" {
     try o.updateToolPreview(0, "", "execute", "read src/a.zig");
     try testing.expectEqualStrings("Execute", o.tty.activities.items[0].name.items);
     try expectPlain(liveFrame(&ed), "Preparing tool call");
-    try expectPlain(liveFrame(&ed), "Execute");
+    try expectPlain(liveFrame(&ed), "Read");
     try expectPlain(liveFrame(&ed), "src/a.zig");
     try o.updateToolPreview(1, "", "execute", "git status");
     try o.emit(.{ .tool_start = .{ .id = "", .name = "execute", .arguments = "{}", .display = "read src/a.zig" } });
@@ -5433,6 +5560,41 @@ test "parsed calls stream as provisional rows, then queue behind running work" {
     try o.emit(.{ .text = "Newer prose" });
     try testing.expectEqual(@as(usize, 0), o.tty.active);
     try expectPlain(liveFrame(&ed), "Newer prose");
+}
+
+test "a script that only looks says Read and Search, not Execute" {
+    const testing = std.testing;
+    const detail = "read src/ui/output.zig (5 parts, 702 lines) · read src/tools/tools.zig:335–560 · search \"a · b\" in tests/e2e.py · +9 more · git status · zig build test";
+    var buf: [16]ActionLine = undefined;
+    const wanted = [_]ActionLine{
+        .{ .label = "Read", .text = "src/ui/output.zig", .note = "5 parts, 702 lines" },
+        .{ .text = "src/tools/tools.zig:335–560" },
+        .{ .label = "Search", .text = "\"a · b\" in tests/e2e.py", .note = "+9 more" },
+        .{ .label = "Execute", .text = "git status · zig build test" },
+    };
+    const lines = actionLines(detail, 48, &buf);
+    try testing.expectEqual(wanted.len, lines.len);
+    for (wanted, lines) |want, line| {
+        try testing.expectEqualStrings(want.label, line.label);
+        try testing.expectEqualStrings(want.text, line.text);
+        try testing.expectEqualStrings(want.note, line.note);
+    }
+    // A narrow pane moves the size and the count to lines of their own.
+    try testing.expectEqualStrings("5 parts, 702 lines", actionLines(detail, 27, &buf)[1].note);
+
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var o: Output = .{ .out = &out.writer, .err = &out.writer, .mode = .tty, .allocator = testing.allocator };
+    defer o.deinit();
+    try o.emit(.{ .tool_start = .{ .id = "1", .name = "execute", .arguments = "{}", .display = "read src/a.zig (2 parts, 80 lines) · read b.zig:1–9 · search \"todo\" in tests · +3 more" } });
+    try o.emit(.{ .tool_end = .{ .id = "1", .name = "execute", .ok = true, .output = "noise" } });
+    try o.emit(.{ .tool_start = .{ .id = "2", .name = "execute", .arguments = "{}", .display = "read c.zig · zig build test" } });
+    try o.emit(.{ .tool_end = .{ .id = "2", .name = "execute", .ok = true, .output = "noise" } });
+    var plain_buf: [32768]u8 = undefined;
+    const rendered = plainText(out.written(), &plain_buf);
+    try expectPlain(rendered, "⠋ Read  src/a.zig (2 parts, 80 lines) · +5 more");
+    try expectPlain(rendered, "  ✓ Read     src/a.zig  2 parts, 80 lines\n             b.zig:1–9\n    Search   \"todo\" in tests · +3 more\n");
+    try expectPlain(rendered, "  ✓ Read     c.zig\n    Execute  zig build test\n");
 }
 
 test "silent work names its phase, tasks and current child command" {

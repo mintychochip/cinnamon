@@ -9,6 +9,7 @@
 //! can't drift apart.
 
 const std = @import("std");
+const actions = @import("actions.zig");
 const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
 const Allocator = std.mem.Allocator;
@@ -812,7 +813,8 @@ pub fn summarizeShell(arena: Allocator, text: []const u8) error{OutOfMemory}![]c
 /// plain truncation would be the one thing it dropped.
 const summary_budget = 192;
 
-fn joinSummaryItems(arena: Allocator, items: []const []const u8) error{OutOfMemory}![]const u8 {
+fn joinSummaryItems(arena: Allocator, all: []const []const u8) error{OutOfMemory}![]const u8 {
+    const items = try groupLooks(arena, all);
     var clipped: std.ArrayList([]const u8) = .empty;
     var total: usize = 0;
     for (items) |item| {
@@ -826,34 +828,154 @@ fn joinSummaryItems(arena: Allocator, items: []const []const u8) error{OutOfMemo
         for (clipped.items) |item| try parts.append(arena, try compactClip(arena, item, (summary_budget - 8) / 2));
         return std.mem.join(arena, " · ", parts.items);
     }
-    const last = try compactClip(arena, clipped.items[clipped.items.len - 1], 72);
+    // One more read isn't an ending worth keeping, so the count comes
+    // last when a batch only trails off into looking.
+    const last = clipped.items[clipped.items.len - 1];
+    const ending: []const u8 = if (actions.look(last) == null) try compactClip(arena, last, 72) else "";
+    const kept = @intFromBool(ending.len > 0);
+    const reserve = if (kept == 1) 4 + ending.len else 0;
     var shown: usize = 0;
     var used: usize = 0;
-    while (shown + 1 < clipped.items.len) {
-        const omitted = clipped.items.len - shown - 2;
+    while (shown + kept < clipped.items.len) {
+        const omitted = clipped.items.len - shown - 1 - kept;
         // Leaving nothing out is the un-truncated case above, so stop
         // while the count still has something to count.
         if (omitted == 0) break;
         const marker = try std.fmt.allocPrint(arena, "+{d} more", .{omitted});
         const next = used + (if (shown > 0) @as(usize, 4) else 0) + clipped.items[shown].len;
-        if (shown > 0 and next + 4 + marker.len + 4 + last.len > summary_budget) break;
+        if (shown > 0 and next + 4 + marker.len + reserve > summary_budget) break;
         used = next;
         shown += 1;
     }
     var parts: std.ArrayList([]const u8) = .empty;
     // One enormous opening action gets clipped to the room its ending
     // leaves, rather than pushing that ending off the row.
-    const marker = try std.fmt.allocPrint(arena, "+{d} more", .{clipped.items.len - shown - 1});
-    if (used + 4 + marker.len + 4 + last.len > summary_budget) {
-        const room = summary_budget -| (4 + marker.len + 4 + last.len + 3);
+    const marker = try std.fmt.allocPrint(arena, "+{d} more", .{clipped.items.len - shown - kept});
+    if (used + 4 + marker.len + reserve > summary_budget) {
+        const room = summary_budget -| (4 + marker.len + reserve + 3);
         try parts.append(arena, try compactClip(arena, clipped.items[0], room));
         shown = 1;
     } else {
         try parts.appendSlice(arena, clipped.items[0..shown]);
     }
-    try parts.append(arena, try std.fmt.allocPrint(arena, "+{d} more", .{clipped.items.len - shown - 1}));
-    try parts.append(arena, last);
+    try parts.append(arena, try std.fmt.allocPrint(arena, "+{d} more", .{clipped.items.len - shown - kept}));
+    if (kept == 1) try parts.append(arena, ending);
     return std.mem.join(arena, " · ", parts.items);
+}
+
+/// Every slice read from one file.
+const FileRead = struct {
+    path: []const u8,
+    ranges: std.ArrayList(Range) = .empty,
+    whole: bool = false,
+
+    const Range = struct {
+        from: usize,
+        to: usize,
+        fn before(_: void, a: Range, b: Range) bool {
+            return a.from < b.from;
+        }
+    };
+    const to_end = std.math.maxInt(usize);
+
+    /// Null for a read that names several files or a tail, which keeps
+    /// its own words. So does a clipped path, since two can look alike.
+    fn parse(arena: Allocator, text: []const u8) error{OutOfMemory}!?FileRead {
+        if (std.mem.findAny(u8, text, " \"") != null or std.mem.find(u8, text, "…") != null) return null;
+        var file: FileRead = .{ .path = text, .whole = true };
+        const colon = std.mem.findScalarLast(u8, text, ':') orelse return file;
+        var parts = std.mem.splitScalar(u8, text[colon + 1 ..], ',');
+        while (parts.next()) |part| {
+            const dash = std.mem.find(u8, part, "–");
+            const from = std.fmt.parseInt(usize, part[0 .. dash orelse part.len], 10) catch return .{ .path = text, .whole = true };
+            const last = if (dash) |at| part[at + "–".len ..] else part;
+            const to = if (std.mem.eql(u8, last, "end")) to_end else std.fmt.parseInt(usize, last, 10) catch return .{ .path = text, .whole = true };
+            try file.ranges.append(arena, .{ .from = from, .to = @max(from, to) });
+        }
+        file.path = text[0..colon];
+        file.whole = false;
+        return file;
+    }
+
+    /// One range keeps its line numbers. Several say how many parts and
+    /// lines instead, counting an overlap once.
+    fn show(file: *FileRead, arena: Allocator) error{OutOfMemory}![]const u8 {
+        if (file.whole) return std.fmt.allocPrint(arena, "read {s}", .{file.path});
+        const ranges = file.ranges.items;
+        std.mem.sort(Range, ranges, {}, Range.before);
+        var n: usize = 0;
+        for (ranges) |range| {
+            if (n > 0 and range.from <= ranges[n - 1].to +| 1) {
+                ranges[n - 1].to = @max(ranges[n - 1].to, range.to);
+            } else {
+                ranges[n] = range;
+                n += 1;
+            }
+        }
+        const only = ranges[0];
+        if (n == 1 and only.to == to_end) return std.fmt.allocPrint(arena, "read {s}:{d}–end", .{ file.path, only.from });
+        if (n == 1 and only.from == only.to) return std.fmt.allocPrint(arena, "read {s}:{d}", .{ file.path, only.from });
+        if (n == 1) return std.fmt.allocPrint(arena, "read {s}:{d}–{d}", .{ file.path, only.from, only.to });
+        if (ranges[n - 1].to == to_end) return std.fmt.allocPrint(arena, "read {s} ({d} parts)", .{ file.path, n });
+        var lines: usize = 0;
+        for (ranges[0..n]) |range| lines +|= range.to - range.from +| 1;
+        return std.fmt.allocPrint(arena, "read {s} ({d} parts, {d} lines)", .{ file.path, n, lines });
+    }
+};
+
+/// Reads of one file become one action, and reads, searches and listings
+/// each sit together. Only neighbours that all just look trade places, so
+/// a read after an edit still comes after it.
+fn groupLooks(arena: Allocator, items: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    while (start < items.len) {
+        var end = start;
+        while (end < items.len and actions.look(items[end]) != null) end += 1;
+        if (end == start) {
+            try out.append(arena, items[start]);
+            start += 1;
+            continue;
+        }
+        const Read = union(enum) { file: FileRead, other: []const u8 };
+        var reads: std.ArrayList(Read) = .empty;
+        for (items[start..end]) |item| {
+            const found = actions.look(item).?;
+            if (found.kind != .read) continue;
+            const file = try FileRead.parse(arena, found.text) orelse {
+                try reads.append(arena, .{ .other = item });
+                continue;
+            };
+            for (reads.items) |*entry| switch (entry.*) {
+                .file => |*seen| if (std.mem.eql(u8, seen.path, file.path)) {
+                    seen.whole = seen.whole or file.whole;
+                    try seen.ranges.appendSlice(arena, file.ranges.items);
+                    break;
+                },
+                .other => {},
+            } else try reads.append(arena, .{ .file = file });
+        }
+        for (reads.items) |*entry| try out.append(arena, switch (entry.*) {
+            .file => |*file| try file.show(arena),
+            .other => |item| item,
+        });
+        for ([_]actions.Look.Kind{ .search, .list }) |kind| for (items[start..end]) |item| {
+            if (actions.look(item).?.kind == kind) try out.append(arena, item);
+        };
+        start = end;
+    }
+    return out.items;
+}
+
+/// The lines an `m.read PATH OFFSET LIMIT` asked for, as sed ranges show.
+fn readArgsRange(arena: Allocator, args: []const u8) error{OutOfMemory}![]const u8 {
+    var pos: usize = 0;
+    _ = try readShellToken(arena, args, &pos) orelse return "";
+    const from = std.fmt.parseInt(usize, try readShellToken(arena, args, &pos) orelse return "", 10) catch return "";
+    const first = @max(from, 1);
+    const limit = std.fmt.parseInt(usize, try readShellToken(arena, args, &pos) orelse "", 10) catch
+        return std.fmt.allocPrint(arena, ":{d}–end", .{first});
+    return if (limit == 0) "" else std.fmt.allocPrint(arena, ":{d}–{d}", .{ first, first +| (limit - 1) });
 }
 
 fn collectScriptItems(arena: Allocator, text: []const u8, summary: *ScriptSummary) error{OutOfMemory}!void {
@@ -970,13 +1092,13 @@ fn collectScriptItems(arena: Allocator, text: []const u8, summary: *ScriptSummar
                     handled = true;
                     summary.has_structured = true;
                     const args = std.mem.trimStart(u8, seg[cmd.len..], " \t");
-                    const path = firstInlineArg(if (comptime std.mem.eql(u8, cmd, "m.read"))
-                        if (isCmd(args, "--hash")) args["--hash".len..] else args
-                    else
-                        args);
+                    const reading = comptime std.mem.eql(u8, cmd, "m.read");
+                    const operands = if (reading and isCmd(args, "--hash")) args["--hash".len..] else args;
+                    const path = firstInlineArg(operands);
+                    const range = if (reading) try readArgsRange(arena, operands) else "";
                     const label = cmd[2..];
                     if (path.len > 0) {
-                        try summary.items.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ label, try compactClip(arena, path, 64) }));
+                        try summary.items.append(arena, try std.fmt.allocPrint(arena, "{s} {s}{s}", .{ label, try compactClip(arena, path, 64), range }));
                     } else {
                         try summary.items.append(arena, label);
                     }
@@ -2807,7 +2929,7 @@ test "a decoded call displays its command or query, never raw JSON" {
     const a = t.allocator();
 
     const call = try parse(a, "execute", "{\"script\":\"# inspect\\n\\nls \\\"a b\\\" && grep -rn ctrl src\\nzig build test\",\"timeout\":30,\"mmd\":\"flowchart LR\\n A --> B\"}");
-    try testing.expectEqualStrings("list \"a b\" · search \"ctrl\" in src · zig build test", try call.display(a));
+    try testing.expectEqualStrings("search \"ctrl\" in src · list \"a b\" · zig build test", try call.display(a));
     try testing.expectEqualStrings("flowchart LR\n A --> B", call.diagram());
     const query = try parse(a, "search", "{\"query\":\"edit a file\"}");
     try testing.expectEqualStrings("edit a file", try query.display(a));
@@ -2879,7 +3001,7 @@ test "execute display summarizes parallel, web_search, agent, file ops, and hide
         \\printf 'ok\n'
         \\JOBS
     );
-    try testing.expectEqualStrings("edit f.txt · edit g.txt · read h.txt · printf 'ok\\n'", edits);
+    try testing.expectEqualStrings("edit f.txt · edit g.txt · read h.txt:1–20 · printf 'ok\\n'", edits);
 
     // Parallel agents show task lines.
     const agents = try summarizeScript(a,
@@ -2931,7 +3053,7 @@ test "execute display summarizes parallel, web_search, agent, file ops, and hide
         \\m.read b.txt 1 10
         \\JOBS
     );
-    try testing.expectEqualStrings("edit a.txt · read b.txt", commented_parallel);
+    try testing.expectEqualStrings("edit a.txt · read b.txt:1–10", commented_parallel);
 
     // Trailing comment containing `;` or `<<EOF` doesn't leak fake commands.
     try testing.expectEqualStrings("list files", try summarizeScript(a, "ls # note; echo fake"));
@@ -2947,7 +3069,7 @@ test "ordinary Bash reads as actions, and mutations stay exact" {
     // A person needs the files and the words searched for, not the syntax
     // that fetched them.
     try testing.expectEqualStrings(
-        "read src/tui.zig:2002–2145 · search \"fn write|metrics\" in src/ui/output.zig · read src/ui/output.zig:3900–3960 · search \"composer|double Ctrl\" in README.md",
+        "read src/tui.zig:2002–2145 · read src/ui/output.zig:3900–3960 · search \"fn write|metrics\" in src/ui/output.zig · search \"composer|double Ctrl\" in README.md",
         try summarizeScript(a, "sed -n '2002,2145p' src/tui.zig; echo ===STATS; grep -n \"fn write\\|metrics\" src/ui/output.zig | head -n 60; echo ===; sed -n '3900,3960p' src/ui/output.zig; grep -n -i \"composer\\|double Ctrl\" README.md | head -n 60"),
     );
     try testing.expectEqualStrings(
@@ -2955,7 +3077,7 @@ test "ordinary Bash reads as actions, and mutations stay exact" {
         try summarizeScript(a, "git -C ../quant remote -v; git -C ../quant status --short --branch; git -C ../quant log --oneline -8; echo ===FILES; git -C ../quant ls-files; sed -n '1,240p' ../quant/README.md"),
     );
     try testing.expectEqualStrings(
-        "list src/ui · search \"context\" in src · zig build test",
+        "search \"context\" in src · list src/ui · zig build test",
         try summarizeScript(a, "ls src/ui; grep -rn \"context\" src --include='*.zig' 2>/dev/null | head -n 40; zig build test 2>&1 | tail -n 20"),
     );
 
@@ -2996,6 +3118,30 @@ test "ordinary Bash reads as actions, and mutations stay exact" {
     try testing.expect(capped.len <= 192);
     try testing.expect(std.mem.find(u8, capped, " more · zig build test") != null);
     try testing.expect(std.mem.findScalar(u8, capped, '\n') == null);
+}
+
+test "reads of one file become one action" {
+    var t: TestArena = .init();
+    defer t.arena.deinit();
+    const a = t.allocator();
+    try testing.expectEqualStrings(
+        "read src/a.zig (3 parts, 161 lines) · read b.zig:5–9 · search \"todo\" in tests",
+        try summarizeScript(a, "sed -n '1,40p' src/a.zig; grep -rn todo tests; sed -n '100,200p' src/a.zig; sed -n '5,9p' b.zig; m.read src/a.zig 301 20"),
+    );
+    // Overlapping and touching slices are one part, so it keeps its range.
+    try testing.expectEqualStrings("read a.zig:1–60", try summarizeScript(a, "sed -n '21,60p' a.zig; sed -n '1,20p' a.zig; sed -n '10,30p' a.zig"));
+    try testing.expectEqualStrings("read a.zig", try summarizeScript(a, "sed -n '1,20p' a.zig; cat a.zig"));
+    try testing.expectEqualStrings("read a.zig (2 parts)", try summarizeScript(a, "sed -n '1,20p' a.zig; sed -n '90,$p' a.zig"));
+    // A read that follows an edit is a check on it, so it stays there.
+    try testing.expectEqualStrings("read a.zig:1–5 · edit a.zig · read a.zig:1–5", try summarizeScript(a, "m.read a.zig 1 5\nm.edit a.zig x y\nm.read a.zig 1 5"));
+    // A batch that only looks ends on its count.
+    var batch: std.ArrayList(u8) = .empty;
+    for (0..12) |i| try batch.print(a, "sed -n '1,40p' src/module{d}.zig; ", .{i});
+    const capped = try summarizeScript(a, batch.items);
+    try testing.expect(capped.len <= 192 and std.mem.endsWith(u8, capped, " more"));
+    // What might do more than look isn't one.
+    for ([_][]const u8{ "find . -name x -delete", "read a.txt → b.txt", "read a.sh | bash", "find files in src, then rm", "read -r line" }) |item|
+        try testing.expect(actions.look(item) == null);
 }
 
 test "m.todo validates items, indexes, done, and suppresses subagents" {
