@@ -12,6 +12,7 @@ plan_done: ?bool = null,
 goal_checks: ?*@import("goal_checks.zig") = null,
 evaluation: ?*@import("completion.zig") = null,
 unchecked: ?*@import("unchecked.zig") = null,
+stakes: ?*@import("stakes.zig") = null,
 
 pub fn edited(e: *Evidence, raw: Str) void {
     if (raw.len == 0) return;
@@ -28,6 +29,7 @@ pub fn edited(e: *Evidence, raw: Str) void {
 }
 
 pub fn observe(e: *Evidence, line: Str) void {
+    if (e.stakes) |stakes| stakes.observe(e.arena, line, e.depth);
     if (std.mem.startsWith(u8, line, "merged\t")) return e.edited(line[7..]);
     if (Change.Report.parse(line)) |c| {
         if (c.kind == .read or c.depth != e.depth) return;

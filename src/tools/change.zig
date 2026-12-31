@@ -20,6 +20,22 @@ pub const Change = struct {
     end: usize = 0,
     old: []const u8 = "",
     new: []const u8 = "",
+    /// Whether `old` is all there was. The terminal never shows what a
+    /// write replaced, but core/stakes.zig counts it.
+    before: enum { known, missing, unknown } = .known,
+
+    /// What a write is about to replace. A file that's long, or isn't
+    /// a plain one, stays unknown rather than holding the write up.
+    pub fn recall(c: *Change, arena: Allocator, io: std.Io) void {
+        c.before = .unknown;
+        const stat = std.Io.Dir.cwd().statFile(io, c.path, .{}) catch |err| {
+            if (err == error.FileNotFound) c.before = .missing;
+            return;
+        };
+        if (stat.kind != .file) return;
+        c.old = std.Io.Dir.cwd().readFileAlloc(io, c.path, arena, .limited(1024 * 1024)) catch return;
+        c.before = .known;
+    }
 };
 
 /// Under PIPE_BUF, so parallel reports stay whole, and under the longest
@@ -59,7 +75,7 @@ fn split(arena: Allocator, text: []const u8) ![]const []const u8 {
 
 /// Tabs separate fields, so content trades them for spaces. `max` bounds
 /// the bytes that come out, before the ellipsis.
-fn appendField(out: *std.ArrayList(u8), arena: Allocator, text: []const u8, max: usize) !void {
+pub fn appendField(out: *std.ArrayList(u8), arena: Allocator, text: []const u8, max: usize) !void {
     var end: usize = 0;
     var size: usize = 0;
     while (end < text.len) : (end += 1) {
@@ -144,10 +160,15 @@ pub fn hunk(arena: Allocator, path: []const u8, line: usize, old: []const []cons
 pub fn send(arena: Allocator, env: *const std.process.Environ.Map, change: Change) void {
     const depth = std.fmt.parseInt(u8, env.get("CINNAMON_AGENT_DEPTH") orelse "0", 10) catch 0;
     if (depth > 0 and change.kind == .read) return;
+    sendLine(arena, encode(arena, change, depth) catch return);
+    if (change.kind != .read) sendLine(arena, @import("../core/stakes.zig").report(arena, change, depth) catch return);
+}
+
+/// One report on the script's progress pipe, or nothing if it isn't there.
+pub fn sendLine(arena: Allocator, report: []const u8) void {
     // The script may have pointed fd 3 at a file of its own.
     const get_pipe_size = 1032;
     if (posix.errno(linux.fcntl(3, get_pipe_size, 0)) != .SUCCESS) return;
-    const report = encode(arena, change, depth) catch return;
     const line = std.mem.concat(arena, u8, &.{ report, "\n" }) catch return;
     // Room for PIPE_BUF bytes means this write can't block the script.
     var fds = [_]posix.pollfd{.{ .fd = 3, .events = posix.POLL.OUT, .revents = 0 }};

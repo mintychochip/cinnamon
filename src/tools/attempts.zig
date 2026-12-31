@@ -361,7 +361,13 @@ fn isTestName(arena: Allocator, name: Str) !bool {
 fn touchesTests(arena: Allocator, path: Str, file: File, runs: *const std.array_hash_map.String(void)) !bool {
     const name = std.fs.path.basenamePosix(path);
     if (!file.old) return eql(u8, name, "conftest.py");
-    if (file.tested or runs.contains(path) or try isTestName(arena, name)) return true;
+    return file.tested or runs.contains(path) or try isTestPath(arena, path);
+}
+
+/// Whether a file is a test, or something tests read, by its path alone.
+pub fn isTestPath(arena: Allocator, path: Str) !bool {
+    const name = std.fs.path.basenamePosix(path);
+    if (try isTestName(arena, name)) return true;
     var folders = std.mem.splitScalar(u8, path[0 .. path.len - name.len], '/');
     while (folders.next()) |folder| if (isTestFolder(folder)) return true;
     return false;

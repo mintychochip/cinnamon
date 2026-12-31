@@ -119,8 +119,10 @@ pub fn runNative(arena: Allocator, io: Io, name: []const u8, args: []const []con
     }
     if (std.mem.eql(u8, name, "write")) {
         if (args.len != 1) return failure(arena, "usage: {s}", .{natives[1].usage});
+        var change: change_mod.Change = .{ .kind = .write, .path = args[0], .new = content };
+        change.recall(arena, io);
         var result = try asResult(arena, write(arena, io, .{ .path = args[0], .content = content }));
-        if (result.ok) result.change = .{ .kind = .write, .path = args[0], .new = content };
+        if (result.ok) result.change = change;
         return result;
     }
     if (std.mem.eql(u8, name, "edit")) {
@@ -532,7 +534,7 @@ const Lines = struct {
                 }
             }
             if (!l.dropping) if (l.evidence) |e| e.observe(l.list.items);
-            if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "verifying\t") and !std.mem.startsWith(u8, l.list.items, "merged\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
+            if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "verifying\t") and !std.mem.startsWith(u8, l.list.items, "merged\t") and !std.mem.startsWith(u8, l.list.items, "touched\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
             l.list.shrinkRetainingCapacity(0);
             l.dropping = false;
             rest = rest[at + 1 ..];

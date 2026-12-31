@@ -38,7 +38,7 @@ const body_keep_bytes = 64 * 1024;
 
 const preamble =
     \\You are cinnamon, a coding agent working in the user's terminal.
-    \\Look at the relevant code before changing it. Prefer m.edit over m.write for existing files. Check your work when a quick check exists.
+    \\Look at the relevant code before changing it. Prefer m.edit over m.write for existing files. Check your work when a quick check exists. For a bug fix, reproduce it with a failing test first when practical, then fix it and run that same test.
 ;
 const tail = "\nBe concise. Say what you did and anything that failed.";
 const system_prompt = preamble ++ script.prompt ++ tail;
@@ -157,6 +157,8 @@ pub const Agent = struct {
     planning: plan_mod.Session = .{},
     /// Code this turn changed that no check has passed on since.
     unchecked: @import("../core/unchecked.zig") = .{},
+    /// Whether this turn's edits changed a test or deserve a review.
+    stakes: @import("../core/stakes.zig") = .{},
     /// Where other agents' messages arrive; null when it couldn't be opened.
     inbox: ?*const Inbox = null,
     /// Turns in a row that a message started rather than the user.
@@ -681,6 +683,7 @@ pub const Agent = struct {
         defer if (previous) |text| a.gpa.free(text);
         a.planning.beginTurn();
         a.unchecked = .{};
+        a.stakes = .{};
         const before_prompt = a.body.writer.end;
         // A planning suggestion judged here, from the prompt alone, so it
         // costs no request. Only the agent with the user gets one: a
@@ -814,7 +817,9 @@ pub const Agent = struct {
             var checklist_closed = false;
             if (reply.calls.items.len > 0) if (a.before_tools) |hook| hook.run(hook.ctx);
             for (reply.calls.items) |*c| {
-                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth, .evaluation = a.verification, .unchecked = &a.unchecked };
+                // Each time, since compaction can reload the project.
+                a.stakes.cwd = if (a.project) |p| p.cwd else "";
+                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth, .evaluation = a.verification, .unchecked = &a.unchecked, .stakes = &a.stakes };
                 if (a.current_goal) |g| {
                     if (g.state == .active and g.kind == .goal) {
                         if (g.checks) |*checks| evidence.goal_checks = checks else evidence.evaluation = &g.evaluation;
@@ -835,6 +840,7 @@ pub const Agent = struct {
                     // than a description of work already underway. A
                     // sound one reaches the user and the task list first;
                     // a thin one runs nothing that followed it.
+                    if (call.scriptText()) |text| a.stakes.launching(text);
                     if (call.scriptText()) |text| switch (plan_mod.leading(text)) {
                         .none => {},
                         .invalid => |why| {
@@ -903,6 +909,12 @@ pub const Agent = struct {
                 // active goal or a check-only turn has its own gate.
                 const gated = a.verification != null or (if (a.current_goal) |g| g.state == .active and g.kind == .goal else false);
                 if (last.ok and !gated) if (try a.unchecked.note(arena)) |nudge| {
+                    last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
+                };
+                if (last.ok) if (try a.stakes.note(arena, .{
+                    .review = !gated and a.depth == 0 and !a.unchecked.dirty,
+                    .role = std.mem.find(u8, a.roles, "\n  review — ") != null,
+                })) |nudge| {
                     last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
                 };
                 if (try a.out.todoNudge(arena)) |nudge|

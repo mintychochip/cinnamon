@@ -610,6 +610,18 @@ carries one note saying so. Checking in the same script avoids the note. A
 failed or trivial check, or one an edit overlapped, does not count. Files such
 as Markdown and images are skipped, and an active `/goal` keeps its own gate.
 The note rides on a result the model reads anyway, and never blocks an answer.
+
+Two more notes work the same way, each at most once a turn and never both on
+one result. When a turn changes or removes lines in an existing test file and
+also changes other code, the agent is asked to confirm that the request calls
+for the test change, and to mention it. New test files and added tests don't
+count. When a check has passed on an edit of about 150 or more code lines, or
+on one whose path names a sensitive area such as auth, payments or migrations,
+the agent is told that `m.agent --role review` is an option. cinnamon never
+starts that review itself, and says nothing if one already ran, in a subagent,
+or during a `/goal`. Merged layers don't report line counts, so there only the
+path can prompt a review.
+
 These are best-effort shell reports, not an audit log: arbitrary shell writes
 are not tracked, child paths can be isolated, and a completed checklist does
 not certify that every requirement was met. Closing a checklist in the same

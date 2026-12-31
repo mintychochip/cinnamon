@@ -17,7 +17,7 @@ running: [8]Running = undefined,
 count: usize = 0,
 
 /// Prose, pictures and scratch files have no check worth asking for.
-fn matters(path: Str) bool {
+pub fn matters(path: Str) bool {
     if (std.mem.startsWith(u8, path, "/tmp/")) return false;
     const ext = std.fs.path.extension(path);
     for ([_]Str{ ".md", ".markdown", ".txt", ".rst", ".adoc", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".log" }) |skip|
