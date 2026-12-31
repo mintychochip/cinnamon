@@ -21,7 +21,7 @@ pub const Change = struct {
     old: []const u8 = "",
     new: []const u8 = "",
     /// Whether `old` is all there was. The terminal never shows what a
-    /// write replaced, but core/stakes.zig counts it.
+    /// write replaced, but core/stakes.zig and core/similar.zig use it.
     before: enum { known, missing, unknown } = .known,
 
     /// What a write is about to replace. A file that's long, or isn't
@@ -161,7 +161,13 @@ pub fn send(arena: Allocator, env: *const std.process.Environ.Map, change: Chang
     const depth = std.fmt.parseInt(u8, env.get("CINNAMON_AGENT_DEPTH") orelse "0", 10) catch 0;
     if (depth > 0 and change.kind == .read) return;
     sendLine(arena, encode(arena, change, depth) catch return);
-    if (change.kind != .read) sendLine(arena, @import("../core/stakes.zig").report(arena, change, depth) catch return);
+    if (change.kind == .read) return;
+    sendLine(arena, @import("../core/stakes.zig").report(arena, change, depth) catch return);
+    // Without the old text, everything in the file would pass for new.
+    if (change.before == .unknown) return;
+    const added = @import("../core/similar.zig").report(arena, change.path, change.old, change.new, depth, linux.getpid()) catch return;
+    var lines = std.mem.tokenizeScalar(u8, added, '\n');
+    while (lines.next()) |line| sendLine(arena, line);
 }
 
 /// One report on the script's progress pipe, or nothing if it isn't there.

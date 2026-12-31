@@ -1056,6 +1056,7 @@ test {
     _ = @import("provider/sse.zig");
     _ = @import("tools/tools.zig");
     _ = @import("tools/change.zig");
+    _ = @import("core/similar.zig");
     _ = @import("tools/term.zig");
     _ = @import("tools/job.zig");
     _ = sandbox;

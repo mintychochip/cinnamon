@@ -162,6 +162,8 @@ pub const Agent = struct {
     unchecked: @import("../core/unchecked.zig") = .{},
     /// Whether this turn's edits changed a test or deserve a review.
     stakes: @import("../core/stakes.zig") = .{},
+    /// Functions this turn added that the project may already have.
+    similar: @import("../core/similar.zig") = .{},
     /// Where other agents' messages arrive; null when it couldn't be opened.
     inbox: ?*const Inbox = null,
     /// Turns in a row that a message started rather than the user.
@@ -721,6 +723,7 @@ pub const Agent = struct {
         a.planning.beginTurn();
         a.unchecked = .{};
         a.stakes = .{};
+        a.similar.beginTurn();
         // Once a user turn, before its first request. A subagent shares
         // the output and mustn't clear the main turn's evidence.
         if (a.depth == 0) a.out.beginThinking();
@@ -860,7 +863,7 @@ pub const Agent = struct {
                 var list_was_done = a.out.todoDone();
                 // Each time, since compaction can reload the project.
                 a.stakes.cwd = if (a.project) |p| p.cwd else "";
-                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth, .evaluation = a.verification, .unchecked = &a.unchecked, .stakes = &a.stakes };
+                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth, .evaluation = a.verification, .unchecked = &a.unchecked, .stakes = &a.stakes, .similar = &a.similar };
                 if (a.current_goal) |g| {
                     if (g.state == .active and g.kind == .goal) {
                         if (g.checks) |*checks| evidence.goal_checks = checks else evidence.evaluation = &g.evaluation;
@@ -959,6 +962,9 @@ pub const Agent = struct {
                     .review = !gated and a.depth == 0 and !a.unchecked.dirty,
                     .role = std.mem.find(u8, a.roles, "\n  review — ") != null,
                 })) |nudge| {
+                    last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
+                };
+                if (last.ok) if (a.similar.note(arena, a.io)) |nudge| {
                     last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
                 };
                 if (try a.out.todoNudge(arena)) |nudge|

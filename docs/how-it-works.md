@@ -655,6 +655,17 @@ starts that review itself, and says nothing if one already ran, in a subagent,
 or during a `/goal`. Merged layers don't report line counts, so there only the
 path can prompt a review.
 
+When `m.write` or `m.edit` adds a named function in Zig, Python, TypeScript,
+JavaScript, Go or Rust, cinnamon looks for one elsewhere in the project that
+likely does the same job. A match adds one line to that result with its place,
+callers and test. It compares names, the calls and constants in both bodies,
+and the shape of the code, so a match is a hint rather than proof, and most
+rewritten duplicates are missed. Methods, tests, samples, vendored, generated,
+hidden and Git-ignored files stay out, as do exact copies under the same name,
+which are usually moves. There are at most two such notes a turn. The search
+runs nothing from the project, and gives up without a word at its time limit
+(120 ms), 4,000 files or 24 MiB.
+
 These are best-effort shell reports, not an audit log: arbitrary shell writes
 are not tracked, child paths can be isolated, and a completed checklist does
 not certify that every requirement was met. Closing a checklist in the same

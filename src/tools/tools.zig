@@ -534,7 +534,7 @@ const Lines = struct {
                 }
             }
             if (!l.dropping) if (l.evidence) |e| e.observe(l.list.items);
-            if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "verifying\t") and !std.mem.startsWith(u8, l.list.items, "merged\t") and !std.mem.startsWith(u8, l.list.items, "touched\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
+            if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "verifying\t") and !std.mem.startsWith(u8, l.list.items, "merged\t") and !std.mem.startsWith(u8, l.list.items, "touched\t") and !std.mem.startsWith(u8, l.list.items, "defined\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
             l.list.shrinkRetainingCapacity(0);
             l.dropping = false;
             rest = rest[at + 1 ..];
