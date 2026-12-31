@@ -119,3 +119,7 @@ workflow by hand builds and packs without publishing.
 
 `zig build docs` builds the docs as a website in `zig-out/docs`; new pages and
 sections also need a line in `NAV` in `docs/build.py`.
+
+## License
+
+[MIT](LICENSE)

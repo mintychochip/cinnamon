@@ -44,7 +44,7 @@ jobs:
       # An explicit target keeps the runner's CPU features out of the binary.
       - run: zig build --release=small -Dtarget=${{ matrix.target }}
       - run: zig-out/bin/cmn --version
-      - run: tar -czf cinnamon-${{ matrix.platform }}.tar.gz -C zig-out/bin cinnamon cmn
+      - run: tar -czf cinnamon-${{ matrix.platform }}.tar.gz -C zig-out/bin cinnamon cmn -C "$PWD" LICENSE
       - uses: actions/upload-artifact@v4
         with:
           name: cinnamon-${{ matrix.platform }}

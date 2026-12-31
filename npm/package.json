@@ -8,7 +8,7 @@
     "url": "git+https://github.com/mintychochip/cinnamon.git"
   },
   "bugs": "https://github.com/mintychochip/cinnamon/issues",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "keywords": ["cli", "coding-agent", "ai", "terminal"],
   "bin": {
     "cmn": "cmn.sh",
