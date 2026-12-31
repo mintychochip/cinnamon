@@ -106,6 +106,8 @@ pub fn badge(cell: []const u8) ?Badge {
         .{ "✗", "✗", red },
         .{ "✘", "✗", red },
         .{ "⚠", "!", yellow },
+        .{ "◐", "◐", yellow },
+        .{ "🟡", "◐", yellow },
     }) |mark| if (std.mem.startsWith(u8, cell, mark[0])) {
         var rest = cell[mark[0].len..];
         if (std.mem.startsWith(u8, rest, "\u{fe0f}")) rest = rest[3..];
@@ -346,6 +348,10 @@ test "cells read as badges and numbers" {
     const t = std.testing;
     try t.expectEqualStrings("✓", badge("✅").?.text);
     try t.expectEqualStrings(" slow", badge("⚠️ slow").?.rest);
+    const half = badge("◐ source only").?;
+    try t.expectEqualStrings("◐", half.text);
+    try t.expectEqualStrings(" source only", half.rest);
+    try t.expect(half.style.fg == .yellow);
     try t.expect(badge("Partial") != null and badge("n/a") != null);
     try t.expect(badge("plain") == null and badge("") == null);
     for ([_][]const u8{ "12", "-3.5%", "**1,200 ms**", "$4.20", "2x", "~10k" }) |s| try t.expect(isNumber(s));

@@ -1414,7 +1414,15 @@ pub const Output = struct {
     fn markdownOf(o: *Output) *tui.Markdown {
         if (o.tty.markdown == null) o.tty.markdown = tui.Markdown.init(o.allocator);
         o.tty.markdown.?.pictures = o.pictures;
+        o.tty.markdown.?.notes = o.tableNotes(false);
         return &o.tty.markdown.?;
+    }
+
+    /// Notes fold only where a click can open them.
+    fn tableNotes(o: *const Output, open: bool) tui.markdown.Notes {
+        const ed = o.composer orelse return .in_place;
+        if (!ed.term.options.mouse) return .in_place;
+        return if (open) .open else .folded;
     }
 
     // Outside Markdown and OSC 8 targets, never in the journal.
@@ -1866,7 +1874,6 @@ pub const Output = struct {
             if (entries[i].item == .block) {
                 const row = if (p.above) |above| if (above > below and above <= below + rows) rows - (above - below) else null else null;
                 if (try o.linkHit(&entries[i], cols, rows, below, row, p)) on_link = true;
-                continue;
             }
             const Control = struct { state: *Fold, header: usize, row: usize };
             const control: Control = switch (entries[i].item) {
@@ -1877,6 +1884,10 @@ pub const Output = struct {
                 .plan_row => |*r| blk: {
                     if (r.detail.len == 0) continue;
                     break :blk .{ .state = &r.fold, .header = r.top, .row = r.top };
+                },
+                .block => |*b| blk: {
+                    if (b.block.notes == null) continue;
+                    break :blk .{ .state = &b.fold, .header = rows - 1, .row = rows - 1 };
                 },
                 else => continue,
             };
@@ -1958,6 +1969,8 @@ pub const Output = struct {
         const state, const first = switch (entries[at].item) {
             .change => |*c| .{ &c.fold, c.top + 1 + change.Report.parse(c.text).?.gap() },
             .plan_row => |*r| .{ &r.fold, r.top },
+            // Columns change width with their notes, so all of it redraws.
+            .block => |*b| .{ &b.fold, b.top },
             else => unreachable,
         };
         var up = try o.rowsOf(cols, &entries[at]) - first;
@@ -2895,6 +2908,7 @@ pub const Output = struct {
             switch (entry.item) {
                 .change => |*c| c.fold.hover = false,
                 .plan_row => |*r| r.fold.hover = false,
+                .block => |*b| b.fold.hover = false,
                 else => {},
             }
         }
@@ -3019,6 +3033,8 @@ pub const Output = struct {
                 } else if (block.bar_chart != null) {
                     block = (md.barBlock(width, b.source) catch return error.WriteFailed) orelse return error.WriteFailed;
                 } else if (block.table != null) {
+                    md.notes = o.tableNotes(b.fold.open);
+                    md.note_hover = b.fold.hover;
                     block = (md.tableBlock(width, b.source, block.x, block.bars) catch return error.WriteFailed) orelse return error.WriteFailed;
                 } else if (!block.rule) {
                     block.x = @min(block.x, width - 1);
@@ -3092,7 +3108,7 @@ const Journal = struct {
         prompt: []const u8,
         spans: struct { spans: []const tui.Span, wrap: tui.Wrap },
         /// `source` matters only to a drawn image, chart or table.
-        block: struct { block: tui.markdown.Block, source: []const u8, top: usize, gutter: bool },
+        block: struct { block: tui.markdown.Block, source: []const u8, top: usize, gutter: bool, fold: Fold = .{} },
         activity: struct { entry: Activity, ok: bool, suffix: []const u8, top: usize },
         change: Change,
         failure: struct { depth: u8, text: []const u8 },
@@ -5220,6 +5236,53 @@ test "a streamed table stays live, commits once and redraws narrower" {
     try testing.expectEqual(@as(usize, 3), o.canvasOf().rows);
     try o.drawItem(24, item);
     try testing.expectEqual(@as(usize, 5), o.canvasOf().rows);
+}
+
+test "comparison notes unfold by click, redraw what follows and stay open on resize" {
+    const testing = std.testing;
+    var out_buf: [32768]u8 = undefined;
+    var plain_buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out, &fds);
+    defer freeComposer(&ed, fds);
+    ed.term.options.mouse = true;
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = testing.allocator, .composer = &ed };
+    defer o.deinit();
+    const screen: tui.Size = .{ .cols = 60, .rows = 24 };
+    o.tty.screen = screen;
+    const source = "| Field | A | B |\n|---|---|---|\n| Portable | ✓ | ◐ source only |\n";
+    var md = tui.Markdown.init(testing.allocator);
+    defer md.deinit();
+    md.notes = .folded;
+    const block = (try md.tableBlock(50, source, 0, .{ null, null })).?;
+    try o.record(.{ .block = .{ .block = block, .source = source, .top = 0, .gutter = false } });
+    try o.planRow(.{ .text = "After it" });
+
+    // Header, rule, one row and the control, then the row below.
+    const folded = try o.composePage(screen);
+    try testing.expectEqual(@as(usize, 5), folded.rows);
+    try expectPlain(plainText(folded.bytes, &plain_buf), "▸ 1 note");
+    try testing.expect(std.mem.find(u8, folded.bytes, "source only") == null);
+
+    try o.pointer(screen, .{ .above = 2, .visible = 20 });
+    try expectPlain(plainText(try o.itemBytes(60, o.tty.journal.entries.items[0].item), &plain_buf), "click to show");
+    out.end = 0;
+    try o.pointer(screen, .{ .above = 2, .visible = 20, .click = true });
+    const painted = plainText(out.buffered(), &plain_buf);
+    try expectPlain(painted, "◐ source only");
+    try expectPlain(painted, "After it");
+    const resized = try o.composePage(.{ .cols = 40, .rows = 24 });
+    try expectPlain(plainText(resized.bytes, &plain_buf), "▾ 1 note");
+    try expectPlain(plainText(resized.bytes, &plain_buf), "◐ source only");
+
+    try o.pointer(.{ .cols = 40, .rows = 24 }, .{ .above = 2, .visible = 20, .click = true });
+    const again = try o.composePage(screen);
+    try testing.expect(std.mem.find(u8, again.bytes, "source only") == null);
+
+    // Without the mouse nothing could open them, so they stay in place.
+    ed.term.options.mouse = false;
+    try testing.expectEqual(tui.markdown.Notes.in_place, o.tableNotes(false));
 }
 
 test "an execute Mermaid detail commits above its tool row" {

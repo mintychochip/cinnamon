@@ -447,6 +447,26 @@ terminals drop the notes, then the changes. A chart that still
 doesn't fit, or doesn't parse, stays as source. Headless output keeps the
 source too.
 
+## Comparison tables
+
+A Markdown table with a field column and two or more columns of marks draws as
+a comparison. The model is told to use one when it compares options:
+
+```md
+| Field | A | B |
+|---|---|---|
+| Works today | ✓ | ✗ needs work |
+| Readable elsewhere | ✓ | ◐ source only |
+```
+
+`✓` is green, `◐` yellow for partial and `✗` red, centred unless the table sets
+an alignment. Notes after the marks fold into a `▸ 2 notes` row under the
+table. Click it to show them in their cells, and again to hide them. With
+`CINNAMON_MOUSE=0` the notes always show. Tables with a single status column,
+or with other values among the marks, keep their text in view. As with write
+cards, a table that has moved into the terminal's own scrollback can't be
+opened there. Headless output keeps the Markdown.
+
 ## Keys and passwords in the composer
 
 Paste an API key into the composer and it shows as a lock with the kind of key,

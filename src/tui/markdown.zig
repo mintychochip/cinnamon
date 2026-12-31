@@ -28,6 +28,12 @@ pub const Markdown = struct {
     /// A table still taking rows, held in `source` until a line ends it.
     held: ?Held = null,
     grid: table.Grid = .{},
+    /// How a comparison table shows the notes after its marks. Only a caller
+    /// that can open them again should fold them.
+    notes: Notes = .in_place,
+    note_hover: bool = false,
+    /// Notes in the grid's comparison columns.
+    note_count: usize = 0,
     /// Cell text with its escaped pipes undone, which the grid's spans borrow.
     cell_text: std.ArrayList(u8) = .empty,
     /// Whether `<br>` breaks the line, as it does in a table cell.
@@ -241,6 +247,10 @@ pub const Markdown = struct {
         if (try o.fillGrid(source)) if (o.grid.layout(o.spans.items, cols - block.x)) |rows| {
             block.rows = rows;
             block.table = &o.grid;
+            if (o.notes != .in_place and o.note_count > 0) {
+                block.rows += 1;
+                block.notes = .{ .count = o.note_count, .open = o.notes == .open, .hover = o.note_hover };
+            }
             return block;
         };
         o.spans.clearRetainingCapacity();
@@ -271,32 +281,53 @@ pub const Markdown = struct {
         defer o.breaks = false;
         o.grid.reset(count);
         var numeric: [table.max_columns]?bool = @splat(null);
-        try o.addRow(header, true);
+        var marked: [table.max_columns]?bool = @splat(null);
+        var noted: [table.max_columns]usize = @splat(0);
+        const body = lines;
         while (lines.next()) |line| {
-            try o.addRow(line, false);
             cells = .init(line, count);
-            for (numeric[0..count]) |*all| {
+            for (numeric[0..count], marked[0..count], noted[0..count]) |*number, *mark, *notes| {
                 const cell = cells.next() orelse break;
-                if (!table.isBlank(cell)) all.* = (all.* orelse true) and table.isNumber(cell);
+                if (table.isBlank(cell)) continue;
+                number.* = (number.* orelse true) and table.isNumber(cell);
+                const badge = table.badge(cell);
+                mark.* = (mark.* orelse true) and badge != null;
+                if (badge) |b| notes.* += @intFromBool(std.mem.trim(u8, b.rest, " \t").len > 0);
             }
         }
+        // Two columns of marks beside the field make a comparison. A lone
+        // status column keeps its notes, which are often the whole point.
+        marked[0] = null;
+        var compared: usize = 0;
+        for (marked[0..count]) |mark| compared += @intFromBool(mark orelse false);
+        o.note_count = 0;
+        if (compared >= 2) for (marked[0..count], noted[0..count]) |mark, notes| {
+            if (mark orelse false) o.note_count += notes;
+        };
+        const folded = o.notes == .folded and o.note_count > 0;
+
+        try o.addRow(header, true, null);
+        lines = body;
+        while (lines.next()) |line| try o.addRow(line, false, if (folded) &marked else null);
         cells = .init(separator, count);
-        for (o.grid.columns[0..count], numeric[0..count]) |*column, all| {
+        for (o.grid.columns[0..count], numeric[0..count], marked[0..count]) |*column, number, mark| {
             const asked = table.alignmentOf(cells.next() orelse "");
-            column.alignment = asked orelse if (all orelse false) .end else .start;
+            column.alignment = asked orelse if (number orelse false) .end else if (mark orelse false) .center else .start;
         }
         return true;
     }
 
-    fn addRow(o: *Markdown, line: []const u8, header: bool) !void {
+    /// Columns set in `folded` show their marks without the notes.
+    fn addRow(o: *Markdown, line: []const u8, header: bool, folded: ?*const [table.max_columns]?bool) !void {
         var cells = table.Cells.init(line, o.grid.count);
-        for (0..o.grid.count) |_| {
+        for (0..o.grid.count) |c_index| {
             const start = o.spans.items.len;
             var cell = cells.next() orelse "";
             var style: InlineStyle = .{ .style = .{ .bold = header } };
             if (!header) if (table.badge(cell)) |badge| {
                 try o.addSpan(badge.text, badge.style);
-                cell = badge.rest;
+                const hide = if (folded) |columns| columns[c_index] orelse false else false;
+                cell = if (hide) "" else badge.rest;
                 style = .{};
             };
             // `\|` is the table's own escape, undone before inline parsing
@@ -866,6 +897,24 @@ pub const Markdown = struct {
 };
 
 const Bar = struct { x: usize, style: canvas.Style };
+pub const Notes = enum { in_place, folded, open };
+/// The row under a comparison table that opens and folds its notes.
+const NoteRow = struct {
+    count: usize,
+    open: bool,
+    hover: bool,
+
+    fn draw(n: NoteRow, view: canvas.View) !void {
+        var buf: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{s} {d} note{s}{s}", .{
+            if (n.open) "▾" else "▸",
+            n.count,
+            if (n.count == 1) "" else "s",
+            if (!n.hover) "" else if (n.open) " · click to hide" else " · click to show",
+        }) catch unreachable;
+        _ = try view.text(0, 0, text, if (n.hover) .{ .fg = .cyan, .underline = true } else dim_style);
+    }
+};
 /// Where a table being collected will sit, and what its rows look like.
 const Held = struct {
     x: usize,
@@ -930,6 +979,8 @@ pub const Block = struct {
     chart: ?*const mermaid.Chart = null,
     bar_chart: ?*const plot.BarChart = null,
     table: ?*const table.Grid = null,
+    /// Set when a table's notes fold; its last row is the control.
+    notes: ?NoteRow = null,
 
     pub fn draw(b: Block, view: canvas.View) !void {
         if (view.cols == 0 or view.rows == 0) return;
@@ -947,7 +998,9 @@ pub const Block = struct {
             for (0..rows) |r| _ = try view.text(@min(bar.x, view.cols - 1), r, "│", bar.style);
         };
         if (b.table) |grid| {
-            try grid.draw(view.sub(b.x, 0, view.cols, rows));
+            const control: usize = @intFromBool(b.notes != null);
+            try grid.draw(view.sub(b.x, 0, view.cols, @min(rows, b.rows - control)));
+            if (b.notes) |notes| if (rows == b.rows) try notes.draw(view.sub(b.x, rows - 1, view.cols, 1));
         } else if (b.rule) {
             for (@min(b.x, view.cols)..view.cols) |x| _ = try view.text(x, 0, "─", dim_style);
         } else {
@@ -1511,6 +1564,46 @@ test "tables line up, with status marks one cell wide" {
         \\y
         \\after
     );
+}
+
+const comparison =
+    \\| Field | A | B |
+    \\|---|---|---|
+    \\| Works today | ✓ | ✗ needs work |
+    \\| Portable | ✓ | ◐ source only |
+;
+
+test "comparison tables centre their marks and fold the notes" {
+    const t = std.testing;
+    try expectMarkdown(60, comparison,
+        \\Field        A        B
+        \\━━━━━━━━━━━  ━  ━━━━━━━━━━━━━
+        \\Works today  ✓  ✗ needs work
+        \\Portable     ✓  ◐ source only
+    );
+    var md = Markdown.init(t.allocator);
+    defer md.deinit();
+    var surface = canvas.Canvas.init(t.allocator);
+    defer surface.deinit();
+    for ([_]Notes{ .folded, .open }) |notes| for ([_]usize{ 60, 18 }) |cols| {
+        md.notes = notes;
+        const block = (try md.tableBlock(cols, comparison, 0, .{ null, null })).?;
+        try t.expectEqual(@as(usize, 2), block.notes.?.count);
+        try block.draw(try surface.begin(.{ .cols = cols, .rows = block.rows }));
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        try surface.write(&out.writer);
+        try t.expect(std.mem.find(u8, out.written(), if (notes == .open) "▾ 2 notes" else "▸ 2 notes") != null);
+        try t.expectEqual(notes == .open, std.mem.find(u8, out.written(), "source") != null);
+        try t.expect(std.mem.find(u8, out.written(), "◐") != null);
+    };
+    // One status column, or a column with other values, hides nothing.
+    md.notes = .folded;
+    for ([_][]const u8{
+        "| Check | Result |\n|---|---|\n| unit | ✓ 42 passed |",
+        "| Field | A | B |\n|---|---|---|\n| Limit | 512 MiB | none |\n| Git | ✓ yes | ✗ no |",
+        "| Field | A | B |\n|---|---|---|\n| Git | ✓ | ✗ |",
+    }) |source| try t.expect((try md.tableBlock(60, source, 0, .{ null, null })).?.notes == null);
 }
 
 test "narrow tables wrap their widest column, then become cards" {
