@@ -1,0 +1,117 @@
+name: Release
+# A v* tag publishes. Pull requests and manual runs build and pack only.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - build.zig
+      - build.zig.zon
+      - src/**
+      - npm/**
+      - scripts/npm_pack.py
+      - .github/workflows/release.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-linux-musl
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag against build.zig.zon
+        if: github.ref_type == 'tag'
+        run: grep -qF ".version = \"${GITHUB_REF_NAME#v}\"" build.zig.zon
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test
+      # An explicit target keeps the runner's CPU features out of the binary.
+      - run: zig build --release=small -Dtarget=${{ matrix.target }}
+      - run: zig-out/bin/cmn --version
+      - run: tar -czf cinnamon-${{ matrix.platform }}.tar.gz -C zig-out/bin cinnamon cmn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cinnamon-${{ matrix.platform }}
+          path: cinnamon-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: python3 scripts/npm_pack.py dist package
+      - run: npm pack ./package --pack-destination dist
+      - name: Install the package and run it
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/npm" ./dist/*.tgz
+          "$RUNNER_TEMP/npm/bin/cmn" --version
+      - run: cd dist && sha256sum -- *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write # npm provenance and trusted publishing
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Publish to npm
+        env:
+          # Needed for the first publish; trusted publishing can replace it after.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          name=$(tar -xOf dist/*.tgz package/package.json | jq -r .name)
+          version=${GITHUB_REF_NAME#v}
+          if npm view "$name@$version" version 2>/dev/null | grep -q .; then
+            echo "$name@$version is already published"
+            exit 0
+          fi
+          case $version in *-*) tag=next ;; *) tag=latest ;; esac
+          npm publish ./dist/*.tgz --access public --provenance --tag "$tag"
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && exit 0
+          flags=(--verify-tag --generate-notes)
+          case $GITHUB_REF_NAME in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS "${flags[@]}"

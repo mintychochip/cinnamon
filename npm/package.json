@@ -1,0 +1,20 @@
+{
+  "name": "cinnamon-agent",
+  "version": "0.0.0",
+  "description": "A fast coding agent for your terminal",
+  "homepage": "https://github.com/mintychochip/cinnamon#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mintychochip/cinnamon.git"
+  },
+  "bugs": "https://github.com/mintychochip/cinnamon/issues",
+  "license": "UNLICENSED",
+  "keywords": ["cli", "coding-agent", "ai", "terminal"],
+  "bin": {
+    "cmn": "cmn.sh",
+    "cinnamon": "cmn.sh"
+  },
+  "files": ["cmn.sh", "vendor"],
+  "os": ["linux"],
+  "cpu": ["x64", "arm64"]
+}

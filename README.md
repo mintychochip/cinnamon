@@ -31,7 +31,17 @@ of the files, so nothing they change reaches yours until it's merged.
 
 ## Install
 
-You need Linux and Zig 0.17 to build it.
+On Linux, x64 or arm64:
+
+```sh
+npm install -g cinnamon-agent
+cmn login
+```
+
+Each [release](https://github.com/mintychochip/cinnamon/releases) also has the
+binaries on their own. There is no macOS or native Windows build yet.
+
+To build it yourself you need Linux and Zig 0.17:
 
 ```sh
 git clone https://github.com/mintychochip/cinnamon
@@ -103,5 +113,9 @@ python3 docs/build.py --check  # broken links and undocumented commands
 ```
 
 None of these call a model. The experiments in [bench](bench/README.md) can.
+To release, set the same version in `build.zig.zon` and `version_string` in
+`src/main.zig`, commit, and push a matching `v*` tag. Running the Release
+workflow by hand builds and packs without publishing.
+
 `zig build docs` builds the docs as a website in `zig-out/docs`; new pages and
 sections also need a line in `NAV` in `docs/build.py`.
