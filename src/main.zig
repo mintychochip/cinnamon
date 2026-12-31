@@ -467,7 +467,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     // Before any prompt is read, so a sandbox that can't start costs nothing.
-    if (!options.no_tools) if (try startSandbox(arena, io, init.environ_map, &options, &saved)) |why| {
+    // An editor's `!` commands run even without tools.
+    if (!options.no_tools or options.acp) if (try startSandbox(arena, io, init.environ_map, &options, &saved)) |why| {
         sandbox.finish(io);
         try err.print("cinnamon: no commands can run, because the sandbox can't start: {s}\n", .{why});
         try err.flush();

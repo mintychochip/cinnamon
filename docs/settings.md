@@ -39,7 +39,12 @@ Scripts the model runs and your `!` commands can then write only in the project
 and in temporary files. The project is the Git repository you're in, or
 the current folder without one. `/tmp` and `/var/tmp` are private: they last between
 scripts in one project, under `/tmp/cinnamon-sandbox-UID`, but hold none of
-your other programs' files. The network is on unless you turn it off.
+your other programs' files. Runs with the network on and off have separate ones.
+The network is on unless you turn it off.
+
+With [`cmn acp`](extending.md#inside-paseo-and-other-clients) the sandbox moves to each
+session's folder, and a session is refused where it can't start. The client has to start
+cinnamon in a project folder too.
 
 It needs [Bubblewrap](https://github.com/containers/bubblewrap) and unprivileged user namespaces,
 and Linux 6.12 with Landlock while the network is on. If it can't start, or you start
@@ -81,7 +86,8 @@ git runs outside later:
   the project, when the Git configuration of the project, a nested repository or one of their worktrees names them.
 
 `git status`, `diff`, `log` and other commands that only read work. A commit fails and says
-that it has to be made outside the sandbox. cinnamon adds nothing to your repositories.
+that it has to be made outside the sandbox; one started by another program, as with
+`bash -c`, only gets Git's own "Read-only file system". cinnamon adds nothing to your repositories.
 
 To find them, cinnamon searches the project when it starts, for up to 10 seconds. It
 won't start the sandbox if it can't finish, if there are more than 256 repositories, in a bare
@@ -104,6 +110,8 @@ What it doesn't protect:
   what's listed above. A build file, `.envrc` or `.mcp.json` written there runs outside
   the sandbox if you use it later, and so do programs in the project that
   are on your `PATH`.
+- **Hard links.** A file in the project that has a second name outside it is one file, so
+  writing to it changes both. Some package managers link `node_modules` to a shared store this way.
 - **New repositories.** A command can create a Git repository in a folder that has none,
   including the project itself. **Git, a shell prompt or an editor you use in
   that folder then runs what its configuration names.** Git in the project

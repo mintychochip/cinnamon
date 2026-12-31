@@ -59,6 +59,8 @@ pub const Box = struct {
     /// Lasts as long as the sandbox.
     arena: Allocator,
     root: Str,
+    /// Where it was started, which is where commands start too.
+    cwd: Str = "",
     /// The host directory that commands see as /tmp.
     tmp: Str,
     /// bwrap and its fixed arguments, up to the project's own mounts.
@@ -633,6 +635,7 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
         try std.fs.path.join(arena, &.{ home, ".1password" }),
     });
 
+    box.cwd = cwd;
     const kept = try arena.create(Box);
     kept.* = box;
     active = kept;
@@ -649,11 +652,32 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
     }
 }
 
+/// Moves the sandbox after this process changed directory, as an editor's
+/// session does. Returns why it can't, and then nothing may run; asking
+/// again tries again.
+pub fn relocate(arena: Allocator, io: Io, env: *const Env) !?Str {
+    const box = active orelse return null;
+    if (std.mem.eql(u8, box.cwd, try std.process.currentPathAlloc(io, arena))) return null;
+    finish(io);
+    box.cwd = "";
+    box.ran = false;
+    const why = try start(arena, io, env, network.?);
+    if (why != null) active.?.cwd = "";
+    return why;
+}
+
 pub fn finish(io: Io) void {
     if (platform.is_macos) return;
     const box = active orelse return;
     if (box.drop) |path| Io.Dir.cwd().deleteTree(io, path) catch {};
     if (box.exe_copied) Io.Dir.cwd().deleteFile(io, box.exe_copy) catch {};
+    report(io);
+}
+
+/// Names the repositories that commands left, for the user to check.
+pub fn report(io: Io) void {
+    if (platform.is_macos) return;
+    const box = active orelse return;
     if (!box.ran) return;
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();

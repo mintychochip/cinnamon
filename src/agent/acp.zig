@@ -19,6 +19,7 @@ const thinking = @import("../provider/thinking.zig");
 const compaction = @import("compact.zig");
 const goal_mod = @import("goal.zig");
 const interactive = @import("../ui/interactive.zig");
+const sandbox = @import("../tools/sandbox.zig");
 const modes = @import("../provider/modes.zig");
 const tools = @import("../tools/tools.zig");
 const tui = @import("tui");
@@ -185,6 +186,8 @@ pub const Server = struct {
     arena: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
+    /// Why the sandbox couldn't move to a session's directory.
+    refused: []const u8 = "",
     auth: *auth.Auth,
     agent: *Agent,
     w: *Writer,
@@ -323,6 +326,10 @@ pub const Server = struct {
     fn enter(s: *Server, dir: []const u8) !void {
         if (!std.fs.path.isAbsolute(dir)) return error.NotAbsolute;
         try std.process.setCurrentPath(s.io, dir);
+        if (try sandbox.relocate(s.arena, s.io, s.env)) |why| {
+            s.refused = why;
+            return error.NoSandbox;
+        }
         const cwd = try std.process.currentPathAlloc(s.io, s.arena);
         if (eql(cwd, s.store.cwd)) return;
         s.store.cwd = cwd;
@@ -339,7 +346,10 @@ pub const Server = struct {
         };
         s.enter(dir) catch |err| {
             if (err == error.OutOfMemory) return err;
-            try s.fail(id, code.params, try std.fmt.allocPrint(arena, "can't work in {s} ({t})", .{ dir, err }));
+            try s.fail(id, code.params, if (err == error.NoSandbox)
+                try std.fmt.allocPrint(arena, "can't work in {s}, because the sandbox can't start there: {s}", .{ dir, s.refused })
+            else
+                try std.fmt.allocPrint(arena, "can't work in {s} ({t})", .{ dir, err }));
             return false;
         };
         return true;

@@ -107,6 +107,8 @@ pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Aut
     if (limits.tokens) |n| try argv.appendSlice(arena, &.{ "--limit-tokens", if (n == std.math.maxInt(u64)) "none" else try std.fmt.allocPrint(arena, "{d}", .{n}) });
     if (limits.cost) |n| try argv.appendSlice(arena, &.{ "--limit-cost", if (n == std.math.maxInt(u64)) "none" else try std.fmt.allocPrint(arena, "{d}.{d:0>9}", .{ n / 1_000_000_000, n % 1_000_000_000 }) });
     try argv.appendSlice(arena, try sandbox.flags(arena));
+    // The next process takes every repository it finds as an old one.
+    sandbox.report(io);
     return std.process.replace(io, .{ .argv = argv.items });
 }
 

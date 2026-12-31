@@ -871,6 +871,47 @@ TASK
                 chat.expect(pexpect.EOF)
         section('! commands, m.ask, /undo and language servers')
 
+        # An editor's sessions choose their own folder, after cinnamon started.
+        other = base / 'other'
+        other.mkdir()
+        for flags in ([], ['--no-tools']):
+            with subprocess.Popen([binary, 'acp', '--sandbox', *flags, '--base-url', url, '--model', 'mock'], cwd=project, env=env, text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as editor:
+                def ask(method, **params):
+                    editor.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}) + '\n')
+                    editor.stdin.flush()
+                    seen = ''
+                    for line in editor.stdout:
+                        seen += line
+                        if json.loads(line).get('id') == 1:
+                            return json.loads(line), seen
+                    raise AssertionError(seen)
+
+                def run_in(folder, command):
+                    session = ask('session/new', cwd=str(folder), mcpServers=[])[0]['result']['sessionId']
+                    return ask('session/prompt', sessionId=session, prompt=[{'type': 'text', 'text': '!' + command}])[1]
+
+                ask('initialize', protocolVersion=1)
+                (project / 'mine').unlink(missing_ok=True)
+                (other / 'mine').unlink(missing_ok=True)
+                run_in(project, f'touch mine {outside}/acp')
+                assert (project / 'mine').exists() and not escaped('acp'), flags
+                (project / 'mine').unlink()
+                run_in(other, f'touch mine {outside}/acp {project}/acp')
+                assert (other / 'mine').exists() and not escaped('acp') and not (project / 'acp').exists(), flags
+                # Where it can't start, there is no session, however often it's asked for.
+                for _ in range(2):
+                    refused = ask('session/new', cwd=str(home), mcpServers=[])[0]
+                    assert 'holds your home directory' in refused['error']['message'], refused
+                refused = ask('session/prompt', sessionId='x' * 32, prompt=[{'type': 'text', 'text': f'!touch {outside}/acp'}])[0]
+                assert 'error' in refused and not escaped('acp')
+                (other / 'mine').unlink()
+                run_in(other, 'touch mine')
+                assert (other / 'mine').exists()
+                editor.stdin.close()
+                editor.wait(timeout=10)
+        section('acp sessions in other folders, and without tools')
+
         # /reload keeps the flags, whatever the saved settings say by then.
         own = bin_ / 'cmn'
         shutil.copy2(binary, own)
@@ -892,6 +933,8 @@ TASK
                 chat.send('!"$__cinnamon_exe" --version; touch outcome; echo before-$((40+2))\r')
                 chat.expect_exact('before-42')
                 assert (project / 'outcome').exists()
+                chat.send(f'!git init -q {project}/left-{len(kept)}; echo made-$((40+2))\r')
+                chat.expect_exact('made-42')
                 chat.send('/reload\r')
                 deadline = time.time() + 15
                 command = Path(f'/proc/{chat.pid}/cmdline')
@@ -911,6 +954,8 @@ TASK
                 log.seek(0)
                 screen = log.read()
                 assert ('sandbox (network' in screen) == (footer is not None) and (footer or '') in screen, footer
+                assert (f'left-{len(kept)}/.git is a Git repository that appeared' in screen.split('made-42', 1)[1]) == (footer is not None), screen[-3000:]
+                shutil.rmtree(project / f'left-{len(kept)}')
                 log.close()
         assert not [p for p in set(private_root.glob('exe-*')) - earlier]
         section('/reload and the footer')
