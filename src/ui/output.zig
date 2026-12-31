@@ -940,6 +940,15 @@ pub const Output = struct {
         try drawTodoPanel(view.sub(0, top, cols, rows), list, rows, .{});
     }
 
+    /// A turn's live row while the sign-in is renewed, before any request.
+    pub fn beginRenewal(o: *Output) Writer.Error!void {
+        try o.beginTurn();
+        o.tty.now = tui.session.milliseconds();
+        o.tty.phase = .renewing;
+        try o.showLive();
+        try o.out.flush();
+    }
+
     pub fn beginRequest(o: *Output) Writer.Error!void {
         // Don't prepare here: polling stdin would surface typeahead and
         // Ctrl-C before the provider has even opened the socket.
@@ -3719,6 +3728,7 @@ test "journal bounds folded writes by capacity and keeps the newest rows" {
 const dim_style: tui.Style = .{ .dim = true };
 const Live = enum { none, text, activity };
 const Phase = enum {
+    renewing,
     waiting,
     thinking,
     writing,
@@ -3727,6 +3737,7 @@ const Phase = enum {
 
     fn label(p: Phase) []const u8 {
         return switch (p) {
+            .renewing => "Renewing sign-in",
             .waiting => "Waiting for model",
             .thinking => "thinking…",
             .writing => "Writing response",

@@ -157,6 +157,8 @@ const Options = struct {
 
 const commands = [_][]const u8{ "login", "logout", "providers", "models" };
 
+const renewal_ms = 60_000;
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -366,6 +368,23 @@ pub fn main(init: std.process.Init) !u8 {
         return decide.printKind(&a, &saved, out);
     };
 
+    // A session that opened with an expired sign-in renews it here, so the
+    // composer never waits on the network. The limit is there because a
+    // silent server would otherwise hold the credential lock for good.
+    if (first) |word| if (eql(word, "--cinnamon-renew")) {
+        @import("agent/window.zig").limitTime(renewal_ms);
+        const def = auth.find(args.next() orelse return 2) orelse return 2;
+        _ = a.resolveDefinition(def, "placeholder", null) catch |e| switch (e) {
+            error.Auth => {
+                try err.writeAll(a.message);
+                try err.flush();
+                return 1;
+            },
+            else => return e,
+        };
+        return 0;
+    };
+
     // A subscription's use, asked for by a picker that can stop waiting.
     if (first) |word| if (eql(word, "--cinnamon-plan")) return @import("provider/plans.zig").print(&a, args.next() orelse return 2, out);
 
@@ -565,6 +584,7 @@ pub fn main(init: std.process.Init) !u8 {
     // An expired sign-in is something /login fixes, so an interactive
     // session opens anyway and connects once there's a working provider.
     var problem: ?[]const u8 = null;
+    a.defer_renewal = interactive;
     const config = a.resolve(if (carried != null and carried.?.pinned != null) carried.?.pinned.? else saved.choose(options.choice)) catch |e| switch (e) {
         error.Auth => if (interactive and !a.mode_rejected and !a.thinking_rejected and (carried != null or fixableInside(options.choice, init.environ_map))) signed_out: {
             problem = a.message;
@@ -580,6 +600,7 @@ pub fn main(init: std.process.Init) !u8 {
         },
         else => return e,
     };
+    a.defer_renewal = false;
     var provider = provider_mod.Provider.init(init.gpa, arena, io, config) catch
         return usageError(err, "invalid endpoint: {s}", .{config.endpoint});
     defer provider.deinit();
@@ -686,6 +707,7 @@ pub fn main(init: std.process.Init) !u8 {
             .auth = &a,
             .choice = options.choice,
             .problem = problem,
+            .stale = problem == null and a.stale,
             .label = if (problem != null) "not signed in" else try session.label(arena, &config),
         };
         const usage_path: ?[]const u8 = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {

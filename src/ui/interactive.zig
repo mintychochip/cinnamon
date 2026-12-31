@@ -36,6 +36,7 @@ const Job = @import("../config/settings_job.zig").Job;
 const window_job_ms = 10_000;
 const window_wait_ms = 1500; // how long a command holds up for the answer
 const window_poll_ms = 10;
+const renewal_poll_ms = 100;
 
 const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = true } };
 const command_style: tui.Style = .{ .fg = tui.colors.command };
@@ -548,6 +549,94 @@ pub const Connection = struct {
     pending: bool = false,
     /// What the last switch did to the conversation.
     moved: Agent.Switch = .{},
+    /// The access token has expired. The session opened anyway, and a child
+    /// renews it while nothing has been sent yet.
+    stale: bool = false,
+    renewal: ?Job = null,
+    /// How that child ended, until `ready` acts on it.
+    renewed: ?bool = null,
+    /// The provider a conversation was on when its renewal failed.
+    kept: ?Auth.Choice = null,
+
+    fn startRenewal(c: *Connection, gpa: Allocator, agent: *Agent) void {
+        c.renewal = Job.start(gpa, agent.io, c.auth.env, &.{ "--cinnamon-renew", agent.config.id }) catch return;
+        c.renewal.?.closeInput(agent.io);
+    }
+
+    /// Not killed: the old refresh token may be spent already, and the
+    /// child is what saves the one that replaces it.
+    fn dropRenewal(c: *Connection, agent: *Agent) void {
+        if (c.renewal) |*job| job.abandon(agent.gpa, agent.io);
+        c.renewal = null;
+        c.renewed = null;
+    }
+
+    /// Null while the renewal still runs.
+    fn pollRenewal(c: *Connection, agent: *Agent) ?bool {
+        if (c.renewed == null) if (c.renewal) |*job| {
+            c.renewed = job.poll(agent.gpa, agent.io) catch false;
+        };
+        return c.renewed;
+    }
+
+    /// Puts the renewed token in place. The conversation doesn't move.
+    fn takeRenewed(c: *Connection, agent: *Agent) !bool {
+        c.dropRenewal(agent);
+        c.auth.store.load(c.auth.arena, c.auth.io) catch return c.renewalFailed(agent, "the credential file couldn't be read; fix or remove it");
+        const config = c.auth.resolve(reload.pin(&agent.config)) catch |err| switch (err) {
+            error.Auth => return c.renewalFailed(agent, c.auth.message),
+            else => |e| return e,
+        };
+        _ = try agent.setThinking(config);
+        c.stale = false;
+        return true;
+    }
+
+    fn renewalFailed(c: *Connection, agent: *Agent, why: []const u8) bool {
+        c.stale = false;
+        c.problem = why;
+        c.label = "not signed in";
+        c.kept = if (agent.empty()) null else reload.pin(&agent.config);
+        return false;
+    }
+
+    /// Everything that sends a request asks here first. False means don't
+    /// send, and `explain` says why.
+    fn ready(c: *Connection, agent: *Agent, saved: *Settings, ed: *tui.Editor) !bool {
+        if (c.problem != null) return c.connect(agent, saved);
+        if (!c.stale) return true;
+        if (c.renewal == null) c.startRenewal(agent.gpa, agent);
+        if (c.renewal == null) return c.renewalFailed(agent, "the sign-in expired and couldn't be renewed");
+        if (c.pollRenewal(agent) == null) {
+            interrupt.reset();
+            interrupt.idle.store(false, .seq_cst);
+            defer interrupt.idle.store(true, .seq_cst);
+            try ed.beginOutput();
+            ed.interrupt = interrupt.cancel;
+            defer ed.interrupt = null;
+            defer agent.out.finishTurn() catch {};
+            try agent.out.beginRenewal();
+            while (c.pollRenewal(agent) == null) {
+                if (interrupt.requested()) return false;
+                // The renewal prints nothing to stdout, so the pipe wakes this
+                // when it ends. The second slot is the composer's.
+                var fds: [2]std.posix.pollfd = @splat(.{ .fd = c.renewal.?.child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 });
+                try agent.out.poll(&fds, renewal_poll_ms);
+            }
+        }
+        if (c.renewed.?) return c.takeRenewed(agent);
+        const said = std.mem.trim(u8, c.renewal.?.errors.items, " \r\n");
+        const why = if (said.len > 0) try c.auth.arena.dupe(u8, said) else "the sign-in couldn't be renewed in time; send the prompt again to retry";
+        c.dropRenewal(agent);
+        return c.renewalFailed(agent, why);
+    }
+
+    /// For lookups that can do without: true until the token is good.
+    fn renewing(c: *Connection, agent: *Agent) bool {
+        if (!c.stale) return false;
+        if (agent.in_turn or !(c.pollRenewal(agent) orelse false)) return true;
+        return !(c.takeRenewed(agent) catch false);
+    }
 
     /// Moves to the saved selection. It was picked here, so it outranks
     /// the flags and variables the session was launched with.
@@ -566,9 +655,13 @@ pub const Connection = struct {
         };
         if (c.problem != null) {
             c.pending = false;
+            c.kept = null;
             c.choice = choice;
             return if (try c.connect(agent, saved)) .switched else .failed;
         }
+        // Another model can be picked while the renewal is still running.
+        c.auth.defer_renewal = c.stale;
+        defer c.auth.defer_renewal = false;
         const config = c.auth.resolve(choice) catch |err| switch (err) {
             error.Auth => {
                 c.pending = false;
@@ -583,6 +676,8 @@ pub const Connection = struct {
             },
             else => |e| return e,
         };
+        c.stale = c.auth.stale;
+        if (!c.stale) c.dropRenewal(agent);
         c.pending = false;
         c.choice = choice;
         c.label = try label(c.auth.arena, &config);
@@ -598,14 +693,14 @@ pub const Connection = struct {
     /// rather than the session; a failed lookup is tried again next time.
     fn contextWindow(c: *Connection, gpa: Allocator, agent: *Agent) ?u64 {
         if (agent.usesAgy()) return agent.agy_window;
-        if (c.window_known or c.problem != null) return c.window;
+        if (c.window_known or c.problem != null or c.renewing(agent)) return c.window;
         c.lookUpWindow(gpa, agent) catch {};
         return c.window;
     }
 
     fn pollWindow(c: *Connection, gpa: Allocator, agent: *Agent) ?u64 {
         if (agent.usesAgy()) return agent.agy_window;
-        if (c.window_known or c.problem != null) return c.window;
+        if (c.window_known or c.problem != null or c.renewing(agent)) return c.window;
         if (!c.window_tried) {
             c.window_tried = true;
             c.window_deadline = tui.session.milliseconds() + window_job_ms;
@@ -683,14 +778,18 @@ pub const Connection = struct {
             c.problem = "the credential file couldn't be read; fix or remove it";
             return false;
         };
-        const config = c.auth.resolve(if (c.carried) |s| s.pinned.? else saved.choose(c.choice)) catch |err| switch (err) {
+        const config = c.auth.resolve(if (c.carried) |s| s.pinned.? else c.kept orelse saved.choose(c.choice)) catch |err| switch (err) {
             error.Auth => {
                 c.problem = c.auth.message;
                 return false;
             },
             else => |e| return e,
         };
-        agent.connect(config) catch |err| switch (err) {
+        // A conversation whose sign-in died partway is still here.
+        c.moved = (if (c.carried != null) fresh: {
+            agent.connect(config) catch |err| break :fresh err;
+            break :fresh Agent.Switch{};
+        } else agent.switchModel(config)) catch |err| switch (err) {
             error.UnexpectedCharacter, error.InvalidFormat, error.InvalidPort => {
                 c.problem = "the provider's endpoint isn't a valid URL";
                 return false;
@@ -699,6 +798,9 @@ pub const Connection = struct {
         };
         if (c.carried) |s| try restoreConversation(agent, s);
         c.carried = null;
+        c.kept = null;
+        c.stale = false;
+        c.dropRenewal(agent);
         c.label = try label(c.auth.arena, &config);
         c.problem = null;
         c.window = null;
@@ -709,6 +811,11 @@ pub const Connection = struct {
     }
 
     fn explain(c: *const Connection, printer: *Printer) !void {
+        if (c.problem == null) {
+            try printer.commit(&.{.{ .text = "  Not sent: the sign-in is still being renewed. Send . to try again.", .style = dim }}, .words);
+            try printer.ed.blankLine();
+            return printer.w.flush();
+        }
         try printer.commit(&.{
             .{ .text = marker_margin },
             .{ .text = "✗ ", .style = .{ .fg = .red } },
@@ -822,6 +929,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         .queue_style = .{ .fg = tui.colors.queued, .bold = true },
     };
     try footer.apply(&ed, connection, agent);
+    if (connection.stale) connection.startRenewal(gpa, agent);
     interrupt.editor = &ed;
     agent.out.composer = &ed;
     // A step off the terminal's own background is too fine for 256 colours.
@@ -862,6 +970,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         agent.out.window = null;
         agent.out.context = null;
         connection.dropWindowJob(gpa, agent);
+        connection.dropRenewal(agent);
         ed.deinit();
         interrupt.editor = null;
         interrupt.idle.store(false, .seq_cst);
@@ -940,6 +1049,11 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             unsent = first;
         }
         try connection.explain(&printer);
+    } else if (first.len > 0 and !try connection.ready(agent, saved, &ed)) {
+        try ed.remember(first);
+        unsent = first;
+        try footer.apply(&ed, connection, agent);
+        try connection.explain(&printer);
     } else if (first.len > 0) {
         if (agent.empty()) store.entitle(first);
         if (!try turn(agent, &ed, &goal, &history, first)) unsent = first;
@@ -1003,9 +1117,10 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             try ed.pollInput();
             if (interrupt.requested()) continue;
             if (ed.queued == null and ed.later.items.len == 0) {
-                if (connection.problem != null and !try connection.connect(agent, saved)) {
+                if (!try connection.ready(agent, saved, &ed)) {
                     goal.state = .paused;
                     try ed.region().erase(w);
+                    try footer.apply(&ed, connection, agent);
                     try connection.explain(&printer);
                     continue;
                 }
@@ -1035,6 +1150,12 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                 if (messages.len > 0) {
                     const mail = try mailPrompt(plugin_arena.allocator(), messages, agent.inboxCommand());
                     const text = try agent.recent_edits.mail(plugin_arena.allocator(), mail);
+                    if (!try connection.ready(agent, saved, &ed)) {
+                        unsent = text;
+                        try footer.apply(&ed, connection, agent);
+                        try connection.explain(&printer);
+                        continue;
+                    }
                     unsent = if (try turnTyped(agent, &ed, &goal, &history, text, "", .{ .mail = messages })) null else text;
                     agent.mail_rounds += 1;
                     if (agent.mail_rounds == inbox.max_rounds) {
@@ -1098,6 +1219,12 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (input.known == .shake or input.known == .compact or input.known == .handoff) {
                 const start = std.mem.findAny(u8, text, " \t") orelse text.len;
                 const focus = std.mem.trim(u8, text[start..], " \t");
+                // Trimming is local; the other two ask the model.
+                if (input.known != .shake and connection.problem == null and !agent.empty() and !try connection.ready(agent, saved, &ed)) {
+                    try footer.apply(&ed, connection, agent);
+                    try connection.explain(&printer);
+                    continue;
+                }
                 const ready = try compactNow(agent, &ed, connection, &printer, input.known, focus, store, &goal);
                 if (ready and input.known == .handoff) {
                     try ed.remember(if (focus.len == 0) "continue" else focus);
@@ -1354,7 +1481,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         if (!verifying) unsent = sent;
         agent.mail_rounds = 0;
         try ed.blankLine();
-        if (connection.problem != null and !try connection.connect(agent, saved)) {
+        if (!try connection.ready(agent, saved, &ed)) {
+            try footer.apply(&ed, connection, agent);
             try connection.explain(&printer);
             continue;
         }
@@ -1702,7 +1830,7 @@ fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connec
     defer interrupt.idle.store(true, .seq_cst);
     if (try reload.refusal(arena, agent.io, exe)) |why| return why;
     var state: reload.State = connection.carried orelse .{
-        .pinned = if (connection.problem == null) reload.pin(&agent.config) else null,
+        .pinned = if (connection.problem == null) reload.pin(&agent.config) else connection.kept,
         .history = agent.history(),
         .next_id = agent.next_id,
         .recent_edits = agent.recent_edits,

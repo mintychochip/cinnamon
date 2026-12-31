@@ -71,6 +71,11 @@ pub fn confine(parent: i32, timeout_ms: u32) void {
     _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
     // The parent may have died before that took effect.
     if (linux.getppid() != parent) linux.exit_group(1);
+    limitTime(timeout_ms);
+}
+
+/// Ends this process after a while, whatever it's blocked on.
+pub fn limitTime(timeout_ms: u32) void {
     std.posix.sigaction(.ALRM, &.{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),

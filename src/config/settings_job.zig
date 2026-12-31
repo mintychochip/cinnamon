@@ -44,6 +44,15 @@ pub const Job = struct {
         j.errors.deinit(gpa);
     }
 
+    /// Lets the command finish unwatched, for work that mustn't stop halfway.
+    pub fn abandon(j: *Job, gpa: Allocator, io: Io) void {
+        j.closeInput(io);
+        if (j.child.stdout) |f| f.close(io);
+        if (j.child.stderr) |f| f.close(io);
+        j.output.deinit(gpa);
+        j.errors.deinit(gpa);
+    }
+
     /// One bounded line, never in argv, the environment or the transcript.
     pub fn answer(j: *Job, io: Io, line: []const u8) !void {
         const input = j.child.stdin.?;

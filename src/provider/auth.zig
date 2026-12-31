@@ -251,6 +251,11 @@ pub const Auth = struct {
     /// The last failure was the mode, which signing in can't fix.
     mode_rejected: bool = false,
     thinking_rejected: bool = false,
+    /// Lets `resolve` return an expired sign-in that can still be renewed,
+    /// so a session can open before the network answers. `stale` then says
+    /// that it has to be renewed before anything is sent.
+    defer_renewal: bool = false,
+    stale: bool = false,
 
     pub fn init(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map) !Auth {
         var a: Auth = .{
@@ -299,6 +304,7 @@ pub const Auth = struct {
     pub fn resolve(a: *Auth, choice: Choice) !Config {
         a.mode_rejected = false;
         a.thinking_rejected = false;
+        a.stale = false;
         const mode = choice.mode orelse if (a.env.get("CINNAMON_MODE")) |text|
             modes.Mode.parse(text) orelse {
                 a.mode_rejected = true;
@@ -556,6 +562,10 @@ pub const Auth = struct {
     /// and reuses the token that process saved.
     fn ensureFresh(a: *Auth, def: *const Definition, initial: *Credential) !*Credential {
         if (initial.expires == 0 or initial.expires > a.now() + 60) return initial;
+        if (a.defer_renewal and initial.access != null and initial.refresh != null) {
+            a.stale = true;
+            return initial;
+        }
         const lock = a.store.lock(a.arena, a.io) catch |err| switch (err) {
             // Before the refresh token is spent, not after.
             error.ReadOnlyFileSystem => return a.fail("the {s} sign-in has to be renewed, which can't be saved from inside the sandbox; start a new cinnamon session to renew it", .{def.id}),
@@ -1259,6 +1269,22 @@ test "a process waiting on the store lock reuses the refreshed token" {
         bearer = std.mem.eql(u8, h.value, "Bearer new");
     };
     try std.testing.expect(bearer);
+}
+
+test "a deferred renewal resolves at once and says the token is stale" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    var a = testAuth(alloc, &env);
+    defer a.deinit();
+    a.defer_renewal = true;
+    try a.store.put(alloc, "claude", .{ .type = "oauth", .access = "old", .refresh = "r", .expires = 1 });
+    try std.testing.expectEqualStrings("claude", (try a.resolve(.{})).id);
+    try std.testing.expect(a.stale);
+    a.store.get("claude").?.expires = 0;
+    _ = try a.resolve(.{});
+    try std.testing.expect(!a.stale);
 }
 
 test "loopback callback receives code and state" {
