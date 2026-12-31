@@ -7,18 +7,53 @@
 //! Detection prefers known key formats to guesses, so it misses secrets that
 //! look like ordinary words. It's a guard against accidents, not a sandbox: a
 //! script that encodes a value can still print it.
+//!
+//! Keys that already live somewhere, such as `.env`, are hidden from tool
+//! output too. Scripts aren't handed those: the marker names the `m.secret`
+//! argument that fetches one for a single command.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Str = []const u8;
 const tui = @import("tui");
+const config = @import("../config/config.zig");
 
 pub const Secret = struct { name: Str, label: Str, value: Str };
 
 /// Shorter values would match ordinary text in tool output.
 const min_value = 8;
 const max_secrets = 64;
+const max_located = 1024;
+const max_env_file = 1024 * 1024;
+const max_walk = 20_000;
+const small_walk = 2_000;
+
+const located_open = "[hidden value; use it with m.secret run ";
+const located_close = " -- COMMAND]";
+
+/// Where a bare name is looked up, first match first.
+pub const default_files = [_]Str{ ".env.local", ".env", ".dev.vars", ".envrc" };
+/// Hidden as well, but a key from one of these has to be asked for by path.
+pub const other_files = [_]Str{
+    ".env.development", ".env.development.local", ".env.test",             ".env.test.local",
+    ".env.staging",     ".env.production",        ".env.production.local",
+};
+
+/// A value with a home of its own, and the `m.secret` argument for it.
+pub const Located = struct { spec: Str, value: Str };
+
+/// Where truncation cut the text, a shorter piece of a key is enough.
+const min_edge = 7;
+const none = std.math.maxInt(u32);
+
+const Owner = struct { pasted: bool, index: u32 };
+/// One way a value can appear, and the shortest piece worth hiding: long
+/// enough that a shared prefix such as `sk-ant-api03-` isn't one.
+const Form = struct { bytes: Str, owner: Owner, min: usize };
+/// Every fourth offset of every form. Any piece of seven bytes or more
+/// contains one, so a single pass over the text finds them all.
+const Block = struct { form: u32, at: u32, next: u32 };
 
 pub const Store = struct {
     gpa: Allocator,
@@ -29,6 +64,18 @@ pub const Store = struct {
     setting: ?*const ?bool = null,
     items: std.ArrayList(Secret) = .empty,
     env: ?std.process.Environ.Map = null,
+    located: std.ArrayList(Located) = .empty,
+    learned_env: bool = false,
+    /// Entries the last walk for env files saw; null before the first.
+    walked: ?usize = null,
+
+    forms: std.ArrayList(Form) = .empty,
+    blocks: std.ArrayList(Block) = .empty,
+    heads: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Most text has no block at all, and this says so without a lookup.
+    maybe: [1024]u64 = @splat(0),
+    indexed_items: usize = 0,
+    indexed_located: usize = 0,
 
     pub fn deinit(s: *Store) void {
         for (s.items.items) |item| {
@@ -38,6 +85,19 @@ pub const Store = struct {
             s.gpa.free(item.value);
         }
         s.items.deinit(s.gpa);
+        for (s.located.items) |item| {
+            std.crypto.secureZero(u8, @constCast(item.value));
+            s.gpa.free(item.spec);
+            s.gpa.free(item.value);
+        }
+        s.located.deinit(s.gpa);
+        for (s.forms.items) |form| {
+            std.crypto.secureZero(u8, @constCast(form.bytes));
+            s.gpa.free(form.bytes);
+        }
+        s.forms.deinit(s.gpa);
+        s.blocks.deinit(s.gpa);
+        s.heads.deinit(s.gpa);
         if (s.env) |*env| env.deinit();
         if (active == s) active = null;
     }
@@ -108,7 +168,367 @@ pub const Store = struct {
         s.items.appendAssumeCapacity(kept);
         return kept;
     }
+
+    /// Keep `value` out of tool output. A key of several lines is hidden
+    /// line by line, since output can indent or cut it.
+    pub fn hide(s: *Store, spec: Str, value: Str) !void {
+        if (!validSpec(spec)) return;
+        var lines = std.mem.tokenizeAny(u8, value, "\r\n");
+        next: while (lines.next()) |line| {
+            if (!hideable(line) or std.mem.startsWith(u8, line, "-----")) continue;
+            if (s.located.items.len >= max_located) return;
+            for (s.items.items) |item| if (std.mem.eql(u8, item.value, line)) continue :next;
+            for (s.located.items) |item| if (std.mem.eql(u8, item.value, line)) continue :next;
+            const kept_spec = try s.gpa.dupe(u8, spec);
+            errdefer s.gpa.free(kept_spec);
+            const kept = try s.gpa.dupe(u8, line);
+            errdefer s.gpa.free(kept);
+            try s.located.append(s.gpa, .{ .spec = kept_spec, .value = kept });
+        }
+    }
+
+    fn index(s: *Store) !void {
+        while (s.indexed_items < s.items.items.len) : (s.indexed_items += 1) {
+            const value = s.items.items[s.indexed_items].value;
+            const owner: Owner = .{ .pasted = true, .index = @intCast(s.indexed_items) };
+            var lines = std.mem.tokenizeAny(u8, value, "\r\n");
+            while (lines.next()) |line| if (!std.mem.startsWith(u8, line, "-----")) try s.addForms(line, owner);
+        }
+        while (s.indexed_located < s.located.items.len) : (s.indexed_located += 1)
+            try s.addForms(s.located.items[s.indexed_located].value, .{ .pasted = false, .index = @intCast(s.indexed_located) });
+    }
+
+    fn addForms(s: *Store, value: Str, owner: Owner) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        try s.addForm(value, value, owner);
+        const quoted = try std.json.Stringify.valueAlloc(a, value, .{});
+        try s.addForm(quoted[1 .. quoted.len - 1], value, owner);
+        var url: std.ArrayList(u8) = .empty;
+        for (value) |c| if (std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "-._~", c) != null) {
+            try url.append(a, c);
+        } else try url.print(a, "%{X:0>2}", .{c});
+        try s.addForm(url.items, value, owner);
+        try s.addForm(try std.fmt.allocPrint(a, "{x}", .{value}), value, owner);
+        try s.addForm(try std.fmt.allocPrint(a, "{X}", .{value}), value, owner);
+        // Text before the key, as in `user:KEY`, shifts its base64 in one of
+        // three ways. Characters shared with a neighbour are left out.
+        for ([_]usize{ 0, 2, 3 }, 0..) |skip, shift| {
+            const bytes = try std.mem.concat(a, u8, &.{ "\x00\x00"[0..shift], value });
+            for ([_]std.base64.Base64Encoder{ std.base64.standard_no_pad.Encoder, std.base64.url_safe_no_pad.Encoder }) |encoder| {
+                const encoded = encoder.encode(try a.alloc(u8, encoder.calcSize(bytes.len)), bytes);
+                try s.addForm(encoded[skip .. encoded.len - @intFromBool(bytes.len % 3 != 0)], value, owner);
+            }
+        }
+    }
+
+    fn addForm(s: *Store, bytes: Str, value: Str, owner: Owner) !void {
+        if (bytes.len < min_value) return;
+        if (bytes.ptr != value.ptr and std.mem.eql(u8, bytes, value)) return;
+        if (s.forms.items.len > 0) if (std.mem.eql(u8, s.forms.items[s.forms.items.len - 1].bytes, bytes)) return;
+        const kept = try s.gpa.dupe(u8, bytes);
+        {
+            errdefer s.gpa.free(kept);
+            try s.forms.append(s.gpa, .{ .bytes = kept, .owner = owner, .min = std.math.clamp(kept.len * 3 / 5, 8, 16) });
+        }
+        var at: usize = 0;
+        while (at + 4 <= kept.len) : (at += 4) {
+            const key = std.mem.readInt(u32, kept[at..][0..4], .little);
+            const head = try s.heads.getOrPut(s.gpa, key);
+            if (!head.found_existing) head.value_ptr.* = none;
+            try s.blocks.append(s.gpa, .{ .form = @intCast(s.forms.items.len - 1), .at = @intCast(at), .next = head.value_ptr.* });
+            head.value_ptr.* = @intCast(s.blocks.items.len - 1);
+            const bit = mix(key);
+            s.maybe[bit >> 6] |= @as(u64, 1) << @intCast(bit & 63);
+        }
+    }
+
+    const Match = struct { start: usize, end: usize, owner: Owner };
+
+    /// The longest piece of a key through `text[i..][0..4]`, from `floor`.
+    fn matchAt(s: *const Store, text: Str, i: usize, floor: usize) ?Match {
+        const key = std.mem.readInt(u32, text[i..][0..4], .little);
+        const bit = mix(key);
+        if (s.maybe[bit >> 6] & @as(u64, 1) << @intCast(bit & 63) == 0) return null;
+        var best: ?Match = null;
+        var next = s.heads.get(key) orelse return null;
+        while (next != none) {
+            const block = s.blocks.items[next];
+            next = block.next;
+            const form = s.forms.items[block.form];
+            var before: usize = 0;
+            while (before < block.at and i - before > floor and text[i - before - 1] == form.bytes[block.at - before - 1]) before += 1;
+            var after: usize = 4;
+            while (block.at + after < form.bytes.len and i + after < text.len and text[i + after] == form.bytes[block.at + after]) after += 1;
+            const start = i - before;
+            const end = i + after;
+            const length = end - start;
+            const cut = std.mem.endsWith(u8, text[0..start], " bytes]\n") or std.mem.endsWith(u8, text[0..start], " bytes ...]\n") or
+                std.mem.startsWith(u8, text[end..], "\n[... omitted ");
+            if (length < (if (cut) min_edge else form.min)) continue;
+            // On a tie, a whole key says more than a piece of a longer one.
+            const most = if (best) |b| b.end - b.start else 0;
+            if (length > most or (length == most and length == form.bytes.len)) best = .{ .start = start, .end = end, .owner = form.owner };
+        }
+        return best;
+    }
+
+    /// Env files anywhere in the project, so `grep -r` or `cd api; cat .env`
+    /// can't show one that nothing named.
+    fn walk(s: *Store, arena: Allocator) !void {
+        const found = try envFiles(arena, s.io, ".");
+        s.walked = found.seen;
+        for (found.paths) |path| try s.learnFile(arena, path, false);
+    }
+
+    /// `SSL_KEY=/etc/ssl/app.pem` names a file. A random key can start with
+    /// a slash too, so an absolute path has to exist.
+    fn isPath(s: *Store, value: Str) bool {
+        for ([_]Str{ "./", "../", "~/" }) |start| if (std.mem.startsWith(u8, value, start)) return true;
+        if (value.len == 0 or value[0] != '/') return false;
+        Io.Dir.cwd().access(s.io, value, .{}) catch return false;
+        return true;
+    }
+
+    fn learnFile(s: *Store, arena: Allocator, path: Str, bare: bool) !void {
+        const text = Io.Dir.cwd().readFileAlloc(s.io, path, arena, .limited(max_env_file)) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else {};
+        for (try envEntries(arena, text)) |entry| {
+            if (computed(entry.value) or std.mem.startsWith(u8, entry.value, "op://")) continue;
+            const spec = if (bare) entry.name else try std.fmt.allocPrint(arena, "{s}={s}", .{ entry.name, path });
+            if (s.isPath(entry.value)) continue;
+            if (secretName(entry.name) and likelySecret(entry.value)) {
+                try s.hide(spec, entry.value);
+                continue;
+            }
+            var from: usize = 0;
+            while (find(entry.value, from)) |hit| : (from = hit.end) try s.hide(spec, entry.value[hit.start..hit.end]);
+        }
+    }
 };
+
+/// Read the places keys usually live, and any env file `command` names, so
+/// that printing one shows markers. Runs before and after a script: it may
+/// remove such a file or create one.
+pub fn learn(arena: Allocator, command: Str) !void {
+    const s = active orelse return;
+    if (s.setting) |setting| if (!(setting.* orelse true)) return;
+    if (!s.learned_env) {
+        s.learned_env = true;
+        for (s.base.keys(), s.base.values()) |name, value|
+            if (secretName(name) and likelySecret(value) and !s.isPath(value)) try s.hide(name, value);
+    }
+    for (default_files) |path| try s.learnFile(arena, path, true);
+    for (other_files) |path| try s.learnFile(arena, path, false);
+    try s.learnFile(arena, try config.path(arena, s.base, "secrets.env"), true);
+    var words = std.mem.tokenizeAny(u8, command, " \t\r\n\"'`;|&()<>=#");
+    while (words.next()) |word| if (envFile(word)) {
+        const home: ?Str = for ([_]Str{ "~/", "$HOME/", "${HOME}/" }) |prefix| {
+            if (std.mem.startsWith(u8, word, prefix)) break word[prefix.len..];
+        } else null;
+        const path = if (home) |rest| try std.fs.path.join(arena, &.{ s.base.get("HOME") orelse continue, rest }) else word;
+        try s.learnFile(arena, path, false);
+    };
+    // Again for each script in a small project; in a large one only when the
+    // script has something to do with env files.
+    const due = if (s.walked) |seen| command.len > 0 and (seen < small_walk or std.mem.find(u8, command, "env") != null) else true;
+    if (due) try s.walk(arena);
+}
+
+/// Env files under `root`, nearest first, and how many entries that took.
+pub fn envFiles(arena: Allocator, io: Io, root: Str) !struct { paths: []const Str, seen: usize } {
+    const Folder = struct { path: Str, depth: usize };
+    var queue: std.ArrayList(Folder) = .empty;
+    var paths: std.ArrayList(Str) = .empty;
+    try queue.append(arena, .{ .path = root, .depth = 0 });
+    var seen: usize = 0;
+    var at: usize = 0;
+    search: while (at < queue.items.len) : (at += 1) {
+        const folder = queue.items[at];
+        const dir = Io.Dir.cwd().openDir(io, folder.path, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            seen += 1;
+            if (seen > max_walk) break :search;
+            const deeper = entry.kind == .directory and folder.depth < 6 and !skipFolder(entry.name);
+            if (!deeper and (entry.kind == .directory or !envFile(entry.name))) continue;
+            const path = if (std.mem.eql(u8, folder.path, ".")) try arena.dupe(u8, entry.name) else try std.fs.path.join(arena, &.{ folder.path, entry.name });
+            if (deeper) try queue.append(arena, .{ .path = path, .depth = folder.depth + 1 }) else try paths.append(arena, path);
+        }
+    }
+    return .{ .paths = paths.items, .seen = seen };
+}
+
+fn skipFolder(name: Str) bool {
+    if (name[0] == '.') return true;
+    for ([_]Str{ "node_modules", "zig-out", "zig-cache", "target", "dist", "venv", "__pycache__" }) |skip| if (std.mem.eql(u8, name, skip)) return true;
+    return false;
+}
+
+fn mix(key: u32) u16 {
+    return @truncate((key *% 0x9E3779B1) >> 16);
+}
+
+/// `secret<TAB>SPEC<TAB>BASE64`, which `m.secret` sends on fd 3 before the
+/// command it's about to run can print the value.
+pub fn observe(arena: Allocator, line: Str) !bool {
+    var parts = std.mem.splitScalar(u8, line, '\t');
+    if (!std.mem.eql(u8, parts.first(), "secret")) return false;
+    const spec = parts.next() orelse return true;
+    const encoded = parts.next() orelse return true;
+    const decoder = std.base64.standard.Decoder;
+    const value = try arena.alloc(u8, decoder.calcSizeForSlice(encoded) catch return true);
+    decoder.decode(value, encoded) catch return true;
+    if (active) |s| try s.hide(spec, value);
+    return true;
+}
+
+pub fn validSpec(spec: Str) bool {
+    if (spec.len == 0 or spec.len > 512) return false;
+    for (spec) |c| if (std.ascii.isControl(c) or c == ']' or c == '"' or c == '\\') return false;
+    return true;
+}
+
+/// Short or repetitive values, like `postgres`, would garble ordinary output.
+pub fn hideable(value: Str) bool {
+    return value.len >= min_value and (varied(value) or value.len >= 16);
+}
+
+/// Stricter, for values nobody has pointed at.
+fn likelySecret(value: Str) bool {
+    return value.len >= min_value and varied(value) and (mixed(value) or value.len >= 16);
+}
+
+/// Shell code in `.envrc` and `${OTHER}` in `.env` stand for a value.
+pub fn computed(value: Str) bool {
+    return std.mem.find(u8, value, "$(") != null or std.mem.find(u8, value, "${") != null;
+}
+
+/// Whether text on its way into a file has a marker where a key should be.
+pub fn hasMarker(text: Str) bool {
+    if (std.mem.find(u8, text, located_open)) |at|
+        if (std.mem.findPos(u8, text, at, located_close) != null) return true;
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, tui.secret_open)) |at| : (from = at + 1)
+        if (tui.secretMarker(text[at..]) > 0) return true;
+    return false;
+}
+
+pub fn envFile(path: Str) bool {
+    const name = std.fs.path.basename(path);
+    for ([_]Str{ ".example", ".sample", ".template", ".dist" }) |end| if (std.mem.endsWith(u8, name, end)) return false;
+    return std.mem.endsWith(u8, name, ".env") or std.mem.startsWith(u8, name, ".env.") or
+        std.mem.eql(u8, name, ".envrc") or std.mem.eql(u8, name, ".dev.vars");
+}
+
+pub fn secretName(name: Str) bool {
+    var buffer: [128]u8 = undefined;
+    var len: usize = 0;
+    for (name) |c| {
+        if (c == '_' or c == '-') continue;
+        if (len == buffer.len) return false;
+        buffer[len] = std.ascii.toLower(c);
+        len += 1;
+    }
+    const plain = buffer[0..len];
+    if (std.mem.eql(u8, plain, "pwd") or std.mem.eql(u8, plain, "oldpwd")) return false; // the shell's folders
+    if (std.mem.find(u8, plain, "public") != null or std.mem.find(u8, plain, "publishable") != null) return false;
+    for (names) |pair| if (std.mem.endsWith(u8, plain, pair[0])) return true;
+    for ([_]Str{ "key", "pass", "pwd" }) |end| if (std.mem.endsWith(u8, plain, end)) return true;
+    return false;
+}
+
+/// `from` and `to` bound the entry's lines, newline included.
+pub const EnvEntry = struct { name: Str, value: Str, from: usize, to: usize };
+
+/// The assignments in an env file. Quoted values may span lines.
+pub fn envEntries(arena: Allocator, text: Str) ![]const EnvEntry {
+    var out: std.ArrayList(EnvEntry) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const end = std.mem.findScalarPos(u8, text, i, '\n') orelse text.len;
+        const from = i;
+        var start = i;
+        i = end + 1;
+        while (start < end and (text[start] == ' ' or text[start] == '\t')) start += 1;
+        if (std.mem.startsWith(u8, text[start..end], "export ")) start += "export ".len;
+        const eq = std.mem.findScalarPos(u8, text[0..end], start, '=') orelse continue;
+        const name = std.mem.trim(u8, text[start..eq], " \t");
+        if (!validName(name)) continue;
+        start = eq + 1;
+        while (start < end and (text[start] == ' ' or text[start] == '\t')) start += 1;
+        if (start < end and std.mem.findScalar(u8, "\"'`", text[start]) != null) {
+            const quote = text[start];
+            var value: std.ArrayList(u8) = .empty;
+            var at = start + 1;
+            while (at < text.len and text[at] != quote) : (at += 1) {
+                if (quote == '"' and text[at] == '\\' and at + 1 < text.len) {
+                    at += 1;
+                    switch (text[at]) {
+                        'n' => try value.append(arena, '\n'),
+                        'r' => try value.append(arena, '\r'),
+                        't' => try value.append(arena, '\t'),
+                        '"', '\\', '$' => try value.append(arena, text[at]),
+                        else => try value.appendSlice(arena, text[at - 1 ..][0..2]),
+                    }
+                } else try value.append(arena, text[at]);
+            }
+            if (at < text.len) {
+                i = (std.mem.findScalarPos(u8, text, at, '\n') orelse text.len) + 1;
+                try out.append(arena, .{ .name = name, .value = value.items, .from = from, .to = @min(i, text.len) });
+                continue;
+            }
+        }
+        var value = text[start..end];
+        if (std.mem.find(u8, value, " #")) |comment| value = value[0..comment];
+        try out.append(arena, .{ .name = name, .value = std.mem.trim(u8, value, " \t\r"), .from = from, .to = @min(i, text.len) });
+    }
+    return out.items;
+}
+
+/// `text` with `name` set to `value`, in place of any earlier entries.
+pub fn setEnvEntry(arena: Allocator, text: Str, name: Str, value: Str) !Str {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var written = false;
+    for (try envEntries(arena, text)) |entry| {
+        if (!std.mem.eql(u8, entry.name, name)) continue;
+        try out.appendSlice(arena, text[copied..entry.from]);
+        if (!written) try writeEntry(arena, &out, name, value);
+        written = true;
+        copied = entry.to;
+    }
+    try out.appendSlice(arena, text[copied..]);
+    if (written) return out.items;
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
+    try writeEntry(arena, &out, name, value);
+    return out.items;
+}
+
+fn writeEntry(arena: Allocator, out: *std.ArrayList(u8), name: Str, value: Str) !void {
+    const plain = for (value) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "_-./:+=@%,~", c) == null) break false;
+    } else true;
+    if (plain) return out.print(arena, "{s}={s}\n", .{ name, value });
+    // Single quotes keep everything as it is, wherever they can be used.
+    if (std.mem.findAny(u8, value, "'\r\n") == null) return out.print(arena, "{s}='{s}'\n", .{ name, value });
+    try out.print(arena, "{s}=\"", .{name});
+    for (value) |c| switch (c) {
+        '\n' => try out.appendSlice(arena, "\\n"),
+        '\r' => try out.appendSlice(arena, "\\r"),
+        '"', '\\', '$' => try out.appendSlice(arena, &.{ '\\', c }),
+        else => try out.append(arena, c),
+    };
+    try out.appendSlice(arena, "\"\n");
+}
+
+pub fn validName(name: Str) bool {
+    if (name.len == 0 or name.len > 128 or std.ascii.isDigit(name[0])) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    return true;
+}
 
 /// The interactive session's store, or what a subagent adopted.
 pub var active: ?*Store = null;
@@ -119,17 +539,57 @@ pub fn environment() ?*const std.process.Environ.Map {
     return if (s.env) |*env| env else null;
 }
 
-/// `text` with every kept value replaced by its marker.
+/// `text` with every kept value replaced by its marker: whole, encoded, or
+/// a substantial piece, since truncation and line wrapping cut keys up.
 pub fn scrub(arena: Allocator, text: Str) !Str {
+    return replaceHits(arena, text, false);
+}
+
+/// The last gate: a whole JSON request body, whatever put text into it.
+pub fn scrubRequest(arena: Allocator, body: Str) !Str {
+    try learn(arena, "");
+    return replaceHits(arena, body, true);
+}
+
+fn replaceHits(arena: Allocator, text: Str, json: bool) !Str {
     const s = active orelse return text;
-    var result = text;
-    for (s.items.items) |item| {
-        if (item.value.len < min_value or std.mem.find(u8, result, item.value) == null) continue;
-        var marker: std.ArrayList(u8) = .empty;
-        try writeMarker(arena, &marker, item);
-        result = try std.mem.replaceOwned(u8, arena, result, item.value, marker.items);
+    try s.index();
+    if (s.blocks.items.len == 0 or text.len < min_edge) return text;
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var last: ?Owner = null;
+    var i: usize = 0;
+    while (i + 4 <= text.len) {
+        const match = s.matchAt(text, i, copied) orelse {
+            i += 1;
+            continue;
+        };
+        var start = match.start;
+        var end = match.end;
+        if (json) {
+            // Never split an escape: `\nKEY` keeps its `\n`.
+            if (slashes(text[0..start]) % 2 == 1) start += 1;
+            if (slashes(text[0..end]) % 2 == 1) end -= 1;
+        }
+        // A key repeated back to back needs only one marker.
+        const again = start == copied and last != null and std.meta.eql(last.?, match.owner);
+        if (!again) {
+            try out.appendSlice(arena, text[copied..start]);
+            if (match.owner.pasted) {
+                try writeMarker(arena, &out, s.items.items[match.owner.index]);
+            } else for ([_]Str{ located_open, s.located.items[match.owner.index].spec, located_close }) |part| try out.appendSlice(arena, part);
+        }
+        last = match.owner;
+        copied = end;
+        i = end;
     }
-    return result;
+    if (copied == 0) return text;
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+fn slashes(text: Str) usize {
+    return text.len - std.mem.trimEnd(u8, text, "\\").len;
 }
 
 /// `text` with markers turned back into values, for a command the user runs.
@@ -447,4 +907,125 @@ test "a secret becomes a marker, reaches scripts, and is scrubbed from output" {
     try testing.expectEqual(2, child.items.items.len);
     active = &child;
     try testing.expect(std.mem.find(u8, try scrub(a, key), "Ab12") == null);
+}
+
+test "env files parse, and only values that look secret are hidden" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const list = try envEntries(a, "# c\nexport A=one # note\nB = 'two # kept'\nC=\"x\\ny\"\nD=\"l1\nl2\"\nbad line\nE=last");
+    const expected = [_][2]Str{ .{ "A", "one" }, .{ "B", "two # kept" }, .{ "C", "x\ny" }, .{ "D", "l1\nl2" }, .{ "E", "last" } };
+    try testing.expectEqual(expected.len, list.len);
+    for (expected, list) |want, got| {
+        try testing.expectEqualStrings(want[0], got.name);
+        try testing.expectEqualStrings(want[1], got.value);
+    }
+    try testing.expect(secretName("STRIPE_KEY") and secretName("DB_PASSWORD") and !secretName("STRIPE_PUBLIC_KEY") and !secretName("MAX_TOKENS"));
+    try testing.expect(!secretName("PWD") and !secretName("OLDPWD") and secretName("DB_PWD"));
+    try testing.expect(!likelySecret("postgres") and !likelySecret("password") and likelySecret("a1b2c3d4e5"));
+    try testing.expect(envFile("apps/api/.env") and envFile(".env.local") and envFile("prod.env") and !envFile(".env.example") and !envFile("src/env.zig"));
+
+    var env: std.process.Environ.Map = .init(a);
+    var s = testStore(&env);
+    defer s.deinit();
+    active = &s;
+    defer active = null;
+    try s.hide("K", "a1b2c3d4e5");
+    try s.hide("LONG", "a1b2c3d4e5f6g7");
+    try testing.expect(try observe(a, "secret\tPEM=key.env\tLS0tLS1CRUdJTi0tLS0tCmxpbmUxYWJjZGVmZw=="));
+    try testing.expect(!try observe(a, "todo\t1\tdone"));
+    try testing.expect(environment() == null); // scripts aren't handed these
+    const shown = try scrub(a, "a1b2c3d4e5f6g7 a1b2c3d4e5\n  line1abcdefg");
+    try testing.expectEqualStrings("[hidden value; use it with m.secret run LONG -- COMMAND] [hidden value; use it with m.secret run K -- COMMAND]\n  [hidden value; use it with m.secret run PEM=key.env -- COMMAND]", shown);
+    try testing.expect(hasMarker(shown) and !hasMarker("[hidden value] and [Secret ]"));
+}
+
+test "pieces and encodings of a key are hidden, and JSON stays valid" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    var s = testStore(&env);
+    defer s.deinit();
+    s.walked = 0;
+    active = &s;
+    defer active = null;
+    const key = "nQ7w/Er2+Ty9Ui4Op6As";
+    try s.hide("K", key);
+    const marker = "[hidden value; use it with m.secret run K -- COMMAND]";
+    const encoder = std.base64.standard.Encoder;
+    for ([_]Str{ "", "u:", "us:", "use:" }) |user| {
+        const plain = try std.mem.concat(a, u8, &.{ user, key, "\n" });
+        const shown = try scrub(a, encoder.encode(try a.alloc(u8, encoder.calcSize(plain.len)), plain));
+        try testing.expect(std.mem.find(u8, shown, marker) != null and shown.len < marker.len + 12);
+    }
+    for ([_]Str{ key, key[3..], key[0..15], "nQ7w%2FEr2%2BTy9Ui4Op6As", "6e5137772f4572322b54793955693" }) |piece|
+        try testing.expectEqualStrings("<" ++ marker ++ ">", try scrub(a, try std.mem.concat(a, u8, &.{ "<", piece, ">" })));
+    try testing.expectEqualStrings(marker ++ "\n", try scrub(a, key ++ key ++ key ++ "\n"));
+    try testing.expectEqualStrings("[showing the last 9 of 99 bytes]\n" ++ marker, try scrub(a, "[showing the last 9 of 99 bytes]\n" ++ key[12..]));
+    try testing.expectEqualStrings("nQ7w/Er2 stays", try scrub(a, "nQ7w/Er2 stays"));
+    // Wrapped right after an n, whose twin in the escape isn't the key's.
+    for ([_]Str{ "{\"a\":\"x\\nQ7w/Er2+Ty9Ui4Op6As\"}", "{\"a\":\"nQ7w/Er2+Ty9Ui4Op6As\\n\"}" }) |body| {
+        const sent = try replaceHits(a, body, true);
+        try testing.expect(try std.json.validate(a, sent));
+        try testing.expect(std.mem.find(u8, sent, "Ty9Ui4") == null);
+    }
+}
+
+test "random keys never leave a long piece behind" {
+    var random_state: std.Random.DefaultPrng = .init(7);
+    const random = random_state.random();
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+/";
+    for (0..400) |_| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var env: std.process.Environ.Map = .init(a);
+        var s = testStore(&env);
+        defer s.deinit();
+        active = &s;
+        defer active = null;
+        var keys: [3][]u8 = undefined;
+        for (&keys) |*key| {
+            key.* = try a.alloc(u8, random.intRangeAtMost(usize, 16, 90));
+            for (key.*) |*c| c.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+            try s.hide("K", key.*);
+        }
+        // Noise, whole keys, cut keys and encoded keys, with nothing between.
+        var text: std.ArrayList(u8) = .empty;
+        for (0..12) |_| {
+            const key = keys[random.uintLessThan(usize, keys.len)];
+            const from = random.uintLessThan(usize, key.len);
+            switch (random.uintLessThan(u8, 5)) {
+                0 => for (0..random.uintLessThan(usize, 20)) |_| try text.append(a, random.intRangeAtMost(u8, ' ', '~')),
+                1 => try text.appendSlice(a, key),
+                2 => try text.appendSlice(a, key[from..]),
+                3 => try text.appendSlice(a, key[0..from]),
+                else => try text.print(a, "{b64}", .{key}),
+            }
+        }
+        const shown = try scrub(a, text.items);
+        for (keys) |key| {
+            const encoded = try std.fmt.allocPrint(a, "{b64}", .{key});
+            for ([_]Str{ key, encoded[0 .. key.len / 3 * 4] }) |form| {
+                const piece = std.math.clamp(form.len * 3 / 5, 8, 16);
+                for (0..form.len - piece + 1) |at| try testing.expect(std.mem.find(u8, shown, form[at..][0..piece]) == null);
+            }
+        }
+        const body = try std.json.Stringify.valueAlloc(a, .{ .text = text.items }, .{});
+        try testing.expect(try std.json.validate(a, try replaceHits(a, body, true)));
+    }
+}
+
+test "an env entry is replaced in place, and any value survives the trip" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const before = "# keep\nA=1\nexport K=\"old\nlines\" # x\nB=2\nK=again\nC=3";
+    try testing.expectEqualStrings("# keep\nA=1\nK=new\nB=2\nC=3", try setEnvEntry(a, before, "K", "new"));
+    for ([_]Str{ "a b", "it's $HOME \"q\" \\n", "-----BEGIN X-----\nab'c\n-----END X-----", "x #y", "${A}", "`t`" }) |value| {
+        const list = try envEntries(a, try setEnvEntry(a, "A=1", "K", value));
+        try testing.expectEqual(2, list.len);
+        try testing.expectEqualStrings(value, list[1].value);
+    }
 }

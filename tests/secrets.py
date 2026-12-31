@@ -146,6 +146,13 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-secrets-") as tmp:
     check("a reload keeps the value for scripts", (project / "after").read_text() == KEY)
     check("nothing on disk or on the wire holds a key", not leaked(KEY, TYPED), leaked(KEY, TYPED))
 
+    # --to keeps this away from the real keyring.
+    scripts.append(f"m.secret save CLAUDE_KEY=env:{name} --to kept.env")
+    chat.send("save it as CLAUDE_KEY")
+    turn(2)
+    check("a pasted key can be saved without the model seeing it", (project / "kept.env").read_text() == f"CLAUDE_KEY={KEY}\n"
+          and not leaked(KEY), requests[-1])
+
     chat.send("/settings\r")
     settle(.6)
     chat.send("hide secrets")

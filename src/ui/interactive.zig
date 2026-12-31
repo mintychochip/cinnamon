@@ -750,6 +750,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         if (!continued) for (state.secrets) |secret| {
             _ = try hidden.add(secret);
         };
+        if (!continued) for (state.located) |item| try hidden.hide(item.spec, item.value);
         for (state.inputs) |line| try ed.remember(line);
         try ed.deferred.appendSlice(gpa, state.typed);
         unsent = state.unsent;
@@ -758,7 +759,10 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         var note: []const u8 = if (continued) resumedNote(&note_buf, store) else "  Reloaded. The conversation continues.";
         if (connection.problem != null) {
             if (state.pinned != null) connection.carried = state;
-            if (connection.carried) |*kept| kept.secrets = &.{};
+            if (connection.carried) |*kept| {
+                kept.secrets = &.{};
+                kept.located = &.{};
+            }
         } else restoreConversation(agent, state) catch |err| switch (err) {
             error.HistoryMismatch => {
                 // What's saved stays as it was; this is another conversation.
@@ -1443,7 +1447,10 @@ fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connec
         .recent_edits = agent.recent_edits,
     };
     if (state.pinned) |*pinned| pinned.thinking = agent.thinkingLevel();
-    if (secrets.active) |hidden| state.secrets = hidden.items.items;
+    if (secrets.active) |hidden| {
+        state.secrets = hidden.items.items;
+        state.located = hidden.located.items;
+    }
     state.inputs = ed.history.items;
     state.unsent = unsent;
     state.session = session;

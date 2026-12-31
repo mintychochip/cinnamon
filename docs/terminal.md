@@ -494,9 +494,78 @@ again, even after `/resume`.
 
 This guards against accidents. It isn't a sandbox: scripts and subagents have the
 real value, and one that encodes it or sends it somewhere isn't stopped. It covers
-the composer, not `-p`, piped input or prompts from other clients. Muse Code gets
+what you enter in the composer, not `-p`, piped input or prompts from other clients. Muse Code gets
 the variables but runs its own tools, so their output isn't checked. Antigravity
 may not get the variables at all.
 
 Turn it off with **Hide secrets** in `/settings`, or
 `cmn settings set secrets off`.
+
+## Keys that already live somewhere
+
+You don't have to paste a key that's in `.env` or a password manager. Say where
+it is, or just name it, and cinnamon fetches it for the one command that needs it:
+
+    m.secret run STRIPE_KEY -- bash -c 'curl -u "$STRIPE_KEY:" https://api.stripe.com/v1/balance'
+
+The model works with names and places, never values. It has four commands for this:
+
+- `m.secret search stripe` finds keys by any words in their name or place. It looks
+  through the project's env files, your saved keys and the environment. Only when
+  nothing there matches does it look in `pass` and 1Password, which may ask you to
+  unlock it.
+- `m.secret save NAME=SOURCE` keeps a key for every project. Paste a key and say "save
+  this as `GITHUB_TOKEN`". It goes into your desktop keyring, through `secret-tool`,
+  or as plain text into a file only you can read when there's no keyring. The
+  answer says which. `--to .env` puts it in a project's env file instead, with a
+  warning if Git doesn't ignore that file. An existing key stays unless `--replace`
+  is given.
+- `m.secret run NAME -- COMMAND` gives one command the key.
+- `m.secret list` shows every name and place nearby.
+
+A bare name is looked up in the current folder's `.env.local`, `.env`, `.dev.vars` and
+`.envrc`, then in the folder cinnamon started in, then among your saved keys, then in
+the environment. A key can also name its source:
+
+- `NAME=apps/api/.env`, or `NAME=apps/api/.env#OTHER_NAME`
+- `NAME=op://Vault/item/field` for 1Password, through `op`
+- `NAME=pass:entry` for the first line of a `pass` entry
+- `NAME=keyring:service=github,user=me` for the desktop keyring, through `secret-tool`
+- `NAME=file:PATH` and `NAME=env:OTHER_NAME`
+- `NAME=-`, for `save` only, reads the value from a pipe, as in
+  `openssl rand -hex 32 | m.secret save SESSION_SECRET=- --to .env`
+
+Saved keys are listed in `~/.config/cinnamon/secrets.env`, which you can edit. It takes
+the same sources:
+
+    GITHUB_TOKEN=op://Private/GitHub/token
+    NPM_TOKEN=keyring:service=npm
+
+A project's `.env` can hold `op://` references too.
+
+Values from env files anywhere in the project, and from exported variables with
+names like `API_KEY`, are replaced in script output, so `cat .env` shows markers. So
+is any value `m.secret` has fetched. Base64, hex, URL-encoded and JSON-escaped copies
+are caught too, and so are long pieces of a key left by truncated or wrapped output.
+Each request is checked once more just before it's sent, which covers text that
+didn't come from a script, such as `AGENTS.md` or a background job's message.
+`m.write`, `m.edit` and `m.patch` refuse text that would put a marker in place of a
+key. This works in the composer, with `-p`, for subagents and over ACP. Turning
+**Hide secrets** off stops the automatic part; `m.secret` still hides what it fetches.
+
+Some things still get through:
+
+- Values under 8 characters or as simple as `postgres` aren't hidden, because that
+  would garble ordinary output. `m.secret` says so when it fetches one.
+- A key in an env file is recognized by a name like `..._KEY` or `..._TOKEN`, or by a
+  known format. One under a name like `STRIPE=` can show until `m.secret` fetches it.
+- Pieces shorter than 8 to 16 characters, depending on the key's length, stay visible.
+- A script can defeat this on purpose, by reversing or encrypting a key, or by sending
+  it somewhere itself.
+- Env files outside the project are hidden only when their path is in the script, or
+  after `m.secret` has used them. Within it, dependency and hidden folders aren't
+  searched, nor anything past 20,000 entries or six levels down. Other files that hold
+  keys, such as `~/.aws/credentials`, aren't searched at all.
+- A key `m.secret` fetched from a password manager is forgotten when cinnamon exits. If
+  a script saved it outside an env file, a later session can show it.
+- Muse Code and Antigravity run their own tools, so this doesn't cover them.

@@ -98,6 +98,7 @@ python3 tests/e2e.py           # the real terminal UI against a mock provider
 python3 tests/acp.py           # editor protocol
 python3 tests/skills.py        # skill loading; needs pexpect
 python3 tests/secrets.py       # hidden keys; needs pexpect
+python3 tests/secret_sources.py  # keys used by location
 python3 tests/lsp_rename.py    # language server renames
 tests/browser.sh               # real Chrome; needs bubblewrap
 python3 docs/build.py --check  # broken links and undocumented commands

@@ -33,6 +33,8 @@ pub const State = struct {
     /// Keys hidden from the conversation, which only a reload may carry:
     /// this file never touches a disk, and saved sessions leave them out.
     secrets: []const @import("secrets.zig").Secret = &.{},
+    /// Values `m.secret` fetched, so they stay hidden.
+    located: []const @import("secrets.zig").Located = &.{},
     /// Raw terminal bytes typed after `/reload`.
     typed: []const u8 = "",
     /// The saved conversation this one is, once it has been saved.

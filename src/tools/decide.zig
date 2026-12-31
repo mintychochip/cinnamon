@@ -503,10 +503,18 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     if (try stdin.isTty(io)) return .{ .ok = false, .text = "pipe in the text to decide about" };
     var buf: [4096]u8 = undefined;
     var reader = stdin.readerStreaming(io, &buf);
-    const state = reader.interface.allocRemaining(arena, .limited(max_state)) catch |e| switch (e) {
+    const piped = reader.interface.allocRemaining(arena, .limited(max_state)) catch |e| switch (e) {
         error.StreamTooLong => return .{ .ok = false, .text = "that's over 1 MB; pass only the part that matters" },
         else => return tools.failure(arena, "reading the text: {t}", .{e}),
     };
+    // The decision model may be remote, and this process is its last gate.
+    const secrets = @import("../ui/secrets.zig");
+    var store: secrets.Store = .{ .gpa = gpa, .io = io, .base = env, .setting = &saved.secrets };
+    defer store.deinit();
+    secrets.active = &store;
+    try store.adopt();
+    try secrets.learn(arena, "");
+    const state = try secrets.scrub(arena, piped);
     if (std.mem.trim(u8, state, " \t\r\n").len == 0) return .{ .ok = false, .text = "pipe in the text to decide about" };
 
     var a = auth.Auth.init(gpa, arena, io, env) catch |e| return tools.failure(arena, "credentials: {t}", .{e});

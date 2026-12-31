@@ -363,6 +363,7 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     // A composer means a user is there, which is the whole licence `m.ask`
     // needs; headless and subagent scripts never get the flag.
     const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", prelude, command });
+    try secrets.learn(arena, command);
     var child = try std.process.spawn(io, .{
         .argv = if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
         .environ_map = secrets.environment(),
@@ -448,6 +449,7 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     const term = try child.wait(io);
     var out = if (hooks.compact) try compact_out.finish() else try tail.finish();
     if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
+    try secrets.learn(arena, command);
     if (interrupt.requested()) {
         try out.appendSlice(arena, "[interrupted by the user]");
     } else if (timed_out) {
@@ -487,6 +489,20 @@ const Lines = struct {
                 break;
             };
             try l.append(rest[0..at]);
+            if (!l.dropping and try secrets.observe(l.arena, l.list.items)) {
+                std.crypto.secureZero(u8, l.list.items);
+                l.list.shrinkRetainingCapacity(0);
+                rest = rest[at + 1 ..];
+                continue;
+            }
+            // `m.verify` sends its arguments expanded, and a reviewer reads them.
+            if (!l.dropping) {
+                const clean = try secrets.scrub(l.arena, l.list.items);
+                if (clean.ptr != l.list.items.ptr) {
+                    l.list.clearRetainingCapacity();
+                    try l.list.appendSlice(l.arena, clean);
+                }
+            }
             if (!l.dropping) if (l.evidence) |e| e.observe(l.list.items);
             if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "merged\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
             l.list.shrinkRetainingCapacity(0);

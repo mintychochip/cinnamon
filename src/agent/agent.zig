@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const secrets = @import("../ui/secrets.zig");
 const interrupt = @import("../core/interrupt.zig");
 const json = @import("../core/json.zig");
 const image = @import("../ui/image.zig");
@@ -1422,7 +1423,7 @@ pub const Agent = struct {
             try w.writeAll(a.config.mode_fields);
             try w.writeAll(a.config.thinking_fields);
             try w.writeByte('}');
-            a.provider.stream(arena, w.buffered(), reply, a.out, sink, calls) catch |err| {
+            a.provider.stream(arena, try secrets.scrubRequest(arena, w.buffered()), reply, a.out, sink, calls) catch |err| {
                 if (err != error.Provider) return err;
                 const status = a.provider.status orelse 0;
                 // Retry only a pre-stream validation refusal naming this field.
@@ -1587,7 +1588,10 @@ pub const Agent = struct {
 
     fn message(a: *Agent, comptime role: []const u8, content: []const u8) !void {
         const w = &a.body.writer;
-        const text = if (content.len > 0) content else "[no response]";
+        // Clean here as well as in the request, so saved sessions are too.
+        var clean: std.heap.ArenaAllocator = .init(a.gpa);
+        defer clean.deinit();
+        const text = if (content.len > 0) try secrets.scrub(clean.allocator(), content) else "[no response]";
         try a.separator();
         switch (a.config.protocol) {
             .chat => {

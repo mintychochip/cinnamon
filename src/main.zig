@@ -599,12 +599,11 @@ pub fn main(init: std.process.Init) !u8 {
         try err.flush();
     };
 
-    var inherited: secrets.Store = .{ .gpa = init.gpa, .io = io, .base = init.environ_map };
+    var inherited: secrets.Store = .{ .gpa = init.gpa, .io = io, .base = init.environ_map, .setting = &saved.secrets };
     defer inherited.deinit();
-    if (options.agent) {
-        try inherited.adopt();
-        secrets.active = &inherited;
-    }
+    // The interactive session puts its own store in place of this one.
+    secrets.active = &inherited;
+    if (options.agent) try inherited.adopt();
 
     interrupt.install();
     if (interactive) {
@@ -923,6 +922,7 @@ test {
     _ = @import("provider/muse.zig");
     _ = @import("provider/antigravity.zig");
     _ = @import("provider/agy_acp.zig");
+    _ = @import("tools/secret.zig");
     _ = @import("provider/muse_diff.zig");
     _ = @import("ui/image.zig");
     _ = @import("ui/logos.zig");

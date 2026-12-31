@@ -91,7 +91,7 @@ const Entry = struct {
 /// scheduling and planning helpers. Adding a capability means adding a
 /// row here, not a schema to every request.
 const catalog = blk: {
-    var entries: [tools.natives.len + 11]Entry = undefined;
+    var entries: [tools.natives.len + 12]Entry = undefined;
     for (tools.natives, 0..) |native, i| entries[i] = .{
         .name = native.tool.name,
         .description = native.tool.description,
@@ -192,6 +192,14 @@ const catalog = blk: {
         .contract = "requires a language server; preview by default; line and UTF-8 byte column are 1-based",
         .example = "m.rename src/example.zig 12 7 newName",
         .concepts = "semantic refactor rename symbol identifier references cross-file workspace lsp language server",
+    };
+    entries[tools.natives.len + 11] = .{
+        .name = "secret",
+        .usage = @import("secret.zig").usage ++ "  (SOURCE: an env file, env:VAR such as a pasted key's env:SECRET_7F3A2C, op://…, pass:ENTRY, or - to save stdin; never read, print or ask for key values)",
+        .description = "Find, save and use keys without seeing them. search looks by words through the project's env files, the user's saved keys and the environment, then pass and 1Password. save keeps a key under NAME for every project, in the user's keyring, or in a project env file with --to; it won't overwrite one without --replace. run gives COMMAND the keys in its environment. A bare NAME is looked up in .env.local, .env, .dev.vars or .envrc, then the user's saved keys, then the environment. SOURCE is an env file (PATH, or PATH#KEY when the names differ), op://VAULT/ITEM/FIELD, pass:ENTRY, keyring:ATTRIBUTE=VALUE[,...], file:PATH, env:NAME, or for save - to read stdin. list shows every nearby name and place. Values are replaced by a marker in output.",
+        .contract = "never read, print or ask for key values. Search before asking where a key is. Save a pasted key with NAME=env:SECRET_…, the variable its marker names, and a generated one by piping it to NAME=-. Save or replace only when the user wants the key kept. Single-quote a shell command so that it, not the script, expands the variable",
+        .example = "m.secret search stripe\nm.secret run STRIPE_KEY -- bash -c 'curl -sS -u \"$STRIPE_KEY:\" https://api.stripe.com/v1/balance'\nm.secret save GITHUB_TOKEN=env:SECRET_7F3A2C\nopenssl rand -hex 32 | m.secret save SESSION_SECRET=- --to .env",
+        .concepts = "secret secrets key keys api token password credential credentials env dotenv inject environment save store remember keep add search find lookup locate where 1password op pass keyring vault login auth",
     };
     break :blk entries;
 };
@@ -2224,6 +2232,7 @@ const prelude_body =
     \\m.patch() { "$__cinnamon_exe" --cinnamon-tool patch "$@"; }
     \\m.rename() { "$__cinnamon_exe" --cinnamon-tool rename "$@"; }
     \\m.inspect() { "$__cinnamon_exe" --cinnamon-tool inspect "$@"; }
+    \\m.secret() { "$__cinnamon_exe" --cinnamon-tool secret "$@"; }
     \\m.web_search() { "$__cinnamon_exe" --cinnamon-tool web_search "$@"; }
     \\m.term() { "$__cinnamon_exe" --cinnamon-tool term "$@"; }
     \\m.decide() { "$__cinnamon_exe" --cinnamon-tool decide "$@"; }
@@ -2452,6 +2461,7 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     if (std.mem.eql(u8, args[0], "shell-native")) return pipeline.worker(arena, io, env, out, args[1..]);
     if (std.mem.startsWith(u8, args[0], "shell-")) return fast.run(arena, io, env, args[0][6..], args[1..]);
     if (std.mem.eql(u8, args[0], "rename")) return @import("lsp.zig").runRename(gpa, arena, io, env, out, err, args[1..]);
+    if (std.mem.eql(u8, args[0], "secret")) return @import("secret.zig").run(arena, io, env, out, err, args[1..]);
     if (std.mem.eql(u8, args[0], "vfs")) return @import("vfs.zig").run(arena, io, env, out, err, args[1..]);
     if (std.mem.eql(u8, args[0], "term-job")) return term_job.run(arena, io, env, args[1..]);
     if (std.mem.eql(u8, args[0], "waterfill")) {
@@ -2496,7 +2506,11 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
             return 1;
         };
     }
-    const result = if (std.mem.eql(u8, args[0], "ask"))
+    const hidden = @import("../ui/secrets.zig").hasMarker(content) or
+        (std.mem.eql(u8, args[0], "edit") and args.len == 4 and @import("../ui/secrets.zig").hasMarker(args[3]));
+    const result = if (hidden and !std.mem.eql(u8, args[0], "inbox"))
+        try tools.failure(arena, "nothing was written: the new text has a hidden secret's marker where the real value belongs. Edit only the other lines, or put the key there with m.secret save NAME=SOURCE --to FILE", .{})
+    else if (std.mem.eql(u8, args[0], "ask"))
         try ask.request(arena, io, args[1..])
     else if (std.mem.eql(u8, args[0], "inspect"))
         try @import("inspect.zig").run(arena, io, args[1..])
