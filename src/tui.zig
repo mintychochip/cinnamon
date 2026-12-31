@@ -1080,6 +1080,10 @@ pub const Editor = struct {
                 if (!on) if (e.snow) |*snow| snow.leave();
                 return null;
             },
+            .background => |rgb| {
+                e.term.background = rgb;
+                return null;
+            },
             .mouse => |m| {
                 try e.handleMouse(m);
                 return null;

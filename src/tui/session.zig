@@ -21,6 +21,8 @@ pub const Options = struct {
     hover: bool = false,
     /// Focus reports; `trackFocus` can change it later.
     focus: bool = false,
+    /// Ask once for the terminal's own background colour.
+    background: bool = false,
 };
 
 pub const Session = struct {
@@ -39,6 +41,9 @@ pub const Session = struct {
     /// What the terminal last reported, kept by whoever handles the events.
     /// Null until it says something, and plenty of terminals never do.
     focused: ?bool = null,
+    /// The terminal's background, kept the same way.
+    background: ?[3]u8 = null,
+    background_asked: bool = false,
     decoder: events.Decoder = .{},
     bytes: [4096]u8 = undefined,
     head: usize = 0,
@@ -108,6 +113,7 @@ pub const Session = struct {
         try s.enablePaste();
         try s.enableMouse();
         try s.enableFocus();
+        try s.askBackground();
     }
 
     const focus_off = "\x1b[?1004l";
@@ -133,6 +139,16 @@ pub const Session = struct {
         s.w.writeAll(focus_off) catch {};
         s.w.flush() catch {};
         s.focus_on = false;
+    }
+
+    /// The answer, if one comes, is a `background` event. Input has to be
+    /// raw by then, or the terminal would echo it.
+    fn askBackground(s: *Session) !void {
+        if (!s.options.background or s.background_asked) return;
+        s.background_asked = true;
+        s.decoder.awaiting_color = true;
+        try s.w.writeAll("\x1b]11;?\x1b\\");
+        try s.w.flush();
     }
 
     const text_pointer = "\x1b]22;text\x1b\\";
@@ -214,6 +230,7 @@ pub const Session = struct {
         try s.enablePaste();
         try s.enableMouse();
         try s.enableFocus();
+        try s.askBackground();
         try s.w.flush();
     }
 

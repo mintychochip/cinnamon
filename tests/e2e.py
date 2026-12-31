@@ -2399,6 +2399,26 @@ buf = b""
 seen = read_until("Headless.")
 proc.wait(timeout=5)
 check("headless output on a terminal carries none of it", b"\x1b[?1004" not in seen + buf and b"\x1b]" not in seen + buf, seen)
+# A reply sits one step off the background the terminal reports, and stays
+# plain when it reports none.
+ask = b"\x1b]11;?\x1b\\"
+for answer, colorterm in ((b"\x1b]11;rgb:1010/1414/1515\x1b\\", "truecolor"), (b"", "truecolor"), (b"", "")):
+    mock.reset([reply("Soft reply.")])
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    proc = spawn_tty(slave, environ={**env, "COLORTERM": colorterm})
+    os.close(slave)
+    buf = b""
+    startup = read_until("Ask cinnamon…") + collect(.2)
+    os.write(master, b"shade " + answer + b"it\r")
+    seen = read_until("Soft reply.") + collect(.4)
+    shaded = b"48;2;23;29;30" in seen
+    check(f"a reply's shade follows the terminal: {colorterm or 'no truecolor'}, {'answered' if answer else 'silent'}",
+          startup.count(ask) == (1 if colorterm else 0) and shaded == bool(answer)
+          and mock.requests[-1][0]["messages"][-1]["content"] == "shade it", (startup[-300:], seen[-600:], mock.requests[-1][0]["messages"][-1]))
+    os.write(master, b"/quit\r")
+    proc.wait(timeout=5)
+    os.close(master)
 # /undo and /diff: what turns changed, by whatever means, without a request.
 undo_repo = tmp / "undo-repo"
 (undo_repo / "sub").mkdir(parents=True)
@@ -2460,7 +2480,7 @@ send("/diff\r")
 seen = undo_plain(read_until("now executable") + collect(.5))
 check("/diff shows every change since the session started without a request",
       len(mock.requests) == undo_asked and all(t in seen for t in
-      ("2 added, 3 changed, 2 deleted", "Edit edited", "Write new file", "deleted     loose", "+ fresh", "- two", "mine")), seen)
+      ("2 added, 3 changed, 2 deleted", "Edit     edited", "Write    new file", "deleted     loose", "+ fresh", "- two", "mine")), seen)
 # Somebody else gets to a file first.
 (undo_repo / "second").write_text("theirs\n")
 send("/undo\r")
@@ -2929,10 +2949,10 @@ read_until("Ask cinnamon…")
 send("show the work\r")
 seen = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", read_until("Inline done."))
 check("reads and edits show inline, a subagent's edits included",
-      all(x in seen for x in ("● Read inline.txt:1-3".encode(), "● Edit inline.txt  +1 -1".encode(),
-                              b"2 - old line", b"2 + new line", "● Write made.txt  1 line".encode(),
-                              b"1 + hello", b"Edit inline.txt  +1 -1  subagent", b"1 + 1st"))
-      and seen.count(b"Read inline.txt") == 1, seen)
+      all(re.search(x.encode(), seen) for x in (
+          "✓ Read     inline\\.txt:1-3", "✓ Edit     inline\\.txt +\\+1 -1", "2 - old line", "2 \\+ new line",
+          "✓ Write    made\\.txt +1 line", "1 \\+ hello", "✓ Edit     inline\\.txt  subagent +\\+1 -1", "1 \\+ 1st"))
+      and seen.count(b"Read     inline.txt:") == 1, seen)
 check("a finished subagent shows its model, then its task below",
       re.search("✓ Subagent  Mock 1 · .*\\s+child edit\\s".encode(), seen) and b"system prompt" not in seen, seen)
 check("inline rendering leaves results and the script's own fd 3 alone",
@@ -4245,7 +4265,7 @@ lines = pump("show less")
 history = screen.scrollback + lines
 check("a click opens the fold, whole and in order, through scrollback",
       [x.split("+ ")[1] for x in history if "+ fold " in x] == body.split("\n")
-      and sum("Write folded.txt" in x for x in history) == 1
+      and sum("Write    folded.txt" in x for x in history) == 1
       and sum("After the fold." in x for x in history) == 1
       and lines[20].startswith("╭") and lines[22].startswith("╰"), history)
 mouse(64, 10)
@@ -4260,14 +4280,14 @@ check("a click in the scrolled view folds it again above the same composer",
       and lines[20].startswith("╭") and lines[22].startswith("╰"), lines)
 # While a tool runs, with rows after the card and live ones under it.
 send("again\r")
-pump("Write last.txt", settle=.5)
+pump("Write    last.txt", settle=.5)
 rows = lambda: [x for x in screen.lines()[:19] if "Running" not in x]
 before = rows()
 click("… 3 more lines")
 lines = pump("show less", settle=.4)
 check("a card opens under a running tool and keeps the rows after it",
-      [x.split("+ ")[1] for x in lines[row_of("Write small.txt") + 1:row_of("show less")]] == list("123456789")
-      and row_of("Write last.txt") > row_of("show less") and lines[20].startswith("╭"), lines)
+      [x.split("+ ")[1] for x in lines[row_of("Write    small.txt") + 1:row_of("show less")]] == list("123456789")
+      and row_of("Write    last.txt") > row_of("show less") and lines[20].startswith("╭"), lines)
 click("show less")
 mouse(35, 0)
 pump("… 3 more lines", settle=.4)

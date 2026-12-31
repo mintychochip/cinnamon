@@ -87,6 +87,9 @@ pub const Output = struct {
     /// Pictures the transcript can show. Interactive sets it; every
     /// other mode keeps image Markdown exactly as it arrived.
     pictures: ?*tui.Pictures = null,
+    /// The terminal's background once it has said, which replies sit one
+    /// step off. Without one they stay plain.
+    background_color: ?*const ?[3]u8 = null,
     /// Provider logos for subagent rows, where the terminal draws them.
     icons: ?*logos.Icons = null,
     /// Where clipboard pastes live, so a prompt can show its own.
@@ -533,6 +536,7 @@ pub const Output = struct {
                     if (o.markdownOf().mermaidBlock(contentCols(cols), t.diagram) catch return error.WriteFailed) |block| {
                         var placed = block;
                         placed.blank_before = o.tty.last == .text;
+                        placed.section = true;
                         try o.commitBlock(cols, placed, t.diagram);
                     }
                 }
@@ -750,7 +754,7 @@ pub const Output = struct {
         if (std.mem.eql(u8, "at", action)) {
             if (list.count == 0) return false;
             const n = std.fmt.parseInt(usize, rest, 10) catch return false;
-                if (n < 1 or n > list.count) return false;
+            if (n < 1 or n > list.count) return false;
             list.current = n - 1;
             list.done = false;
             return true;
@@ -1403,9 +1407,16 @@ pub const Output = struct {
         if (rest.len == 0 and o.markdownOf().held == null) {
             if (o.tty.typing.pending() and o.markdownOf().fence == null) {
                 const cols = o.transcriptCols();
-                _ = try o.beginFrame(cols, 1);
-                try o.setLive(1, .text);
-                try o.drawCaret(cols - contentCols(cols));
+                const view = try o.beginFrame(cols, 1);
+                const x = cols - contentCols(cols);
+                if (o.replyShade()) |shade| {
+                    _ = view.text(x, 0, "█", caret_style) catch return error.WriteFailed;
+                    shadeRows(view, 0, shade);
+                    try o.setLive(1, .text);
+                } else {
+                    try o.setLive(1, .text);
+                    try o.drawCaret(x);
+                }
             }
             return;
         }
@@ -1452,17 +1463,31 @@ pub const Output = struct {
                 b.word_tail = tail;
                 b.rows = tui.measureSpans(contentCols(cols) - b.x, b.spans, .{ .wrap = b.wrap, .hanging = b.hanging, .word_tail = tail });
             }
-            try o.setLive(try o.drawBlock(cols, b), .text);
+            // Measured before its shade, which would fill the last row.
+            const plain = try o.layBlock(cols, b, o.blockTop(b), o.tty.gutter, 0);
+            if (!caret) if (o.blockShade(b)) |shade| shadeRows(plain, shadeTop(b, o.blockTop(b), o.tty.gutter), shade);
+            try o.setLive(plain.rows, .text);
             if (caret) {
                 const frame = &o.tty.live_frame.?;
                 const used = lastRowCols(frame.written());
                 // Markdown strips trailing prose spaces. Restore only those
                 // missing from the live spans, not spaces already drawn.
                 var gap = if (std.meta.eql(last.style, tui.Style{})) @max(spaces, trailing) else spaces -| trailing;
-                if (used + gap >= cols or ((spaces != 0 or trailing != 0) and used + gap + tail > cols)) {
+                const wraps = used + gap >= cols or ((spaces != 0 or trailing != 0) and used + gap + tail > cols);
+                if (wraps) gap = @min(cols - 1, cols - contentCols(cols) + b.x + b.hanging);
+                // A shaded row fills its width, so the caret goes in the
+                // canvas with the words rather than after them.
+                if (o.blockShade(b)) |shade| {
+                    const top = o.blockTop(b);
+                    const view = try o.layBlock(cols, b, top, o.tty.gutter, @intFromBool(wraps));
+                    _ = view.text(if (wraps) gap else used + gap, view.rows - 1, "█", caret_style) catch return error.WriteFailed;
+                    shadeRows(view, shadeTop(b, top, o.tty.gutter), shade);
+                    try o.setLive(view.rows, .text);
+                    return;
+                }
+                if (wraps) {
                     try frame.writer.writeByte('\n');
                     o.tty.live_rows += 1;
-                    gap = @min(cols - 1, cols - contentCols(cols) + b.x + b.hanging);
                 }
                 try o.drawCaret(gap);
             }
@@ -1530,7 +1555,40 @@ pub const Output = struct {
     }
 
     fn drawBlockAt(o: *Output, cols: usize, block: tui.markdown.Block, top: usize, gutter: bool) Writer.Error!usize {
-        const view = try o.beginFrame(cols, top + block.rows);
+        const view = try o.layBlock(cols, block, top, gutter, 0);
+        if (o.blockShade(block)) |shade| shadeRows(view, shadeTop(block, top, gutter), shade);
+        return view.rows;
+    }
+
+    const caret_style: tui.Style = .{ .fg = .{ .rgb = .{ 92, 224, 188 } } };
+
+    fn replyShade(o: *const Output) ?tui.Shade {
+        const known = o.background_color orelse return null;
+        return theme.replyShade(known.* orelse return null);
+    }
+
+    /// Pictures and rules stand between shaded rows on the terminal's own
+    /// background.
+    fn blockShade(o: *const Output, block: tui.markdown.Block) ?tui.Shade {
+        if (block.picture != null or block.image != null or block.rule) return null;
+        return o.replyShade();
+    }
+
+    /// The gap above a new section stays clear, which is what separates
+    /// it; a blank row inside one is shaded with it.
+    fn shadeTop(block: tui.markdown.Block, top: usize, gutter: bool) usize {
+        return if (block.section or gutter) top else 0;
+    }
+
+    /// Starts a cell left of the text, clear of the gutter's marker.
+    fn shadeRows(view: tui.View, top: usize, shade: tui.Shade) void {
+        const x = view.cols -| contentCols(view.cols) -| 1;
+        view.sub(x, top, view.cols, view.rows).tint(shade);
+    }
+
+    /// Draws a block without its shade, over `spare` empty rows.
+    fn layBlock(o: *Output, cols: usize, block: tui.markdown.Block, top: usize, gutter: bool, spare: usize) Writer.Error!tui.View {
+        const view = try o.beginFrame(cols, top + block.rows + spare);
         const marker = Gutter.marker(cols, 0);
         if (block.timeline != .none and cols > 2) {
             const first = if (block.timeline == .start) top else 0;
@@ -1542,7 +1600,7 @@ pub const Output = struct {
         if (gutter and cols > 2) _ = view.text(marker, top, "●", .{ .fg = .{ .indexed = 141 }, .bold = true }) catch return error.WriteFailed;
         const width = contentCols(cols);
         block.draw(view.sub(cols - width, top, width, block.rows)) catch return error.WriteFailed;
-        return view.rows;
+        return view;
     }
 
     // -- Activity -------------------------------------------------------
@@ -1653,6 +1711,7 @@ pub const Output = struct {
         entry.kind = kind;
         entry.depth = depth;
         entry.started = o.tty.now;
+        entry.took = null;
         entry.context = 0;
         entry.step.clearRetainingCapacity();
         entry.model.clearRetainingCapacity();
@@ -1714,7 +1773,7 @@ pub const Output = struct {
         for (o.tty.activities.items[0..o.tty.active]) |*entry| {
             const end = try o.drawMetrics(view, row, entry, window);
             const queued = entry.preview != null and o.tty.phase == null;
-            try drawActivity(view, end, row, entry, if (queued) "○" else o.tty.frame(), if (queued) dim_style else .{ .fg = .{ .indexed = 215 } }, "", o.tty.started != null and entry.preview == null);
+            try drawActivity(view, end, row, entry, if (queued) "○" else o.tty.frame(), if (queued) dim_style else .{ .fg = .{ .indexed = 215 } }, dim_style, "", o.tty.started != null and entry.preview == null);
             row += activityRows(entry);
         }
         try o.setLive(rows, .activity);
@@ -1735,42 +1794,69 @@ pub const Output = struct {
 
     fn drawCommitted(o: *Output, cols: usize, entry: *const Activity, ok: bool, suffix: []const u8, top: usize) Writer.Error!void {
         const icon = if (ok) "✓" else "✗";
-        const style: tui.Style = if (ok) .{ .fg = .green } else .{ .fg = .red, .bold = true };
+        const style: tui.Style = if (ok) dim_style else .{ .fg = .red, .bold = true };
+        const verb_style = if (ok) dim_style else failed_style;
         const x = Gutter.marker(cols, entry.depth);
         const raw = std.mem.trim(u8, entry.name.items, " \t\r\n");
         const name_width = @min(nameRoom(entry, cols), @min(tui.textWidth(raw), cols -| (x + Gutter.step)));
         const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
         const detail_x = x + Gutter.step + name_width + 2;
         const suffix_width = tui.textWidth(suffix);
-        const looks_x = x + Gutter.step + "Execute".len + 2;
+        const looks_x = x + Gutter.step + verb_cols;
+        var took_buf: [32]u8 = undefined;
+        const took = if (entry.took) |ms| text: {
+            var w = Writer.fixed(&took_buf);
+            duration(&w, ms) catch unreachable;
+            break :text w.buffered();
+        } else "";
         if (suffix.len == 0 and cols >= looks_x + 12 and isLooking(entry, detail)) {
             var looks: [16]ActionLine = undefined;
-            const shown = actionLines(detail, cols - looks_x, &looks);
+            const room = cols - looks_x;
+            var shown = actionLines(detail, room, &looks);
+            // The time belongs to what ran, not to what was only read.
+            const ran = took.len > 0 and room >= took.len + 24 and for (shown) |line| {
+                if (std.mem.eql(u8, line.label, "Execute")) break true;
+            } else false;
+            if (ran) shown = actionLines(detail, room - took.len - 2, &looks);
+            var timed = !ran;
             const view = try o.beginFrame(cols, top + shown.len);
             _ = view.text(x, top, icon, style) catch return error.WriteFailed;
             for (shown, top..) |line, row| {
-                _ = view.text(x + Gutter.step, row, line.label, dim_style) catch return error.WriteFailed;
-                const place = view.sub(looks_x, row, cols - looks_x, 1);
-                const used = if (line.text.len > 0) drawDetail(place, entry, detail, line.text) catch return error.WriteFailed else 0;
-                _ = place.text(used, 0, line.gap(), dim_style) catch return error.WriteFailed;
-                _ = place.text(used + tui.textWidth(line.gap()), 0, line.note, dim_style) catch return error.WriteFailed;
+                _ = view.text(x + Gutter.step, row, line.label, if (row == top) verb_style else dim_style) catch return error.WriteFailed;
+                const place = view.sub(looks_x, row, room, 1);
+                var used = if (line.text.len > 0) drawDetail(place, entry, detail, line.text) catch return error.WriteFailed else 0;
+                if (line.note.len > 0 and line.note[0] != '+') {
+                    drawNote(place, 0, used, noteEdge(cols) - looks_x, line.note) catch return error.WriteFailed;
+                } else {
+                    used += place.text(used, 0, line.gap(), dim_style) catch return error.WriteFailed;
+                    used += place.text(used, 0, line.note, dim_style) catch return error.WriteFailed;
+                }
+                if (!timed and std.mem.eql(u8, line.label, "Execute")) {
+                    drawNote(place, 0, used, noteEdge(cols) - looks_x, took) catch return error.WriteFailed;
+                    timed = true;
+                }
             }
             return;
         }
-        const room = if (cols > detail_x) cols - detail_x else 0;
+        const whole = if (cols > detail_x) cols - detail_x else 0;
+        const reserve = if (took.len > 0 and detail.len > 0 and whole >= took.len + 24) took.len + 2 else 0;
+        const room = whole - reserve;
         // A subagent's task is a whole prompt, so only its start shows.
         const fits_one = entry.kind == .agent or detail.len == 0 or room == 0 or
             (std.mem.findScalar(u8, detail, '\n') == null and
                 tui.textWidth(detail) + (if (suffix.len > 0) suffix_width else 0) <= room);
         if (fits_one or room < 12) {
             const view = try o.beginFrame(cols, top + activityRows(entry));
-            return drawActivity(view, cols, top, entry, icon, style, suffix, false);
+            try drawActivity(view, cols - reserve, top, entry, icon, style, verb_style, suffix, false);
+            if (reserve > 0) drawNote(view, top, detail_x + tui.textWidth(detail), noteEdge(cols), took) catch return error.WriteFailed;
+            return;
         }
         var lines: [16][]const u8 = undefined;
         const count = wrapActivityDetail(detail, room, suffix_width, &lines);
         const view = try o.beginFrame(cols, top + count);
         _ = view.text(x, top, icon, style) catch return error.WriteFailed;
-        _ = tui.drawPreview(view.sub(x + Gutter.step, top, @min(nameRoom(entry, cols), cols -| (x + Gutter.step)), 1), raw, dim_style) catch return error.WriteFailed;
+        _ = tui.drawPreview(view.sub(x + Gutter.step, top, @min(nameRoom(entry, cols), cols -| (x + Gutter.step)), 1), raw, verb_style) catch return error.WriteFailed;
+        if (reserve > 0) drawNote(view, top, detail_x + @min(room, tui.textWidth(lines[0])), noteEdge(cols), took) catch return error.WriteFailed;
         for (lines[0..count], 0..) |line, i| {
             const is_last = i + 1 == count;
             if (is_last and suffix.len > 0 and room > suffix_width + 4) {
@@ -2060,14 +2146,15 @@ pub const Output = struct {
         const hidden = r.hidden();
         const view = try o.beginFrame(cols, top + 1 + r.count() + @intFromBool(hidden > 0 or fold.open));
 
-        // The bullet sits in the column the tool row's icon uses.
-        if (cols > Gutter.step) _ = view.text(Gutter.marker(cols, r.depth), top, "●", if (r.kind == .read) dim_style else .{ .fg = .green }) catch return error.WriteFailed;
+        // A file row reads like any other tool's: same mark, same columns.
+        if (cols > Gutter.step) _ = view.text(Gutter.marker(cols, r.depth), top, "✓", dim_style) catch return error.WriteFailed;
         const verb = switch (r.kind) {
             .read => "Read ",
             .write => "Write ",
             .edit => "Edit ",
         };
-        var col = x + (view.text(x, top, verb, .{ .bold = true }) catch return error.WriteFailed);
+        var col = x + (view.text(x, top, verb, dim_style) catch return error.WriteFailed);
+        if (cols >= x + verb_cols + 12) col = x + verb_cols;
         var buf: [64]u8 = undefined;
         var removed_buf: [16]u8 = undefined;
         // An edit's line numbers are already beside its lines.
@@ -2079,16 +2166,26 @@ pub const Output = struct {
         const removed = if (r.kind != .edit or r.removed == 0) "" else std.fmt.bufPrint(&removed_buf, " -{d}", .{r.removed}) catch unreachable;
         const owner = if (r.depth > 0) "  subagent" else "";
         col += try drawPath(view, col, top, cols -| (col + tui.textWidth(where) + removed.len + owner.len), r.path);
-        col += view.text(col, top, where, if (r.kind == .edit) .{ .fg = .green } else dim_style) catch return error.WriteFailed;
-        col += view.text(col, top, removed, .{ .fg = .red }) catch return error.WriteFailed;
-        col += view.text(col, top, owner, dim_style) catch return error.WriteFailed;
+        const counts = tui.textWidth(where) + removed.len;
+        var edge = noteEdge(cols);
         const display = o.tty.stats;
         if (display.enabled and display.headers and usage.shown(display)) {
             var label_buf: [128]u8 = undefined;
             var label = Writer.fixed(&label_buf);
             usage.write(&label, display) catch unreachable;
             const right = cols -| tui.textWidth(label.buffered());
-            if (right >= col + 2) _ = view.text(right, top, label.buffered(), dim_style) catch return error.WriteFailed;
+            if (right >= col + owner.len + counts + 2) {
+                _ = view.text(right, top, label.buffered(), dim_style) catch return error.WriteFailed;
+                edge = @min(edge, right - 2);
+            }
+        }
+        // A read's lines are part of what was read, so they stay with the path.
+        if (r.kind == .read) col += view.text(col, top, where, dim_style) catch return error.WriteFailed;
+        col += view.text(col, top, owner, dim_style) catch return error.WriteFailed;
+        if (r.kind != .read) {
+            col = @max(col, edge -| counts);
+            col += view.text(col, top, where, if (r.kind == .edit) .{ .fg = .green } else dim_style) catch return error.WriteFailed;
+            _ = view.text(col, top, removed, .{ .fg = .red }) catch return error.WriteFailed;
         }
 
         var it = r.iterator();
@@ -2340,6 +2437,10 @@ pub const Output = struct {
             break :spare slot;
         };
         const cols = o.transcriptCols();
+        if (at != null and o.tty.started != null) {
+            const ms = o.tty.now - entry.started;
+            if (ms >= std.time.ms_per_s) entry.took = @intCast(ms);
+        }
         try o.commitActivity(cols, entry, ok, "");
         if (!ok) try o.failureTail(cols, entry.depth, trimmed);
         if (ok and std.mem.startsWith(u8, entry.detail.items, "Find \"") and
@@ -2438,7 +2539,7 @@ pub const Output = struct {
         for (shown, 0..) |line, i| {
             const spans = failureSpans(line, i == 0 and count > shown.len);
             for (0..rows[i]) |r| {
-                if (rail < cols) _ = view.text(rail, row + r, "│", .{ .fg = .red, .dim = true }) catch return error.WriteFailed;
+                if (rail < cols) _ = view.text(rail, row + r, "┃", failed_style) catch return error.WriteFailed;
             }
             _ = tui.drawSpans(view.sub(x, row, cols - x, rows[i]), spans.slice(), spans.options()) catch return error.WriteFailed;
             if (full[i] > rows[i]) _ = view.text(cols - 1, row + rows[i] - 1, "…", dim_style) catch return error.WriteFailed;
@@ -3073,6 +3174,7 @@ pub const Output = struct {
                     block.rows = tui.measureSpans(width - block.x, block.spans, .{ .wrap = block.wrap, .hanging = block.hanging });
                 }
                 block.timeline = b.block.timeline;
+                block.section = b.block.section;
                 _ = try o.drawBlockAt(cols, block, b.top, b.gutter);
             },
             .activity => |a| try o.drawCommitted(cols, &a.entry, a.ok, a.suffix, a.top),
@@ -3382,7 +3484,27 @@ const Activity = struct {
     /// What a subagent runs on, once it has said.
     model: std.ArrayList(u8) = .empty,
     logo: ?*const logos.Icon = null,
+    /// How long a finished command ran, once that is worth saying.
+    took: ?u64 = null,
 };
+
+/// The verbs share a column as wide as the longest, so what they acted on
+/// lines up whichever tool it was.
+const verb_cols = "Execute".len + 2;
+
+/// Counts and times line up on the right, but not so far off in a wide
+/// terminal that the eye loses the row they belong to.
+fn noteEdge(cols: usize) usize {
+    return @min(cols, 100);
+}
+
+/// A dim note at `edge`, or two cells after a row that runs past it.
+fn drawNote(view: tui.View, row: usize, used: usize, edge: usize, text: []const u8) !void {
+    const at = if (used == 0) 0 else @max(used + 2, @min(edge, view.cols) -| tui.textWidth(text));
+    if (at < view.cols) _ = try view.text(at, row, text, dim_style);
+}
+
+const failed_style: tui.Style = .{ .fg = .red };
 
 /// A machine name as the label a person reads: `bash` becomes `Bash`.
 /// It rewrites the buffer in
@@ -3905,7 +4027,7 @@ fn actionLines(detail: []const u8, room: usize, out: *[16]ActionLine) []const Ac
 /// One activity row that fits in cells however long or hostile the
 /// model's tool name and summary are, with the suffix kept when there's
 /// room for it to mean anything.
-fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity, icon: []const u8, style: tui.Style, suffix: []const u8, running: bool) Writer.Error!void {
+fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity, icon: []const u8, style: tui.Style, verb_style: tui.Style, suffix: []const u8, running: bool) Writer.Error!void {
     const x = Gutter.marker(cols, entry.depth);
     _ = view.text(x, row, icon, style) catch return error.WriteFailed;
     var cursor = x + Gutter.step;
@@ -3920,7 +4042,7 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
     // emphasis follows the detail.
     const name_room = @min(nameRoom(entry, cols), cols - cursor);
     const role_at = if (entry.kind == .agent) std.mem.findScalar(u8, name, '(') orelse name.len else name.len;
-    cursor += tui.drawPreview(view.sub(cursor, row, name_room, 1), name[0..role_at], dim_style) catch return error.WriteFailed;
+    cursor += tui.drawPreview(view.sub(cursor, row, name_room, 1), name[0..role_at], verb_style) catch return error.WriteFailed;
     if (role_at < name.len and name_room > role_at)
         cursor += tui.drawPreview(view.sub(cursor, row, name_room - role_at, 1), name[role_at..], roleStyle(std.mem.trim(u8, name[role_at..], "()"))) catch return error.WriteFailed;
     const detail = if (glance) |g| g.first.text else whole;
@@ -5115,7 +5237,7 @@ test "the terminal keeps the conversation and failure tails, not machinery" {
     try expectPlain(rendered, "    ✓ Subagent · 1.2s\n      inspect parser\n");
     try expectPlain(rendered, "  ✓ Execute  ls src …\n");
     // The reply first appears live, then commits in the same place.
-    try expectPlain(rendered, "  ✗ Execute  zig build\n    │ … src/a.zig:1: error: nope\n    │ const x = y;\n    │ [exited with code 3]\n\n  ● Fixed.");
+    try expectPlain(rendered, "  ✗ Execute  zig build\n    ┃ … src/a.zig:1: error: nope\n    ┃ const x = y;\n    ┃ [exited with code 3]\n\n  ● Fixed.");
     try testing.expect(std.mem.endsWith(u8, rendered, "  ● Fixed.\n\n"));
 }
 
@@ -5159,6 +5281,39 @@ test "interrupted turns defer to the notice and machine events stay complete" {
     try o.emit(.{ .tool_end = .{ .id = "1", .name = "execute", .ok = true, .output = "full output\n" } });
     try testing.expect(std.mem.find(u8, out.buffered(), "full reasoning") != null);
     try testing.expect(std.mem.find(u8, out.buffered(), "full output") != null);
+}
+
+test "replies sit on a soft shade once the terminal says its background" {
+    const testing = std.testing;
+    var buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    theme.setShading(.rgb);
+    defer theme.setShading(.indexed);
+    var terminal_color: ?[3]u8 = null;
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = testing.allocator, .background_color = &terminal_color };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 40, .rows = 24 };
+    const bg = "48;2;23;29;30";
+    try o.emit(.{ .text = "Plain.\n" });
+    try testing.expect(std.mem.find(u8, out.buffered(), "48;2;") == null);
+    terminal_color = .{ 16, 20, 21 };
+    try o.emit(.{ .text = "Intro.\n\nMore.\n## Next\nBody.\n\n---\nLast" });
+    // The live row is shaded before it settles, so it doesn't flash.
+    try testing.expect(std.mem.find(u8, o.tty.live_frame.?.written(), bg) != null);
+    try o.emit(.done);
+
+    var md = tui.Markdown.init(testing.allocator);
+    defer md.deinit();
+    var shaded: std.ArrayList(u8) = .empty;
+    defer shaded.deinit(testing.allocator);
+    var lines = std.mem.splitScalar(u8, "Intro.\n\nMore.\n## Next\nBody.\n\n---\nLast", '\n');
+    while (lines.next()) |line| if (try md.push(Output.contentCols(40), line, false)) |block| {
+        const rows = try o.drawBlockAt(40, block, @intFromBool(block.blank_before), false);
+        var it = std.mem.splitScalar(u8, try o.frameBytes(), '\n');
+        for (0..rows) |_| try shaded.append(testing.allocator, if (std.mem.find(u8, it.next().?, bg) != null) '#' else '.');
+    };
+    // Intro, its gap, More | clear gap, Next, Body | gap, rule | Last.
+    try testing.expectEqualStrings("###.##..#", shaded.items);
 }
 
 test "numbered reply headings connect through paragraphs, bullets and code" {
@@ -5284,13 +5439,13 @@ test "activity gets room after narration and failure tails wrap" {
 
     const rendered = plainText(out.buffered(), &plain_buf);
     try testing.expect(std.mem.startsWith(u8, rendered, "  ⠋ Execute  zig build"));
-    try expectPlain(rendered, "  ✗ Execute  zig build\n    │ src/renderer.zig:123: error: the compiler diagnostic is much longer than\n    │ a narrow terminal can show\n    │ [exited with code 3]\n\n");
+    try expectPlain(rendered, "  ✗ Execute  zig build\n    ┃ src/renderer.zig:123: error: the compiler diagnostic is much longer than\n    ┃ a narrow terminal can show\n    ┃ [exited with code 3]\n\n");
     // One blank after narration, then tools stay tight among themselves.
     try expectPlain(rendered, "  ● Trying again.\n\n  ⠋ Execute  one");
     try expectPlain(rendered, "  ✓ Execute  one\n  ⠋ Execute  two");
     // Wrapped diagnostic and exit status, plus the huge line capped at
     // three rows and its exit status: seven railed rows and no flood.
-    try testing.expectEqual(@as(usize, 7), std.mem.count(u8, rendered, "│"));
+    try testing.expectEqual(@as(usize, 7), std.mem.count(u8, rendered, "┃"));
 }
 
 test "the unterminated line stays live and commits when the turn moves on" {
@@ -5650,7 +5805,7 @@ test "a script that only looks says Read and Search, not Execute" {
     var plain_buf: [32768]u8 = undefined;
     const rendered = plainText(out.written(), &plain_buf);
     try expectPlain(rendered, "⠋ Read  src/a.zig (2 parts, 80 lines) · +5 more");
-    try expectPlain(rendered, "  ✓ Read     src/a.zig  2 parts, 80 lines\n             b.zig:1–9\n    Search   \"todo\" in tests · +3 more\n");
+    try expectPlain(rendered, "  ✓ Read     src/a.zig                                        2 parts, 80 lines\n             b.zig:1–9\n    Search   \"todo\" in tests · +3 more\n");
     try expectPlain(rendered, "  ✓ Read     c.zig\n    Execute  zig build test\n");
 }
 
@@ -6201,6 +6356,63 @@ test "a subagent shows its role, logo and model, with its task below" {
     try testing.expect(o.findActivity(.agent, "103").?.logo == null);
 }
 
+test "every tool row shares one mark, one verb style and one right edge" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var plain: [16384]u8 = undefined;
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    const pad = struct {
+        fn row(comptime left: []const u8, comptime right: []const u8, comptime cols: usize) []const u8 {
+            // The mark is three bytes and one cell.
+            const gap: [cols + 2 - left.len - right.len]u8 = @splat(' ');
+            return left ++ gap ++ right;
+        }
+    }.row;
+
+    for ([_][]const u8{ "edit", "write", "read" }, [_][]const u8{ "Edit     ", "Write    ", "Read     " }) |kind, verb| {
+        var buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "{s}\t7\t0\t1\t3\ta.txt\t0\t1\t+x", .{kind});
+        try o.drawChange(80, change.Report.parse(line) orelse continue, 0, .{}, .{});
+        const styled = try o.frameBytes();
+        try testing.expect(std.mem.find(u8, styled, "●") == null);
+        var want: [32]u8 = undefined;
+        try expectPlain(plainText(styled, &plain), try std.fmt.bufPrint(&want, "  ✓ {s}a.txt", .{verb}));
+    }
+
+    var entry: Activity = .{ .took = 3800 };
+    defer entry.name.deinit(testing.allocator);
+    defer entry.detail.deinit(testing.allocator);
+    try entry.name.appendSlice(testing.allocator, "Execute");
+    try entry.detail.appendSlice(testing.allocator, "zig build test");
+    try o.drawCommitted(80, &entry, true, "", 0);
+    try expectPlain(plainText(try o.frameBytes(), &plain), pad("  ✓ Execute  zig build test", "3.8s", 80));
+    // A wide terminal doesn't pull the time away from its command.
+    try o.drawCommitted(160, &entry, true, "", 0);
+    try expectPlain(plainText(try o.frameBytes(), &plain), pad("  ✓ Execute  zig build test", "3.8s", 100));
+    // Only a failure colours the verb.
+    try testing.expect(std.mem.find(u8, try o.frameBytes(), "\x1b[31m") == null);
+    try o.drawCommitted(80, &entry, false, "", 0);
+    try testing.expect(std.mem.find(u8, try o.frameBytes(), "\x1b[31mExecute") != null);
+
+    // The time goes on what ran, and a long command wraps short of it.
+    entry.detail.clearRetainingCapacity();
+    try entry.detail.appendSlice(testing.allocator, "read a.zig · zig build test");
+    try o.drawCommitted(80, &entry, true, "", 0);
+    try expectPlain(plainText(try o.frameBytes(), &plain), "a.zig\n" ++ comptime pad("    Execute  zig build test", "3.8s", 78));
+    entry.detail.clearRetainingCapacity();
+    try entry.detail.appendSlice(testing.allocator, "echo");
+    for (0..40) |_| try entry.detail.appendSlice(testing.allocator, " word");
+    for ([_]usize{ 1, 2, 8, 20, 44, 80 }) |cols| {
+        try o.drawCommitted(cols, &entry, true, "", 0);
+        var rows = std.mem.splitScalar(u8, plainText(try o.frameBytes(), &plain), '\n');
+        const first = rows.next().?;
+        try testing.expectEqual(cols >= 44, std.mem.endsWith(u8, first, "  3.8s"));
+    }
+}
+
 test "file headers right align request stats and leave them off narrow or delegated rows" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
@@ -6228,11 +6440,11 @@ test "file headers right align request stats and leave them off narrow or delega
     o.setStats(.{});
     const wide = plainText(try o.itemBytes(80, item), &plain);
     const header = wide[item.change.top..std.mem.findScalarPos(u8, wide, item.change.top, '\n').?];
-    try testing.expect(std.mem.startsWith(u8, header, "  ● Edit src/a.zig  +1 -1"));
-    try testing.expect(std.mem.endsWith(u8, header, label));
+    try testing.expect(std.mem.startsWith(u8, header, "  ✓ Edit     src/a.zig  "));
+    try testing.expect(std.mem.endsWith(u8, header, "  +1 -1  " ++ label));
     try testing.expectEqual(@as(usize, 80), tui.textWidth(header));
     const narrow = plainText(try o.itemBytes(29, item), &plain);
-    try expectPlain(narrow, "● Edit src/a.zig  +1 -1");
+    try expectPlain(narrow, "  ✓ Edit     src/a.zig  +1 -1");
     try testing.expect(std.mem.find(u8, narrow, label) == null);
     o.setStats(.{ .headers = false });
     try testing.expect(std.mem.find(u8, plainText(try o.itemBytes(80, item), &plain), label) == null);
@@ -6264,7 +6476,7 @@ test "file changes settle inline, bounded, and redraw at another width" {
     try Output.childProgress(&o, edit);
     try testing.expect(std.mem.find(u8, out.written(), "\x1b[2J") == null);
     const seen = plainText(out.written(), &plain);
-    for ([_][]const u8{ "● Edit src/a.zig  +5 -1", "12 -     old", "12 +     new", "… 4 more changed lines" }) |wanted|
+    for ([_][]const u8{ "  ✓ Edit     src/a.zig                                                    +5 -1", "12 -     old", "12 +     new", "… 4 more changed lines" }) |wanted|
         try expectPlain(seen, wanted);
     for ([_]usize{ 1, 2, 8, 20 }) |cols| try o.drawChange(cols, change.Report.parse(edit), 1, .{}, .{});
 
@@ -6300,7 +6512,7 @@ test "file changes settle inline, bounded, and redraw at another width" {
     const long = "write\t7\t0\t1\t0\tsrc/c.zig\t0\t18\t+a\t+b\t+c\t+x\t+y\t+z";
     try Output.childProgress(&o, long);
     const ends = plainText(out.written(), &plain);
-    for ([_][]const u8{ "● Write src/c.zig  18 lines", "3 + c", "… 12 more lines", "16 + x", "18 + z" }) |wanted|
+    for ([_][]const u8{ "  ✓ Write    src/c.zig                                                 18 lines", "3 + c", "… 12 more lines", "16 + x", "18 + z" }) |wanted|
         try expectPlain(ends, wanted);
     for ([_]usize{ 1, 2, 8, 20 }) |cols| try o.drawChange(cols, change.Report.parse(long), 1, .{ .hover = true }, .{});
 
@@ -6309,7 +6521,7 @@ test "file changes settle inline, bounded, and redraw at another width" {
     out.clearRetainingCapacity();
     try Output.childProgress(&o, "edit\t7\t0\t3\t0\tvery/long/directory/names/b.zig\t0\t1\t+x");
     try testing.expect(o.tty.activity_blank);
-    try expectPlain(plainText(out.written(), &plain), "\n  ● Edit …/names/b.zig  +1");
+    try expectPlain(plainText(out.written(), &plain), "\n  ✓ Edit     …/names/b.zig     +1");
 
     for (0..max_changes + 20) |_| try Output.childProgress(&o, "read\t7\t0\t1\t9\tb.txt\t0\t0");
     try testing.expectEqual(max_changes + 1, o.tty.changes);

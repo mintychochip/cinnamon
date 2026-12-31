@@ -8,10 +8,10 @@
 //! foreground and background, because cinnamon lives in scrollback rather
 //! than on a screen of its own; a light theme therefore wants a light
 //! terminal, and the picker says which is which. The transcript paints
-//! backgrounds only behind a diff's added and removed lines. Icons,
-//! rails and syntax already say what every other row is, and shading
-//! those too turned the whole session into slabs, worse when the
-//! terminal's background wasn't the theme's base.
+//! backgrounds only behind a diff's added and removed lines and, one step
+//! off the terminal's own, behind replies. Icons, rails and syntax already
+//! say what every other row is, and shading those too turned the whole
+//! session into slabs.
 //!
 //! No theme is the default, and it isn't a scheme with the colours
 //! filled in: the terminal keeps deciding, exactly as it did before
@@ -61,7 +61,7 @@ pub const Theme = struct {
 };
 
 pub const terminal_id = "terminal";
-pub const terminal_about = "Your terminal decides · cinnamon paints no backgrounds";
+pub const terminal_about = "Your terminal decides the colours";
 
 /// The schemes people already have in their editors, with their own
 /// published colours. A few run short of hues — Nord has no pink,
@@ -179,6 +179,35 @@ pub fn page(t: ?*const Theme) ?tui.Shade {
     if (depth == .none) return null;
     const theme = t orelse return null;
     return .{ .bg = colorAt(channels(theme.base), depth), .fg = colorAt(channels(theme.text), depth) };
+}
+
+/// The quiet surface behind a reply: the terminal's own background and one
+/// small step toward its text, so it keeps the terminal's tint. It follows
+/// what the terminal shows, not the theme's base, which may differ.
+pub fn replyShade(background: [3]u8) ?tui.Shade {
+    if (depth != .rgb) return null;
+    const light = @as(u16, background[0]) + background[1] + background[2] > 384;
+    var bg: [3]u8 = undefined;
+    for (&bg, background) |*out, c| {
+        const away: u16 = if (light) 255 - c else c;
+        const step: u8 = @intCast(std.math.clamp(3 + away * 3 / 10, 7, 10));
+        out.* = if (light) c -| step else c +| step;
+    }
+    return .{ .bg = .{ .rgb = bg }, .fg = .default };
+}
+
+test "a reply's surface stays one step off the terminal's own background" {
+    const testing = std.testing;
+    defer setShading(.indexed);
+    setShading(.rgb);
+    try testing.expectEqual([3]u8{ 23, 29, 30 }, replyShade(.{ 16, 20, 21 }).?.bg.rgb);
+    try testing.expectEqual([3]u8{ 7, 7, 7 }, replyShade(.{ 0, 0, 0 }).?.bg.rgb);
+    try testing.expectEqual([3]u8{ 248, 248, 248 }, replyShade(.{ 255, 255, 255 }).?.bg.rgb);
+    try testing.expect(replyShade(.{ 16, 20, 21 }).?.fg == .default);
+    for ([_]Shading{ .indexed, .none }) |plain| {
+        setShading(plain);
+        try testing.expect(replyShade(.{ 16, 20, 21 }) == null);
+    }
 }
 
 /// The highlight behind an added or removed line, and the text colour

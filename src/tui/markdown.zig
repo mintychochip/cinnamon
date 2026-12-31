@@ -157,7 +157,8 @@ pub const Markdown = struct {
         var parsed = try o.parseLine(cols, raw, provisional);
         if (parsed.plan) |*p| {
             p.spans = o.spans.items;
-            p.blank_before = o.blank_pending;
+            p.section = parsed.heading and !o.first and !o.after_heading and o.fence == null;
+            p.blank_before = o.blank_pending or p.section;
             if (p.timeline == .node) {
                 if (!o.timeline) p.timeline = .start;
             } else if (o.timeline and !parsed.heading and !p.rule) p.timeline = .body;
@@ -962,6 +963,9 @@ pub const Block = struct {
     bars: [2]?Bar = .{ null, null },
     rule: bool = false,
     blank_before: bool = false,
+    /// A heading that opens a new part of the reply. The blank row above
+    /// it belongs to neither part.
+    section: bool = false,
     /// Optional transcript gutter decoration; never consumes content columns.
     timeline: enum { none, start, node, body } = .none,
     spans: []const widgets.Span = &.{},

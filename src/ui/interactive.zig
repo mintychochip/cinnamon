@@ -694,6 +694,11 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     try footer.apply(&ed, connection, agent);
     interrupt.editor = &ed;
     agent.out.composer = &ed;
+    // A step off the terminal's own background is too fine for 256 colours.
+    if (theme.shading() == .rgb) {
+        ed.term.options.background = true;
+        agent.out.background_color = &ed.term.background;
+    }
     agent.out.tty.typing.wpm = Typing.parse(connection.auth.env.get("CINNAMON_WPM") orelse "") orelse Typing.default_wpm;
     ed.transcript = agent.out.transcript();
     ed.splash = agent.out.splash();
@@ -719,6 +724,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         agent.out.unpin() catch {};
         agent.out.pin_io = null;
         agent.out.composer = null;
+        agent.out.background_color = null;
         agent.out.notifier = null;
         agent.out.forgetUploads();
         agent.out.pictures = null;

@@ -30,21 +30,29 @@ preview is pinned, and in panes too short to spare his seven rows.
 
 ## The transcript
 
-The transcript paints a background only behind the lines an edit or write
-adds (green) and removes (red), stronger behind the words that changed within
-a replaced line; everything else sits on your terminal's. When a narrow row
+Replies sit one small step off your terminal's own background, with a clear
+gap above each heading. cinnamon asks the terminal for that colour once at
+startup, so the shade keeps its tint; without an answer, or without
+`COLORTERM=truecolor`, replies stay plain. An edit or write tints the lines it adds (green) and removes
+(red), stronger behind the words that changed within a replaced line;
+everything else sits on your terminal's. When a narrow row
 would clip the change, both lines skip ahead to it. Your prompts keep a rail in the composer's frame colour
 down their left edge, which is what makes a turn findable once it has
 scrolled away, and everything else leans on its marker: a spinner while
-work runs, a check or a red rail when it ends, an `[mailbox]` tag for mail,
-and syntax colours in code and commands. In a tool row the verb says what
+work runs, a check or a cross when it ends, an `[mailbox]` tag for mail,
+and syntax colours in code and commands. Every tool row settles the same way,
+whether it's `Read`, `Search`, `Execute`, `Edit` or `Write`: a quiet `✓` or a
+red `✗`, then the verb, then what it acted on in a shared column. Line counts,
+`+1 -1` and the time a command took, once it passes a second, line up on the
+right, no farther out than column 100. A failure also turns its verb red and
+puts a heavy red bar beside the output. In a tool row the verb says what
 kind of work it was: cyan looked, orange changed something, green ran it,
 and file names are blue. Failure output colours locations blue, errors red,
 warnings yellow and passes green, and dims the exit line; a `log` or
 `traceback` fence in a reply gets the same. The theme picker's preview is
 the other exception, since a scheme should be judged on the terminal it
 asks for. Without `COLORTERM=truecolor` colours take the nearest
-256-colour entry, and `NO_COLOR` drops the diff backgrounds.
+256-colour entry, and `NO_COLOR` drops the reply and diff backgrounds.
 
 The transcript keeps the conversation in front. Replies render as Markdown
 in a gutter across the terminal's width, wrapped by words as they stream, while
