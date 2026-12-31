@@ -181,7 +181,11 @@ test "a crash puts the terminal back before it kills the process" {
         while (sys.errno(sys.waitpid(@intCast(forked), &status, 0)) == .INTR) {}
         // It died of a signal rather than exiting.
         try t.expect(status & 0x7f != 0);
-        try t.expectEqualDeep(cooked, try posix.tcgetattr(slave));
+        var restored = try posix.tcgetattr(slave);
+        // PENDIN is the kernel reporting pending input, not a setting
+        // anyone restored, and Darwin sets it where Linux doesn't.
+        if (!sys.is_linux) restored.lflag.PENDIN = false;
+        try t.expectEqualDeep(cooked, restored);
         var buf: [4096]u8 = undefined;
         var fds = [_]posix.pollfd{.{ .fd = master, .events = posix.POLL.IN, .revents = 0 }};
         const shown = if (try posix.poll(&fds, 0) == 0) "" else buf[0..try posix.read(master, &buf)];

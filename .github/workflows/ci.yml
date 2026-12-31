@@ -46,6 +46,10 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: What this runner is
+        run: |
+          git --version; bash --version | head -1; uname -a
+          d=$(mktemp -d); cd "$d"; git init -q; printf x > a; git add a; git ls-files --debug; ls -li a; df -T . 2>/dev/null || df .
       - run: zig build test --test-timeout 60s --summary all
       - run: zig build --release=small
       - run: ./zig-out/bin/cmn --version

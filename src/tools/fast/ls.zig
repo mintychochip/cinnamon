@@ -1,5 +1,6 @@
 //! Non-terminal GNU ls: one directory, literal names, bytewise collation.
 const std = @import("std");
+const sys = @import("sys");
 const Io = std.Io;
 const mem = std.mem;
 const Env = std.process.Environ.Map;
@@ -121,9 +122,11 @@ test "literal sorted names, dot entries and GNU option order" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try expectListing(tmp.dir, &.{}, "");
-    for ([_][]const u8{ "a b", "Z", ".!", ".hidden", "é", "\n", "\xff" }) |name|
+    for ([_][]const u8{ "a b", "Z", ".!", ".hidden", "é", "\n" }) |name|
         try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "" });
-    const visible = "Z\na b\né\n\xff\n";
+    // A name that isn't UTF-8, where the file system allows one.
+    if (sys.is_linux) try tmp.dir.writeFile(testing.io, .{ .sub_path = "\xff", .data = "" });
+    const visible = if (sys.is_linux) "Z\na b\né\n\xff\n" else "Z\na b\né\n";
     try expectListing(tmp.dir, &.{"-1"}, "\n\n" ++ visible);
     try expectListing(tmp.dir, &.{ ".", "-1A" }, "\n\n.!\n.hidden\n" ++ visible);
     try expectListing(tmp.dir, &.{ "-Aa1", "--", "." }, "\n\n.\n.!\n..\n.hidden\n" ++ visible);

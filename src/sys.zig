@@ -159,7 +159,7 @@ pub fn childExitFd(pid: pid_t) ?fd_t {
     }
     const queue = c.kqueue();
     if (queue < 0) return null;
-    const evfilt_proc = -4;
+    const evfilt_proc = -5;
     const ev_add = 0x0001;
     const ev_oneshot = 0x0010;
     const note_exit: u32 = 0x8000_0000;

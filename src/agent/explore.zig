@@ -3,6 +3,7 @@
 //! directory listing. Everything here is read-only and runs no commands;
 //! the result is untrusted project data and says so in its own header.
 const std = @import("std");
+const sys = @import("sys");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -791,7 +792,8 @@ test "snapshot lists the project, quotes checks and declarations, and leaves sec
     try write(tmp.dir, "src/secrets.zig", "pub const key = \"hunter2\";\n");
     try write(tmp.dir, "src/binary.zig", "BINARY_MARKER\x00\xff\xfe\n");
     try write(tmp.dir, "src/logo.png", "\x89PNG\n");
-    try write(tmp.dir, "src/\xff.zig", "pub fn nope() void {}\n");
+    // APFS won't hold a name that isn't UTF-8, so there's nothing to skip there.
+    if (sys.is_linux) try write(tmp.dir, "src/\xff.zig", "pub fn nope() void {}\n");
     try write(tmp.dir, "tests/main_test.zig", "test \"helper adds one\" {}\n");
     try write(tmp.dir, "tests/data.json", "{}\n");
     try write(tmp.dir, "tests/credentials.json", "{}\n");

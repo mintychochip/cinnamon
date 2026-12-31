@@ -2227,20 +2227,26 @@ fn everything(lacks: @FieldType(Repo, "lacks")) !void {
         \\git add -A; git commit -qm one
         \\printf 'staged\n' > src/a; git add src/a; printf 'and more\n' >> src/a
         \\printf 'untracked\n' > new; printf 'private\n' > secret; chmod 600 secret
-        \\printf s > 'a b'; printf n > $'new\nline'; printf d > -dash; printf q > $'\xff\xfe"\\'; printf 't' > $'tab\t*?['
+        \\printf s > 'a b'; printf n > $'new\nline'; printf d > -dash; printf 't' > $'tab\t*?['
     );
+    // A name that isn't UTF-8 where the file system allows one, which APFS
+    // doesn't. The quote and backslash stay awkward either way.
+    const odd = if (sys.is_linux) "$'\\xff\\xfe\"\\\\'" else "'odd\"\\\\'";
+    const odd_moved = if (sys.is_linux) "$'\\xff'" else "odd";
+    try f.sh(try std.fmt.allocPrint(f.arena.allocator(), "printf q > {s}", .{odd}));
     // From a subfolder, for the whole repository.
     f.from = try std.mem.concat(f.arena.allocator(), u8, &.{ f.root, "/src" });
     const git_before = try f.ask(Fixture.git_listing);
     const tree_before = try f.ask(Fixture.listing);
     var before = try f.take(.before);
     try f.sh(
-        \\sed -i s/one/two/ src/a; printf 'x\n' >> src/a; chmod 644 tool; chmod 755 plain; rm lib/deep/gone new; rmdir lib/deep
+        \\perl -i -pe 's/one/two/' src/a; printf 'x\n' >> src/a; chmod 644 tool; chmod 755 plain; rm lib/deep/gone new; rmdir lib/deep
         \\mkdir -p other/place; mv lib/moved other/place/moved; ln -sfn src/b link; rm dangling
         \\rm swap; mkdir swap; printf y > swap/y; rm -r dir; printf 'now a file' > dir
-        \\printf 'changed\n' > secret; printf 2 >> 'a b'; rm $'new\nline'; printf 2 >> -dash; mv $'\xff\xfe"\\' $'\xff'
+        \\printf 'changed\n' > secret; printf 2 >> 'a b'; rm $'new\nline'; printf 2 >> -dash
         \\rm $'tab\t*?['; printf e > empty/e; printf '#!/bin/sh\n' > script; chmod 755 script
     );
+    try f.sh(try std.fmt.allocPrint(f.arena.allocator(), "mv {s} {s}", .{ odd, odd_moved }));
     var after = try f.take(.after);
     const plan, const outcome = try f.undo(&before, &after);
     try expectPaths(&.{}, plan.left);
@@ -2261,12 +2267,13 @@ fn everything(lacks: @FieldType(Repo, "lacks")) !void {
         \\|#!/bin/sh
         \\|e|changed
         \\|src/b|s2|q
-    , try f.ask(
+    , try f.ask(try std.fmt.allocPrint(f.arena.allocator(), "odd={s}\n{s}", .{
+        odd_moved,
         \\cd ../state/cinnamon/undo-backup/*Z-????????
         \\cat src/a swap/y; printf '|'; cat dir; printf '|'; cat other/place/moved; printf '|'; cat script; printf '|'
-        \\cat empty/e; printf '|'; cat secret; printf '|'; readlink -n link; printf '|'; cat 'a b'; printf '|'; cat $'\xff'
+        \\cat empty/e; printf '|'; cat secret; printf '|'; readlink -n link; printf '|'; cat 'a b'; printf '|'; cat $odd
         \\test -z "$(find . -type d ! -perm 700 -o -type f ! -perm 600)"; grep -q '^100755 script$' .cinnamon-undo.txt
-    ));
+    })));
     // The index stayed warm, so the same tree has the same name.
     const now = try f.take(.after);
     try testing.expectEqualStrings(before.tree, now.tree);

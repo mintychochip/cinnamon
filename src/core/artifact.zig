@@ -162,7 +162,7 @@ test "observe contents without following links" {
     try large.setLength(io, limit + 1);
     try expect(sample(io, root ++ "large") == .invalid);
     const sys = @import("sys");
-    try expect(sys.makeFifoAt(tmp.dir.handle, "fifo", 0o600) == 0);
+    try expect(sys.errno(sys.makeFifo(root ++ "fifo", 0o600)) == .SUCCESS);
     try expect(sample(io, root ++ "fifo") == .invalid);
     try tmp.dir.symLink(io, "a", "link", .{});
     try tmp.dir.symLink(io, ".", "dir", .{});

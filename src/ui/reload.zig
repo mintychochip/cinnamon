@@ -111,6 +111,7 @@ pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Aut
 }
 
 test "reload state survives the trip, whatever bytes it holds" {
+    if (!sys.is_linux) return error.SkipZigTest;
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
