@@ -13,8 +13,8 @@ const tools = @import("../tools/tools.zig");
 const decide = @import("../tools/decide.zig");
 const Trace = @import("../core/trace.zig");
 
-pub const usage = "m.browser [-t TAB] open URL | read | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
-pub const usage_web = "m.browser [-t TAB] open URL | read [GOAL ... | rN | full] | changes | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
+pub const usage_full = "m.browser [-t TAB] open URL | read | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
+pub const usage = "m.browser [-t TAB] open URL | read [GOAL ... | rN | css=SELECTOR | full] | changes | click ELEMENT [--in TEXT] | type ELEMENT TEXT [--in TEXT] | key KEY | wait TEXT|css=SELECTOR [SECONDS] | tabs | shot PATH | eval JS | back | close";
 const max_reply = 64 * 1024 * 1024;
 
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
@@ -157,16 +157,17 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     };
 }
 
-/// Which read the harness experiment asked for. The control is today's
-/// browser exactly, prompt included, so the extension's node operations
-/// stay unreachable from it rather than merely unmentioned.
+/// How `read` works. Ranking the page against a goal is the default;
+/// `web_full` keeps the earlier whole-page read, prompt included, as the
+/// benchmark's control, so goal reads and `changes` stay unreachable
+/// from it rather than merely unmentioned.
 const Arm = enum { control, vector, decide };
 
 fn arm(env: *const std.process.Environ.Map) Arm {
     const name = env.get("CINNAMON_HARNESS") orelse "a";
-    if (std.mem.eql(u8, name, "web_vector")) return .vector;
+    if (std.mem.eql(u8, name, "web_full")) return .control;
     if (std.mem.eql(u8, name, "web_decide")) return .decide;
-    return .control;
+    return .vector;
 }
 
 /// A node the model named, as against words it wants ranked.
@@ -183,29 +184,55 @@ fn nodeId(text: []const u8) bool {
     return true;
 }
 
+/// Checks a click or type and names its scoped form. Leftover words are
+/// an error: `click Buy now` would otherwise press whatever is called Buy.
+fn aim(arena: Allocator, args: [][]const u8) !union(enum) { ok: [][]const u8, bad: []const u8 } {
+    const click = std.mem.eql(u8, args[0], "click");
+    if (!click and !std.mem.eql(u8, args[0], "type")) return .{ .ok = args };
+    const plain: usize = if (click) 2 else 3;
+    if (args.len == plain) return .{ .ok = args };
+    if (args.len != plain + 2 or !std.mem.eql(u8, args[plain], "--in"))
+        return .{ .bad = if (click) "usage: m.browser click ELEMENT [--in TEXT]; quote a name with spaces" else "usage: m.browser type ELEMENT TEXT [--in TEXT]; quote anything with spaces" };
+    const scoped = try arena.dupe([]const u8, args[0 .. plain + 1]);
+    scoped[0] = if (click) "click_in" else "type_in";
+    scoped[plain] = args[plain + 1];
+    return .{ .ok = scoped };
+}
+
 fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, given: []const []const u8) !tools.Result {
     if (given.len == 0) return tools.failure(arena, "usage: {s}", .{usage});
     var args = try arena.dupe([]const u8, given);
     const at: usize = if (args.len >= 3 and std.mem.eql(u8, args[0], "-t")) 2 else 0;
+    var scoped = false;
+    switch (try aim(arena, args[at..])) {
+        .bad => |text| return tools.failure(arena, "{s}", .{text}),
+        .ok => |rest| {
+            scoped = std.mem.endsWith(u8, rest[0], "_in");
+            args = try std.mem.concat(arena, []const u8, &.{ args[0..at], rest });
+        },
+    }
     const which = arm(env);
     var deciding = false;
     if (std.mem.eql(u8, args[at], "read")) {
         if (which == .control) {
             args = args[0 .. at + 1];
         } else if (which == .decide and args.len > at + 1 and
-            !(args.len == at + 2 and (std.mem.eql(u8, args[at + 1], "full") or nodeId(args[at + 1]))))
+            !(args.len == at + 2 and (std.mem.eql(u8, args[at + 1], "full") or nodeId(args[at + 1]))) and
+            !std.mem.startsWith(u8, args[at + 1], "css=") and !std.mem.startsWith(u8, args[at + 1], "text="))
         {
             args[at] = "shortlist";
             deciding = true;
         } else args[at] = "nread";
     } else if (std.mem.eql(u8, args[at], "changes") and which == .control) {
-        return tools.failure(arena, "usage: {s}", .{usage});
+        return tools.failure(arena, "usage: {s}", .{usage_full});
     }
     const fd = try connect(arena, io, try Trace.statePath(arena, env, "browser")) orelse
         return tools.failure(arena, "no browser is connected. The user needs a running Chrome, Chromium or Brave with cinnamon's extension; `cmn browser install` sets it up", .{});
     defer _ = linux.close(fd);
     try writeFrame(fd, &.{try std.json.Stringify.valueAlloc(arena, args, .{})});
     const reply = try std.json.parseFromSliceLeaky(Reply, arena, try readFrame(arena, fd), .{ .ignore_unknown_fields = true });
+    if (!reply.ok and scoped and std.mem.eql(u8, reply.text, "see m.browser usage"))
+        return tools.failure(arena, "the browser has an older cinnamon extension without --in, so nothing was done. The user can run `cmn browser install` and restart the browser; until then, use a number from read", .{});
     if (!reply.ok) return tools.failure(arena, "{s}", .{reply.text});
     if (deciding) return chosen(gpa, arena, io, env, reply.text);
     const image = reply.image orelse return .{ .ok = true, .text = reply.text };
@@ -279,6 +306,26 @@ fn chosen(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Envi
     }
     if (list.note) |note| try out.print(arena, "\n{s}\n", .{note});
     return .{ .ok = true, .text = out.items };
+}
+
+test "a scoped action gets a name old extensions refuse, and loose words are errors" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    for ([_]struct { []const []const u8, []const []const u8 }{
+        .{ &.{ "click", "Delete" }, &.{ "click", "Delete" } },
+        .{ &.{ "click", "Delete", "--in", "Invoice 42" }, &.{ "click_in", "Delete", "Invoice 42" } },
+        .{ &.{ "type", "Qty", "--in" }, &.{ "type", "Qty", "--in" } },
+        .{ &.{ "type", "Qty", "2", "--in", "Tent" }, &.{ "type_in", "Qty", "2", "Tent" } },
+        .{ &.{ "read", "a", "b" }, &.{ "read", "a", "b" } },
+    }) |case| {
+        const got = (try aim(arena, try arena.dupe([]const u8, case[0]))).ok;
+        try testing.expectEqual(case[1].len, got.len);
+        for (case[1], got) |want, word| try testing.expectEqualStrings(want, word);
+    }
+    for ([_][]const []const u8{ &.{"click"}, &.{ "click", "Buy", "now" }, &.{ "click", "Buy", "--in" }, &.{ "type", "Name", "Ada", "Example" } }) |bad|
+        try testing.expect(try aim(arena, try arena.dupe([]const u8, bad)) == .bad);
 }
 
 test "node ids and goals tell apart, and form values stay out" {

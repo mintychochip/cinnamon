@@ -146,7 +146,7 @@ pub fn main(init: std.process.Init) !u8 {
     // child agents can't drift into the other arm halfway through a run.
     const harness_name = init.environ_map.get("CINNAMON_HARNESS") orelse "a";
     const harness = std.meta.stringToEnum(script.Harness, harness_name) orelse
-        return usageError(err, "CINNAMON_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_native, sread_tool, sread_slim, quant, web_vector, web_decide), not {s}", .{harness_name});
+        return usageError(err, "CINNAMON_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_native, sread_tool, sread_slim, quant, web_full, web_vector, web_decide), not {s}", .{harness_name});
 
     if (init.environ_map.get("CINNAMON_SKILLS")) |name| if (std.meta.stringToEnum(settings_mod.Skills, name) == null)
         return usageError(err, "CINNAMON_SKILLS must be project, all, or off, not {s}", .{name});

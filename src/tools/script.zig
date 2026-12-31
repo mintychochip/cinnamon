@@ -236,9 +236,9 @@ const drivers = [_]Entry{ .{
 }, .{
     .name = "browser",
     .usage = browser.usage,
-    .contract = "drives the user's own browser, in tabs you open and tabs they share with the cinnamon toolbar button. read prints the page with numbered controls such as [3 button \"Save\"]; ELEMENT is that number or the exact name, and numbers last until the page changes. The browser carries the user's logins, so ask before you buy, send, publish or delete anything.",
+    .contract = "drives the user's own browser, in tabs you open and tabs they share with the cinnamon toolbar button. read 'GOAL' returns the parts of a large page that match, each with where it sits, plus any open dialog or alert. It matches words, not meaning, so use words the page itself would show and quote each alternative as its own goal: m.browser read 'first appeared' 'initial release'. The top match isn't always the answer, and a miss doesn't prove something is absent: try other words, open a region with read rN, or search the whole page with m.browser read full | grep. Small pages come back whole, and a bare read outlines a large one. After you act, run changes in the same script rather than reading again: it lists what appeared, changed or went away since your last read or changes. A reply of clicked only means the click was sent. If changes shows nothing, wait for the text you expect or check again before retrying, and never repeat a click that could buy, send, publish or delete until you know the first one didn't work. Controls look like [3 button \"Save\"]; ELEMENT is that number, the name, text=WORDS for anything showing those words, or css=SELECTOR for an attribute or structure, as in css='[data-testid=save]'. When several share a name, say which one by text from its row, card or section heading: m.browser click Delete --in 'Invoice 42'. An element that still matches more than once is an error listing the candidates, never a guess. read css=.price prints just those elements. A new page needs a new read. The browser carries the user's logins, so ask before you buy, send, publish or delete anything.",
     .description = "Open, read, click and type in pages in the user's browser. If none is connected, the user can run `cmn browser install` once.",
-    .example = "m.browser open localhost:3000\nm.browser type Email a@example.com\nm.browser click 'Sign in'\nm.browser wait Welcome\nm.browser read",
+    .example = "m.browser open localhost:3000\nm.browser read 'email' 'sign in'\nm.browser type Email a@example.com\nm.browser click 'Sign in'\nm.browser wait Welcome\nm.browser changes",
     .concepts = "browser web page website tab click form login navigate chrome chromium brave screenshot screenshots dom javascript ui automate automation drive",
 }, .{
     .name = "decide",
@@ -265,17 +265,16 @@ pub fn reserved(name: []const u8) bool {
     return false;
 }
 
-/// The web arms' browser wording. Both arms get it unchanged, so a
-/// difference between them is the selector and not the prompt.
-const web_contract = "drives the user's own browser, in tabs you open and tabs they share with the cinnamon toolbar button. Give read the goal you already have, as in m.browser read 'invoice 42 delete': it returns the parts of a large page that match, each with where it lives, plus any dialog or error, and several goals can share one call. Small pages come back whole, a bare read of a large one gives its outline with r-numbers you can read to expand, and read full is for when a goal read misses, not for checking work that changes already confirmed. After you act, changes says what appeared or went away since you last looked, which beats reading the page again. Controls look like [3 button \"Save\"]; ELEMENT is that number or the exact name. The browser carries the user's logins, so ask before you buy, send, publish or delete anything.";
+/// The browser as it was before goal reads: the benchmark's control.
+const full_contract = "drives the user's own browser, in tabs you open and tabs they share with the cinnamon toolbar button. read prints the page with numbered controls such as [3 button \"Save\"]; ELEMENT is that number or the exact name, and numbers last until the page changes. The browser carries the user's logins, so ask before you buy, send, publish or delete anything.";
 
 pub fn driversPrompt(arena: Allocator, harness: Harness, has_term: bool, has_browser: bool, has_decider: bool, has_inbox: bool) ![]const u8 {
     if (!has_term and !has_browser and !has_decider and !has_inbox) return "";
     var out: std.ArrayList(u8) = .empty;
     for (drivers, [_]bool{ has_term, has_browser, has_decider, has_inbox }) |entry, has| {
         if (!has) continue;
-        if (std.mem.eql(u8, entry.name, "browser") and (harness == .web_vector or harness == .web_decide))
-            try out.print(arena, "\n{s} — {s}", .{ browser.usage_web, web_contract })
+        if (std.mem.eql(u8, entry.name, "browser") and harness == .web_full)
+            try out.print(arena, "\n{s} — {s}", .{ browser.usage_full, full_contract })
         else
             try out.print(arena, "\n{s} — {s}", .{ entry.usage, entry.contract });
     }
@@ -312,7 +311,7 @@ pub const decision_prompt = blk: {
 
 /// One experiment at a time. `b` is the earlier bundled prompt; the
 /// named candidates keep A's prompt apart from the interface they expose.
-pub const Harness = enum { a, b, explore, edit, verify, sread, scontext, cache, compact, sread_tool, sread_slim, quant, web_vector, web_decide, sread_native };
+pub const Harness = enum { a, b, explore, edit, verify, sread, scontext, cache, compact, sread_tool, sread_slim, quant, web_full, web_vector, web_decide, sread_native };
 
 /// `sread` without the catalog: the A/B runs showed the model uses m.grep
 /// but never the selective flags, while the full prompt cost ~340 input
@@ -3132,6 +3131,20 @@ test "ordinary Bash reads as actions, and mutations stay exact" {
     try testing.expect(capped.len <= 192);
     try testing.expect(std.mem.find(u8, capped, " more · zig build test") != null);
     try testing.expect(std.mem.findScalar(u8, capped, '\n') == null);
+}
+
+test "goal reads are the browser's default prompt, and only the control lacks them" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    for ([_]Harness{ .a, .b, .web_vector, .web_decide }) |harness| {
+        const text = try driversPrompt(arena, harness, false, true, false, false);
+        try std.testing.expect(std.mem.find(u8, text, "read [GOAL ... | rN | css=SELECTOR | full] | changes") != null);
+        try std.testing.expect(std.mem.find(u8, text, "matches words, not meaning") != null);
+    }
+    const control = try driversPrompt(arena, .web_full, false, true, false, false);
+    try std.testing.expect(std.mem.find(u8, control, "changes |") == null);
+    try std.testing.expect(std.mem.find(u8, control, "read prints the page") != null);
 }
 
 test "reads of one file become one action" {

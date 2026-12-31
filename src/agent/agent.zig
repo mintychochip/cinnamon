@@ -463,7 +463,7 @@ pub const Agent = struct {
                 .sread_native => sread_native_system_prompt,
                 .sread_slim => sread_slim_system_prompt,
                 .quant => quant_system_prompt,
-                .a, .explore, .cache, .compact, .web_vector, .web_decide => system_prompt,
+                .a, .explore, .cache, .compact, .web_full, .web_vector, .web_decide => system_prompt,
             };
             // Muse Code has its own prompt and tools, so cinnamon's would only
             // describe things it can't call. The transcript is still

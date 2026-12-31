@@ -2,9 +2,9 @@
 // ever in `driven`: ones cinnamon opened, and ones the user shared with the
 // toolbar button. Chrome shows its debugging bar while any is attached, and
 // Cancel there releases them.
-importScripts('page.js', 'tree.js');
+importScripts('page.js', 'tree.js', 'mark.js');
 
-// tab id -> { worlds: frame -> context, sessions: child -> parent, numbers: frame -> number, focus, note, baseline }
+// tab id -> { worlds: frame -> context, sessions: child -> parent, numbers: frame -> number, focus, note, baseline, doing, until, marks, queued, shooting }
 const driven = new Map();
 let port, current, windowId;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -18,6 +18,7 @@ function connect() {
     let reply;
     try { reply = { id, ok: true, ...await run(args) }; }
     catch (e) { reply = { id, ok: false, text: String(e?.message ?? e) }; }
+    rest();
     if (port === mine) mine.postMessage(reply);
   });
   mine.onDisconnect.addListener(() => { void chrome.runtime.lastError; if (port === mine) port = undefined; });
@@ -29,6 +30,54 @@ chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 connect();
 
+// -- Showing who has the tab ------------------------------------------------
+
+// What the page says cinnamon is doing. Never what it types or runs.
+const DOING = { open: 'opening a page', read: 'reading', nread: 'reading', shortlist: 'reading', changes: 'checking what changed', click: 'clicking', type: 'typing', key: 'pressing a key', wait: 'waiting for the page', shot: 'taking a screenshot', eval: 'running JavaScript', back: 'going back', close: 'closing the tab' };
+const RENEW = 1500, LINGER = 1500, PATIENCE = 1000;
+
+// Marks queue per tab so they land in order, and nothing that drives the
+// page waits on one for longer than PATIENCE: a stuck page can't answer.
+function mark(tabId, state, at) {
+  const tab = driven.get(tabId);
+  if (!tab) return Promise.resolve();
+  state ??= Date.now() < tab.until ? 'busy' : 'idle';
+  const args = [state, tab.doing ?? '', at?.x, at?.y].map(a => JSON.stringify(a) ?? 'undefined').join(',');
+  tab.queued = (tab.queued ?? 0) + 1;
+  tab.marks = (tab.marks ?? Promise.resolve()).then(async () => {
+    const { frameTree } = await cdp(tabId, 'Page.getFrameTree');
+    const { executionContextId } = await cdp(tabId, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'cinnamon' });
+    await cdp(tabId, 'Runtime.evaluate', { expression: `(${cinnamonMark})(${args})`, contextId: executionContextId });
+  }).catch(() => {}).finally(() => { tab.queued--; });
+  return Promise.race([tab.marks, sleep(PATIENCE)]);
+}
+// Navigating clears a tab's badge, so renewing the mark renews that too.
+function badge(tabId, on) {
+  chrome.action.setBadgeText({ tabId, text: on ? 'ON' : '' }).catch(() => {});
+  chrome.action.setTitle({ tabId, title: on ? 'Cinnamon controls this tab. Click to take it back' : '' }).catch(() => {});
+  if (on) chrome.action.setBadgeBackgroundColor({ tabId, color: '#b5541c' }).catch(() => {});
+}
+function busy(tabId, op) {
+  const tab = driven.get(tabId);
+  tab.doing = DOING[op];
+  tab.until = Infinity;
+  void mark(tabId);
+}
+// Between two quick commands the page shouldn't flicker to waiting.
+function rest() {
+  for (const [tabId, tab] of driven) {
+    if (tab.until !== Infinity) continue;
+    tab.until = Date.now() + LINGER;
+    void mark(tabId);
+  }
+}
+setInterval(() => {
+  for (const [tabId, tab] of driven) {
+    badge(tabId, true);
+    if (!tab.queued && !tab.shooting) void mark(tabId);
+  }
+}, RENEW);
+
 async function drive(tabId) {
   if (!driven.has(tabId)) {
     await chrome.debugger.attach({ tabId }, '1.3');
@@ -36,24 +85,26 @@ async function drive(tabId) {
     await cdp(tabId, 'Page.enable');
     await cdp(tabId, 'Target.setAutoAttach', FRAMES);
     await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
-    await chrome.action.setBadgeText({ tabId, text: 'ON' });
+    badge(tabId, true);
+    void mark(tabId);
   }
   current = tabId;
 }
 function forget(tabId) {
   driven.delete(tabId);
   if (current === tabId) current = [...driven.keys()].at(-1);
-  chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+  badge(tabId, false);
 }
 chrome.debugger.onDetach.addListener(({ tabId }) => forget(tabId));
 chrome.action.onClicked.addListener(async ({ id }) => {
   connect();
-  if (driven.has(id)) { await chrome.debugger.detach({ tabId: id }).catch(() => {}); forget(id); }
+  if (driven.has(id)) { await mark(id, 'off'); await chrome.debugger.detach({ tabId: id }).catch(() => {}); forget(id); }
   else await drive(id).catch(() => chrome.action.setBadgeText({ tabId: id, text: '!' }));
 });
 chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
   const tab = driven.get(tabId);
   if (!tab) return;
+  if (method === 'Page.loadEventFired' && !sessionId && !tab.shooting) void mark(tabId);
   if (method === 'Page.frameNavigated') tab.worlds.delete(params.frame.id);
   if (method === 'Target.attachedToTarget') {
     if (params.targetInfo.type !== 'iframe') return;
@@ -131,19 +182,21 @@ async function page(tabId, frame, ...args) {
 }
 // Finds an element by number or name in any frame. An exact name anywhere
 // beats a partial one, and a tie is an error rather than a guess.
-async function locate(tabId, target) {
+async function locate(tabId, target, within) {
   const { all, list } = await frames(tabId);
   const number = /^(\d+\.)?(\d+)$/.exec(target);
   if (number) {
+    if (within !== undefined) throw new Error('a number already means one element; use --in with a name');
     const frame = list.find(f => f.prefix === (number[1] ?? ''));
     if (!frame) throw new Error(`frame ${number[1]} is gone; read the page again`);
     return { all, frame, ref: Number(number[2]) };
   }
   const hits = (await Promise.all(list.map(async frame =>
-    (await page(tabId, frame, 'match', target).catch(e => { if (!frame.prefix) throw e; return []; })).map(hit => ({ all, frame, ...hit }))))).flat();
+    (await page(tabId, frame, 'match', target, within).catch(e => { if (!frame.prefix) throw e; return []; })).map(hit => ({ all, frame, ...hit }))))).flat();
   const exact = hits.filter(hit => hit.exact), best = exact.length ? exact : hits;
-  if (!best.length) throw new Error(`nothing to use on the page is named "${target}"`);
-  if (best.length > 1) throw new Error(`"${target}" matches ${best.length} elements; use a number: ${best.slice(0, 8).map(hit => hit.label).join(' ')}`);
+  const inside = within === undefined ? '' : ` in "${within}"`;
+  if (!best.length) throw new Error(/^(css|text)=/.test(target) ? `nothing visible on the page matches ${target}${inside}` : `nothing to use on the page is named "${target}"${inside}`);
+  if (best.length > 1) throw new Error(`"${target}"${inside} matches ${best.length} elements; use a number${inside ? '' : ', or --in with text from its row or section'}: ${best.slice(0, 8).map(hit => hit.label + (hit.near ? ` near "${hit.near}"` : '')).join(' ')}`);
   return best[0];
 }
 async function settle(tabId) {
@@ -163,7 +216,7 @@ function webURL(value) {
 }
 
 const KEYS = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, PageUp: 33, PageDown: 34, Home: 36, End: 35 };
-const COUNT = { open: 1, tabs: 0, read: 0, nread: 0, shortlist: 1, changes: 0, click: 1, type: 2, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
+const COUNT = { open: 1, tabs: 0, read: 0, nread: 0, shortlist: 1, changes: 0, click: 1, click_in: 2, type: 2, type_in: 3, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
 
 // Every frame's nodes as one page, with today's full rendering beside
 // them. Scoring here rather than in the page gives the selector one
@@ -199,8 +252,14 @@ async function wholePage(tabId) {
 async function run(args) {
   let tabId = current;
   if (args[0] === '-t') { tabId = Number(args[1]); args = args.slice(2); }
-  const [op, a, b] = args;
+  let [op, a, b, within] = args;
   if (!Object.hasOwn(COUNT, op) || args.length - 1 < COUNT[op]) throw new Error('see m.browser usage');
+  // Scoped actions have names of their own, so that an extension too old
+  // to know about scopes refuses them instead of ignoring the scope.
+  if (op === 'click_in') [op, within] = ['click', b];
+  else if (op === 'type_in') op = 'type';
+  else within = undefined;
+  const inside = within === undefined ? '' : ` in "${within}"`;
   if (op === 'tabs') {
     const list = await Promise.all([...driven.keys()].map(id => chrome.tabs.get(id)));
     return { text: list.map(t => `${t.id}${t.id === current ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the cinnamon button on theirs' };
@@ -213,6 +272,7 @@ async function run(args) {
     if (windowId) tab = await chrome.tabs.create({ windowId, url: 'about:blank' });
     else { const w = await chrome.windows.create({ url: 'about:blank', focused: false, width: 1280, height: 900 }); windowId = w.id; [tab] = w.tabs; }
     await drive(tab.id);
+    busy(tab.id, op);
     const { errorText } = await cdp(tab.id, 'Page.navigate', { url });
     if (errorText) throw new Error(`couldn't open ${url}: ${errorText}`);
     await settle(tab.id);
@@ -220,6 +280,7 @@ async function run(args) {
   }
   if (!driven.has(tabId)) throw new Error('no such driven tab; use m.browser open URL, or ask the user to click the cinnamon button on theirs');
   current = tabId;
+  busy(tabId, op);
   switch (op) {
   case 'read': {
     const tab = driven.get(tabId), { list: [main, ...inner] } = await frames(tabId);
@@ -235,6 +296,20 @@ async function run(args) {
     return { text: note ? `${text}\n\n${note}` : text };
   }
   case 'nread': case 'shortlist': case 'changes': {
+    const AIM = /^(css|text)=/, goals = args.slice(1);
+    if (goals.some(goal => AIM.test(goal))) {
+      if (!goals.every(goal => AIM.test(goal))) throw new Error('read css= or text= targets apart from goals');
+      const { title, url } = await chrome.tabs.get(tabId), { list } = await frames(tabId);
+      let text = `${title}\n${url}`;
+      for (const goal of goals) {
+        const parts = await Promise.all(list.map(f => page(tabId, f, 'pick', goal).catch(e => { if (!f.prefix) throw e; return { count: 0, text: '' }; })));
+        const count = parts.reduce((sum, part) => sum + part.count, 0);
+        if (!count) throw new Error(`nothing visible on the page matches ${goal}`);
+        const found = parts.map(part => part.text).filter(Boolean).join('\n');
+        text += `\n\n${goal} (${count} found${parts.some(part => part.count > 20) ? ', first 20 shown' : ''})\n${found.slice(0, 12000)}${found.length > 12000 ? '\n[cut here; use a narrower selector]' : ''}`;
+      }
+      return { text };
+    }
     // The node arms. A read sets the baseline an action doesn't, so
     // changes compares against the page as the model last saw it.
     const tab = driven.get(tabId), whole = await wholePage(tabId);
@@ -254,7 +329,7 @@ async function run(args) {
     return { text: note ? `${text}\n${note}` : text };
   }
   case 'click': {
-    const { all, frame, ref } = await locate(tabId, a);
+    const { all, frame, ref } = await locate(tabId, a, within);
     let { x, y, label } = await page(tabId, frame, 'click', ref);
     if (frame.prefix) {
       await sleep(100); // Scrolling reaches the outer page a moment later.
@@ -268,22 +343,23 @@ async function run(args) {
       }
     }
     const mouse = (type, more) => cdp(tabId, 'Input.dispatchMouseEvent', { type, x, y, ...more });
+    void mark(tabId, 'busy', { x, y });
     await mouse('mouseMoved');
     await mouse('mousePressed', { button: 'left', buttons: 1, clickCount: 1 });
     await mouse('mouseReleased', { button: 'left', clickCount: 1 });
     if (driven.has(tabId)) driven.get(tabId).focus = frame.session;
     await settle(tabId);
-    return where(tabId, `clicked ${label}`);
+    return where(tabId, `clicked ${label}${inside}`);
   }
   case 'type': {
-    const { frame, ref } = await locate(tabId, a);
+    const { frame, ref } = await locate(tabId, a, within);
     const { label, done } = await page(tabId, frame, 'type', ref, b);
     driven.get(tabId).focus = frame.session;
     if (!done) {
       if (b) await cdp(tabId, 'Input.insertText', { text: b }, frame.session);
       else await press(tabId, 'Delete');
     }
-    return where(tabId, `filled ${done ?? label}`);
+    return where(tabId, `filled ${done ?? label}${inside}`);
   }
   case 'key':
     if (!KEYS[a]) throw new Error(`keys: ${Object.keys(KEYS).join(' ')}`);
@@ -301,8 +377,15 @@ async function run(args) {
       await sleep(200);
     }
   }
-  case 'shot':
-    return { text: '', image: (await cdp(tabId, 'Page.captureScreenshot', { format: 'png' })).data };
+  case 'shot': {
+    // The picture is of the page, so the mark steps out of it.
+    const tab = driven.get(tabId);
+    tab.shooting = true;
+    try {
+      await mark(tabId, 'hide');
+      return { text: '', image: (await cdp(tabId, 'Page.captureScreenshot', { format: 'png' })).data };
+    } finally { tab.shooting = false; }
+  }
   case 'eval': {
     const { result, exceptionDetails } = await cdp(tabId, 'Runtime.evaluate', { expression: a, returnByValue: true, awaitPromise: true, userGesture: true });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);

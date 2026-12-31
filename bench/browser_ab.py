@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compare three ways of reading a web page, on the same browser tasks.
 
-The arms are the control (`a`, today's whole-page read and today's
-prompt), `web_vector` (nodes in the extension, ranked against the goal
-the model passes), and `web_decide` (the same shortlist, with a local
+The arms are the control (`web_full`, the earlier whole-page read and its
+prompt), `web_vector` (cinnamon's default: nodes in the extension, ranked
+against the goal the model passes), and `web_decide` (the same shortlist, with a local
 decision model picking the one part that serves the goal). Both
 candidates also get `changes`, and both get identical prompt wording, so
 a difference between them is the selector rather than the wording.
@@ -40,8 +40,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-ARMS = ("a", "web_vector", "web_decide")
-LABELS = {"a": "control", "web_vector": "vector", "web_decide": "decider"}
+ARMS = ("web_full", "web_vector", "web_decide")
+LABELS = {"web_full": "control", "web_vector": "vector", "web_decide": "decider"}
 EVENTS: dict[str, list[str]] = {}
 LOCK = threading.Lock()
 
@@ -207,7 +207,7 @@ def browser_env(work: Path) -> dict:
     return env
 
 
-def tool(cinnamon: Path, work: Path, *args: str, arm: str = "a") -> str:
+def tool(cinnamon: Path, work: Path, *args: str, arm: str = "web_full") -> str:
     env = browser_env(work) | {"CINNAMON_HARNESS": arm}
     done = subprocess.run([str(cinnamon), "--cinnamon-tool", "browser", *args],
                           env=env, capture_output=True, text=True, timeout=60)
@@ -357,7 +357,7 @@ def probe(args, work: Path, port: int) -> None:
         print(tool(args.cinnamon, work, "open", f"http://127.0.0.1:{port}/{task}?run=probe").strip())
         for arm in ARMS:
             started = time.perf_counter()
-            text = tool(args.cinnamon, work, "read", goal, arm=arm) if arm != "a" \
+            text = tool(args.cinnamon, work, "read", goal, arm=arm) if arm != "web_full" \
                 else tool(args.cinnamon, work, "read")
             print(f"  {task} {LABELS[arm]}: {len(text.encode())} bytes, "
                   f"{(time.perf_counter() - started) * 1000:.0f}ms")
@@ -402,7 +402,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=240)
     parser.add_argument("--seed", type=int, default=20261229)
     parser.add_argument("--tasks", help="comma-separated; default all three")
-    parser.add_argument("--arms", help="comma-separated subset of a,web_vector,web_decide")
+    parser.add_argument("--arms", help="comma-separated subset of web_full,web_vector,web_decide")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--probe", action="store_true",
                         help="drive the arms directly; call no model")

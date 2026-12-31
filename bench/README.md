@@ -321,8 +321,9 @@ for dependencies, the trained selector policy and synthetic controls.
 
 `browser_ab.py` compares three ways of reading a page on the same tasks,
 because the coding runner above has no browser to drive. The control,
-`a`, is today's whole-page read with today's prompt, and the extension's
-node operations stay unreachable from it. `web_vector` turns the page
+`web_full`, is the earlier whole-page read with its prompt (`a` in results
+from before goal reads became the default), and the extension's node
+operations stay unreachable from it. `web_vector`, now the default, turns the page
 into nodes inside the extension and ranks them against the goal the
 model passes to `read`, while `web_decide` hands that shortlist to a
 local decision model and keeps the part it picks. Both candidates also

@@ -44,8 +44,9 @@ cat >"$d/www/card.html" <<'H'
 <iframe title=Deep src="http://127.0.0.1:8931/inner.html" width=300 height=80></iframe>
 H
 cat >"$d/browser.py" <<'P'
-# Starts the browser on a debugging pipe; SIGUSR1 presses the toolbar button.
-import json, os, signal, subprocess, sys
+# Starts the browser on a debugging pipe; SIGUSR1 presses the toolbar button,
+# and SIGUSR2 looks at the page named in `ask` the way the user would see it.
+import base64, json, os, signal, subprocess, sys
 ident, args = sys.argv[1], sys.argv[2:]
 r, w = os.pipe(); r2, w2 = os.pipe()
 def fds():
@@ -55,10 +56,10 @@ def fds():
 subprocess.Popen(args, preexec_fn=fds, close_fds=False)
 os.close(r); os.close(w2)
 buf, serial = b"", 0
-def call(method, **params):
+def call(method, session=None, **params):
     global buf, serial
     serial += 1
-    os.write(w, json.dumps({"id": serial, "method": method, "params": params}).encode() + b"\0")
+    os.write(w, json.dumps({"id": serial, "method": method, "params": params, **({"sessionId": session} if session else {})}).encode() + b"\0")
     while True:
         while b"\0" not in buf: buf += os.read(r2, 65536)
         line, buf = buf.split(b"\0", 1)
@@ -67,7 +68,17 @@ def call(method, **params):
 def press(*_):
     tabs = call("Target.getTargets", filter=[{"type": "tab"}])["result"]["targetInfos"]
     print(call("Extensions.triggerAction", id=ident, targetId=next(t["targetId"] for t in tabs if "two.html" in t["url"])), flush=True)
+def look(*_):
+    here = os.path.dirname(sys.argv[0])
+    wanted = open(f"{here}/ask").read().strip()
+    target = next(t for t in call("Target.getTargets")["result"]["targetInfos"] if t["type"] == "page" and t["url"].endswith(wanted))
+    session = call("Target.attachToTarget", targetId=target["targetId"], flatten=True)["result"]["sessionId"]
+    image = call("Page.captureScreenshot", session)["result"]["data"]
+    call("Target.detachFromTarget", sessionId=session)
+    open(f"{here}/look.part", "wb").write(base64.b64decode(image))
+    os.rename(f"{here}/look.part", f"{here}/look.png")
 signal.signal(signal.SIGUSR1, press)
+signal.signal(signal.SIGUSR2, look)
 while True: signal.pause()
 P
 echo '<title>Two</title><p>Second page</p>' >"$d/www/two.html"
@@ -79,10 +90,23 @@ mkdir "$d/profile"; ln -s "$XDG_CONFIG_HOME/$p/NativeMessagingHosts" "$d/profile
 python3 "$d/browser.py" "$(cat "$XDG_STATE_HOME/cinnamon/browser/id")" "$browser" --user-data-dir="$d/profile" --remote-debugging-pipe --enable-unsafe-extension-debugging --no-sandbox --ozone-platform=headless --ozone-override-screen-size=1600,1200 --window-size=1280,900 --no-first-run --no-default-browser-check http://127.0.0.1:8931/two.html >"$d/log" 2>&1 &
 driver=$!
 for _ in $(seq 60); do b tabs >/dev/null 2>&1 && break; sleep .5; done
+# The top left pixel, which is the frame's colour whenever the frame shows.
+corner() { python3 -c '
+import struct, sys, zlib
+d, at, z = open(sys.argv[1], "rb").read(), 8, b""
+while at < len(d):
+    n, kind = struct.unpack(">I4s", d[at:at + 8])
+    if kind == b"IDAT": z += d[at + 8:at + 8 + n]
+    at += n + 12
+print(zlib.decompress(z)[1:4].hex())' "$1"; }
+look() { rm -f "$d/look.png"; echo "$1" >"$d/ask"; kill -USR2 $driver; for _ in $(seq 50); do [[ -s $d/look.png ]] && break; sleep .1; done; corner "$d/look.png"; }
 has "$(b tabs)" 'no tabs'
+has "$(look two.html)" ffffff
 kill -USR1 $driver; sleep 2
+has "$(look two.html)" b5541c
 shared=$(b tabs); [[ $shared == *Two* ]] || tail -c 1500 "$d/log"; has "$shared" 'Two'; has "$(b read)" 'Second page'
 kill -USR1 $driver; sleep 1
+has "$(look two.html)" ffffff
 has "$(b tabs)" 'no tabs'; has "$(b -t "${shared%%[ :]*}" read 2>&1 || true)" 'no such driven tab'
 has "$(b open http://127.0.0.1:8931/)" 'Shop'
 has "$(b read)" 'Inner page'; b click Inner >/dev/null; has "$(b read)" 'pressed'
@@ -97,6 +121,10 @@ has "$(b click Missing 2>&1 || true)" 'nothing to use'
 has "$(b open file:///etc/passwd 2>&1 || true)" 'only http'
 has "$(b -t 99999 read 2>&1 || true)" 'no such driven tab'
 b shot "$d/shot.png" >/dev/null; has "$(head -c 8 "$d/shot.png" | tr -d '\0')" PNG
+has "$(corner "$d/shot.png")" ffffff
+sleep 2; has "$(look 8931/)" b5541c
+[[ $(b read) != *'Cinnamon '* ]] && echo 'ok the mark stays out of read'
+[[ -z ${KEEP_LOOK-} ]] || { b eval 'scrollTo(0,0)' >/dev/null; b click Send >/dev/null; look 8931/ >/dev/null; cp "$d/look.png" "$KEEP_LOOK-busy.png"; sleep 4; look 8931/ >/dev/null; cp "$d/look.png" "$KEEP_LOOK-idle.png"; }
 has "$(b click 'Next page')" 'Two'; has "$(b wait 'Second page')" 'found'
 has "$(b back)" 'Shop'; has "$(b eval '1+1')" 2; has "$(b close)" closed
 b open http://127.0.0.1:8931/pay.html >/dev/null; b wait 'Inner page' >/dev/null
@@ -107,7 +135,7 @@ b click Pay >/dev/null; has "$(b read)" 'paid 4242true'
 b click Inner >/dev/null; has "$(b read)" 'pressed'
 b eval "document.body.insertAdjacentHTML('beforeend','<div style=position:fixed;inset:0>Cookies</div>')" >/dev/null
 has "$(b click Pay 2>&1 || true)" 'covered by <div> "Cookies"'
-# The node arms on a page too large to read whole: a goal finds its row
+# Goal reads on a page too large to read whole: a goal finds its row
 # with the dialog still attached, the control can't reach any of it, and
 # changes reports the edit instead of the page.
 python3 - "$d/www/big.html" <<'P'
@@ -124,18 +152,50 @@ open(sys.argv[1], "w").write(
     f"<main><h1>Invoices</h1><table>{rows}</table></main><p id=out></p>")
 P
 b open http://127.0.0.1:8931/big.html >/dev/null
-page=$(b read); [[ ${#page} -gt 10000 ]] && echo "ok control read is the whole page (${#page} bytes)"
-has "$(b changes 2>&1 || true)" 'usage:'
-page=$(CINNAMON_HARNESS=web_vector b read 'delete invoice 42 Acme')
+page=$(CINNAMON_HARNESS=web_full b read); [[ ${#page} -gt 10000 ]] && echo "ok control read is the whole page (${#page} bytes)"
+has "$(CINNAMON_HARNESS=web_full b changes 2>&1 || true)" 'usage:'
+has "$(b read full)" 'Invoice 99'
+page=$(b read 'delete invoice 42 Acme')
 has "$page" 'Invoice 42'; has "$page" 'Cookies'
 [[ $page != *'Invoice 99'* && ${#page} -lt 7000 ]] && echo "ok goal read is narrow (${#page} bytes)"
-has "$(CINNAMON_HARNESS=web_vector b read)" 'outline'
-has "$(CINNAMON_HARNESS=web_vector b read 'quantum chromodynamics')" 'Nothing on the page matched'
+has "$(b read)" 'outline'
+has "$(b read 'quantum chromodynamics')" 'Nothing on the page matched'
 number=$(printf '%s' "$page" | grep -o '\[[0-9]* button "Delete"\]' | head -1 | grep -o '[0-9]*')
-CINNAMON_HARNESS=web_vector b read 'delete invoice 42 Acme' >/dev/null
+b read 'delete invoice 42 Acme' >/dev/null
 b eval "document.querySelectorAll('tr')[41].remove();out.textContent='Invoice 42 was deleted.'" >/dev/null
-changed=$(CINNAMON_HARNESS=web_vector b changes)
+changed=$(b changes)
 has "$changed" 'went away:'; [[ ${#changed} -lt 4000 ]] && echo "ok changes is a diff (${#changed} bytes)"
 [[ -n $number ]] && echo "ok goal read numbers its controls ($number)"
+# Naming one element among many: by its row, card or section, by selector, by text.
+cat >"$d/www/aim.html" <<'H'
+<title>Aim</title><p id=out>none</p><p>Invoice 99 was deleted.</p>
+<table><tr><td>Invoice 4</td><td><button onclick="out.textContent='row 4'">Delete</button></td></tr>
+<tr><td>Invoice 42</td><td><button onclick="out.textContent='row 42'">Delete</button></td></tr></table>
+<div><div class=card><b>Tent</b><div><label>Qty <input class=qty></label><button onclick="out.textContent='tent '+this.parentNode.querySelector('input').value">Add</button></div></div>
+<div class=card><b>Stove</b><div><label>Qty <input class=qty></label><button onclick="out.textContent='stove'">Add</button></div></div></div>
+<section><h2>Billing</h2><button onclick="out.textContent='billing'">Edit</button></section>
+<section><h2>Shipping</h2><button onclick="out.textContent='shipping'">Edit</button><ul><li>Home <button onclick="out.textContent='only'">Remove</button></li></ul></section>
+<div data-testid=plain onclick="out.textContent='plain'">Show <i>more</i></div><span class=price>$12</span><span class=price>$34</span><span class=price hidden>$99</span>
+<input type=password class=secret value=hunter2>
+H
+b open http://127.0.0.1:8931/aim.html >/dev/null
+has "$(b click Delete 2>&1 || true)" 'near "Invoice 42'
+has "$(b click Delete --in 'Invoice 4')" 'in "Invoice 4"'; has "$(b read css=#out)" 'row 4'
+[[ $(b read css=#out) != *'row 42'* ]] || { echo 'FAILED: clicked the wrong row'; exit 1; }
+b click Delete --in 'invoice 42' >/dev/null; has "$(b read css=#out)" 'row 42'
+has "$(b click Delete --in 'Invoice 99' 2>&1 || true)" 'is named "Delete" in "Invoice 99"'
+has "$(b click Remove --in 'Invoice 99' 2>&1 || true)" 'is named "Remove" in "Invoice 99"'
+b type Qty 7 --in Tent >/dev/null; b click Add --in Tent >/dev/null; has "$(b read css=#out)" 'tent 7'
+b click Edit --in Shipping >/dev/null; has "$(b read css=#out)" 'shipping'
+b click 'css=[data-testid=plain]' >/dev/null; has "$(b read css=#out)" 'plain'
+b click Edit --in Billing >/dev/null; b click 'text=show more' >/dev/null; has "$(b read css=#out)" 'plain'
+prices=$(b read css=.price); has "$prices" '2 found'; has "$prices" '$34'
+[[ $prices != *'$99'* && $(b read css=.secret) != *hunter2* ]] || { echo 'FAILED: read showed something hidden'; exit 1; }
+has "$(b click css=.price 2>&1 || true)" 'matches 2 elements'
+has "$(b click 'css=[[' 2>&1 || true)" "isn't a valid CSS selector"
+has "$(b click css=cinnamon-control 2>&1 || true)" 'nothing visible'
+has "$(b click Show more 2>&1 || true)" 'quote a name'
+has "$(b click 1 --in Tent 2>&1 || true)" 'already means one element'
+has "$(b wait css=.price 2)" 'found'; has "$(b wait css=.missing 1 2>&1 || true)" "didn't appear"
 "$cinnamon" browser uninstall
 [[ -z $(ls "$d/chrome" "$d/chromium" | grep json || true) ]] && echo 'ok uninstall removes registration'

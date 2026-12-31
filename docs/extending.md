@@ -202,7 +202,33 @@ asks for the password only when the extension changed.
 
 cinnamon can drive only tabs it opens, in a window of its own, and tabs you share
 by clicking its toolbar button. Click again, or press Cancel in the browser's
-debugging bar, to take one back. Both kinds use your logins. The model is told
+debugging bar, to take one back. A tab cinnamon has wears a coloured frame and
+a label saying what it's doing: the frame glows while it acts, a ring marks each
+click, and both stay, calmer, while it waits. They go when you take the tab back,
+within a few seconds after Cancel, and are left out of screenshots and of what
+the model reads.
+
+On a large page, `read` takes a goal, such as `m.browser read 'invoice 42'`, and
+returns only the parts whose words match; without one it returns an outline, and
+`read full` returns everything. `changes` lists what's different since the last
+look. The matching runs inside the extension.
+
+An element can be named several ways, and one that matches more than once is an
+error that lists the candidates:
+
+    m.browser click 12                          # its number from read
+    m.browser click 'Add to cart'               # its name
+    m.browser click Delete --in 'Invoice 42'    # by its row, card or section
+    m.browser type Qty 2 --in 'Trail Tent'
+    m.browser click text='Show more'            # anything showing those words
+    m.browser click css='[data-testid=save]'    # a CSS selector
+    m.browser read css=.price                   # just those elements
+    m.browser wait css=.toast
+
+`--in` matches whole words, so `Invoice 4` isn't Invoice 42. After updating
+cinnamon, run `cmn browser install` again to get new abilities in the browser.
+
+Both kinds use your logins. The model is told
 to ask before it buys, sends, publishes or deletes, but nothing enforces that.
 Password values are left out of what it reads, though `eval` can still reach
 them. The extension talks to cinnamon through a private Unix socket, so no port is
