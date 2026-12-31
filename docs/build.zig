@@ -32,6 +32,7 @@ const nav = [_]Group{
         .{ "Slash commands", null },
         .{ "The transcript", null },
         .{ "Images, CAD models and video", "Images, CAD and video" },
+        .{ "Comparison tables", null },
         .{ "Bar charts", null },
         .{ "Usage", "Token usage" },
         .{ "Christmas mode and the pet", "Christmas and the pet" },
