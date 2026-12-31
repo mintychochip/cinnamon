@@ -34,6 +34,7 @@ def main():
     for platform in PLATFORMS:
         with tarfile.open(dist / f"cinnamon-{platform}.tar.gz") as archive:
             binary = archive.extractfile("cinnamon").read()
+            notices = archive.extractfile("THIRD_PARTY_NOTICES.md").read()
         if marker not in binary:
             sys.exit(f"{platform}: binary doesn't report {package['version']}; "
                      "update version_string in src/main.zig")
@@ -45,6 +46,7 @@ def main():
     shutil.copy(ROOT / "npm/cmn.sh", out)
     shutil.copy(ROOT / "README.md", out)
     shutil.copy(ROOT / "LICENSE", out)
+    (out / "THIRD_PARTY_NOTICES.md").write_bytes(notices)
     print(f"{package['name']}@{package['version']}")
 
 
