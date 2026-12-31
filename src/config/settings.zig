@@ -80,6 +80,12 @@ pub const Key = enum {
     /// Caps for -p, --json and goals; see core/spending.zig.
     limit_tokens,
     limit_cost,
+    /// A second request when the first hasn't produced a token in time.
+    hedge,
+    /// The role whose model that second request goes to.
+    hedge_role,
+    /// How long the first request gets alone.
+    hedge_after,
 
     pub fn parse(text: []const u8) ?Key {
         if (std.mem.eql(u8, text, "base-url")) return .base_url;
@@ -87,6 +93,8 @@ pub const Key = enum {
         if (std.mem.eql(u8, text, "agy-approval")) return .agy_approval;
         if (std.mem.eql(u8, text, "limit-tokens")) return .limit_tokens;
         if (std.mem.eql(u8, text, "limit-cost")) return .limit_cost;
+        if (std.mem.eql(u8, text, "hedge-role")) return .hedge_role;
+        if (std.mem.eql(u8, text, "hedge-after")) return .hedge_after;
         inline for (stats_option_keys) |key| {
             if (std.mem.eql(u8, text, key.name())) return key;
         }
@@ -100,6 +108,8 @@ pub const Key = enum {
             .agy_approval => "agy-approval",
             .limit_tokens => "limit-tokens",
             .limit_cost => "limit-cost",
+            .hedge_role => "hedge-role",
+            .hedge_after => "hedge-after",
             .stats_input => "stats-input",
             .stats_output => "stats-output",
             .stats_rate => "stats-rate",
@@ -124,7 +134,7 @@ pub const Key = enum {
 };
 
 const stats_option_keys = [_]Key{ .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context };
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .skills, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .skills, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost, .hedge, .hedge_role, .hedge_after };
 
 const Value = union(enum) {
     text: []const u8,
@@ -142,6 +152,7 @@ const Value = union(enum) {
     secrets: bool,
     christmas: Christmas,
     pet: bool,
+    hedge: bool,
 
     fn display(value: Value) []const u8 {
         return switch (value) {
@@ -154,7 +165,7 @@ const Value = union(enum) {
             .skills => |choice| @tagName(choice),
             .thinking => |level| @tagName(level),
             .christmas => |choice| @tagName(choice),
-            .trace, .sandbox, .stats, .notify, .secrets, .pet => |on| if (on) "on" else "off",
+            .trace, .sandbox, .stats, .notify, .secrets, .pet, .hedge => |on| if (on) "on" else "off",
         };
     }
 };
@@ -261,6 +272,9 @@ pub const Settings = struct {
     /// As typed, once they've been checked.
     limit_tokens: ?[]const u8 = null,
     limit_cost: ?[]const u8 = null,
+    hedge: ?bool = null,
+    hedge_role: ?[]const u8 = null,
+    hedge_after: ?[]const u8 = null,
     /// Keys this version doesn't know, kept intact across writes so a
     /// newer cinnamon's settings survive an older binary editing one value.
     extra: std.json.ObjectMap = .empty,
@@ -319,6 +333,9 @@ pub const Settings = struct {
         s.pet = null;
         s.limit_tokens = null;
         s.limit_cost = null;
+        s.hedge = null;
+        s.hedge_role = null;
+        s.hedge_after = null;
         s.extra = .empty;
         s.roles = .empty;
 
@@ -347,7 +364,7 @@ pub const Settings = struct {
             seen[@backingInt(key)] = true;
             const value = entry.value_ptr.*;
             if (value == .null) continue;
-            if (key == .trace or key == .sandbox or key == .sandbox_network or key == .stats or key == .notify or key == .secrets or key == .pet or key.statsOption() != null) {
+            if (key == .trace or key == .sandbox or key == .sandbox_network or key == .stats or key == .notify or key == .secrets or key == .pet or key == .hedge or key.statsOption() != null) {
                 if (value != .bool) return s.invalid("{s} must be true or false", .{key.name()});
                 s.assign(key, switchValue(key, value.bool));
                 continue;
@@ -598,6 +615,9 @@ pub const Settings = struct {
         if (s.pet) |value| try object.put(s.arena, "pet", .{ .bool = value });
         if (s.limit_tokens) |value| try object.put(s.arena, "limit_tokens", .{ .string = value });
         if (s.limit_cost) |value| try object.put(s.arena, "limit_cost", .{ .string = value });
+        if (s.hedge) |value| try object.put(s.arena, "hedge", .{ .bool = value });
+        if (s.hedge_role) |value| try object.put(s.arena, "hedge_role", .{ .string = value });
+        if (s.hedge_after) |value| try object.put(s.arena, "hedge_after", .{ .string = value });
         var it = s.extra.iterator();
         while (it.next()) |entry| try object.put(s.arena, entry.key_ptr.*, entry.value_ptr.*);
 
@@ -633,6 +653,9 @@ pub const Settings = struct {
             .pet => s.pet = value.pet,
             .limit_tokens => s.limit_tokens = value.text,
             .limit_cost => s.limit_cost = value.text,
+            .hedge => s.hedge = value.hedge,
+            .hedge_role => s.hedge_role = value.text,
+            .hedge_after => s.hedge_after = value.text,
         }
     }
 
@@ -661,6 +684,9 @@ pub const Settings = struct {
             .pet => s.pet != null,
             .limit_tokens => s.limit_tokens != null,
             .limit_cost => s.limit_cost != null,
+            .hedge => s.hedge != null,
+            .hedge_role => s.hedge_role != null,
+            .hedge_after => s.hedge_after != null,
         };
         switch (key) {
             .provider => s.provider = null,
@@ -686,6 +712,9 @@ pub const Settings = struct {
             .pet => s.pet = null,
             .limit_tokens => s.limit_tokens = null,
             .limit_cost => s.limit_cost = null,
+            .hedge => s.hedge = null,
+            .hedge_role => s.hedge_role = null,
+            .hedge_after => s.hedge_after = null,
         }
         return existed;
     }
@@ -698,6 +727,7 @@ pub const Settings = struct {
             .notify => .{ .notify = on },
             .secrets => .{ .secrets = on },
             .pet => .{ .pet = on },
+            .hedge => .{ .hedge = on },
             else => unreachable,
         };
     }
@@ -743,6 +773,14 @@ pub const Settings = struct {
                 if (spending.parseCost(text) == null) return s.fail("limit-cost must be an amount in US dollars such as 2.50, or none", .{});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
+            .hedge_role => {
+                try s.checkRoleName(text);
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
+            .hedge_after => {
+                if (hedgeAfterMs(text) == null) return s.fail("hedge-after must be a wait such as 500ms, 8s or 1m, from 100ms to 5m", .{});
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
             .christmas => return .{ .christmas = std.meta.stringToEnum(Christmas, text) orelse
                 return s.fail("christmas must be auto, on, or off", .{}) },
             .compaction => return .{ .compaction = std.meta.stringToEnum(Compaction, text) orelse
@@ -753,7 +791,7 @@ pub const Settings = struct {
                 return s.fail("agy-approval must be ask, auto, or full", .{}) },
             .skills => return .{ .skills = std.meta.stringToEnum(Skills, text) orelse
                 return s.fail("skills must be project, all, or off", .{}) },
-            .trace, .sandbox, .sandbox_network, .stats, .notify, .secrets, .pet, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
+            .trace, .sandbox, .sandbox_network, .stats, .notify, .secrets, .pet, .hedge, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
                 const on = parseSwitch(text) orelse return s.fail("{s} must be on or off", .{key.name()});
                 return switchValue(key, on);
             },
@@ -806,6 +844,9 @@ pub const Settings = struct {
             .pet => if (s.pet) |on| if (on) "on" else "off" else null,
             .limit_tokens => s.limit_tokens,
             .limit_cost => s.limit_cost,
+            .hedge => if (s.hedge) |on| if (on) "on" else "off" else null,
+            .hedge_role => s.hedge_role,
+            .hedge_after => s.hedge_after,
         };
     }
 
@@ -814,6 +855,15 @@ pub const Settings = struct {
             .tokens = if (s.limit_tokens) |text| spending.parseTokens(text) else null,
             .cost = if (s.limit_cost) |text| spending.parseCost(text) else null,
         };
+    }
+
+    /// How long a request may go without a first token before the
+    /// fallback is asked too, or null while hedging isn't set up. The
+    /// role itself is checked where it's used, since a role can be
+    /// removed after it was named here.
+    pub fn hedgeAfter(s: *const Settings) ?u64 {
+        if (!(s.hedge orelse false) or s.hedge_role == null) return null;
+        return if (s.hedge_after) |text| hedgeAfterMs(text) orelse default_hedge_ms else default_hedge_ms;
     }
 
     /// Only the interactive session asks; headless modes draw nothing.
@@ -959,6 +1009,18 @@ pub const Settings = struct {
                 .value = s.savedValue(key) orelse "none",
                 .source = if (s.savedValue(key) != null) "saved · -p, --json and goals" else "default · -p, --json and goals",
             },
+            .hedge => .{
+                .value = if (s.hedge orelse false) "on" else "off",
+                .source = if (s.hedge != null) "saved" else "default",
+            },
+            .hedge_role => .{
+                .value = s.hedge_role,
+                .source = if (s.hedge_role != null) "saved · the fallback role" else "default · no fallback",
+            },
+            .hedge_after => .{
+                .value = s.hedge_after orelse "8s",
+                .source = if (s.hedge_after != null) "saved" else "default",
+            },
             .theme => .{
                 .value = s.theme orelse themes.terminal_id,
                 .source = if (s.theme != null) "saved · chat only" else "default · your terminal's colours",
@@ -994,7 +1056,7 @@ pub const Settings = struct {
             .thinking => if (s.env.get("CINNAMON_THINKING") != null) "CINNAMON_THINKING" else selection,
             .trace => if (s.env.get("CINNAMON_TRACE") != null) "CINNAMON_TRACE" else null,
             .skills => if (s.skillsOverride() != null) "CINNAMON_SKILLS" else null,
-            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost => null,
+            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost, .hedge, .hedge_role, .hedge_after => null,
         };
     }
 
@@ -1067,6 +1129,16 @@ pub const Settings = struct {
         if (key == .thinking) if (s.provider) |id|
             try s.checkThinking(id, auth.find(id).?.protocol, s.model orelse auth.find(id).?.default_model orelse "", s.thinking_levels, value.thinking);
         if (key == .model) s.thinking_levels = null;
+        if (key == .hedge_role) {
+            // Named now rather than at the first stall, when nobody is
+            // watching a settings file. A role removed later is caught
+            // where the hedge would have started.
+            if (eql(value.text, default_role)) return s.fail("default is the model already running, so it can't be the fallback", .{});
+            const role = for (s.roles.items) |role| {
+                if (eql(role.name, value.text)) break role;
+            } else return s.fail("no role \"{s}\"; add one with cmn settings role set {s} MODEL", .{ shown(value.text), shown(value.text) });
+            if (role.auto()) return s.fail("role \"{s}\" picks its model when it's launched, so it can't be the fallback; give it a model first", .{shown(value.text)});
+        }
         s.assign(key, value);
         if (key == .model) {
             const mode_gone = try s.dropUnfitMode();
@@ -1187,6 +1259,27 @@ pub const Settings = struct {
         try s.save();
     }
 };
+
+pub const default_hedge_ms = 8_000;
+
+/// `500ms`, `8s`, `1.5s`, `1m`, or bare seconds. Eight seconds is the
+/// default because ordinary first tokens, thinking blocks included,
+/// land well inside it, while a queued request sits there for far longer;
+/// a learned number would move under the user and explain nothing.
+pub fn hedgeAfterMs(text: []const u8) ?u64 {
+    const units = [_]struct { []const u8, f64 }{ .{ "ms", 1 }, .{ "s", 1000 }, .{ "m", 60_000 } };
+    var number = text;
+    var scale: f64 = 1000;
+    for (units) |unit| if (std.mem.endsWith(u8, text, unit[0])) {
+        number = text[0 .. text.len - unit[0].len];
+        scale = unit[1];
+        break;
+    };
+    if (number.len == 0) return null;
+    for (number) |c| if (!std.ascii.isDigit(c) and c != '.') return null;
+    const ms = @round((std.fmt.parseFloat(f64, number) catch return null) * scale);
+    return if (ms >= 100 and ms <= 300_000) @intFromFloat(ms) else null;
+}
 
 fn parseSwitch(text: []const u8) ?bool {
     inline for (.{ "on", "true", "1", "yes" }) |word| if (eql(text, word)) return true;
@@ -1403,7 +1496,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, secrets, sandbox, sandbox-network, isolation, agy-approval, skills, compaction, decider, theme, christmas, pet, limit-tokens, or limit-cost", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, secrets, sandbox, sandbox-network, isolation, agy-approval, skills, compaction, decider, theme, christmas, pet, limit-tokens, limit-cost, hedge, hedge-role, or hedge-after", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -1459,6 +1552,10 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\             openrouter/MODEL, or URL#MODEL
         \\  limit-tokens  most tokens one -p, --json or goal run may use: 500k, 2m, none
         \\  limit-cost    the same in US dollars, where the price is known: 2.50, none
+        \\  hedge         on or off: ask a fallback model too when a request stalls
+        \\                before its first token, and keep whichever answers first
+        \\  hedge-role    the role whose model is that fallback
+        \\  hedge-after   how long the first model gets alone: 500ms, 8s (the default), 1m
         \\  theme      chat colours: terminal, catppuccin-mocha, dracula,
         \\             tokyo-night, nord, rose-pine, gruvbox-dark, one-dark,
         \\             solarized-dark, catppuccin-latte, or solarized-light
@@ -1485,6 +1582,17 @@ fn help(s: *Settings, ui: Ui) !u8 {
 
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+test "a hedge threshold takes a unit and stays sane" {
+    const t = std.testing;
+    try t.expectEqual(500, hedgeAfterMs("500ms").?);
+    try t.expectEqual(8_000, hedgeAfterMs("8s").?);
+    try t.expectEqual(1_500, hedgeAfterMs("1.5s").?);
+    try t.expectEqual(60_000, hedgeAfterMs("1m").?);
+    try t.expectEqual(8_000, hedgeAfterMs("8").?);
+    for ([_][]const u8{ "", "soon", "0s", "50ms", "10m", "-1s", "8x", "1e3s" }) |bad|
+        try t.expectEqual(null, hedgeAfterMs(bad));
 }
 
 test "settings persist, keep unknown keys, and reject invalid files intact" {

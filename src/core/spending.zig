@@ -370,7 +370,10 @@ pub const Budget = struct {
     stopped: bool = false,
     /// The total can't be kept, so nothing more may be spent.
     broken: ?[]const u8 = null,
-    price: ?struct { key: u64, price: Price } = null,
+    /// Prices looked up in this process. One slot isn't enough any more:
+    /// a hedged request spends on two models in the same process, and
+    /// pricing the fallback mustn't forget what the primary costs.
+    prices: [4]?struct { key: u64, price: Price } = @splat(null),
     ids: [max_nested * 33 + 33]u8 = undefined,
     text: [480]u8 = undefined,
 
@@ -483,15 +486,28 @@ pub const Budget = struct {
 
     fn priced(b: *Budget, l: Ledger, r: *const Record, config: *const auth.Config) bool {
         const key = keyOf(config);
-        if (b.price) |p| if (p.key == key) return true;
+        if (b.priceOf(key) != null) return true;
         if (r.price_key == key) {
-            b.price = .{ .key = key, .price = r.price };
+            b.keepPrice(key, r.price);
             return true;
         }
         const price = lookUp(b.gpa, b.io, b.env, config) orelse return false;
-        b.price = .{ .key = key, .price = price };
+        b.keepPrice(key, price);
         if (r.price_key == 0) l.update(b.io, .{ .price = .{ .key = key, .price = price } }) catch {};
         return true;
+    }
+
+    fn priceOf(b: *const Budget, key: u64) ?Price {
+        for (b.prices) |kept| if (kept) |p| if (p.key == key) return p.price;
+        return null;
+    }
+
+    fn keepPrice(b: *Budget, key: u64, price: Price) void {
+        for (&b.prices) |*slot| if (slot.* == null or slot.*.?.key == key) {
+            slot.* = .{ .key = key, .price = price };
+            return;
+        };
+        b.prices[0] = .{ .key = key, .price = price };
     }
 
     fn keyOf(config: *const auth.Config) u64 {
@@ -539,39 +555,19 @@ pub const Budget = struct {
         return w.buffered();
     }
 
-    /// Counts one request. Where the provider reported nothing, or counts
-    /// that can't be right, four bytes make a token, since a limit that
-    /// ignored the request would be no limit; the message then says "about".
-    pub fn record(b: *Budget, config: *const auth.Config, reply: *const @import("../provider/provider.zig").Reply, sent: []const u8, whole: bool) void {
-        if (!b.active()) return;
-        var t = reply.tokens;
-        // A stream that finished already had this done, which adds the cache once.
-        if (config.protocol == .anthropic and !whole) t.finish(true);
-        const total = t.total orelse 0;
-        var bytes = reply.text.items.len + reply.reasoning.items.len;
-        for (reply.calls.items) |c| bytes += c.arguments.items.len;
-        const seen = (bytes + 3) / 4;
-        var input = @max(t.input orelse 0, (t.cache_read orelse 0) +| (t.cache_write orelse 0));
-        var output = t.output orelse 0;
-        var about = !whole;
-        if (output == 0 or !whole) {
-            // Input always costs something, so a total beyond it covers the rest.
-            output = @max(output, seen, if (input > 0) total -| input else 0);
-            about = about or (seen > 0 and total <= input) or (t.output == null and total == 0);
-        }
-        if (input == 0) {
-            input = if (whole and total > output) total - output else estimate(sent);
-            about = about or total <= output;
-        }
-        t.input = input;
-        t.output = output;
-        const tokens = @max(input +| output, total);
-        const price = if (b.price) |p| if (p.key == keyOf(config)) p.price else null else null;
-        const listed: ?u64 = if (price) |p| p.of(t) else null;
+    /// Counts one request, and says what it counted so a caller can show
+    /// the cost of a request it cancelled. See `measure` for the estimate
+    /// a provider that reported nothing leaves behind.
+    pub fn record(b: *Budget, config: *const auth.Config, reply: *const @import("../provider/provider.zig").Reply, sent: []const u8, whole: bool) Spent {
+        var used = measure(config, reply, sent, whole);
+        if (!b.active()) return used;
+        const listed: ?u64 = if (b.priceOf(keyOf(config))) |p| p.of(used.counts) else null;
         // Zero is a charge only where the price is zero as well.
-        const reported = if (reply.cost) |n| if (n > 0 or (listed orelse 0) == 0) n else null else null;
-        const cost = reported orelse listed;
-        b.spend(.{ .spend = .{ .tokens = tokens, .about_tokens = about, .cost = cost, .about_cost = reported == null } });
+        const reported = if (used.cost) |n| if (n > 0 or (listed orelse 0) == 0) n else null else null;
+        used.cost = reported orelse listed;
+        used.about_cost = reported == null;
+        b.spend(.{ .spend = .{ .tokens = used.tokens, .about_tokens = used.about, .cost = used.cost, .about_cost = used.about_cost } });
+        return used;
     }
 
     /// An image's base64 is far longer than what it's charged as. In a tool's
@@ -596,6 +592,45 @@ pub const Budget = struct {
         };
     }
 };
+
+/// What one request used, as far as anyone can tell. Cost is only what
+/// the provider reported until a `Budget` prices it.
+pub const Spent = struct {
+    tokens: u64,
+    about: bool,
+    cost: ?u64 = null,
+    about_cost: bool = true,
+    counts: usage.Tokens = .{},
+};
+
+/// Where the provider reported nothing, or counts that can't be right,
+/// four bytes make a token, since a limit that ignored the request would
+/// be no limit; the result then says "about". A cancelled request counts
+/// this way too, because its input really was sent and may be charged for.
+pub fn measure(config: *const auth.Config, reply: *const @import("../provider/provider.zig").Reply, sent: []const u8, whole: bool) Spent {
+    var t = reply.tokens;
+    // A stream that finished already had this done, which adds the cache once.
+    if (config.protocol == .anthropic and !whole) t.finish(true);
+    const total = t.total orelse 0;
+    var bytes = reply.text.items.len + reply.reasoning.items.len;
+    for (reply.calls.items) |c| bytes += c.arguments.items.len;
+    const seen = (bytes + 3) / 4;
+    var input = @max(t.input orelse 0, (t.cache_read orelse 0) +| (t.cache_write orelse 0));
+    var output = t.output orelse 0;
+    var about = !whole;
+    if (output == 0 or !whole) {
+        // Input always costs something, so a total beyond it covers the rest.
+        output = @max(output, seen, if (input > 0) total -| input else 0);
+        about = about or (seen > 0 and total <= input) or (t.output == null and total == 0);
+    }
+    if (input == 0) {
+        input = if (whole and total > output) total - output else Budget.estimate(sent);
+        about = about or total <= output;
+    }
+    t.input = input;
+    t.output = output;
+    return .{ .tokens = @max(input +| output, total), .about = about, .cost = reply.cost, .about_cost = reply.cost == null, .counts = t };
+}
 
 /// A web search answered by a model reports tokens, but not a price.
 pub fn recordSearch(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, t: usage.Tokens) void {

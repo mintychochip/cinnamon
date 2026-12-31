@@ -171,6 +171,7 @@ pub fn recordRequest(t: *Trace, arena: std.mem.Allocator, io: Io, config: *const
     if (timing.stable_prefix_bytes) |n| try w.print(",\"stable_prefix_bytes\":{d}", .{n});
     if (timing.status) |status| try w.print(",\"status\":{d}", .{status});
     if (timing.retry_delay_ms) |delay| try w.print(",\"retry_delay_ms\":{d}", .{delay});
+    if (timing.hedged) try w.print(",\"hedged\":true,\"hedge_ms\":{d},\"fallback\":{}", .{ timing.hedge_ms orelse 0, timing.fallback });
     try w.print(",\"ok\":{},\"connection_reused\":{},\"stale_connection_retry\":{},\"request_bytes\":{d},\"tokens\":", .{
         timing.ok, timing.connection_reused, timing.stale_connection_retry, timing.request_bytes,
     });

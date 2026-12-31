@@ -689,6 +689,9 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer agent.deinit();
     if (budget) |*b| agent.budget = b;
+    var hedge_resolver: HedgeResolver = .{ .gpa = init.gpa, .io = io, .auth = &a, .saved = &saved };
+    defer hedge_resolver.deinit();
+    agent.hedge = .{ .context = &hedge_resolver, .after_ms = HedgeResolver.afterMs, .resolve = HedgeResolver.resolve };
     if (!interactive and !options.agent) if (agent.takeRulesNote()) |note| {
         try err.print("cinnamon: {s}\n", .{note});
         try err.flush();
@@ -769,6 +772,95 @@ pub fn main(init: std.process.Init) !u8 {
     };
     return 0;
 }
+
+/// The fallback role, resolved against whatever model is running when a
+/// request stalls. Resolving it then rather than at startup means a role
+/// without a provider follows /model to the new endpoint, and a prompt
+/// request pays nothing at all for the feature.
+///
+/// Resolving may not touch the network, though: this runs inside a
+/// request that has already stalled, and renewing an expired OAuth
+/// token waits on the credential lock and then a token server, neither
+/// with a timeout. Deferred renewal covers only the session's own
+/// provider at startup, so the fallback needs its own check here. A
+/// stale fallback isn't raced at all; the same --cinnamon-renew child
+/// an interactive session uses renews it in the background, and a
+/// later request reloads the credentials and finds it good.
+const HedgeResolver = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    auth: *auth.Auth,
+    saved: *Settings,
+    /// The renewal child, while one runs. Never killed, here or at exit:
+    /// the old refresh token may already be spent, and the child is what
+    /// saves the one that replaces it.
+    renewal: ?@import("config/settings_job.zig").Job = null,
+
+    fn deinit(self: *HedgeResolver) void {
+        if (self.renewal) |*job| job.abandon(self.gpa, self.io);
+        self.renewal = null;
+    }
+
+    fn reapRenewal(self: *HedgeResolver) void {
+        if (self.renewal) |*job| {
+            if ((job.poll(self.gpa, self.io) catch false) == null) return;
+            job.abandon(self.gpa, self.io);
+            self.renewal = null;
+        }
+    }
+
+    fn afterMs(context: *anyopaque) ?u64 {
+        const self: *HedgeResolver = @ptrCast(@alignCast(context));
+        return self.saved.hedgeAfter();
+    }
+
+    fn resolve(context: *anyopaque, primary: *const auth.Config, reason: *?[]const u8) ?auth.Config {
+        const self: *HedgeResolver = @ptrCast(@alignCast(context));
+        const name = self.saved.hedge_role orelse return null;
+        const role = self.saved.findRole(name) catch {
+            reason.* = self.saved.message;
+            return null;
+        };
+        if (role.auto()) {
+            reason.* = "the fallback role picks its model when it's launched, so it can't be raced; give it a model first";
+            return null;
+        }
+        // A conversation the session hasn't connected yet has no endpoint
+        // for a role without a provider to inherit.
+        if (primary.id.len == 0) return null;
+        self.reapRenewal();
+        // One local file, read again so a token the renewal child or
+        // another session refreshed is the one that gets raced.
+        self.auth.store.load(self.auth.arena, self.io) catch {
+            reason.* = "the credential file couldn't be read";
+            return null;
+        };
+        const deferred = self.auth.defer_renewal;
+        const was_stale = self.auth.stale;
+        self.auth.defer_renewal = true;
+        const config = self.auth.resolve(settings_mod.roleChoice(role, reload.pin(primary))) catch {
+            self.auth.defer_renewal = deferred;
+            self.auth.stale = was_stale;
+            reason.* = self.auth.message;
+            return null;
+        };
+        const stale = self.auth.stale;
+        self.auth.defer_renewal = deferred;
+        self.auth.stale = was_stale;
+        if (!stale) return config;
+        const renewable = if (self.auth.store.get(config.id)) |c| c.refresh != null else false;
+        if (!renewable) {
+            reason.* = std.fmt.allocPrint(self.auth.arena, "the fallback's {s} sign-in has expired; run cmn login {s}", .{ config.id, config.id }) catch "the fallback sign-in has expired";
+            return null;
+        }
+        if (self.renewal == null) {
+            self.renewal = @import("config/settings_job.zig").Job.start(self.gpa, self.io, self.auth.env, &.{ "--cinnamon-renew", config.id }) catch null;
+            if (self.renewal) |*job| job.closeInput(self.io);
+        }
+        reason.* = "the fallback sign-in has expired, so cinnamon is renewing it in a child and won't race it until that's done";
+        return null;
+    }
+};
 
 fn limitReached(agent: *const Agent) bool {
     return if (agent.budget) |b| b.stopped else false;

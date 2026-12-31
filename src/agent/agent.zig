@@ -19,7 +19,8 @@ const plugins_mod = @import("../config/plugins.zig");
 const explore = @import("explore.zig");
 const tools = @import("../tools/tools.zig");
 const Trace = @import("../core/trace.zig");
-const Budget = @import("../core/spending.zig").Budget;
+const spending = @import("../core/spending.zig");
+const Budget = spending.Budget;
 const Output = @import("../ui/output.zig").Output;
 const provider_mod = @import("../provider/provider.zig");
 const Context = @import("../core/usage.zig").Context;
@@ -93,6 +94,12 @@ pub const Agent = struct {
     trace: ?*Trace = null,
     /// Set by main when a token or cost limit applies.
     budget: ?*Budget = null,
+    /// Set by main; asks only once a request has stalled.
+    hedge: ?HedgeSource = null,
+    hedge_warned: bool = false,
+    /// The fallback that answered the last request, when one did. Tool
+    /// traces and usage name it; nothing about the primary is learned.
+    answered_by: ?Config = null,
     recent_edits: @import("../core/evidence.zig").Recent = .{},
     /// Set only when a chat endpoint rejects the optional usage field and
     /// the same request then succeeds without it.
@@ -164,6 +171,8 @@ pub const Agent = struct {
     stakes: @import("../core/stakes.zig") = .{},
     /// Functions this turn added that the project may already have.
     similar: @import("../core/similar.zig") = .{},
+    /// Files read through cinnamon's own tools, for diffs when they move.
+    seen: @import("../core/seen.zig") = .{},
     /// Where other agents' messages arrive; null when it couldn't be opened.
     inbox: ?*const Inbox = null,
     /// Turns in a row that a message started rather than the user.
@@ -259,6 +268,7 @@ pub const Agent = struct {
             .skills_dirs = options.skills_dirs,
             .harness = options.harness,
             .stats_id = std.fmt.bytesToHex(id, .lower),
+            .seen = .{ .gpa = gpa, .io = io },
         };
         errdefer a.deinit();
         try a.loadProject();
@@ -292,6 +302,7 @@ pub const Agent = struct {
         a.recent_edits = .{};
         a.publishEdits();
         a.planning.clear(a.gpa);
+        a.seen.clear();
         try a.writeSystem();
     }
 
@@ -628,6 +639,7 @@ pub const Agent = struct {
         a.gpa.free(a.rules_note);
         if (a.project) |*project| project.arena.deinit();
         a.planning.deinit(a.gpa);
+        a.seen.deinit();
         a.body.deinit();
         a.scratch.deinit();
     }
@@ -662,6 +674,9 @@ pub const Agent = struct {
         a.recent_edits = .{};
         a.publishEdits();
         a.planning.clear(a.gpa);
+        // A resumed conversation lands here too: no baselines survive,
+        // because none were ever written down.
+        a.seen.clear();
     }
 
     /// Serialized conversation items after the system and tool prefix.
@@ -780,6 +795,10 @@ pub const Agent = struct {
         _ = a.scratch.reset(.{ .retain_with_limit = scratch_keep_bytes });
         const waiting = try a.takeMail(a.scratch.allocator(), false);
         for (waiting) |text| try a.message("user", text);
+        // An editor or another agent may have moved a file since the last
+        // turn. Like mail, a note here outlives a failed first request,
+        // since the baseline has already moved with it.
+        try a.seenNote(a.scratch.allocator());
 
         if (a.usesClient()) {
             // It runs its own tools, whenever it likes.
@@ -830,7 +849,7 @@ pub const Agent = struct {
             try a.assistant(arena, &reply);
             if (reply.truncated) {
                 try a.out.emit(.{ .notice = "the reply was cut off at the model's output limit" });
-                if (a.max_tokens == null) if (limits.afterCutoff(a.config.id, a.config.protocol, a.config.model, reply.tokens.output)) |cap| {
+                if (a.max_tokens == null and a.answered_by == null) if (limits.afterCutoff(a.config.id, a.config.protocol, a.config.model, reply.tokens.output)) |cap| {
                     if (a.cap == null or a.cap.? < cap) {
                         a.cap_floor = a.cap;
                         a.cap = cap;
@@ -840,7 +859,7 @@ pub const Agent = struct {
 
             if (a.no_tools) {
                 if (a.out.mode == .json) try a.out.emit(.{ .usage = .{
-                    .model = a.config.model,
+                    .model = (a.answered_by orelse a.config).model,
                     .input = reply.tokens.input,
                     .output = reply.tokens.output,
                     .total = reply.tokens.total orelse if (reply.tokens.input != null and reply.tokens.output != null)
@@ -860,11 +879,16 @@ pub const Agent = struct {
             var checklist_closed = false;
             if (reply.calls.items.len > 0) if (a.before_tools) |hook| hook.run(hook.ctx);
             if (reply.calls.items.len > 0) if (a.out.servers) |servers| servers.beforeTools(arena);
+            // Collected now, or an edit below would move a baseline over
+            // somebody else's change and swallow it. The history can't
+            // take the note between a call and its result, so it waits.
+            if (reply.calls.items.len > 0 and !a.no_tools)
+                a.seen.stash(if (a.project) |p| p.cwd else "");
             for (reply.calls.items) |*c| {
                 var list_was_done = a.out.todoDone();
                 // Each time, since compaction can reload the project.
                 a.stakes.cwd = if (a.project) |p| p.cwd else "";
-                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth, .evaluation = a.verification, .unchecked = &a.unchecked, .stakes = &a.stakes, .similar = &a.similar };
+                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth, .evaluation = a.verification, .unchecked = &a.unchecked, .stakes = &a.stakes, .similar = &a.similar, .seen = &a.seen };
                 if (a.current_goal) |g| {
                     if (g.state == .active and g.kind == .goal) {
                         if (g.checks) |*checks| evidence.goal_checks = checks else evidence.evaluation = &g.evaluation;
@@ -910,6 +934,7 @@ pub const Agent = struct {
                         .thinking = a.config.thinking,
                         .depth = a.depth,
                         .agent_id = if (a.inbox) |box| box.id else "",
+                        .inbox_dir = if (a.inbox) |box| box.dir else "",
                         .output = a.out,
                         .trace_run = if (span_id != null) a.trace.?.runId() else null,
                         .trace_parent = span_id,
@@ -934,7 +959,7 @@ pub const Agent = struct {
                 // Persistence is observational: a broken state directory gets
                 // one warning, and the recorded result still goes to the
                 // model untouched.
-                if (a.trace) |t| t.record(arena, a.io, started.?, &a.config, a.depth, c, result, &evidence) catch |err|
+                if (a.trace) |t| t.record(arena, a.io, started.?, &(a.answered_by orelse a.config), a.depth, c, result, &evidence) catch |err|
                     a.out.warn("tool trace not saved ({t})", .{err});
                 if (a.trace) |t| if (evidence.edited_files.items.len > 0) {
                     a.recent_edits.remember(evidence.edited_files.items, t.turn);
@@ -1022,6 +1047,7 @@ pub const Agent = struct {
                 after_prompt = std.math.maxInt(usize);
                 steered = null;
             }
+            try a.seenNote(arena);
         }
     }
 
@@ -1117,6 +1143,7 @@ pub const Agent = struct {
         if (trimmed) |text| {
             w.end = a.prefix_len + text.len;
             @memcpy(w.buffer[a.prefix_len..w.end], text);
+            a.seen.clear();
         }
         const freed = before -| a.contextTokens();
         if (method != .shake and (method != .auto or trimmed == null or a.contextTokens() > target)) {
@@ -1170,6 +1197,8 @@ pub const Agent = struct {
         w.end = a.prefix_len + trimmed.len;
         @memcpy(w.buffer[a.prefix_len..w.end], trimmed);
         a.compact_from = 0;
+        // The reads the baselines describe may be among what was trimmed.
+        a.seen.clear();
         a.trimBody();
         return true;
     }
@@ -1238,6 +1267,8 @@ pub const Agent = struct {
             try a.separator();
             try w.writeAll(kept.tail);
         }
+        // The opening already says to read what's needed again.
+        a.seen.clear();
         if (fresh) {
             try a.out.emit(.{ .notice = "handoff ready; continuing in a fresh conversation. /resume has the original" });
             a.prompt_cache_key = null;
@@ -1255,6 +1286,16 @@ pub const Agent = struct {
         }) catch unreachable);
         // The errdefer above needs room for the original until emit succeeds.
         a.trimBody();
+    }
+
+    /// What changed in files the model read, as context on a request
+    /// that was happening anyway, the way mail rides one. Checked after
+    /// compaction, which drops the baselines along with the reads.
+    fn seenNote(a: *Agent, arena: Allocator) !void {
+        if (a.no_tools or a.usesClient()) return;
+        const cwd = if (a.project) |p| p.cwd else "";
+        if (try a.seen.note(arena, cwd)) |text|
+            try a.message("user", try std.mem.concat(arena, u8, &.{ compaction.context_mark, text }));
     }
 
     /// Messages for the next request. After a final answer an interactive
@@ -1490,12 +1531,14 @@ pub const Agent = struct {
         request: usize,
         attempt: usize = 0,
         routed: bool = false,
+        hedge: ?*HedgeState = null,
 
         fn record(context: *anyopaque, timing: provider_mod.RequestTiming) void {
             const self: *RequestTrace = @ptrCast(@alignCast(context));
             self.attempt += 1;
             const a = self.agent;
-            a.trace.?.recordRequest(self.arena, a.io, &a.config, a.depth, self.request, self.attempt, timing, self.routed) catch |err|
+            const config = if (timing.fallback) self.hedge.?.config.? else a.config;
+            a.trace.?.recordRequest(self.arena, a.io, &config, a.depth, self.request, self.attempt, timing, self.routed and !timing.fallback) catch |err|
                 a.out.warn("request trace not saved ({t})", .{err});
         }
     };
@@ -1562,6 +1605,181 @@ pub const Agent = struct {
         try w.print(",\"prompt_cache_key\":\"{s}\"", .{a.prompt_cache_key.?});
     }
 
+    /// Where a fallback model comes from. Main owns the settings and the
+    /// credentials; the agent only asks, and only once a request has
+    /// already stalled, so resolving a sign-in never delays a fast one.
+    pub const HedgeSource = struct {
+        context: *anyopaque,
+        after_ms: *const fn (*anyopaque) ?u64,
+        resolve: *const fn (*anyopaque, *const Config, *?[]const u8) ?Config,
+    };
+
+    /// One request's hedge: whether a fallback can take it, what to send
+    /// that fallback, and what the losing request cost.
+    const HedgeState = struct {
+        agent: *Agent,
+        arena: Allocator,
+        /// Where the conversation ends in the agent's buffer, before the
+        /// closing bracket and the fields that belong to the primary.
+        end: usize,
+        inject_cache: bool,
+        silent: bool,
+        hedge: provider_mod.Hedge,
+        config: ?Config = null,
+        body: []const u8 = "",
+        answered: bool = false,
+        winner: ?spending.Spent = null,
+        losers: usize = 0,
+        loser_tokens: u64 = 0,
+        loser_about: bool = false,
+        loser_cost: ?u64 = null,
+        loser_about_cost: bool = false,
+
+        fn prepare(context: *anyopaque, arena: Allocator) anyerror!?provider_mod.Hedge.Prepared {
+            const self: *HedgeState = @ptrCast(@alignCast(context));
+            const a = self.agent;
+            if (self.config == null) {
+                var reason: ?[]const u8 = null;
+                const config = a.hedge.?.resolve(a.hedge.?.context, &a.config, &reason) orelse {
+                    a.noHedge(reason orelse "the fallback role couldn't be resolved");
+                    return null;
+                };
+                // The conversation is serialized for one protocol, and a
+                // reply has to go back into that same history. Moving it
+                // between protocols is what /model does between turns, as
+                // text, which isn't something to do quietly mid-request.
+                if (isClient(config.id)) {
+                    a.noHedge("the fallback runs its own client, so cinnamon can't race it");
+                    return null;
+                }
+                if (config.protocol != a.config.protocol) {
+                    a.noHedge("the fallback speaks another protocol, and this conversation is written for one");
+                    return null;
+                }
+                if (config.protocol == .anthropic and config.oauth != a.config.oauth) {
+                    a.noHedge("the fallback signs in another way, and the system prompt names who is asking");
+                    return null;
+                }
+                // A subagent already running on the fallback has nowhere
+                // faster to go, and racing itself would only cost twice.
+                if (std.mem.eql(u8, config.endpoint, a.config.endpoint) and std.mem.eql(u8, config.model, a.config.model))
+                    return null;
+                self.body = a.hedgeBody(arena, config, self.end, self.inject_cache, self.silent) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    a.noHedge("this conversation couldn't be rewritten for another model");
+                    return null;
+                };
+                self.config = config;
+            }
+            // Checked at the threshold rather than with the primary,
+            // because other agents may have spent the limit meanwhile.
+            // An unpriced fallback under a cost limit declines here too.
+            if (a.budget) |b| if (b.active()) if (b.refusal(&self.config.?)) |why| {
+                a.noHedge(why);
+                return null;
+            };
+            return .{ .config = self.config.?, .body = self.body };
+        }
+
+        fn lost(context: *anyopaque, fallback: bool, reply: *const Reply, body: []const u8) void {
+            const self: *HedgeState = @ptrCast(@alignCast(context));
+            const a = self.agent;
+            const config = if (fallback) self.config.? else a.config;
+            const used = if (a.budget) |b| b.record(&config, reply, body, false) else spending.measure(&config, reply, body, false);
+            self.losers += 1;
+            self.loser_tokens +|= used.tokens;
+            self.loser_about = self.loser_about or used.about;
+            if (used.cost) |cost| {
+                if (self.losers == 1 or self.loser_cost != null)
+                    self.loser_cost = (self.loser_cost orelse 0) +| cost;
+                self.loser_about_cost = self.loser_about_cost or used.about_cost;
+            } else self.loser_cost = null;
+            // Reported counts belong in the usage log even for a request
+            // that was cancelled, since the provider may charge for them.
+            var tokens = reply.tokens;
+            if (config.protocol == .anthropic) tokens.finish(true);
+            const reported = tokens.input != null or tokens.output != null or tokens.total != null or
+                tokens.cache_read != null or tokens.cache_write != null;
+            if (reported) if (a.trace) |t| t.recordUsage(self.arena, a.io, &config, tokens, reply.tier) catch {};
+        }
+
+        fn winnerConfig(self: *const HedgeState) Config {
+            return if (self.hedge.fallback_won) self.config.? else self.agent.config;
+        }
+
+        fn notice(self: *HedgeState) void {
+            if (self.hedge.races == 0) return;
+            const a = self.agent;
+            var text: Io.Writer.Allocating = .init(self.arena);
+            const w = &text.writer;
+            w.writeAll("hedged after ") catch return;
+            if (self.hedge.after_ms % 1000 == 0)
+                w.print("{d}s", .{self.hedge.after_ms / 1000}) catch return
+            else
+                w.print("{d}ms", .{self.hedge.after_ms}) catch return;
+            w.writeAll(" without a first token") catch return;
+            if (self.hedge.races > 1) w.print(", {d} times", .{self.hedge.races}) catch return;
+            w.writeAll(": ") catch return;
+            if (self.answered) {
+                const config = self.winnerConfig();
+                w.print("{s}/{s} answered first", .{ config.id, config.model }) catch return;
+                if (self.winner) |used| w.print(" using {s}{d} tokens", .{ if (used.about) "about " else "", used.tokens }) catch return;
+            } else w.writeAll("neither model finished") catch return;
+            if (self.losers > 0) {
+                w.print("; the cancelled request used {s}{d} tokens", .{
+                    if (self.loser_about) "about " else "", self.loser_tokens,
+                }) catch return;
+                if (self.loser_cost) |cost|
+                    w.print(" ({s}${d:.4})", .{ if (self.loser_about_cost) "about " else "", @as(f64, @floatFromInt(cost)) / 1e9 }) catch return;
+            } else w.writeAll("; nothing else was charged for") catch return;
+            a.out.emit(.{ .notice = text.written() }) catch {};
+        }
+    };
+
+    fn noHedge(a: *Agent, why: []const u8) void {
+        if (a.hedge_warned) return;
+        a.hedge_warned = true;
+        a.out.warn("hedging is on, but {s}", .{why});
+    }
+
+    /// This conversation as another model of the same protocol may read
+    /// it. Built only once a request has stalled, because stripping the
+    /// reasoning that's signed to the primary means parsing the history,
+    /// and a prompt request shouldn't pay for insurance it didn't use.
+    fn hedgeBody(a: *Agent, arena: Allocator, config: Config, end: usize, inject_cache: bool, silent: bool) ![]const u8 {
+        const body = a.body.writer.buffered();
+        var named: Io.Writer.Allocating = .init(arena);
+        try json.string(&named.writer, a.config.model);
+        const from = "{\"model\":".len + named.written().len;
+        // The cache mark went into the agent's own buffer in place, over
+        // the conversation's last three bytes, so the copy puts them back.
+        var sent = try arena.dupe(u8, body[a.prefix_len..end]);
+        if (inject_cache) @memcpy(sent[sent.len - 3 ..], "}]}");
+        const kept = try stripReasoning(arena, sent);
+        var out: Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        try w.writeAll("{\"model\":");
+        try json.string(w, config.model);
+        try w.writeAll(body[from..a.prefix_len]);
+        if (config.protocol == .anthropic and std.mem.endsWith(u8, kept, "}]}")) {
+            try w.writeAll(kept[0 .. kept.len - 3]);
+            try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]}]");
+        } else {
+            try w.writeAll(kept);
+            try w.writeByte(']');
+        }
+        // The fallback's own cap, mode and thinking, never the primary's:
+        // each belongs to one model. A cap the user chose still holds.
+        if (limits.field(config.id, config.protocol)) |name| if (a.max_tokens orelse limits.initial(config.id, config.protocol, config.model)) |n|
+            try w.print(",\"{t}\":{d}", .{ name, n });
+        const ask_usage = config.protocol == .chat and (a.trace != null or (a.budget != null and a.budget.?.active()) or a.out.showsStats() or (a.out.composer != null and !silent and config.thinking == .auto) or (a.no_tools and a.out.mode == .json));
+        if (ask_usage) try w.writeAll(",\"stream_options\":{\"include_usage\":true}");
+        try w.writeAll(config.mode_fields);
+        try w.writeAll(config.thinking_fields);
+        try w.writeByte('}');
+        return secrets.scrubRequest(arena, out.written());
+    }
+
     fn request(a: *Agent, arena: Allocator, reply: *Reply) !void {
         if (a.budget) |b| if (b.refusal(&a.config)) |why| {
             a.provider.status = null;
@@ -1576,7 +1794,21 @@ pub const Agent = struct {
             if (inject_cache) @memcpy(w.buffer[end - 3 .. end], "}]}");
         }
         a.model_requests += 1;
-        var request_trace: RequestTrace = .{ .agent = a, .arena = arena, .request = a.model_requests };
+        a.answered_by = null;
+        var hedge_state: ?HedgeState = null;
+        if (a.hedge) |source| if (!a.usesClient()) if (source.after_ms(source.context)) |after| {
+            hedge_state = .{
+                .agent = a,
+                .arena = arena,
+                .end = end,
+                .inject_cache = inject_cache,
+                .silent = reply.silent,
+                .hedge = .{ .after_ms = after, .context = undefined, .prepare = HedgeState.prepare, .lost = HedgeState.lost },
+            };
+            hedge_state.?.hedge.context = &hedge_state.?;
+        };
+        defer if (hedge_state) |*st| st.notice();
+        var request_trace: RequestTrace = .{ .agent = a, .arena = arena, .request = a.model_requests, .hedge = if (hedge_state) |*st| st else null };
         const sink: ?provider_mod.TimingSink = if (a.trace != null)
             .{ .context = &request_trace, .record = RequestTrace.record }
         else
@@ -1619,9 +1851,13 @@ pub const Agent = struct {
             try w.writeAll(a.config.mode_fields);
             try w.writeAll(a.config.thinking_fields);
             try w.writeByte('}');
-            a.provider.stream(arena, try secrets.scrubRequest(arena, w.buffered()), reply, a.out, sink, calls) catch |err| {
-                if (a.budget) |b| if (a.provider.status == 200 or (a.provider.status == null and a.provider.sent))
-                    b.record(&a.config, reply, w.buffered(), false);
+            if (hedge_state) |*st| st.hedge.fallback_won = false;
+            a.provider.stream(arena, try secrets.scrubRequest(arena, w.buffered()), reply, a.out, sink, calls, if (hedge_state) |*st| &st.hedge else null) catch |err| {
+                if (a.budget) |b| if (a.provider.status == 200 or (a.provider.status == null and a.provider.sent)) {
+                    const config = if (hedge_state) |*st| st.winnerConfig() else a.config;
+                    const sent = if (hedge_state) |*st| if (st.hedge.fallback_won) st.body else w.buffered() else w.buffered();
+                    _ = b.record(&config, reply, sent, false);
+                };
                 if (err != error.Provider) return err;
                 const status = a.provider.status orelse 0;
                 // Retry only a pre-stream validation refusal naming this field.
@@ -1654,24 +1890,34 @@ pub const Agent = struct {
             };
             break;
         }
-        if (a.budget) |b| b.record(&a.config, reply, w.buffered(), true);
+        const fallback_won = if (hedge_state) |*st| st.hedge.fallback_won else false;
+        const winner = if (hedge_state) |*st| st.winnerConfig() else a.config;
+        if (hedge_state) |*st| st.answered = true;
+        if (fallback_won) a.answered_by = winner;
+        if (a.budget) |b| {
+            const used = b.record(&winner, reply, if (fallback_won) hedge_state.?.body else w.buffered(), true);
+            if (hedge_state) |*st| st.winner = used;
+        } else if (hedge_state) |*st| if (st.hedge.races > 0) {
+            st.winner = spending.measure(&winner, reply, if (fallback_won) st.body else w.buffered(), true);
+        };
         // Only a request that worked teaches anything: a context-length 400
-        // fails every way and shouldn't change the rest of the session.
-        if (omit_key) {
+        // fails every way and shouldn't change the rest of the session. A
+        // fallback's success teaches nothing about the primary either.
+        if (omit_key and !fallback_won) {
             a.prompt_cache_rejected = true;
             a.out.warn("provider rejected prompt_cache_key; continuing without cache routing", .{});
         }
-        if (asked_usage and !ask_usage) a.stream_options_rejected = true;
-        if (cap != a.cap) {
+        if (asked_usage and !ask_usage and !fallback_won) a.stream_options_rejected = true;
+        if (cap != a.cap and !fallback_won) {
             a.cap = cap;
             a.cap_floor = null;
         }
-        if (a.config.mode_expect) |wanted| if (reply.tier) |served| if (!a.tier_noticed and !modes.matches(a.config.id, wanted, served)) {
+        if (winner.mode_expect) |wanted| if (reply.tier) |served| if (!a.tier_noticed and !modes.matches(winner.id, wanted, served)) {
             a.tier_noticed = true;
-            a.out.warn("asked for {s} mode, but the provider reported {s}", .{ a.config.mode.name(), served });
+            a.out.warn("asked for {s} mode, but the provider reported {s}", .{ winner.mode.name(), served });
         };
         if (reply.tokens.input) |n| if (n > 0) {
-            a.measured = .{ .tokens = n, .bytes = end };
+            if (!fallback_won) a.measured = .{ .tokens = n, .bytes = end };
             a.out.contextUsed(n +| (reply.tokens.output orelse 0));
         };
         // The stream's usage objects are cumulative and `Reply` kept the
@@ -1688,8 +1934,23 @@ pub const Agent = struct {
                 if (a.config.protocol == .anthropic and !thought) .off else null;
             a.out.finishThinking(settled, reply.tokens.reasoning);
         }
-        if (a.trace) |t| t.recordUsage(arena, a.io, &a.config, reply.tokens, reply.tier) catch |err|
+        if (a.trace) |t| t.recordUsage(arena, a.io, &winner, reply.tokens, reply.tier) catch |err|
             a.out.warn("usage not saved ({t})", .{err});
+        if (fallback_won) {
+            // The fallback's reasoning is signed to it, and the next
+            // request goes back to the primary. Its text and calls stay;
+            // the thinking that produced them can't.
+            reply.reasoning.clearRetainingCapacity();
+            reply.reasoning_details.clearRetainingCapacity();
+            for (reply.calls.items) |*c| c.extra = "";
+            for (reply.segments.items) |*seg| switch (seg.kind) {
+                .thinking, .redacted, .reasoning => {
+                    seg.text.clearRetainingCapacity();
+                    seg.signature.clearRetainingCapacity();
+                },
+                else => {},
+            };
+        }
     }
 
     /// Opt-in experiment counts, one file per agent process. This isn't a

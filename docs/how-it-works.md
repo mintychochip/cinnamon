@@ -34,6 +34,31 @@ changed line's anchor. The patch validates all hunks before writing;
 stale anchors fail with fresh context. These short fingerprints are an
 optimistic check, not a lock. Plain `m.read` and exact-text `m.edit` still work.
 
+Cinnamon also remembers those line reads, plain and `--hash` alike, along
+with whole files the model wrote. Before a request it was going to make
+anyway, it checks whether any of them moved, so an editor or another agent
+changing a file doesn't cost a turn of rereading. A small change arrives as
+a unified diff of the lines the model read, with a little context; a change
+elsewhere in the file is named without its text, since line numbers may
+have moved even though nothing the model saw did. A deletion gets its own
+note. A large change, a binary or unreadable file, and an env file or one
+holding a hidden value get a plain instruction to reread instead of bytes.
+The model's own `m.edit`, `m.patch` and rename edits move the baseline, so
+they don't come back as somebody else's work.
+
+The tracking only covers what cinnamon can honestly claim to know. A `cat`,
+`grep` or `sed` inside a script doesn't count, and neither do `m.inspect`
+or the experimental symbol, outline and match reads; an edit a script makes
+outside the native tools can therefore show up as a change, because nothing
+told cinnamon who made it. Tracking follows the `m.read` call, so output a
+script captured without printing, or lost to the output limit, still counts
+as read. At most 48 files are followed, evicting the least recently used, with
+a 512 KiB baseline each, 8 MiB in all, and diffs capped at 4 KiB per file
+and 12 KiB per request; an unchanged session pays one stat per file.
+Baselines live in memory for one conversation and never reach disk, so
+compaction, resuming and switching models all drop them, which is also when
+the model stops holding the reads themselves.
+
 Familiar commands don't get new names. `execute` loads only the fast paths
 mentioned by the script. Simple navigation like `cd src && ls` and literal
 pipelines like `grep -n needle data | head -1` skip parsing the agent and
@@ -179,6 +204,7 @@ metadata from each layer, so IDs survive session restarts, not `/tmp` cleanup.
     m.vfs diff ID -p           # patch for review, including ignored files
     m.vfs merge ID src/main.zig          # preview a snapshot merge
     m.vfs merge ID --apply src/main.zig  # explicitly update the parent
+    m.vfs queue A B --verify 'zig build test'  # try layers in order, in a scratch
     m.vfs run ID git status    # run at the original project root
     m.vfs ID cat src/main.zig  # shorthand for run; full layer paths also work
     m.vfs fork ID              # new independent layer from ID's current state
@@ -209,6 +235,37 @@ would merge. Conflicts during preflight leave the selection untouched.
 Replacement is atomic per file, not a transaction: avoid concurrent writers.
 Parent permission bits are preserved; ownership and extended metadata are
 not copied. The Git index and the snapshot stay unchanged.
+
+`queue` is that merge tried for several layers at once, so finding out
+whether subagents' work fits together costs one call instead of a merge and
+a check per layer. It copies the current parent into a scratch tree under
+`/tmp` — a full copy by default, or Git's files alone with `--source`, for
+trees too large to copy whole — then applies each layer to the scratch with
+the same three-way merge, over every file the layer changed outside `.git`,
+and runs the quoted `--verify` command at the project root after each one.
+Only `--snapshot` and `--source` layers can queue, as with `merge`, and they
+have to come from one project and from the workspace you're in. Busy layers
+refuse before anything is copied, and a layer's read-only and deny policies
+refuse its covered paths before they're applied or shown.
+
+The queue stops at the first problem and says which kind it was. A conflict
+with the current parent or an earlier layer isn't a broken check, so verify
+doesn't run for that step and the scratch keeps exactly the layers before it;
+policy refusals and changes `merge` can't apply — binaries, symlinks, mode
+changes, files in directories that don't exist everywhere — stop it the same
+way. When the check itself fails, the report names the layer that broke it,
+shows the end of its output, and leaves later layers untried. Verify runs on
+a throwaway overlay, so what it builds never reaches the next layer or the
+diff, and nothing it leaves running outlives it. The queue doesn't check
+the parent on its own first, because that would spend a whole build saying
+what you presumably know; if the first layer fails, it's worth checking
+whether the parent already did.
+
+Either way, the parent isn't written and nothing merges automatically. A
+failing queue keeps its scratch and prints the path, because the tree that
+failed is the evidence; delete it when you're done. When every layer passes,
+the report prints the combined diff against the parent you started from,
+removes the scratch, and leaves applying the layers to you.
 
 Check the mode with `m.vfs list`. `diff` compares the merged tree to the
 captured copy in snapshot mode, or to the **current** parent in live mode.
@@ -256,7 +313,7 @@ starts, by walking the tree, and stops if there are more than 256 separate
 matches: name the directory instead. Files created during the command and
 symlinks aren't mounted, so `diff` and `merge` check again. `diff` prints the
 other changes, names each violation on stderr and fails; denied content never
-appears in it. `merge` refuses a selection containing a covered path. Policies
+appears in it. `merge` refuses a selection containing a covered path, and `queue` stops on a layer that changed one. Policies
 need Python 3 and guard against mistakes, not against a hostile command.
 
 This is project isolation, not a security sandbox. Paths outside the project
@@ -572,9 +629,15 @@ Every attempt is a full subagent, so three cost about three times as much.
 
 `m.inbox owners PATH` lists other live agents with recent edits to a path.
 `m.inbox send-owner PATH TEXT` routes only to a unique matching editor, never
-to self or across working directories or VFS IDs. This is best-effort history,
-not a lock. Native edits and applied merges publish up to eight recent entries
-when tracing is enabled. Both commands also work as `cmn inbox ...`.
+to self or across working directories or VFS IDs. Nobody has to remember to
+ask, though: a native edit, write or patch checks the same registry itself and
+adds a one-line warning naming the other agent to the result the model already
+reads, so spotting a collision costs no extra turn. The warning never blocks
+the change, since a recent editor may be idle, and a missing or corrupt
+registry never fails one either. It doesn't cover unmerged VFS layers, whose
+changed paths the registry doesn't name. This is best-effort history, not a
+lock. Native edits and applied merges publish up to eight recent entries when
+tracing is enabled. Both commands also work as `cmn inbox ...`.
 
 ### Prompt cache routing
 
@@ -643,6 +706,50 @@ carries one note saying so. Checking in the same script avoids the note. A
 failed or trivial check, or one an edit overlapped, does not count. Files such
 as Markdown and images are skipped, and an active `/goal` keeps its own gate.
 The note rides on a result the model reads anyway, and never blocks an answer.
+
+A passing check in a Git tree is kept by its inputs, so the next script
+doesn't pay for the same build or suite again. The fingerprint covers the
+command and the program it resolves to, the directory and environment, HEAD,
+the index, refs and configuration, and the contents of every changed,
+untracked and individually ignored file. Unchanged tracked files aren't read,
+because HEAD and the index already name them, which keeps even a large tree
+at a fraction of a second. A hit prints one cached-pass line and still records
+the check under the label the script used. Only passes are kept, the tree has
+to fingerprint the same after the run as before it, and any doubt — no
+repository, a conflict, submodules, an unreadable file, stdin, a shell
+function, output redirected to a file — means the real command runs.
+Entries live a day in a private directory under the user's cache, hold no
+output or arguments, and are bounded in number.
+
+The boundary is worth knowing. Ignored directories such as build caches and
+installed dependencies count by name rather than by contents, since hashing
+one would cost more than the check and the check rewrites it anyway. Files
+outside the tree, the clock and the network aren't inputs either, and a hit
+doesn't recreate anything a build would have written. `m.check` goes through
+`m.verify`, so it shares all of this. Put `CINNAMON_NO_CHECK_CACHE=1` before
+either one when a check depends on anything outside that list. The forced run
+refreshes the entry, and a failure it finds drops the stale pass.
+
+`m.check --fast` is the lane for the middle of a fix loop, where the whole
+suite is right before you finish and wasteful every time you touch a file. It
+compares the working tree with HEAD and picks the tests a change probably
+touches: for Python, the test files whose imports reach a changed module,
+transitively, and for Go, the packages with tests that reach a changed
+package, keeping test imports apart from ordinary ones. The picked tests run
+through `m.verify` under their own command, so the cache above holds a subset
+exactly as it holds a suite. Selection is bounded in files, bytes and time,
+and it gives up rather than maps a tree it can't map cheaply.
+
+Honesty matters more than coverage there, because static imports miss dynamic
+loading and data a test reads by name. A subset says so before it runs and
+again afterwards, cached or not, and in the evidence it is its own outcome:
+passing one doesn't settle the unchecked note, satisfy a goal check, or read
+as a pass in a summary or a trace, though failing one is a real failure. Where
+the mapping isn't sound, the lane runs the full suite and says why. That covers
+Zig and Rust, whose compile is the expensive part anyway, as well as build
+files like `pyproject.toml` and `go.mod`, a changed file no test reaches, a
+clean tree, and anything it can't establish. A plain `m.check` hasn't changed
+at all.
 
 Two more notes work the same way, each at most once a turn and never both on
 one result. When a turn changes or removes lines in an existing test file and
@@ -721,7 +828,8 @@ attempt rather than per logical model request. It records when connection
 setup began and the monotonic offsets for response head, first SSE event,
 first text, reasoning or tool content, protocol finish, and attempt end.
 Refused, interrupted and transport-failed attempts stay in the log, with
-status when one arrived, planned retry delay, connection reuse, request
+status when one arrived, planned retry delay, connection reuse, whether a
+[hedge](settings.md#hedging-a-slow-first-token) started and whether the fallback answered, request
 size, token counts on success, and the same depth, directory, run and parent IDs as
 tool traces. It doesn't contain prompts, reasoning, response text or
 credentials.

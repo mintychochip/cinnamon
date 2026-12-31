@@ -24,7 +24,7 @@ pub const natives = [_]struct {
 }{
     .{
         .usage = "m.read [--hash] PATH [OFFSET [LIMIT]]",
-        .contract = "text from 1-based OFFSET; up to 2000 lines/50KB; --hash adds LINE#hhhh anchors for m.patch",
+        .contract = "text from 1-based OFFSET; up to 2000 lines/50KB; --hash adds LINE#hhhh anchors for m.patch; cinnamon remembers the lines, so a later change to them arrives as a diff",
         .example = "m.read README.md 1 20",
         .concepts = "inspect view show display open peek preview contents examine fetch load cat head tail lines page",
         .tool = .{ .name = "read", .description = "Read a text file. Returns at most 2000 lines or 50KB; continue with offset.", .parameters =
@@ -534,7 +534,7 @@ const Lines = struct {
                 }
             }
             if (!l.dropping) if (l.evidence) |e| e.observe(l.list.items);
-            if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "verifying\t") and !std.mem.startsWith(u8, l.list.items, "merged\t") and !std.mem.startsWith(u8, l.list.items, "touched\t") and !std.mem.startsWith(u8, l.list.items, "defined\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
+            if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "verifying\t") and !std.mem.startsWith(u8, l.list.items, "merged\t") and !std.mem.startsWith(u8, l.list.items, "touched\t") and !std.mem.startsWith(u8, l.list.items, "defined\t") and !std.mem.startsWith(u8, l.list.items, "seen\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
             l.list.shrinkRetainingCapacity(0);
             l.dropping = false;
             rest = rest[at + 1 ..];

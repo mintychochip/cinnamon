@@ -47,8 +47,9 @@ pub fn started(u: *Unchecked, label: Str) void {
     @memcpy(slot.label[0..label.len], label);
 }
 
-/// A failure or a no-op leaves the edits unchecked, and so does a pass that
-/// an edit overlapped: it may not have seen that edit.
+/// A failure, a no-op or a subset leaves the edits unchecked, and so does
+/// a pass that an edit overlapped: it may not have seen that edit. A subset
+/// ran only the tests a static mapping picked, so it settles nothing here.
 pub fn finished(u: *Unchecked, label: Str, status: u8, kind: Str) void {
     const at = for (u.running[0..u.count], 0..) |*r, i| {
         if (std.mem.eql(u8, r.label[0..r.len], label)) break i;
@@ -56,7 +57,7 @@ pub fn finished(u: *Unchecked, label: Str, status: u8, kind: Str) void {
     const saw = u.running[at].edits;
     u.count -= 1;
     u.running[at] = u.running[u.count];
-    if (status != 0 or std.mem.eql(u8, kind, "trivial") or saw != u.edits) return;
+    if (status != 0 or std.mem.eql(u8, kind, "trivial") or std.mem.eql(u8, kind, "subset") or saw != u.edits) return;
     u.dirty = false;
     u.noted = false;
 }
@@ -66,7 +67,7 @@ pub fn note(u: *Unchecked, arena: std.mem.Allocator) !?Str {
     if (!u.dirty or u.noted) return null;
     u.noted = true;
     const path: Str = if (u.len > 0) u.path[0..u.len] else "code";
-    return try std.fmt.allocPrint(arena, "\n[cinnamon: {f} changed and no m.verify has passed since. Run the relevant check with m.verify in the same script as your next edit, or before you finish. If nothing useful can check it, say so.]", .{std.json.fmt(path, .{})});
+    return try std.fmt.allocPrint(arena, "\n[cinnamon: {f} changed and no m.verify has passed since. A subset check doesn't settle this. Run the relevant check with m.verify in the same script as your next edit, or before you finish. If nothing useful can check it, say so.]", .{std.json.fmt(path, .{})});
 }
 
 test "only a check that started after the last edit settles it" {
@@ -90,9 +91,11 @@ test "only a check that started after the last edit settles it" {
     u.edited("src/c.zig");
     try t.expect(try u.note(a) == null);
 
-    // Neither a failure, a no-op nor an overlapped pass settles it.
+    // Neither a failure, a no-op, a subset nor an overlapped pass settles it.
     u.started("unit");
     u.finished("unit", 1, "check");
+    u.started("check-subset");
+    u.finished("check-subset", 0, "subset");
     u.started("unit");
     u.finished("unit", 0, "trivial");
     u.started("unit");

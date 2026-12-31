@@ -251,9 +251,11 @@ pub const Auth = struct {
     /// The last failure was the mode, which signing in can't fix.
     mode_rejected: bool = false,
     thinking_rejected: bool = false,
-    /// Lets `resolve` return an expired sign-in that can still be renewed,
-    /// so a session can open before the network answers. `stale` then says
-    /// that it has to be renewed before anything is sent.
+    /// Lets `resolve` return an expired sign-in instead of renewing it,
+    /// so a session can open before the network answers and a request
+    /// that wants a second provider never waits on a token server or
+    /// the credential lock. `stale` then says that nothing may be sent
+    /// with it until a child has renewed it.
     defer_renewal: bool = false,
     stale: bool = false,
 
@@ -562,7 +564,9 @@ pub const Auth = struct {
     /// and reuses the token that process saved.
     fn ensureFresh(a: *Auth, def: *const Definition, initial: *Credential) !*Credential {
         if (initial.expires == 0 or initial.expires > a.now() + 60) return initial;
-        if (a.defer_renewal and initial.access != null and initial.refresh != null) {
+        // Even a sign-in with no refresh token defers: the lock below is
+        // the part that can wait forever, and whoever renews reports it.
+        if (a.defer_renewal) {
             a.stale = true;
             return initial;
         }
@@ -1281,6 +1285,10 @@ test "a deferred renewal resolves at once and says the token is stale" {
     a.defer_renewal = true;
     try a.store.put(alloc, "claude", .{ .type = "oauth", .access = "old", .refresh = "r", .expires = 1 });
     try std.testing.expectEqualStrings("claude", (try a.resolve(.{})).id);
+    try std.testing.expect(a.stale);
+    // No refresh token either: the lock is what waits, so this defers too.
+    a.store.get("claude").?.refresh = null;
+    _ = try a.resolve(.{});
     try std.testing.expect(a.stale);
     a.store.get("claude").?.expires = 0;
     _ = try a.resolve(.{});

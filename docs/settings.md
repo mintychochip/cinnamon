@@ -262,7 +262,7 @@ each one came from:
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
 `anthropic`, or `responses`, for a custom endpoint), `mode`, `thinking`, `trace` (`on`
-or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `sandbox` and `sandbox-network` (`on` or `off`), `isolation`, `agy-approval` (`ask`, `auto`, or `full`), `skills` (`project`, `all`, or `off`), `compaction`, `limit-tokens` and `limit-cost` ([spending limits](#spending-limits)), `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
+or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `sandbox` and `sandbox-network` (`on` or `off`), `isolation`, `agy-approval` (`ask`, `auto`, or `full`), `skills` (`project`, `all`, or `off`), `compaction`, `limit-tokens` and `limit-cost` ([spending limits](#spending-limits)), `hedge`, `hedge-role` and `hedge-after` ([hedging a slow first token](#hedging-a-slow-first-token)), `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and
@@ -409,6 +409,76 @@ provider, or the role's when combined with `--role`, which keeps the role's
 instructions. `m.agent --thinking LEVEL` sets one subagent's level over any of that, which is also how an auto role gets one, since a saved level needs a model of its own.
 New roles reach the prompt the next time cinnamon starts. With every other
 role turned off, the prompt doesn't mention them.
+
+### Hedging a slow first token
+
+Off by default, because it spends your money to save your time. When a
+request hasn't produced its first token within a threshold, cinnamon can
+ask a fallback model too, keep whichever answers first, and cancel the
+other. The two requests really do run at once, so a model that wakes up
+a moment later still keeps the turn.
+
+    cmn settings role set fast MODEL --provider groq
+    cmn settings set hedge-role fast
+    cmn settings set hedge on
+    cmn settings set hedge-after 8s     # the default
+
+The fallback is a [model role](#model-roles), so it carries its own
+provider, mode and thinking, and a role without `--provider` runs on the
+endpoint already in use. It needs a model of its own rather than `auto`,
+and both settings have to be there: the switch alone does nothing, and so
+does a role nobody turned on. These are shell settings, like the spending
+limits, and they're read when cinnamon starts.
+
+Text, reasoning and a tool call all count as a first token, while
+bookkeeping such as Anthropic's `message_start` doesn't, since a queued
+request sends that at once and then sits there. The race ends at the
+first token, because after that the model is working and a second stream
+couldn't be merged. A request that answers promptly pays nothing for the
+feature, since the fallback isn't even resolved until the threshold
+passes, and the primary keeps its pooled connection either way.
+
+Eight seconds is well past an ordinary first token, thinking blocks
+included, and far short of a queued request. `hedge-after` takes `500ms`,
+`8s`, `1.5s` or `1m` if your provider is steadier or slower than that.
+There's no learned threshold, because a number that moves under you
+explains nothing when a second request shows up on a bill.
+
+**You pay for both requests.** A notice after each hedged request names
+the model that answered and what the cancelled request used, as a notice
+event with `--json`, on stderr with `-p`, and in the transcript
+otherwise. [Spending limits](#spending-limits) bound it: the total is
+checked again at the threshold, since other agents may have spent it
+meanwhile, an unpriced fallback isn't asked under a cost limit, and both
+requests count, estimated where a provider reported nothing. Cancelling
+really does close the loser's connection, although a provider may still
+charge for input it had already taken.
+
+The winner streams live in the terminal, over `cmn acp`, in `-p` and
+`--json`, and in subagents, and nothing from the loser reaches the
+transcript, the history or a tool call. The next request goes back to
+your model. Reasoning stays with the model that thought it in both
+directions, since it's signed to that model, so the fallback gets the
+conversation without it and the history keeps only the winner's text and
+calls. A secrets-scrubbed request is scrubbed for the fallback too.
+
+What it doesn't cover:
+
+- Another protocol. The conversation is written for one of chat,
+  Anthropic or Responses, and moving it between them is what `/model`
+  does between turns, as text. Cinnamon says so once and leaves the
+  request alone, and the same goes for Muse Code or Antigravity on
+  either side, since they run their own clients.
+- Connection setup. The socket wait is where every later stall shows up,
+  including a wait for headers, but a connect or TLS handshake that never
+  completes still waits for the operating system.
+- A refusal on its own. [Rate limits](providers.md#rate-limits) still
+  back off and resend, although a fallback already running when the
+  primary fails before a first token gets to finish the job.
+- An expired fallback sign-in, for that request. Renewing a token can
+  wait on a lock and then a token server, so cinnamon never does it
+  inside a request that has already stalled. It renews the fallback in
+  a child process instead, and races it once that renewal has finished.
 
 ### Watching it happen
 

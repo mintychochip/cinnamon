@@ -156,9 +156,12 @@ pub fn hunk(arena: Allocator, path: []const u8, line: usize, old: []const []cons
     return .{ .text = out.items, .full = if (full.items.len > 0) full.items[1..] else "" };
 }
 
-/// Subagents report what they change, but not everything they read.
-pub fn send(arena: Allocator, env: *const std.process.Environ.Map, change: Change) void {
+/// Subagents report what they change, but not everything they read. The
+/// `seen` report still goes out at any depth, since each agent follows
+/// its own reads and the parent ignores a depth that isn't its own.
+pub fn send(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, change: Change) void {
     const depth = std.fmt.parseInt(u8, env.get("CINNAMON_AGENT_DEPTH") orelse "0", 10) catch 0;
+    if (@import("../core/seen.zig").report(arena, io, change, depth) catch null) |line| sendLine(arena, line);
     if (depth > 0 and change.kind == .read) return;
     sendLine(arena, encode(arena, change, depth) catch return);
     if (change.kind == .read) return;

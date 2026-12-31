@@ -3033,10 +3033,12 @@ check("reads and edits show inline, a subagent's edits included",
       and seen.count(b"Read     inline.txt:") == 1, seen)
 check("a finished subagent shows its model, then its task below",
       re.search("✓ Subagent  Mock 1 · .*\\s+child edit\\s".encode(), seen) and b"system prompt" not in seen, seen)
+# The edit after the redirect never reported itself, so it comes back as a
+# stale-file diff after the result; the result itself is untouched.
 check("inline rendering leaves results and the script's own fd 3 alone",
-      mock.requests[1][0]["messages"][-1]["content"]
+      [m for m in mock.requests[1][0]["messages"] if m["role"] == "tool"][-1]["content"]
       == "first\nold line\nlast\nedited inline.txt at line 2\nwrote 6 bytes to made.txt\nedited inline.txt at line 3\n"
-      and (tmp / "own.txt").read_text() == "", mock.requests[1][0]["messages"][-1])
+      and (tmp / "own.txt").read_text() == "", mock.requests[1][0]["messages"][-2:])
 send("/quit\r")
 check("inline session exits 0", proc.wait(timeout=5) == 0)
 

@@ -21,7 +21,8 @@ __cinnamon_delegate_job() {
   # A job starts a clean Bash, without script functions or agent ancestry.
   # Its parent is the cinnamon job runner, still alive even after a rebuild.
   defs=$(declare -f __cinnamon_delegate __cinnamon_workspace __cinnamon_patch \
-    __cinnamon_mount_view __cinnamon_vfs_lower __cinnamon_vfs_policy_source __cinnamon_vfs_lock __cinnamon_vfs_capture __cinnamon_vfs_remove __cinnamon_vfs_create m.vfs __cinnamon_vfs \
+    __cinnamon_mount_view __cinnamon_vfs_lower __cinnamon_vfs_policy_source __cinnamon_vfs_lock __cinnamon_vfs_stack __cinnamon_vfs_capture __cinnamon_vfs_remove __cinnamon_vfs_create \
+    __cinnamon_vfs_merge_source __cinnamon_vfs_queue_source __cinnamon_vfs_queue_kept __cinnamon_vfs_queue m.vfs __cinnamon_vfs \
     $(compgen -A function __cinnamon_attempt)) || return 1
   printf -v launch 'export CINNAMON_AGENT_DEPTH=%q CINNAMON_AGENT_ID=%q CINNAMON_TRACE_RUN=%q CINNAMON_TRACE_PARENT=%q CINNAMON_TASK_ID=%q CINNAMON_STREAM_OPTIONS_REJECTED=%q CINNAMON_SPENDING=%q\n' \
     "$CINNAMON_AGENT_DEPTH" "${CINNAMON_AGENT_ID-}" "${CINNAMON_TRACE_RUN-}" "${CINNAMON_TRACE_PARENT-}" "${CINNAMON_TASK_ID-}" "${CINNAMON_STREAM_OPTIONS_REJECTED-0}" "${CINNAMON_SPENDING-}"

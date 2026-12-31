@@ -574,7 +574,7 @@ fn program(a: Allocator, item: Str) !Str {
         const label = item[0 .. std.mem.findScalar(u8, item, ':') orelse item.len];
         return if (std.mem.eql(u8, label, "agent") or (std.mem.startsWith(u8, label, "agent (") and label[label.len - 1] == ')')) label else "agent";
     }
-    for ([_][2]Str{ .{ "web_search", "web search" }, .{ "browser ", "browser" }, .{ "message ", "message an agent" }, .{ "list agents", "list agents" }, .{ "wait for mail", "wait for mail" }, .{ "run the test suite", "run the test suite" }, .{ "ask ", "ask a question" }, .{ "stop for judgment", "stop for judgment" } }) |known|
+    for ([_][2]Str{ .{ "web_search", "web search" }, .{ "browser ", "browser" }, .{ "message ", "message an agent" }, .{ "list agents", "list agents" }, .{ "wait for mail", "wait for mail" }, .{ "run the test suite", "run the test suite" }, .{ "run the likely tests only", "run the likely tests only" }, .{ "ask ", "ask a question" }, .{ "stop for judgment", "stop for judgment" } }) |known|
         if (std.mem.startsWith(u8, item, known[0])) return known[1];
     var words = std.mem.tokenizeAny(u8, item, " \t");
     const first = words.next() orelse return "command";

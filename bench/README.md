@@ -105,7 +105,7 @@ partial solution doesn't win.
 | `b` | The earlier bundle: operation contracts, decision-oriented prompt, and richer edit failures |
 | `explore` | A deterministic project snapshot of at most 6 KiB in the first request, with bounded listings, README checks, and source excerpts |
 | `edit` | `m.replace`, which takes exact multiline old and new text in one heredoc |
-| `verify` | `m.check`, which runs the conventional Zig, Rust, Go, or Python unittest suite from the original directory |
+| `verify` | `m.check`, which runs the conventional Zig, Rust, Go, or Python unittest suite from the original directory, plus `m.check --fast` for the likely Python and Go tests as a labelled subset |
 | `skills` | A catalog of `.agents/skills` in the system prompt: names and descriptions up to 300 bytes, 12 KiB of descriptions in all. Bodies are read with `m.read` |
 | `binary` | A second build given with `--candidate-cinnamon`, with both arms on the default harness |
 

@@ -401,7 +401,7 @@ pub const Plan = struct {
                         const new_len = file.result.len - (file.orig.text.len - old_len);
                         var scratch = std.heap.ArenaAllocator.init(p.gpa);
                         defer scratch.deinit();
-                        change.send(scratch.allocator(), env, change.ofEdit(file.orig.path, file.orig.text, file.result, start, old_len, new_len));
+                        change.send(scratch.allocator(), p.io, env, change.ofEdit(file.orig.path, file.orig.text, file.result, start, old_len, new_len));
                     }
                 } else |why| {
                     try p.err.print("cinnamon: rename: stopped after replacing {d} file(s)\n", .{replaced});
