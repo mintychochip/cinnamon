@@ -2876,7 +2876,8 @@ check("/context shows the window; /usage completes and includes the current sess
       and len(mock.gets) == 1 and mock.gets[0][0] == "/v1/models"
       and all(x in context_report for x in (b"System prompt", b"Tool definitions", b"User messages", b"Replies"))
       and all(b"\x1b[38;5;%dm" % c in usage_raw for c in (141, 75, 78, 221, 240, 79, 215))
-      and all(x.encode() in report for x in ("▆▆ ▆▆ ▆▆", "▆▆ cache read", "▆▆ output"))
+      and "▆▆ ▆▆ ▆▆".encode() in context_report
+      and all(x.encode() in report for x in ("▆▆ cache read", "▆▆ output"))
       and "13,023 last 24h · 19,523+ last 7d · 19,523+ all time · 3 requests".encode() in report
       and b"13k" in report and "█".encode() in report and b"?" in report
       and b"-13d" in report and b"-7d" in report and b"now" in report
@@ -2893,13 +2894,15 @@ plan_config, plan_state = tmp / "plan-config", tmp / "plan-state"
 plan_config.mkdir()
 (plan_config / "auth.json").write_text(json.dumps({"default": "claude", "providers": {
     "claude": {"type": "oauth", "access": "plan-token", "base_url": mock.url}}}))
+plan_env = {**env, "CINNAMON_CONFIG_DIR": str(plan_config), "XDG_STATE_HOME": str(plan_state)}
+folder_trust("add", plan_env)
 plan_cache = plan_state / "cinnamon/picks/plan.usage.json"
 def plan_usage():
     global buf
     master_fd, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
     globals()["master"] = master_fd
-    child = spawn_tty(slave, environ={**env, "CINNAMON_CONFIG_DIR": str(plan_config), "XDG_STATE_HOME": str(plan_state)})
+    child = spawn_tty(slave, environ=plan_env)
     os.close(slave)
     buf = b""
     read_until("Ask cinnamon…")
@@ -2907,7 +2910,7 @@ def plan_usage():
     seen = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("Local history, not remaining provider quota:"))
     send("/exit\r")
     child.wait(timeout=5)
-    return seen.decode()
+    return seen.decode(errors="replace")
 def plan_gets():
     return [headers for path, headers in mock.gets if path == "/api/oauth/usage"]
 mock.reset([])
