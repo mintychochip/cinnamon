@@ -14,7 +14,7 @@
     "cmn": "cmn.sh",
     "cinnamon": "cmn.sh"
   },
-  "files": ["cmn.sh", "vendor"],
+  "files": ["cmn.sh", "vendor", "THIRD_PARTY_NOTICES.md"],
   "os": ["linux"],
   "cpu": ["x64", "arm64"]
 }
