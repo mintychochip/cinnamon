@@ -5,6 +5,7 @@
 //! ChatGPT and OpenRouter, and GitHub's device flow for Copilot.
 
 const std = @import("std");
+const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
@@ -555,7 +556,11 @@ pub const Auth = struct {
     /// and reuses the token that process saved.
     fn ensureFresh(a: *Auth, def: *const Definition, initial: *Credential) !*Credential {
         if (initial.expires == 0 or initial.expires > a.now() + 60) return initial;
-        const lock = try a.store.lock(a.arena, a.io);
+        const lock = a.store.lock(a.arena, a.io) catch |err| switch (err) {
+            // Before the refresh token is spent, not after.
+            error.ReadOnlyFileSystem => return a.fail("the {s} sign-in has to be renewed, which can't be saved from inside the sandbox; start a new cinnamon session to renew it", .{def.id}),
+            else => |e| return e,
+        };
         defer lock.close(a.io);
         try a.store.load(a.arena, a.io);
         const c = a.store.get(def.id) orelse
@@ -744,7 +749,7 @@ pub const Auth = struct {
 
     fn openBrowser(a: *Auth, url: []const u8) void {
         var child = std.process.spawn(a.io, .{
-            .argv = &.{ "xdg-open", url },
+            .argv = &.{ @import("platform").open_command, url },
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
@@ -827,8 +832,8 @@ const Callback = struct {
     fn respond(fd: std.posix.fd_t, status: []const u8, body: []const u8) void {
         var head: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&head, "HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, body.len }) catch return;
-        _ = std.os.linux.write(fd, text.ptr, text.len);
-        _ = std.os.linux.write(fd, body.ptr, body.len);
+        _ = linux.write(fd, text.ptr, text.len);
+        _ = linux.write(fd, body.ptr, body.len);
     }
 };
 
@@ -934,6 +939,10 @@ pub const WindowQuery = struct {
     base_model: []const u8 = "",
     user_agent: []const u8,
     headers: []const http.Header,
+    /// Set by a run that may not be there to stop the child: how long it
+    /// may take, and the process it mustn't outlive.
+    timeout_ms: u32 = 0,
+    parent: i32 = 0,
 
     pub fn from(c: Config) WindowQuery {
         return .{ .url = c.models_url, .provider = c.id, .model = c.model, .base_model = c.chosenModel(), .user_agent = c.user_agent, .headers = c.headers };

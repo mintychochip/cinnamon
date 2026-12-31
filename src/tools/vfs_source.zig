@@ -5,7 +5,7 @@
 //! link out of it. So every component is opened without following links and
 //! nothing is resolved by path a second time.
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("platform").linux;
 const Io = std.Io;
 const Str = []const u8;
 

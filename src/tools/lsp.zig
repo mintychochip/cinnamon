@@ -9,8 +9,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
-const linux = std.os.linux;
-const posix = std.posix;
+const linux = @import("platform").linux;
+const posix = @import("platform").posix;
 const tui = @import("tui");
 const change = @import("change.zig");
 const rename = @import("lsp_rename.zig");
@@ -366,8 +366,7 @@ fn serverFor(path: []const u8) ?struct { usize, []const u8 } {
 }
 
 fn workingDir(arena: Allocator, io: Io) ![]const u8 {
-    const buf = try arena.alloc(u8, std.fs.max_path_bytes);
-    return buf[0..try Io.Dir.cwd().readLink(io, "/proc/self/cwd", buf)];
+    return std.process.currentPathAlloc(io, arena);
 }
 
 fn fileUri(arena: Allocator, path: []const u8) ![]const u8 {
@@ -616,14 +615,15 @@ const Cli = struct {
         const version = try std.mem.replaceOwned(u8, c.arena, try c.capture(&.{ "zig", "version" }), "+", "%2B");
         const url = try std.fmt.allocPrint(c.arena, "https://releases.zigtools.org/v1/zls/select-version?zig_version={s}&compatibility=only-runtime", .{version});
         const release = try std.json.parseFromSliceLeaky(Value, c.arena, try c.capture(&.{ "curl", "-fsSL", url }), .{});
-        const build = field(release, @tagName(@import("builtin").cpu.arch) ++ "-linux");
+        const build = field(release, @tagName(@import("builtin").cpu.arch) ++ "-" ++ @tagName(@import("builtin").os.tag));
         const tarball = field(build, "tarball");
         const hash = field(build, "shasum");
         if (tarball != .string or hash != .string) return error.NoBuildForThisZig;
         try c.sh(
             \\tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
             \\curl -fsSL -o "$tmp/zls.tar.xz" "$2"
-            \\echo "$3  $tmp/zls.tar.xz" | sha256sum -c - >/dev/null
+            \\sum=sha256sum; command -v sha256sum >/dev/null || sum='shasum -a 256'
+            \\echo "$3  $tmp/zls.tar.xz" | $sum -c - >/dev/null
             \\tar -xJf "$tmp/zls.tar.xz" -C "$tmp"
             \\install -m755 "$(find "$tmp" -type f -name zls)" "$1/bin/zls"
         , &.{ c.dir, tarball.string, hash.string });

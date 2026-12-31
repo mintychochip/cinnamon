@@ -3309,7 +3309,7 @@ test "a region retransmits only changed rows and erases shrinkage" {
 }
 
 test "typeahead drafts the next prompt and queues one submit at a time" {
-    const linux = std.os.linux;
+    const linux = @import("platform").linux;
     var buf: [4096]u8 = undefined;
     var w = Writer.fixed(&buf);
     var e = testEditor(&w);
@@ -3362,7 +3362,7 @@ test "typeahead drafts the next prompt and queues one submit at a time" {
 
 test "an arrow prefix queues a draft for after the turn and shows it" {
     const testing = std.testing;
-    const linux = std.os.linux;
+    const linux = @import("platform").linux;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var e = testEditor(&out.writer);
@@ -3513,7 +3513,7 @@ test "command palette owns paste and Escape, tolerates tiny frames and choice re
 
 test "a modal behind a queued command can't consume earlier typeahead" {
     const testing = std.testing;
-    const linux = std.os.linux;
+    const linux = @import("platform").linux;
     const Fake = struct {
         open: bool = false,
         seen: [8]u8 = undefined,
@@ -3599,7 +3599,7 @@ test "a modal behind a queued command can't consume earlier typeahead" {
 
 test "focus reports update the session and reach neither the draft nor a modal" {
     const testing = std.testing;
-    const linux = std.os.linux;
+    const linux = @import("platform").linux;
     const Fake = struct {
         open: bool = false,
         events: usize = 0,

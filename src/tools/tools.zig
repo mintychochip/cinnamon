@@ -1,8 +1,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const posix = std.posix;
+const platform = @import("platform");
+const linux = platform.linux;
+const posix = platform.posix;
+const sandbox = @import("sandbox.zig");
 const secrets = @import("../ui/secrets.zig");
 const interrupt = @import("../core/interrupt.zig");
 const change_mod = @import("change.zig");
@@ -84,7 +86,7 @@ pub const max_bytes = 50 * 1024;
 const max_lines = 2000;
 const max_edit_file = 16 * 1024 * 1024;
 pub const max_proc_stat = 4096;
-const default_timeout_s = 120;
+pub const default_timeout_s = 120;
 
 pub const Result = struct {
     ok: bool,
@@ -346,6 +348,8 @@ pub const ShellUi = struct {
     output: ?*@import("../ui/output.zig").Output = null,
     client: ?@import("../ui/output.zig").Output.Acp = null,
     compact: bool = false,
+    /// Spending totals its subagents share, which a sandbox has to let in.
+    spending: []const u8 = "",
 };
 
 /// A root script leads its own process group, so Ctrl-C or a timeout can
@@ -356,16 +360,29 @@ pub fn shell(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
 }
 
 pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: []const u8, timeout: ?u31, own_group: bool, ui: ?ShellUi, worker: ?[]const u8) !Result {
+    if (sandbox.active == null) return shellOnce(arena, io, prelude, command, timeout, own_group, ui, worker, null);
+    var tries: usize = 1;
+    while (true) : (tries += 1) {
+        var ran = true;
+        const result = try shellOnce(arena, io, prelude, command, timeout, own_group, ui, worker, &ran);
+        // A socket or file to hide can vanish while the sandbox is set up.
+        if (ran or tries == sandbox.max_tries) return result;
+    }
+}
+
+/// `ran` becomes false when the sandbox failed before the script began.
+fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8, timeout: ?u31, own_group: bool, ui: ?ShellUi, worker: ?[]const u8, ran: ?*bool) !Result {
     if (std.mem.findScalar(u8, command, 0) != null) return failure(arena, "Bash scripts cannot contain NUL bytes", .{});
     const hooks = ui orelse ShellUi{};
     // Fd 3 keeps the stderr pipe for progress before stderr joins the result.
     // On its own line so that a syntax error in the command is captured too.
     // A composer means a user is there, which is the whole licence `m.ask`
     // needs; headless and subagent scripts never get the flag.
-    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", prelude, command });
+    const script = try std.mem.concat(arena, u8, &.{ if (sandbox.active != null) sandbox.redirect else "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", if (sandbox.network != null) sandbox.git_function else "", prelude, command });
     try secrets.learn(arena, command);
+    try sandbox.settle(arena, io);
     var child = try std.process.spawn(io, .{
-        .argv = if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
+        .argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ platform.bash(io), "-c", script }),
         .environ_map = secrets.environment(),
         .stdin = .ignore,
         .stdout = .pipe,
@@ -449,6 +466,9 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     const term = try child.wait(io);
     var out = if (hooks.compact) try compact_out.finish() else try tail.finish();
     if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
+    try sandbox.settle(arena, io);
+    if (ran) |r| r.* = term.success() or lines.started or timed_out or interrupt.requested() or !std.mem.startsWith(u8, out.items, "bwrap: ");
+    try out.appendSlice(arena, try sandbox.notice(arena, io));
     try secrets.learn(arena, command);
     if (interrupt.requested()) {
         try out.appendSlice(arena, "[interrupted by the user]");
@@ -471,6 +491,8 @@ const Lines = struct {
     progress: ?Progress,
     list: std.ArrayList(u8) = .empty,
     dropping: bool = false,
+    /// The sandbox was set up and the script began.
+    started: bool = false,
 
     fn readFrom(l: *Lines, fd: posix.fd_t) !bool {
         var buf: [4096]u8 = undefined;
@@ -489,6 +511,12 @@ const Lines = struct {
                 break;
             };
             try l.append(rest[0..at]);
+            if (!l.started and std.mem.eql(u8, l.list.items, sandbox.started)) {
+                l.started = true;
+                l.list.clearRetainingCapacity();
+                rest = rest[at + 1 ..];
+                continue;
+            }
             if (!l.dropping and try secrets.observe(l.arena, l.list.items)) {
                 std.crypto.secureZero(u8, l.list.items);
                 l.list.shrinkRetainingCapacity(0);
@@ -532,9 +560,10 @@ fn stop(arena: Allocator, io: Io, pid: i32, own_group: bool) void {
 /// list grows outward from the root, so it is killed backward. Only a
 /// subagent needs this, since killing its group would kill the parent too.
 pub fn killTree(arena: Allocator, io: Io, root: i32) void {
-    const Proc = struct { pid: i32, parent: i32 };
-    var procs: std.ArrayList(Proc) = .empty;
-    if (Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true })) |dir| {
+    var procs: std.ArrayList(platform.Process) = .empty;
+    if (platform.is_macos) {
+        procs = platform.processes(arena) catch .empty;
+    } else if (Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true })) |dir| {
         defer dir.close(io);
         var it = dir.iterate();
         while (it.next(io) catch null) |entry| {

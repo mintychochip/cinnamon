@@ -85,9 +85,7 @@ pub const Pin = struct {
             return;
         }
         if (stat.kind != .file or stat.size == 0 or stat.size > tui.cad.max_bytes) return;
-        var proc: [64]u8 = undefined;
-        const fd_path = std.fmt.bufPrint(&proc, "/proc/self/fd/{d}", .{handle.handle}) catch unreachable;
-        const file = dir.openFile(io, fd_path, .{}) catch return;
+        const file = @import("platform").reopen(io, handle) catch return;
         defer file.close(io);
         const bytes = gpa.alloc(u8, @intCast(stat.size)) catch return;
         defer gpa.free(bytes);

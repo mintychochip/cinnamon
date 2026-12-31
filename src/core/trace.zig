@@ -64,7 +64,7 @@ pub fn beginTask(t: *Trace, io: Io, trigger: []const u8, continuing: bool) void 
     if (goal) t.goal_id = t.task_id;
 }
 
-fn identity(t: *const Trace, w: *Io.Writer) !void {
+fn identity(t: *const Trace, io: Io, w: *Io.Writer) !void {
     try json.field(w, "run_id", t.runId());
     if (t.task_active) {
         try json.field(w, "task_id", &t.task_id);
@@ -72,6 +72,10 @@ fn identity(t: *const Trace, w: *Io.Writer) !void {
         try w.print(",\"turn\":{d}", .{t.turn});
     }
     if (t.env.get("CINNAMON_VFS_ID")) |id| try json.field(w, "workspace_id", id);
+    // Lets a report find the runs of one project. An editor can move the
+    // process between sessions, so ask each time.
+    var cwd: [Io.Dir.max_path_bytes]u8 = undefined;
+    if (std.process.currentPath(io, &cwd)) |n| try json.field(w, "cwd", cwd[0..n]) else |_| {}
 }
 
 pub fn deinit(t: *Trace, io: Io) void {
@@ -150,7 +154,7 @@ pub fn recordRequest(t: *Trace, arena: std.mem.Allocator, io: Io, config: *const
     var stream = t.request_file.?.writerStreaming(io, &buf);
     const w = &stream.interface;
     try w.print("{{\"version\":1,\"started_ms\":{d},\"elapsed_ms\":{d},\"depth\":{d},\"id\":\"{s}:r{d}\"", .{ timing.started_ms, timing.elapsed_ms, depth, t.agent_id, t.request_sequence });
-    try t.identity(w);
+    try t.identity(io, w);
     if (t.parent) |id| try json.field(w, "parent_id", id);
     try json.field(w, "provider", config.id);
     try json.field(w, "model", config.model);
@@ -192,7 +196,7 @@ fn write(t: *Trace, arena: std.mem.Allocator, io: Io, started: Started, config: 
     var stream = t.file.?.writerStreaming(io, &buf);
     const w = &stream.interface;
     try w.print("{{\"version\":1,\"started_ms\":{d},\"elapsed_ms\":{d},\"depth\":{d},\"id\":\"{s}:{d}\"", .{ started.wall_ms, elapsed, depth, t.agent_id, t.sequence });
-    try t.identity(w);
+    try t.identity(io, w);
     if (t.parent) |id| try json.field(w, "parent_id", id);
     try json.field(w, "provider", config.id);
     try json.field(w, "model", config.model);

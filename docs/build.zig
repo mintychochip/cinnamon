@@ -23,6 +23,7 @@ const nav = [_]Group{
         .{ "Cinnamon", "Overview" },
         .{ "Providers", null },
         .{ "Inside Paseo and other clients", "Paseo and other clients" },
+        .{ "macOS", "macOS (experimental)" },
     } },
     .{ .name = "Everyday use", .entries = &.{
         .{ "Using the terminal", "Conversations" },
@@ -40,8 +41,10 @@ const nav = [_]Group{
     .{ .name = "Configure and extend", .entries = &.{
         .{ "Settings", null },
         .{ "Folder trust", null },
+        .{ "Sandbox", null },
         .{ "Skills", null },
         .{ "Plugins", null },
+        .{ "MCP servers", null },
         .{ "Browser and terminal", null },
         .{ "Language servers", null },
     } },
@@ -61,7 +64,7 @@ const nav = [_]Group{
 
 /// Files that stay one page instead of splitting at each `##`.
 fn isWhole(source: []const u8) bool {
-    for ([_][]const u8{ "README.md", "docs/model-radar.md" }) |whole| if (mem.eql(u8, source, whole)) return true;
+    for ([_][]const u8{ "README.md", "docs/model-radar.md", "docs/macos.md" }) |whole| if (mem.eql(u8, source, whole)) return true;
     return false;
 }
 

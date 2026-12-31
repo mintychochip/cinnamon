@@ -12,6 +12,7 @@ const thinking = @import("../provider/thinking.zig");
 const rules = @import("../agent/rules.zig");
 const themes = @import("../ui/theme.zig");
 const season = @import("season.zig");
+const spending = @import("../core/spending.zig");
 const max_file_bytes = 1024 * 1024;
 pub const max_role_name = 32;
 pub const max_role_description = 200;
@@ -50,6 +51,9 @@ pub const Key = enum {
     /// How hard the saved model reasons, in the levels it offers.
     thinking,
     trace,
+    /// Whether commands can write outside the project, and use the network.
+    sandbox,
+    sandbox_network,
     /// Master switch for interactive usage displays.
     stats,
     stats_input,
@@ -70,9 +74,15 @@ pub const Key = enum {
     christmas,
     /// The pixel person above the composer. Interactive only.
     pet,
+    /// Caps for -p, --json and goals; see core/spending.zig.
+    limit_tokens,
+    limit_cost,
 
     pub fn parse(text: []const u8) ?Key {
         if (std.mem.eql(u8, text, "base-url")) return .base_url;
+        if (std.mem.eql(u8, text, "sandbox-network")) return .sandbox_network;
+        if (std.mem.eql(u8, text, "limit-tokens")) return .limit_tokens;
+        if (std.mem.eql(u8, text, "limit-cost")) return .limit_cost;
         inline for (stats_option_keys) |key| {
             if (std.mem.eql(u8, text, key.name())) return key;
         }
@@ -82,6 +92,9 @@ pub const Key = enum {
     pub fn name(key: Key) []const u8 {
         return switch (key) {
             .base_url => "base-url",
+            .sandbox_network => "sandbox-network",
+            .limit_tokens => "limit-tokens",
+            .limit_cost => "limit-cost",
             .stats_input => "stats-input",
             .stats_output => "stats-output",
             .stats_rate => "stats-rate",
@@ -106,7 +119,7 @@ pub const Key = enum {
 };
 
 const stats_option_keys = [_]Key{ .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context };
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .secrets, .isolation, .skills, .compaction, .decider, .theme, .christmas, .pet };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .secrets, .sandbox, .sandbox_network, .isolation, .skills, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost };
 
 const Value = union(enum) {
     text: []const u8,
@@ -114,6 +127,7 @@ const Value = union(enum) {
     mode: modes.Mode,
     thinking: thinking.Level,
     trace: bool,
+    sandbox: bool,
     stats: bool,
     compaction: Compaction,
     isolation: Isolation,
@@ -133,7 +147,7 @@ const Value = union(enum) {
             .skills => |choice| @tagName(choice),
             .thinking => |level| @tagName(level),
             .christmas => |choice| @tagName(choice),
-            .trace, .stats, .notify, .secrets, .pet => |on| if (on) "on" else "off",
+            .trace, .sandbox, .stats, .notify, .secrets, .pet => |on| if (on) "on" else "off",
         };
     }
 };
@@ -223,6 +237,8 @@ pub const Settings = struct {
     /// model, kept so a level newer than the table still launches.
     thinking_levels: ?[]const thinking.Level = null,
     trace: ?bool = null,
+    sandbox: ?bool = null,
+    sandbox_network: ?bool = null,
     stats: ?bool = null,
     stats_options: std.EnumArray(StatsDisplay.Option, ?bool) = .initFill(null),
     compaction: ?Compaction = null,
@@ -234,6 +250,9 @@ pub const Settings = struct {
     theme: ?[]const u8 = null,
     christmas: Christmas = .auto,
     pet: ?bool = null,
+    /// As typed, once they've been checked.
+    limit_tokens: ?[]const u8 = null,
+    limit_cost: ?[]const u8 = null,
     /// Keys this version doesn't know, kept intact across writes so a
     /// newer cinnamon's settings survive an older binary editing one value.
     extra: std.json.ObjectMap = .empty,
@@ -276,6 +295,8 @@ pub const Settings = struct {
         s.thinking = null;
         s.thinking_levels = null;
         s.trace = null;
+        s.sandbox = null;
+        s.sandbox_network = null;
         s.stats = null;
         s.stats_options = .initFill(null);
         s.compaction = null;
@@ -287,6 +308,8 @@ pub const Settings = struct {
         s.theme = null;
         s.christmas = .auto;
         s.pet = null;
+        s.limit_tokens = null;
+        s.limit_cost = null;
         s.extra = .empty;
         s.roles = .empty;
 
@@ -315,7 +338,7 @@ pub const Settings = struct {
             seen[@backingInt(key)] = true;
             const value = entry.value_ptr.*;
             if (value == .null) continue;
-            if (key == .trace or key == .stats or key == .notify or key == .secrets or key == .pet or key.statsOption() != null) {
+            if (key == .trace or key == .sandbox or key == .sandbox_network or key == .stats or key == .notify or key == .secrets or key == .pet or key.statsOption() != null) {
                 if (value != .bool) return s.invalid("{s} must be true or false", .{key.name()});
                 s.assign(key, switchValue(key, value.bool));
                 continue;
@@ -548,6 +571,8 @@ pub const Settings = struct {
         if (s.thinking) |value| try object.put(s.arena, "thinking", .{ .string = @tagName(value) });
         if (s.thinking_levels) |levels| try object.put(s.arena, "thinking_levels", .{ .string = try thinking.encode(s.arena, levels) });
         if (s.trace) |value| try object.put(s.arena, "trace", .{ .bool = value });
+        if (s.sandbox) |value| try object.put(s.arena, "sandbox", .{ .bool = value });
+        if (s.sandbox_network) |value| try object.put(s.arena, "sandbox_network", .{ .bool = value });
         if (s.compaction) |value| try object.put(s.arena, "compaction", .{ .string = @tagName(value) });
         if (s.isolation) |value| try object.put(s.arena, "isolation", .{ .string = @tagName(value) });
         if (s.skills) |value| try object.put(s.arena, "skills", .{ .string = @tagName(value) });
@@ -561,6 +586,8 @@ pub const Settings = struct {
         if (s.theme) |value| try object.put(s.arena, "theme", .{ .string = value });
         if (s.christmas != .auto) try object.put(s.arena, "christmas", .{ .string = @tagName(s.christmas) });
         if (s.pet) |value| try object.put(s.arena, "pet", .{ .bool = value });
+        if (s.limit_tokens) |value| try object.put(s.arena, "limit_tokens", .{ .string = value });
+        if (s.limit_cost) |value| try object.put(s.arena, "limit_cost", .{ .string = value });
         var it = s.extra.iterator();
         while (it.next()) |entry| try object.put(s.arena, entry.key_ptr.*, entry.value_ptr.*);
 
@@ -580,6 +607,8 @@ pub const Settings = struct {
             .mode => s.mode = value.mode,
             .thinking => s.thinking = value.thinking,
             .trace => s.trace = value.trace,
+            .sandbox => s.sandbox = value.sandbox,
+            .sandbox_network => s.sandbox_network = value.sandbox,
             .stats => s.stats = value.stats,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.set(key.statsOption().?, value.stats),
             .compaction => s.compaction = value.compaction,
@@ -591,6 +620,8 @@ pub const Settings = struct {
             .theme => s.theme = value.text,
             .christmas => s.christmas = value.christmas,
             .pet => s.pet = value.pet,
+            .limit_tokens => s.limit_tokens = value.text,
+            .limit_cost => s.limit_cost = value.text,
         }
     }
 
@@ -603,6 +634,8 @@ pub const Settings = struct {
             .mode => s.mode != null,
             .thinking => s.thinking != null,
             .trace => s.trace != null,
+            .sandbox => s.sandbox != null,
+            .sandbox_network => s.sandbox_network != null,
             .stats => s.stats != null,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.get(key.statsOption().?) != null,
             .compaction => s.compaction != null,
@@ -614,6 +647,8 @@ pub const Settings = struct {
             .theme => s.theme != null,
             .christmas => s.christmas != .auto,
             .pet => s.pet != null,
+            .limit_tokens => s.limit_tokens != null,
+            .limit_cost => s.limit_cost != null,
         };
         switch (key) {
             .provider => s.provider = null,
@@ -623,6 +658,8 @@ pub const Settings = struct {
             .mode => s.mode = null,
             .thinking => s.thinking = null,
             .trace => s.trace = null,
+            .sandbox => s.sandbox = null,
+            .sandbox_network => s.sandbox_network = null,
             .stats => s.stats = null,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.set(key.statsOption().?, null),
             .compaction => s.compaction = null,
@@ -634,6 +671,8 @@ pub const Settings = struct {
             .theme => s.theme = null,
             .christmas => s.christmas = .auto,
             .pet => s.pet = null,
+            .limit_tokens => s.limit_tokens = null,
+            .limit_cost => s.limit_cost = null,
         }
         return existed;
     }
@@ -641,6 +680,7 @@ pub const Settings = struct {
     fn switchValue(key: Key, on: bool) Value {
         return switch (key) {
             .trace => .{ .trace = on },
+            .sandbox, .sandbox_network => .{ .sandbox = on },
             .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => .{ .stats = on },
             .notify => .{ .notify = on },
             .secrets => .{ .secrets = on },
@@ -682,6 +722,14 @@ pub const Settings = struct {
                     return s.fail("theme must be " ++ themes.ids, .{});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
+            .limit_tokens => {
+                if (spending.parseTokens(text) == null) return s.fail("limit-tokens must be a number of tokens such as 500000, 500k or 2m, or none", .{});
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
+            .limit_cost => {
+                if (spending.parseCost(text) == null) return s.fail("limit-cost must be an amount in US dollars such as 2.50, or none", .{});
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
             .christmas => return .{ .christmas = std.meta.stringToEnum(Christmas, text) orelse
                 return s.fail("christmas must be auto, on, or off", .{}) },
             .compaction => return .{ .compaction = std.meta.stringToEnum(Compaction, text) orelse
@@ -690,7 +738,7 @@ pub const Settings = struct {
                 return s.fail("isolation must be auto, worktree, vfs, snapshot, or shared", .{}) },
             .skills => return .{ .skills = std.meta.stringToEnum(Skills, text) orelse
                 return s.fail("skills must be project, all, or off", .{}) },
-            .trace, .stats, .notify, .secrets, .pet, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
+            .trace, .sandbox, .sandbox_network, .stats, .notify, .secrets, .pet, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
                 const on = parseSwitch(text) orelse return s.fail("{s} must be on or off", .{key.name()});
                 return switchValue(key, on);
             },
@@ -727,6 +775,8 @@ pub const Settings = struct {
             .mode => if (s.mode) |value| value.name() else null,
             .thinking => if (s.thinking) |value| @tagName(value) else null,
             .trace => if (s.trace) |on| if (on) "on" else "off" else null,
+            .sandbox => if (s.sandbox) |on| if (on) "on" else "off" else null,
+            .sandbox_network => if (s.sandbox_network) |on| if (on) "on" else "off" else null,
             .compaction => if (s.compaction) |mode| @tagName(mode) else null,
             .isolation => if (s.isolation) |mode| @tagName(mode) else null,
             .skills => if (s.skills) |choice| @tagName(choice) else null,
@@ -738,6 +788,15 @@ pub const Settings = struct {
             .theme => s.theme,
             .christmas => if (s.christmas == .auto) null else @tagName(s.christmas),
             .pet => if (s.pet) |on| if (on) "on" else "off" else null,
+            .limit_tokens => s.limit_tokens,
+            .limit_cost => s.limit_cost,
+        };
+    }
+
+    pub fn spendingCap(s: *const Settings) spending.Cap {
+        return .{
+            .tokens = if (s.limit_tokens) |text| spending.parseTokens(text) else null,
+            .cost = if (s.limit_cost) |text| spending.parseCost(text) else null,
         };
     }
 
@@ -846,6 +905,8 @@ pub const Settings = struct {
                 .{ .value = if (on) "on" else "off", .source = "saved" }
             else
                 .{ .value = "on", .source = "default" },
+            .sandbox => .{ .value = if (s.sandbox orelse false) "on" else "off", .source = if (s.sandbox != null) "saved" else "default" },
+            .sandbox_network => .{ .value = if (s.sandbox_network orelse true) "on" else "off", .source = if (s.sandbox_network != null) "saved · in the sandbox" else "default · in the sandbox" },
             .compaction => .{ .value = @tagName(s.compaction orelse .auto), .source = if (s.compaction != null) "saved" else "default" },
             .isolation => .{ .value = @tagName(s.isolation orelse .auto), .source = if (s.isolation != null) "saved" else "default" },
             .skills => .{
@@ -876,6 +937,10 @@ pub const Settings = struct {
             .pet => .{
                 .value = if (s.petEnabled()) "on" else "off",
                 .source = if (s.pet != null) "saved · chat only" else "default · chat only",
+            },
+            .limit_tokens, .limit_cost => .{
+                .value = s.savedValue(key) orelse "none",
+                .source = if (s.savedValue(key) != null) "saved · -p, --json and goals" else "default · -p, --json and goals",
             },
             .theme => .{
                 .value = s.theme orelse themes.terminal_id,
@@ -912,13 +977,13 @@ pub const Settings = struct {
             .thinking => if (s.env.get("CINNAMON_THINKING") != null) "CINNAMON_THINKING" else selection,
             .trace => if (s.env.get("CINNAMON_TRACE") != null) "CINNAMON_TRACE" else null,
             .skills => if (s.skillsOverride() != null) "CINNAMON_SKILLS" else null,
-            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .isolation, .compaction, .decider, .theme, .christmas, .pet => null,
+            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .sandbox, .sandbox_network, .isolation, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost => null,
         };
     }
 
     fn locked(s: *Settings) !Io.File {
         return config_file.lock(s.arena, s.io, s.path) catch |err|
-            return s.fail("can't lock settings file {s}: {t}", .{ s.path, err });
+            return s.fail("can't lock settings file ({t}): {s}", .{ err, s.path });
     }
 
     pub const Change = struct { existed: bool, note: ?[]const u8 = null };
@@ -1321,7 +1386,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, secrets, isolation, skills, compaction, decider, theme, christmas, or pet", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, secrets, sandbox, sandbox-network, isolation, skills, compaction, decider, theme, christmas, pet, limit-tokens, or limit-cost", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -1359,6 +1424,8 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  thinking   how hard the saved model reasons (cmn thinking)
         \\  trace      on or off
         \\  compaction  automatic context cleanup: auto, shake, compact, handoff, or off
+        \\  sandbox    on or off: limit commands' writes to the project and /tmp
+        \\  sandbox-network  on or off: network for sandboxed commands
         \\  isolation  subagents: auto, worktree, vfs, snapshot, or shared (direct writes)
         \\  skills     listed for the model: project, all (project and personal), or off
         \\  stats      on or off: master switch for chat usage displays
@@ -1370,6 +1437,8 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  pet        on or off: a pixel person above the prompt
         \\  decider    decision model: auto, off, laya, typesafe,
         \\             openrouter/MODEL, or URL#MODEL
+        \\  limit-tokens  most tokens one -p, --json or goal run may use: 500k, 2m, none
+        \\  limit-cost    the same in US dollars, where the price is known: 2.50, none
         \\  theme      chat colours: terminal, catppuccin-mocha, dracula,
         \\             tokyo-night, nord, rose-pine, gruvbox-dark, one-dark,
         \\             solarized-dark, catppuccin-latte, or solarized-light

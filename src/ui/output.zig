@@ -3,7 +3,7 @@ const logos = @import("logos.zig");
 const StatsDisplay = @import("../config/settings.zig").StatsDisplay;
 const writeCompact = @import("../core/usage.zig").writeCompact;
 const json = @import("../core/json.zig");
-const linux = std.os.linux;
+const linux = @import("platform").linux;
 const tui = @import("tui");
 const ask = @import("ask.zig");
 const Notifier = @import("notify.zig").Notifier;
@@ -413,7 +413,8 @@ pub const Output = struct {
             const path = fields.rest();
             if (path.len == 0) try o.unpin() else {
                 if (!std.fs.path.isAbsolute(path)) return;
-                if (!(o.pinFile(path) catch return error.WriteFailed)) return;
+                var host: [std.fs.max_path_bytes]u8 = undefined;
+                if (!(o.pinFile(@import("../tools/sandbox.zig").hostPath(path, &host)) catch return error.WriteFailed)) return;
             }
             try o.prepare();
             try o.showLive();
@@ -1854,11 +1855,11 @@ pub const Output = struct {
         return report.whole(arena, text) catch null;
     }
 
-    // Wait only for the launcher. xdg-open itself can live as long as the
-    // browser. The URL is a positional argument, never shell source.
+    // Wait only for the launcher. The opener itself can live as long as
+    // the browser. The URL is a positional argument, never shell source.
     fn openLink(io: std.Io, url: []const u8) void {
         var child = std.process.spawn(io, .{
-            .argv = &.{ "/bin/sh", "-c", "xdg-open \"$1\" &", "open-link", url },
+            .argv = &.{ "/bin/sh", "-c", @import("platform").open_command ++ " \"$1\" &", "open-link", url },
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
@@ -1989,12 +1990,21 @@ pub const Output = struct {
             .block => |*b| .{ &b.fold, b.top },
             else => unreachable,
         };
-        var up = try o.rowsOf(cols, &entries[at]) - first;
+        const was = try o.rowsOf(cols, &entries[at]);
+        var up = was - first;
         for (entries[at + 1 ..]) |*entry| up += try o.rowsOf(cols, entry);
         state.* = .{ .open = !state.open };
         entries[at].rows = null;
         o.tty.presented = null;
-        if (o.tty.scroll_rows != 0) return o.paintWindow(visible - o.tty.scroll_rows, o.tty.scroll_rows);
+        if (o.tty.scroll_rows != 0) {
+            // A card that arrived while browsing counts among the held rows.
+            if (at + o.tty.deferred_entries >= entries.len)
+                o.tty.deferred_rows = o.tty.deferred_rows - was + try o.rowsOf(cols, &entries[at]);
+            try o.paintWindow(visible - o.tty.scroll_rows, o.tty.scroll_rows);
+            // Folding can leave nothing to scroll, and that ends browsing.
+            if (o.tty.scroll_rows == 0) try o.follow();
+            return;
+        }
         // Its start has scrolled out of reach, so lay the screen out anew.
         if (up > visible) return o.composer.?.resized(o.tty.screen);
         const region = o.regionOf();
@@ -2812,6 +2822,12 @@ pub const Output = struct {
         if (region.anchor) |a| {
             if (o.tty.scroll_rows != o.tty.deferred_rows)
                 try o.paintWindow(a.screen - a.span, o.tty.deferred_rows);
+            // Too few rows are left to show the old tail alone, so adding
+            // the held ones would repeat them. Lay the screen out anew.
+            if (o.tty.scroll_rows != o.tty.deferred_rows) {
+                o.resetWindow();
+                return o.composer.?.resized(o.tty.screen) catch error.WriteFailed;
+            }
         }
         o.resetWindow();
         if (count == 0) return;
@@ -4583,6 +4599,47 @@ test "wheel scroll keeps pointer coordinates aligned across wrapped rows" {
     try t.expectEqual(1, std.mem.count(u8, out.buffered()[start..], "\x1b[H"));
     try o.scroll(screen, 4, .{ .down = 3 });
     try t.expectEqual(3, o.tty.scroll_rows);
+}
+
+test "folding a card in the scrolled view ends browsing when nothing is left to scroll" {
+    const t = std.testing;
+    var buf: [65536]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = t.allocator, .composer = &ed };
+    defer o.deinit();
+    const screen: tui.Size = .{ .cols = 60, .rows = 14 };
+    o.tty.screen = screen;
+    ed.term.region.anchorAt(14, 4);
+    const cols = o.transcriptCols();
+    const row: PlanRow = .{ .marker = "1.", .marker_x = 2, .text = "Count", .indent = 5, .detail = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" };
+    try o.planRow(row);
+    for (0..3) |_| try o.record(.blank);
+    const card = &o.tty.journal.entries.items[0];
+    card.item.plan_row.fold.open = true;
+    card.rows = null;
+    const above = 3 + try o.rowsOf(cols, card) - card.item.plan_row.top;
+    try o.scroll(screen, 10, .{ .up = 2 });
+    try t.expect(o.tty.scroll_rows > 0 and ed.holdingView());
+    try o.pointer(screen, .{ .above = above - o.tty.scroll_rows, .visible = 10, .click = true });
+    try t.expect(!o.tty.journal.entries.items[0].item.plan_row.fold.open);
+    try t.expectEqual(0, o.tty.scroll_rows);
+    try t.expect(!ed.holdingView());
+
+    // One that arrived while browsing changes how many rows are held.
+    for (0..20) |_| try o.record(.blank);
+    try o.scroll(screen, 10, .{ .up = 1 });
+    for (0..4) |_| try o.planRow(row);
+    const held = o.tty.deferred_rows;
+    try t.expectEqual(4, o.tty.deferred_entries);
+    try t.expectEqual(4, held);
+    try o.scroll(screen, 10, .{ .down = 2 });
+    try o.pointer(screen, .{ .above = held - o.tty.scroll_rows, .visible = 10, .click = true });
+    try t.expectEqual(held + 10, o.tty.deferred_rows);
+    try o.scroll(screen, 10, .live);
+    try t.expect(!ed.holdingView() and o.tty.deferred_entries == 0);
 }
 
 test "plan step details unfold by click and stay folded after resize" {

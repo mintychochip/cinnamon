@@ -8,8 +8,8 @@
 //! nor hit a later turn.
 
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
+const linux = @import("platform").linux;
+const posix = @import("platform").posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Writer = Io.Writer;
@@ -494,7 +494,7 @@ pub const Server = struct {
         var sent = text;
         if (interactive.continues(text)) {
             if (s.goal.waiting()) {
-                s.goal.activate();
+                s.goal.@"resume"();
                 return s.pursue();
             }
             if (s.agent.empty()) return s.say("Nothing to continue yet.");
@@ -557,8 +557,10 @@ pub const Server = struct {
         } else {
             if (s.goal.state == .active) if (s.goal.checks) |*checks| checks.capture(s.io);
             agent.current_goal = if (s.goal.state != .none) &s.goal else null;
+            if (agent.budget) |b| b.enterGoal(&s.goal);
         }
         defer {
+            if (agent.budget) |b| b.leaveGoal();
             agent.current_goal = null;
             agent.verification = null;
         }
@@ -691,6 +693,7 @@ pub const Server = struct {
                 try text.appendSlice(arena, "- `!command` Run a command yourself and share its output with the model\n- `.` Continue\n");
                 try s.say(text.items);
             },
+            .review => try s.say("Review subagent layers from a terminal: run cinnamon in this directory and use /review."),
             .@"resume" => try s.say("Each saved conversation is its own agent here. To reopen one from the terminal, run cinnamon in this directory and use /resume."),
             .login => try s.say("Sign in from a terminal on this machine with `cmn login`. New agents use it right away."),
             .settings => try s.say("Change settings from a terminal on this machine: `cmn settings`, or /settings inside cinnamon. New agents pick them up."),
@@ -719,7 +722,7 @@ pub const Server = struct {
                 .none => try s.sayf(arena, "Nothing running. /{t} followed by what you want starts it.", .{kind}),
                 else => {
                     const checks = if (goal.checks) |*list| try list.summary(arena) else "";
-                    try s.sayf(arena, "{s} {t}: {s}{s}", .{ title, goal.state, goal.objective, checks });
+                    try s.sayf(arena, "{s} {t}: {s}{s}{s}", .{ title, goal.state, goal.objective, checks, if (s.agent.budget) |b| b.goalStatus(goal) else "" });
                 },
             },
             .pause => {
@@ -728,7 +731,7 @@ pub const Server = struct {
                 goal.following = false;
                 try s.sayf(arena, "{s} paused. /{t} resume continues it.", .{ title, goal.kind });
             },
-            .@"resume" => if (goal.waiting()) goal.activate() else try s.say("Nothing to resume."),
+            .@"resume" => if (goal.waiting()) goal.@"resume"() else try s.say("Nothing to resume."),
             .clear => {
                 const had = goal.state != .none;
                 goal.clear();

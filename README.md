@@ -31,7 +31,8 @@ of the files, so nothing they change reaches yours until it's merged.
 
 ## Install
 
-You need Linux and Zig 0.17 to build it.
+You need Linux and Zig 0.17 to build it. A [macOS port](docs/macos.md) compiles but
+has never been run on a Mac.
 
 ```sh
 git clone https://github.com/mintychochip/cinnamon
@@ -71,35 +72,40 @@ All the recordings are real sessions, with model turns played at double speed.
 ## Before you run it
 
 **Commands run with your permissions, with no sandbox and no confirmation.** Only
-use it on projects you trust, and commit your work first.
+use it on projects you trust, and commit your work first. The optional
+[`--sandbox`](docs/settings.md#sandbox) limits writes to the project.
 
 In a Git project, `/undo` puts back the files the last turn changed and shows you
 the list before it does. It can't take back anything else a command did.
 
 ![/undo lists the file it would restore and waits for confirmation](docs/recordings/undo.gif)
 
-Cinnamon is also young. It runs only on Linux, has no MCP support, and doesn't
-compact long conversations in subagents or `-p` runs, so those fail when the
-context fills up.
+Cinnamon is also young, and Linux is the only system it has been run on.
 
 ## Documentation
 
 - [Using the terminal](docs/terminal.md)
 - [Providers and models](docs/providers.md)
 - [Settings and folder trust](docs/settings.md)
-- [Skills, plugins, language servers, editors and the browser](docs/extending.md)
+- [Skills, plugins, MCP servers, language servers, editors and the browser](docs/extending.md)
 - [How it works](docs/how-it-works.md)
+- [macOS, experimental](docs/macos.md)
 
 ## Development
 
 ```sh
 zig build test                 # unit tests
+zig build check-macos          # cross-compile for macOS, without running it
 python3 tests/e2e.py           # the real terminal UI against a mock provider
 python3 tests/acp.py           # editor protocol
+python3 tests/headless_compact.py  # compaction in -p, --json and subagents
+python3 tests/spending.py      # token and cost limits
 python3 tests/skills.py        # skill loading; needs pexpect
 python3 tests/secrets.py       # hidden keys; needs pexpect
 python3 tests/secret_sources.py  # keys used by location
 python3 tests/lsp_rename.py    # language server renames
+python3 tests/mcp.py           # MCP servers, mocked
+python3 tests/trace_replay.py  # run timelines from made-up logs
 tests/browser.sh               # real Chrome; needs bubblewrap
 zig run docs/build.zig -- --check  # broken links and undocumented commands
 ```

@@ -21,7 +21,7 @@ pub const Job = struct {
         for ([_][]const u8{ "CINNAMON_PROVIDER", "CINNAMON_BASE_URL", "CINNAMON_MODEL", "CINNAMON_MODE" }) |name|
             _ = child_env.swapRemove(name);
         var argv: [16][]const u8 = undefined;
-        argv[0] = "/proc/self/exe";
+        argv[0] = @import("platform").ownExe();
         @memcpy(argv[1..][0..args.len], args);
         return .{ .child = try std.process.spawn(io, .{
             .argv = argv[0 .. args.len + 1],

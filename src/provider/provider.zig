@@ -7,8 +7,10 @@ const http = std.http;
 const auth = @import("auth.zig");
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
+const overflow = @import("overflow.zig");
 const sse = @import("sse.zig");
 const Tokens = @import("../core/usage.zig").Tokens;
+const reportedCost = @import("../core/spending.zig").reportedCost;
 const Output = @import("../ui/output.zig").Output;
 pub const Config = auth.Config;
 const stream_poll_ms = 80;
@@ -79,6 +81,8 @@ pub const Reply = struct {
     content: bool = false,
     failure: ?[]const u8 = null,
     tokens: Tokens = .{},
+    /// What the provider says it charged, in billionths of a dollar.
+    cost: ?u64 = null,
     /// The service tier or speed the provider says it used.
     tier: ?[]const u8 = null,
 
@@ -266,6 +270,7 @@ pub const Reply = struct {
     fn applyChunk(r: *Reply, arena: Allocator, chunk: Chunk, out: *Output) !void {
         // The final usage chunk often has no choices.
         r.tokens.update(chunk.usage orelse if (chunk.x_groq) |g| g.usage else null);
+        if (reportedCost(chunk.usage)) |cost| r.cost = cost;
         try r.served(arena, chunk.service_tier);
         for (chunk.choices) |choice| try r.apply(arena, choice, out);
     }
@@ -598,9 +603,14 @@ pub const Provider = struct {
     message: []const u8 = "",
     /// HTTP status from the latest response, when one arrived.
     status: ?u16 = null,
+    /// The latest request went out whole, so it may be charged for even if
+    /// no response came back.
+    sent: bool = false,
     /// How often one request may be resent after a rate limit or overload.
     retries: u8 = default_retries,
     cache_key_refused: bool = false,
+    /// The last request didn't fit the model's context, and nothing came back.
+    too_long: bool = false,
     retryable: bool = false,
     retry_after_ms: ?u64 = null,
 
@@ -668,8 +678,10 @@ pub const Provider = struct {
         var waited: u64 = 0;
         while (true) : (attempt += 1) {
             p.status = null;
+            p.sent = false;
             p.retryable = false;
             p.cache_key_refused = false;
+            p.too_long = false;
             p.retry_after_ms = null;
             if (out.composer != null) try out.beginRequest();
             var state: ?TimingState = null;
@@ -768,7 +780,7 @@ pub const Provider = struct {
             const socket_reader = &req.connection.?.stream_reader;
             interrupt.setSocket(socket_reader.stream.socket.handle);
             if (out.composer != null or calls != null) socket_reader.io = .{ .userdata = &input, .vtable = &InteractiveRead.vtable };
-            response = exchange(&req, body) catch |err| {
+            response = exchange(&req, body, &p.sent) catch |err| {
                 socket_reader.io = input.io;
                 interrupt.clearSocket();
                 req.connection.?.closing = true;
@@ -797,6 +809,7 @@ pub const Provider = struct {
         if (status != .ok) {
             const text = reader.allocRemaining(arena, .limited(max_error_body)) catch "";
             p.cache_key_refused = cacheKeyRefused(p.status.?, text);
+            p.too_long = overflow.refused(arena, p.status.?, text);
             // An exhausted balance is also a 429, but waiting won't refill it.
             p.retryable = switch (p.status.?) {
                 // 498 is Groq out of flex capacity; 408 is OpenAI timing
@@ -826,20 +839,20 @@ pub const Provider = struct {
                 .chat => {
                     const chunk = std.json.parseFromSliceLeaky(Chunk, scratch, data, parse_options) catch |err|
                         return p.fail("unreadable stream event ({t}): {s}", .{ err, data[0..@min(data.len, 200)] });
-                    if (chunk.@"error" != null) return p.fail("{s}", .{errorMessage(scratch, data)});
+                    if (chunk.@"error" != null) return p.failedInStream(scratch, data, reply, errorMessage(scratch, data));
                     try reply.applyChunk(arena, chunk, out);
                 },
                 .anthropic => {
                     const event = std.json.parseFromSliceLeaky(AnthropicEvent, scratch, data, parse_options) catch |err|
                         return p.fail("unreadable stream event ({t}): {s}", .{ err, data[0..@min(data.len, 200)] });
-                    if (event.@"error" != null) return p.fail("{s}", .{errorMessage(scratch, data)});
+                    if (event.@"error" != null) return p.failedInStream(scratch, data, reply, errorMessage(scratch, data));
                     try reply.applyAnthropic(arena, &blocks, event, out);
                 },
                 .responses => {
                     const event = std.json.parseFromSliceLeaky(ResponsesEvent, scratch, data, parse_options) catch |err|
                         return p.fail("unreadable stream event ({t}): {s}", .{ err, data[0..@min(data.len, 200)] });
                     try reply.applyResponses(arena, &blocks, event, out);
-                    if (reply.failure) |message| return p.fail("{s}", .{message});
+                    if (reply.failure) |message| return p.failedInStream(scratch, data, reply, message);
                 },
             }
             if (timing) |s| {
@@ -867,7 +880,13 @@ pub const Provider = struct {
         if (out.composer != null) out.modelDone(reply.tokens.input);
     }
 
-    fn exchange(req: *http.Client.Request, body: []const u8) !http.Client.Response {
+    /// Some providers refuse a request in the stream, after a 200.
+    fn failedInStream(p: *Provider, arena: Allocator, data: []const u8, reply: *const Reply, message: []const u8) error{Provider} {
+        p.too_long = !reply.content and overflow.refused(arena, 200, data);
+        return p.fail("{s}", .{message});
+    }
+
+    fn exchange(req: *http.Client.Request, body: []const u8, sent: *bool) !http.Client.Response {
         // Not sendBodyComplete: it uses `body` as the writer's buffer, and a
         // partial drain shifts the unsent tail over its start. The agent
         // keeps this buffer as the conversation history, so a request too
@@ -877,6 +896,7 @@ pub const Provider = struct {
         try bw.writer.writeAll(body);
         try bw.end();
         try req.connection.?.flush();
+        sent.* = true;
         return req.receiveHead(&.{});
     }
 

@@ -9,8 +9,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const posix = std.posix;
+const linux = @import("platform").linux;
+const posix = @import("platform").posix;
 const tui = @import("tui");
 const tools = @import("../tools/tools.zig");
 
@@ -179,8 +179,10 @@ const Request = struct {
     }
 };
 
-pub fn sendReply(path: []const u8, line: []const u8) void {
-    var buf: [128]u8 = undefined;
+pub fn sendReply(asked: []const u8, line: []const u8) void {
+    var buf: [256]u8 = undefined;
+    var host_buf: [256]u8 = undefined;
+    const path = @import("../tools/sandbox.zig").hostPath(asked, &host_buf);
     if (path.len >= buf.len) return;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -190,6 +192,8 @@ pub fn sendReply(path: []const u8, line: []const u8) void {
     if (posix.errno(rc) != .SUCCESS) return;
     const fd: posix.fd_t = @intCast(rc);
     defer _ = linux.close(fd);
+    // Only a pipe: a link in the directory could lead to any other file.
+    if (posix.errno(linux.lseek(fd, 0, linux.SEEK.CUR)) != .SPIPE) return;
     _ = writeAll(fd, line);
 }
 

@@ -4,9 +4,10 @@
 //! through here as well, because the terminal has to be put back first.
 
 const std = @import("std");
-const linux = std.os.linux;
+const platform = @import("platform");
+const linux = platform.linux;
 const tui = @import("tui");
-const posix = std.posix;
+const posix = platform.posix;
 
 var flag: std.atomic.Value(bool) = .init(false);
 var socket: std.atomic.Value(i32) = .init(-1);
@@ -164,6 +165,7 @@ pub fn clearChild() void {
 }
 
 test "a crash puts the terminal back before it kills the process" {
+    if (platform.is_macos) return error.SkipZigTest; // opens its terminal the Linux way
     const t = std.testing;
     for ([_]enum { panic, fault, sent, bare }{ .panic, .fault, .sent, .bare }) |how| {
         const master = try posix.openat(linux.AT.FDCWD, "/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);

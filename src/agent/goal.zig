@@ -115,6 +115,10 @@ pub const Goal = struct {
     // In ordinary chat, never schedule another turn on the user's behalf.
     natural: bool = false,
     following: bool = false,
+    /// The spending total in use is this goal's, not an earlier one's.
+    budgeted: bool = false,
+    /// The user asked to go on, which a reached spending limit allows once.
+    resumed: bool = false,
 
     pub fn deinit(g: *Goal) void {
         g.clear();
@@ -210,6 +214,12 @@ pub const Goal = struct {
         g.state = .active;
         g.leg = 0;
         g.stalled = 0;
+    }
+
+    /// The user's own `/goal resume` or `.`, not an answer it waited for.
+    pub fn @"resume"(g: *Goal) void {
+        g.activate();
+        g.resumed = true;
     }
 
     pub fn waiting(g: *const Goal) bool {

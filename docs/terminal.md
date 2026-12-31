@@ -225,7 +225,8 @@ shell. The same demo also accepts `enclosure` and `knob`.
   `/goal pause` waits for the current turn. `/goal resume` or `.` continues,
   `/goal` shows the goal, and `/goal clear` drops it. If the model is blocked
   on you, your next prompt continues the goal. It also pauses after a
-  provider error, two turns without a tool call, or 50 turns. The model
+  provider error, two turns without a tool call, 50 turns, or a
+  [spending limit](settings.md#spending-limits). The model
   normally judges completion itself, but an unresolved failed `m.verify`
   pauses a completion claim. Rerun the same label to resolve it.
 - `/goal --verify TEXT` also requires at least one fresh passing `m.verify`
@@ -397,6 +398,53 @@ shell. The same demo also accepts `enclosure` and `knob`.
   your `.git`, and deletes them when the session ends. If it was killed, the
   next session in a repository does. `/reload` starts over, so earlier turns
   can't be undone after it, and `/diff` begins from there.
+- `/review` lists the layers subagents left for this project, with their age,
+  owner and changed files. Enter opens one as a diff. `y` accepts the hunk under
+  the cursor and `n` rejects it, each moving on to the next; `Y` and `N` decide
+  a whole file, Space or a click on `[ ]` toggles, Tab jumps to the next change
+  and ←/→ scroll long lines. Enter then lists what will be applied and asks
+  once more. No model request is made; the next prompt tells the model what you
+  applied and rejected.
+
+  Accepted hunks go through the same three-way merge as `m.vfs merge`. A hunk
+  that conflicts with a later edit in the project says so and can't be taken. If
+  a file changes after it was shown, or another program has it open for writing,
+  applying leaves that one alone and asks you to look again. An edit that lands
+  in the middle of applying is put back, or kept beside the file as
+  `NAME.cinnamon-kept-…`. Your filesystem has to support atomic swaps and leases.
+  Permissions are kept, and new files get theirs from the layer. Additions,
+  deletions, binary files and permission changes are taken whole. Symlinks, hard
+  links, files over 64 MB and anything covered by a layer's file policy have to
+  be copied by hand. Ignored files are only counted, since they're often caches
+  or keys; `cinnamon-vfs diff ID` lists them. Each submodule is asked about its
+  own. Where Git can't say, as in a submodule that isn't checked out, changes are
+  named but can't be opened or taken.
+
+  If a review is killed halfway through a file, the next look at that layer
+  finishes the job, and so does destroying it by any means. An edit of yours that
+  was being swapped just then gets a `.cinnamon-kept-…` name, which is shown until
+  you remove it. After a restart the layer is gone from `/tmp`, so look for a
+  `.cinnamon-merge-…` file yourself.
+
+  **Live layers** (from `--vfs`, the usual kind in Git) kept no copy of the files
+  they started from, only each one's inode and change time. A file that still
+  has both, in the same folder, is its own baseline and can be reviewed by hunk.
+  Any other is view only and says why, including the rest of a file you applied
+  part of, even after `/undo`. So is the whole layer if an older cinnamon made
+  it, the clock was changed or the computer restarted since, or the project
+  isn't on ext4, XFS or Btrfs. On tmpfs, a program that has a file mapped into
+  memory can change it without changing its times. In a very large project that
+  also goes for files there was no time to note. Snapshot layers (`--source`,
+  `--snapshot`) don't have these limits.
+
+  Applying is undone with `/undo` like a turn, in a Git repository, except for
+  what `/undo` keeps no copy of, such as untracked files over 10 MB. The question
+  and the result say when that's so. Rejecting
+  changes nothing: the layer stays as it is, and `/review` offers the same hunks
+  again. `d` in the list destroys a layer for good, after asking. One a subagent
+  is still using is listed but stays shut, and one made inside another layer
+  has to be reviewed there. Needs Linux, Bubblewrap,
+  Python 3 and Git.
 - `/reload` restarts into the cinnamon binary now on disk, in the same terminal
   and with the conversation, its model, and your prompt history intact. When
   working on cinnamon itself, run `!zig build --release=small`, then `/reload`.

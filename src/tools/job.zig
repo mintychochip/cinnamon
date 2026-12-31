@@ -8,10 +8,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const platform = @import("platform");
+const linux = platform.linux;
 const posix = std.posix;
 const config = @import("../config/config.zig");
 const inbox = @import("../agent/inbox.zig");
+const Budget = @import("../core/spending.zig").Budget;
+const spending = @import("../core/spending.zig").variable;
 const term = @import("term.zig");
 const tools = @import("tools.zig");
 
@@ -58,6 +61,9 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
 
     var env: std.ArrayList([]const u8) = .empty;
     for (t.env.keys(), t.env.values()) |key, value| try env.appendSlice(a, &.{ key, value });
+    // The job still counts toward this run's limit, and so does anything a
+    // script types into its shell afterwards.
+    if (script_env.get(spending)) |ids| try env.appendSlice(a, &.{ spending, ids });
     const dir = try inbox.directory(a, script_env);
     const path = try std.fmt.allocPrint(a, "{s}/job-{d}", .{ dir, linux.getpid() });
     try config.save(t.io, path, try std.json.Stringify.valueAlloc(a, Spec{
@@ -73,7 +79,7 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
 
     // Through /proc, which still works after a build replaced the binary.
     // This process outlasts the exec, since it waits for the file to go.
-    const exe = try std.fmt.allocPrint(a, "/proc/{d}/exe", .{linux.getpid()});
+    const exe = try platform.exePath(a);
     const cwd = try std.process.currentPathAlloc(t.io, a);
     const runner = [_][]const u8{ exe, "--cinnamon-tool", "term-job", path };
     const r = try t.run(try std.mem.concat(a, []const u8, &.{
@@ -108,9 +114,13 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     const act: posix.Sigaction = .{ .handler = .{ .handler = leaveToCommand }, .mask = posix.sigemptyset(), .flags = linux.SA.RESTART };
     posix.sigaction(.INT, &act, null);
     posix.sigaction(.QUIT, &act, null);
-    _ = try t.run(&.{ "set-option", "-t", pane, "@cinnamon_job", running });
+    const ids = env.get(spending) orelse "";
+    _ = try t.run(&.{ "set-option", "-t", pane, "@cinnamon_job", running, ";", "set-option", "-t", pane, term.limit_option, ids });
     // A reused terminal still has the previous job's output.
     _ = try t.run(&.{ "clear-history", "-t", pane });
+    // Taken before the script can go on, so the total outlives the run that
+    // started this job for as long as the job needs it.
+    var budget = Budget.init(arena, io, &env, .{}, false);
     try Io.Dir.cwd().deleteFile(io, args[0]);
 
     const started = Io.Clock.awake.now(io);
@@ -118,6 +128,8 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
         try describe(arena, ended, @intCast(@max(0, started.durationTo(Io.Clock.awake.now(io)).toMilliseconds())))
     else |err|
         try std.fmt.allocPrint(arena, "couldn't start: {t}", .{err});
+
+    if (budget) |*b| b.deinit();
 
     const closing = try std.fmt.allocPrint(arena, "[job {s} {s}]", .{ spec.name, outcome });
     var buf: [256]u8 = undefined;
@@ -130,14 +142,14 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     const said = if (output.len > 0) try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ outcome, output }) else outcome;
     // An agent that's gone can't be told; the terminal still shows it.
     inbox.report(arena, io, spec.dir, spec.agent, .{ .job = spec.name, .text = said }) catch {};
-    return std.process.replace(io, .{ .argv = &.{env.get("SHELL") orelse "bash"}, .environ_map = &env });
+    return std.process.replace(io, .{ .argv = &.{env.get("SHELL") orelse platform.bash(io)}, .environ_map = &env });
 }
 
 fn leaveToCommand(_: posix.SIG) callconv(.c) void {}
 
 fn execute(io: Io, env: *const std.process.Environ.Map, text: []const u8) !std.process.Child.Term {
     // As in a script, `build | tail` fails when the build does.
-    var child = try std.process.spawn(io, .{ .argv = &.{ "bash", "-o", "pipefail", "-c", text }, .environ_map = env });
+    var child = try std.process.spawn(io, .{ .argv = &.{ platform.bash(io), "-o", "pipefail", "-c", text }, .environ_map = env });
     return child.wait(io);
 }
 

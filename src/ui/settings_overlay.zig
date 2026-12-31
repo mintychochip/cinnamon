@@ -73,6 +73,8 @@ const browse_rows = [_]BrowseRow{
     .{ .name = "Compaction", .search = "context cleanup auto shake compact handoff off summary" },
     .{ .name = "Skills", .search = "agent skill.md project personal all off" },
     .{ .name = "Hide secrets", .search = "secret keys password redact mask lock paste composer" },
+    .{ .name = "Sandbox", .search = "sandbox safety protect commands write bwrap bubblewrap" },
+    .{ .name = "Sandbox network", .search = "sandbox network web access commands" },
 };
 const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Thinking", "Mode", "Remove" };
 /// Default isn't delegated work, so it has no description or instructions
@@ -861,6 +863,8 @@ pub const Overlay = struct {
                 7 => @tagName(o.saved.compaction orelse .auto),
                 8 => @tagName(o.saved.skillsChoice()),
                 9 => if (o.saved.secretsHidden()) "on" else "off",
+                10 => if (o.saved.sandbox orelse false) "on" else "off",
+                11 => if (o.saved.sandbox_network orelse true) "on" else "off",
                 else => unreachable,
             };
             const extra: []const u8 = switch (i) {
@@ -929,6 +933,8 @@ pub const Overlay = struct {
             7 => o.beginCompaction(),
             8 => o.beginSkills(),
             9 => try o.toggleSecrets(),
+            10 => try o.toggleSandbox(.sandbox, "Sandbox", o.saved.sandbox orelse false),
+            11 => try o.toggleSandbox(.sandbox_network, "Sandbox network", o.saved.sandbox_network orelse true),
             else => unreachable,
         }
     }
@@ -1523,6 +1529,14 @@ pub const Overlay = struct {
         try o.setStatus(false, if (o.saved.secretsHidden()) "Keys entered in the composer are hidden" else "Keys now go to the model as you enter them");
     }
 
+    /// A running session keeps what it started with.
+    fn toggleSandbox(o: *Overlay, key: settings_mod.Key, name: []const u8, on: bool) !void {
+        const next = if (on) "off" else "on";
+        _ = o.saved.setText(key, next) catch return o.setStatus(true, o.saved.message);
+        var buf: [64]u8 = undefined;
+        try o.setStatus(false, std.fmt.bufPrint(&buf, "{s} {s} from the next start", .{ name, next }) catch unreachable);
+    }
+
     fn toggleNotify(o: *Overlay) !void {
         const next = if (o.saved.notifyEnabled()) "off" else "on";
         _ = o.saved.setText(.notify, next) catch return o.setStatus(true, o.saved.message);
@@ -2066,6 +2080,10 @@ pub const Overlay = struct {
             } else if (i == 9) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.secretsHidden()) "On" else "Off", .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "keys entered in the composer", dim);
+            } else if (i == 10 or i == 11) {
+                const on = if (i == 10) o.saved.sandbox orelse false else o.saved.sandbox_network orelse true;
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (on) "On" else "Off", .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), if (i == 10) "limit what commands write" else "for sandboxed commands", dim);
             } else if (i == 8) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.skillsChoice()), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "instructions it can look up", dim);
@@ -2812,8 +2830,16 @@ test "Settings only logs in and chooses catalog models" {
     try saved.load();
     try std.testing.expect(saved.christmas == .off and overlay.christmas_changed);
     try overlay.openText("/settings");
-    // The last row toggles in place, and so do notifications further up;
+    // The last rows toggle in place, and so do notifications further up;
     // stats has its own page.
+    try overlay.handle(key(.up));
+    try overlay.handle(key(.enter));
+    try std.testing.expect(overlay.mode == .browse and saved.sandbox_network == false and saved.sandbox == null);
+    try overlay.handle(key(.up));
+    try overlay.handle(key(.enter));
+    try std.testing.expect(saved.sandbox == true);
+    try overlay.handle(key(.enter));
+    try std.testing.expect(saved.sandbox == false);
     try overlay.handle(key(.up));
     try overlay.handle(key(.enter));
     try std.testing.expect(overlay.mode == .browse and !saved.secretsHidden());
@@ -3089,7 +3115,7 @@ test "Default is the first model role, and its picker spans providers without au
 
     // Settings has no model row at all now, and says where they went.
     try o.openText("/settings");
-    try testing.expectEqual(10, browse_rows.len);
+    try testing.expectEqual(12, browse_rows.len);
     for (browse_rows) |row| try testing.expect(!eql(row.name, "Model") and !eql(row.name, "Mode") and !eql(row.name, "Model roles"));
     try Do.shows(&o, &canvas, alloc, "/model picks models and roles");
     try o.openText("/model roles");
@@ -3240,6 +3266,8 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try testing.expectEqualSlices(usize, &.{ 0, 1, 4 }, try Do.matches(&o, "in"));
     try testing.expectEqualSlices(usize, &.{5}, try Do.matches(&o, "notify"));
     try testing.expectEqualSlices(usize, &.{6}, try Do.matches(&o, "snowball"));
+    try testing.expectEqualSlices(usize, &.{ 10, 11 }, try Do.matches(&o, "sandbox"));
+    try testing.expectEqualSlices(usize, &.{11}, try Do.matches(&o, "network"));
     try testing.expectEqualSlices(usize, &.{}, try Do.matches(&o, "roles"));
     const no_match = try Do.shown(&o, &canvas, alloc);
     try testing.expect(std.mem.find(u8, no_match, "Nothing here matches that · /model picks") != null);

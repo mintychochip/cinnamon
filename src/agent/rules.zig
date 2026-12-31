@@ -5,7 +5,7 @@
 //! only if its own folder is trusted too.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 

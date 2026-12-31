@@ -10,8 +10,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const context_mark = @import("compact.zig").context_mark;
-const linux = std.os.linux;
-const posix = std.posix;
+const platform = @import("platform");
+const linux = platform.linux;
+const posix = platform.posix;
 const config = @import("../config/config.zig");
 const Recent = @import("../core/evidence.zig").Recent;
 const Trace = @import("../core/trace.zig");
@@ -212,7 +213,8 @@ fn socket() !posix.fd_t {
 /// and a state directory can be deeper than that.
 fn addressOf(dir: Io.Dir, id: []const u8) !linux.sockaddr.un {
     var address: linux.sockaddr.un = .{ .path = @splat(0) };
-    _ = std.fmt.bufPrint(address.path[0 .. address.path.len - 1], "/proc/self/fd/{d}/{s}.sock", .{ dir.handle, id }) catch return error.NameTooLong;
+    var name: [64]u8 = undefined;
+    try platform.socketPath(address.path[0 .. address.path.len - 1], dir.handle, std.fmt.bufPrint(&name, "{s}.sock", .{id}) catch return error.NameTooLong);
     return address;
 }
 
@@ -566,7 +568,7 @@ test "agents find, name and message each other" {
     var env: std.process.Environ.Map = .init(arena);
     const cwd = try std.process.currentPathAlloc(testing.io, arena);
     // Deeper than a socket path can be.
-    try env.put("XDG_STATE_HOME", try std.fmt.allocPrint(arena, "{s}/.zig-cache/tmp/{s}/{s}", .{ cwd, tmp.sub_path, @as([120]u8, @splat('d')) }));
+    try env.put("XDG_STATE_HOME", try std.fmt.allocPrint(arena, "{s}/.zig-cache/tmp/{s}/{s}", .{ cwd, tmp.sub_path, @as([if (platform.is_macos) 1 else 120]u8, @splat('d')) }));
     var box = try Inbox.open(testing.allocator, arena, testing.io, &env, false, false);
     try box.setWorking(true, "please fix the auth refresh\nand more", true);
     try box.setWorking(true, "yes", false);

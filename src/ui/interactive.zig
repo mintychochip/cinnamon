@@ -1,6 +1,7 @@
 //! Interactive cinnamon session: local commands and agent turns.
 
 const std = @import("std");
+const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const tui = @import("tui");
 const marker_margin = @import("output.zig").marker_margin;
@@ -8,8 +9,10 @@ const Writer = std.Io.Writer;
 const interrupt = @import("../core/interrupt.zig");
 const tools = @import("../tools/tools.zig");
 const reload = @import("reload.zig");
+const sandbox = @import("../tools/sandbox.zig");
 const sessions = @import("sessions.zig");
 const undo_mod = @import("undo.zig");
+const Review = @import("review.zig").Review;
 const Project = @import("project.zig").Project;
 const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
@@ -37,12 +40,13 @@ const command_style: tui.Style = .{ .fg = .{ .indexed = 79 } };
 const dim: tui.Style = .{ .dim = true };
 
 const Typing = @import("typing.zig");
-pub const Command = enum { new, @"resume", undo, diff, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, model, mode, wpm, thinking, usage, login, settings, extensions, christmas, pet, reload, help, exit };
+pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, model, mode, wpm, thinking, usage, login, settings, extensions, christmas, pet, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .@"resume", .description = "Reopen a saved conversation" },
     .{ .action = .undo, .description = "Undo the last turn's file changes" },
     .{ .action = .diff, .description = "Show files changed this session" },
+    .{ .action = .review, .description = "Read and apply what subagents left in layers" },
     .{ .action = .shake, .description = "Trim old tool output without a model request" },
     .{ .action = .handoff, .description = "Continue in a fresh conversation: /handoff [next task]" },
     .{ .action = .compact, .description = "Summarize older context or choose a method: /compact auto" },
@@ -196,20 +200,20 @@ const Footer = struct {
     fn apply(f: *Footer, ed: *tui.Editor, connection: *Connection, agent: *Agent) !void {
         const chrome = if (ed.chrome) |*c| c else return;
         if (connection.problem != null) {
-            chrome.footer_left = connection.label;
+            chrome.footer_left = try sandbox.footer(connection.auth.arena, connection.label);
             chrome.footer_icon = null;
             f.known = null;
             return;
         }
         if (f.known == null or f.known.?.ptr != connection.label.ptr) {
             f.known = connection.label;
-            f.text = connection.label;
+            f.text = try sandbox.footer(connection.auth.arena, connection.label);
             f.shown = null;
             if (f.icon) |*icon| if (try icon.show(agent.config.id)) |shown| {
                 f.shown = shown;
                 const arena = connection.auth.arena;
                 const name = try model_name.display(arena, agent.config.model);
-                f.text = try suffix(arena, name, &agent.config, agent.thinkingLevel());
+                f.text = try sandbox.footer(arena, try suffix(arena, name, &agent.config, agent.thinkingLevel()));
             };
         }
         chrome.footer_left = f.text;
@@ -227,6 +231,7 @@ const ModalRouter = struct {
     footer: *Footer,
     picker: *sessions.Picker,
     undo: *undo_mod.Confirm,
+    review: *Review,
 
     fn modal(self: *ModalRouter) tui.Modal {
         return .{ .ctx = self, .submit = submit, .active = active, .polling = polling, .event = event, .render = render };
@@ -238,12 +243,12 @@ const ModalRouter = struct {
 
     fn active(ctx: *anyopaque) bool {
         const self = cast(ctx);
-        return self.settings.active(self.settings.ctx) or self.picker.open or self.undo.open or self.out.questions.active();
+        return self.settings.active(self.settings.ctx) or self.picker.open or self.undo.open or self.review.open or self.out.questions.active();
     }
 
     fn polling(ctx: *anyopaque) bool {
         const s = cast(ctx).settings;
-        return s.polling(s.ctx);
+        return s.polling(s.ctx) or cast(ctx).review.polling();
     }
 
     fn submit(ctx: *anyopaque, text: []const u8) anyerror!bool {
@@ -337,6 +342,11 @@ const ModalRouter = struct {
             if (self.undo.chosen) self.ed.term.woken = true;
             return;
         }
+        if (self.review.open) {
+            try self.review.handle(ev);
+            if (self.review.chosen) self.ed.term.woken = true;
+            return;
+        }
         return self.out.questions.handle(ev);
     }
 
@@ -377,6 +387,7 @@ const ModalRouter = struct {
         if (s.active(s.ctx)) return s.render(s.ctx, canvas, size);
         if (self.picker.open) return self.picker.draw(canvas, size);
         if (self.undo.open) return self.undo.draw(canvas, size);
+        if (self.review.open) return self.review.draw(canvas, size);
         return self.out.questions.draw(canvas, size);
     }
 };
@@ -637,7 +648,10 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     agent.out.background = .{ .ctx = &history, .run = undo_mod.History.tick };
     defer agent.out.background = null;
     history.begin();
-    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm };
+    var layers: Review = .init(gpa, agent.io, connection.auth.env);
+    defer layers.deinit();
+    if (agent.inbox) |box| layers.me = box.id;
+    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers };
     ed.modal = router.modal();
     var thinking_cycle: ThinkingCycle = .{ .connection = connection, .agent = agent, .ed = &ed, .footer = &footer };
     ed.cycle = .{ .ctx = &thinking_cycle, .run = ThinkingCycle.run };
@@ -697,7 +711,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     agent.out.window = .{ .ctx = &window_poll, .get = WindowPoll.get };
     agent.out.context = .{ .ctx = &window_poll, .get = WindowPoll.context };
     agent.out.setStats(saved.statsDisplay());
-    var notifier: notify.Notifier = .{ .ed = &ed, .w = w, .channel = .detect(connection.auth.env), .cwd = project.cwd };
+    var notifier: notify.Notifier = .{ .ed = &ed, .w = w, .channel = .detect(connection.auth.env), .cwd = project.cwd, .io = agent.io };
     try notifier.set(saved.notifyEnabled());
     agent.out.notifier = &notifier;
     interrupt.idle.store(true, .seq_cst);
@@ -791,6 +805,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         if (connection.carried == null) _ = pending_resume.reset(.free_all);
         try keep(store, agent, connection, &ed, &printer, &goal);
         if (history.confirm.chosen) try undoNow(gpa, &history, agent, &goal, &printer);
+        if (layers.chosen) try reviewNow(gpa, &layers, &history, agent, &goal, &printer);
         if (history.notice()) |why| {
             try printer.commit(&.{ .{ .text = "  /undo may miss changes: ", .style = dim }, .{ .text = why, .style = dim } }, .words);
             try ed.blankLine();
@@ -993,7 +1008,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         break :note std.fmt.bufPrint(&note_buf, "  {s} paused. /{s} resume continues it.", .{ title, name }) catch unreachable;
                     },
                     .@"resume" => note: {
-                        if (waiting) goal.activate();
+                        if (waiting) goal.@"resume"();
                         break :note if (goal.state == .none) "  Nothing to resume." else "";
                     },
                     .clear => note: {
@@ -1024,6 +1039,14 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     var arena: std.heap.ArenaAllocator = .init(gpa);
                     defer arena.deinit();
                     const rows = if (input.known == .undo) try history.ask(arena.allocator()) else try history.diff(arena.allocator());
+                    try showRows(&printer, rows);
+                    cleared = rows.len == 0;
+                },
+                .review => {
+                    var arena: std.heap.ArenaAllocator = .init(gpa);
+                    defer arena.deinit();
+                    layers.undoable = history.hopeful();
+                    const rows = try layers.show(arena.allocator());
                     try showRows(&printer, rows);
                     cleared = rows.len == 0;
                 },
@@ -1155,7 +1178,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         }
         const sent = if (continues(text)) unsent orelse resume_text: {
             if (goal.waiting()) {
-                goal.activate();
+                goal.@"resume"();
                 try ed.blankLine();
                 continue;
             }
@@ -1310,6 +1333,42 @@ fn undoNow(gpa: Allocator, history: *undo_mod.History, agent: *Agent, goal: *Goa
     try printer.w.flush();
 }
 
+/// Enter in `/review`. It's recorded the way a turn is, so `/undo` covers it,
+/// and the note waits for the next prompt.
+fn reviewNow(gpa: Allocator, review: *Review, history: *undo_mod.History, agent: *Agent, goal: *Goal, printer: *Printer) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    interrupt.reset();
+    interrupt.idle.store(false, .seq_cst);
+    defer interrupt.idle.store(true, .seq_cst);
+    const a = arena.allocator();
+    var note: []const u8 = "";
+    var changed: std.ArrayList([]const u8) = .empty;
+    // The one before has to be recorded first, to tell the two apart.
+    history.close();
+    const earlier = history.recorded;
+    {
+        history.turnBegin();
+        defer history.turnEnd();
+        undo_mod.History.wait(history);
+        try showRows(printer, try review.apply(a, &note, &changed));
+    }
+    // Said only once it's known to be true.
+    if (changed.items.len > 0) {
+        const missing = try history.uncovered(a, earlier, changed.items);
+        const text = if (missing.len == 0) "/undo takes this back." else if (missing.len == changed.items.len) "/undo can't take this back." else text: {
+            var list: std.ArrayList(u8) = .empty;
+            for (missing[0..@min(missing.len, 20)], 0..) |path, i| try list.print(a, "{s}{s}", .{ if (i > 0) ", " else "", try @import("../core/snapshot.zig").shown(a, path) });
+            break :text try std.fmt.allocPrint(a, "/undo takes this back, except {d}: {s}", .{ missing.len, list.items });
+        };
+        try showRows(printer, try @import("review.zig").message(a, text));
+    }
+    if (note.len > 0) goal.invalidateChecks();
+    if (note.len > 0 and !agent.empty()) try agent.addContext(note);
+    try printer.ed.blankLine();
+    try printer.w.flush();
+}
+
 /// Compaction can happen in the middle of a turn, so the agent asks.
 const Archiver = struct {
     store: *sessions.Store,
@@ -1457,7 +1516,7 @@ fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connec
     state.evidence_goal = goal.snapshot();
     state.typed = try std.mem.concat(arena, u8, &.{ ed.term.bytes[ed.term.head..ed.term.tail], ed.deferred.items[ed.deferred_at..] });
     const fd = try reload.store(arena, agent.io, state);
-    defer _ = std.os.linux.close(fd);
+    defer _ = linux.close(fd);
     connection.dropWindowJob(agent.gpa, agent);
     if (agent.out.servers) |servers| servers.stop();
     history.stop();
@@ -1670,8 +1729,10 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.His
     } else {
         if (goal.state == .active) if (goal.checks) |*checks| checks.capture(agent.io);
         agent.current_goal = if (goal.state != .none) goal else null;
+        if (agent.budget) |b| b.enterGoal(goal);
     }
     defer {
+        if (agent.budget) |b| b.leaveGoal();
         agent.current_goal = null;
         agent.verification = null;
     }
@@ -1715,7 +1776,7 @@ test "a lone dot continues and a bang runs Bash, neither steers" {
     try testing.expectEqualStrings("echo a\necho b", shellCommand("!echo a\necho b").?);
     try testing.expectEqualStrings("", shellCommand("!").?);
     try testing.expectEqual(@as(?[]const u8, null), shellCommand("wow!"));
-    for ([_][]const u8{ ".", "!ls", "/new", "/compact", "/shake", "/handoff next task", "/undo", "/diff", "/goal pause", "/goal fix it\nand test" }) |text| try testing.expect(!steerable(text));
+    for ([_][]const u8{ ".", "!ls", "/new", "/compact", "/shake", "/handoff next task", "/undo", "/diff", "/review", "/goal pause", "/goal fix it\nand test" }) |text| try testing.expect(!steerable(text));
     try testing.expect(steerable("use .gitignore!"));
 }
 

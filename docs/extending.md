@@ -103,9 +103,77 @@ current session’s plugins, tools, commands and loading errors without a model
 request. A plugin with a mistake, or with a name that's built in or
 already taken, is skipped whole and cinnamon says why. `/reload` picks up changes.
 
-Plugins run as you, without a sandbox, so install only ones you trust. cinnamon
+Plugins run as you, without a sandbox unless [yours is on](settings.md#sandbox), so install only ones you trust. cinnamon
 never loads them from the project directory, so opening a repository can't
 install one. `--no-tools`, `--serve` and `--system-file` leave them out.
+
+## MCP servers
+
+    cmn mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+    cmn mcp add github --header 'Authorization: Bearer ${GITHUB_TOKEN}' https://api.githubcopilot.com/mcp/
+    cmn mcp list            # servers, and the tools last seen
+    cmn mcp list files      # ask the server, and print each tool's arguments
+    cmn mcp remove files
+
+`add` saves the server, starts it once to check that it works, and remembers
+its tools. The definitions are in `~/.config/cinnamon/mcp.json` (or `mcp.json`
+under `$CINNAMON_CONFIG_DIR` or `$XDG_CONFIG_HOME/cinnamon`), in the
+`mcpServers` shape other clients use:
+
+    { "mcpServers": {
+      "files": { "command": "npx", "args": ["-y", "some-server"], "env": { "MODE": "ro" } },
+      "github": { "type": "http", "url": "https://…", "headers": { "Authorization": "Bearer ${GITHUB_TOKEN}" } }
+    } }
+
+`${NAME}` and `${NAME:-default}` are filled in from the environment when the
+server is used, so keep secrets there; `add` refuses to save one it recognises.
+`timeout` is how many seconds a call may take, starting the server included:
+100 unless you change it, and up to 3600. `"disabled": true` leaves a server
+out. `m.mcp list` shows how many arguments a command has but not what they are,
+and a URL without its password and query.
+
+A project can have an `.mcp.json` of the same shape. It runs commands, so it
+counts only if [its folder is trusted](settings.md#folder-trust), also with
+`-p` and in subagents, and folders above need trust of their own. If names
+clash, your own server wins, then the nearest folder's; a disabled or invalid
+one still keeps its name. If your `mcp.json` can't be read, no project's
+servers are used. A project's servers run in the folder of their file, yours in
+the one the script started in.
+
+In a script, the model calls tools like any other command:
+
+    m.mcp files read_file '{"path": "notes.md"}'
+    m.mcp github search_issues <<'JSON' | head -20
+    {"query": "is:open label:bug"}
+    JSON
+
+Tools aren't sent as schemas. The system prompt gets one line with the servers'
+names, and only if there are any. `search` finds tools and their arguments from
+the remembered list, without starting anything; `m.mcp list SERVER` and the
+first call to a server bring that list up to date.
+
+Calls in one script share a live server, in `m.parallel` too, so a server can
+keep state between them. It stops when the script ends, is cancelled or times
+out: its input closes, and a second later it and everything it started are
+told to stop, then killed. If a server crashes, the next call starts it again
+and says that its state is gone. Calls are never repeated on their own.
+
+Text is printed without control characters other than tabs and line breaks.
+Images, audio and other binary content go to `mcp-files` in cinnamon's state
+directory, which keeps them for 7 days, and the path is printed. A result over
+32 KB is cut, with the whole of it in such a file; `--full` prints everything,
+for piping into another program. A tool's error goes to stderr and fails the
+command. `--timeout S` sets one call's limit, listing the server's tools first
+included.
+
+Servers run as you, without a sandbox unless [yours is on](settings.md#sandbox), with the script's environment. What they
+return and how they describe their tools is marked as untrusted, but it still
+reaches the model, so add only servers you trust.
+
+OAuth sign-in isn't supported: use a server that takes a token in a header.
+Neither are the older HTTP+SSE transport, resuming a dropped stream, resources,
+prompts, sampling or elicitation. Muse Code and Antigravity models use their
+own tools, so `m.mcp` isn't offered to them.
 
 ## Language servers
 
@@ -184,7 +252,7 @@ count toward the script's timeout. There's nowhere to type one, so open
 questions belong in the final answer.
 
 As everywhere in cinnamon, commands run without asking. The client's MCP servers
-aren't used. An
+aren't used; cinnamon's [own](#mcp-servers) are. An
 `AGENTS.md` still needs its folder trusted.
 
 ## Browser and terminal

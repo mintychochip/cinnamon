@@ -8,13 +8,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const linux = @import("platform").linux;
 const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
 const snapshot = @import("../core/snapshot.zig");
 const Trace = @import("../core/trace.zig");
 const change = @import("../tools/change.zig");
+const sandbox = @import("../tools/sandbox.zig");
 const Job = @import("../config/settings_job.zig").Job;
 const Output = @import("output.zig").Output;
 const keep_ms = @import("sessions.zig").keep_ms;
@@ -269,6 +270,8 @@ pub const History = struct {
     // -- The child --------------------------------------------------------
 
     fn available(h: *History) bool {
+        // A sandboxed command can give git here programs to run.
+        if (sandbox.active != null) return false;
         if (!h.inRepository()) return false;
         if (h.dir != null) return true;
         h.open() catch |err| {
@@ -467,10 +470,31 @@ pub const History = struct {
 
     /// Why neither command can work here, or null.
     fn unavailable(h: *History, a: Allocator) !?[]const Row {
+        if (sandbox.active != null) return try message(a, "/undo and /diff are off in the sandbox, because they run git outside it.");
         if (!h.inRepository()) return try message(a, "This folder isn't in a git repository, so cinnamon can't track file changes here.");
         if (!h.settle()) return try message(a, "This repository is still being read. Try again in a moment.");
         if (h.base == null) return try message(a, try std.fmt.allocPrint(a, "File changes aren't being tracked: {s}.", .{h.failure orelse "the first snapshot comes with your next prompt"}));
         return null;
+    }
+
+    /// Whether changes made now could be undone, as far as is known.
+    pub fn hopeful(h: *History) bool {
+        return h.inRepository() and h.failure == null;
+    }
+
+    /// Which of these the next `/undo` won't put back, once the turn that
+    /// wrote them has ended: all of them, unless that turn was the one
+    /// recorded after `earlier` others. It asks what `/undo` itself does.
+    pub fn uncovered(h: *History, a: Allocator, earlier: usize, paths: []const []const u8) ![]const []const u8 {
+        if (h.dir == null or !h.settle() or h.recorded != earlier + 1) return paths;
+        const last = &h.turns.items[h.turns.items.len - 1];
+        var repo = snapshot.Repo.open(a, h.io, h.env, h.dir.?) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else paths;
+        const plan = repo.plan(&last.before, &last.after) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else paths;
+        var known: std.StringHashMapUnmanaged(void) = .empty;
+        for (plan.items) |item| try known.put(a, item.path, {});
+        var out: std.ArrayList([]const u8) = .empty;
+        for (paths) |path| if (!known.contains(path)) try out.append(a, path);
+        return out.items;
     }
 
     // -- /undo ------------------------------------------------------------

@@ -9,6 +9,7 @@
 //! can't drift apart.
 
 const std = @import("std");
+const platform = @import("platform");
 const actions = @import("actions.zig");
 const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
@@ -28,8 +29,11 @@ const Output = @import("../ui/output.zig").Output;
 const ask = @import("../ui/ask.zig");
 const fast = @import("fast/root.zig");
 const pipeline = @import("fast/pipeline.zig");
+const sandbox = @import("sandbox.zig");
 const quant = @import("quant.zig");
 const plugins_mod = @import("../config/plugins.zig");
+const mcp = @import("mcp/root.zig");
+const spending = @import("../core/spending.zig").variable;
 const max_stdin_bytes = 16 * 1024 * 1024;
 
 const definitions = [_]tools.Definition{
@@ -115,11 +119,11 @@ const catalog = blk: {
     };
     entries[tools.natives.len + 1] = .{
         .name = "agent",
-        .description = "Run a fresh copy of cinnamon on the task in stdin, or in the argument if you give one. Uses the isolation setting unless overridden. In auto mode in Git it prefers a live copy-on-write view at the same path via Bubblewrap, otherwise a worktree at HEAD. Outside Git auto shares cwd. --snapshot copies small projects for a stable baseline; --vfs requires a private live view; --worktree starts at HEAD; --shared writes directly. Use m.vfs create, list, inspect ID, run ID COMMAND or destroy ID. Review retained edits with m.vfs ID COMMAND at the project root; nothing auto-merges. It uses the same provider and model unless --role NAME picks one of the user's model roles, which the system prompt lists when there are any, or --model NAME names a model for this run. Add --provider ID to run that model on another provider; --role can be combined with them to keep its instructions. --thinking LEVEL sets how hard it reasons (auto, off, low, medium, high, xhigh or max, as its model offers them), which is worth raising for a hard review and lowering for a sweep. To see what can be used, run \"$__cinnamon_exe\" providers, then \"$__cinnamon_exe\" models ID. It starts with the system prompt and AGENTS.md rather than this conversation, and returns only its final answer. Give it the whole task, including the files and what done means. Normally shares execute's timeout. --async NAME starts a tmux job instead (not from inside VFS); inbox reports status and last lines. Use m.inbox wait before ending a one-shot run. --deliverable answer is default; patch requires isolated changes, not a prose answer alone. Review retained files yourself. Subagents stop two levels deep.",
-        .usage = "m.agent [--async NAME] [--deliverable answer|patch] [--vfs|--snapshot|--source|--worktree|--shared] [--provider ID] [--model NAME] [--thinking LEVEL] <<'TASK' … TASK",
+        .description = "Run a fresh copy of cinnamon on the task in stdin, or in the argument if you give one. Uses the isolation setting unless overridden. In auto mode in Git it prefers a live copy-on-write view at the same path via Bubblewrap, otherwise a worktree at HEAD. Outside Git auto shares cwd. --snapshot copies small projects for a stable baseline; --vfs requires a private live view; --worktree starts at HEAD; --shared writes directly. Use m.vfs create, list, inspect ID, run ID COMMAND or destroy ID. Review retained edits with m.vfs ID COMMAND at the project root; nothing auto-merges. It uses the same provider and model unless --role NAME picks one of the user's model roles, which the system prompt lists when there are any, or --model NAME names a model for this run. Add --provider ID to run that model on another provider; --role can be combined with them to keep its instructions. --thinking LEVEL sets how hard it reasons (auto, off, low, medium, high, xhigh or max, as its model offers them), which is worth raising for a hard review and lowering for a sweep. To see what can be used, run \"$__cinnamon_exe\" providers, then \"$__cinnamon_exe\" models ID. It starts with the system prompt and AGENTS.md rather than this conversation, and returns only its final answer. Give it the whole task, including the files and what done means. Normally shares execute's timeout. --async NAME starts a tmux job instead (not from inside VFS); inbox reports status and last lines. Use m.inbox wait before ending a one-shot run. --deliverable answer is default; patch requires isolated changes, not a prose answer alone. Review retained files yourself. --attempts N --verify COMMAND runs the task N times (2 to 5) from one --source or --snapshot copy, runs COMMAND in each result and returns the smallest patch that passes, preferring one that leaves existing tests alone: its answer, layer ID and size, plus a line per loser. What COMMAND writes is discarded. Losers are destroyed unless --keep. If none pass it fails with the end of each output and keeps the layers. Attempts stop shortly before execute's timeout so finished ones still count; --attempt-timeout SECONDS stops each sooner. Subagents stop two levels deep.",
+        .usage = "m.agent [--async NAME] [--deliverable answer|patch] [--vfs|--snapshot|--source|--worktree|--shared] [--provider ID] [--model NAME] [--thinking LEVEL] [--attempts 2-5 --verify COMMAND] <<'TASK' … TASK",
         .contract = "fresh agent, depth limit 2. --async NAME uses m.term job (inbox tail, not full output); patch requires isolated file changes; default answer",
         .example = "m.parallel <<'JOBS'\nm.agent <<'TASK'\nReview src/auth.zig for credential leaks. Report file and line for each.\nTASK\n---\nm.agent <<'TASK'\nReview src/tools.zig for unbounded output. Report file and line for each.\nTASK\nJOBS",
-        .concepts = "compare models model provider providers different delegate delegation subagent worker spawn child separate fresh context investigate research review task tasks agent agents hand off",
+        .concepts = "compare models model provider providers different delegate delegation subagent worker spawn child separate fresh context investigate research review task tasks agent agents hand off attempts best of n tries retry verify winner",
     };
     entries[tools.natives.len + 2] = .{
         .name = "parallel",
@@ -155,11 +159,11 @@ const catalog = blk: {
     };
     entries[tools.natives.len + 6] = .{
         .name = "vfs",
-        .usage = "m.vfs create [--snapshot|--source] | list | inspect ID | run ID COMMAND... | diff ID [-p] | merge ID [--apply] PATH... | destroy ID",
-        .description = "Manage copy-on-write workspaces. --snapshot copies the entire project (512 MiB max) for a fixed baseline. diff compares all files except .git against the snapshot or current live parent; -p prints a patch, including ignored files. create prints a temporary ID for the Git root or current folder. list shows registered layers for this user. inspect shows creation, owner and parent. run reopens a writable view at the root; only one command can use it at once. destroy discards all private changes. Merge previews selected regular text files including additions and deletions from snapshots only; --apply writes to the original parent after conflict checks.",
+        .usage = "m.vfs create [--snapshot|--source] [--read-only GLOB] [--deny GLOB] | list | inspect ID | run ID COMMAND... | diff ID [-p] | merge ID [--apply] PATH... | fork ID | checkpoint ID [NAME] | checkpoints ID | rollback ID [NAME] | destroy ID",
+        .description = "Manage copy-on-write workspaces. --snapshot copies the entire project (512 MiB max) for a fixed baseline. diff compares all files except .git against the snapshot or current live parent; -p prints a patch, including ignored files. create prints a temporary ID for the Git root or current folder. list shows registered layers for this user. inspect shows creation, owner and parent. run reopens a writable view at the root; only one command can use it at once. destroy discards all private changes. Merge previews selected regular text files including additions and deletions from snapshots only; --apply writes to the original parent after conflict checks. fork prints a new independent layer starting from ID's current state without copying files, so many forks are cheap. checkpoint saves the current state and prints its name; checkpoints lists them; rollback discards later edits and returns to NAME, or to where the current edits began. --read-only and --deny globs are relative to the root, * stays within a directory, ** crosses them; a match covers everything below it. diff fails and merge refuses for covered paths; run mounts existing matches read-only or unreadable. Forks inherit them.",
         .contract = "review retained m.agent edits at project root; destroy discards private changes",
         .example = "m.vfs list\nm.vfs inspect \"$id\"\nm.vfs run \"$id\" git status",
-        .concepts = "vfs workspace isolation layer overlay filesystem retained agent changes review cleanup",
+        .concepts = "vfs workspace isolation layer overlay filesystem retained agent changes review cleanup fork checkpoint rollback undo restore policy protect",
     };
     entries[tools.natives.len + 7] = .{
         .name = "inspect",
@@ -261,7 +265,7 @@ const interactive_catalog = searchable ++ [_]Entry{ question, pin };
 /// Names a plugin can't take, experiment helpers included.
 pub fn reserved(name: []const u8) bool {
     for (interactive_catalog) |entry| if (std.mem.eql(u8, entry.name, name)) return true;
-    for ([_][]const u8{ "replace", "check", "grep", "find", "patch_file" }) |other| if (std.mem.eql(u8, other, name)) return true;
+    for ([_][]const u8{ "replace", "check", "grep", "find", "patch_file", "mcp" }) |other| if (std.mem.eql(u8, other, name)) return true;
     return false;
 }
 
@@ -296,7 +300,7 @@ pub const prompt = blk: {
     var text: []const u8 = intro;
     for (catalog) |entry| text = text ++ "  " ++ entry.usage ++ "\n";
     break :blk text ++
-        "Batch independent reads, edits and commands into one m.parallel: the jobs start together, their output returns in the order written, and a failed job stops the script, so dependent work belongs after the block. Jobs see earlier variables but can't pass any back. Use m.agent for sizable independent tasks that deserve fresh context, several at once in m.parallel; give each the complete task and raise execute's timeout when the work needs it. --async NAME uses m.term job for independent work; inbox gets status and last lines, so request a short answer. Wait before ending a one-shot run. --deliverable patch fails without isolated file changes (VFS or worktree); default answer. Respect the user’s isolation setting unless asked to override it. In auto mode in Git each child prefers a live copy-on-write view (--vfs), otherwise a worktree at HEAD (--worktree). Outside Git auto shares cwd (--shared). Use --snapshot for a fixed copy up to 512 MiB. m.vfs diff ID compares with the snapshot or current parent; -p includes ignored file contents. Use --source for Git files without ignored caches or .git. m.batch schedules disjoint --source patches at Git root; preview first unless integration is intended. Snapshot merge previews text edits/adds/deletes; only --apply writes. Destroy discards edits. Nothing auto-merges. It returns the final answer, two levels deep at most, so simple reads and commands stay in this script. Capture output you don't need to see and print only what decides the next step. Use m.verify LABEL COMMAND [ARG ...] for checks (simple labels like unit or build); records exit status. Report unchecked requirements separately from passed checks. m.guide is top-level only. When a result needs your judgment, stop there — out=$(cmd 2>&1) || m.guide <<<\"$out\" — instead of guessing the rest. For work with 3+ steps, keep m.todo current as you go: start each step's script with m.todo N, and put m.todo done after the last check in the script that finishes the work. Never spend a turn just updating it. Plan when the work earns it — several parts, real risk, or an approach you had to choose — and skip routine changes. Explore read-only first if you need facts, then put m.plan first in the first script that changes anything: goal:, approach:, 2-12 steps as '1. Short title — what changes and where', verify:, optional risks:. cinnamon shows it and makes the steps the tasks before anything runs, and the work follows in that same script with m.todo N against those steps, without spending a turn on planning alone. Revise with a new m.plan when evidence changes the approach. cinnamon may suggest planning for multi-part or risky prompts, or after repeated failures; the call stays yours." ++ failures ++ diagrams;
+        "Batch independent reads, edits and commands into one m.parallel: the jobs start together, their output returns in the order written, and a failed job stops the script, so dependent work belongs after the block. Jobs see earlier variables but can't pass any back. Use m.agent for sizable independent tasks that deserve fresh context, several at once in m.parallel; give each the complete task and raise execute's timeout when the work needs it. --async NAME uses m.term job for independent work; inbox gets status and last lines, so request a short answer. Wait before ending a one-shot run. --deliverable patch fails without isolated file changes (VFS or worktree); default answer. For a hard change that a command can check, --attempts 3 --verify COMMAND returns the smallest passing patch of several tries in one call. Respect the user’s isolation setting unless asked to override it. In auto mode in Git each child prefers a live copy-on-write view (--vfs), otherwise a worktree at HEAD (--worktree). Outside Git auto shares cwd (--shared). Use --snapshot for a fixed copy up to 512 MiB. m.vfs diff ID compares with the snapshot or current parent; -p includes ignored file contents. Use --source for Git files without ignored caches or .git. m.batch schedules disjoint --source patches at Git root; preview first unless integration is intended. Snapshot merge previews text edits/adds/deletes; only --apply writes. Destroy discards edits. Nothing auto-merges. It returns the final answer, two levels deep at most, so simple reads and commands stay in this script. Capture output you don't need to see and print only what decides the next step. Use m.verify LABEL COMMAND [ARG ...] for checks (simple labels like unit or build); records exit status. Report unchecked requirements separately from passed checks. m.guide is top-level only. When a result needs your judgment, stop there — out=$(cmd 2>&1) || m.guide <<<\"$out\" — instead of guessing the rest. For work with 3+ steps, keep m.todo current as you go: start each step's script with m.todo N, and put m.todo done after the last check in the script that finishes the work. Never spend a turn just updating it. Plan when the work earns it — several parts, real risk, or an approach you had to choose — and skip routine changes. Explore read-only first if you need facts, then put m.plan first in the first script that changes anything: goal:, approach:, 2-12 steps as '1. Short title — what changes and where', verify:, optional risks:. cinnamon shows it and makes the steps the tasks before anything runs, and the work follows in that same script with m.todo N against those steps, without spending a turn on planning alone. Revise with a new m.plan when evidence changes the approach. cinnamon may suggest planning for multi-part or risky prompts, or after repeated failures; the call stays yours." ++ failures ++ diagrams;
 };
 
 pub const decision_prompt = blk: {
@@ -401,6 +405,8 @@ pub const Context = struct {
     trace_run: ?[]const u8 = null,
     trace_parent: ?[]const u8 = null,
     trace_task: ?[]const u8 = null,
+    /// Totals its subagents share; see core/spending.zig.
+    spending: []const u8 = "",
     evidence: ?*@import("../core/evidence.zig") = null,
     /// The parent already learned this from the endpoint its children share.
     isolation: @import("../config/settings.zig").Isolation = .auto,
@@ -460,6 +466,8 @@ pub const Invocation = union(enum) {
             .search => |args| tools.asResult(arena, search(context, arena, io, args)),
             .read_code => |args| runReadCode(arena, io, args),
             .patch_file => |args| patched: {
+                // It would write from this process, which isn't sandboxed.
+                if (sandbox.active != null) break :patched try tools.failure(arena, "patch_file is off in the sandbox; use m.patch_file in execute", .{});
                 const result = try context_tools.runPatch(arena, io, &.{args.path}, args.patch);
                 if (context.evidence) |e| if (result.change) |c| e.edited(c.path);
                 break :patched result;
@@ -790,6 +798,10 @@ const ScriptSummary = struct {
     todos: usize = 0,
     plans: usize = 0,
     has_structured: bool = false,
+    /// A native call's row names only that call, whatever it's chained to.
+    hidden: bool = false,
+    /// A pipe or capture kept some of what an action read from the output.
+    filtered: bool = false,
 };
 
 /// Parses cinnamon script structure (`m.parallel`, `m.web_search`, `m.agent`,
@@ -806,6 +818,15 @@ fn summarizeScript(arena: Allocator, text: []const u8) error{OutOfMemory}![]cons
         return summarize(arena, text, true);
     }
     return joinSummaryItems(arena, summary.items.items);
+}
+
+/// Each action of a recorded script on its own, for offline reports.
+pub fn scriptActions(arena: Allocator, text: []const u8) error{OutOfMemory}!ScriptSummary {
+    var summary: ScriptSummary = .{};
+    try collectScriptItems(arena, text, &summary);
+    summary.hidden = summary.hidden or std.mem.find(u8, text, "(m.") != null;
+    summary.filtered = summary.filtered or std.mem.find(u8, text, "$(") != null;
+    return summary;
 }
 
 /// The same summary for a shell cinnamon didn't run itself, which is how a
@@ -1037,7 +1058,7 @@ fn collectScriptItems(arena: Allocator, text: []const u8, summary: *ScriptSummar
                 var pos: usize = 0;
                 var names: std.ArrayList(u8) = .empty;
                 flags: while (try readShellToken(arena, rest, &pos)) |flag| {
-                    const name = if (std.mem.eql(u8, flag, "--snapshot") or std.mem.eql(u8, flag, "--source") or std.mem.eql(u8, flag, "--vfs") or std.mem.eql(u8, flag, "--shared") or std.mem.eql(u8, flag, "--worktree")) flag[2..] else for ([_][]const u8{ "--role", "--model", "--provider", "--thinking", "--async", "--deliverable" }) |known| {
+                    const name = if (std.mem.eql(u8, flag, "--snapshot") or std.mem.eql(u8, flag, "--source") or std.mem.eql(u8, flag, "--vfs") or std.mem.eql(u8, flag, "--shared") or std.mem.eql(u8, flag, "--worktree") or std.mem.eql(u8, flag, "--keep")) flag[2..] else for ([_][]const u8{ "--role", "--model", "--provider", "--thinking", "--async", "--deliverable", "--attempts", "--verify", "--attempt-timeout" }) |known| {
                         if (std.mem.eql(u8, flag, known)) break try readShellToken(arena, rest, &pos) orelse "";
                         if (std.mem.startsWith(u8, flag, known) and flag[known.len] == '=') break flag[known.len + 1 ..];
                     } else break :flags;
@@ -1098,6 +1119,7 @@ fn collectScriptItems(arena: Allocator, text: []const u8, summary: *ScriptSummar
                 if (isCmd(seg, cmd)) {
                     handled = true;
                     summary.has_structured = true;
+                    summary.hidden = summary.hidden or (try splitShellPieces(arena, seg)).items.len > 1 or (try parseShellCommand(arena, seg)).write_to.len > 0;
                     const args = std.mem.trimStart(u8, seg[cmd.len..], " \t");
                     const reading = comptime std.mem.eql(u8, cmd, "m.read");
                     const operands = if (reading and isCmd(args, "--hash")) args["--hash".len..] else args;
@@ -1151,6 +1173,7 @@ fn collectShellItems(arena: Allocator, seg: []const u8, body: []const u8, summar
     var current: ?[]const u8 = null;
     for (pieces.items) |piece| {
         if (piece.op == .pipe) {
+            summary.filtered = true;
             if (current) |shown| {
                 current = try applyPipe(arena, shown, piece.text);
                 continue;
@@ -2062,13 +2085,20 @@ fn execute(context: Context, arena: Allocator, io: Io, args: ExecuteArgs) !tools
     // second loop to keep in step with the first.
     // Through /proc, so a rebuild that replaces the file mid-session can't
     // pull the helpers out from under it: this stays the running binary.
-    const exe = try std.fmt.allocPrint(arena, "/proc/{d}/exe", .{std.os.linux.getpid()});
+    const exe = if (sandbox.active != null) sandbox.exe_path else try platform.exePath(arena);
     return executeWith(context, arena, io, exe, args.script, args.timeout);
 }
 
+/// The built-in stand-ins for ls, grep and so on copy GNU's output, which
+/// isn't what a Mac's own tools print.
+const accelerated = !@import("builtin").is_test and !platform.is_macos;
+
 fn executeWith(context: Context, arena: Allocator, io: Io, exe: []const u8, script: []const u8, timeout: ?u31) !tools.Result {
     // Unit tests inject fake agent executables which cannot run file workers.
-    const prelude = try shellPrelude(context, arena, exe, script, !@import("builtin").is_test);
+    var prelude = try shellPrelude(context, arena, exe, script, accelerated);
+    // Everything here shares one bounded argument, so only its users pay.
+    if (!platform.is_macos and std.mem.find(u8, script, "--attempts") != null)
+        prelude = try std.fmt.allocPrint(arena, "{s}__cinnamon_timeout={d}\n{s}\n", .{ prelude, timeout orelse tools.default_timeout_s, @embedFile("attempts.bash") });
     // Headless output keeps its old contract entirely. The TUI consumes
     // child reports, while a child forwards reports from its own script.
     const ui: ?tools.ShellUi = if (context.output) |out|
@@ -2089,7 +2119,8 @@ fn executeWith(context: Context, arena: Allocator, io: Io, exe: []const u8, scri
         null;
     var hooks = ui orelse tools.ShellUi{};
     hooks.evidence = context.evidence;
-    const native = !@import("builtin").is_test and pipeline.candidate(script);
+    hooks.spending = context.spending;
+    const native = accelerated and pipeline.candidate(script);
     return tools.shellWithWorker(arena, io, prelude, script, timeout, context.depth == 0, hooks, if (native) exe else null);
 }
 
@@ -2115,7 +2146,7 @@ fn shellPrelude(context: Context, arena: Allocator, exe: []const u8, script: []c
         .quant => "m.find() { \"$__cinnamon_exe\" --cinnamon-tool find \"$@\"; }\n",
         else => "",
     };
-    return std.mem.concat(arena, u8, &.{ base, shell_options, prelude_body, commands, @embedFile("vfs.bash"), @embedFile("workspace.bash"), @embedFile("delegate.bash"), @embedFile("batch.bash"), helper, try pluginFunctions(arena, context.plugins) });
+    return std.mem.concat(arena, u8, &.{ base, shell_options, prelude_body, commands, @embedFile("vfs.bash"), @embedFile("workspace.bash"), @embedFile("delegate.bash"), @embedFile("batch.bash"), helper, platform.shell_overrides, try pluginFunctions(arena, context.plugins), if (sandbox.network) |net| sandbox.functions(net) else "" });
 }
 
 fn pluginFunctions(arena: Allocator, set: plugins_mod.Set) ![]const u8 {
@@ -2161,6 +2192,11 @@ fn header(arena: Allocator, context: Context, exe: []const u8) ![]const u8 {
     if (context.trace_task) |id| {
         try out.appendSlice(arena, "\nexport CINNAMON_TASK_ID=");
         try appendQuoted(arena, &out, id);
+    }
+    if (context.spending.len > 0) {
+        try out.appendSlice(arena, "\nreadonly " ++ spending ++ "=");
+        try appendQuoted(arena, &out, context.spending);
+        try out.appendSlice(arena, "\nexport " ++ spending);
     }
     // Written even when empty, or a script would speak as whoever started us.
     try out.appendSlice(arena, "\nexport " ++ inbox.id_variable ++ "=");
@@ -2237,6 +2273,7 @@ const prelude_body =
     \\m.decide() { "$__cinnamon_exe" --cinnamon-tool decide "$@"; }
     \\m.browser() { "$__cinnamon_exe" --cinnamon-tool browser "$@"; }
     \\m.inbox() { "$__cinnamon_exe" --cinnamon-tool inbox "$@"; }
+    \\m.mcp() { "$__cinnamon_exe" --cinnamon-tool mcp "$$" "$@"; }
     \\m.pin() {
     \\  if (( __cinnamon_depth != 0 )) || [[ ! ${__cinnamon_interactive-} ]]; then
     \\    printf 'error: m.pin requires an interactive parent session\n' >&2; return 1
@@ -2282,7 +2319,7 @@ const prelude_body =
     \\    if wait "${pids[i]}"; then codes[i]=0; else codes[i]=$?; status=1; fi
     \\  done
     \\  for i in "${!jobs[@]}"; do
-    \\    size=$(stat -c %s "$dir/$i")
+    \\    size=$(wc -c <"$dir/$i")
     \\    if (( size > __cinnamon_limit )); then
     \\      printf '[job %d output truncated; showing its last %d bytes]\n' "$((i + 1))" "$__cinnamon_limit"
     \\      tail -c "$__cinnamon_limit" "$dir/$i"
@@ -2457,11 +2494,14 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         try out.flush();
         return 0;
     }
+    if (std.mem.eql(u8, args[0], "sandbox-run")) return sandbox.launch(io, err, args[1..]);
     if (std.mem.eql(u8, args[0], "shell-native")) return pipeline.worker(arena, io, env, out, args[1..]);
     if (std.mem.startsWith(u8, args[0], "shell-")) return fast.run(arena, io, env, args[0][6..], args[1..]);
     if (std.mem.eql(u8, args[0], "rename")) return @import("lsp.zig").runRename(gpa, arena, io, env, out, err, args[1..]);
     if (std.mem.eql(u8, args[0], "secret")) return @import("secret.zig").run(arena, io, env, out, err, args[1..]);
+    if (std.mem.eql(u8, args[0], "mcp")) return mcp.runCli(gpa, arena, io, env, out, err, args[1..]);
     if (std.mem.eql(u8, args[0], "vfs")) return @import("vfs.zig").run(arena, io, env, out, err, args[1..]);
+    if (std.mem.eql(u8, args[0], "vfs-review")) return @import("vfs_review.zig").run(arena, io, args[1..]);
     if (std.mem.eql(u8, args[0], "term-job")) return term_job.run(arena, io, env, args[1..]);
     if (std.mem.eql(u8, args[0], "waterfill")) {
         const result = try context_tools.runWaterfill(arena, io, args[1..]);
@@ -2588,12 +2628,14 @@ const SearchArgs = struct { query: []const u8 };
 /// the lexical half, and each entry's concept words carry the meaning half,
 /// so "fix a typo" still finds `edit`. A handful of entries make a scan the
 /// whole index.
-fn search(context: Context, arena: Allocator, _: Io, args: SearchArgs) !tools.Result {
+fn search(context: Context, arena: Allocator, io: Io, args: SearchArgs) !tools.Result {
     const built_in: []const Entry = if (context.depth == 0 and context.output != null and context.output.?.composer != null) &interactive_catalog else &searchable;
     const query = try std.ascii.allocLowerString(arena, args.query);
-    const entries = try arena.alloc(Entry, built_in.len + context.plugins.tools.len);
+    const mcp_tools = try mcp.searchable(arena, io);
+    const mcp_from = built_in.len + context.plugins.tools.len;
+    const entries = try arena.alloc(Entry, mcp_from + mcp_tools.len);
     @memcpy(entries[0..built_in.len], built_in);
-    for (entries[built_in.len..], context.plugins.tools) |*entry, tool| {
+    for (entries[built_in.len..mcp_from], context.plugins.tools) |*entry, tool| {
         const usage = try plugins_mod.signature(arena, tool);
         entry.* = .{
             .name = tool.name,
@@ -2604,6 +2646,15 @@ fn search(context: Context, arena: Allocator, _: Io, args: SearchArgs) !tools.Re
             .concepts = tool.concepts,
         };
     }
+    for (entries[mcp_from..], mcp_tools) |*entry, tool| entry.* = .{
+        .name = tool.name,
+        .contract = tool.description,
+        .description = tool.description,
+        .usage = tool.usage,
+        .example = tool.example,
+        .concepts = tool.concepts,
+        .arguments = tool.arguments,
+    };
     const scores = try arena.alloc(usize, entries.len);
     @memset(scores, 0);
     var tokens = std.mem.tokenizeAny(u8, query, delimiters);
@@ -2634,6 +2685,9 @@ fn search(context: Context, arena: Allocator, _: Io, args: SearchArgs) !tools.Re
         try out.print(arena, "\n{s}\n{s}\nExample:\n{s}\n", .{ entry.usage, entry.description, entry.example });
         if (entry.arguments.len > 0) try out.print(arena, "Arguments: {s}\n", .{entry.arguments});
     }
+    var more: usize = 0;
+    for (scores[mcp_from..], shown[mcp_from..]) |score, seen| more += @intFromBool(!seen and score >= @max(4, best / 4));
+    if (more > 0) try out.print(arena, "\n{d} more MCP tools match; m.mcp list SERVER shows all of a server's.\n", .{more});
     return .{ .ok = true, .text = out.items };
 }
 
@@ -2911,7 +2965,7 @@ test "agent workspaces isolate parallel edits and retain failed work" {
         \\if m.agent --worktree fail; then exit 4; fi
         \\cat file
         \\git worktree list --porcelain | while read -r key path; do
-        \\  if [[ $key == worktree && $path == /tmp/cinnamon-agent.* ]]; then
+        \\  if [[ $key == worktree && $path == */tmp/cinnamon-agent.* ]]; then
         \\    cat "$path/sub dir/file"
         \\    git worktree remove --force "$path"
         \\  fi
@@ -3031,6 +3085,7 @@ test "execute display summarizes parallel, web_search, agent, file ops, and hide
     try testing.expectEqualStrings("agent: review auth.zig · agent: review tools.zig", agents);
     try testing.expectEqualStrings("agent (fast): find uses · agent (deep): review", try summarizeScript(a, "m.agent --role fast 'find uses'\nm.agent --role=deep <<'T'\nreview\nT"));
     try testing.expectEqualStrings("agent (groq m-1): look", try summarizeScript(a, "m.agent --provider groq --model=m-1 'look'"));
+    try testing.expectEqualStrings("agent (3 make test): fix", try summarizeScript(a, "m.agent --attempts 3 --verify 'make test' 'fix'"));
 
     // Write heredoc body is not misparsed as commands.
     const writing = try summarizeScript(a,

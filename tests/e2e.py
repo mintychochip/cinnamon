@@ -775,7 +775,7 @@ records = [json.loads(line) for f in files for line in f.read_text().splitlines(
 roots = sorted((x for x in records if x["depth"] == 0),
                key=lambda x: int(x["id"].rsplit(":", 1)[1]))
 child = next(x for x in records if x["depth"] == 1)
-schema = {"version", "started_ms", "elapsed_ms", "depth", "id", "run_id", "task_id", "trigger", "turn",
+schema = {"version", "started_ms", "elapsed_ms", "depth", "id", "run_id", "task_id", "trigger", "turn", "cwd",
           "provider", "model", "call_id", "name", "arguments", "ok", "output"}
 check("default traces keep the exact schema and provider result in private files",
       "CINNAMON_TRACE" not in traced and r.returncode == 0
@@ -4029,9 +4029,11 @@ class Screen:
         self.rows, self.cols = rows, cols
         self.grid = [[" "] * cols for _ in range(rows)]
         self.scrollback, self.r, self.c = [], 0, 0
+        self.top, self.bottom = 0, rows - 1
     def resize(self, rows):
         self.grid = (self.grid + [[" "] * self.cols for _ in range(rows)])[-rows:]
         self.rows, self.r = rows, min(self.r, rows - 1)
+        self.top, self.bottom = 0, rows - 1
     def lines(self):
         return ["".join(x).rstrip() for x in self.grid]
     def feed(self, data):
@@ -4054,7 +4056,17 @@ class Screen:
                 if cmd == "A": self.r = max(0, self.r - n)
                 elif cmd == "B": self.r = min(self.rows - 1, self.r + n)
                 elif cmd == "C": self.c = min(self.cols - 1, self.c + n)
-                elif cmd == "H": self.r = self.c = 0
+                elif cmd == "H":
+                    at = [int(x or 1) for x in (params + ";1").split(";")[:2]]
+                    self.r, self.c = min(self.rows, at[0]) - 1, min(self.cols, at[1]) - 1
+                elif cmd == "r" and not m.group(1).startswith("?"):
+                    at = [int(x) if x else None for x in (params + ";").split(";")[:2]]
+                    self.top, self.bottom = (at[0] or 1) - 1, (at[1] or self.rows) - 1
+                    self.r = self.c = 0
+                elif cmd in "LM" and self.top <= self.r <= self.bottom:
+                    for _ in range(min(n, self.bottom - self.r + 1)):
+                        self.grid.pop(self.bottom if cmd == "L" else self.r)
+                        self.grid.insert(self.r if cmd == "L" else self.bottom, [" "] * self.cols)
                 elif cmd == "K":
                     for c in range(self.c, self.cols): self.grid[self.r][c] = " "
                 elif cmd == "J":
@@ -4237,13 +4249,13 @@ check("a click opens the fold, whole and in order, through scrollback",
       and sum("After the fold." in x for x in history) == 1
       and lines[20].startswith("╭") and lines[22].startswith("╰"), history)
 mouse(64, 10)
-pump()
-click("show less")
-check("scrolling leaves clicks to the terminal for a moment", any("show less" in x for x in pump()))
-pump(settle=1.2)
+scrolled = pump()
+check("the wheel moves the rows by a notch and leaves the composer alone",
+      scrolled[3:20] == lines[:17] and [x.split("+ ")[1] for x in scrolled[:3]] == ["fold 14", "fold 15", "fold 16"]
+      and scrolled[20:] == lines[20:], (lines, scrolled))
 click("show less")
 lines = pump("24 more lines")
-check("a second click folds it again above the same composer",
+check("a click in the scrolled view folds it again above the same composer",
       not any("fold 15" in x for x in lines) and any("After the fold." in x for x in lines)
       and lines[20].startswith("╭") and lines[22].startswith("╰"), lines)
 # While a tool runs, with rows after the card and live ones under it.
@@ -4265,10 +4277,11 @@ pump("Small done.", settle=.4)
 raw = b""
 mouse(64, 3)
 pump()
-check("the wheel hands the mouse back to the terminal", b"\x1b[?1003l" in raw and b"\x1b[?1003h" not in raw, raw)
+check("the wheel scrolls without giving up the mouse", b"\x1b[?1003l" not in raw, raw)
 send("x")
-pump()
-check("a key takes the mouse again", b"\x1b[?1003h" in raw, raw)
+lines = pump()
+check("a key after scrolling is typed under the latest rows",
+      any("Small done." in x for x in lines) and "› x" in lines[21] and b"\x1b[?1003l" not in raw, lines)
 raw = b""
 proc.send_signal(signal.SIGTERM)
 proc.wait(timeout=5)

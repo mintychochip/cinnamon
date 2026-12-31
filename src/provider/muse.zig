@@ -6,7 +6,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const platform = @import("platform");
+const linux = platform.linux;
 const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
@@ -104,10 +105,8 @@ pub const Result = struct {
 
 pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) !void {
     // A prompt can be larger than argv allows, and `muse` wants a real file.
-    const fd = try posix.memfd_create("cinnamon-muse", linux.MFD.CLOEXEC);
-    defer _ = linux.close(fd);
-    const path = try std.fmt.allocPrint(arena, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = turn.prompt });
+    const file: platform.Handoff = try .init(arena, io, "cinnamon-muse", turn.prompt);
+    defer file.deinit(io);
 
     var argv: std.ArrayList([]const u8) = .empty;
     // Its shell reaches the inbox through these two. The id is written even
@@ -115,11 +114,11 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     // comes through /proc so a rebuild mid-session can't swap it out.
     try argv.appendSlice(arena, &.{ "env", "-u", "META_API_KEY" });
     try argv.append(arena, try std.fmt.allocPrint(arena, inbox.id_variable ++ "={s}", .{turn.agent_id}));
-    try argv.append(arena, try std.fmt.allocPrint(arena, inbox.exe_variable ++ "=/proc/{d}/exe", .{linux.getpid()}));
+    try argv.append(arena, try std.fmt.allocPrint(arena, inbox.exe_variable ++ "={s}", .{try platform.exePath(arena)}));
     try argv.append(arena, "muse");
-    try argv.appendSlice(arena, &.{ "exec", "--json", "--session-id", turn.session, "--model", turn.model, "--prompt-file", path });
+    try argv.appendSlice(arena, &.{ "exec", "--json", "--session-id", turn.session, "--model", turn.model, "--prompt-file", file.path });
     if (turn.effort) |effort| try argv.appendSlice(arena, &.{ "--reasoning-effort", effort });
-    for (turn.images) |file| try argv.appendSlice(arena, &.{ "--image", file });
+    for (turn.images) |picture| try argv.appendSlice(arena, &.{ "--image", picture });
     var stream: Stream = .{ .arena = arena, .model = turn.model, .out = out, .result = result, .io = io, .turn = turn };
     const ended = try drive(arena, io, argv.items, null, turn.own_group, out, &stream);
     if (result.completed) return;

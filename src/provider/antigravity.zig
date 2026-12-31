@@ -21,8 +21,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const posix = std.posix;
+const platform = @import("platform");
 const Output = @import("../ui/output.zig").Output;
 const inbox = @import("../agent/inbox.zig");
 const json = @import("../core/json.zig");
@@ -178,7 +177,7 @@ pub const Turn = struct {
         return std.mem.concat(arena, []const u8, &.{ &.{
             "env",
             try std.fmt.allocPrint(arena, inbox.id_variable ++ "={s}", .{turn.agent_id}),
-            try std.fmt.allocPrint(arena, inbox.exe_variable ++ "=/proc/{d}/exe", .{linux.getpid()}),
+            try std.fmt.allocPrint(arena, inbox.exe_variable ++ "={s}", .{try platform.exePath(arena)}),
             "agy",
         }, args });
     }
@@ -187,10 +186,8 @@ pub const Turn = struct {
 pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) !void {
     // A prompt can be larger than argv allows, and a file can't fill up
     // the way a pipe can while agy is still starting.
-    const fd = try posix.memfd_create("cinnamon-agy", linux.MFD.CLOEXEC);
-    defer _ = linux.close(fd);
-    const path = try std.fmt.allocPrint(arena, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try message(arena, turn) });
+    const prompt: platform.Handoff = try .init(arena, io, "cinnamon-agy", try message(arena, turn));
+    defer prompt.deinit(io);
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, try turn.command(arena, &.{ "--input-format=stream-json", "--output-format=stream-json", "--disable-slash-commands" }));
@@ -201,7 +198,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     if (turn.conversation) |name| try argv.append(arena, try std.fmt.allocPrint(arena, "--conversation={s}", .{name}));
 
     var stream: Stream = .{ .arena = arena, .out = out, .result = result };
-    const stdin: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    const stdin: Io.File = .{ .handle = prompt.fd, .flags = .{ .nonblocking = false } };
     const ended = try muse.drive(arena, io, argv.items, stdin, turn.own_group, out, &stream);
     if (result.completed) return;
     if (ended.missing()) {

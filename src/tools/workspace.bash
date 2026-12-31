@@ -34,13 +34,14 @@ __cinnamon_workspace() (
     return 1
   fi
   prefix=$(git rev-parse --show-prefix) || return 1
-  tree=$(mktemp -d /tmp/cinnamon-agent.XXXXXXXXXX) || return 1
+  # Resolved, because /tmp is a link on macOS.
+  tree=$(mktemp -d /tmp/cinnamon-agent.XXXXXXXXXX) && tree=$(cd -- "$tree" && pwd -P) || return 1
   if ! git worktree add --quiet --detach "$tree" "$base" </dev/null; then
     rmdir "$tree" 2>/dev/null || printf 'm.agent: incomplete worktree at %q\n' "$tree" >&2
     return 1
   fi
 
-  if [[ $(realpath -e -- "$tree/$prefix" 2>/dev/null) == "$tree${prefix:+/}${prefix%/}" ]]; then
+  if [[ $(cd -- "$tree/$prefix" 2>/dev/null && pwd -P) == "$tree${prefix:+/}${prefix%/}" ]]; then
     (cd -- "$tree/$prefix" && unset OLDPWD && "$@") || status=$?
   else
     printf 'm.agent: current directory missing at HEAD; use --shared for uncommitted files\n' >&2

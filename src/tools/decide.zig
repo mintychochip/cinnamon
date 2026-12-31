@@ -4,7 +4,7 @@
 //! the answer without spending a model turn.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const auth = @import("../provider/auth.zig");

@@ -8,7 +8,8 @@ The first time you open an interactive session in a folder, cinnamon shows
 its path in a trust dialog. Use ↑/↓ to select **Trust and remember**
 and press Enter to continue. **Exit** is selected by default, and Esc
 always closes cinnamon. Only approve folders you trust: project
-instructions can influence the model, and commands run without a sandbox.
+instructions can influence the model, and commands run without a sandbox
+unless you [turn one on](#sandbox).
 
 Approval is saved in your user `settings.json` for that exact resolved
 path, not its subfolders. Run `cmn settings trust list` to see trusted
@@ -23,6 +24,111 @@ folder is trusted too. Otherwise cinnamon doesn't open it, and names it when it
 starts. This holds for non-interactive runs and subagents as well. To use the
 repository's instructions from its subfolders, run
 `cmn settings trust add` at its root.
+
+## Sandbox
+
+Off by default. Turn it on for one run, or for every run from the next start:
+
+    cmn --sandbox
+    cmn --sandbox --sandbox-network off
+    cmn settings set sandbox on
+    cmn settings set sandbox-network off
+    cmn --no-sandbox                      # ignore the saved setting once
+
+Scripts the model runs and your `!` commands can then write only in the project
+and in temporary files. The project is the Git repository you're in, or
+the current folder without one. `/tmp` and `/var/tmp` are private: they last between
+scripts in one project, under `/tmp/cinnamon-sandbox-UID`, but hold none of
+your other programs' files. The network is on unless you turn it off.
+
+It needs [Bubblewrap](https://github.com/containers/bubblewrap) and unprivileged user namespaces,
+and Linux 6.12 with Landlock while the network is on. If it can't start, or you start
+in your home folder, `/tmp` or another shared place, cinnamon says why and
+exits. It never runs the commands without it instead.
+
+Subagents run inside the sandbox of the script that started them. They can't leave it
+or change it, whatever flags they're given. `m.agent --vfs`,
+`--source`, `--snapshot` and `--attempts` work. While a program of yours has a socket in the project, live layers don't,
+and say to use a copy.
+
+[MCP servers](extending.md#mcp-servers) that a script calls run inside it too, with the same limits. They're
+killed when the script ends, without the moment to shut down they get otherwise.
+
+These can't be contained, so they're off and say so:
+
+- `m.term` and `m.agent --async`. Everything a script starts ends with it,
+  including background processes and development servers.
+- Commits and anything else that changes a Git repository, `m.agent --worktree`
+  included.
+- `m.browser`, and `m.inbox` to other agents.
+- `/undo`, `/diff` and `/review`, and language servers in the session.
+- Muse Code and Antigravity, which run their own commands.
+- `/reload`, when the cinnamon binary is in the project. Otherwise it keeps
+  the sandbox and network choices the session has.
+- With the network off: `m.agent`, `m.batch` and `m.web_search`.
+
+The composer's footer says when the sandbox is on and whether the network is.
+
+cinnamon's settings, credentials, plugins and saved sessions stay read-only, and so
+do Git repositories, because their configuration and hooks name programs that
+git runs outside later:
+
+- The whole `.git` of the project. For a linked worktree or a submodule that's the
+  `.git` file and the repository it names.
+- Every `.git` and bare repository already nested in the project, and the empty
+  folders of submodules that aren't checked out.
+- Hook folders, scripts that hooks link to, and included configuration files in
+  the project, when the Git configuration of the project, a nested repository or one of their worktrees names them.
+
+`git status`, `diff`, `log` and other commands that only read work. A commit fails and says
+that it has to be made outside the sandbox. cinnamon adds nothing to your repositories.
+
+To find them, cinnamon searches the project when it starts, for up to 10 seconds. It
+won't start the sandbox if it can't finish, if there are more than 256 repositories, in a bare
+repository, or when something can't be protected. That includes a hooks folder, included
+file or submodule folder that the project should have but doesn't, and one
+behind a symbolic link in the project. The message names it.
+
+Traces from subagents are kept; scripts can add trace files but not change old ones. Tools that write in
+your home folder fail. `XDG_CACHE_HOME` points into the private `/tmp`
+unless you've set it.
+
+What it doesn't protect:
+
+- **Reading.** Commands can read whatever you can, including keys in your home
+  folder and cinnamon's own credentials. **While the network is on, they can send any
+  of it anywhere.** With it off, output still goes to the model's provider.
+- **Local services.** With the network on, commands reach servers on this
+  machine and your network, such as a database, a debugging port or SSH.
+- **The project.** Nothing in it is safe from deletion or change, apart from
+  what's listed above. A build file, `.envrc` or `.mcp.json` written there runs outside
+  the sandbox if you use it later, and so do programs in the project that
+  are on your `PATH`.
+- **New repositories.** A command can create a Git repository in a folder that has none,
+  including the project itself. **Git, a shell prompt or an editor you use in
+  that folder then runs what its configuration names.** Git in the project
+  around it doesn't. cinnamon can't prevent this, so it reports new repositories after the script
+  that made them, and again when it exits. In a project so large that the search
+  takes more than 50 ms, it checks subfolders only when it exits. Nothing is reported while a script still runs, or if
+  cinnamon is killed.
+- **Programs in the project that your Git configuration starts.** A hook, filter
+  or alias can run a script there, and only hooks that are links to one are followed.
+- **What you change meanwhile.** Repositories you add, and hook folders you
+  configure, are protected from the next start. If you replace a single
+  protected file, such as an included configuration file, a script that's already
+  running can write to it until it ends.
+- **Some Unix sockets.** cinnamon hides `/run`, `/tmp`, sockets the kernel
+  lists by path, including ones in the project, and those directly in your home, `.ssh`, `.gnupg`, `.docker/run`
+  and `.1password` folders. One elsewhere, such as in a subfolder of the project, that was bound by a relative path, or that
+  appears while a script runs, can still be reached.
+- **[Spending limits](#spending-limits).** A script sees the totals of its own run, because its
+  subagents add to them, and no others. It can't delete or replace one, but it can overwrite the numbers in it,
+  as it could without the sandbox. A limit stops an agent that spends too much, not a
+  script that sets out to defeat it.
+- **Resources and the kernel.** There are no CPU, memory or disk limits, and
+  a kernel bug can defeat it. It isn't a virtual machine.
+- **What cinnamon opens itself.** The session still renders images, CAD files and
+  videos from the project outside the sandbox.
 
 ## Settings
 
@@ -39,8 +145,8 @@ var put it somewhere else. You never have to know or enter a model ID.
 The list opens at once and fills in as each provider answers; you can
 filter and choose while the rest are loading.
 
-`/settings` has ten rows: provider login, decision model, theme, isolation,
-token stats, notifications, Christmas mode, compaction, skills, and hidden secrets. Typing searches those settings by name, by the words kept for
+`/settings` has twelve rows: provider login, decision model, theme, isolation,
+token stats, notifications, Christmas mode, compaction, skills, hidden secrets, and the sandbox and its network. Typing searches those settings by name, by the words kept for
 them, and by what they currently say, so `decider`, `api key`, `token` and
 a theme's own name all land on the right row. Arrows and Tab move through
 the matches, Enter opens one, Esc clears a query before a second Esc
@@ -59,6 +165,15 @@ uses a brief without recent turns. `off` disables background cleanup. With
 `shake` or `off`, the window can fill up. Manual commands still work.
 The choice applies at the next context check and persists across sessions.
 From a shell, use `cmn settings set compaction auto`.
+
+The setting also covers `-p`, `--json` and subagents. They look up the
+window in the background once a conversation passes about 16k tokens, so
+short runs send nothing extra. If the provider refuses a request as too
+long, cinnamon trims all tool output, summarizes if that isn't enough
+(`shake` never does), and tries once more. The task stays word for word up
+to 8 KiB, or a quarter of the conversation up to 64 KiB; a longer one keeps
+its start and end. Notices go to stderr, or to a `notice` event with
+`--json`. These runs save no full conversation for `/resume`.
 
 **Skills** (`/settings skills`) chooses which [skills](extending.md#skills) the model hears
 about: `project` (default), `all` to add your personal ones, or `off`. A change
@@ -138,7 +253,7 @@ each one came from:
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
 `anthropic`, or `responses`, for a custom endpoint), `mode`, `thinking`, `trace` (`on`
-or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `isolation`, `skills` (`project`, `all`, or `off`), `compaction`, `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
+or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `sandbox` and `sandbox-network` (`on` or `off`), `isolation`, `skills` (`project`, `all`, or `off`), `compaction`, `limit-tokens` and `limit-cost` ([spending limits](#spending-limits)), `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and
@@ -153,6 +268,57 @@ included, which is also why subagents keep their parent's exact
 provider and model unless a role says otherwise.
 `cmn models` without a provider and the marker in `cmn providers`
 follow the same selection as a normal run.
+
+### Spending limits
+
+`-p`, `--json` and [`/goal`](terminal.md#slash-commands) can run for a long time with nobody
+watching. A limit stops one after a number of tokens or dollars:
+
+    cmn --limit-tokens 500k -p "fix the failing tests"
+    cmn --limit-cost 2.50 --json "update the docs"
+    cmn settings set limit-tokens 2m       # for every such run
+    cmn --limit-tokens none -p "..."       # but not for this one
+
+There is no limit by default. One total covers the whole run: every reply,
+compaction summary and subagent, in any workspace, attempt, fork, background job or
+`m.term` terminal. It works with tracing off. A subagent can't raise the limit, though a `cmn` started by a
+script can be given a smaller one with the same flags. As with everything a
+script does, this is bookkeeping rather than a sandbox.
+
+cinnamon checks the total before each request. **A request already in flight
+can go past the limit**, and so can one from each subagent running at the
+time, because its size is only known when it ends. Nothing is killed: a script
+runs to its end, and an `m.agent` or `m.web_search` it starts after that point
+fails. The run then stops with exit status 3 and a message saying what it used.
+Changed files stay, but a headless conversation isn't saved, so going on means
+running it again with a higher limit.
+
+A goal pauses instead, and `/goal resume` allows as much again once it's used up. `/goal` shows
+what it has used. In a session the limit covers only turns taken while a goal
+or `/autoresearch` is active, not ordinary ones, and `cmn acp` takes the same flags.
+After `/reload` a goal's count starts over.
+
+Tokens are input plus output as the provider reports them, cache reads included.
+When it reports nothing or zero, or a request fails or is interrupted after it was sent,
+four bytes count as a token, an image as at most 1,600, and the message says "about".
+A request the provider refuses, such as with a rate limit, doesn't count.
+
+Some use still goes uncounted: a request whose process is killed outright, as
+`--attempt-timeout` does, a web search that reports no usage, and a `cmn` typed
+into a program, such as a nested shell or SSH, that was already running in a
+terminal older than the limit. Once a run ends, a `cmn` in a terminal it left open
+refuses to start until you unset `CINNAMON_SPENDING` there.
+
+The total is a small file in `/tmp`. The last process using it removes it, and if
+all of them were killed, the next start with a limit does.
+
+A cost limit needs a price, and cinnamon doesn't guess one. Only OpenRouter
+lists prices and reports what each reply cost, so anywhere else a run with
+`--limit-cost` is refused before its first request; use `--limit-tokens` there. A
+subagent on a model without a known price is refused too. Model-backed web
+searches count toward tokens but not dollars, and `m.decide` toward
+neither. Muse Code and Antigravity send their own requests, so they can't be
+used under a limit.
 
 ### Model roles
 

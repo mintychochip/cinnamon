@@ -19,6 +19,7 @@ const plugins_mod = @import("../config/plugins.zig");
 const explore = @import("explore.zig");
 const tools = @import("../tools/tools.zig");
 const Trace = @import("../core/trace.zig");
+const Budget = @import("../core/spending.zig").Budget;
 const Output = @import("../ui/output.zig").Output;
 const provider_mod = @import("../provider/provider.zig");
 const Context = @import("../core/usage.zig").Context;
@@ -87,6 +88,8 @@ pub const Agent = struct {
     depth: u8,
     /// Set by main when tracing is enabled; null costs the loop nothing.
     trace: ?*Trace = null,
+    /// Set by main when a token or cost limit applies.
+    budget: ?*Budget = null,
     recent_edits: @import("../core/evidence.zig").Recent = .{},
     /// Set only when a chat endpoint rejects the optional usage field and
     /// the same request then succeeds without it.
@@ -167,6 +170,12 @@ pub const Agent = struct {
     /// Borrowed while the settings overlay is live, including during a turn.
     compact_setting: ?*const ?Compaction = null,
     last_method: Compaction = .auto,
+    /// Nobody is there to clear up a full context: a -p or --json run, or
+    /// a subagent. A refused request is then compacted and sent once more.
+    headless: bool = false,
+    /// The size of a request the provider refused as too long. It bounds
+    /// the window when nothing lists one.
+    refused_at: ?u64 = null,
 
     pub const Options = struct {
         harness: script.Harness = .a,
@@ -482,6 +491,7 @@ pub const Agent = struct {
                 if (!own and !a.usesAgy() and a.inbox != null) inbox_mod.shell_prompt else "",
                 if (!own) "\n" ++ script.mermaid_prompt else "",
                 if (own) try a.plugins.prompt(arena) else "",
+                if (own) try @import("../tools/mcp/root.zig").prompt(arena, a.io) else "",
                 role,
                 if (a.role.prompt.len > 0) "\n\nInstructions the user wrote for your role, " else "",
                 if (a.role.prompt.len > 0) a.role.name else "",
@@ -694,6 +704,7 @@ pub const Agent = struct {
         // Steering that brought images, until a request carrying it works.
         var steered: ?struct { from: usize, to: usize } = null;
         var recovering_truncated_calls = false;
+        var recovering_overflow = false;
         defer a.writeStats();
         if (a.inbox) |box| box.setWorking(true, typed, before_prompt == a.prefix_len) catch |err| a.out.warn("inbox name not updated ({t})", .{err});
         defer if (a.inbox) |box| box.setWorking(false, "", false) catch {};
@@ -736,6 +747,14 @@ pub const Agent = struct {
             const arena = a.scratch.allocator();
             var reply: Reply = .{};
             a.request(arena, &reply) catch |err| {
+                // A prompt that doesn't fit on its own can't be helped, and
+                // neither can a request that was just made smaller.
+                if (err == error.Provider and !recovering_overflow and a.body.writer.end != after_prompt and try a.recoverOverflow()) {
+                    recovering_overflow = true;
+                    after_prompt = std.math.maxInt(usize);
+                    steered = null;
+                    continue;
+                }
                 if (err == error.Interrupted) {
                     const note = try std.mem.concat(arena, u8, &.{ reply.text.items, "\n[interrupted by the user]" });
                     try a.message("assistant", note);
@@ -753,6 +772,7 @@ pub const Agent = struct {
                 return err;
             };
             steered = null;
+            recovering_overflow = false;
             a.tool_calls += reply.calls.items.len;
             for (reply.calls.items) |*c| {
                 if (std.mem.eql(u8, c.name.items, "execute")) a.execute_calls += 1;
@@ -840,6 +860,7 @@ pub const Agent = struct {
                         .trace_parent = span_id,
                         .trace_task = if (a.trace) |t| if (t.task_active) &t.task_id else null else null,
                         .evidence = &evidence,
+                        .spending = if (a.budget) |b| b.childIds() else "",
                         .isolation = a.isolation,
                         .stream_options_rejected = a.stream_options_rejected,
                         .harness = a.harness,
@@ -929,7 +950,7 @@ pub const Agent = struct {
     }
 
     /// Compacts when the context is nearly full, and says so. True when the
-    /// history changed. It needs a known window, so only a session asks.
+    /// history changed. It needs a known window.
     pub fn autoCompact(a: *Agent, working: bool) !bool {
         if (a.usesClient() or a.no_tools or a.empty()) return false;
         const method = if (a.compact_setting) |setting| setting.* orelse Compaction.auto else Compaction.auto;
@@ -938,14 +959,16 @@ pub const Agent = struct {
             a.last_method = method;
         }
         if (method == .off) return false;
-        const source = a.out.window orelse return false;
-        const window = source.get(source.ctx) orelse return false;
+        // The next request says why; a summary can't be paid for either.
+        if (a.budget) |b| if (b.spent()) return false;
+        const window = a.knownWindow() orelse return false;
         const tokens = a.contextTokens();
         if (!compaction.due(tokens, window) or tokens < a.compact_from) return false;
-        const result = switch (method) {
+        // Past the limit the summary request would be refused as well.
+        const result = if (a.headless and tokens >= window) a.reclaim(method, window, false) else switch (method) {
             .auto => a.routeCompaction(working, window),
             .compact => a.compact("", working),
-            .handoff => a.summarize("", working, .brief),
+            .handoff => a.summarize("", working, .brief, null),
             .shake => return a.shake(null),
             .off => unreachable,
         };
@@ -953,7 +976,7 @@ pub const Agent = struct {
             a.compact_from = tokens +| tokens / 20;
             switch (err) {
                 error.Provider => a.out.warn("couldn't compact: {s}", .{a.provider.message[0..@min(a.provider.message.len, 180)]}),
-                error.TooShort => a.out.warn("compacting wouldn't free enough space; /new starts fresh", .{}),
+                error.TooShort => a.out.warn("compacting wouldn't free enough space{s}", .{if (a.headless) "" else "; /new starts fresh"}),
                 else => |e| return e,
             }
             return false;
@@ -961,6 +984,80 @@ pub const Agent = struct {
         const after = a.contextTokens();
         if (compaction.due(after, window)) a.compact_from = after +| after / 5;
         return true;
+    }
+
+    fn knownWindow(a: *const Agent) ?u64 {
+        const listed = if (a.out.window) |source| source.get(source.ctx) else null;
+        const refused = a.refused_at orelse return listed;
+        return @min(listed orelse refused, refused);
+    }
+
+    /// After a request the provider refused as too long. True when the
+    /// history got smaller and is worth sending again; otherwise the
+    /// refusal is still the provider's message.
+    fn recoverOverflow(a: *Agent) !bool {
+        if (!a.headless or a.no_tools or !a.provider.too_long) return false;
+        const method = if (a.compact_setting) |setting| setting.* orelse Compaction.auto else Compaction.auto;
+        if (method == .off) return false;
+        a.refused_at = a.contextTokens();
+        const limit = a.knownWindow().?;
+        a.refused_at = limit;
+        var buf: [1024]u8 = undefined;
+        const message_len = a.provider.message.len;
+        @memcpy(buf[0..message_len], a.provider.message);
+        const status = a.provider.status;
+        a.out.warn("the conversation no longer fits the model; making room to try once more", .{});
+        if (a.reclaim(method, limit, true)) return true else |err| switch (err) {
+            error.Provider => a.out.warn("couldn't compact: {s}", .{a.provider.message[0..@min(a.provider.message.len, 180)]}),
+            error.TooShort => a.out.warn("compacting wouldn't free enough space", .{}),
+            else => |e| return e,
+        }
+        a.provider.status = status;
+        a.provider.fail("{s}", .{buf[0..message_len]}) catch {};
+        return false;
+    }
+
+    /// Makes room in a conversation that's already past the limit, which a
+    /// summary request on top would only exceed further. Tool output goes
+    /// first, the newest included, and the model summarizes what's left if
+    /// that wasn't enough. On an error the history is as it was. The real
+    /// limit can be far below a `refused` size, and there's one retry, so
+    /// that case doesn't settle for trimming only the older output.
+    fn reclaim(a: *Agent, method: Compaction, limit: u64, refused: bool) !void {
+        const target = compaction.route(0, limit).shake_limit.?;
+        if (!refused and (method == .auto or method == .shake) and try a.shake(target)) return;
+        var arena_state: std.heap.ArenaAllocator = .init(a.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const w = &a.body.writer;
+        const old = try arena.dupe(u8, a.history());
+        errdefer {
+            w.end = a.prefix_len + old.len;
+            @memcpy(w.buffer[a.prefix_len..w.end], old);
+        }
+        const before = a.contextTokens();
+        const trimmed = try compaction.shakeAll(arena, old);
+        if (method == .shake and trimmed == null) return error.TooShort;
+        if (trimmed) |text| {
+            w.end = a.prefix_len + text.len;
+            @memcpy(w.buffer[a.prefix_len..w.end], text);
+        }
+        const freed = before -| a.contextTokens();
+        if (method != .shake and (method != .auto or trimmed == null or a.contextTokens() > target)) {
+            if (a.summarize("", true, if (method == .handoff) .brief else .normal, old.len)) return else |err| {
+                // Little but tool output was there, so that was all of it.
+                if (err != error.TooShort or trimmed == null) return err;
+            }
+        }
+        a.compact_from = 0;
+        var buf: [96]u8 = undefined;
+        try a.compactNotice(std.fmt.bufPrint(&buf, "trimmed tool output; freed about {d} tokens", .{freed}) catch unreachable);
+    }
+
+    /// A subagent's notices join its answer, and its parent has no use for
+    /// this one. Its stderr is shown if it fails.
+    fn compactNotice(a: *Agent, text: []const u8) !void {
+        if (a.out.mode == .agent) a.out.warn("{s}", .{text}) else try a.out.emit(.{ .notice = text });
     }
 
     /// Explicit auto bypasses the background trigger and retry cooldown.
@@ -973,11 +1070,11 @@ pub const Agent = struct {
         const route = compaction.route(a.contextTokens(), window);
         if (try a.shake(route.shake_limit)) return;
         if (a.history().len < compaction.min_history) return error.TooShort;
-        try a.out.emit(.{ .notice = if (route.handoff)
+        try a.compactNotice(if (route.handoff)
             "auto: using a handoff summary without recent turns"
         else
-            "auto: compacting the conversation" });
-        try a.summarize("", working, if (route.handoff) .brief else .normal);
+            "auto: compacting the conversation");
+        try a.summarize("", working, if (route.handoff) .brief else .normal, null);
     }
 
     /// Trim old tool output locally. A manual shake has no token target.
@@ -990,9 +1087,9 @@ pub const Agent = struct {
         const freed = a.contextTokens() -| after;
         const saved = if (a.archive) |hook| hook.run(hook.ctx) else false;
         var buf: [160]u8 = undefined;
-        try a.out.emit(.{ .notice = std.fmt.bufPrint(&buf, "trimmed older tool output; freed about {d} tokens{s}", .{
+        try a.compactNotice(std.fmt.bufPrint(&buf, "trimmed older tool output; freed about {d} tokens{s}", .{
             freed, if (saved) "; /resume has the full conversation" else "",
-        }) catch unreachable });
+        }) catch unreachable);
         const w = &a.body.writer;
         w.end = a.prefix_len + trimmed.len;
         @memcpy(w.buffer[a.prefix_len..w.end], trimmed);
@@ -1005,20 +1102,22 @@ pub const Agent = struct {
     /// the conversation is as it was. `working` means a turn is waiting on
     /// the next request, rather than on the user.
     pub fn compact(a: *Agent, focus: []const u8, working: bool) !void {
-        return a.summarize(focus, working, .normal);
+        return a.summarize(focus, working, .normal, null);
     }
 
     /// The session loop saves the original before asking for a handoff.
     /// Unlike compaction this works even on short conversations.
     pub fn handoff(a: *Agent, next: []const u8) !void {
-        return a.summarize(next, false, .fresh);
+        return a.summarize(next, false, .fresh, null);
     }
 
     // Brief borrows the handoff format but keeps compaction safeguards,
     // including archiving, checking savings and continuing the active turn.
     const SummaryMode = enum { normal, brief, fresh };
 
-    fn summarize(a: *Agent, focus: []const u8, working: bool, mode: SummaryMode) !void {
+    /// `untrimmed` is the history's length before tool output was trimmed,
+    /// which decides how much of a long task is kept.
+    fn summarize(a: *Agent, focus: []const u8, working: bool, mode: SummaryMode, untrimmed: ?usize) !void {
         const fresh = mode == .fresh;
         const w = &a.body.writer;
         if (a.empty() or (!fresh and a.history().len < compaction.min_history)) return error.TooShort;
@@ -1040,7 +1139,8 @@ pub const Agent = struct {
             return a.provider.fail("the model didn't write a summary", .{});
         const old = try arena.dupe(u8, a.history());
         const kept = if (mode != .normal) try compaction.cutWithBudget(arena, old, 0) else try compaction.cut(arena, old);
-        if (!fresh and reply.text.items.len + kept.request.len + kept.tail.len + compaction.overhead >= old.len) return error.TooShort;
+        const carried = if (a.headless and kept.oversized.len > 0) try compaction.clip(arena, kept.oversized, untrimmed orelse old.len) else kept.request;
+        if (!fresh and reply.text.items.len + carried.len + kept.tail.len + compaction.overhead >= old.len) return error.TooShort;
         const saved = if (fresh) false else if (a.archive) |hook| hook.run(hook.ctx) else false;
 
         errdefer {
@@ -1048,7 +1148,7 @@ pub const Agent = struct {
             @memcpy(w.buffer[a.prefix_len..end], old);
         }
         const waiting = working and kept.tail.len == 0;
-        const opening = try compaction.opening(arena, reply.text.items, kept.request, waiting);
+        const opening = try compaction.opening(arena, reply.text.items, carried, waiting);
         w.end = a.prefix_len;
         try a.message("user", opening);
         // Some chat templates insist that roles alternate. Endpoints that
@@ -1072,11 +1172,11 @@ pub const Agent = struct {
         }
         a.compact_from = 0;
         var buf: [160]u8 = undefined;
-        try a.out.emit(.{ .notice = std.fmt.bufPrint(&buf, "compacted from about {d}k to {d}k tokens{s}", .{
+        try a.compactNotice(std.fmt.bufPrint(&buf, "compacted from about {d}k to {d}k tokens{s}", .{
             (before + 500) / 1000,
             (a.contextTokens() + 500) / 1000,
             if (saved) "; /resume has the full conversation" else "",
-        }) catch unreachable });
+        }) catch unreachable);
         // The errdefer above needs room for the original until emit succeeds.
         a.trimBody();
     }
@@ -1179,6 +1279,10 @@ pub const Agent = struct {
         var start = rewind;
         var shown = typed;
         while (true) {
+            if (a.budget) |b| if (b.refusal(&a.config)) |why| {
+                a.body.writer.end = start;
+                return a.provider.fail("{s}", .{why});
+            };
             // `shown` can point into the last round's arena.
             const text = try a.gpa.dupe(u8, shown);
             defer a.gpa.free(text);
@@ -1240,6 +1344,10 @@ pub const Agent = struct {
     }
 
     fn askClient(a: *Agent, arena: Allocator, session: ?[]const u8, prompt: []const u8, images: []const []const u8, result: *muse.Result) !void {
+        if (@import("../tools/sandbox.zig").active != null) {
+            result.failure = "this client runs its own commands, which cinnamon can't sandbox; choose another provider or start with --no-sandbox";
+            return;
+        }
         const agent_id = if (a.inbox) |box| box.id else "";
         if (!a.usesAgy()) return muse.run(arena, a.io, .{
             .session = session.?,
@@ -1374,6 +1482,10 @@ pub const Agent = struct {
     }
 
     fn request(a: *Agent, arena: Allocator, reply: *Reply) !void {
+        if (a.budget) |b| if (b.refusal(&a.config)) |why| {
+            a.provider.status = null;
+            return a.provider.fail("{s}", .{why});
+        };
         const w = &a.body.writer;
         const end = w.end;
         const inject_cache = a.config.protocol == .anthropic and
@@ -1402,7 +1514,7 @@ pub const Agent = struct {
         // generic 400 or 422; retry that validation failure once without
         // it, rather than maintaining a provider allowlist that custom and
         // local endpoints wouldn't fit anyway.
-        var ask_usage = a.config.protocol == .chat and (a.trace != null or a.out.showsStats() or (a.no_tools and a.out.mode == .json)) and !a.stream_options_rejected;
+        var ask_usage = a.config.protocol == .chat and (a.trace != null or (a.budget != null and a.budget.?.active()) or a.out.showsStats() or (a.no_tools and a.out.mode == .json)) and !a.stream_options_rejected;
         const asked_usage = ask_usage;
         var cap = a.cap;
         if (inject_cache) {
@@ -1424,6 +1536,8 @@ pub const Agent = struct {
             try w.writeAll(a.config.thinking_fields);
             try w.writeByte('}');
             a.provider.stream(arena, try secrets.scrubRequest(arena, w.buffered()), reply, a.out, sink, calls) catch |err| {
+                if (a.budget) |b| if (a.provider.status == 200 or (a.provider.status == null and a.provider.sent))
+                    b.record(&a.config, reply, w.buffered(), false);
                 if (err != error.Provider) return err;
                 const status = a.provider.status orelse 0;
                 // Retry only a pre-stream validation refusal naming this field.
@@ -1456,6 +1570,7 @@ pub const Agent = struct {
             };
             break;
         }
+        if (a.budget) |b| b.record(&a.config, reply, w.buffered(), true);
         // Only a request that worked teaches anything: a context-length 400
         // fails every way and shouldn't change the rest of the session.
         if (omit_key) {

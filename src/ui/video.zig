@@ -1,8 +1,8 @@
 //! A silent, paced decoder. Socket backpressure bounds
 //! memory even when a modal covers the panel and the UI stops reading.
 const std = @import("std");
-const posix = std.posix;
-const linux = std.os.linux;
+const posix = @import("platform").posix;
+const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -48,7 +48,7 @@ pub const Video = struct {
 
     pub fn stop(v: *Video) void {
         // FFmpeg handles TERM and can hang flushing a full pipe on unpin.
-        _ = std.os.linux.kill(v.child.id.?, .KILL);
+        _ = linux.kill(v.child.id.?, .KILL);
         v.child.kill(v.io);
         _ = linux.close(v.fd);
         v.gpa.free(v.partial);

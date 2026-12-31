@@ -7,6 +7,7 @@
 //! Markdown so the transcript can draw it.
 
 const std = @import("std");
+const platform = @import("platform");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const optional_tool = @import("../core/optional_tool.zig");
@@ -134,6 +135,7 @@ pub const Clipboard = struct {
     }
 
     fn read(c: *Clipboard, arena: Allocator) ![]const u8 {
+        if (platform.is_macos) return c.appleScript(arena);
         var found = false;
         if (c.has("WAYLAND_DISPLAY")) {
             if (c.offer(arena, &.{ "wl-paste", "--list-types" }, &.{ "wl-paste", "--no-newline", "--type" })) |bytes| return bytes else |err| switch (err) {
@@ -149,6 +151,18 @@ pub const Clipboard = struct {
             }
         }
         return if (found) error.NoImage else error.NoTool;
+    }
+
+    /// macOS converts whatever picture it holds to PNG, and AppleScript
+    /// prints the bytes as «data PNGf89504E47…».
+    fn appleScript(c: *Clipboard, arena: Allocator) ![]const u8 {
+        const result = optional_tool.run(arena, c.io, .{
+            .argv = &.{ "osascript", "-e", "the clipboard as «class PNGf»" },
+            .stdout_limit = .limited(2 * max_bytes + 64),
+            .stderr_limit = .limited(max_error_bytes),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(clipboard_wait_s), .clock = .awake } },
+        }) catch |err| return if (err == error.FileNotFound) error.NoTool else err;
+        return if (result.term.success()) appleData(arena, result.stdout) else error.NoImage;
     }
 
     fn has(c: *Clipboard, name: []const u8) bool {
@@ -204,7 +218,9 @@ pub const Files = struct {
         return f.contents(gpa, path);
     }
 
-    fn contents(f: *Files, gpa: Allocator, path: []const u8) ?[]u8 {
+    fn contents(f: *Files, gpa: Allocator, named: []const u8) ?[]u8 {
+        var host: [std.fs.max_path_bytes]u8 = undefined;
+        const path = @import("../tools/sandbox.zig").hostPath(named, &host);
         const limit = tui.picture.max_file_bytes;
         const stat = Io.Dir.cwd().statFile(f.io, path, .{}) catch return null;
         if (stat.kind != .file or stat.size == 0 or stat.size > limit) return null;
@@ -297,6 +313,7 @@ test "missing clipboard tools leave no child behind" {
     const gpa = std.testing.allocator;
     const env = std.process.Environ.Map.init(gpa);
     var clipboard: Clipboard = .{ .gpa = gpa, .io = io, .env = &env, .dir = null };
+    if (platform.is_macos) return error.SkipZigTest; // counts them in /proc
     const children = "/proc/thread-self/children";
     const before = try Io.Dir.cwd().readFileAlloc(io, children, gpa, .limited(4096));
     defer gpa.free(before);
@@ -304,6 +321,22 @@ test "missing clipboard tools leave no child behind" {
     const after = try Io.Dir.cwd().readFileAlloc(io, children, gpa, .limited(4096));
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);
+}
+
+fn appleData(arena: Allocator, text: []const u8) ![]const u8 {
+    const open_mark = "«data PNGf";
+    const from = (std.mem.find(u8, text, open_mark) orelse return error.NoImage) + open_mark.len;
+    const to = std.mem.findPos(u8, text, from, "»") orelse return error.NoImage;
+    const bytes = try arena.alloc(u8, (to - from) / 2);
+    return std.fmt.hexToBytes(bytes, text[from..to]) catch error.NoImage;
+}
+
+test "a picture is read out of what AppleScript prints" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("\x89PNG", try appleData(a, "«data PNGf89504E47»\n"));
+    for ([_][]const u8{ "", "«data PNGf8950", "«data PNGf8»", "«data TIFF00»" }) |bad| try std.testing.expectError(error.NoImage, appleData(a, bad));
 }
 
 test "only markers a paste could have made name a file" {

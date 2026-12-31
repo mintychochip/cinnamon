@@ -318,7 +318,7 @@ fn idOf(name: []const u8) ?Id {
     return name[0..@sizeOf(Id)].*;
 }
 
-fn age(buf: []u8, ms: i64) []const u8 {
+pub fn age(buf: []u8, ms: i64) []const u8 {
     const minutes: u64 = @intCast(@divFloor(@max(0, ms), std.time.ms_per_min));
     if (minutes == 0) return "just now";
     const amount, const unit = if (minutes < 60) .{ minutes, "m" } else if (minutes < 24 * 60) .{ minutes / 60, "h" } else .{ minutes / (24 * 60), "d" };

@@ -7,7 +7,8 @@
 //! a random token and it listens on loopback only.
 
 const std = @import("std");
-const linux = std.os.linux;
+const platform = @import("platform");
+const linux = platform.linux;
 const posix = std.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -117,12 +118,13 @@ const Server = struct {
         while (i > 0) {
             i -= 1;
             var buf: [64]u8 = undefined;
-            const proc = std.fmt.bufPrint(&buf, "/proc/{d}", .{s.running.items[i]}) catch continue;
-            Io.Dir.cwd().access(s.io, proc, .{}) catch {
+            const pid = std.math.cast(i32, s.running.items[i]) orelse 0;
+            // Signal 0 only asks. Another user's process answers EPERM.
+            if (pid <= 0 or linux.errno(linux.kill(pid, @fromBackingInt(0))) == .SRCH) {
                 const gone = std.fmt.bufPrint(&buf, "{{\"ev\":\"gone\",\"id\":{d}}}", .{s.running.items[i]}) catch continue;
                 _ = s.running.swapRemove(i);
                 try s.publish(gone);
-            };
+            }
         }
     }
 
@@ -166,7 +168,7 @@ fn writeAll(to: i32, bytes: []const u8) bool {
 }
 
 fn openBrowser(arena: Allocator, io: Io, url: []const u8) ?linux.pid_t {
-    const argv = @import("../core/optional_tool.zig").argv(arena, io, &.{ "xdg-open", url }) catch return null;
+    const argv = @import("../core/optional_tool.zig").argv(arena, io, &.{ platform.open_command, url }) catch return null;
     const child = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return null;
     return child.id;
 }

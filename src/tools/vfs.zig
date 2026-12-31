@@ -1,14 +1,17 @@
 const std = @import("std");
+const attempts = @import("attempts.zig");
+const baseline = @import("vfs_baseline.zig");
+const forks = @import("vfs_fork.zig");
 const Io = std.Io;
-const linux = std.os.linux;
+const linux = @import("platform").linux;
 const Str = []const u8;
 const Env = std.process.Environ.Map;
-const prefix = "cinnamon-vfs.";
-const registry = "registry.json";
+pub const prefix = "cinnamon-vfs.";
+pub const registry = "registry.json";
 const limit = 64 * 1024;
 const eql = std.mem.eql;
 
-const Record = struct {
+pub const Record = struct {
     version: u8,
     id: Str,
     root: Str,
@@ -16,9 +19,12 @@ const Record = struct {
     owner: Str,
     parent: Str,
     snapshot: bool = false,
+    // Absent on plain layers, which keeps their metadata in the first format.
+    state: ?forks.State = null,
+    policy: ?forks.Policy = null,
 };
 
-fn validId(id: Str) bool {
+pub fn validId(id: Str) bool {
     if (id.len != 10) return false;
     for (id) |c| if (!std.ascii.isAlphanumeric(c)) return false;
     return true;
@@ -45,18 +51,30 @@ fn read(io: Io, dir: Io.Dir, name: Str, buf: []u8) !Str {
     return buf[0..n];
 }
 
-fn layer(arena: std.mem.Allocator, io: Io, tmp: Io.Dir, id: Str, registration: ?Record) !Record {
+pub fn openOwned(io: Io, dir: Io.Dir, name: Str) !Io.Dir {
+    const sub = try dir.openDir(io, name, .{ .follow_symlinks = false });
+    errdefer sub.close(io);
+    try checkOwned(sub.handle, linux.S.IFDIR);
+    return sub;
+}
+
+pub fn openLayer(io: Io, tmp: Io.Dir, id: Str) !Io.Dir {
     if (!validId(id)) return error.InvalidId;
     var name: [prefix.len + 10]u8 = undefined;
-    const dir = try tmp.openDir(io, try std.fmt.bufPrint(&name, prefix ++ "{s}", .{id}), .{ .follow_symlinks = false });
-    defer dir.close(io);
-    try checkOwned(dir.handle, linux.S.IFDIR);
-    for ([_]Str{ "upper", "work" }) |child| {
-        const sub = try dir.openDir(io, child, .{ .follow_symlinks = false });
-        defer sub.close(io);
-        try checkOwned(sub.handle, linux.S.IFDIR);
-    }
+    return openOwned(io, tmp, try std.fmt.bufPrint(&name, prefix ++ "{s}", .{id}));
+}
 
+pub fn writeRecord(arena: std.mem.Allocator, io: Io, dir: Io.Dir, name: Str, rec: Record) !void {
+    const data = try std.json.Stringify.valueAlloc(arena, rec, .{ .emit_null_optional_fields = false });
+    if (data.len > limit) return error.FileTooLarge;
+    const file = try dir.createFile(io, name, .{ .exclusive = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, data);
+}
+
+pub fn layer(arena: std.mem.Allocator, io: Io, tmp: Io.Dir, id: Str, registration: ?Record) !Record {
+    const dir = try openLayer(io, tmp, id);
+    defer dir.close(io);
     var buf: [limit + 1]u8 = undefined;
     const rec = registration orelse try std.json.parseFromSliceLeaky(Record, arena, try read(io, dir, registry, &buf), .{ .allocate = .alloc_always });
     if (rec.version != 1 or !eql(u8, rec.id, id) or rec.created_ms <= 0 or
@@ -64,18 +82,14 @@ fn layer(arena: std.mem.Allocator, io: Io, tmp: Io.Dir, id: Str, registration: ?
         std.mem.indexOfScalar(u8, rec.root, 0) != null) return error.InvalidMetadata;
     const root = try read(io, dir, "root", &buf);
     if (root.len != rec.root.len + 1 or root[rec.root.len] != 0 or !eql(u8, root[0..rec.root.len], rec.root)) return error.RootMismatch;
+    try forks.validate(io, tmp, rec);
+    for ([_]Str{ if (rec.state) |st| st.upper else "upper", "work" }) |child| (try openOwned(io, dir, child)).close(io);
     if (rec.snapshot) {
-        const base = try dir.openDir(io, "base", .{ .follow_symlinks = false });
-        defer base.close(io);
-        try checkOwned(base.handle, linux.S.IFDIR);
+        const from = try openLayer(io, tmp, if (rec.state) |st| st.base else id);
+        defer from.close(io);
+        (try openOwned(io, from, "base")).close(io);
     }
-    if (registration != null) {
-        const data = try std.json.Stringify.valueAlloc(arena, rec, .{});
-        if (data.len > limit) return error.FileTooLarge;
-        const file = try dir.createFile(io, registry, .{ .exclusive = true });
-        defer file.close(io);
-        try file.writeStreamingAll(io, data);
-    }
+    if (registration != null) try writeRecord(arena, io, dir, registry, rec);
     return rec;
 }
 
@@ -86,25 +100,35 @@ fn listLayers(io: Io, tmp: Io.Dir, out: *Io.Writer) !void {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         const rec = layer(scratch.allocator(), io, tmp, entry.name[prefix.len..], null) catch continue;
-        try out.print("{s} root={f} owner={f} parent={f} mode={s}\n", .{ rec.id, std.json.fmt(rec.root, .{}), std.json.fmt(rec.owner, .{}), std.json.fmt(rec.parent, .{}), if (rec.snapshot) "snapshot" else "live" });
+        try out.print("{s} root={f} owner={f} parent={f} mode={s}", .{ rec.id, std.json.fmt(rec.root, .{}), std.json.fmt(rec.owner, .{}), std.json.fmt(rec.parent, .{}), if (rec.snapshot) "snapshot" else "live" });
+        if (rec.state) |st| if (st.fork_of.len != 0) try out.print(" fork_of={s}", .{st.fork_of});
+        try out.writeByte('\n');
     }
 }
 
-const Command = enum { register, snapshot, list, inspect, validate, mode };
+const Command = enum { register, snapshot, list, inspect, stack, fork, checkpoint, checkpoints, rollback, release };
 
 fn execute(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, args: []const Str) !void {
     if (args.len == 0) return error.InvalidArguments;
     const cmd = std.meta.stringToEnum(Command, args[0]) orelse return error.InvalidArguments;
-    const count: usize = switch (cmd) {
-        .list => 1,
-        .register, .snapshot => 3,
-        else => 2,
+    const least: usize, const most: usize = switch (cmd) {
+        .list => .{ 1, 1 },
+        .register, .snapshot => .{ 3, args.len },
+        .checkpoint, .rollback => .{ 2, 3 },
+        else => .{ 2, 2 },
     };
-    if (args.len != count) return error.InvalidArguments;
+    if (args.len < least or args.len > most) return error.InvalidArguments;
     const tmp = try Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = cmd == .list, .follow_symlinks = false });
     defer tmp.close(io);
     if (cmd == .list) return listLayers(io, tmp, out);
-    const rec = try layer(arena, io, tmp, args[1], if (cmd == .register or cmd == .snapshot) .{
+    const creating = cmd == .register or cmd == .snapshot;
+    // A nested layer of the same project keeps its parent's policy.
+    const inherited = if (!creating) null else if (layer(arena, io, tmp, env.get("CINNAMON_VFS_ID") orelse "", null)) |parent|
+        (if (eql(u8, parent.root, args[2])) parent.policy else null)
+    else |_|
+        null;
+    const rec = try layer(arena, io, tmp, args[1], if (creating) .{
+        .policy = try forks.parsePolicy(arena, args[3..], inherited),
         .snapshot = cmd == .snapshot,
         .version = 1,
         .id = args[1],
@@ -113,8 +137,39 @@ fn execute(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, a
         .owner = env.get("CINNAMON_AGENT_ID") orelse "",
         .parent = env.get("CINNAMON_VFS_ID") orelse "",
     } else null);
-    if (cmd == .mode) try out.writeAll(if (rec.snapshot) "snapshot" else "live");
-    if (cmd == .inspect) try out.print("path=/tmp/" ++ prefix ++ "{s}\n{f}\n", .{ rec.id, std.json.fmt(rec, .{ .whitespace = .indent_2 }) });
+    const name = if (args.len == 3) args[2] else null;
+    switch (cmd) {
+        .list => unreachable,
+        .register, .snapshot => {
+            if (cmd == .register) {
+                const dir = try openLayer(io, tmp, rec.id);
+                defer dir.close(io);
+                baseline.record(io, dir, rec.root);
+            }
+            if (rec.policy != null) try out.writeAll("policy");
+        },
+        .inspect => try out.print("path=/tmp/" ++ prefix ++ "{s}\n{f}\n", .{ rec.id, std.json.fmt(rec, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }) }),
+        .stack => {
+            // The nested mount reads the parent's unmasked view, so a layer
+            // made without the parent's policy must not reopen inside it.
+            if (layer(arena, io, tmp, env.get("CINNAMON_VFS_ID") orelse "", null)) |parent| {
+                if (eql(u8, parent.root, rec.root) and !forks.keepsPolicy(rec.policy, parent.policy)) return error.WeakerPolicyThanParent;
+            } else |_| {}
+            try forks.printStack(out, rec);
+        },
+        .fork => try out.print("{s}\n", .{try forks.fork(arena, io, tmp, rec, env.get("CINNAMON_AGENT_ID") orelse "")}),
+        .checkpoint => try out.print("{s}\n", .{try forks.checkpoint(arena, io, tmp, rec, name)}),
+        .checkpoints => try forks.printCheckpoints(out, rec),
+        .rollback => {
+            const done = try forks.rollback(arena, io, tmp, rec, name);
+            try out.print("/tmp/" ++ prefix ++ "{s}/{s}\n{s}\n", .{ rec.id, done.discarded, done.name });
+        },
+        .release => {
+            // Every way to destroy a layer comes through here.
+            try @import("vfs_review.zig").recover(arena, io, tmp, rec, env.get("CINNAMON_VFS_ID") orelse "");
+            try forks.release(arena, io, tmp, out, rec);
+        },
+    }
 }
 
 pub fn run(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, err: *Io.Writer, args: []const []const u8) !u8 {
@@ -124,15 +179,18 @@ pub fn run(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, e
         return 1;
     }
     // Programs the scripts run, which keep their own exit status.
-    const Program = enum { source };
+    const Program = enum { source, supervise, measure };
     if (args.len > 0) if (std.meta.stringToEnum(Program, args[0])) |program| return switch (program) {
         .source => @import("vfs_source.zig").run(arena, io, err, args[1..]),
+        .supervise => attempts.supervise(arena, io, env, err, args[1..]),
+        .measure => attempts.measure(arena, io, env, args[1..]),
     } catch |e| {
         try err.print("vfs {s}: {s}\n", .{ args[0], @errorName(e) });
         try err.flush();
         return 1;
     };
     execute(arena, io, env, out, args) catch |e| {
+        if (e == error.Explained) return 1;
         try err.print("vfs: {s}\n", .{@errorName(e)});
         try err.flush();
         return 1;
@@ -254,4 +312,10 @@ test "a missing snapshot baseline cannot silently reopen as a live layer" {
     try std.testing.expect((try layer(a, io, tmp.dir, fixture.id, null)).snapshot);
     try tmp.dir.deleteDir(io, base);
     try std.testing.expectError(error.FileNotFound, layer(a, io, tmp.dir, fixture.id, null));
+}
+
+test {
+    _ = baseline;
+    _ = forks;
+    _ = @import("vfs_review.zig");
 }

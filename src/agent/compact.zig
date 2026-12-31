@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 /// Recent turns kept as they were, at most.
 const max_tail = 48 * 1024;
 const max_request = 8 * 1024;
+const max_task = 64 * 1024;
+const clipped = "\n[The middle of this request was cut to save context; the summary covers it.]\n";
 /// Below this a summary costs more than it frees.
 pub const min_history = 4 * 1024;
 /// Room for the text around a summary when judging whether it helps.
@@ -101,7 +103,21 @@ pub const Cut = struct {
     /// The last request that isn't in `tail`, even if an earlier compaction
     /// already carried it here.
     request: []const u8,
+    /// That request when it's too long to carry whole.
+    oversized: []const u8 = "",
 };
+
+/// The start and end of a request that's too long to carry whole. A run
+/// without a session has nobody to repeat its task, so it keeps this much.
+pub fn clip(arena: Allocator, request: []const u8, history_len: usize) ![]const u8 {
+    const room = @max(max_request, @min(max_task, history_len / 4));
+    if (request.len <= room) return request;
+    var head = room / 4 * 3;
+    var tail = request.len - room / 4;
+    while (request[head] & 0xc0 == 0x80) head -= 1;
+    while (request[tail] & 0xc0 == 0x80) tail += 1;
+    return std.mem.concat(arena, u8, &.{ request[0..head], clipped, request[tail..] });
+}
 
 pub fn cut(arena: Allocator, history: []const u8) !Cut {
     return cutWithBudget(arena, history, @min(max_tail, history.len / 4));
@@ -121,7 +137,7 @@ pub fn cutWithBudget(arena: Allocator, history: []const u8, budget: usize) !Cut 
         last = requestIn(text) orelse continue;
     }
     // A pasted file would undo the compaction; the summary covers it.
-    if (last.len <= max_request) result.request = last;
+    if (last.len <= max_request) result.request = last else result.oversized = last;
     return result;
 }
 
@@ -222,6 +238,16 @@ fn excerpt(arena: Allocator, value: *std.json.Value) !bool {
 /// Keep the newest two batches verbatim. Copy untouched items (including
 /// signed reasoning and the protocol-specific leading comma) byte for byte.
 pub fn shake(arena: Allocator, history: []const u8) !?[]const u8 {
+    return trim(arena, history, true);
+}
+
+/// `shake` for a conversation that no longer fits, which is usually the
+/// newest output's doing.
+pub fn shakeAll(arena: Allocator, history: []const u8) !?[]const u8 {
+    return trim(arena, history, false);
+}
+
+fn trim(arena: Allocator, history: []const u8, keep_recent: bool) !?[]const u8 {
     var it: Items = .{ .text = history };
     var previous: usize = 0;
     var latest: usize = 0;
@@ -234,6 +260,7 @@ pub fn shake(arena: Allocator, history: []const u8) !?[]const u8 {
         }
         in_batch = result;
     }
+    if (!keep_recent) previous = history.len;
     if (previous < large_result) return null;
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
@@ -282,6 +309,7 @@ test "shake preserves recent batches, IDs, error flags and UTF-8 across protocol
         try testing.expect(std.mem.endsWith(u8, trimmed, recent));
         try testing.expectEqual(1, std.mem.count(u8, trimmed, "Older tool output trimmed"));
         try testing.expectEqual(null, try shake(arena, trimmed));
+        try testing.expectEqual(4, std.mem.count(u8, (try shakeAll(arena, original)).?, "Older tool output trimmed"));
         const array = try std.mem.concat(arena, u8, &.{ "[", trimmed[1..], "]" });
         _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, array, .{});
     }
@@ -323,6 +351,22 @@ test "history is cut at prompts, never between a call and its result" {
         try testing.expectEqualStrings("old } \" ask", whole.request);
     }
     try testing.expect(!due(159_999, 200_000) and due(160_000, 200_000) and !due(5, 0));
+}
+
+test "a request too long to carry keeps its start and end" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const chars: [20_000][3]u8 = comptime @splat("界".*);
+    const long = "start " ++ @as([60_000]u8, @bitCast(chars)) ++ " end";
+    const array = try std.json.Stringify.valueAlloc(arena, [_]struct { role: []const u8, content: []const u8 }{.{ .role = "user", .content = long }}, .{});
+    const kept = try cutWithBudget(arena, array[1 .. array.len - 1], 0);
+    try testing.expectEqualStrings("", kept.request);
+    try testing.expectEqualStrings(long, kept.oversized);
+    try testing.expectEqualStrings(long, try clip(arena, long, 4 * long.len));
+    const short = try clip(arena, long, 0);
+    try testing.expect(short.len < max_request + clipped.len and std.unicode.utf8ValidateSlice(short));
+    try testing.expect(std.mem.startsWith(u8, short, "start 界") and std.mem.endsWith(u8, short, "界 end"));
 }
 
 test "the user's request survives any number of compactions and whatever cinnamon adds" {

@@ -222,8 +222,7 @@ pub const Plan = struct {
         defer handle.close(p.io);
         if (stat.size > max_file) return error.FileTooLarge;
         // Reopen the verified regular file, not a potentially swapped path.
-        var proc: [64]u8 = undefined;
-        const file = try Io.Dir.cwd().openFile(p.io, try std.fmt.bufPrint(&proc, "/proc/self/fd/{d}", .{handle.handle}), .{});
+        const file = try @import("platform").reopen(p.io, handle);
         defer file.close(p.io);
         const text = try p.a.alloc(u8, @intCast(stat.size));
         if (try file.readPositionalAll(p.io, text, 0) != text.len or !same(stat, try file.stat(p.io))) return error.FileChanged;

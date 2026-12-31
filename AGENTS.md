@@ -44,14 +44,17 @@ It supports regular text edits, adds and deletes within existing directories.
 For large Git working trees use `--source` instead of `--snapshot` to omit
 Git metadata and ignored caches. `m.batch` runs disjoint source-snapshot
 patch tasks and previews integration unless started with `--apply`.
-Check names first: `-p` can show ignored file contents. No mode is a security sandbox.
-See `src/tools/vfs.zig`, `src/tools/{workspace,vfs}.bash` and
+`m.vfs fork ID`, `checkpoint`, `checkpoints` and `rollback` share frozen upper
+directories instead of copying them; `create --read-only GLOB --deny GLOB`
+sets file policies, enforced by `run`, `diff` and `merge`.
+Check names first: `-p` can show ignored file contents. No mode is a security sandbox;
+`src/tools/sandbox.zig` is, and `python3 tests/sandbox.py` tries to escape it.
+See `src/tools/vfs.zig`, `src/tools/vfs_fork.zig`, `src/tools/{workspace,vfs}.bash` and
 `src/tools/script.zig`. After `zig build`, run `bash tests/vfs.bash`,
 `bash tests/vfs_registry.bash`, `bash tests/vfs_diff.bash` and
-`bash tests/vfs_merge.bash`, `bash tests/vfs_source.bash` and
-`python3 tests/batch.py` on a host with Bubblewrap overlay support.
+`bash tests/vfs_merge.bash`, `bash tests/vfs_source.bash`, `bash tests/vfs_fork.bash` and
+`python3 tests/batch.py` and `python3 tests/attempts.py` on a host with Bubblewrap overlay support.
 
 Target local [OVNFS](https://github.com/stencil-hq/ovnfs) parity first.
-Next: forks, rollback and file policies.
 Keep OverlayFS as the first backend. Defer remote and cross-platform work
 until the local workflow is reliable.

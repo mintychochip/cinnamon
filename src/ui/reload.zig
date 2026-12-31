@@ -2,10 +2,12 @@
 //! carry the conversation across. Same pid and terminal, new code.
 
 const std = @import("std");
-const linux = std.os.linux;
+const platform = @import("platform");
+const linux = platform.linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const auth = @import("../provider/auth.zig");
+const sandbox = @import("../tools/sandbox.zig");
 
 /// What a binary prints when it can take over a session. Bump the number
 /// whenever `State` or the serialized history changes meaning, so an older
@@ -63,6 +65,8 @@ pub fn installedPath(arena: Allocator, io: Io) ![]const u8 {
 
 /// Null when the binary at `exe` can take over, otherwise why it can't.
 pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
+    // The new process starts outside the sandbox.
+    if (sandbox.writable(exe)) return try std.fmt.allocPrint(arena, "{s} is where sandboxed commands can write, so it can't take over; exit and start it yourself", .{exe});
     const result = std.process.run(arena, io, .{
         .argv = &.{ exe, "--cinnamon-reload", "check" },
         .stdout_limit = .limited(max_check_output),
@@ -79,22 +83,14 @@ pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
 
 /// The descriptor deliberately survives exec.
 pub fn store(arena: Allocator, io: Io, state: State) !i32 {
-    const fd = try std.posix.memfd_create("cinnamon-reload", 0);
-    errdefer _ = linux.close(fd);
-    const text = try std.json.Stringify.valueAlloc(arena, state, .{});
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fdPath(arena, fd), .data = text });
-    return fd;
+    return platform.stash(arena, io, try std.json.Stringify.valueAlloc(arena, state, .{}));
 }
 
 pub fn load(arena: Allocator, io: Io, fd: i32) !State {
-    const text = try Io.Dir.cwd().readFileAlloc(io, try fdPath(arena, fd), arena, .limited(max_state_bytes));
+    const text = try platform.unstash(arena, io, fd, max_state_bytes);
     // Tools and subagents mustn't inherit the conversation.
     _ = linux.close(fd);
     return std.json.parseFromSliceLeaky(State, arena, text, .{});
-}
-
-fn fdPath(arena: Allocator, fd: i32) ![]const u8 {
-    return std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{fd});
 }
 
 /// Only returns if exec failed.
@@ -107,6 +103,10 @@ pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Aut
     if (launch.protocol) |v| try argv.appendSlice(arena, &.{ "--protocol", @tagName(v) });
     if (launch.mode) |v| try argv.appendSlice(arena, &.{ "--mode", v.name() });
     if (launch.thinking) |v| try argv.appendSlice(arena, &.{ "--thinking", @tagName(v) });
+    const limits = @import("../core/spending.zig").launch;
+    if (limits.tokens) |n| try argv.appendSlice(arena, &.{ "--limit-tokens", if (n == std.math.maxInt(u64)) "none" else try std.fmt.allocPrint(arena, "{d}", .{n}) });
+    if (limits.cost) |n| try argv.appendSlice(arena, &.{ "--limit-cost", if (n == std.math.maxInt(u64)) "none" else try std.fmt.allocPrint(arena, "{d}.{d:0>9}", .{ n / 1_000_000_000, n % 1_000_000_000 }) });
+    try argv.appendSlice(arena, try sandbox.flags(arena));
     return std.process.replace(io, .{ .argv = argv.items });
 }
 
