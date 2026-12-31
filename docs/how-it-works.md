@@ -149,7 +149,7 @@ edits; this default mode is not a frozen snapshot.
   a **Git source snapshot**. It copies tracked working files (including
   dirty versions) and nonignored untracked files. Git metadata, nested
   repositories and common untracked build/cache trees are omitted. Requires
-  Git and Python 3.8+. The copy budget is 512 MiB with at least 4 KiB charged
+  Git. The copy budget is 512 MiB with at least 4 KiB charged
   per entry. Pause concurrent writers; capture is not atomic. This is a
   per-launch flag, not a change to the isolation setting.
 - `m.agent --snapshot 'review local edits'` captures a private starting tree
@@ -430,8 +430,8 @@ TASKS
 it fills a free slot as soon as a worker finishes. Each task gets its own
 `--source` snapshot. It accepts one to eight lines, up to 64 simple exact
 paths in all (letters, digits, dots, underscores, slashes, internal `+`/`-`;
-no spaces). It needs Git, Python, and Bubblewrap overlay support, and cannot
-run inside VFS. It is not a sandbox. It checks declared paths for overlap
+no spaces). It needs Git and Bubblewrap overlay support, and Python 3 for
+`--apply`. It cannot run inside VFS. It is not a sandbox. It checks declared paths for overlap
 before launching, requires a real patch per child and compares the resulting
 `m.vfs diff` file list with the allowed paths. Generated artifacts can fail
 this check; keep build outputs outside the source tree. Tasks must be

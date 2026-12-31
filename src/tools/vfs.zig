@@ -123,6 +123,15 @@ pub fn run(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, e
         try err.flush();
         return 1;
     }
+    // Programs the scripts run, which keep their own exit status.
+    const Program = enum { source };
+    if (args.len > 0) if (std.meta.stringToEnum(Program, args[0])) |program| return switch (program) {
+        .source => @import("vfs_source.zig").run(arena, io, err, args[1..]),
+    } catch |e| {
+        try err.print("vfs {s}: {s}\n", .{ args[0], @errorName(e) });
+        try err.flush();
+        return 1;
+    };
     execute(arena, io, env, out, args) catch |e| {
         try err.print("vfs: {s}\n", .{@errorName(e)});
         try err.flush();
