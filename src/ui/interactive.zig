@@ -33,6 +33,7 @@ const logos = @import("logos.zig");
 const celestial = @import("celestial.zig");
 const model_name = @import("model_name.zig");
 const Job = @import("../config/settings_job.zig").Job;
+const classifier_mod = @import("classifier.zig");
 const window_job_ms = 10_000;
 const window_wait_ms = 1500; // how long a command holds up for the answer
 const window_poll_ms = 10;
@@ -242,6 +243,7 @@ const Footer = struct {
             // A logo earns the model's display name; a custom endpoint
             // keeps its exact ID and still gets the celestial body.
             var name: ?[]const u8 = null;
+            if (agent.out.classifier) |c| c.setActiveModel(agent.config.id, agent.config.model);
             if (f.icon) |*icon| if (try icon.show(agent.config.id)) |shown| {
                 f.shown = shown;
                 name = try model_name.display(arena, agent.config.model);
@@ -880,6 +882,16 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer picker.deinit();
     var history: undo_mod.History = .init(gpa, agent.io, connection.auth.env, agent.out);
     defer history.deinit();
+    var classifier = classifier_mod.Classifier.init(gpa, agent.io, connection.auth.env, classifier_mod.Config.fromSettings(
+        saved.classifyEnabled(),
+        saved.classifyProvider(),
+        saved.classifyModel(),
+        connection.auth.env,
+    ));
+    defer classifier.deinit();
+    classifier.setActiveModel(agent.config.id, agent.config.model);
+    agent.out.classifier = &classifier;
+    defer agent.out.classifier = null;
     agent.before_tools = .{ .ctx = &history, .run = undo_mod.History.wait };
     defer agent.before_tools = null;
     agent.out.background = .{ .ctx = &history, .run = undo_mod.History.tick };

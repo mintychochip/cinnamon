@@ -12,6 +12,7 @@ const theme = @import("theme.zig");
 const banner_art = @import("banner.zig");
 const change = @import("../tools/change.zig");
 const actions = @import("../tools/actions.zig");
+const classifier_mod = @import("classifier.zig");
 const watch = @import("watch.zig");
 const image_files = @import("image.zig");
 const lsp = @import("../tools/lsp.zig");
@@ -83,6 +84,8 @@ pub const Output = struct {
     tty: Tty = .{},
     /// Language servers that colour file cards. Interactive only.
     servers: ?*lsp.Pool = null,
+    /// Optional separate headless classifier loop for `execute` calls.
+    classifier: ?*classifier_mod.Classifier = null,
     /// For keeping what a write card folds away. Null leaves cards that
     /// can't be unfolded, as does a file that has already moved on.
     io: ?std.Io = null,
@@ -621,6 +624,7 @@ pub const Output = struct {
                 // refreshes its row instead of stacking a second copy.
                 const entry = existing orelse try o.addActivity();
                 try o.fillActivity(entry, .tool, 0, t.id, if (t.name.len == 0) "tool" else t.name, t.display);
+                if (!repeated and std.mem.eql(u8, t.name, "execute")) o.beginInspect(entry, t.display, t.arguments);
                 try o.renderActivities();
             },
             .tool_end => |t| try o.toolEnd(t.id, t.name, t.ok, t.output, t.shell),
@@ -709,7 +713,11 @@ pub const Output = struct {
         const hooks = struct {
             fn interval(ctx: *anyopaque) i32 {
                 const out: *Output = @ptrCast(@alignCast(ctx));
-                return out.pin.interval();
+                const pin_wait = out.pin.interval();
+                if (out.classifier) |c| if (c.inFlight()) {
+                    return if (pin_wait < 0) 100 else @min(pin_wait, 100);
+                };
+                return pin_wait;
             }
             fn draw(ctx: *anyopaque, screen: tui.Size) anyerror!void {
                 const out: *Output = @ptrCast(@alignCast(ctx));
@@ -717,6 +725,7 @@ pub const Output = struct {
                 out.tty.now = tui.session.milliseconds();
                 out.tty.composer_shown = true;
                 try out.commitSplash();
+                out.pumpClassifier() catch {};
                 try out.showLive();
             }
         };
@@ -1143,6 +1152,7 @@ pub const Output = struct {
         const left: i32 = @intCast(@max(0, next - tui.session.milliseconds()));
         _ = try std.posix.poll(fds, if (timeout_ms < 0) left else @min(left, timeout_ms));
         if (o.background) |b| b.run(b.ctx);
+        o.pumpClassifier() catch {};
         if (input.revents != 0 or tui.session.milliseconds() >= next) {
             const cols = o.transcriptCols();
             try o.prepare();
@@ -1418,19 +1428,22 @@ pub const Output = struct {
         // to one row before it goes.
         const web_rows = @min(browsing, room -| @intFromBool(live_rows > 0) -| @intFromBool(has_todo));
         const pin_rows = if (can_pin) o.pin.rows(o.transcriptCols(), height, room -| web_rows -| @intFromBool(live_rows > 0) -| @intFromBool(has_todo) -| 1, graphics) else 0;
-        const spaced = draft != null and (live_rows > 0 or has_todo or o.tty.last != .none or pin_rows > 0 or web_rows > 0);
+        const hovered_inspect: ?*const Journal.Entry = if (can_pin) o.findInspectEntry(o.tty.hovered_inspect) else null;
+        const inspect_room = room -| web_rows -| pin_rows -| @intFromBool(live_rows > 0) -| @intFromBool(has_todo) -| 1;
+        const inspect_rows: usize = if (hovered_inspect) |entry| inspectPeekRows(o.transcriptCols(), inspect_room, &entry.item.activity.entry, entry.item.activity.ok, entry.item.activity.fold.open) else 0;
+        const spaced = draft != null and (live_rows > 0 or has_todo or o.tty.last != .none or pin_rows > 0 or web_rows > 0 or inspect_rows > 0);
         const full = if (has_todo) 1 + o.tty.todo.count else 0;
         var given: [3]usize = undefined;
         // Live rows, tasks, then that blank. Without tasks it has no
         // minimum, so it only takes a row the live ones leave over.
-        tui.layout.allocate(room - pin_rows - web_rows, &.{
+        tui.layout.allocate(room - pin_rows - web_rows - inspect_rows, &.{
             .{ .want = live_rows, .priority = 2 },
             .{ .want = full, .priority = 1 },
             .{ .want = @intFromBool(spaced), .min = @intFromBool(has_todo), .priority = 0 },
         }, &given);
         const shown = given[0];
         const blank = given[2];
-        var left = room - pin_rows - web_rows - blank - shown;
+        var left = room - pin_rows - web_rows - inspect_rows - blank - shown;
         var todo_rows: usize = 0;
         var todo_gap: usize = 0;
         if (has_todo and left > 0) {
@@ -1441,8 +1454,8 @@ pub const Output = struct {
             todo_rows = @min(full, left);
             left -= todo_rows;
         } else if (web_rows > 0 and shown > 0 and left > 0) todo_gap = 1;
-        const seated = todo_rows > 0 or pin_rows > 0 or web_rows > 0;
-        const above = shown + web_rows + todo_rows + pin_rows;
+        const seated = todo_rows > 0 or pin_rows > 0 or web_rows > 0 or inspect_rows > 0;
+        const above = shown + web_rows + todo_rows + pin_rows + inspect_rows;
         const pad = if (draft) |d| region.padding(above + todo_gap + blank + d.rows) + todo_gap else todo_gap;
         // The browser, tasks and image pin sit on the composer, below the
         // padding. Without any of them, padding stays under the live rows.
@@ -1467,25 +1480,34 @@ pub const Output = struct {
                 try o.canvasOf().write(w);
             }
         }
-        if (web_rows > 0) {
+        if (inspect_rows > 0) {
             if (shown > 0) try w.writeByte('\n');
             for (0..lead) |_| try w.writeByte('\n');
+            const cols = o.transcriptCols();
+            const view = try o.beginFrame(cols, inspect_rows);
+            const a = &hovered_inspect.?.item.activity;
+            try drawInspectPeek(view, cols, &a.entry, a.ok, a.fold.open);
+            try o.canvasOf().write(w);
+        }
+        if (web_rows > 0) {
+            if (shown > 0 or inspect_rows > 0) try w.writeByte('\n');
+            if (inspect_rows == 0) for (0..lead) |_| try w.writeByte('\n');
             const cols = o.transcriptCols();
             const view = try o.beginFrame(cols, web_rows);
             o.tty.browsing.draw(view, Gutter.marker(cols, 0), web_rows, tui.session.milliseconds()) catch return error.WriteFailed;
             try o.canvasOf().write(w);
         }
         if (todo_rows > 0) {
-            if (shown > 0 or web_rows > 0) try w.writeByte('\n');
-            if (web_rows == 0) for (0..lead) |_| try w.writeByte('\n');
+            if (shown > 0 or inspect_rows > 0 or web_rows > 0) try w.writeByte('\n');
+            if (inspect_rows == 0 and web_rows == 0) for (0..lead) |_| try w.writeByte('\n');
             const mark = if (todo_rows > 1 and o.tty.todo.active != 0) try o.runningMark() else RunningMark{};
             const view = try o.beginFrame(o.transcriptCols(), todo_rows);
             try drawTodoPanel(view, &o.tty.todo, todo_rows, mark);
             try o.canvasOf().write(w);
         }
         if (pin_rows > 0) {
-            if (shown > 0 or web_rows > 0 or todo_rows > 0) try w.writeByte('\n');
-            if (web_rows == 0 and todo_rows == 0) for (0..lead) |_| try w.writeByte('\n');
+            if (shown > 0 or inspect_rows > 0 or web_rows > 0 or todo_rows > 0) try w.writeByte('\n');
+            if (inspect_rows == 0 and web_rows == 0 and todo_rows == 0) for (0..lead) |_| try w.writeByte('\n');
             const pixels = o.pin.frame(o.allocator, o.canvasOf(), o.transcriptCols(), pin_rows) catch return error.WriteFailed;
             // Graphics setup is not a row. Do not feed escape payloads to
             // the region diff: only the placeholder cells belong there.
@@ -1878,6 +1900,12 @@ pub const Output = struct {
         entry.step.clearRetainingCapacity();
         entry.model.clearRetainingCapacity();
         entry.results.clearRetainingCapacity();
+        entry.classify_id = 0;
+        entry.classify_state = .none;
+        entry.raw_args.clearRetainingCapacity();
+        entry.raw_output.clearRetainingCapacity();
+        entry.classification.clearRetainingCapacity();
+        entry.outcome.clearRetainingCapacity();
         entry.logo = null;
         entry.preview = null;
         // Event slices die with the call that produced them, and a tool
@@ -1951,8 +1979,157 @@ pub const Output = struct {
         const top: usize = @intFromBool(o.tty.activity_blank);
         o.tty.activity_blank = false;
         try o.record(.{ .activity = .{ .entry = entry.*, .ok = ok, .suffix = suffix, .top = top } });
-        try o.drawCommitted(cols, entry, ok, suffix, top);
+        try o.drawCommittedFold(cols, entry, ok, suffix, top, .{});
         try o.commitFrame();
+    }
+
+    fn allocInspectId(o: *Output) u64 {
+        if (o.classifier) |c| return c.allocId();
+        const id = o.tty.next_inspect_id;
+        o.tty.next_inspect_id += 1;
+        return id;
+    }
+
+    fn beginInspect(o: *Output, entry: *Activity, summary: []const u8, raw_args: []const u8) void {
+        var scratch: std.heap.ArenaAllocator = .init(o.allocator);
+        defer scratch.deinit();
+        const script = classifier_mod.extractScript(scratch.allocator(), raw_args);
+        const id = o.allocInspectId();
+        entry.classify_id = id;
+        if (script.len > 0) o.setBuffer(&entry.raw_args, classifier_mod.clipHead(script, max_inspect_bytes)) catch {};
+        if (o.classifier) |c| if (c.active()) {
+            entry.classify_state = .pending_start;
+            c.enqueueStart(id, summary, raw_args);
+        };
+    }
+
+    fn finishInspect(o: *Output, entry: *Activity, ok: bool, output: []const u8) void {
+        if (entry.kind != .tool or !std.mem.eql(u8, std.mem.trim(u8, entry.name.items, " \t\r\n"), "Execute")) return;
+        if (entry.classify_id == 0) entry.classify_id = o.allocInspectId();
+        const clean = o.allocator.dupe(u8, output) catch return;
+        defer o.allocator.free(clean);
+        const stripped = std.mem.trim(u8, withoutEscapes(clean), " \t\r\n");
+        if (stripped.len > 0) o.setBuffer(&entry.raw_output, classifier_mod.clipTail(stripped, max_inspect_bytes)) catch {};
+        if (o.classifier) |c| if (c.active()) {
+            entry.classify_state = .pending_end;
+            c.enqueueEnd(entry.classify_id, ok, entry.took, entry.detail.items, entry.classification.items, entry.raw_args.items, stripped);
+        };
+    }
+
+    fn findInspectEntry(o: *const Output, maybe_id: ?u64) ?*const Journal.Entry {
+        const id = maybe_id orelse return null;
+        if (id == 0) return null;
+        const entries = o.tty.journal.entries.items;
+        var i = entries.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = &entries[i];
+            if (entry.item == .activity and entry.item.activity.entry.classify_id == id) return entry;
+        }
+        return null;
+    }
+
+    /// Drains completed headless classifications and updates running or
+    /// settled `Execute` rows without blocking the terminal loop.
+    pub fn pumpClassifier(o: *Output) Writer.Error!void {
+        const c = o.classifier orelse return;
+        var scratch: std.heap.ArenaAllocator = .init(o.allocator);
+        defer scratch.deinit();
+        var results: std.ArrayList(classifier_mod.Result) = .empty;
+        c.poll(scratch.allocator(), &results);
+        if (results.items.len == 0) return;
+
+        var live_dirty = false;
+        const cols = o.transcriptCols();
+        for (results.items) |res| {
+            var updated_live = false;
+            for (o.tty.activities.items[0..o.tty.active]) |*entry| {
+                if (entry.classify_id != res.id) continue;
+                if (res.label.len > 0) try o.setBuffer(&entry.classification, res.label);
+                if (res.outcome.len > 0) try o.setBuffer(&entry.outcome, res.outcome);
+                entry.classify_state = if (!res.ok) .failed else if (res.phase == .end) .done else .classified;
+                updated_live = true;
+                live_dirty = true;
+                break;
+            }
+            if (updated_live) continue;
+            const entries = o.tty.journal.entries.items;
+            var idx: usize = entries.len;
+            while (idx > 0) {
+                idx -= 1;
+                if (entries[idx].item != .activity) continue;
+                const a = &entries[idx].item.activity;
+                if (a.entry.classify_id != res.id) continue;
+                const before_cap = entries[idx].arena.queryCapacity();
+                const ea = entries[idx].arena.allocator();
+                if (res.label.len > 0) {
+                    const copy = ea.dupe(u8, res.label) catch break;
+                    a.entry.classification = .fromOwnedSlice(copy);
+                }
+                if (res.outcome.len > 0) {
+                    const copy = ea.dupe(u8, res.outcome) catch break;
+                    a.entry.outcome = .fromOwnedSlice(copy);
+                }
+                a.entry.classify_state = if (!res.ok) .failed else if (res.phase == .end) .done else .classified;
+                const after_cap = entries[idx].arena.queryCapacity();
+                if (after_cap > before_cap) o.tty.journal.retained +|= after_cap - before_cap;
+                try o.refreshJournalEntry(cols, idx);
+                break;
+            }
+        }
+        if (live_dirty) {
+            try o.renderActivities();
+            try o.showLive();
+            try o.out.flush();
+        }
+    }
+
+    fn refreshJournalEntry(o: *Output, cols: usize, at: usize) Writer.Error!void {
+        const entries = o.tty.journal.entries.items;
+        const was = try o.rowsOf(cols, &entries[at]);
+        entries[at].rows = null;
+        if (o.tty.region == null) return;
+        const region = o.regionOf();
+        const anchor = region.anchor orelse return;
+        const visible = anchor.screen - anchor.span;
+        const now = try o.rowsOf(cols, &entries[at]);
+        o.tty.presented = null;
+        if (o.tty.scroll_rows != 0) {
+            if (at + o.tty.deferred_entries >= entries.len) {
+                o.tty.deferred_rows = o.tty.deferred_rows -| was + now;
+            }
+            o.paintWindow(visible -| o.tty.scroll_rows, o.tty.scroll_rows) catch return error.WriteFailed;
+            return;
+        }
+        var up = was;
+        for (entries[at + 1 ..]) |*entry| up += try o.rowsOf(cols, entry);
+        if (up > visible) return;
+        if (was == now) {
+            const bytes = o.itemBytes(cols, entries[at].item) catch return error.WriteFailed;
+            var row: usize = 0;
+            while (row < now) : (row += 1) {
+                const line = tailRows(bytes, now, now - row);
+                const end = std.mem.findScalar(u8, line, '\n') orelse line.len;
+                region.patch(o.out, up - row, line[0..end]) catch return error.WriteFailed;
+            }
+            o.tty.painted_rows = 0;
+            try o.showLive();
+            try o.out.flush();
+            return;
+        }
+        region.rewind(o.out, up) catch return error.WriteFailed;
+        const bytes = o.itemBytes(cols, entries[at].item) catch return error.WriteFailed;
+        try o.out.writeAll(bytes);
+        region.advance(now);
+        for (entries[at + 1 ..]) |*entry| {
+            const count = try o.rowsOf(cols, entry);
+            if (count == 0) continue;
+            const more = o.itemBytes(cols, entry.item) catch return error.WriteFailed;
+            try o.out.writeAll(more);
+            region.advance(count);
+        }
+        try o.showLive();
+        try o.out.flush();
     }
 
     /// A finished shell call: its title, what ran, and the start of what
@@ -2017,6 +2194,262 @@ pub const Output = struct {
     }
 
     fn drawCommitted(o: *Output, cols: usize, entry: *const Activity, ok: bool, suffix: []const u8, top: usize) Writer.Error!void {
+        return o.drawCommittedFold(cols, entry, ok, suffix, top, .{});
+    }
+
+    fn drawInspectActivity(o: *Output, cols: usize, entry: *const Activity, ok: bool, suffix: []const u8, top: usize, fold: Fold) Writer.Error!void {
+        const icon = if (ok) "✓" else "✗";
+        const icon_style: tui.Style = if (ok) dim_style else .{ .fg = .red, .bold = true };
+        const verb_style: tui.Style = if (fold.hover) .{ .fg = .cyan, .bold = true } else if (ok) tool_style else failed_style;
+        const x = Gutter.marker(cols, entry.depth);
+        const text_x = @min(x + Gutter.step + verb_cols, cols -| 1);
+        const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
+        const label = std.mem.trim(u8, entry.classification.items, " \t\r\n");
+        const outcome = std.mem.trim(u8, entry.outcome.items, " \t\r\n");
+        const header_text = if (label.len > 0) label else detail;
+        var took_buf: [32]u8 = undefined;
+        const took = if (entry.took) |ms| text: {
+            var w = Writer.fixed(&took_buf);
+            duration(&w, ms) catch unreachable;
+            break :text w.buffered();
+        } else "";
+        const hint = if (fold.hover and !fold.open) " · click to expand" else "";
+
+        if (!fold.open) {
+            const has_outcome = outcome.len > 0;
+            const rows = top + 1 + @intFromBool(has_outcome);
+            const view = try o.beginFrame(cols, rows);
+            _ = view.text(x, top, icon, icon_style) catch return error.WriteFailed;
+            const name_room = @min(verb_cols, cols -| (x + Gutter.step));
+            _ = tui.drawPreview(view.sub(x + Gutter.step, top, name_room, 1), "Execute", verb_style) catch return error.WriteFailed;
+            const reserve_took = if (took.len > 0 and cols >= text_x + took.len + 12) took.len + 2 else 0;
+            const room = (cols - reserve_took) -| text_x;
+            const hint_w = if (hint.len > 0 and room > tui.textWidth(hint) + 4) tui.textWidth(hint) else 0;
+            var used: usize = 0;
+            if (room > hint_w) {
+                const header_style: tui.Style = if (label.len > 0) .{} else dim_style;
+                used = if (label.len > 0)
+                    tui.drawPreview(view.sub(text_x, top, room - hint_w, 1), header_text, header_style) catch return error.WriteFailed
+                else
+                    drawDetail(view.sub(text_x, top, room - hint_w, 1), entry, detail, header_text) catch return error.WriteFailed;
+                if (hint_w > 0) {
+                    used += view.text(text_x + used, top, hint, .{ .fg = .cyan, .underline = true }) catch return error.WriteFailed;
+                }
+            }
+            if (suffix.len > 0 and text_x + used + tui.textWidth(suffix) <= cols - reserve_took) {
+                used += view.text(text_x + used, top, suffix, dim_style) catch return error.WriteFailed;
+            }
+            if (reserve_took > 0) drawNote(view, top, text_x + used, noteEdge(cols), took) catch return error.WriteFailed;
+            if (has_outcome) {
+                const row = top + 1;
+                const prefix = "↳ ";
+                const px = @min(text_x, cols -| 1);
+                const out_style: tui.Style = if (ok) dim_style else .{ .fg = .red };
+                const p_used = view.text(px, row, prefix, dim_style) catch return error.WriteFailed;
+                _ = tui.drawPreview(view.sub(px + p_used, row, cols -| (px + p_used), 1), outcome, out_style) catch return error.WriteFailed;
+            }
+            return;
+        }
+
+        // Expanded inline view: full classification, outcome, summary, script, and output tail.
+        const max_script_lines = 40;
+        const max_output_lines = 12;
+        const body_x = @min(x + Gutter.step, cols -| 1);
+        const body_room = cols -| body_x;
+        const content_x = @min(body_x + 2, cols -| 1);
+        const content_room = cols -| content_x;
+
+        var total_rows: usize = top + 1; // header
+        if (outcome.len > 0) total_rows += 1;
+        if (label.len > 0 and detail.len > 0 and !std.mem.eql(u8, label, detail)) total_rows += 1;
+
+        var script_count: usize = 0;
+        var script_more: usize = 0;
+        const script_text = std.mem.trim(u8, entry.raw_args.items, " \t\r\n");
+        if (script_text.len > 0) {
+            total_rows += 1; // "script" heading
+            var it = std.mem.splitScalar(u8, script_text, '\n');
+            while (it.next()) |_| {
+                if (script_count < max_script_lines) script_count += 1 else script_more += 1;
+            }
+            total_rows += script_count + @intFromBool(script_more > 0);
+        }
+
+        var output_count: usize = 0;
+        var output_more: usize = 0;
+        const out_text = std.mem.trim(u8, entry.raw_output.items, " \t\r\n");
+        if (out_text.len > 0) {
+            total_rows += 1; // "output" heading
+            var it = std.mem.splitScalar(u8, out_text, '\n');
+            while (it.next()) |_| {
+                if (output_count < max_output_lines) output_count += 1 else output_more += 1;
+            }
+            total_rows += output_count + @intFromBool(output_more > 0);
+        }
+        total_rows += 1; // collapse footer
+
+        const view = try o.beginFrame(cols, total_rows);
+        _ = view.text(x, top, icon, icon_style) catch return error.WriteFailed;
+        const name_room = @min(verb_cols, cols -| (x + Gutter.step));
+        _ = tui.drawPreview(view.sub(x + Gutter.step, top, name_room, 1), "Execute", verb_style) catch return error.WriteFailed;
+        const reserve_took = if (took.len > 0 and cols >= text_x + took.len + 12) took.len + 2 else 0;
+        const room = (cols - reserve_took) -| text_x;
+        var used: usize = 0;
+        if (room > 0) {
+            used = tui.drawPreview(view.sub(text_x, top, room, 1), header_text, .{ .bold = true }) catch return error.WriteFailed;
+        }
+        if (reserve_took > 0) drawNote(view, top, text_x + used, noteEdge(cols), took) catch return error.WriteFailed;
+
+        var row = top + 1;
+        if (outcome.len > 0) {
+            _ = view.text(body_x, row, "│", dim_style) catch return error.WriteFailed;
+            const out_label = "outcome: ";
+            const ol_w = view.text(content_x, row, out_label, dim_style) catch return error.WriteFailed;
+            _ = tui.drawPreview(view.sub(content_x + ol_w, row, content_room -| ol_w, 1), outcome, if (ok) .{} else failed_style) catch return error.WriteFailed;
+            row += 1;
+        }
+        if (label.len > 0 and detail.len > 0 and !std.mem.eql(u8, label, detail)) {
+            _ = view.text(body_x, row, "│", dim_style) catch return error.WriteFailed;
+            const sum_label = "summary: ";
+            const sl_w = view.text(content_x, row, sum_label, dim_style) catch return error.WriteFailed;
+            _ = drawDetail(view.sub(content_x + sl_w, row, content_room -| sl_w, 1), entry, detail, detail) catch return error.WriteFailed;
+            row += 1;
+        }
+        if (script_text.len > 0) {
+            _ = view.text(body_x, row, "│", dim_style) catch return error.WriteFailed;
+            _ = view.text(content_x, row, "script", dim_style) catch return error.WriteFailed;
+            row += 1;
+            var it = std.mem.splitScalar(u8, script_text, '\n');
+            for (0..script_count) |_| {
+                const line = std.mem.trimEnd(u8, it.next() orelse "", "\r");
+                _ = view.text(body_x, row, "│", dim_style) catch return error.WriteFailed;
+                _ = tui.drawPreview(view.sub(content_x, row, content_room, 1), line, .{}) catch return error.WriteFailed;
+                row += 1;
+            }
+            if (script_more > 0) {
+                var buf: [48]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "… +{d} more line{s}", .{ script_more, if (script_more == 1) "" else "s" }) catch unreachable;
+                _ = view.text(body_x, row, "│", dim_style) catch return error.WriteFailed;
+                _ = view.text(content_x, row, msg, dim_style) catch return error.WriteFailed;
+                row += 1;
+            }
+        }
+        if (out_text.len > 0) {
+            _ = view.text(body_x, row, "│", dim_style) catch return error.WriteFailed;
+            _ = view.text(content_x, row, "output", dim_style) catch return error.WriteFailed;
+            row += 1;
+            var it = std.mem.splitScalar(u8, out_text, '\n');
+            // Skip ahead so the tail is shown when output exceeds the cap.
+            for (0..output_more) |_| _ = it.next();
+            for (0..output_count) |_| {
+                const line = std.mem.trimEnd(u8, it.next() orelse "", "\r");
+                _ = view.text(body_x, row, "│", dim_style) catch return error.WriteFailed;
+                _ = tui.drawPreview(view.sub(content_x, row, content_room, 1), line, dim_style) catch return error.WriteFailed;
+                row += 1;
+            }
+            if (output_more > 0) {
+                var buf: [48]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "… {d} earlier line{s} hidden", .{ output_more, if (output_more == 1) "" else "s" }) catch unreachable;
+                _ = view.text(body_x, row, "│", dim_style) catch return error.WriteFailed;
+                _ = view.text(content_x, row, msg, dim_style) catch return error.WriteFailed;
+                row += 1;
+            }
+        }
+        _ = view.text(body_x, row, "└", dim_style) catch return error.WriteFailed;
+        const close_style: tui.Style = if (fold.hover) .{ .fg = .cyan, .underline = true } else dim_style;
+        _ = tui.drawPreview(view.sub(content_x, row, body_room -| 2, 1), "▴ show less", close_style) catch return error.WriteFailed;
+    }
+
+    fn inspectPeekRows(cols: usize, room: usize, entry: *const Activity, ok: bool, is_open: bool) usize {
+        _ = ok;
+        _ = is_open;
+        if (cols < 24 or room < 3) return 0;
+        var wanted: usize = 2; // top border + bottom border
+        if (std.mem.trim(u8, entry.outcome.items, " \t\r\n").len > 0) wanted += 1;
+        const script = std.mem.trim(u8, entry.raw_args.items, " \t\r\n");
+        const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
+        const src = if (script.len > 0) script else detail;
+        if (src.len > 0) {
+            var count: usize = 0;
+            var it = std.mem.splitScalar(u8, src, '\n');
+            while (it.next() != null and count < 4) count += 1;
+            wanted += count;
+        }
+        if (std.mem.trim(u8, entry.raw_output.items, " \t\r\n").len > 0) wanted += 1;
+        return @min(@min(wanted, 9), room);
+    }
+
+    fn drawInspectPeek(view: tui.View, cols: usize, entry: *const Activity, ok: bool, is_open: bool) Writer.Error!void {
+        const rows = view.rows;
+        if (rows < 3 or cols < 24) return;
+        const x = Gutter.marker(cols, 0);
+        const room = cols -| x;
+        const inner_x = @min(x + 2, cols -| 1);
+        const inner_room = cols -| inner_x;
+        const border_style: tui.Style = .{ .fg = .cyan };
+        const label = std.mem.trim(u8, entry.classification.items, " \t\r\n");
+        const detail = std.mem.trim(u8, entry.detail.items, " \t\r\n");
+        const outcome = std.mem.trim(u8, entry.outcome.items, " \t\r\n");
+        const script = std.mem.trim(u8, entry.raw_args.items, " \t\r\n");
+        const out_text = std.mem.trim(u8, entry.raw_output.items, " \t\r\n");
+
+        // Top border: ┌ Execute · <status> · <classification|summary|classifying…>
+        var used = view.text(x, 0, "┌ ", border_style) catch return error.WriteFailed;
+        used += view.text(x + used, 0, if (ok) "✓ Execute" else "✗ Execute", if (ok) .{ .fg = .cyan, .bold = true } else failed_style) catch return error.WriteFailed;
+        if (entry.took) |ms| {
+            var buf: [32]u8 = undefined;
+            var w = Writer.fixed(&buf);
+            duration(&w, ms) catch unreachable;
+            if (room > used + 3 + w.buffered().len) {
+                used += view.text(x + used, 0, " · ", dim_style) catch return error.WriteFailed;
+                used += view.text(x + used, 0, w.buffered(), dim_style) catch return error.WriteFailed;
+            }
+        }
+        const title = if (label.len > 0) label else if (entry.classify_state == .pending_start) "classifying…" else detail;
+        if (title.len > 0 and room > used + 4) {
+            used += view.text(x + used, 0, " · ", dim_style) catch return error.WriteFailed;
+            _ = tui.drawPreview(view.sub(x + used, 0, room - used, 1), title, .{}) catch return error.WriteFailed;
+        }
+
+        var row: usize = 1;
+        const limit = rows - 1;
+        if (row < limit and outcome.len > 0) {
+            _ = view.text(x, row, "│", border_style) catch return error.WriteFailed;
+            const lw = view.text(inner_x, row, "outcome: ", dim_style) catch return error.WriteFailed;
+            _ = tui.drawPreview(view.sub(inner_x + lw, row, inner_room -| lw, 1), outcome, if (ok) .{} else failed_style) catch return error.WriteFailed;
+            row += 1;
+        }
+        const src = if (script.len > 0) script else detail;
+        if (row < limit and src.len > 0) {
+            const reserve_out: usize = @intFromBool(out_text.len > 0 and row + 1 < limit);
+            var it = std.mem.splitScalar(u8, src, '\n');
+            while (row + reserve_out < limit) {
+                const raw_line = it.next() orelse break;
+                const line = std.mem.trimEnd(u8, raw_line, "\r");
+                _ = view.text(x, row, "│", border_style) catch return error.WriteFailed;
+                _ = tui.drawPreview(view.sub(inner_x, row, inner_room, 1), line, dim_style) catch return error.WriteFailed;
+                row += 1;
+            }
+        }
+        if (row < limit and out_text.len > 0) {
+            const start = if (std.mem.findScalarLast(u8, out_text, '\n')) |nl| nl + 1 else 0;
+            const tail = std.mem.trimEnd(u8, out_text[start..], "\r");
+            _ = view.text(x, row, "│", border_style) catch return error.WriteFailed;
+            const lw = view.text(inner_x, row, "out: ", dim_style) catch return error.WriteFailed;
+            _ = tui.drawPreview(view.sub(inner_x + lw, row, inner_room -| lw, 1), tail, if (ok) dim_style else failed_style) catch return error.WriteFailed;
+            row += 1;
+        }
+        while (row < limit) : (row += 1) {
+            _ = view.text(x, row, "│", border_style) catch return error.WriteFailed;
+        }
+        _ = view.text(x, limit, "└ ", border_style) catch return error.WriteFailed;
+        _ = tui.drawPreview(view.sub(inner_x, limit, inner_room, 1), if (is_open) "click row to collapse" else "click row to expand inline", dim_style) catch return error.WriteFailed;
+    }
+
+    fn drawCommittedFold(o: *Output, cols: usize, entry: *const Activity, ok: bool, suffix: []const u8, top: usize, fold: Fold) Writer.Error!void {
+        if (hasInspectState(entry, fold)) {
+            return o.drawInspectActivity(cols, entry, ok, suffix, top, fold);
+        }
         const icon = if (ok) "✓" else "✗";
         const style: tui.Style = if (ok) dim_style else .{ .fg = .red, .bold = true };
         const verb_style = if (ok) tool_style else failed_style;
@@ -2207,6 +2640,8 @@ pub const Output = struct {
     // -- Folds ----------------------------------------------------------
 
     /// Hover highlights a fold control; clicking toggles the hidden rows.
+    /// Hovering an inspectable `Execute` row also shows a live peek card
+    /// above the composer until the pointer leaves.
     fn pointer(o: *Output, screen: tui.Size, event: tui.Transcript.Pointer) !void {
         // Convert the visible row to its distance from the journal tail.
         const offset = o.tty.scroll_rows;
@@ -2218,6 +2653,7 @@ pub const Output = struct {
         const entries = o.tty.journal.entries.items;
         var hit: ?usize = null;
         var on_link = false;
+        var next_inspect: ?u64 = null;
         var below: usize = 0;
         var i = entries.len;
         while (i > 0 and below < p.visible) {
@@ -2229,8 +2665,12 @@ pub const Output = struct {
                 const row = if (p.above) |above| if (above > below and above <= below + rows) rows - (above - below) else null else null;
                 if (try o.linkHit(&entries[i], cols, rows, below, row, p)) on_link = true;
             }
-            const Control = struct { state: *Fold, header: usize, row: usize };
+            const Control = struct { state: *Fold, header: usize, row: usize, any_row: bool = false, inspect_id: u64 = 0 };
             const control: Control = switch (entries[i].item) {
+                .activity => |*a| blk: {
+                    if (!isInspectable(&a.entry)) continue;
+                    break :blk .{ .state = &a.fold, .header = a.top, .row = if (a.fold.open) rows - 1 else a.top, .any_row = true, .inspect_id = a.entry.classify_id };
+                },
                 .change => |*c| blk: {
                     if (c.full.len == 0) continue;
                     break :blk .{ .state = &c.fold, .header = c.top, .row = foldRow(c, rows) };
@@ -2250,8 +2690,11 @@ pub const Output = struct {
                 else => continue,
             };
             const over = if (p.above) |above| above > below and above <= below + rows and
-                (rows - (above - below) == control.header or rows - (above - below) == control.row) else false;
-            if (over) hit = i;
+                (control.any_row or rows - (above - below) == control.header or rows - (above - below) == control.row) else false;
+            if (over) {
+                hit = i;
+                if (control.inspect_id != 0) next_inspect = control.inspect_id;
+            }
             if (over == control.state.hover) continue;
             control.state.hover = over;
             const above = below + rows - control.row;
@@ -2263,6 +2706,13 @@ pub const Output = struct {
         }
         if (o.composer) |ed| try ed.term.linkPointer(on_link);
         if (p.click) if (hit) |at| try o.toggleFold(cols, at, p.visible);
+        if (next_inspect != o.tty.hovered_inspect) {
+            o.tty.hovered_inspect = next_inspect;
+            if (o.tty.region != null and o.composer != null) {
+                try o.showLive();
+                try o.out.flush();
+            }
+        }
     }
 
     const LinkRun = struct { row: usize, start: usize, end: usize };
@@ -2328,6 +2778,7 @@ pub const Output = struct {
     fn toggleFold(o: *Output, cols: usize, at: usize, visible: usize) !void {
         const entries = o.tty.journal.entries.items;
         const state, const first = switch (entries[at].item) {
+            .activity => |*a| .{ &a.fold, a.top },
             .change => |*c| .{ &c.fold, c.top + 1 + change.Report.parse(c.text).?.gap() },
             .plan_row => |*r| .{ &r.fold, r.top },
             .shell => |*c| .{ &c.fold, c.top },
@@ -2701,6 +3152,7 @@ pub const Output = struct {
             const ms = o.tty.now - entry.started;
             if (ms >= std.time.ms_per_s) entry.took = @intCast(ms);
         }
+        o.finishInspect(entry, ok, trimmed);
         if (ok and shell != null) try o.commitShell(cols, entry, shell.?, output) else try o.commitActivity(cols, entry, ok, "");
         if (!ok) try o.failureTail(cols, entry.depth, trimmed);
         if (ok and std.mem.startsWith(u8, entry.detail.items, "Find \"") and
@@ -3069,6 +3521,7 @@ pub const Output = struct {
                 out.resetWindow();
                 out.forgetUploads();
                 out.tty.journal.clear(out.allocator);
+                out.tty.hovered_inspect = null;
                 out.pin.setup_pending = out.pin.setups.items.len > 0;
             }
         };
@@ -3314,9 +3767,11 @@ pub const Output = struct {
         const cols = o.transcriptCols();
         const items = o.tty.journal.entries.items;
         try o.composer.?.term.linkPointer(false);
+        o.tty.hovered_inspect = null;
         for (items) |*entry| {
             entry.hover = null;
             switch (entry.item) {
+                .activity => |*a| a.fold.hover = false,
                 .change => |*c| c.fold.hover = false,
                 .plan_row => |*r| r.fold.hover = false,
                 .shell => |*c| c.fold.hover = false,
@@ -3462,7 +3917,7 @@ pub const Output = struct {
                 block.section = b.block.section;
                 _ = try o.drawBlockAt(cols, block, b.top, b.gutter);
             },
-            .activity => |a| try o.drawCommitted(cols, &a.entry, a.ok, a.suffix, a.top),
+            .activity => |a| try o.drawCommittedFold(cols, &a.entry, a.ok, a.suffix, a.top, a.fold),
             .shell => |shell| try o.drawShell(cols, shell),
             .change => |c| {
                 var report = change.Report.parse(c.text);
@@ -3590,7 +4045,7 @@ const Journal = struct {
         spans: struct { spans: []const tui.Span, wrap: tui.Wrap },
         /// `source` matters only to a drawn image, chart or table.
         block: struct { block: tui.markdown.Block, source: []const u8, top: usize, gutter: bool, fold: Fold = .{} },
-        activity: struct { entry: Activity, ok: bool, suffix: []const u8, top: usize },
+        activity: struct { entry: Activity, ok: bool, suffix: []const u8, top: usize, fold: Fold = .{} },
         shell: Shell,
         change: Change,
         failure: struct { depth: u8, text: []const u8 },
@@ -3643,11 +4098,26 @@ const Journal = struct {
                 const detail = try a.dupe(u8, v.entry.detail.items);
                 const model = try a.dupe(u8, v.entry.model.items);
                 const results = try a.dupe(u8, v.entry.results.items);
-                v.entry = .{ .kind = v.entry.kind, .depth = v.entry.depth, .logo = v.entry.logo };
+                const raw_args = try a.dupe(u8, v.entry.raw_args.items);
+                const raw_output = try a.dupe(u8, v.entry.raw_output.items);
+                const classification = try a.dupe(u8, v.entry.classification.items);
+                const outcome = try a.dupe(u8, v.entry.outcome.items);
+                v.entry = .{
+                    .kind = v.entry.kind,
+                    .depth = v.entry.depth,
+                    .logo = v.entry.logo,
+                    .took = v.entry.took,
+                    .classify_id = v.entry.classify_id,
+                    .classify_state = v.entry.classify_state,
+                };
                 v.entry.name = .fromOwnedSlice(name);
                 v.entry.detail = .fromOwnedSlice(detail);
                 v.entry.model = .fromOwnedSlice(model);
                 v.entry.results = .fromOwnedSlice(results);
+                v.entry.raw_args = .fromOwnedSlice(raw_args);
+                v.entry.raw_output = .fromOwnedSlice(raw_output);
+                v.entry.classification = .fromOwnedSlice(classification);
+                v.entry.outcome = .fromOwnedSlice(outcome);
                 v.suffix = try a.dupe(u8, v.suffix);
             },
             .shell => |*c| {
@@ -3895,6 +4365,9 @@ const TodoList = struct {
     }
 };
 
+const max_inspect_bytes = 8 * 1024;
+const ClassifyState = enum { none, pending_start, classified, pending_end, done, failed };
+
 const Activity = struct {
     const Kind = enum { tool, agent };
     kind: Kind = .tool,
@@ -3918,7 +4391,25 @@ const Activity = struct {
     results: std.ArrayList(u8) = .empty,
     /// How long a finished command ran, once that is worth saying.
     took: ?u64 = null,
+    /// Correlation ID for hover inspection and async headless classification.
+    classify_id: u64 = 0,
+    classify_state: ClassifyState = .none,
+    raw_args: std.ArrayList(u8) = .empty,
+    raw_output: std.ArrayList(u8) = .empty,
+    classification: std.ArrayList(u8) = .empty,
+    outcome: std.ArrayList(u8) = .empty,
 };
+
+fn isInspectable(entry: *const Activity) bool {
+    if (entry.kind != .tool or entry.classify_id == 0) return false;
+    if (!std.mem.eql(u8, std.mem.trim(u8, entry.name.items, " \t\r\n"), "Execute")) return false;
+    return entry.raw_args.items.len > 0 or entry.classification.items.len > 0 or
+        entry.outcome.items.len > 0 or entry.raw_output.items.len > 0 or entry.detail.items.len > 0;
+}
+
+fn hasInspectState(entry: *const Activity, fold: Fold) bool {
+    return entry.classification.items.len > 0 or entry.outcome.items.len > 0 or fold.open or fold.hover;
+}
 
 /// The verbs share a column as wide as the longest, so what they acted on
 /// lines up whichever tool it was.
@@ -4216,6 +4707,8 @@ const Tty = struct {
 
     pulsing: bool = false,
     activity_due: i64 = 0,
+    hovered_inspect: ?u64 = null,
+    next_inspect_id: u64 = 1,
 
     const frame_ms = 120;
     // A three-dot braille arc circling the cell clockwise.
@@ -4267,6 +4760,10 @@ const Tty = struct {
             entry.step.deinit(allocator);
             entry.model.deinit(allocator);
             entry.results.deinit(allocator);
+            entry.raw_args.deinit(allocator);
+            entry.raw_output.deinit(allocator);
+            entry.classification.deinit(allocator);
+            entry.outcome.deinit(allocator);
         }
         t.activities.deinit(allocator);
     }
@@ -4671,10 +5168,11 @@ fn drawActivity(view: tui.View, cols: usize, row: usize, entry: *const Activity,
     var cursor = x + Gutter.step;
     if (cursor >= cols) return;
     const raw = std.mem.trim(u8, entry.name.items, " \t\r\n");
-    const whole = std.mem.trim(u8, entry.detail.items, " \t\r\n");
+    const classified = std.mem.trim(u8, entry.classification.items, " \t\r\n");
+    const whole = if (classified.len > 0) classified else std.mem.trim(u8, entry.detail.items, " \t\r\n");
     // A live row has one line, so it names the first thing looked at and
     // counts the rest until the settled row lists them.
-    const glance: ?Glance = if (std.mem.eql(u8, raw, "Execute")) Glance.of(whole) else null;
+    const glance: ?Glance = if (classified.len == 0 and std.mem.eql(u8, raw, "Execute")) Glance.of(whole) else null;
     const name = if (glance) |g| (if (running) g.first.kind.running() else g.first.kind.label()) else if (running and std.mem.eql(u8, raw, "Execute")) "Running" else raw;
     // The command is the news and the tool name is furniture, so the
     // emphasis follows the detail.
@@ -7767,4 +8265,141 @@ test "thinking evidence keeps the largest request, not the turn total" {
     try testing.expect(o.settled_thinking == null and o.reasoning_bytes > 0);
     o.beginThinking();
     try testing.expect(o.reasoning_bytes == 0 and o.reasoning_tokens == 0 and o.settled_thinking == null);
+}
+
+test "classified execute row renders initial label, outcome, hover peek, and inline fold" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator };
+    defer o.deinit();
+
+    var entry: Activity = .{ .took = 1100, .classify_id = 7, .classify_state = .done };
+    defer entry.name.deinit(testing.allocator);
+    defer entry.detail.deinit(testing.allocator);
+    defer entry.raw_args.deinit(testing.allocator);
+    defer entry.raw_output.deinit(testing.allocator);
+    defer entry.classification.deinit(testing.allocator);
+    defer entry.outcome.deinit(testing.allocator);
+    try entry.name.appendSlice(testing.allocator, "Execute");
+    try entry.detail.appendSlice(testing.allocator, "m.vfs run PRF7m6xj09 bash -c 'tar czf -' · +2 more");
+    try entry.raw_args.appendSlice(testing.allocator, "m.vfs run PRF7m6xj09 bash -c 'tar czf - src/scene3d/f*.zig'\nm.verify integrated zig build scene3d test-scene3d");
+    try entry.raw_output.appendSlice(testing.allocator, "... test-scene3d transitive failure\n+- run python3 failure\n[exited with code 1]");
+    try entry.classification.appendSlice(testing.allocator, "Sync scene3d sources and run test-scene3d");
+    try entry.outcome.appendSlice(testing.allocator, "test-scene3d failed in python3 step");
+
+    var plain: [4096]u8 = undefined;
+    // Collapsed with classification + outcome.
+    try o.drawCommittedFold(80, &entry, false, "", 0, .{});
+    const collapsed = plainText(try o.frameBytes(), &plain);
+    try expectPlain(collapsed, "Execute");
+    try expectPlain(collapsed, "Sync scene3d sources and run test-scene3d");
+    try expectPlain(collapsed, "1.1s");
+    try expectPlain(collapsed, "↳ test-scene3d failed in python3 step");
+
+    // Hover hint on collapsed row.
+    try o.drawCommittedFold(80, &entry, false, "", 0, .{ .hover = true });
+    const hovered = plainText(try o.frameBytes(), &plain);
+    try expectPlain(hovered, "click to expand");
+
+    // Expanded inline fold shows summary, outcome, script, output, and collapse hint.
+    try o.drawCommittedFold(80, &entry, false, "", 0, .{ .open = true });
+    const expanded = plainText(try o.frameBytes(), &plain);
+    try expectPlain(expanded, "outcome: test-scene3d failed in python3 step");
+    try expectPlain(expanded, "summary: m.vfs run PRF7m6xj09");
+    try expectPlain(expanded, "script");
+    try expectPlain(expanded, "m.verify integrated zig build scene3d test-scene3d");
+    try expectPlain(expanded, "output");
+    try expectPlain(expanded, "[exited with code 1]");
+    try expectPlain(expanded, "show less");
+
+    // Hover peek card at narrow 50 columns.
+    const peek_rows = Output.inspectPeekRows(50, 12, &entry, false, false);
+    try testing.expect(peek_rows >= 5 and peek_rows <= 9);
+    const view = try o.beginFrame(50, peek_rows);
+    try Output.drawInspectPeek(view, 50, &entry, false, false);
+    const peek = plainText(try o.frameBytes(), &plain);
+    try expectPlain(peek, "┌ ✗ Execute");
+    try expectPlain(peek, "outcome: test-scene3d failed");
+    try expectPlain(peek, "click row to expand inline");
+}
+
+test "pumpClassifier updates settled execute entry from headless JSONL loop" {
+    const testing = std.testing;
+    _ = classifier_mod;
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    const mock = [_][]const u8{
+        "/bin/sh",
+        "-c",
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *"PHASE: start"*) printf '%s\n' '{"type":"turn","text":"{\"label\":\"Sync scene3d tests\"}"}' ;;
+        \\    *"PHASE: end"*) printf '%s\n' '{"type":"turn","text":"{\"label\":\"Sync scene3d tests\",\"outcome\":\"build.zig fmt passed\"}"}' ;;
+        \\  esac
+        \\done
+        ,
+    };
+    var classifier = classifier_mod.Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .command = &mock });
+    defer classifier.deinit();
+
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{
+        .mode = .tty,
+        .out = &out.writer,
+        .err = &out.writer,
+        .allocator = testing.allocator,
+        .composer = &ed,
+        .classifier = &classifier,
+    };
+    defer o.deinit();
+    try o.beginTurn();
+
+    try o.emit(.{ .tool_start = .{
+        .id = "t1",
+        .name = "execute",
+        .arguments = "{\"script\":\"m.verify build-file zig fmt --check build.zig\"}",
+        .display = "m.verify build-file zig fmt --check build.zig",
+    } });
+    try testing.expectEqual(@as(usize, 1), o.tty.active);
+    const cid = o.tty.activities.items[0].classify_id;
+    try testing.expect(cid != 0);
+
+    // Wait for initial classification while still running.
+    var tries: usize = 0;
+    while (o.tty.activities.items[0].classification.items.len == 0 and tries < 200) : (tries += 1) {
+        try o.pumpClassifier();
+        if (o.tty.activities.items[0].classification.items.len == 0) try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqualStrings("Sync scene3d tests", o.tty.activities.items[0].classification.items);
+
+    // Finish the tool; end classification arrives into the settled journal entry.
+    try o.emit(.{ .tool_end = .{ .id = "t1", .name = "execute", .ok = true, .output = "all clean\n" } });
+    try testing.expect(o.tty.journal.entries.items.len >= 1);
+    const settled = &o.tty.journal.entries.items[o.tty.journal.entries.items.len - 1];
+    try testing.expectEqual(cid, settled.item.activity.entry.classify_id);
+
+    tries = 0;
+    while (settled.item.activity.entry.outcome.items.len == 0 and tries < 200) : (tries += 1) {
+        try o.pumpClassifier();
+        if (settled.item.activity.entry.outcome.items.len == 0) try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqualStrings("Sync scene3d tests", settled.item.activity.entry.classification.items);
+    try testing.expectEqualStrings("build.zig fmt passed", settled.item.activity.entry.outcome.items);
+    try testing.expectEqualStrings("all clean", settled.item.activity.entry.raw_output.items);
+
+    // Hover sets hovered_inspect, click toggles inline fold, leave clears peek.
+    const screen: tui.Size = .{ .cols = 80, .rows = 24 };
+    try o.pointer(screen, .{ .above = 1, .visible = 20, .hover_col = 4 });
+    try testing.expectEqual(@as(?u64, cid), o.tty.hovered_inspect);
+    try testing.expect(settled.item.activity.fold.hover);
+    try o.pointer(screen, .{ .above = 1, .visible = 20, .click = true, .click_col = 4 });
+    try testing.expect(settled.item.activity.fold.open);
+    try o.pointer(screen, .{ .above = null, .visible = 20, .hover_col = null });
+    try testing.expectEqual(@as(?u64, null), o.tty.hovered_inspect);
+    try testing.expect(!settled.item.activity.fold.hover);
 }

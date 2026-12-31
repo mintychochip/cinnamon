@@ -262,7 +262,7 @@ each one came from:
 
 The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
 `anthropic`, or `responses`, for a custom endpoint), `mode`, `thinking`, `trace` (`on`
-or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `sandbox` and `sandbox-network` (`on` or `off`), `isolation`, `agy-approval` (`ask`, `auto`, or `full`), `skills` (`project`, `all`, or `off`), `compaction`, `limit-tokens` and `limit-cost` ([spending limits](#spending-limits)), `hedge`, `hedge-role` and `hedge-after` ([hedging a slow first token](#hedging-a-slow-first-token)), `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
+or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `sandbox` and `sandbox-network` (`on` or `off`), `isolation`, `agy-approval` (`ask`, `auto`, or `full`), `skills` (`project`, `all`, or `off`), `compaction`, `limit-tokens` and `limit-cost` ([spending limits](#spending-limits)), `hedge`, `hedge-role` and `hedge-after` ([hedging a slow first token](#hedging-a-slow-first-token)), `classify`, `classify-provider` and `classify-model` ([tool classification](#tool-classification)), `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and
@@ -271,7 +271,7 @@ endpoint still never receives a catalog credential; its key, when it
 needs one, comes from `CINNAMON_API_KEY`.
 
 Flags win over settings, and so do `CINNAMON_PROVIDER`, `CINNAMON_MODEL`,
-`CINNAMON_BASE_URL`, `CINNAMON_MODE`, `CINNAMON_THINKING`, `CINNAMON_SKILLS` and `CINNAMON_TRACE`, each for a single run. Choosing a
+`CINNAMON_BASE_URL`, `CINNAMON_MODE`, `CINNAMON_THINKING`, `CINNAMON_SKILLS`, `CINNAMON_TRACE`, `CINNAMON_CLASSIFY`, `CINNAMON_CLASSIFY_PROVIDER` and `CINNAMON_CLASSIFY_MODEL`, each for a single run. Choosing a
 provider or endpoint for one run inherits nothing saved, model
 included, which is also why subagents keep their parent's exact
 provider and model unless a role says otherwise.
@@ -490,6 +490,23 @@ models and which was picked, then its commands and result. It also lists every
 another terminal; it sees every session that shares its state directory,
 from the moment it starts. It listens on this machine only, at an address with a
 random token, and keeps everything in memory.
+
+### Tool classification
+
+In interactive chat, hovering or clicking any `Execute` row opens its full
+script, summary, and output tail with no extra setup or model calls. To also
+have a separate headless `cinnamon --serve` process label each `Execute` call
+when it starts and summarize its outcome when it finishes, turn classification
+on:
+
+    cmn settings set classify on
+    cmn settings set classify-provider groq
+    cmn settings set classify-model MODEL
+
+Without `classify-provider` or `classify-model`, the classifier uses the
+session's active model (and follows `/model` switches). `CINNAMON_CLASSIFY`,
+`CINNAMON_CLASSIFY_PROVIDER` and `CINNAMON_CLASSIFY_MODEL` override the saved
+values for a single run.
 
 ### Decision models
 
