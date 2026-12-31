@@ -271,7 +271,7 @@ const Stream = struct {
             if (member(body, "usage")) |u| s.usage(u, mine);
             if (!mine) return;
             const step = string(body, "step_type") orelse return;
-            if (eql(step, "tool")) return s.tool(body);
+            if (eql(step, "tool") or eql(step, "subagent")) return s.tool(body);
             if (!eql(step, "agent_response")) return;
             const delta = string(body, "text_delta") orelse return;
             // Every reply ends in a newline of its own.
@@ -303,7 +303,7 @@ const Stream = struct {
         const raw = string(body, "tool_name") orelse string(info, "name") orelse "tool";
         const name = label(raw);
         const call = try std.fmt.allocPrint(s.arena, "step-{d}", .{index.integer});
-        const params = member(info, "parameters");
+        const params = member(info, "parameters") orelse firstSubagent(body);
         if (!(try s.active.getOrPut(s.arena, index.integer)).found_existing) {
             s.result.tool_calls += 1;
             s.result.text.clearRetainingCapacity();
@@ -320,7 +320,7 @@ const Stream = struct {
         var ok = eql(state, "DONE");
         var output = string(info, "output") orelse "";
         if (member(info, "error")) |e| output = string(e, "message") orelse output;
-        if (eql(raw, "run_command")) output = try shellOutput(s.arena, output, &ok);
+        if (eql(raw, "run_command")) output = try shellOutput(s.arena, output, null, &ok);
         try s.out.emit(.{ .tool_end = .{ .id = call, .name = name, .ok = ok, .output = output } });
         if (s.active.count() == 0 and s.out.composer != null) try s.out.beginRequest();
     }
@@ -347,11 +347,30 @@ const Stream = struct {
 pub fn detail(arena: Allocator, cwd: []const u8, params: ?std.json.Value) !?[]const u8 {
     const p = params orelse return null;
     if (string(p, "CommandLine")) |command| return try script.summarizeShell(arena, command);
-    for ([_][]const u8{ "Query", "query", "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "Url", "url", "Description", "description", "Prompt", "prompt" }) |field| {
+    for ([_][]const u8{ "Query", "query", "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "Url", "url", "Description", "description", "Prompt", "prompt", "initial_prompt" }) |field| {
         const value = string(p, field) orelse continue;
-        if (try muse.cleanLabel(arena, within(cwd, value))) |text| return text;
+        const text = try muse.cleanLabel(arena, within(cwd, value)) orelse continue;
+        const first = count(p, "StartLine");
+        if (first == 0) return text;
+        const last = count(p, "EndLine");
+        return if (last > first) try std.fmt.allocPrint(arena, "{s}:{d}-{d}", .{ text, first, last }) else try std.fmt.allocPrint(arena, "{s}:{d}", .{ text, first });
     }
+    // `kill` and "<conversation>/task-8", where only the end is telling.
+    if (string(p, "Action")) |action| if (string(p, "TaskId")) |task|
+        return muse.cleanLabel(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ action, std.fs.path.basename(task) }));
+    if (string(p, "toolSummary")) |summary| if (try muse.cleanLabel(arena, summary)) |text| return text;
+    // A tool this doesn't know says more with an argument than without.
+    if (p == .object) for (p.object.values()) |value| {
+        if (value == .string) if (try muse.cleanLabel(arena, within(cwd, value.string))) |text| return text;
+    };
     return null;
+}
+
+/// Headless agy reports a subagent as a step of its own kind, with what it
+/// was asked in place of parameters.
+fn firstSubagent(body: std.json.Value) ?std.json.Value {
+    const all = member(member(body, "subagent_info") orelse return null, "subagents") orelse return null;
+    return if (all == .array and all.array.items.len > 0) all.array.items[0] else null;
 }
 
 pub fn within(cwd: []const u8, path: []const u8) []const u8 {
@@ -379,20 +398,45 @@ pub fn label(tool: []const u8) []const u8 {
 
 /// A command's step is done even when the command failed, and only the
 /// text says so: "Command exited with code 3.\n\nCommand output:\nhi\r\n".
-pub fn shellOutput(arena: Allocator, text: []const u8, ok: *bool) error{OutOfMemory}![]const u8 {
-    const rest = std.mem.cutPrefix(u8, text, "Command exited with code ") orelse return text;
-    const dot = std.mem.findScalar(u8, rest, '.') orelse return text;
-    const code = std.fmt.parseInt(i32, rest[0..dot], 10) catch return text;
-    const mark = "Command output:\n";
-    var out: std.ArrayList(u8) = .empty;
-    if (std.mem.find(u8, rest, mark)) |at| for (rest[at + mark.len ..]) |c| {
-        if (c != '\r') try out.append(arena, c);
-    };
-    if (code != 0) {
-        ok.* = false;
-        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
-        try out.print(arena, "[exited with code {d}]", .{code});
+/// A slow command puts its duration ahead of that, and a long one a notice
+/// about the file with all of its output. `exit` is the code when agy also
+/// gives it as a number, for wording this doesn't know.
+pub fn shellOutput(arena: Allocator, text: []const u8, exit: ?i64, ok: *bool) error{OutOfMemory}![]const u8 {
+    var rest = text;
+    var full: ?[]const u8 = null;
+    if (std.mem.startsWith(u8, rest, "The tool's output was truncated")) {
+        const mark = "output truncated:\n";
+        if (std.mem.find(u8, rest, mark)) |at| {
+            const notice = rest[0..at];
+            const scheme = "file://";
+            if (std.mem.find(u8, notice, scheme)) |from| {
+                const path = notice[from + scheme.len ..];
+                full = std.mem.trimEnd(u8, path[0 .. std.mem.findAny(u8, path, " \r\n") orelse path.len], ".");
+            }
+            rest = rest[at + mark.len ..];
+        }
     }
+    if (std.mem.startsWith(u8, rest, "Duration: ")) if (std.mem.findScalar(u8, rest, '\n')) |end| {
+        rest = rest[end + 1 ..];
+    };
+    var code = exit;
+    var known = true;
+    if (std.mem.cutPrefix(u8, rest, "Command exited with code ")) |after| {
+        const dot = std.mem.findScalar(u8, after, '.') orelse after.len;
+        code = std.fmt.parseInt(i64, after[0..dot], 10) catch code;
+    } else if (std.mem.startsWith(u8, rest, "Command was terminated")) {
+        code = -1;
+    } else known = false;
+
+    const mark = "Command output:\n";
+    const body = if (!known) text else if (std.mem.find(u8, rest, mark)) |at| rest[at + mark.len ..] else "";
+    var out: std.ArrayList(u8) = .empty;
+    for (body) |c| if (c != '\r') try out.append(arena, c);
+    const failed = if (code) |c| c != 0 else false;
+    if (failed) ok.* = false;
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n' and (failed or known and full != null)) try out.append(arena, '\n');
+    if (known) if (full) |path| try out.print(arena, "[full output in {s}]{s}", .{ path, if (failed) "\n" else "" });
+    if (failed) if (code.? < 0) try out.appendSlice(arena, "[stopped]") else try out.print(arena, "[exited with code {d}]", .{code.?});
     return out.items;
 }
 
@@ -471,6 +515,63 @@ test "an agy turn becomes rows, an answer and usage" {
         try testing.expect(std.mem.find(u8, shown, wanted) != null);
     try testing.expect(std.mem.find(u8, shown, "subagent talking") == null);
     try testing.expect(std.mem.find(u8, shown, "\"ok\":true") == null);
+}
+
+test "a failed agy command shows as failed, however agy words it" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const notice = "The tool's output was truncated due to being too long. You can find the full output in a file at file:///h/steps/6/output.txt.\n\nHere is a preview with the middle of the output truncated:\n";
+    // As agy 1.6.7 wrote them, shortened.
+    const cases = [_]struct { []const u8, ?i64, bool, []const u8 }{
+        .{ "Command exited with code 0.\n\nCommand output:\na\r\nb\r\n", 0, true, "a\nb\n" },
+        .{ "Command exited with code 0.\n\nNo output from the command.", null, true, "" },
+        .{ "Command exited with code 137.\n\nNo output from the command.", null, false, "[exited with code 137]" },
+        .{ "Duration: 3s\nCommand exited with code 0.\n\nCommand output:\ndone\r\n", null, true, "done\n" },
+        .{ "Duration: 1m3s\nCommand exited with code 2.\n\nCommand output:\nno\r\n", null, false, "no\n[exited with code 2]" },
+        .{ notice ++ "Command exited with code 1.\n\nCommand output:\n1\r\n<truncated 7 of 9 bytes from the middle of the output>\n9", null, false, "1\n<truncated 7 of 9 bytes from the middle of the output>\n9\n[full output in /h/steps/6/output.txt]\n[exited with code 1]" },
+        .{ notice ++ "Command exited with code 0.\n\nCommand output:\n1\r\n", null, true, "1\n[full output in /h/steps/6/output.txt]" },
+        .{ "Command was terminated by signal or canceled.\n\nNo output from the command.", null, false, "[stopped]" },
+        // Wording from some later agy keeps its text, and the number decides.
+        .{ "Finished: 4", 4, false, "Finished: 4\n[exited with code 4]" },
+        .{ "Finished", null, true, "Finished" },
+        // What a command prints can't pass for agy's own words.
+        .{ "Command exited with code 0.\n\nCommand output:\nCommand exited with code 9.\n", null, true, "Command exited with code 9.\n" },
+    };
+    for (cases) |case| {
+        var ok = true;
+        try testing.expectEqualStrings(case[3], try shellOutput(arena, case[0], case[1], &ok));
+        try testing.expectEqual(case[2], ok);
+    }
+}
+
+test "every agy tool says what it was pointed at" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "{\"Path\":\"/w/a.txt\"}", "a.txt" },
+        .{ "{\"EndLine\":3,\"Path\":\"/w/a.txt\",\"StartLine\":2}", "a.txt:2-3" },
+        .{ "{\"Action\":\"kill\",\"TaskId\":\"8e7d-c6/task-8\"}", "kill task-8" },
+        .{ "{\"Action\":\"list\"}", "list" },
+        .{ "{\"Role\":\"Reader\",\"Prompt\":\"Read it\"}", "Read it" },
+        .{ "{\"N\":1,\"Selector\":\"#go\",\"toolSummary\":\"Press Go\"}", "Press Go" },
+        .{ "{\"N\":1,\"Selector\":\"#go\"}", "#go" },
+    }) |case| try testing.expectEqualStrings(case[1], (try detail(arena, "/w", try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{}))).?);
+    try testing.expect(try detail(arena, "/w", try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"N\":1}", .{})) == null);
+
+    var written: Io.Writer.Allocating = .init(arena);
+    var out: Output = .{ .mode = .json, .out = &written.writer, .err = &written.writer, .allocator = arena };
+    var result: Result = .{};
+    var stream: Stream = .{ .arena = arena, .out = &out, .result = &result };
+    for ([_][]const u8{ "ACTIVE", "DONE" }) |state| try stream.feed(try std.fmt.allocPrint(arena,
+        \\{{"event":"step_update","step_update":{{"step_index":19,"state":"{s}","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{{"subagents":[{{"role":"Code Reader","initial_prompt":"Read a.py"}}]}}}}}}
+        \\
+    , .{state}));
+    try testing.expectEqual(1, result.tool_calls);
+    try testing.expect(std.mem.find(u8, written.written(), "\"display\":\"Read a.py\"") != null);
 }
 
 test "an agy failure keeps its first line, and a prompt survives quoting" {

@@ -462,7 +462,14 @@ const Exchange = struct {
                 if (ok) try t.changed(part);
             } else if (member(part, "content")) |c| output = string(c, "text") orelse output;
         };
-        if (eql(raw, "run_command")) output = try antigravity.shellOutput(t.arena, output, &ok);
+        const reported = member(u, "rawOutput");
+        if (reported) |r| if (output.len == 0 and !eql(raw, "edit_file") and !eql(raw, "write_file")) {
+            output = if (r == .string) r.string else string(r, "output") orelse "";
+        };
+        if (eql(raw, "run_command")) {
+            const code = if (reported) |r| member(r, "exit_code") else null;
+            output = try antigravity.shellOutput(t.arena, output, if (code) |c| (if (c == .integer) c.integer else null) else null, &ok);
+        }
         try t.out.emit(.{ .tool_end = .{ .id = id, .name = name, .ok = ok, .output = output } });
         if (t.active.count() == 0 and t.out.composer != null) try t.out.beginRequest();
     }
