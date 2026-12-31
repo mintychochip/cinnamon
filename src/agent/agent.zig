@@ -684,6 +684,9 @@ pub const Agent = struct {
         a.planning.beginTurn();
         a.unchecked = .{};
         a.stakes = .{};
+        // Once a user turn, before its first request. A subagent shares
+        // the output and mustn't clear the main turn's evidence.
+        if (a.depth == 0) a.out.beginThinking();
         const before_prompt = a.body.writer.end;
         // A planning suggestion judged here, from the prompt alone, so it
         // costs no request. Only the agent with the user gets one: a
@@ -1341,6 +1344,10 @@ pub const Agent = struct {
                 return a.provider.fail("{s}", .{result.failure orelse "the client stopped without an answer"});
             }
             try a.message("assistant", result.text.items);
+            // One client turn's final count, once. A client doesn't
+            // split its tool loop into requests, so this is the finest
+            // evidence it offers; guidance counts as its own request.
+            a.out.finishThinking(result.settled_thinking, result.reasoning_tokens);
             if (!a.usesAgy() and !result.model_used) a.out.warn("muse didn't report using {s}; cmn models muse-code lists its models", .{a.config.model});
             if (a.out.composer != null) {
                 try a.out.modelProgress(false, result.tokens.output);
@@ -1535,7 +1542,10 @@ pub const Agent = struct {
         // generic 400 or 422; retry that validation failure once without
         // it, rather than maintaining a provider allowlist that custom and
         // local endpoints wouldn't fit anyway.
-        var ask_usage = a.config.protocol == .chat and (a.trace != null or (a.budget != null and a.budget.?.active()) or a.out.showsStats() or (a.no_tools and a.out.mode == .json)) and !a.stream_options_rejected;
+        // The footer also needs it on auto, stats shown or not: reasoning
+        // tokens may be the only evidence of the level a provider chose.
+        // The thinking fields themselves stay exactly as auto left them.
+        var ask_usage = a.config.protocol == .chat and (a.trace != null or (a.budget != null and a.budget.?.active()) or a.out.showsStats() or (a.out.composer != null and !reply.silent and a.config.thinking == .auto) or (a.no_tools and a.out.mode == .json)) and !a.stream_options_rejected;
         const asked_usage = ask_usage;
         var cap = a.cap;
         if (inject_cache) {
@@ -1611,6 +1621,20 @@ pub const Agent = struct {
             a.measured = .{ .tokens = n, .bytes = end };
             a.out.contextUsed(n +| (reply.tokens.output orelse 0));
         };
+        // The stream's usage objects are cumulative and `Reply` kept the
+        // last, so this request closes exactly once here. Silent work
+        // (compaction) isn't the user's turn, even mid-turn.
+        if (!reply.silent) {
+            // Anthropic always marks thinking with a block, even when
+            // it omits the text, so no block means Auto chose not to
+            // think. Other protocols can hide reasoning entirely.
+            const thought = for (reply.segments.items) |seg| {
+                if (seg.kind == .thinking or seg.kind == .redacted) break true;
+            } else false;
+            const settled: ?thinking.Level = reply.settled_thinking orelse
+                if (a.config.protocol == .anthropic and !thought) .off else null;
+            a.out.finishThinking(settled, reply.tokens.reasoning);
+        }
         if (a.trace) |t| t.recordUsage(arena, a.io, &a.config, reply.tokens, reply.tier) catch |err|
             a.out.warn("usage not saved ({t})", .{err});
     }

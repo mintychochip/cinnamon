@@ -19,6 +19,7 @@ const image = @import("../ui/image.zig");
 const change = @import("../tools/change.zig");
 const stopTree = @import("../tools/tools.zig").killTree;
 const antigravity = @import("antigravity.zig");
+const thinking = @import("thinking.zig");
 const muse = @import("muse.zig");
 const member = muse.member;
 const string = muse.string;
@@ -226,8 +227,15 @@ const Exchange = struct {
             try Link.set(t.gpa, &l.level, now);
         }
         const wanted = if (turn.level != .auto) @tagName(turn.level) else if (named) |level| @tagName(level) else l.level orelse return true;
-        if (now) |level| if (eql(level, wanted)) return true;
-        return try t.option(session, "thought_level", wanted) != null;
+        const settled = if (now) |level| eql(level, wanted) else false;
+        if (!settled and try t.option(session, "thought_level", wanted) == null) return false;
+        // agy confirmed the level, auto's own default included, so the
+        // footer can name it before the prompt even goes out.
+        if (thinking.Level.parse(wanted)) |level| if (level != .auto) {
+            t.result.settled_thinking = level;
+            t.out.noteThinking(level, null);
+        };
+        return true;
     }
 
     fn option(t: *Exchange, session: []const u8, name: []const u8, value: []const u8) !?Value {
@@ -464,6 +472,7 @@ const Exchange = struct {
         k.input = count(u, "inputTokens") +| k.cache_read.? +| k.cache_write.?;
         k.output = count(u, "outputTokens");
         k.reasoning = count(u, "thoughtTokens");
+        if (member(u, "thoughtTokens") != null) t.result.reasoning_tokens = k.reasoning;
         k.total = k.input.? +| k.output.?;
     }
 };
@@ -568,6 +577,7 @@ test "ACP updates become rows, diffs, an answer and usage" {
     try testing.expectEqual(1048576, result.window.?);
     try testing.expectEqual(40, result.tokens.input.?);
     try testing.expectEqual(44, result.tokens.total.?);
+    try testing.expectEqual(2, result.reasoning_tokens.?);
     const shown = written.written();
     for ([_][]const u8{ "hi\\n[exited with code 3]", "\"display\":\"n.txt\"" }) |wanted|
         try testing.expect(std.mem.find(u8, shown, wanted) != null);

@@ -16,6 +16,7 @@ const watch = @import("watch.zig");
 const image_files = @import("image.zig");
 const lsp = @import("../tools/lsp.zig");
 const plan_mod = @import("../agent/plan.zig");
+const thinking = @import("../provider/thinking.zig");
 const Writer = std.Io.Writer;
 const Pin = @import("pin.zig").Pin;
 
@@ -98,6 +99,19 @@ pub const Output = struct {
     pin: Pin = .{},
     pin_io: ?std.Io = null,
     pin_graphic: ?u24 = null,
+    /// This turn's evidence for how hard the provider actually thought,
+    /// for the footer's icon when the user left the level on auto. The
+    /// counts are the largest single request's, never a turn total: a
+    /// long tool loop at low effort isn't a maximum-effort decision.
+    /// Bytes arrive live with reasoning events; tokens and an explicit
+    /// level come from finished replies, or earlier when a stream names
+    /// its effort up front. Silent requests never reach here.
+    reasoning_bytes: usize = 0,
+    reasoning_tokens: u64 = 0,
+    current_reasoning_bytes: usize = 0,
+    /// The level the provider said it used. Never `.auto`: that's the
+    /// absence of an answer, not one.
+    settled_thinking: ?thinking.Level = null,
 
     pub const Shading = theme.Shading;
     pub const Mode = enum { text, json, tty, agent, acp };
@@ -114,7 +128,44 @@ pub const Output = struct {
     };
     pub const TokensSource = struct { ctx: *anyopaque, get: *const fn (*anyopaque) ?u64 };
 
+    pub fn beginThinking(o: *Output) void {
+        o.reasoning_bytes = 0;
+        o.reasoning_tokens = 0;
+        o.current_reasoning_bytes = 0;
+        o.settled_thinking = null;
+    }
+
+    /// An effort a stream named, possibly before its reasoning arrives.
+    /// Tokens here would be premature, so callers pass null.
+    pub fn noteThinking(o: *Output, level: ?thinking.Level, tokens: ?u64) void {
+        if (tokens) |n| o.reasoning_tokens = @max(o.reasoning_tokens, n);
+        if (level) |l| if (l != .auto) {
+            // One request that didn't think can't erase another that
+            // did, whichever order the tool loop ran them in.
+            if (l != .off or (o.reasoning_bytes == 0 and o.reasoning_tokens == 0))
+                o.settled_thinking = l;
+        };
+    }
+
+    /// Thinking a provider won't show still has a size: an empty block
+    /// and its encrypted signature are evidence, even with no text.
+    pub fn noteReasoningBytes(o: *Output, bytes: usize) void {
+        // A later request that thinks outranks an earlier one that didn't.
+        if (bytes > 0 and o.settled_thinking == .off) o.settled_thinking = null;
+        o.current_reasoning_bytes +|= bytes;
+        o.reasoning_bytes = @max(o.reasoning_bytes, o.current_reasoning_bytes);
+    }
+    /// One request is over. Its reasoning keeps only the largest
+    /// request's evidence, and the next request starts its own count.
+    pub fn finishThinking(o: *Output, level: ?thinking.Level, tokens: ?u64) void {
+        o.noteThinking(level, tokens);
+        o.current_reasoning_bytes = 0;
+    }
+
     pub fn emit(o: *Output, event: Event) Writer.Error!void {
+        // Before the mode's own handling, which may fold a reasoning
+        // chunk into a phase that's already showing and drop the text.
+        if (event == .reasoning) o.noteReasoningBytes(event.reasoning.len);
         switch (o.mode) {
             .text => try o.emitText(event),
             .json => {
@@ -6743,4 +6794,45 @@ test "shifted scrolling leaves the same screen as painting it whole" {
             try o.commitFrame();
         }
     }
+}
+
+test "thinking evidence keeps the largest request, not the turn total" {
+    const testing = std.testing;
+    var buf: [4096]u8 = undefined;
+    var written = Writer.fixed(&buf);
+    var o: Output = .{ .mode = .tty, .out = &written, .err = &written, .allocator = testing.allocator };
+    defer o.deinit();
+    // The second chunk folds into a phase that's already thinking, so
+    // the transcript drops its text; the byte count still earns it.
+    try o.emit(.{ .reasoning = "first " });
+    try o.emit(.{ .reasoning = "thought" });
+    try testing.expectEqual(13, o.reasoning_bytes);
+    o.finishThinking(null, 40);
+    // A long tool loop of small requests must not escalate into max.
+    for (0..20) |_| {
+        try o.emit(.{ .reasoning = "small" });
+        o.finishThinking(null, 2);
+    }
+    try testing.expectEqual(13, o.reasoning_bytes);
+    try testing.expectEqual(40, o.reasoning_tokens);
+    try o.emit(.{ .reasoning = "a considerably longer single request" });
+    o.finishThinking(.high, 9);
+    o.noteThinking(.auto, null);
+    try testing.expectEqual(36, o.reasoning_bytes);
+    try testing.expectEqual(40, o.reasoning_tokens);
+    try testing.expectEqual(thinking.Level.high, o.settled_thinking.?);
+    // Think, then no-think: the later plain request keeps the evidence.
+    o.beginThinking();
+    try o.emit(.{ .reasoning = "thought about it" });
+    o.finishThinking(null, null);
+    o.finishThinking(.off, null);
+    try testing.expect(o.settled_thinking == null and o.reasoning_bytes > 0);
+    // And the reverse: a plain request first settles off, until one thinks.
+    o.beginThinking();
+    o.finishThinking(.off, null);
+    try testing.expectEqual(thinking.Level.off, o.settled_thinking.?);
+    try o.emit(.{ .reasoning = "now it thinks" });
+    try testing.expect(o.settled_thinking == null and o.reasoning_bytes > 0);
+    o.beginThinking();
+    try testing.expect(o.reasoning_bytes == 0 and o.reasoning_tokens == 0 and o.settled_thinking == null);
 }

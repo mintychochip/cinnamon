@@ -29,6 +29,7 @@ const notify = @import("notify.zig");
 const secrets = @import("secrets.zig");
 const image = @import("image.zig");
 const logos = @import("logos.zig");
+const celestial = @import("celestial.zig");
 const model_name = @import("model_name.zig");
 const Job = @import("../config/settings_job.zig").Job;
 const window_job_ms = 10_000;
@@ -185,41 +186,167 @@ pub fn shellCommand(text: []const u8) ?[]const u8 {
 /// prompt doesn't re-parse or re-rasterize anything.
 const Footer = struct {
     icon: ?logos.Icon,
+    body: ?celestial.Icon,
     known: ?[]const u8 = null,
     text: []const u8 = "",
     shown: ?tui.Icon = null,
+    detail: []const u8 = "",
+    detail_icon: ?tui.Icon = null,
+    agent: ?*Agent = null,
+    level: ?thinking.Level = null,
+    settled: ?thinking.Level = null,
+    mode: []const u8 = "",
+    detail_buf: [64]u8 = undefined,
+    phase_ms: f64 = 0,
+    last_ms: ?i64 = null,
+    last_icon_ms: ?i64 = null,
+    shown_level: ?thinking.Level = null,
 
     fn init(gpa: Allocator, env: *const std.process.Environ.Map) Footer {
-        return .{ .icon = if (logos.graphics(env)) logos.Icon.init(gpa) else null };
+        const graphics = logos.graphics(env);
+        return .{
+            .icon = if (graphics) logos.Icon.init(gpa) else null,
+            .body = if (graphics) celestial.Icon.init(gpa) else null,
+        };
     }
 
     fn deinit(f: *Footer) void {
         if (f.icon) |*icon| icon.deinit();
+        if (f.body) |*body| body.deinit();
     }
 
     fn apply(f: *Footer, ed: *tui.Editor, connection: *Connection, agent: *Agent) !void {
         const chrome = if (ed.chrome) |*c| c else return;
+        f.agent = agent;
+        ed.footer_animation = .{ .ctx = f, .interval_ms = if (f.body != null) 160 else 0, .update = animate };
         if (connection.problem != null) {
             chrome.footer_left = try sandbox.footer(connection.auth.arena, connection.label);
             chrome.footer_icon = null;
+            chrome.footer_detail = "";
+            chrome.footer_detail_icon = null;
             f.known = null;
             return;
         }
         if (f.known == null or f.known.?.ptr != connection.label.ptr) {
             f.known = connection.label;
-            f.text = try sandbox.footer(connection.auth.arena, connection.label);
             f.shown = null;
+            f.detail = "";
+            f.detail_icon = null;
+            f.level = null;
+            f.settled = null;
+            f.mode = "";
+            const arena = connection.auth.arena;
+            // A logo earns the model's display name; a custom endpoint
+            // keeps its exact ID and still gets the celestial body.
+            var name: ?[]const u8 = null;
             if (f.icon) |*icon| if (try icon.show(agent.config.id)) |shown| {
                 f.shown = shown;
-                const arena = connection.auth.arena;
-                const name = try model_name.display(arena, agent.config.model);
-                f.text = try sandbox.footer(arena, try suffix(arena, name, &agent.config, agent.thinkingLevel()));
+                name = try model_name.display(arena, agent.config.model);
             };
+            const base = name orelse try std.fmt.allocPrint(arena, "{s}/{s}", .{ agent.config.id, agent.config.model });
+            const level = agent.thinkingLevel();
+            if (agent.config.thinkingLevels().len == 0) {
+                f.text = try sandbox.footer(arena, try suffix(arena, base, &agent.config, level));
+            } else {
+                // The level travels separately so its body can sit
+                // beside the word and the pair can outlive clipping.
+                f.text = try sandbox.footer(arena, base);
+                f.level = level;
+                f.mode = if (agent.config.mode == .none) "" else @tagName(agent.config.mode);
+                f.writeDetail(level);
+                if (f.body) |*body| f.detail_icon = try body.show(level, f.frame());
+            }
         }
         chrome.footer_left = f.text;
         chrome.footer_icon = f.shown;
+        chrome.footer_detail = f.detail;
+        chrome.footer_detail_icon = f.detail_icon;
+    }
+
+    fn frame(f: *const Footer) i64 {
+        return @intFromFloat(@floor(f.phase_ms / 160));
+    }
+
+    fn writeDetail(f: *Footer, shown: thinking.Level) void {
+        _ = f.level orelse return;
+        // Once Auto settles, the word itself becomes that level.
+        f.detail = if (f.mode.len > 0)
+            std.fmt.bufPrint(&f.detail_buf, "{t} · {s}", .{ shown, f.mode }) catch @tagName(shown)
+        else
+            @tagName(shown);
+    }
+
+    fn animate(ctx: *anyopaque, chrome: *tui.Chrome, now: i64) anyerror!void {
+        const f: *Footer = @ptrCast(@alignCast(ctx));
+        const agent = f.agent orelse return;
+        const chosen = f.level orelse return;
+        if (f.last_ms) |last| {
+            const dt: f64 = @floatFromInt(@min(500, @max(0, now - last)));
+            // The prototype's clock was tuned for a closeup; at two
+            // cells it needs to run well over twice as fast before the
+            // motion reads at all. A turn hurries the same clock.
+            f.phase_ms += dt * if (agent.in_turn) @as(f64, 6.5) else 2.6;
+        }
+        f.last_ms = now;
+        var shown = chosen;
+        if (chosen == .auto) {
+            if (agent.in_turn and agent.out.reasoning_bytes == 0 and agent.out.reasoning_tokens == 0 and agent.out.settled_thinking == null)
+                f.settled = null;
+            if (settledLevel(agent.config.thinkingLevels(), agent.out.settled_thinking, agent.out.reasoning_bytes, agent.out.reasoning_tokens)) |level|
+                f.settled = level;
+            if (f.settled) |level| shown = level;
+        }
+        f.writeDetail(shown);
+        chrome.footer_detail = f.detail;
+        // The turn clock runs faster, but the wire doesn't: one image
+        // per 160ms of real time however often output redraws. A level
+        // settling is worth showing at once.
+        if (f.body) |*body| if (f.shown_level != shown or f.last_icon_ms == null or now - f.last_icon_ms.? >= 160) {
+            f.shown_level = shown;
+            f.last_icon_ms = now;
+            f.detail_icon = try body.show(shown, f.frame());
+            chrome.footer_detail_icon = f.detail_icon;
+        };
     }
 };
+
+/// What provider Auto settled into. An effort the provider echoes
+/// wins outright; otherwise the reasoning it actually streamed maps
+/// to the nearest level this model offers, and no evidence leaves
+/// the nebula alone rather than guessing.
+fn settledLevel(offered: []const thinking.Level, explicit: ?thinking.Level, bytes: usize, tokens: u64) ?thinking.Level {
+    if (explicit) |level| return level;
+    const volume = @max(tokens, bytes / 4);
+    if (volume == 0) return null;
+    const wanted: thinking.Level = if (volume < 150)
+        .minimal
+    else if (volume < 600)
+        .low
+    else if (volume < 2000)
+        .medium
+    else if (volume < 6000)
+        .high
+    else if (volume < 14000)
+        .xhigh
+    else
+        .max;
+    var best: ?thinking.Level = null;
+    for (offered) |level| {
+        if (level == .off or level == .auto) continue;
+        if (best == null or @abs(@as(i16, @backingInt(level)) - @backingInt(wanted)) <
+            @abs(@as(i16, @backingInt(best.?)) - @backingInt(wanted))) best = level;
+    }
+    return best;
+}
+
+test "provider Auto settles from echoed effort first, then streamed reasoning" {
+    const levels = [_]thinking.Level{ .off, .low, .medium, .high, .xhigh, .max };
+    try std.testing.expectEqual(@as(?thinking.Level, null), settledLevel(&levels, null, 0, 0));
+    try std.testing.expectEqual(@as(?thinking.Level, .low), settledLevel(&levels, null, 400, 0));
+    try std.testing.expectEqual(@as(?thinking.Level, .high), settledLevel(&levels, null, 0, 3000));
+    try std.testing.expectEqual(@as(?thinking.Level, .medium), settledLevel(&levels, .medium, 999999, 999999));
+    try std.testing.expectEqual(@as(?thinking.Level, .on), settledLevel(&.{ .off, .on }, null, 100000, 0));
+}
 
 const ModalRouter = struct {
     settings: tui.Modal,

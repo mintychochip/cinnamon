@@ -260,10 +260,12 @@ const Stream = struct {
             r.session = string(root, "conversation_id") orelse r.session;
             s.cwd = string(body, "cwd") orelse "";
         } else if (eql(kind, "step_update")) {
-            if (member(body, "usage")) |u| s.usage(u);
             // A subagent's steps are numbered on their own, and its text
-            // isn't the answer.
-            if (r.session) |mine| if (string(body, "conversation_id")) |theirs| if (!eql(mine, theirs)) return;
+            // isn't the answer. Its usage still belongs on the bill, but
+            // not in the main model's reasoning count.
+            const mine = if (r.session) |session| if (string(body, "conversation_id")) |theirs| eql(session, theirs) else true else true;
+            if (member(body, "usage")) |u| s.usage(u, mine);
+            if (!mine) return;
             const step = string(body, "step_type") orelse return;
             if (eql(step, "tool")) return s.tool(body);
             if (!eql(step, "agent_response")) return;
@@ -321,7 +323,7 @@ const Stream = struct {
 
     /// Per request; the closing total covers the whole conversation once
     /// it's resumed. agy counts cached input apart from the rest.
-    fn usage(s: *Stream, u: std.json.Value) void {
+    fn usage(s: *Stream, u: std.json.Value, mine: bool) void {
         const t = &s.result.tokens;
         const cached = count(u, "cache_read_tokens");
         const input = count(u, "input_tokens") +| cached;
@@ -329,6 +331,8 @@ const Stream = struct {
         t.cache_read = (t.cache_read orelse 0) +| cached;
         t.output = (t.output orelse 0) +| count(u, "output_tokens");
         t.reasoning = (t.reasoning orelse 0) +| count(u, "thinking_tokens");
+        if (mine and member(u, "thinking_tokens") != null)
+            s.result.reasoning_tokens = (s.result.reasoning_tokens orelse 0) +| count(u, "thinking_tokens");
         t.total = t.input.? +| t.output.?;
         s.result.context = input;
     }
@@ -440,7 +444,7 @@ test "an agy turn becomes rows, an answer and usage" {
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/src/a.txt"},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi; exit 3"}}}}
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi; exit 3"},"output":"Command exited with code 3.\n\nCommand output:\nhi\r\n"}}}
-        \\{"event":"step_update","step_update":{"conversation_id":"c-2","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"a subagent talking"}}
+        \\{"event":"step_update","step_update":{"conversation_id":"c-2","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"a subagent talking","usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":7,"cache_read_tokens":0}}}
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"All done"}}
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":20,"output_tokens":3,"thinking_tokens":0,"cache_read_tokens":90,"total_tokens":23}}}
         \\{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"All done\n","num_turns":1}}
@@ -455,7 +459,9 @@ test "an agy turn becomes rows, an answer and usage" {
     try testing.expectEqual(210, result.tokens.input.?);
     try testing.expectEqual(90, result.tokens.cache_read.?);
     try testing.expectEqual(10, result.tokens.output.?);
-    try testing.expectEqual(5, result.tokens.reasoning.?);
+    // The subagent's thinking is on the bill, not in the main count.
+    try testing.expectEqual(12, result.tokens.reasoning.?);
+    try testing.expectEqual(5, result.reasoning_tokens.?);
     try testing.expectEqual(110, result.context.?);
     const shown = written.written();
     for ([_][]const u8{ "\"display\":\"src/a.txt\"", "file does not exist", "\"name\":\"bash\"", "hi\\n[exited with code 3]" }) |wanted|

@@ -12,6 +12,7 @@ const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
 const Tokens = @import("../core/usage.zig").Tokens;
+const thinking = @import("thinking.zig");
 const Output = @import("../ui/output.zig").Output;
 const stopTree = @import("../tools/tools.zig").killTree;
 const inbox = @import("../agent/inbox.zig");
@@ -101,6 +102,13 @@ pub const Result = struct {
     /// How much the model can hold, where the client says.
     window: ?u64 = null,
     failure: ?[]const u8 = null,
+    /// The level the client settled on, where it names one (agy over
+    /// ACP does; Muse doesn't).
+    settled_thinking: ?thinking.Level = null,
+    /// The main model's reasoning tokens for this turn alone. `tokens`
+    /// is the bill and can include other models and subagents, which
+    /// the footer shouldn't credit to the model the user chose.
+    reasoning_tokens: ?u64 = null,
 };
 
 pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) !void {
@@ -328,11 +336,15 @@ const Stream = struct {
         if (models != .array) return;
         const t = &s.result.tokens;
         for (models.array.items) |m| {
-            if (eql(string(m, "model") orelse "", s.model)) s.result.model_used = true;
+            const mine = eql(string(m, "model") orelse "", s.model);
+            if (mine) s.result.model_used = true;
             add(&t.input, m, "input_tokens");
             add(&t.cache_read, m, "cached_tokens");
             add(&t.output, m, "output_tokens");
             add(&t.reasoning, m, "reasoning_tokens");
+            // A lone entry is the main model whatever alias Muse
+            // reports it under; beside others, only the chosen one is.
+            if (mine or models.array.items.len == 1) add(&s.result.reasoning_tokens, m, "reasoning_tokens");
         }
         t.finish(false);
     }
@@ -435,7 +447,7 @@ test "a recorded turn yields its tools, answer and usage at every split point" {
         \\not json
         \\{"payload_type":"run.output.delta","payload":{"text":"4"}}
         \\{"payload_type":"run.output.delta","payload":{"text":"1"}}
-        \\{"payload_type":"run.usage","payload":{"models":[{"model":"m","input_tokens":10,"cached_tokens":4,"output_tokens":3,"reasoning_tokens":1},{"model":"n","input_tokens":5,"output_tokens":2}]}}
+        \\{"payload_type":"run.usage","payload":{"models":[{"model":"m","input_tokens":10,"cached_tokens":4,"output_tokens":3,"reasoning_tokens":1},{"model":"n","input_tokens":5,"output_tokens":2,"reasoning_tokens":6}]}}
         \\{"payload_type":"run.terminal.completed","payload":{"terminal":"completed","text":"41","reason":null}}
         \\
     ;
@@ -455,6 +467,9 @@ test "a recorded turn yields its tools, answer and usage at every split point" {
         try testing.expectEqual(15, result.tokens.input.?);
         try testing.expectEqual(4, result.tokens.cache_read.?);
         try testing.expectEqual(20, result.tokens.total.?);
+        // The bill carries the other model's reasoning; the footer doesn't.
+        try testing.expectEqual(7, result.tokens.reasoning.?);
+        try testing.expectEqual(1, result.reasoning_tokens.?);
         try testing.expect(std.mem.find(u8, written.written(), "\"name\":\"bash\",\"ok\":false,\"output\":\"nope\\n\"") != null);
     }
 }

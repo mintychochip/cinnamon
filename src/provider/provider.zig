@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const http = std.http;
 const auth = @import("auth.zig");
+const thinking = @import("thinking.zig");
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
 const overflow = @import("overflow.zig");
@@ -85,6 +86,35 @@ pub const Reply = struct {
     cost: ?u64 = null,
     /// The service tier or speed the provider says it used.
     tier: ?[]const u8 = null,
+    /// The thinking level the provider says it used for this reply, when
+    /// the stream echoes one. Auto sends nothing, so this is often the
+    /// only place the settled level is ever named.
+    settled_thinking: ?thinking.Level = null,
+
+    /// Records an echoed effort on the reply and, for a reply the user
+    /// asked for, on the output at once: `response.created` names it
+    /// before any reasoning arrives, and the footer shouldn't wait for
+    /// the whole request. An echoed "default" or "adaptive" names no
+    /// level, so it leaves earlier evidence alone.
+    fn noteEffort(r: *Reply, out: *Output, value: ?[]const u8) void {
+        const level = thinking.Level.parse(value orelse return) orelse return;
+        if (level == .auto) return;
+        r.settled_thinking = level;
+        if (!r.silent) out.noteThinking(level, null);
+    }
+
+    /// One cumulative usage object. `Tokens.update` knows the common
+    /// spellings; Anthropic counts thinking tokens under their own name.
+    fn updateTokens(r: *Reply, usage: ?std.json.Value) void {
+        r.tokens.update(usage);
+        const v = usage orelse return;
+        if (v != .object) return;
+        for ([_][]const u8{ "output_tokens_details", "completion_tokens_details" }) |parent| {
+            const details = v.object.get(parent) orelse continue;
+            if (jsonCount(details, "thinking_tokens")) |n| r.tokens.reasoning = n;
+        }
+        if (jsonCount(v, "thinking_tokens")) |n| r.tokens.reasoning = n;
+    }
 
     fn served(r: *Reply, arena: Allocator, value: ?[]const u8) !void {
         const text = value orelse return;
@@ -156,9 +186,14 @@ pub const Reply = struct {
     }
 
     fn applyAnthropic(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), e: AnthropicEvent, out: *Output) !void {
+        // Where an Anthropic-shaped stream echoes `output_config` or an
+        // effort, on the message, the event or its delta.
+        if (e.delta) |d| r.noteEffort(out, effortIn(d.output_config) orelse d.effort);
+        if (e.message) |m| r.noteEffort(out, effortIn(m.output_config) orelse m.effort orelse m.reasoning_effort);
+        r.noteEffort(out, effortIn(e.output_config) orelse e.effort);
         if (std.mem.eql(u8, e.type, "message_start")) {
             if (e.message) |m| {
-                r.tokens.update(m.usage);
+                r.updateTokens(m.usage);
                 try r.servedSpeed(arena, m.usage);
             }
         } else if (std.mem.eql(u8, e.type, "content_block_start")) {
@@ -168,13 +203,27 @@ pub const Reply = struct {
                     _ = try r.newCall(arena, blocks, block, b.id, b.name);
                 } else if (std.mem.eql(u8, b.type, "thinking")) {
                     const seg = try r.segment(arena, blocks, block, .thinking);
-                    if (b.thinking) |t| try seg.text.appendSlice(arena, t);
-                    if (b.signature) |t| try seg.signature.appendSlice(arena, t);
+                    // Newer Claude models may omit the text entirely.
+                    // The block itself settles Auto at the low end now;
+                    // its signature says how much further it went.
+                    if (!r.silent) out.noteReasoningBytes(600);
+                    if (b.thinking) |t| {
+                        try seg.text.appendSlice(arena, t);
+                        try r.addReasoning(t, out);
+                    }
+                    if (b.signature) |t| {
+                        try seg.signature.appendSlice(arena, t);
+                        if (!r.silent) out.noteReasoningBytes(t.len);
+                    }
                     r.content = true;
                 } else if (std.mem.eql(u8, b.type, "redacted_thinking")) {
                     // It arrives whole, and only the API can read it.
                     const seg = try r.segment(arena, blocks, block, .redacted);
-                    if (b.data) |t| try seg.text.appendSlice(arena, t);
+                    if (!r.silent) out.noteReasoningBytes(600);
+                    if (b.data) |t| {
+                        try seg.text.appendSlice(arena, t);
+                        if (!r.silent) out.noteReasoningBytes(t.len);
+                    }
                     r.content = true;
                 } else if (std.mem.eql(u8, b.type, "text")) {
                     const seg = try r.segment(arena, blocks, block, .text);
@@ -203,11 +252,12 @@ pub const Reply = struct {
             if (d.signature) |t| {
                 const seg = try r.segment(arena, blocks, block, .thinking);
                 try seg.signature.appendSlice(arena, t);
+                if (!r.silent) out.noteReasoningBytes(t.len);
                 r.content = true;
             }
             if (d.partial_json) |t| if (r.callAt(blocks, block)) |c| try c.arguments.appendSlice(arena, t);
         } else if (std.mem.eql(u8, e.type, "message_delta")) {
-            r.tokens.update(e.usage);
+            r.updateTokens(e.usage);
             try r.servedSpeed(arena, e.usage);
             if (e.delta) |d| {
                 if (d.stop_reason) |reason| r.truncated = std.mem.eql(u8, reason, "max_tokens") or
@@ -220,6 +270,10 @@ pub const Reply = struct {
 
     fn applyResponses(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), e: ResponsesEvent, out: *Output) !void {
         const block = e.output_index orelse 0;
+        // Every event that carries the response object — created,
+        // in_progress, completed — echoes the reasoning it resolved,
+        // auto included. The first one settles the footer.
+        if (e.response) |resp| r.noteEffort(out, effortIn(resp.reasoning) orelse resp.reasoning_effort orelse effortIn(resp.output_config));
         if (std.mem.eql(u8, e.type, "response.output_text.delta")) {
             const t = e.delta orelse "";
             if (t.len > 0) {
@@ -256,7 +310,7 @@ pub const Reply = struct {
             if (e.delta) |t| if (r.callAt(blocks, block)) |c| try c.arguments.appendSlice(arena, t);
         } else if (std.mem.eql(u8, e.type, "response.completed") or std.mem.eql(u8, e.type, "response.incomplete")) {
             if (e.response) |resp| {
-                r.tokens.update(resp.usage);
+                r.updateTokens(resp.usage);
                 try r.served(arena, resp.service_tier);
             }
             r.finished = true;
@@ -268,8 +322,9 @@ pub const Reply = struct {
     }
 
     fn applyChunk(r: *Reply, arena: Allocator, chunk: Chunk, out: *Output) !void {
+        r.noteEffort(out, chunk.reasoning_effort orelse effortIn(chunk.reasoning) orelse effortIn(chunk.output_config));
         // The final usage chunk often has no choices.
-        r.tokens.update(chunk.usage orelse if (chunk.x_groq) |g| g.usage else null);
+        r.updateTokens(chunk.usage orelse if (chunk.x_groq) |g| g.usage else null);
         if (reportedCost(chunk.usage)) |cost| r.cost = cost;
         try r.served(arena, chunk.service_tier);
         for (chunk.choices) |choice| try r.apply(arena, choice, out);
@@ -378,6 +433,11 @@ const Chunk = struct {
     choices: []const Choice = &.{},
     usage: ?std.json.Value = null,
     service_tier: ?[]const u8 = null,
+    /// Echoed effort, where a gateway sends it back. `reasoning` stays
+    /// a whole value: only an object's `effort` means anything here.
+    reasoning_effort: ?[]const u8 = null,
+    reasoning: ?std.json.Value = null,
+    output_config: ?std.json.Value = null,
     x_groq: ?struct { usage: ?std.json.Value = null } = null,
     @"error": ?std.json.Value = null,
 };
@@ -404,10 +464,31 @@ fn jsonText(v: std.json.Value, name: []const u8) ?[]const u8 {
     return if (found == .string) found.string else null;
 }
 
+/// The `effort` of a `reasoning` or `output_config` object, if it has one.
+fn effortIn(v: ?std.json.Value) ?[]const u8 {
+    return jsonText(v orelse return null, "effort");
+}
+
+fn jsonCount(v: std.json.Value, name: []const u8) ?u64 {
+    if (v != .object) return null;
+    return switch (v.object.get(name) orelse return null) {
+        .integer => |n| if (n >= 0) @intCast(n) else null,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+        else => null,
+    };
+}
+
 const AnthropicEvent = struct {
     type: []const u8,
-    message: ?struct { usage: ?std.json.Value = null } = null,
+    message: ?struct {
+        usage: ?std.json.Value = null,
+        output_config: ?std.json.Value = null,
+        effort: ?[]const u8 = null,
+        reasoning_effort: ?[]const u8 = null,
+    } = null,
     usage: ?std.json.Value = null,
+    output_config: ?std.json.Value = null,
+    effort: ?[]const u8 = null,
     index: ?usize = null,
     content_block: ?struct {
         type: []const u8,
@@ -425,6 +506,8 @@ const AnthropicEvent = struct {
         signature: ?[]const u8 = null,
         partial_json: ?[]const u8 = null,
         stop_reason: ?[]const u8 = null,
+        output_config: ?std.json.Value = null,
+        effort: ?[]const u8 = null,
     } = null,
     @"error": ?std.json.Value = null,
 };
@@ -440,6 +523,9 @@ const ResponsesEvent = struct {
         @"error": ?struct { message: ?[]const u8 = null } = null,
         usage: ?std.json.Value = null,
         service_tier: ?[]const u8 = null,
+        reasoning: ?std.json.Value = null,
+        reasoning_effort: ?[]const u8 = null,
+        output_config: ?std.json.Value = null,
     } = null,
 };
 
@@ -1064,4 +1150,91 @@ test "thinking keeps its shape: Mistral chunks, signed details, a signed call" {
     try std.testing.expectEqualStrings("why not", gateway.reasoning_details.items[0].text.items);
     try std.testing.expectEqualStrings("sig", gateway.reasoning_details.items[0].signature.?);
     try std.testing.expect(std.mem.find(u8, gateway.calls.items[0].extra, "thought_signature") != null);
+}
+
+test "echoed effort settles each protocol, and cumulative usage counts once" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sink_buf: [64]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = arena };
+
+    // Responses names the resolved effort on `response.created`, before
+    // any reasoning, and the output hears it then rather than at the end.
+    var blocks: std.ArrayList(?usize) = .empty;
+    var responses: Reply = .{};
+    try responses.applyResponses(arena, &blocks, try std.json.parseFromSliceLeaky(ResponsesEvent, arena,
+        \\{"type":"response.created","response":{"reasoning":{"effort":"xhigh","summary":"auto"}}}
+    , parse_options), &out);
+    try testing.expectEqual(thinking.Level.xhigh, out.settled_thinking.?);
+    for ([_][]const u8{
+        \\{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"abc"}
+        ,
+        \\{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"de"}
+        ,
+        \\{"type":"response.completed","response":{"reasoning":{"effort":"xhigh"},"usage":{"input_tokens":10,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":12}}}}
+    }) |event| try responses.applyResponses(arena, &blocks, try std.json.parseFromSliceLeaky(ResponsesEvent, arena, event, parse_options), &out);
+    try testing.expectEqual(thinking.Level.xhigh, responses.settled_thinking.?);
+    try testing.expectEqual(5, out.reasoning_bytes);
+    try testing.expectEqual(12, responses.tokens.reasoning.?);
+
+    // Chat echoes it flat or nested, and repeated cumulative usage
+    // replaces rather than adds, so the agent can add the reply once.
+    const chat = try testReply(arena, &.{
+        \\{"reasoning":{"effort":"high"},"choices":[{"delta":{"reasoning_content":"why"}}],"usage":{"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":5}}}
+        ,
+        \\{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":14,"completion_tokens_details":{"reasoning_tokens":9}}}
+    });
+    try testing.expectEqual(thinking.Level.high, chat.settled_thinking.?);
+    try testing.expectEqual(9, chat.tokens.reasoning.?);
+    const flat = try testReply(arena, &.{
+        \\{"reasoning_effort":"none","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
+    });
+    try testing.expectEqual(thinking.Level.off, flat.settled_thinking.?);
+
+    // Anthropic-shaped streams echo `output_config`, and count thinking
+    // tokens under their own name.
+    var anthropic: Reply = .{};
+    var anthropic_blocks: std.ArrayList(?usize) = .empty;
+    for ([_][]const u8{
+        \\{"type":"message_start","message":{"output_config":{"effort":"max"},"usage":{"input_tokens":10,"output_tokens":1}}}
+        ,
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"deep"}}
+        ,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30,"output_tokens_details":{"thinking_tokens":25}}}
+    }) |event| try anthropic.applyAnthropic(arena, &anthropic_blocks, try std.json.parseFromSliceLeaky(AnthropicEvent, arena, event, parse_options), &out);
+    try testing.expectEqual(thinking.Level.max, anthropic.settled_thinking.?);
+    try testing.expectEqual(25, anthropic.tokens.reasoning.?);
+
+    // Claude may omit thinking text entirely, leaving an empty block
+    // and its encrypted signature as the only evidence it thought.
+    out.beginThinking();
+    var omitted: Reply = .{};
+    var omitted_blocks: std.ArrayList(?usize) = .empty;
+    for ([_][]const u8{
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+        ,
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc123"}}
+        ,
+    }) |event| try omitted.applyAnthropic(arena, &omitted_blocks, try std.json.parseFromSliceLeaky(AnthropicEvent, arena, event, parse_options), &out);
+    try testing.expect(out.reasoning_bytes >= 600);
+    // A silent reply keeps what it learned to itself, and an echoed
+    // "adaptive" names no level at all.
+    out.beginThinking();
+    var silent: Reply = .{ .silent = true };
+    var silent_blocks: std.ArrayList(?usize) = .empty;
+    try silent.applyResponses(arena, &silent_blocks, try std.json.parseFromSliceLeaky(ResponsesEvent, arena,
+        \\{"type":"response.created","response":{"reasoning":{"effort":"low"}}}
+    , parse_options), &out);
+    try silent.applyResponses(arena, &silent_blocks, try std.json.parseFromSliceLeaky(ResponsesEvent, arena,
+        \\{"type":"response.reasoning_text.delta","output_index":0,"delta":"hidden"}
+    , parse_options), &out);
+    try testing.expectEqual(thinking.Level.low, silent.settled_thinking.?);
+    try testing.expect(out.settled_thinking == null and out.reasoning_bytes == 0);
+    var vague: Reply = .{};
+    vague.noteEffort(&out, "adaptive");
+    vague.noteEffort(&out, "turbo");
+    try testing.expect(vague.settled_thinking == null and out.settled_thinking == null);
 }

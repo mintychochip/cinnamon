@@ -179,7 +179,16 @@ pub const Chrome = struct {
     /// image. A notice and Bash mode replace it, and a
     /// narrow footer drops it before any text.
     footer_icon: ?Icon = null,
-    /// Kept whole after the left side; the right side yields to it.
+    /// A short fact about the left side, drawn after it as
+    /// ` · detail` and kept whole while the left side clips. Empty
+    /// keeps the footer exactly as it was before this slot existed.
+    footer_detail: []const u8 = "",
+    /// Cells for the detail, between the separator and its words,
+    /// under the same rules as `footer_icon`: a notice and Bash mode
+    /// replace them, and a narrow footer drops both icons before the
+    /// text goes unreadable.
+    footer_detail_icon: ?Icon = null,
+    /// Kept whole after the detail; the right side yields to it.
     footer_note: []const u8 = "",
     footer_right: []const u8 = "",
     border: Border = .rounded,
@@ -212,6 +221,23 @@ pub const Icon = struct {
     spans: []const Span,
     setup: []const u8 = "",
     generation: u64 = 0,
+};
+
+/// A footer the editor keeps moving. `update` gets the editor's clock
+/// in milliseconds and the chrome it may rewrite — the detail and its
+/// icon, say — just before every live draw sends icon setups, so a new
+/// generation reaches the terminal ahead of the cells that show it.
+/// The idle prompt wakes every `interval_ms` for as long as the detail
+/// or its icon is there to see; zero or less leaves the updates to draws
+/// something else asked for, and no animation at all costs no wakeups.
+/// A modal, an idle panel, a notice, Bash mode and a terminal that has
+/// reported losing focus all pause it, since none of them shows the
+/// footer. The owner quantizes the clock, so a draw the owner didn't
+/// expect may call `update` again without producing a new frame.
+pub const FooterAnimation = struct {
+    ctx: *anyopaque,
+    interval_ms: i32 = 160,
+    update: *const fn (*anyopaque, *Chrome, i64) anyerror!void,
 };
 
 /// Active work sits in the frame. Compact fallbacks keep the spinner.
@@ -461,6 +487,7 @@ pub const Editor = struct {
     modal: ?Modal = null,
     cycle: ?Cycle = null,
     splash: ?Splash = null,
+    footer_animation: ?FooterAnimation = null,
     /// An app-owned live panel that also needs to present at the idle prompt.
     idle_panel: ?IdlePanel = null,
 
@@ -504,9 +531,12 @@ pub const Editor = struct {
     /// a tick in the frame's colour, so neither reading hides the other.
     /// Null until both numbers are known, and nothing reaches scrollback.
     context: ?Fill = null,
-    /// The footer icon generation whose setup reached the terminal;
-    /// null before the first one and after every screen clear.
+    /// The generation of each footer icon whose setup reached the
+    /// terminal; null before the first one and after every screen
+    /// clear. The icons change on their own schedules, so neither
+    /// one's generation says anything about the other.
     icon_sent: ?u64 = null,
+    detail_icon_sent: ?u64 = null,
     /// Terminal size the live region was last drawn for; zero where it
     /// isn't known. A draft composed into someone else's layout knows
     /// the width but not the screen height, which the anchor carries.
@@ -794,6 +824,7 @@ pub const Editor = struct {
         e.discardSelection();
         try e.term.clearAt(screen);
         e.icon_sent = null; // `2J` deletes the terminal's images
+        e.detail_icon_sent = null;
         e.screen_dirty = false;
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
@@ -825,6 +856,7 @@ pub const Editor = struct {
         // are being laid out again anyway and a resent logo is small
         // beside the transcript, so don't trust every terminal here.
         e.icon_sent = null;
+        e.detail_icon_sent = null;
         try e.w.writeAll(page.bytes);
         e.committed(page.rows);
     }
@@ -1188,12 +1220,47 @@ pub const Editor = struct {
         return if (e.splash) |splash| splash.active(splash.ctx) else false;
     }
 
+    /// Whether the footer animation may run: there is chrome for it to
+    /// rewrite, something is showing that chrome's footer, and the
+    /// terminal hasn't said nobody is looking. Focus starts unknown and
+    /// terminals without reporting never resolve it, so only an explicit
+    /// loss pauses anything, as does a held transcript view or a
+    /// selection the draw won't paint over. The detail itself isn't
+    /// required here, because an update may be what puts it there; only
+    /// the idle timer waits for it.
+    fn footerAnimationDue(e: *const Editor) bool {
+        if (e.footer_animation == null or e.term.focused == false or e.notice != null or e.holdingView() or e.selection != null or e.modalActive()) return false;
+        const c = e.chrome orelse return false;
+        // Bash mode takes the detail's place, and a borderless prompt
+        // gives its one footer row to the work in progress.
+        if (c.shell_style != null and std.mem.startsWith(u8, e.text.items, "!")) return false;
+        return c.border != .none or e.status == null;
+    }
+
+    fn updateFooterAnimation(e: *Editor) !void {
+        if (!e.footerAnimationDue()) return;
+        const animation = e.footer_animation.?;
+        try animation.update(animation.ctx, &e.chrome.?, session.milliseconds());
+    }
+
     fn idleInterval(e: *const Editor) i32 {
         var splash = if (e.splashActive() and e.splash.?.interval_ms > 0) e.splash.?.interval_ms else -1;
+        var panel_shown = false;
         if (!e.modalActive()) if (e.idle_panel) |panel| {
             const next = panel.interval(panel.ctx);
-            if (next > 0) splash = if (splash < 0) next else @min(splash, next);
+            if (next > 0) {
+                panel_shown = true;
+                splash = if (splash < 0) next else @min(splash, next);
+            }
         };
+        // The panel owns the screen while it's up, so the footer under
+        // it earns no wakeups of its own.
+        if (!panel_shown and e.footerAnimationDue()) {
+            const next = e.footer_animation.?.interval_ms;
+            const c = e.chrome.?;
+            if (next > 0 and (c.footer_detail.len > 0 or c.footer_detail_icon != null))
+                splash = if (splash < 0) next else @min(splash, next);
+        }
         if (e.pet) |*pet| if (pet.field != null and e.term.focused != false) {
             const next = pet.interval(session.milliseconds());
             splash = if (splash < 0) next else @min(splash, next);
@@ -1343,7 +1410,8 @@ pub const Editor = struct {
     /// the composer and still keep the lot on screen. `writeDraft` emits
     /// it; the cursor is relative to the draft's first row.
     pub fn composeDraft(e: *Editor, screen: Size) !Draft {
-        try e.sendIcon();
+        try e.updateFooterAnimation();
+        try e.sendIcons();
         e.drawn_cols = screen.cols;
         e.drawn_rows = 0;
         const cursor = try e.render(screen, false);
@@ -1841,13 +1909,17 @@ pub const Editor = struct {
         if (!full and e.holdingView()) return;
         if (e.transcript_pending) try e.scrollTranscript(.live);
         if (!full and e.gapped(screen)) try e.resized(screen);
-        // After a resize, which may have cleared the images away.
-        if (!full) try e.sendIcon();
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
         if (!full and !e.modalActive()) if (e.idle_panel) |panel| {
             if (panel.interval(panel.ctx) > 0) return panel.draw(panel.ctx, screen);
         };
+        // After a resize, which may have cleared the images away, and
+        // only for a screen that's about to show the composer.
+        if (!full) {
+            try e.updateFooterAnimation();
+            try e.sendIcons();
+        }
         const cursor = try e.renderFrame(screen, full, !full);
         // Padding above the composer, inside the region, holds its last
         // row at the bottom. Differential presentation retransmits only
@@ -1861,17 +1933,24 @@ pub const Editor = struct {
         try e.term.region.present(e.w, .{ .row = cursor.row + pad, .col = cursor.col });
     }
 
-    /// The icon's setup, once per generation. The bytes don't move the
-    /// cursor, so they can go out between frames on the same writer;
-    /// the frame that first carries the cells flushes them together.
-    fn sendIcon(e: *Editor) !void {
-        const icon = (e.chrome orelse return).footer_icon orelse {
-            e.icon_sent = null;
+    /// Each icon's setup, once per generation. The bytes don't move
+    /// the cursor, so they can go out between frames on the same
+    /// writer; the frame that first carries the cells flushes them
+    /// together.
+    fn sendIcons(e: *Editor) !void {
+        const c = e.chrome orelse return;
+        try e.sendIcon(c.footer_icon, &e.icon_sent);
+        try e.sendIcon(c.footer_detail_icon, &e.detail_icon_sent);
+    }
+
+    fn sendIcon(e: *Editor, shown: ?Icon, sent: *?u64) !void {
+        const icon = shown orelse {
+            sent.* = null;
             return;
         };
-        if (icon.setup.len == 0 or e.icon_sent == icon.generation) return;
+        if (icon.setup.len == 0 or sent.* == icon.generation) return;
         try e.w.writeAll(icon.setup);
-        e.icon_sent = icon.generation;
+        sent.* = icon.generation;
     }
 
     /// Composes the rows that fit the screen, keeping the cursor among
@@ -1914,7 +1993,7 @@ pub const Editor = struct {
         var queue_rows: usize = 0;
         if (!full) if (e.chrome) |c| {
             const border: usize = if (c.border == .none) 0 else 1;
-            const footer: usize = if (c.footer_left.len > 0 or c.footer_right.len > 0 or e.status != null) 1 else 0;
+            const footer: usize = if (c.footer_left.len > 0 or c.footer_detail.len > 0 or c.footer_right.len > 0 or e.status != null) 1 else 0;
             const menu_need: usize = @intFromBool(matches > 0);
             if (cols -| border * 4 >= 8 and body_rows >= border * 2 + footer + menu_need + 1) {
                 chrome = c;
@@ -1922,6 +2001,8 @@ pub const Editor = struct {
                     chrome.?.border_style = style;
                     chrome.?.footer_left = "Bash mode";
                     chrome.?.footer_icon = null;
+                    chrome.?.footer_detail = "";
+                    chrome.?.footer_detail_icon = null;
                     chrome.?.footer_note = "";
                 };
                 if (e.queueing() != null) chrome.?.border_style = c.queue_style.?;
@@ -2055,6 +2136,8 @@ pub const Editor = struct {
                 // The spinner and the tool rows carry the colour; a
                 // whole sentence of cyan in the footer just glows.
                 try drawStatus(footer, status, c.footer_right, .{}, c.footer_style, 28);
+            } else if (c.footer_detail.len > 0) {
+                try drawFooterDetail(footer, c);
             } else {
                 // The icon takes its cells off the left, and what's left
                 // keeps the old rules: metrics whole, shortcuts yielding
@@ -2323,16 +2406,74 @@ fn drawProgress(view: View, p: Editor.Progress, border: Border) !?Meter {
     return .{ .filled = fill, .label = view.cols - 2 - label_x };
 }
 
+fn iconWidth(icon: ?Icon) usize {
+    var width: usize = 0;
+    for ((icon orelse return 0).spans) |span| width += textWidth(span.text);
+    return width;
+}
+
+/// An icon's cells where the view starts, plus the blank after them.
+fn drawIconCells(view: View, icon: Icon) !usize {
+    var x: usize = 0;
+    for (icon.spans) |span| x += try view.text(x, 0, span.text, span.style);
+    return x + 1;
+}
+
 /// The icon at the footer's left edge plus a blank, or null where it
 /// would leave the text too little room to say anything readable. The
 /// text identifies the session either way, so the icon goes first.
 fn drawIcon(view: View, icon: Icon) !?usize {
-    var width: usize = 0;
-    for (icon.spans) |span| width += textWidth(span.text);
+    const width = iconWidth(icon);
     if (width == 0 or view.cols < width + 1 + 20) return null;
+    return try drawIconCells(view, icon);
+}
+
+/// The footer with a detail: the left icon, the left side, then
+/// ` · `, the detail's icon, the detail, and the note, with the
+/// right side at the far edge when it can stay. The detail and note
+/// keep their cells whole and the left side clips into what's left,
+/// since a long name loses less to an ellipsis than a short fact
+/// would. The icons are decoration on words that carry the same
+/// facts, so they only draw where 20 cells of text survive them and
+/// the left side still reads — 12 cells, as in `drawStatus` — and
+/// the pair goes together rather than one of them outliving the
+/// other. The right side needs that same readable left side beside
+/// it. Shorter than that, the note yields only where it can't sit
+/// whole beside the detail, and the detail itself clips last.
+fn drawFooterDetail(view: View, c: Chrome) !void {
+    const left = textWidth(c.footer_left);
+    const detail = textWidth(c.footer_detail);
+    const note = textWidth(c.footer_note);
+    const shortcuts = textWidth(c.footer_right);
+    const readable = @min(12, left);
+    // The note as a whole, gap included, where the detail leaves it room.
+    const note_cost = if (note > 0 and detail + 2 + note <= view.cols) note + 2 else 0;
+    const kept = (if (left > 0) @as(usize, 3) else 0) + detail + note_cost; // separator included
+    const left_icon = iconWidth(c.footer_icon);
+    const detail_icon = iconWidth(c.footer_detail_icon);
+    const icons = (if (left_icon > 0) left_icon + 1 else 0) + (if (detail_icon > 0) detail_icon + 1 else 0);
+    const show_icons = icons > 0 and view.cols >= icons + 20 and view.cols >= icons + kept + readable;
+    const reserved = kept + if (show_icons) icons else 0;
+    const keep_right = shortcuts > 0 and view.cols >= reserved + 2 + shortcuts + readable;
+    const room = view.cols -| reserved -| (if (keep_right) shortcuts + 2 else 0);
+
     var x: usize = 0;
-    for (icon.spans) |span| x += try view.text(x, 0, span.text, span.style);
-    return width + 1;
+    if (show_icons and left_icon > 0) if (c.footer_icon) |icon| {
+        x += try drawIconCells(view, icon);
+    };
+    if (room > 0 and left > 0) {
+        x += try drawPreview(view.sub(x, 0, room, 1), c.footer_left, c.footer_style);
+        x += try view.text(x, 0, " · ", c.footer_style);
+    }
+    // No room for the left side means no separator either: the detail
+    // doesn't lean on a name that isn't there.
+    if (show_icons and detail_icon > 0) if (c.footer_detail_icon) |icon| {
+        x += try drawIconCells(view.sub(x, 0, view.cols -| x, 1), icon);
+    };
+    x += try drawPreview(view.sub(x, 0, view.cols -| x, 1), c.footer_detail, c.footer_style);
+    if (note_cost > 0 and x + note_cost <= view.cols)
+        _ = try view.text(x + 2, 0, c.footer_note, c.footer_style);
+    if (keep_right) _ = try drawPreview(view.sub(view.cols - shortcuts, 0, shortcuts, 1), c.footer_right, c.footer_style);
 }
 
 /// The phase first, then its metrics whole, then the right side. A long
@@ -3154,6 +3295,231 @@ test "a footer icon sends its setup once and stays during work and yields to Bas
     e.chrome.?.footer_icon.?.generation = 2;
     _ = try e.composeDraft(screen);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.written(), "SETUP"));
+}
+
+test "a footer detail keeps its icon and words while the name clips, and Bash takes both" {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    const logo = "\u{10eeee}\u{305}\u{305}\u{10eeee}\u{305}\u{30d}";
+    const body = "\u{10eeee}\u{305}\u{30d}\u{10eeee}\u{305}\u{305}";
+    e.chrome = .{
+        .footer_left = "Claude Opus 5.6",
+        .footer_icon = .{ .spans = &.{.{ .text = logo, .style = .{ .fg = .{ .rgb = .{ 1, 2, 3 } } } }}, .setup = "LOGO;", .generation = 1 },
+        .footer_detail = "medium",
+        .footer_detail_icon = .{ .spans = &.{.{ .text = body, .style = .{ .fg = .{ .rgb = .{ 4, 5, 6 } } } }}, .setup = "BODY;", .generation = 1 },
+        .footer_note = "up 1k",
+        .footer_right = "help",
+        .border_style = .{},
+        .footer_style = .{},
+        .shell_style = .{ .fg = .red },
+    };
+    const screen = Size{ .cols = 61, .rows = 10 };
+
+    // Logo, name, separator, body, level, metrics, then the shortcuts
+    // at the far edge. Both setups go out once, however often the
+    // draft composes.
+    _ = try e.composeDraft(screen);
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqualStrings("LOGO;BODY;", out.written());
+    const idle = try frameText(&e);
+    defer std.testing.allocator.free(idle);
+    try std.testing.expect(std.mem.find(u8, idle, "\x1b[38;2;1;2;3m" ++ logo ++ "\x1b[0m Claude Opus 5.6 · " ++
+        "\x1b[38;2;4;5;6m" ++ body ++ "\x1b[0m medium  up 1k") != null);
+    try std.testing.expect(std.mem.endsWith(u8, idle, "help"));
+
+    // At 30 cells the icons go together and the shortcuts with them,
+    // because the detail and note whole would otherwise leave the
+    // name unreadable. The name clips; the facts don't.
+    _ = try e.composeDraft(.{ .cols = 31, .rows = 10 });
+    const narrow = try frameText(&e);
+    defer std.testing.allocator.free(narrow);
+    try std.testing.expect(std.mem.find(u8, narrow, logo) == null);
+    try std.testing.expect(std.mem.find(u8, narrow, body) == null);
+    try std.testing.expect(std.mem.find(u8, narrow, "help") == null);
+    try std.testing.expect(std.mem.find(u8, narrow, "Claude Opus 5… · medium  up 1k") != null);
+
+    // Bash mode and a notice own the footer, detail and icons alike.
+    try setText(&e, "!ls");
+    _ = try e.composeDraft(screen);
+    const bash = try frameText(&e);
+    defer std.testing.allocator.free(bash);
+    try std.testing.expect(std.mem.find(u8, bash, "Bash mode") != null);
+    try std.testing.expect(std.mem.find(u8, bash, "medium") == null);
+    try std.testing.expect(std.mem.find(u8, bash, logo) == null);
+    try std.testing.expect(std.mem.find(u8, bash, body) == null);
+    try setText(&e, "");
+    e.notice = "nope";
+    _ = try e.composeDraft(screen);
+    const notice = try frameText(&e);
+    defer std.testing.allocator.free(notice);
+    try std.testing.expect(std.mem.find(u8, notice, "medium") == null);
+    try std.testing.expect(std.mem.find(u8, notice, body) == null);
+    e.notice = null;
+
+    // The generations are independent: a new level resends its body
+    // alone, and a clear — which deletes both images — earns one
+    // resend of each.
+    e.chrome.?.footer_detail_icon.?.generation = 2;
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "LOGO;"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "BODY;"));
+    try e.clearScreenAt(screen);
+    _ = try e.composeDraft(screen);
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "LOGO;"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.written(), "BODY;"));
+
+    // Either icon is optional: a provider without a logo still gets
+    // its body, and the words stand on their own without one.
+    e.chrome.?.footer_icon = null;
+    _ = try e.composeDraft(screen);
+    const bare = try frameText(&e);
+    defer std.testing.allocator.free(bare);
+    try std.testing.expect(std.mem.find(u8, bare, "Claude Opus 5.6 · \x1b[38;2;4;5;6m" ++ body ++ "\x1b[0m medium") != null);
+    e.chrome.?.footer_detail_icon = null;
+    _ = try e.composeDraft(screen);
+    const words = try frameText(&e);
+    defer std.testing.allocator.free(words);
+    try std.testing.expect(std.mem.find(u8, words, "Claude Opus 5.6 · medium  up 1k") != null);
+}
+
+test "a footer animation wakes the idle prompt and updates before its setup goes out" {
+    const Fake = struct {
+        calls: usize = 0,
+        at: i64 = 0,
+        open: bool = false,
+        panel: bool = false,
+        panel_draws: usize = 0,
+
+        fn self(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn update(ctx: *anyopaque, chrome: *Chrome, now: i64) anyerror!void {
+            const fake = self(ctx);
+            fake.calls += 1;
+            fake.at = now;
+            // A new generation every time, so setup bytes in the output
+            // can only mean the update ran before they were sent.
+            chrome.footer_detail_icon = .{
+                .spans = &.{.{ .text = "@@", .style = .{} }},
+                .setup = "FRAME;",
+                .generation = fake.calls,
+            };
+        }
+        fn submit(_: *anyopaque, _: []const u8) anyerror!bool {
+            return false;
+        }
+        fn active(ctx: *anyopaque) bool {
+            return self(ctx).open;
+        }
+        fn polling(_: *anyopaque) bool {
+            return false;
+        }
+        fn event(_: *anyopaque, _: Event) anyerror!void {}
+        fn render(_: *anyopaque, _: *Canvas, _: Size) anyerror!Position {
+            return .{ .row = 0, .col = 0 };
+        }
+        fn interval(ctx: *anyopaque) i32 {
+            return if (self(ctx).panel) 1000 else 0;
+        }
+        fn panelDraw(ctx: *anyopaque, _: Size) anyerror!void {
+            self(ctx).panel_draws += 1;
+        }
+    };
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    var fake: Fake = .{};
+    e.chrome = .{
+        .footer_left = "model",
+        .footer_detail = "medium",
+        .footer_right = "help",
+        .border_style = .{},
+        .footer_style = .{},
+        .shell_style = .{ .fg = .red },
+    };
+    e.modal = .{ .ctx = &fake, .submit = Fake.submit, .active = Fake.active, .polling = Fake.polling, .event = Fake.event, .render = Fake.render };
+    e.idle_panel = .{ .ctx = &fake, .interval = Fake.interval, .draw = Fake.panelDraw };
+    const screen = Size{ .cols = 61, .rows = 10 };
+
+    // No animation, no wakeups. The default interval applies once a
+    // detail or its icon is there, and only then.
+    try std.testing.expectEqual(-1, e.idleInterval());
+    e.footer_animation = .{ .ctx = &fake, .update = Fake.update };
+    try std.testing.expectEqual(160, e.idleInterval());
+    e.chrome.?.footer_detail = "";
+    try std.testing.expectEqual(-1, e.idleInterval());
+    e.chrome.?.footer_detail_icon = .{ .spans = &.{.{ .text = "@@", .style = .{} }} };
+    try std.testing.expectEqual(160, e.idleInterval());
+    e.chrome.?.footer_detail = "medium";
+    e.chrome.?.footer_detail_icon = null;
+    e.footer_animation.?.interval_ms = 0;
+    try std.testing.expectEqual(-1, e.idleInterval());
+    e.footer_animation.?.interval_ms = 160;
+
+    // Work in progress composes the draft and the idle prompt draws it;
+    // both run the update first, so each new setup travels with the
+    // frame that first carries its cells.
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expect(fake.at > 0);
+    try std.testing.expectEqualStrings("FRAME;", out.written());
+    const composed = try frameText(&e);
+    defer std.testing.allocator.free(composed);
+    try std.testing.expect(std.mem.find(u8, composed, "@@ medium") != null);
+    out.clearRetainingCapacity();
+    try e.draw(false);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expect(std.mem.find(u8, out.written(), "FRAME;") != null);
+
+    // A modal and a reported focus loss pause both the timer and the
+    // updates; focus nobody reported doesn't.
+    fake.open = true;
+    try std.testing.expectEqual(-1, e.idleInterval());
+    _ = try e.composeDraft(screen);
+    try e.draw(false);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    fake.open = false;
+    e.palette.open = true;
+    try std.testing.expectEqual(-1, e.idleInterval());
+    e.palette.open = false;
+    e.browsing = true;
+    try std.testing.expectEqual(-1, e.idleInterval());
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    e.browsing = false;
+    e.term.focused = false;
+    try std.testing.expectEqual(-1, e.idleInterval());
+    _ = try e.composeDraft(screen);
+    try e.draw(false);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    e.term.focused = null;
+    try std.testing.expectEqual(160, e.idleInterval());
+
+    // So do the footers that replace the detail, and the panel that
+    // replaces the composer at the idle prompt — though a draft
+    // composed under output still shows the footer, panel or not.
+    e.notice = "nope";
+    try std.testing.expectEqual(-1, e.idleInterval());
+    _ = try e.composeDraft(screen);
+    e.notice = null;
+    try setText(&e, "!ls");
+    try std.testing.expectEqual(-1, e.idleInterval());
+    _ = try e.composeDraft(screen);
+    try setText(&e, "");
+    fake.panel = true;
+    try std.testing.expectEqual(1000, e.idleInterval());
+    try e.draw(false);
+    try std.testing.expectEqual(@as(usize, 1), fake.panel_draws);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    _ = try e.composeDraft(screen);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    fake.panel = false;
+    e.footer_animation.?.interval_ms = 40;
+    try std.testing.expectEqual(40, e.idleInterval());
 }
 
 test "the context fills the frame's bottom edge and keeps its tick under tasks" {
