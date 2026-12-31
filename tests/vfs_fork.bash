@@ -324,4 +324,65 @@ unset CINNAMON_VFS_ID
 for glob in '*.{pem,key}' 'conf/{a,b}.pem' '**.pem'; do
   reject m.vfs create --deny "$glob"; grep -q UnsupportedGlob "$suite/error"
 done
-echo "ok forks, checkpoints, rollback and policies"
+
+# Atomic run: rollback on failure, keep on success, --keep preserves edits.
+create
+reject m.vfs run --keep "$id" true
+grep -q 'requires --atomic' "$suite/error"
+# Clean layer: failed atomic run leaves diff empty and propagates exit status.
+status=0
+m.vfs run --atomic "$id" bash -c 'echo temp > file; echo stray > stray; exit 7' 2>"$suite/error" || status=$?
+[[ $status == 7 ]]
+grep -q 'rolled back' "$suite/error"
+[[ -z $(m.vfs diff "$id") ]]
+# Successful atomic run keeps edits.
+m.vfs run --atomic "$id" bash -c 'echo kept > file'
+[[ $(m.vfs run "$id" cat file) == kept ]]
+# Existing edits survive a subsequent failed atomic run.
+status=0
+m.vfs run --atomic "$id" bash -c 'echo broken > file; exit 9' 2>"$suite/error" || status=$?
+[[ $status == 9 ]]
+grep -q 'rolled back' "$suite/error"
+[[ $(m.vfs run "$id" cat file) == kept ]]
+# --keep leaves edits for inspection and names the checkpoint in stderr.
+status=0
+m.vfs run --atomic --keep "$id" bash -c 'echo inspect > file; exit 5' 2>"$suite/error" || status=$?
+[[ $status == 5 ]]
+grep -q 'kept edits' "$suite/error"
+grep -q 'm.vfs diff' "$suite/error"
+grep -q 'm.vfs rollback' "$suite/error"
+[[ $(m.vfs run "$id" cat file) == inspect ]]
+kept_ckpt=$(sed -nE 's/.*checkpoint ([a-zA-Z0-9._-]+);.*/\1/p' "$suite/error")
+[[ -n $kept_ckpt ]]
+m.vfs rollback "$id" "$kept_ckpt" >/dev/null
+[[ $(m.vfs run "$id" cat file) == kept ]]
+destroy "$id"; gone "$id"
+
+# Conflict policies (fail, ours, theirs) for m.vfs merge.
+echo base > conflict_txt
+echo base > mod_del
+echo base > del_mod
+create --snapshot
+m.vfs run "$id" bash -euc 'echo child > conflict_txt; echo child_add > add_add; rm mod_del; echo child_mod > del_mod'
+echo host > conflict_txt
+echo host_add > add_add
+echo host_mod > mod_del
+rm del_mod
+reject m.vfs merge "$id" --conflict bogus conflict_txt
+reject m.vfs merge "$id" --apply conflict_txt
+reject m.vfs merge "$id" --apply --conflict fail conflict_txt
+[[ $(cat conflict_txt) == host ]]
+# Preview with ours/theirs leaves parent untouched.
+m.vfs merge "$id" --conflict ours conflict_txt add_add mod_del del_mod >/dev/null
+m.vfs merge "$id" --conflict theirs conflict_txt add_add mod_del del_mod >/dev/null
+[[ $(cat conflict_txt) == host && $(cat add_add) == host_add && $(cat mod_del) == host_mod && ! -e del_mod ]]
+# --conflict ours keeps parent on all four conflict shapes.
+m.vfs merge "$id" --apply --conflict ours conflict_txt add_add mod_del del_mod >/dev/null
+[[ $(cat conflict_txt) == host && $(cat add_add) == host_add && $(cat mod_del) == host_mod && ! -e del_mod ]]
+# --conflict theirs takes layer on all four conflict shapes.
+m.vfs merge "$id" --apply --conflict theirs conflict_txt add_add mod_del del_mod >/dev/null
+[[ $(cat conflict_txt) == child && $(cat add_add) == child_add && ! -e mod_del && $(cat del_mod) == child_mod ]]
+destroy "$id"; gone "$id"
+rm -f conflict_txt add_add mod_del del_mod
+
+echo "ok forks, checkpoints, rollback, atomic run, conflict policies and policies"

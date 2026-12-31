@@ -1,8 +1,9 @@
-//! `cmn trace list` and `cmn trace replay`: one run as a timeline, and the
-//! places it lost time. It reads the same logs as analyze.zig and never
-//! calls a model. Default output is built from known action shapes, so a
-//! command, search pattern or task the parser can't vouch for is reduced to
-//! a program name; `--full` is the only way to see bodies.
+//! `cmn trace list`, `cmn trace replay`, and `cmn trace capture`: one run as a
+//! timeline, the places it lost time, and a redacted JSON fixture export. It
+//! reads the same logs as analyze.zig and never calls a model. Default replay
+//! output is built from known action shapes, so a command, search pattern or
+//! task the parser can't vouch for is reduced to a program name; `--full` is
+//! the only way to see bodies.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -10,6 +11,7 @@ const Trace = @import("trace.zig");
 const analyze = @import("analyze.zig");
 const script = @import("../tools/script.zig");
 const actions = @import("../tools/actions.zig");
+const secrets = @import("../ui/secrets.zig");
 const Str = []const u8;
 const none: u64 = std.math.maxInt(u64);
 const to_end: usize = std.math.maxInt(usize);
@@ -271,7 +273,10 @@ const Load = struct {
     wanted: Str,
     /// `wanted` names the process, so every task it ran belongs.
     process: bool,
+    /// Load every record in the source (used when capturing a single file).
+    any: bool = false,
     directory: ?Str,
+    trigger: ?Str = null,
     steps: std.ArrayList(Step) = .empty,
     bodies: usize = 0,
     dropped: usize = 0,
@@ -281,25 +286,31 @@ const Load = struct {
     /// A cut line still names its run early on, so the damage can be
     /// reported against the right one.
     pub fn skipped(s: *Load, text: Str) void {
-        if (std.mem.find(u8, text, s.wanted) != null) s.damaged += 1;
+        if (s.any or std.mem.find(u8, text, s.wanted) != null) s.damaged += 1;
     }
     pub fn unreadable(s: *Load) void {
         s.unreadable_files += 1;
     }
     pub fn line(s: *Load, scratch: Allocator, kind: analyze.Kind, text: Str) !void {
-        if (std.mem.find(u8, text, s.wanted) == null) return;
+        if (!s.any and std.mem.find(u8, text, s.wanted) == null) return;
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
         const seen = std.json.parseFromSliceLeaky(Record, scratch, text, options) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             return s.skipped(text);
         };
-        const mine = std.mem.eql(u8, seen.key(), s.wanted) or (s.process and std.mem.eql(u8, seen.run_id orelse "", s.wanted));
+        const mine = s.any or std.mem.eql(u8, seen.key(), s.wanted) or (s.process and std.mem.eql(u8, seen.run_id orelse "", s.wanted));
         if (!mine) return;
         if (seen.version != 1) {
             s.damaged += 1;
             return;
         }
         const a = s.arena;
+        if (s.directory == null) if (seen.cwd) |dir| {
+            s.directory = try a.dupe(u8, dir);
+        };
+        if (s.trigger == null) if (seen.trigger) |trig| {
+            s.trigger = try a.dupe(u8, trig);
+        };
         var kept = seen;
         const size = seen.arguments.len + seen.output.len;
         const drop = s.bodies +| size > max_bodies;
@@ -591,7 +602,7 @@ fn program(a: Allocator, item: Str) !Str {
         "clang",  "cc",      "tsc",    "npx",      "uv",      "pip",      "java",      "mvn",     "gradle",  "curl",  "wget",      "tar",
         "rm",     "mv",      "cp",     "mkdir",    "touch",   "chmod",    "ln",        "sed",     "awk",     "jq",    "diff",      "cmp",
         "test",   "sleep",   "kill",   "read",     "echo",    "printf",   "cmn",       "patch",   "timeout", "psql",  "sqlite3",   "ssh",
-        "m.vfs",  "m.batch", "m.term", "m.verify", "m.guide", "m.rename", "m.inspect", "m.patch", "m.grep",  "m.lsp", "m.browser", "m.agent",
+        "m.vfs",  "m.batch", "m.term", "m.verify", "m.guide", "m.rename", "m.inspect", "m.context", "m.patch", "m.grep",  "m.lsp", "m.browser", "m.agent",
     }) |tool| if (std.mem.eql(u8, name, tool)) return tool;
     return "command";
 }
@@ -928,7 +939,7 @@ fn forgetName(seen: *std.ArrayList(Seen), path: Str) void {
 /// Not known to rewrite source as a matter of course. The finding still
 /// says such commands ran.
 fn harmless(name: Str) bool {
-    for ([_]Str{ "read", "search", "list", "list files", "find files in", "count lines in", "git status", "git diff", "git log", "git show", "git ls-files", "git rev-parse", "git blame", "zig build", "zig test", "cargo test", "cargo build", "cargo check", "go test", "go build", "go vet", "pytest", "m.inspect", "m.grep", "web search", "echo", "printf", "sleep", "test", "diff", "cmp", "jq" }) |known|
+    for ([_]Str{ "read", "search", "list", "list files", "find files in", "count lines in", "git status", "git diff", "git log", "git show", "git ls-files", "git rev-parse", "git blame", "zig build", "zig test", "cargo test", "cargo build", "cargo check", "go test", "go build", "go vet", "pytest", "m.inspect", "m.context", "m.grep", "web search", "echo", "printf", "sleep", "test", "diff", "cmp", "jq" }) |known|
         if (std.mem.eql(u8, name, known)) return true;
     return false;
 }
@@ -1315,10 +1326,568 @@ fn writeJson(r: *const Report, out: *Io.Writer, full: bool) !void {
     try out.writeByte('\n');
 }
 
+const fixture_format = "cinnamon.trace.fixture.v1";
+const fixture_note =
+    "Cinnamon traces record requests, timing, token counts, scripts, and tool outputs " ++
+    "(not system prompts or assistant prose). This fixture replays tool timelines and " ++
+    "regression checks rather than full chat prompts.";
+
+const Replacement = struct { start: usize, end: usize, with: Str };
+
+fn isWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+fn isBoundaryBefore(text: Str, i: usize) bool {
+    return i == 0 or (!std.ascii.isAlphanumeric(text[i - 1]) and text[i - 1] != '_');
+}
+
+fn isAlreadyRedacted(val: Str) bool {
+    return std.mem.startsWith(u8, val, "[REDACTED");
+}
+
+fn isEnvPlaceholder(val: Str) bool {
+    if (val.len < 2) return false;
+    if (val[0] == '$') return true;
+    if (val[0] == '{' and val[val.len - 1] == '}') return true;
+    if (val[0] == '<' and val[val.len - 1] == '>') return true;
+    return false;
+}
+
+fn isLiteralKeyword(val: Str) bool {
+    for ([_]Str{ "true", "false", "null", "none", "undefined" }) |kw| {
+        if (std.ascii.eqlIgnoreCase(val, kw)) return true;
+    }
+    return false;
+}
+
+fn isTokenChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "-._~+/=", c) != null;
+}
+
+fn hasDigit(s: Str) bool {
+    for (s) |c| if (std.ascii.isDigit(c)) return true;
+    return false;
+}
+
+fn hasUpper(s: Str) bool {
+    for (s) |c| if (std.ascii.isUpper(c)) return true;
+    return false;
+}
+
+fn isAllUpperAlpha(s: Str) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (!std.ascii.isUpper(c)) return false;
+    return true;
+}
+
+fn isSecretKeyName(raw: Str) bool {
+    var buf: [64]u8 = undefined;
+    var len: usize = 0;
+    for (raw) |c| {
+        if (c == '_' or c == '-') continue;
+        if (len == buf.len) return false;
+        buf[len] = std.ascii.toLower(c);
+        len += 1;
+    }
+    const norm = buf[0..len];
+    if (norm.len == 0) return false;
+    for ([_]Str{ "pwd", "oldpwd", "tokens", "maxtokens", "inputtokens", "outputtokens", "cachereadtokens", "cachecreationtokens", "totaltokens" }) |skip| {
+        if (std.mem.eql(u8, norm, skip)) return false;
+    }
+    if (std.mem.find(u8, norm, "public") != null or std.mem.find(u8, norm, "publishable") != null) return false;
+    if (std.mem.eql(u8, norm, "authorization")) return true;
+    for ([_]Str{
+        "password",      "passwd",     "pwd",        "apikey",
+        "accesskey",     "privatekey", "secretkey",  "secret",
+        "authkey",       "token",      "credential", "signingkey",
+        "encryptionkey",
+    }) |suffix| {
+        if (std.mem.endsWith(u8, norm, suffix)) return true;
+    }
+    return false;
+}
+
+fn matchPem(text: Str, i: usize) ?Replacement {
+    if (!std.mem.startsWith(u8, text[i..], "-----BEGIN ")) return null;
+    const header_end = std.mem.findPos(u8, text, i + 11, "-----") orelse return null;
+    if (std.mem.find(u8, text[i..header_end], "PRIVATE KEY") == null) return null;
+    if (std.mem.findScalar(u8, text[i..header_end], '\n') != null) return null;
+    const footer = std.mem.findPos(u8, text, header_end, "-----END ") orelse
+        return .{ .start = i, .end = text.len, .with = "[REDACTED:private_key]" };
+    const end = std.mem.findPos(u8, text, footer + 9, "-----") orelse
+        return .{ .start = i, .end = text.len, .with = "[REDACTED:private_key]" };
+    return .{ .start = i, .end = end + 5, .with = "[REDACTED:private_key]" };
+}
+
+fn matchUrlUserinfo(text: Str, i: usize) ?Replacement {
+    if (!std.mem.startsWith(u8, text[i..], "://")) return null;
+    var at = i + 3;
+    var colon: ?usize = null;
+    while (at < text.len) : (at += 1) {
+        const c = text[at];
+        if (c == '@') break;
+        if (std.mem.findScalar(u8, "/?# \t\r\n\"'<>", c) != null) return null;
+        if (c == ':' and colon == null) colon = at;
+    }
+    if (at >= text.len or text[at] != '@') return null;
+    const col = colon orelse return null;
+    if (col == i + 3 or at <= col + 1) return null;
+    const pass = text[col + 1 .. at];
+    if (isAlreadyRedacted(pass) or isEnvPlaceholder(pass)) return null;
+    return .{ .start = col + 1, .end = at, .with = "[REDACTED]" };
+}
+
+fn matchAuthorization(text: Str, i: usize) ?Replacement {
+    if (!isBoundaryBefore(text, i)) return null;
+    const hdr = "authorization";
+    if (!std.ascii.startsWithIgnoreCase(text[i..], hdr)) return null;
+    var p = i + hdr.len;
+    while (p < text.len and (text[p] == ' ' or text[p] == '\t')) p += 1;
+    if (p >= text.len or text[p] != ':') return null;
+    p += 1;
+    while (p < text.len and (text[p] == ' ' or text[p] == '\t')) p += 1;
+    if (p >= text.len) return null;
+    if (std.ascii.startsWithIgnoreCase(text[p..], "bearer") and p + 6 < text.len and (text[p + 6] == ' ' or text[p + 6] == '\t')) {
+        p += 6;
+        while (p < text.len and (text[p] == ' ' or text[p] == '\t')) p += 1;
+    }
+    var end = p;
+    while (end < text.len and std.mem.findScalar(u8, "\r\n'\",;]}", text[end]) == null) end += 1;
+    while (end > p and (text[end - 1] == ' ' or text[end - 1] == '\t')) end -= 1;
+    if (end <= p) return null;
+    const val = text[p..end];
+    if (isAlreadyRedacted(val) or isEnvPlaceholder(val)) return null;
+    return .{ .start = p, .end = end, .with = "[REDACTED]" };
+}
+
+fn matchBearer(text: Str, i: usize) ?Replacement {
+    if (!isBoundaryBefore(text, i)) return null;
+    const word = "bearer";
+    if (!std.ascii.startsWithIgnoreCase(text[i..], word)) return null;
+    var p = i + word.len;
+    if (p >= text.len or (text[p] != ' ' and text[p] != '\t')) return null;
+    while (p < text.len and (text[p] == ' ' or text[p] == '\t')) p += 1;
+    var end = p;
+    while (end < text.len and isTokenChar(text[end])) end += 1;
+    while (end > p and text[end - 1] == '.') end -= 1;
+    if (end <= p) return null;
+    const tok = text[p..end];
+    if (isAlreadyRedacted(tok) or isEnvPlaceholder(tok)) return null;
+    const has_sym = std.mem.findAny(u8, tok, "_-./+=~") != null;
+    const looks_secret = hasDigit(tok) or has_sym or tok.len >= 12 or (tok.len >= 5 and isAllUpperAlpha(tok));
+    if (!looks_secret) return null;
+    return .{ .start = p, .end = end, .with = "[REDACTED]" };
+}
+
+fn matchPrefix(text: Str, i: usize) ?Replacement {
+    if (i > 0 and isWordChar(text[i - 1])) return null;
+    const Prefix = struct { p: Str, min: usize = 6, dots: bool = false, mixed: bool = false };
+    const prefixes = [_]Prefix{
+        .{ .p = "sk-ant-", .min = 6 },
+        .{ .p = "sk-or-", .min = 6 },
+        .{ .p = "sk-proj-", .min = 6 },
+        .{ .p = "github_pat_", .min = 6 },
+        .{ .p = "sk_live_", .min = 6 },
+        .{ .p = "sk_test_", .min = 6 },
+        .{ .p = "rk_live_", .min = 6 },
+        .{ .p = "rk_test_", .min = 6 },
+        .{ .p = "whsec_", .min = 6 },
+        .{ .p = "glpat-", .min = 6 },
+        .{ .p = "nvapi-", .min = 6 },
+        .{ .p = "dop_v1_", .min = 6 },
+        .{ .p = "shpat_", .min = 6 },
+        .{ .p = "tskey-", .min = 6 },
+        .{ .p = "AGE-SECRET-KEY-1", .min = 6 },
+        .{ .p = "ghp_", .min = 6 },
+        .{ .p = "gho_", .min = 6 },
+        .{ .p = "ghu_", .min = 6 },
+        .{ .p = "ghs_", .min = 6 },
+        .{ .p = "ghr_", .min = 6 },
+        .{ .p = "gsk_", .min = 6 },
+        .{ .p = "xai-", .min = 6 },
+        .{ .p = "hf_", .min = 6 },
+        .{ .p = "AIza", .min = 10 },
+        .{ .p = "ya29.", .min = 6, .dots = true },
+        .{ .p = "xoxb-", .min = 6 },
+        .{ .p = "xoxp-", .min = 6 },
+        .{ .p = "xoxa-", .min = 6 },
+        .{ .p = "xapp-", .min = 6 },
+        .{ .p = "npm_", .min = 6 },
+        .{ .p = "pypi-", .min = 6 },
+        .{ .p = "SG.", .min = 10, .dots = true },
+        .{ .p = "sk-", .min = 8, .mixed = true },
+    };
+    for (prefixes) |spec| {
+        if (!std.mem.startsWith(u8, text[i..], spec.p)) continue;
+        const start = i + spec.p.len;
+        var end = start;
+        while (end < text.len and (isWordChar(text[end]) or (spec.dots and text[end] == '.'))) end += 1;
+        while (spec.dots and end > start and text[end - 1] == '.') end -= 1;
+        const rest = text[start..end];
+        if (rest.len < spec.min) continue;
+        if (spec.mixed and !hasDigit(rest) and !hasUpper(rest)) continue;
+        return .{ .start = i, .end = end, .with = "[REDACTED]" };
+    }
+    if (std.mem.startsWith(u8, text[i..], "AKIA") or std.mem.startsWith(u8, text[i..], "ASIA")) {
+        var end = i;
+        while (end < text.len and (std.ascii.isUpper(text[end]) or std.ascii.isDigit(text[end]))) end += 1;
+        if (end - i >= 16 and end - i <= 24 and (end == text.len or !isWordChar(text[end])))
+            return .{ .start = i, .end = end, .with = "[REDACTED]" };
+    }
+    if (std.mem.startsWith(u8, text[i..], "eyJ")) {
+        var h = i;
+        while (h < text.len and isWordChar(text[h])) h += 1;
+        if (h - i >= 8 and h < text.len and text[h] == '.') {
+            var b = h + 1;
+            while (b < text.len and isWordChar(text[b])) b += 1;
+            if (b - (h + 1) >= 8 and b < text.len and text[b] == '.') {
+                var s = b + 1;
+                while (s < text.len and isWordChar(text[s])) s += 1;
+                if (s - (b + 1) >= 8) return .{ .start = i, .end = s, .with = "[REDACTED]" };
+            }
+        }
+    }
+    return null;
+}
+
+fn matchAssignment(text: Str, i: usize) ?Replacement {
+    const sep = text[i];
+    if (sep != '=' and sep != ':') return null;
+    if (sep == ':' and std.mem.startsWith(u8, text[i..], "://")) return null;
+    var name_end = i;
+    while (name_end > 0 and (text[name_end - 1] == ' ' or text[name_end - 1] == '\t')) name_end -= 1;
+    if (name_end > 0 and (text[name_end - 1] == '"' or text[name_end - 1] == '\'')) name_end -= 1;
+    var name_start = name_end;
+    while (name_start > 0 and isWordChar(text[name_start - 1])) name_start -= 1;
+    if (name_start == name_end or !isSecretKeyName(text[name_start..name_end])) return null;
+
+    var p = i + 1;
+    while (p < text.len and (text[p] == ' ' or text[p] == '\t')) p += 1;
+    if (p >= text.len or text[p] == '\r' or text[p] == '\n') return null;
+    if (text[p] == '"' or text[p] == '\'') {
+        const q = text[p];
+        const v_start = p + 1;
+        var v_end = v_start;
+        while (v_end < text.len and text[v_end] != q and text[v_end] != '\n' and text[v_end] != '\r') {
+            if (text[v_end] == '\\' and v_end + 1 < text.len) v_end += 2 else v_end += 1;
+        }
+        if (v_end <= v_start or v_end >= text.len or text[v_end] != q) return null;
+        const val = text[v_start..v_end];
+        if (isAlreadyRedacted(val) or isEnvPlaceholder(val) or isLiteralKeyword(val)) return null;
+        return .{ .start = v_start, .end = v_end, .with = "[REDACTED]" };
+    }
+    var v_end = p;
+    while (v_end < text.len and std.mem.findScalar(u8, " \t\r\n\"',;()[]}&|<>", text[v_end]) == null) v_end += 1;
+    if (v_end <= p) return null;
+    // Skip code expressions like `token = getToken()` or `api_key = os.environ["X"]`.
+    if (v_end < text.len and (text[v_end] == '(' or text[v_end] == '[')) return null;
+    const val = text[p..v_end];
+    if (isAlreadyRedacted(val) or isEnvPlaceholder(val) or isLiteralKeyword(val)) return null;
+    if (std.mem.startsWith(u8, val, "process.env.") or std.mem.startsWith(u8, val, "os.environ")) return null;
+    return .{ .start = p, .end = v_end, .with = "[REDACTED]" };
+}
+
+fn matchHomePath(text: Str, i: usize) ?Replacement {
+    if (text[i] != '/') return null;
+    if (i > 0 and (std.ascii.isAlphanumeric(text[i - 1]) or text[i - 1] == '_' or text[i - 1] == '-' or text[i - 1] == '.')) return null;
+    const prefix: Str = if (std.mem.startsWith(u8, text[i..], "/home/"))
+        "/home/"
+    else if (std.mem.startsWith(u8, text[i..], "/Users/"))
+        "/Users/"
+    else
+        return null;
+    var end = i + prefix.len;
+    while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '.' or text[end] == '_' or text[end] == '-')) end += 1;
+    const user = text[i + prefix.len .. end];
+    if (user.len == 0 or std.mem.eql(u8, user, ".") or std.mem.eql(u8, user, "..")) return null;
+    if (end < text.len and std.mem.findScalar(u8, "/ \t\r\n'\":;,)]}>&|", text[end]) == null) return null;
+    return .{ .start = i, .end = end, .with = "$HOME" };
+}
+
+fn redactPatterns(a: Allocator, text: Str) !Str {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const hit = matchPem(text, i) orelse
+            matchUrlUserinfo(text, i) orelse
+            matchAuthorization(text, i) orelse
+            matchBearer(text, i) orelse
+            matchPrefix(text, i) orelse
+            matchHomePath(text, i) orelse
+            matchAssignment(text, i);
+        if (hit) |rep| {
+            if (rep.start >= copied and rep.end > i) {
+                try out.appendSlice(a, text[copied..rep.start]);
+                try out.appendSlice(a, rep.with);
+                copied = rep.end;
+                i = rep.end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if (copied == 0) return text;
+    try out.appendSlice(a, text[copied..]);
+    return out.items;
+}
+
+fn redactText(a: Allocator, text: Str, enabled: bool) !Str {
+    if (!enabled or text.len == 0) return text;
+    const scrubbed = try secrets.scrub(a, text);
+    return redactPatterns(a, scrubbed);
+}
+
+fn appendUniqueRedacted(a: Allocator, list: *std.ArrayList(Str), items: []const Str, redacted: bool) !void {
+    for (items) |item| {
+        const clean_item = try redactText(a, item, redacted);
+        for (list.items) |existing| {
+            if (std.mem.eql(u8, existing, clean_item)) break;
+        } else try list.append(a, clean_item);
+    }
+}
+
+fn writeFixtureSteps(a: Allocator, w: *std.json.Stringify, steps: []const Step, started: u64, redacted: bool) !void {
+    try w.beginArray();
+    for (steps) |s| {
+        try w.beginObject();
+        try w.objectField("step");
+        try w.write(s.n);
+        try w.objectField("kind");
+        try w.write(s.kind);
+        try w.objectField("turn");
+        try w.write(s.turn);
+        try w.objectField("event_ids");
+        try w.write(s.ids);
+        try w.objectField("started_ms");
+        try w.write(s.start);
+        try w.objectField("offset_ms");
+        try w.write(if (started == none) @as(u64, 0) else s.start -| started);
+        try w.objectField("elapsed_ms");
+        try w.write(s.busy_ms);
+        try w.objectField("ok");
+        try w.write(s.ok);
+        if (s.provider.len > 0) {
+            try w.objectField("provider");
+            try w.write(s.provider);
+        }
+        if (s.model.len > 0) {
+            try w.objectField("model");
+            try w.write(s.model);
+        }
+        if (s.status) |st| {
+            try w.objectField("status");
+            try w.write(st);
+        }
+        if (s.first_content_ms) |fc| {
+            try w.objectField("first_content_ms");
+            try w.write(fc);
+        }
+        if (s.ids.len > 1) {
+            try w.objectField("attempts");
+            try w.write(s.ids.len);
+        }
+        if (s.input != null or s.cache_read != null or s.output_tokens != null) {
+            try w.objectField("tokens");
+            try w.write(.{ .input = s.input, .cache_read = s.cache_read, .output = s.output_tokens });
+        }
+        if (s.kind == .script) {
+            try w.objectField("summary");
+            try w.write(try redactText(a, s.parsed.summary, redacted));
+            if (!s.dropped and s.body.len > 0) {
+                try w.objectField("script");
+                try w.write(try redactText(a, s.body, redacted));
+            }
+            if (!s.dropped and s.output.len > 0) {
+                try w.objectField("output");
+                try w.write(try redactText(a, s.output, redacted));
+            }
+            if (s.exit.len > 0) {
+                try w.objectField("failure");
+                try w.write(try redactText(a, s.exit, redacted));
+            }
+        } else if (!s.ok) {
+            const msg = if (s.status) |st|
+                try std.fmt.allocPrint(a, "status {d}", .{st})
+            else
+                "request failed";
+            try w.objectField("failure");
+            try w.write(msg);
+        }
+        if (s.edited_files.len > 0) {
+            var edited: std.ArrayList(Str) = .empty;
+            try appendUniqueRedacted(a, &edited, s.edited_files, redacted);
+            try w.objectField("edited_files");
+            try w.write(edited.items);
+        }
+        if (s.checks.len > 0) {
+            var checks: std.ArrayList(Str) = .empty;
+            try appendUniqueRedacted(a, &checks, s.checks, redacted);
+            try w.objectField("checks");
+            try w.write(checks.items);
+        }
+        try w.endObject();
+    }
+    try w.endArray();
+}
+
+fn writeFixtureJson(a: Allocator, r: *const Report, out: *Io.Writer, redacted: bool) !void {
+    var total_input: u64 = 0;
+    var total_cache_read: u64 = 0;
+    var total_output: u64 = 0;
+    var failed_model: usize = 0;
+    var edited_files: std.ArrayList(Str) = .empty;
+    var checks: std.ArrayList(Str) = .empty;
+    for (r.steps) |s| {
+        total_input +|= s.input orelse 0;
+        total_cache_read +|= s.cache_read orelse 0;
+        total_output +|= s.output_tokens orelse 0;
+        if (s.kind == .model and !s.ok) failed_model += 1;
+        try appendUniqueRedacted(a, &edited_files, s.edited_files, redacted);
+        try appendUniqueRedacted(a, &checks, s.checks, redacted);
+    }
+
+    var w: std.json.Stringify = .{ .writer = out, .options = .{ .whitespace = .indent_2, .emit_null_optional_fields = false } };
+    try w.beginObject();
+    try w.objectField("format");
+    try w.write(fixture_format);
+    try w.objectField("redacted");
+    try w.write(redacted);
+    try w.objectField("note");
+    try w.write(fixture_note);
+
+    try w.objectField("source");
+    try w.beginObject();
+    try w.objectField("id");
+    try w.write(try redactText(a, r.id, redacted));
+    if (r.trigger) |trig| {
+        try w.objectField("trigger");
+        try w.write(trig);
+    }
+    if (r.directory) |dir| {
+        try w.objectField("directory");
+        try w.write(try redactText(a, dir, redacted));
+    }
+    if (r.started != none) {
+        try w.objectField("started_ms");
+        try w.write(r.started);
+    }
+    try w.objectField("skipped_records");
+    try w.write(r.damaged);
+    try w.objectField("unreadable_files");
+    try w.write(r.unreadable);
+    try w.objectField("omitted_bodies");
+    try w.write(r.dropped);
+    try w.endObject();
+
+    try w.objectField("summary");
+    try w.beginObject();
+    try w.objectField("turns");
+    try w.write(r.turns);
+    try w.objectField("scripts");
+    try w.write(r.scripts);
+    try w.objectField("steps");
+    try w.write(r.steps.len);
+    try w.objectField("attempts");
+    try w.write(r.attempts);
+    try w.objectField("subagents");
+    try w.write(r.subagents);
+    try w.objectField("wall_ms");
+    try w.write(r.wall_ms);
+    try w.objectField("model_ms");
+    try w.write(r.model_ms);
+    try w.objectField("script_ms");
+    try w.write(r.script_ms);
+    try w.objectField("between_turns_ms");
+    try w.write(r.wait_ms);
+    try w.objectField("other_ms");
+    try w.write(r.other_ms);
+    try w.objectField("failures");
+    try w.write(r.failed + failed_model);
+    try w.objectField("failed_scripts");
+    try w.write(r.failed);
+    try w.objectField("failed_model_turns");
+    try w.write(failed_model);
+    try w.objectField("total_tokens");
+    try w.write(.{ .input = total_input, .cache_read = total_cache_read, .output = total_output });
+    try w.objectField("edited_files");
+    try w.write(edited_files.items);
+    try w.objectField("checks");
+    try w.write(checks.items);
+    try w.endObject();
+
+    try w.objectField("turns");
+    try writeFixtureSteps(a, &w, r.steps, r.started, redacted);
+
+    if (r.subagents > 0) {
+        try w.objectField("subagents");
+        try w.beginArray();
+        for (r.agents) |agent| {
+            if (agent.root) continue;
+            try w.beginObject();
+            try w.objectField("id");
+            try w.write(agent.id);
+            if (agent.parent) |p| {
+                try w.objectField("parent_id");
+                try w.write(p);
+            }
+            try w.objectField("model_ms");
+            try w.write(agent.model_ms);
+            try w.objectField("script_ms");
+            try w.write(agent.script_ms);
+            try w.objectField("failed_scripts");
+            try w.write(agent.failed);
+            try w.objectField("steps");
+            try writeFixtureSteps(a, &w, agent.steps, r.started, redacted);
+            try w.endObject();
+        }
+        try w.endArray();
+    }
+
+    try w.endObject();
+    try out.writeByte('\n');
+}
+
+fn writeAtomic(io: Io, path: Str, bytes: Str) !void {
+    const base = std.fs.path.basename(path);
+    if (path.len == 0 or base.len == 0 or path[path.len - 1] == '/' or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, ".."))
+        return error.InvalidOutputPath;
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    const dir = Io.Dir.cwd().openDir(io, dir_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => try Io.Dir.cwd().createDirPathOpen(io, dir_path, .{}),
+        else => return err,
+    };
+    defer dir.close(io);
+    const private: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600));
+    var tmp = try dir.createFileAtomic(io, base, .{ .replace = true, .permissions = private });
+    defer tmp.deinit(io);
+    try tmp.file.writeStreamingAll(io, bytes);
+    try tmp.replace(io);
+}
+
+fn classifyLine(scratch: Allocator, line: Str) analyze.Kind {
+    const Probe = struct {
+        request: u64 = 0,
+        name: Str = "",
+        arguments: Str = "",
+    };
+    const p = std.json.parseFromSliceLeaky(Probe, scratch, line, .{ .ignore_unknown_fields = true }) catch return .traces;
+    if (p.request != 0 and p.name.len == 0) return .requests;
+    if (p.name.len == 0 and p.arguments.len == 0) return .requests;
+    return .traces;
+}
+
+const Mode = enum { list, replay, capture };
+
 const Options = struct {
     all: bool = false,
     json: bool = false,
     full: bool = false,
+    redact: bool = true,
+    saw_redact: bool = false,
+    saw_raw: bool = false,
+    out_path: ?Str = null,
     last: usize = 20,
     run: ?Str = null,
 };
@@ -1343,6 +1912,73 @@ const Cli = struct {
         defer c.gpa.free(buf);
         try analyze.eachLine(c.gpa, c.io, c.requests, .requests, buf, sink);
         try analyze.eachLine(c.gpa, c.io, c.traces, .traces, buf, sink);
+    }
+
+    fn loadFile(c: Cli, path: Str) !struct { load: *Load, run: Run } {
+        const file = try Io.Dir.cwd().openFile(c.io, path, .{});
+        defer file.close(c.io);
+        const st = try file.stat(c.io);
+        if (st.kind == .directory) return error.IsDir;
+        const load = try c.arena.create(Load);
+        load.* = .{
+            .arena = c.arena,
+            .wanted = "",
+            .process = false,
+            .any = true,
+            .directory = null,
+        };
+        const buf = try c.gpa.alloc(u8, max_line);
+        defer c.gpa.free(buf);
+        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
+        defer scratch.deinit();
+        var reader = file.readerStreaming(c.io, buf);
+        while (true) {
+            const raw = reader.interface.takeDelimiter('\n') catch |e| switch (e) {
+                error.StreamTooLong => {
+                    load.skipped(reader.interface.buffered());
+                    _ = reader.interface.discardDelimiterInclusive('\n') catch |d| {
+                        if (d != error.EndOfStream) load.unreadable();
+                        break;
+                    };
+                    continue;
+                },
+                error.ReadFailed => {
+                    load.unreadable();
+                    break;
+                },
+            } orelse break;
+            if (std.mem.trim(u8, raw, " \t\r").len == 0) continue;
+            _ = scratch.reset(.retain_capacity);
+            const kind = classifyLine(scratch.allocator(), raw);
+            try load.line(scratch.allocator(), kind, raw);
+        }
+        if (load.steps.items.len == 0) return error.EmptyTrace;
+        const first_task = for (load.steps.items) |step| {
+            if (step.task.len > 0) break step.task;
+        } else std.fs.path.stem(path);
+        load.wanted = first_task;
+        return .{
+            .load = load,
+            .run = .{
+                .id = first_task,
+                .directory = load.directory,
+                .trigger = load.trigger,
+            },
+        };
+    }
+
+    fn emitFixture(c: Cli, report: *const Report, options: Options) !u8 {
+        if (options.out_path) |out_path| {
+            var buf: Io.Writer.Allocating = .init(c.gpa);
+            defer buf.deinit();
+            try writeFixtureJson(c.arena, report, &buf.writer, options.redact);
+            writeAtomic(c.io, out_path, buf.written()) catch |e|
+                return c.fail(1, "cannot write fixture to {s} ({t})", .{ out_path, e });
+            return 0;
+        }
+        try writeFixtureJson(c.arena, report, c.out, options.redact);
+        try c.out.flush();
+        return 0;
     }
 
     fn list(c: Cli, index: *const Index, runs: []const Run, here: Str, options: Options) !void {
@@ -1416,24 +2052,56 @@ fn choose(runs: []const Run, wanted: Str, matches: *usize) ?Choice {
 
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, args: []const Str) !u8 {
     var c: Cli = .{ .gpa = gpa, .arena = arena, .io = io, .out = out, .err = err };
-    const listing = std.mem.eql(u8, args[0], "list");
+    const mode: Mode = if (std.mem.eql(u8, args[0], "list"))
+        .list
+    else if (std.mem.eql(u8, args[0], "capture"))
+        .capture
+    else
+        .replay;
     var options: Options = .{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--json")) {
+        if (mode != .capture and std.mem.eql(u8, arg, "--json")) {
             options.json = true;
-        } else if (listing and std.mem.eql(u8, arg, "--all")) {
+        } else if (mode == .list and std.mem.eql(u8, arg, "--all")) {
             options.all = true;
-        } else if (listing and std.mem.eql(u8, arg, "--last")) {
+        } else if (mode == .list and std.mem.eql(u8, arg, "--last")) {
             i += 1;
             options.last = std.fmt.parseInt(usize, if (i < args.len) args[i] else "", 10) catch 0;
             if (options.last == 0 or options.last > analyze.max_tasks) return c.fail(2, "--last needs a number from 1 to {d}", .{analyze.max_tasks});
-        } else if (!listing and std.mem.eql(u8, arg, "--full")) {
+        } else if (mode == .replay and std.mem.eql(u8, arg, "--full")) {
             options.full = true;
-        } else if (!listing and options.run == null and arg.len > 0 and arg[0] != '-') {
+        } else if (mode == .capture and std.mem.eql(u8, arg, "--redact")) {
+            if (options.saw_raw) return c.fail(2, "--redact and --raw cannot be used together", .{});
+            options.saw_redact = true;
+            options.redact = true;
+        } else if (mode == .capture and std.mem.eql(u8, arg, "--raw")) {
+            if (options.saw_redact) return c.fail(2, "--redact and --raw cannot be used together", .{});
+            options.saw_raw = true;
+            options.redact = false;
+        } else if (mode == .capture and std.mem.eql(u8, arg, "--out")) {
+            i += 1;
+            const path = if (i < args.len) args[i] else "";
+            if (path.len == 0) return c.fail(2, "--out needs a file path", .{});
+            options.out_path = path;
+        } else if (mode != .list and options.run == null and arg.len > 0 and arg[0] != '-') {
             options.run = arg;
         } else return c.fail(2, "unexpected argument {s}\nTry cmn --help.", .{arg});
+    }
+    if (mode == .capture) {
+        const target = options.run orelse return c.fail(2, "capture needs a trace ID or JSONL file path\nTry cmn --help.", .{});
+        if (c.loadFile(target)) |loaded| {
+            const report = try build(arena, loaded.load, loaded.run);
+            return c.emitFixture(&report, options);
+        } else |e| switch (e) {
+            error.FileNotFound => if (std.mem.findScalar(u8, target, '/') != null or std.mem.endsWith(u8, target, ".jsonl"))
+                return c.fail(1, "trace file not found: {s}", .{target}),
+            error.IsDir => return c.fail(1, "expected a trace ID or JSONL file, not directory: {s}", .{target}),
+            error.EmptyTrace => return c.fail(1, "no valid trace records in {s}", .{target}),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail(1, "cannot read trace file {s} ({t})", .{ target, e }),
+        }
     }
     c.requests = Trace.statePath(arena, env, "requests") catch return c.fail(1, "no state directory; set HOME or an absolute XDG_STATE_HOME", .{});
     c.traces = try Trace.statePath(arena, env, "traces");
@@ -1443,7 +2111,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Env
     c.read(&index) catch |e| return if (e == error.OutOfMemory) e else c.fail(1, "cannot read trace history ({t})", .{e});
     const runs = index.runs.values();
     std.mem.sort(Run, runs, {}, Run.newer);
-    if (listing) {
+    if (mode == .list) {
         try c.list(&index, runs, here, options);
         try out.flush();
         return 0;
@@ -1465,10 +2133,12 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Env
         .wanted = if (choice.process) choice.run.process_id else choice.run.id,
         .process = choice.process,
         .directory = choice.run.directory,
+        .trigger = choice.run.trigger,
     };
     c.read(&load) catch |e| return if (e == error.OutOfMemory) e else c.fail(1, "cannot read trace history ({t})", .{e});
     if (load.steps.items.len == 0) return c.fail(1, "that run's records are gone", .{});
     const report = try build(arena, &load, choice.run);
+    if (mode == .capture) return c.emitFixture(&report, options);
     if (options.json) try writeJson(&report, out, options.full) else {
         const text: Text = .{ .out = out, .report = &report, .full = options.full };
         try text.write();
@@ -1503,4 +2173,182 @@ test "control characters never reach the terminal" {
     defer out.deinit();
     try clean(&out.writer, "a\x1b[31mb\n\u{202e}é", false);
     try std.testing.expectEqualStrings("a?[31mb??é", out.written());
+}
+
+test "capture redaction scrubs tokens, headers, assignments, URL credentials, and home paths" {
+    const testing = std.testing;
+    var mem = std.heap.ArenaAllocator.init(testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+
+    const cases = [_]struct { in: Str, absent: []const Str, present: []const Str }{
+        .{
+            .in = "key=sk-ant-api03-Ab12Cd34Ef56Gh78Ij90Kl gh=ghp_Ab12Cd34Ef56 o=gho_Zy98Xw76Vu54",
+            .absent = &.{ "Ab12Cd34", "Zy98Xw76" },
+            .present = &.{"[REDACTED]"},
+        },
+        .{
+            .in = "aws=AKIAIOSFODNN7EXAMPLE",
+            .absent = &.{"AKIAIOSFODNN7EXAMPLE"},
+            .present = &.{"[REDACTED]"},
+        },
+        .{
+            .in = "curl -H 'Authorization: Bearer tok_1234567890abcdef' https://api.example.com",
+            .absent = &.{"tok_1234567890abcdef"},
+            .present = &.{"Authorization: Bearer [REDACTED]"},
+        },
+        .{
+            .in = "curl -H 'Authorization: Basic dXNlcjpwYXNz' host",
+            .absent = &.{"dXNlcjpwYXNz"},
+            .present = &.{"Authorization: [REDACTED]"},
+        },
+        .{
+            .in = "Bearer SECRET",
+            .absent = &.{"SECRET"},
+            .present = &.{"Bearer [REDACTED]"},
+        },
+        .{
+            .in = "api_key=myplainvalue123 TOKEN=xyz987 SECRET=shhh123 PASSWORD='hunter2!'",
+            .absent = &.{ "myplainvalue123", "xyz987", "shhh123", "hunter2!" },
+            .present = &.{ "api_key=[REDACTED]", "TOKEN=[REDACTED]", "SECRET=[REDACTED]", "PASSWORD='[REDACTED]'" },
+        },
+        .{
+            .in = "postgres://admin:s3cr3tp4ss@db.internal:5432/app?api_key=sk-proj-Ab12Cd34Ef56",
+            .absent = &.{ "s3cr3tp4ss", "Ab12Cd34Ef56" },
+            .present = &.{ "postgres://admin:[REDACTED]@db.internal:5432/app", "api_key=[REDACTED]" },
+        },
+        .{
+            .in = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+            .absent = &.{"MIIEpAIBAAKCAQEA"},
+            .present = &.{"[REDACTED:private_key]"},
+        },
+        .{
+            .in = "cat /home/alice/project/src/main.zig && ls /Users/bob.smith/.config /home/alice",
+            .absent = &.{ "/home/alice", "/Users/bob.smith" },
+            .present = &.{ "$HOME/project/src/main.zig", "$HOME/.config", " $HOME" },
+        },
+        .{
+            .in = "max_tokens=4096 api_key=os.environ['K'] token = getToken() password=$DB_PASS sk-learn-contrib-pkg Bearer token authentication",
+            .absent = &.{},
+            .present = &.{ "max_tokens=4096", "os.environ", "getToken()", "$DB_PASS", "sk-learn-contrib-pkg", "Bearer token authentication" },
+        },
+    };
+    for (cases) |c| {
+        const got = try redactText(a, c.in, true);
+        for (c.absent) |bad| try testing.expect(std.mem.find(u8, got, bad) == null);
+        for (c.present) |want| try testing.expect(std.mem.find(u8, got, want) != null);
+    }
+    const raw = "TOKEN=keepme /home/alice/proj";
+    try testing.expectEqualStrings(raw, try redactText(a, raw, false));
+}
+
+test "capture fixture JSON has required schema and redacts bodies" {
+    const testing = std.testing;
+    var mem = std.heap.ArenaAllocator.init(testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var steps = [_]Step{
+        .{
+            .kind = .model,
+            .agent = "agent1",
+            .n = 1,
+            .id = "agent1:r1",
+            .ids = &.{"agent1:r1"},
+            .parent = null,
+            .depth = 0,
+            .root = true,
+            .task = "run1",
+            .turn = 1,
+            .start = 1000,
+            .end = 1500,
+            .busy_ms = 500,
+            .ok = true,
+            .provider = "custom",
+            .model = "mock-1",
+            .input = 200,
+            .cache_read = 50,
+            .output_tokens = 25,
+        },
+        .{
+            .kind = .script,
+            .agent = "agent1",
+            .n = 2,
+            .id = "agent1:1",
+            .ids = &.{"agent1:1"},
+            .parent = null,
+            .depth = 0,
+            .root = true,
+            .task = "run1",
+            .turn = 1,
+            .start = 1500,
+            .end = 1600,
+            .busy_ms = 100,
+            .ok = false,
+            .provider = "custom",
+            .model = "mock-1",
+            .parsed = .{ .summary = "curl" },
+            .exit = "exit 7",
+            .body = "curl -H 'Authorization: Bearer tok_supersecret123' /home/alice/app",
+            .output = "PASSWORD=mysecretpw\n[exited with code 7]",
+            .edited_files = &.{"/home/alice/app/a.zig"},
+            .checks = &.{"zig build test"},
+        },
+    };
+    var agents = [_]Agent{.{
+        .id = "agent1",
+        .parent = null,
+        .steps = &steps,
+        .start = 1000,
+        .end = 1600,
+        .model_ms = 500,
+        .script_ms = 100,
+        .turns = 1,
+        .scripts = 1,
+        .failed = 1,
+        .root = true,
+    }};
+    const report: Report = .{
+        .id = "run1",
+        .directory = "/home/alice/app",
+        .trigger = "user",
+        .started = 1000,
+        .ended = 1600,
+        .steps = &steps,
+        .agents = &agents,
+        .findings = &.{},
+        .wall_ms = 600,
+        .model_ms = 500,
+        .script_ms = 100,
+        .turns = 1,
+        .attempts = 1,
+        .scripts = 1,
+        .failed = 1,
+        .damaged = 0,
+        .dropped = 0,
+        .unreadable = 0,
+    };
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeFixtureJson(a, &report, &out.writer, true);
+    const json_text = out.written();
+    for ([_]Str{ "tok_supersecret123", "mysecretpw", "/home/alice" }) |bad|
+        try testing.expect(std.mem.find(u8, json_text, bad) == null);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json_text, .{});
+    const root = parsed.object;
+    try testing.expectEqualStrings("cinnamon.trace.fixture.v1", root.get("format").?.string);
+    try testing.expect(root.get("redacted").?.bool);
+    try testing.expect(std.mem.find(u8, root.get("note").?.string, "not system prompts") != null);
+    try testing.expectEqualStrings("$HOME/app", root.get("source").?.object.get("directory").?.string);
+    const summary = root.get("summary").?.object;
+    try testing.expectEqual(@as(i64, 1), summary.get("turns").?.integer);
+    try testing.expectEqual(@as(i64, 1), summary.get("failures").?.integer);
+    try testing.expectEqual(@as(i64, 600), summary.get("wall_ms").?.integer);
+    try testing.expectEqual(@as(i64, 200), summary.get("total_tokens").?.object.get("input").?.integer);
+    try testing.expectEqualStrings("$HOME/app/a.zig", summary.get("edited_files").?.array.items[0].string);
+    try testing.expectEqualStrings("zig build test", summary.get("checks").?.array.items[0].string);
+    const turns_arr = root.get("turns").?.array.items;
+    try testing.expectEqual(@as(usize, 2), turns_arr.len);
+    try testing.expectEqualStrings("exit 7", turns_arr[1].object.get("failure").?.string);
+    try testing.expect(std.mem.find(u8, turns_arr[1].object.get("script").?.string, "Authorization: Bearer [REDACTED]") != null);
+    try testing.expect(std.mem.find(u8, turns_arr[1].object.get("output").?.string, "PASSWORD=[REDACTED]") != null);
 }

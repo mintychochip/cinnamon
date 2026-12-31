@@ -278,7 +278,7 @@ __cinnamon_vfs_merge_source() {
 import contextlib, json, os, secrets, stat, subprocess, sys, tempfile
 
 root, baseline, child, parent, *paths = sys.argv[1:]
-apply = paths[0] == '--apply'
+apply = bool(paths) and paths[0] == '--apply'
 if apply:
     paths.pop(0)
 
@@ -340,7 +340,7 @@ def stamp(s):
     return s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns, s.st_size
 
 
-def merge(ours, base, theirs):
+def merge(ours, base, theirs, conflict='fail'):
     if ours == theirs or base == theirs:
         return ours
     if base == ours:
@@ -349,7 +349,13 @@ def merge(ours, base, theirs):
         for name, data in zip(('ours', 'base', 'theirs'), (ours, base, theirs)):
             with open(os.path.join(tmp, name), 'wb') as f:
                 f.write(data)
-        result = subprocess.run(['git', 'merge-file', '-p', 'ours', 'base', 'theirs'],
+        cmd = ['git', 'merge-file', '-p']
+        if conflict == 'ours':
+            cmd.append('--ours')
+        elif conflict == 'theirs':
+            cmd.append('--theirs')
+        cmd.extend(('ours', 'base', 'theirs'))
+        result = subprocess.run(cmd,
             cwd=tmp, stdout=subprocess.PIPE, env=dict(PATH=os.environ['PATH'],
                 GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1'))
         if result.returncode:
@@ -373,7 +379,9 @@ def check(path, fd, name, original):
 # merge and a scratch copy for queue. say hears each verdict as it happens;
 # note, when given, sees a file's original before a write can replace it.
 # Progress events claim a parent merge, so only merge asks for them.
-def apply_selection(chosen, write, say, note=None, progress=False):
+def apply_selection(chosen, write, say, note=None, progress=False, conflict='fail'):
+    if conflict not in ('fail', 'ours', 'theirs'):
+        raise ValueError('invalid conflict policy: %r' % (conflict,))
     path = None
     try:
         staged, folders = [], {}
@@ -403,20 +411,40 @@ def apply_selection(chosen, write, say, note=None, progress=False):
                     if edited.st_mode & 0o7000 or edited.st_nlink != 1:
                         raise ValueError('hard-linked or special-mode addition')
                     if original and (ours != theirs or original.st_mode != edited.st_mode):
-                        raise Conflict('add/add conflict')
-                    data = theirs
+                        if conflict == 'ours':
+                            data = ours
+                        elif conflict == 'theirs':
+                            data = theirs
+                        else:
+                            raise Conflict('add/add conflict')
+                    else:
+                        data = theirs
                 elif edited is None:
                     if original and (ours != base or original.st_mode != initial.st_mode):
-                        raise Conflict('modify/delete conflict')
-                    data = None
+                        if conflict == 'ours':
+                            data = ours
+                        elif conflict == 'theirs':
+                            data = None
+                        else:
+                            raise Conflict('modify/delete conflict')
+                    else:
+                        data = None
                 elif edited.st_mode != initial.st_mode:
                     raise ValueError('child mode changes unsupported')
                 elif original is None:
                     if theirs != base:
-                        raise Conflict('delete/modify conflict')
-                    data = None
+                        if conflict == 'ours':
+                            data = None
+                        elif conflict == 'theirs':
+                            if edited.st_mode & 0o7000 or edited.st_nlink != 1:
+                                raise ValueError('hard-linked or special-mode addition')
+                            data = theirs
+                        else:
+                            raise Conflict('delete/modify conflict')
+                    else:
+                        data = None
                 else:
-                    data = merge(ours, base, theirs)
+                    data = merge(ours, base, theirs, conflict=conflict)
                 if data == ours:
                     say('unchanged', path)
                     continue
@@ -478,7 +506,7 @@ PY
 # touches are copied aside, so the combined diff needs no second full copy.
 __cinnamon_vfs_queue_source() {
   IFS= read -r -d '' queue_main <<'PY' || :
-actual, scratch, policy_prog = paths
+actual, scratch, policy_prog, conflict = paths
 try:
     with open('registry.json') as f:
         record = json.load(f)
@@ -539,7 +567,7 @@ try:
         if action in ('added', 'deleted', 'merged'):
             applied.append(path)
 
-    apply_selection(changed, True, say, note)
+    apply_selection(changed, True, say, note, conflict=conflict)
     with open(scratch + '/touched', 'wb') as f:
         for path in touched:
             f.write(os.fsencode(path) + b'\0')
@@ -566,12 +594,12 @@ __cinnamon_vfs_queue_kept() {
 # in one call, where merging by hand spends a turn per layer to learn less.
 # Nothing here writes the parent, and nothing merges automatically.
 __cinnamon_vfs_queue() {
-  local root= layer lock id view=live action=merge merged scratch verify= mode=snapshot
+  local root= layer lock id view=live action=merge merged scratch verify= mode=snapshot conflict=fail final_only=0
   local chosen= step status applied bin policy_prog= queue_policy= parent_id layer_root folder path
   local merge_lib queue_main vfs_upper= vfs_base= vfs_policy=
   local -a ids=() vfs_lowers=() cover=() inner=()
   local -A seen=()
-  local usage="usage: m.vfs queue [--snapshot|--source] ID... --verify COMMAND"
+  local usage="usage: m.vfs queue [--snapshot|--source] [--conflict fail|ours|theirs] [--final-only] ID... --verify COMMAND"
   while (( $# )); do
     case $1 in
       --verify)
@@ -580,6 +608,19 @@ __cinnamon_vfs_queue() {
       --verify=*)
         if [[ $verify ]]; then printf '%s\n' "$usage" >&2; return 2; fi
         verify=${1#*=}; shift ;;
+      --conflict)
+        if (( $# < 2 )) || [[ $2 != fail && $2 != ours && $2 != theirs ]]; then
+          printf 'm.vfs queue: --conflict requires fail, ours or theirs\n' >&2; return 2
+        fi
+        conflict=$2; shift 2 ;;
+      --conflict=*)
+        conflict=${1#*=}
+        if [[ $conflict != fail && $conflict != ours && $conflict != theirs ]]; then
+          printf 'm.vfs queue: --conflict requires fail, ours or theirs\n' >&2; return 2
+        fi
+        shift ;;
+      --final-only)
+        final_only=1; shift ;;
       --snapshot|--source)
         if [[ $chosen ]]; then printf '%s\n' "$usage" >&2; return 2; fi
         chosen=1; mode=${1#--}; shift ;;
@@ -667,7 +708,7 @@ if record.get("root") == sys.argv[2] and record.get("policy"):
     if [[ $vfs_policy ]]; then __cinnamon_vfs_policy_source; fi
     status=0
     __cinnamon_mount_view "$layer" "$root" "$root" python3 -I -c "$merge_lib$queue_main" \
-      "$scratch/tree" "$vfs_base" "$merged" "${CINNAMON_VFS_ID-}" "$root" "$scratch" "$policy_prog" \
+      "$scratch/tree" "$vfs_base" "$merged" "${CINNAMON_VFS_ID-}" "$root" "$scratch" "$policy_prog" "$conflict" \
       </dev/null >"$scratch/step.log" 2>"$scratch/step.err" || status=$?
     rmdir -- "$merged"
     exec {lock}<&-
@@ -688,6 +729,7 @@ if record.get("root") == sys.argv[2] and record.get("policy"):
     if [[ ! $applied =~ ^[0-9]+$ ]]; then __cinnamon_vfs_queue_kept "including $id"; return 1; fi
     printf 'step %d/%d %s: applied %s file%s\n' "$((step + 1))" "${#ids[@]}" "$id" "$applied" \
       "$([[ $applied == 1 ]] || echo s)"
+    if (( final_only && step + 1 < ${#ids[@]} )); then continue; fi
     # Verify sees the scratch at the project's own path, on a throwaway
     # overlay, so what it builds or rewrites never reaches the next layer
     # or the diff. supervise means no daemon outlives it either.
@@ -755,8 +797,10 @@ if record.get("root") == sys.argv[2] and record.get("policy"):
 # Only the merged mount interprets deletion markers and opaque directories.
 m.vfs() (
   set -o pipefail
-  local root layer lock id action=run view=live out path review= vfs_upper= vfs_base= vfs_policy=
-  local -a vfs_lowers=() policies=()
+  local root layer lock id action=run view=live out path review= atomic=0 keep=0 vfs_upper= vfs_base= vfs_policy=
+  local -a vfs_lowers=() policies=() apply_flag=()
+  local conflict=fail
+  local usage='usage: m.vfs create [--snapshot|--source] [--read-only GLOB] [--deny GLOB] | list | inspect ID | [run] [--atomic [--keep]] ID COMMAND... | diff ID [-p] | merge ID [--apply] [--conflict fail|ours|theirs] PATH... | queue [--snapshot|--source] [--conflict fail|ours|theirs] [--final-only] ID... --verify COMMAND | fork ID | checkpoint ID [NAME] | checkpoints ID | rollback ID [NAME] | destroy ID'
   case ${1-} in
     list|inspect|checkpoints) "$__cinnamon_exe" --cinnamon-tool vfs "$@"; return ;;
     create)
@@ -785,19 +829,63 @@ m.vfs() (
     # Only `/review` loads its half; see vfs_review.bash.
     review) if declare -F __cinnamon_vfs_review_source >/dev/null; then action=merge review=1; shift; fi ;;
   esac
+  if [[ $action == run ]]; then
+    while (( $# )); do
+      case $1 in
+        --atomic) atomic=1; shift ;;
+        --keep)
+          if (( ! atomic )); then
+            printf 'm.vfs: --keep requires --atomic\n' >&2
+            return 2
+          fi
+          keep=1; shift ;;
+        --) shift; break ;;
+        *) break ;;
+      esac
+    done
+  fi
   id=${1-}; id=${id#/tmp/cinnamon-vfs.}
   if [[ $action == diff && $# != 1 && ! ( $# == 2 && $2 == -p ) ]] ||
      [[ $action == merge && ( $# -lt 2 || ( $# == 2 && $2 == --apply ) ) ]] ||
      [[ ! $id =~ ^[a-zA-Z0-9]{10}$ ]] ||
      [[ ( $action == destroy || $action == fork ) && $# != 1 ]] ||
      [[ ( $action == checkpoint || $action == rollback ) && $# -gt 2 || $action == run && $# -lt 2 ]]; then
-    printf 'usage: m.vfs create [--snapshot|--source] [--read-only GLOB] [--deny GLOB] | list | inspect ID | [run] ID COMMAND... | diff ID [-p] | merge ID [--apply] PATH... | queue [--snapshot|--source] ID... --verify COMMAND | fork ID | checkpoint ID [NAME] | checkpoints ID | rollback ID [NAME] | destroy ID\n' >&2
+    printf '%s\n' "$usage" >&2
     return 2
+  fi
+  if [[ $action == merge && ! $review ]]; then
+    shift
+    while (( $# )); do
+      case $1 in
+        --apply)
+          if (( ${#apply_flag[@]} )); then break; fi
+          apply_flag=(--apply); shift ;;
+        --conflict)
+          if (( $# < 2 )) || [[ $2 != fail && $2 != ours && $2 != theirs ]]; then
+            printf 'm.vfs: --conflict requires fail, ours or theirs\n' >&2
+            return 2
+          fi
+          conflict=$2; shift 2 ;;
+        --conflict=*)
+          conflict=${1#*=}
+          if [[ $conflict != fail && $conflict != ours && $conflict != theirs ]]; then
+            printf 'm.vfs: --conflict requires fail, ours or theirs\n' >&2
+            return 2
+          fi
+          shift ;;
+        *) break ;;
+      esac
+    done
+    if (( ! $# )); then
+      printf '%s\n' "$usage" >&2
+      return 2
+    fi
+    set -- "$id" "$@"
   fi
   layer=/tmp/cinnamon-vfs.$id
   [[ -d $layer && -O $layer && ! -L $layer ]] || { printf 'm.vfs: unknown workspace %s\n' "$id" >&2; return 1; }
   __cinnamon_vfs_lock || return 1
-  if [[ $action == fork || $action == checkpoint || $action == rollback ]]; then
+  if [[ $action == fork || $action == checkpoint || $action == rollback ]] || (( atomic )); then
     # A daemon can close the lock's descriptor and outlive run. It would keep
     # writing to a directory that is about to be frozen or discarded.
     out=$(command grep -lsE "upperdir=[^ ,]*cinnamon-vfs\\.$id/" /proc/[0-9]*/mountinfo) || :
@@ -821,7 +909,7 @@ m.vfs() (
     return
   fi
   # Older, unregistered layers can still be reviewed by full path only.
-  if [[ $action != run || $1 != "$layer" || -e $layer/registry.json || -e $layer/base ]]; then
+  if [[ $action != run || $1 != "$layer" || -e $layer/registry.json || -e $layer/base ]] || (( atomic )); then
     __cinnamon_vfs_stack || return 1
   fi
   if [[ $action == destroy ]]; then
@@ -843,9 +931,7 @@ m.vfs() (
     local merged status=0 policy_prog= merge_lib merge_main
     if [[ $vfs_policy ]]; then
       __cinnamon_vfs_policy_source
-      # Only the first can be the option. After it, that is a name.
-      path=1; if [[ $1 == --apply ]]; then path=2; fi
-      [[ $review ]] || python3 -I -c "$policy_prog" check "$layer" "${@:path}" || return 1
+      [[ $review ]] || python3 -I -c "$policy_prog" check "$layer" "$@" || return 1
     fi
     __cinnamon_vfs_merge_source
     if [[ $review ]]; then
@@ -854,6 +940,7 @@ m.vfs() (
       rmdir -- "$layer"/merged.* 2>/dev/null || :
       set -- "$@" "$policy_prog" "$vfs_upper" "${vfs_lowers[@]}"
     else
+      set -- "${apply_flag[@]}" "$conflict" "$@"
       IFS= read -r -d '' merge_main <<'PY' || :
 try:
     with open('registry.json') as f:
@@ -861,9 +948,12 @@ try:
     if (record['parent'] != parent or record['root'] != root or
             any(p in ('', '.', '..') for p in root.split('/')[1:])):
         raise ValueError('run merge in the original parent workspace')
-    if len(set(paths)) != len(paths):
+    conflict, selected = paths[0], paths[1:]
+    if not selected:
+        raise ValueError('missing paths')
+    if len(set(selected)) != len(selected):
         raise ValueError('duplicate path')
-    apply_selection(paths, apply, lambda action, path: print(action, ascii(path)), progress=True)
+    apply_selection(selected, apply, lambda action, path: print(action, ascii(path)), progress=True, conflict=conflict)
 except SelectionFailed as e:
     sys.exit('m.vfs merge: %s: %s' % (ascii(e.path) if e.path else 'selection', e.error))
 except (OSError, ValueError) as e:
@@ -893,6 +983,33 @@ PY
       git diff --no-index --no-ext-diff --no-textconv --no-renames --no-color --no-prefix "$format" -- a b ":(exclude).git" || [[ $? == 1 ]]
     ' diff "${1-}" | command sed -E $'s/^([ADMT]\t"?)[ab]\\//\\1/'
     return
+  fi
+  if (( atomic )); then
+    local ckpt status=0 busy
+    ckpt=$("$__cinnamon_exe" --cinnamon-tool vfs checkpoint "$id") || return 1
+    __cinnamon_vfs_stack || return 1
+    __cinnamon_mount_view "$layer" "$root" "$root" "$@" || status=$?
+    if (( status )); then
+      if (( keep )); then
+        printf 'm.vfs run --atomic: command failed (exit %d); kept edits on %s (checkpoint %s; inspect with m.vfs diff %s or restore with m.vfs rollback %s %s)\n' \
+          "$status" "$id" "$ckpt" "$id" "$id" "$ckpt" >&2
+      else
+        busy=$(command grep -lsE "upperdir=[^ ,]*cinnamon-vfs\\.$id/" /proc/[0-9]*/mountinfo) || :
+        if [[ $busy ]]; then
+          busy=${busy//\/proc\//}; busy=${busy//\/mountinfo/}
+          printf 'm.vfs run --atomic: command failed (exit %d); workspace %s is still used by process %s; kept edits (checkpoint %s)\n' \
+            "$status" "$id" "${busy//$'\n'/, }" "$ckpt" >&2
+        elif out=$("$__cinnamon_exe" --cinnamon-tool vfs rollback "$id" "$ckpt"); then
+          __cinnamon_vfs_remove "${out%%$'\n'*}" || :
+          printf 'm.vfs run --atomic: command failed (exit %d); rolled back %s to checkpoint %s\n' \
+            "$status" "$id" "$ckpt" >&2
+        else
+          printf 'm.vfs run --atomic: command failed (exit %d); rollback to checkpoint %s failed\n' \
+            "$status" "$ckpt" >&2
+        fi
+      fi
+    fi
+    return "$status"
   fi
   __cinnamon_mount_view "$layer" "$root" "$root" "$@"
 )

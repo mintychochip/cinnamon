@@ -79,6 +79,11 @@ const answer_ms = 250;
 const rest_ms = 3000;
 /// The most a tool result waits for errors, over every file and server.
 const errors_ms = 220;
+/// The most a tool result waits to request and apply safe quick-fixes.
+const fix_ms = 260;
+const max_fix_files = 8;
+const max_fix_diagnostics = 50;
+const max_fix_title = 80;
 /// Then what has already arrived is read, all of it inside 250.
 const reading_ms = 15;
 /// Other files' errors tend to come right behind the edited one's.
@@ -105,6 +110,7 @@ const Server = struct {
     in: std.ArrayList(u8) = .empty,
     legend: []const Class = &.{},
     utf8: bool = false,
+    code_action: bool = false,
     ready: bool = false,
     resting_until: i64 = 0,
     next_id: i64 = 2,
@@ -232,6 +238,123 @@ pub const Pool = struct {
             const doc = try s.files.get(path);
             _, doc.language = serverFor(path) orelse continue;
             if (!doc.open) try p.refresh(arena, s, doc, .read, deadline);
+        }
+    }
+
+    /// Applies safe inline LSP quick-fixes (`source.organizeImports` and
+    /// preferred `quickfix` actions without commands) to `edited` using
+    /// already-running servers only. Returns a short note for the tool
+    /// result, or null when nothing was applied.
+    pub fn applySafeFixes(p: *Pool, arena: Allocator, edited: []const []const u8) ?[]const u8 {
+        if (edited.len == 0) return null;
+        const now = nowMs();
+        var eligible: [defs.len]bool = @splat(false);
+        for (edited) |path| {
+            const i, _ = serverFor(path) orelse continue;
+            const s = if (p.servers[i]) |*s| s else continue;
+            if (s.ready and s.code_action and now >= s.resting_until) eligible[i] = true;
+        }
+        if (std.mem.findScalar(bool, &eligible, true) == null) return null;
+        const spent = p.spent_ms;
+        p.spent_ms = 0;
+        const deadline = now + fix_ms - spent;
+        if (deadline - nowMs() <= 20) return null;
+        const root = workingDir(arena, p.io) catch return null;
+        var allowed: std.ArrayList([]const u8) = .empty;
+        for (edited) |name| {
+            const rel = workspaceRelative(arena, root, name) catch continue;
+            if (rel) |r| allowed.append(arena, r) catch return null;
+        }
+        if (allowed.items.len == 0) return null;
+        var applied: std.ArrayList(AppliedFix) = .empty;
+        for (eligible, 0..) |use_it, i| if (use_it) {
+            if (nowMs() >= deadline) break;
+            p.applyFixesForServer(arena, i, root, edited, allowed.items, deadline, &applied) catch |err| p.giveUp(i, err);
+        };
+        return formatAppliedFixes(arena, applied.items) catch null;
+    }
+
+    fn applyFixesForServer(
+        p: *Pool,
+        arena: Allocator,
+        i: usize,
+        root: []const u8,
+        edited: []const []const u8,
+        allowed: []const []const u8,
+        deadline: i64,
+        applied: *std.ArrayList(AppliedFix),
+    ) !void {
+        const s = &p.servers[i].?;
+        try p.sendEdited(arena, i, root, edited, deadline);
+        const diag_until = @min(deadline, nowMs() + @divTrunc(@max(0, deadline - nowMs()), 2));
+        try p.pump(arena, s, diag_until, deadline + reading_ms, true);
+
+        var touched: std.StringHashMapUnmanaged(void) = .empty;
+        var checked: usize = 0;
+        for (edited) |name| {
+            if (checked >= max_fix_files or nowMs() >= deadline) break;
+            const at, _ = serverFor(name) orelse continue;
+            if (at != i) continue;
+            const rel = (try workspaceRelative(arena, root, name)) orelse continue;
+            if (touched.contains(rel)) continue;
+            const abs = try std.fs.path.resolve(arena, &.{ root, name });
+            const doc = s.files.docs.get(abs) orelse continue;
+            if (!doc.open or !doc.answered or doc.epoch != s.files.epoch) continue;
+            const stat = Io.Dir.cwd().statFile(p.io, doc.path, .{}) catch continue;
+            if (stat.kind != .file or !std.meta.eql(Diagnostics.Stamp.of(stat), doc.stamp)) continue;
+            checked += 1;
+
+            const all_diags = s.files.currentDiagnostics(doc);
+            const last_line: u32 = @intCast(doc.lines.len -| 1);
+            var bounded: std.ArrayList(Diagnostics.Error) = .empty;
+            for (all_diags) |diag| {
+                if (diag.range.start.line > last_line) continue;
+                try bounded.append(arena, diag);
+                if (bounded.items.len >= max_fix_diagnostics) break;
+            }
+            const uri = try fileUri(arena, doc.path);
+            const id = s.next_id;
+            s.next_id += 1;
+            try p.send(arena, s, .{
+                .id = id,
+                .method = "textDocument/codeAction",
+                .params = .{
+                    .textDocument = .{ .uri = uri },
+                    .range = .{
+                        .start = .{ .line = 0, .character = 0 },
+                        .end = .{ .line = last_line, .character = 0 },
+                    },
+                    .context = .{
+                        .diagnostics = bounded.items,
+                        .only = .{ "quickfix", "source.organizeImports" },
+                        .triggerKind = 2,
+                    },
+                },
+            }, deadline);
+            const reply = p.receive(Value, arena, s, id, deadline, false) catch |err| {
+                if (err == error.Timeout) return;
+                return err;
+            };
+            if (reply.@"error" != .null) continue;
+            const list = reply.result orelse continue;
+            if (list != .array) continue;
+            const action = pickSafeAction(list.array.items) orelse continue;
+            const written = rename.applyWorkspaceEdit(arena, p.gpa, p.io, root, doc.path, action.edit, .{
+                .label = "quick-fix",
+                .encoding = if (s.utf8) .utf8 else .utf16,
+                .allowed_files = allowed,
+                .opened_version = doc.version,
+                .expected_hash = doc.hash,
+            }) catch continue;
+            if (written.len == 0) continue;
+            for (written) |wf| {
+                try touched.put(arena, wf.path, {});
+                const wabs = try std.fs.path.join(arena, &.{ root, wf.path });
+                const wdoc = try s.files.get(wabs);
+                if (wdoc.language.len == 0) _, wdoc.language = serverFor(wf.path) orelse .{ 0, "" };
+                try p.sendText(arena, s, wdoc, wf.text, .of(wf.stat), .edit, @max(deadline, nowMs() + send_floor_ms));
+            }
+            try applied.append(arena, .{ .title = action.title, .path = written[0].path });
         }
     }
 
@@ -388,12 +511,20 @@ pub const Pool = struct {
             } else .{
                 .general = .{ .positionEncodings = .{ "utf-8", "utf-16" } },
                 .workspace = .{ .configuration = true },
-                .textDocument = .{ .publishDiagnostics = .{ .versionSupport = true }, .semanticTokens = .{
-                    .requests = .{ .full = true },
-                    .tokenTypes = classes.keys(),
-                    .tokenModifiers = [0][]const u8{},
-                    .formats = .{"relative"},
-                } },
+                .textDocument = .{
+                    .publishDiagnostics = .{ .versionSupport = true },
+                    .codeAction = .{
+                        .codeActionLiteralSupport = .{
+                            .codeActionKind = .{ .valueSet = .{ "quickfix", "source.organizeImports" } },
+                        },
+                    },
+                    .semanticTokens = .{
+                        .requests = .{ .full = true },
+                        .tokenTypes = classes.keys(),
+                        .tokenModifiers = [0][]const u8{},
+                        .formats = .{"relative"},
+                    },
+                },
             },
         } }, if (for_rename) deadline else nowMs() + start_ms);
     }
@@ -408,6 +539,7 @@ pub const Pool = struct {
         s.legend = legend;
         const encoding = field(capabilities, "positionEncoding");
         s.utf8 = encoding == .string and std.mem.eql(u8, encoding.string, "utf-8");
+        s.code_action = supportsSafeCodeActions(field(capabilities, "codeActionProvider"));
         s.ready = true;
         try p.send(arena, s, .{ .method = "initialized", .params = struct {}{} }, nowMs() + answer_ms);
     }
@@ -537,6 +669,108 @@ fn takeResult(comptime Result: type, arena: Allocator, gpa: Allocator, in: *std.
 /// Null for anything that isn't there, so lookups chain.
 fn field(value: Value, name: []const u8) Value {
     return if (value == .object) value.object.get(name) orelse .null else .null;
+}
+
+const AppliedFix = struct {
+    title: []const u8,
+    path: []const u8,
+};
+
+pub const SafeAction = struct {
+    title: []const u8,
+    kind: []const u8,
+    edit: Value,
+};
+
+fn isSafeKind(kind: []const u8) bool {
+    return std.mem.eql(u8, kind, "source.organizeImports") or
+        std.mem.eql(u8, kind, "quickfix") or
+        std.mem.startsWith(u8, kind, "quickfix.");
+}
+
+fn supportsSafeCodeActions(provider: Value) bool {
+    if (provider == .bool) return provider.bool;
+    if (provider != .object) return false;
+    const kinds = field(provider, "codeActionKinds");
+    if (kinds != .array or kinds.array.items.len == 0) return true;
+    for (kinds.array.items) |k| {
+        if (k != .string) continue;
+        if (isSafeKind(k.string) or std.mem.eql(u8, k.string, "source")) return true;
+    }
+    return false;
+}
+
+/// Accepts only safe, self-contained LSP CodeActions:
+/// - must be a CodeAction object with an inline `edit` object and NO `command`
+/// - must not be `disabled`
+/// - must be `source.organizeImports`, OR `quickfix`/`quickfix.*` with `isPreferred == true`
+pub fn selectSafeAction(item: Value) ?SafeAction {
+    if (item != .object) return null;
+    if (field(item, "command") != .null) return null;
+    if (field(item, "disabled") != .null) return null;
+    const edit = field(item, "edit");
+    if (edit != .object) return null;
+    const kind_val = field(item, "kind");
+    if (kind_val != .string) return null;
+    const kind = kind_val.string;
+    const is_organize = std.mem.eql(u8, kind, "source.organizeImports");
+    const is_quickfix = std.mem.eql(u8, kind, "quickfix") or std.mem.startsWith(u8, kind, "quickfix.");
+    if (!is_organize and !is_quickfix) return null;
+    if (is_quickfix) {
+        const preferred = field(item, "isPreferred");
+        if (preferred != .bool or !preferred.bool) return null;
+    }
+    const title_val = field(item, "title");
+    const title = if (title_val == .string and title_val.string.len > 0) title_val.string else kind;
+    return .{ .title = title, .kind = kind, .edit = edit };
+}
+
+fn pickSafeAction(items: []const Value) ?SafeAction {
+    var fallback: ?SafeAction = null;
+    for (items) |item| {
+        const action = selectSafeAction(item) orelse continue;
+        if (!std.mem.eql(u8, action.kind, "source.organizeImports")) return action;
+        if (fallback == null) fallback = action;
+    }
+    return fallback;
+}
+
+fn workspaceRelative(arena: Allocator, root: []const u8, raw: []const u8) !?[]const u8 {
+    if (raw.len == 0 or raw[raw.len - 1] == '/' or !std.unicode.utf8ValidateSlice(raw) or std.mem.findScalar(u8, raw, 0) != null) return null;
+    var parts = std.mem.tokenizeScalar(u8, raw, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return null;
+    const abs = try std.fs.path.resolve(arena, &.{ root, raw });
+    if (std.mem.eql(u8, root, "/")) return if (abs.len > 1) abs[1..] else null;
+    if (!std.mem.startsWith(u8, abs, root) or abs.len <= root.len + 1 or abs[root.len] != '/') return null;
+    return abs[root.len + 1 ..];
+}
+
+fn clipLine(text: []const u8, limit: usize) []const u8 {
+    const line = text[0 .. std.mem.findAny(u8, text, "\r\n") orelse text.len];
+    if (line.len <= limit) return line;
+    var end: usize = limit;
+    while (end > 0 and line[end] & 0xC0 == 0x80) end -= 1;
+    return line[0..end];
+}
+
+fn formatAppliedFixes(arena: Allocator, applied: []const AppliedFix) !?[]const u8 {
+    if (applied.len == 0) return null;
+    const max_shown = 5;
+    var out: std.ArrayList(u8) = .empty;
+    const suffix: []const u8 = if (applied.len == 1) "" else "es";
+    try out.print(arena, "\n[cinnamon: language server auto-fix: applied {d} quick-fix{s}:", .{ applied.len, suffix });
+    const shown = applied[0..@min(applied.len, max_shown)];
+    for (shown, 0..) |fix, idx| {
+        const sep: []const u8 = if (idx == 0) " " else ", ";
+        try out.print(arena, "{s}{f} ({f})", .{
+            sep,
+            std.json.fmt(clipLine(fix.title, max_fix_title), .{}),
+            std.json.fmt(clipLine(fix.path, max_fix_title), .{}),
+        });
+    }
+    if (applied.len > shown.len) try out.print(arena, ", {d} more", .{applied.len - shown.len});
+    try out.append(arena, ']');
+    return out.items;
 }
 
 fn serverFor(path: []const u8) ?struct { usize, []const u8 } {
@@ -931,4 +1165,80 @@ test "semantic replies fit a small scratch buffer and survive input reuse" {
     const data = reply.result.?.data.?;
     try std.testing.expectEqual(5000, data.len);
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 0 }, data[4995..]);
+}
+
+test "selectSafeAction filters quick-fix and organizeImports actions strictly" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Accepted: preferred quickfix with inline edit and no command.
+    const good_qf = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"title":"Add missing import","kind":"quickfix","isPreferred":true,"edit":{"changes":{}}}
+    , .{});
+    const picked_qf = selectSafeAction(good_qf).?;
+    try testing.expectEqualStrings("Add missing import", picked_qf.title);
+    try testing.expectEqualStrings("quickfix", picked_qf.kind);
+
+    // Accepted: quickfix subtype with isPreferred=true.
+    const good_sub = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"title":"Fix import","kind":"quickfix.missingImport","isPreferred":true,"edit":{"changes":{}}}
+    , .{});
+    try testing.expect(selectSafeAction(good_sub) != null);
+
+    // Accepted: source.organizeImports with inline edit and no command (even without isPreferred).
+    const good_org = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"title":"Organize imports","kind":"source.organizeImports","edit":{"changes":{}}}
+    , .{});
+    try testing.expectEqualStrings("source.organizeImports", selectSafeAction(good_org).?.kind);
+
+    // Rejected cases.
+    const rejected = [_][]const u8{
+        // Command-only object
+        \\{"title":"Run fix","command":"fix.it","arguments":[]}
+        ,
+        // CodeAction with follow-up command
+        \\{"title":"Fix and run","kind":"quickfix","isPreferred":true,"edit":{"changes":{}},"command":{"title":"run","command":"x"}}
+        ,
+        // Requires codeAction/resolve (no inline edit)
+        \\{"title":"Deferred fix","kind":"quickfix","isPreferred":true}
+        ,
+        // Non-preferred quickfix
+        \\{"title":"Maybe fix","kind":"quickfix","isPreferred":false,"edit":{"changes":{}}}
+        ,
+        // Missing isPreferred on quickfix
+        \\{"title":"Unpreferred fix","kind":"quickfix","edit":{"changes":{}}}
+        ,
+        // Disabled action
+        \\{"title":"Disabled","kind":"source.organizeImports","disabled":{"reason":"no"},"edit":{"changes":{}}}
+        ,
+        // Unsafe kind (refactor)
+        \\{"title":"Extract function","kind":"refactor.extract","isPreferred":true,"edit":{"changes":{}}}
+        ,
+    };
+    for (rejected) |raw| {
+        const val = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
+        try testing.expect(selectSafeAction(val) == null);
+    }
+
+    // pickSafeAction prefers a safe quickfix over organizeImports.
+    const list = try std.json.parseFromSliceLeaky(Value, a,
+        \\[{"title":"Organize imports","kind":"source.organizeImports","edit":{"changes":{}}},
+        \\ {"title":"Add import","kind":"quickfix","isPreferred":true,"edit":{"changes":{}}}]
+    , .{});
+    try testing.expectEqualStrings("Add import", pickSafeAction(list.array.items).?.title);
+
+    // Capability check.
+    try testing.expect(supportsSafeCodeActions(.{ .bool = true }));
+    try testing.expect(!supportsSafeCodeActions(.{ .bool = false }));
+    try testing.expect(!supportsSafeCodeActions(.null));
+    const cap_refactor = try std.json.parseFromSliceLeaky(Value, a, "{\"codeActionKinds\":[\"refactor\"]}", .{});
+    try testing.expect(!supportsSafeCodeActions(cap_refactor));
+    const cap_source = try std.json.parseFromSliceLeaky(Value, a, "{\"codeActionKinds\":[\"source\"]}", .{});
+    try testing.expect(supportsSafeCodeActions(cap_source));
+
+    // Formatting note.
+    const note = (try formatAppliedFixes(a, &.{.{ .title = "Add\nimport", .path = "a.ts" }})).?;
+    try testing.expectEqualStrings("\n[cinnamon: language server auto-fix: applied 1 quick-fix: \"Add\" (\"a.ts\")]", note);
 }

@@ -14,6 +14,7 @@ const linux = platform.linux;
 const posix = platform.posix;
 const tui = @import("tui");
 const vfs = @import("../tools/vfs.zig");
+const line_diff = @import("line_diff.zig");
 const theme = @import("theme.zig");
 const Job = @import("../config/settings_job.zig").Job;
 const Row = @import("undo.zig").Row;
@@ -166,6 +167,68 @@ fn parse(a: Allocator, text: Str) !Contents {
     return out;
 }
 
+const Checkpoint = struct {
+    name: Str,
+    created_ms: i64 = 0,
+    current: bool = false,
+};
+
+const Info = struct {
+    mode: Str = "",
+    fork_of: Str = "",
+    parent: Str = "",
+    at: Str = "",
+    upper: Str = "",
+    base: Str = "",
+    lowers: []Str = &.{},
+    read_only: []Str = &.{},
+    deny: []Str = &.{},
+    checkpoints: []Checkpoint = &.{},
+};
+
+/// NUL-separated metadata records from `vfs-review ID info`, ending in 'E'.
+fn parseInfo(a: Allocator, text: Str) !Info {
+    var out: Info = .{};
+    var lowers: std.ArrayList(Str) = .empty;
+    var read_only: std.ArrayList(Str) = .empty;
+    var deny: std.ArrayList(Str) = .empty;
+    var checkpoints: std.ArrayList(Checkpoint) = .empty;
+    var whole = false;
+    var it = std.mem.splitScalar(u8, text, 0);
+    while (it.next()) |record| {
+        if (record.len == 0) continue;
+        const value = record[1..];
+        switch (record[0]) {
+            'M' => out.mode = value,
+            'F' => out.fork_of = value,
+            'P' => out.parent = value,
+            'A' => out.at = value,
+            'U' => out.upper = value,
+            'B' => out.base = value,
+            'S' => try lowers.append(a, value),
+            'R' => try read_only.append(a, value),
+            'D' => try deny.append(a, value),
+            'C' => {
+                var words = std.mem.splitScalar(u8, value, ' ');
+                const name = words.next() orelse return error.Malformed;
+                if (name.len == 0) return error.Malformed;
+                const ts = std.fmt.parseInt(i64, words.next() orelse return error.Malformed, 10) catch return error.Malformed;
+                const cur = words.next() orelse return error.Malformed;
+                if (!std.mem.eql(u8, cur, "0") and !std.mem.eql(u8, cur, "1")) return error.Malformed;
+                try checkpoints.append(a, .{ .name = name, .created_ms = ts, .current = cur[0] == '1' });
+            },
+            'E' => whole = true,
+            else => return error.Malformed,
+        }
+    }
+    if (!whole) return error.Malformed;
+    out.lowers = lowers.items;
+    out.read_only = read_only.items;
+    out.deny = deny.items;
+    out.checkpoints = checkpoints.items;
+    return out;
+}
+
 /// What was accepted, as `take` reads it.
 fn request(a: Allocator, files: []const File) !Str {
     var out: std.ArrayList(u8) = .empty;
@@ -218,11 +281,54 @@ const Layer = struct {
     created_ms: i64,
     snapshot: bool,
     fork: Str,
+    parent: Str = "",
+    policy: Str = "",
+    at: Str = "start",
+    checkpoints: usize = 1,
+    lowers: usize = 0,
     state: enum { waiting, reading, ready, busy, failed, nested } = .waiting,
     /// Its files, or why it can't be read.
     text: Str = "",
     count: usize = 0,
 };
+
+fn policyTag(a: Allocator, rec: vfs.Record) !Str {
+    const pol = rec.policy orelse return "";
+    if (pol.read_only.len > 0 and pol.deny.len > 0) return std.fmt.allocPrint(a, "ro:{d} deny:{d}", .{ pol.read_only.len, pol.deny.len });
+    if (pol.read_only.len > 0) return std.fmt.allocPrint(a, "ro:{d}", .{pol.read_only.len});
+    if (pol.deny.len > 0) return std.fmt.allocPrint(a, "deny:{d}", .{pol.deny.len});
+    return "";
+}
+
+fn policyTagCounts(a: Allocator, ro: usize, deny: usize) !Str {
+    if (ro > 0 and deny > 0) return std.fmt.allocPrint(a, "ro:{d} deny:{d}", .{ ro, deny });
+    if (ro > 0) return std.fmt.allocPrint(a, "ro:{d}", .{ro});
+    if (deny > 0) return std.fmt.allocPrint(a, "deny:{d}", .{deny});
+    return "";
+}
+
+fn layerMeta(a: Allocator, l: Layer) !Str {
+    var buf: std.ArrayList(u8) = .empty;
+    if (l.fork.len > 0) try buf.print(a, "fork:{s}", .{try clean(a, l.fork, false)});
+    if (l.checkpoints > 1) {
+        if (buf.items.len > 0) try buf.appendSlice(a, " · ");
+        try buf.print(a, "{d} ckpt", .{l.checkpoints});
+    }
+    if (l.lowers > 0) {
+        if (buf.items.len > 0) try buf.appendSlice(a, " · ");
+        try buf.print(a, "stack:{d}", .{l.lowers});
+    }
+    if (l.policy.len > 0) {
+        if (buf.items.len > 0) try buf.appendSlice(a, " · ");
+        try buf.appendSlice(a, l.policy);
+    }
+    return buf.items;
+}
+
+/// Short display name for a frozen lower path like `/tmp/cinnamon-vfs.ID/upper.1`.
+fn shortLower(path: Str) Str {
+    return std.mem.cutPrefix(u8, path, "/tmp/" ++ vfs.prefix) orelse path;
+}
 
 const Line = struct {
     kind: enum { head, file, note, hunk, line, hidden },
@@ -244,19 +350,27 @@ pub const Review = struct {
     /// Whether `/undo` works in this folder, to say so before applying.
     undoable: bool = true,
 
-    screen: enum { list, files, confirm, destroy } = .list,
+    screen: enum { list, files, confirm, destroy, info, rollback } = .list,
+    info_from: enum { list, files } = .list,
     /// The list lasts while it's open, the rest until another layer is.
     arena: std.heap.ArenaAllocator,
     detail: std.heap.ArenaAllocator,
+    info_arena: std.heap.ArenaAllocator,
     root: Str = "",
     now_ms: i64 = 0,
     layers: []Layer = &.{},
     selected: usize = 0,
     reading: [max_reading]?struct { job: Job, layer: usize } = @splat(null),
-    /// The open layer's diff, or its destruction.
+    /// The open layer's diff, info, checkpoint, rollback, or destruction.
     job: ?Job = null,
+    job_kind: enum { none, list, destroy, info, checkpoint, rollback } = .none,
+    job_arg: [64]u8 = undefined,
+    job_arg_len: usize = 0,
     wanted: bool = false,
     contents: Contents = .{},
+    info: Info = .{},
+    info_loaded: bool = false,
+    ckpt_selected: usize = 0,
     lines: []Line = &.{},
     cursor: usize = 0,
     view: tui.Viewport = .{},
@@ -269,13 +383,14 @@ pub const Review = struct {
     rows: ?tui.View = null,
 
     pub fn init(gpa: Allocator, io: Io, env: *const Env) Review {
-        return .{ .gpa = gpa, .io = io, .env = env, .arena = .init(gpa), .detail = .init(gpa) };
+        return .{ .gpa = gpa, .io = io, .env = env, .arena = .init(gpa), .detail = .init(gpa), .info_arena = .init(gpa) };
     }
 
     pub fn deinit(r: *Review) void {
         r.stop();
         r.arena.deinit();
         r.detail.deinit();
+        r.info_arena.deinit();
     }
 
     fn end(r: *Review, job: *Job) void {
@@ -291,6 +406,7 @@ pub const Review = struct {
         }
         if (r.job) |*job| r.end(job);
         r.job = null;
+        r.job_kind = .none;
         r.wanted = false;
     }
 
@@ -358,6 +474,11 @@ pub const Review = struct {
                 .created_ms = rec.created_ms,
                 .snapshot = rec.snapshot,
                 .fork = if (rec.state) |st| st.fork_of else "",
+                .parent = rec.parent,
+                .policy = try policyTag(a, rec),
+                .at = if (rec.state) |st| st.at else "start",
+                .checkpoints = if (rec.state) |st| st.saves.len else 1,
+                .lowers = if (rec.state) |st| st.lowers.len else 0,
                 .state = if (nested) .nested else .waiting,
                 .text = if (!nested) "" else if (rec.parent.len == 0) "made outside this layer; review it there" else try std.fmt.allocPrint(a, "made inside layer {s}; review it there", .{try clean(a, rec.parent, false)}),
             });
@@ -373,6 +494,11 @@ pub const Review = struct {
 
     fn start(r: *Review, id: Str, what: Str) !Job {
         return Job.start(r.gpa, r.io, r.env, &.{ "--cinnamon-tool", "vfs-review", id, what });
+    }
+
+    fn startArg(r: *Review, id: Str, what: Str, arg: ?Str) !Job {
+        if (arg) |val| return Job.start(r.gpa, r.io, r.env, &.{ "--cinnamon-tool", "vfs-review", id, what, val });
+        return r.start(id, what);
     }
 
     /// Whether anything is on its way, which is when `tick` has to be called.
@@ -392,13 +518,32 @@ pub const Review = struct {
         if (r.job) |*job| done: {
             const ok = (job.poll(r.gpa, r.io) catch false) orelse break :done;
             var finished = job.*;
+            const kind = r.job_kind;
             r.job = null;
+            r.job_kind = .none;
             defer finished.deinit(r.gpa, r.io);
-            if (r.screen == .destroy) try r.destroyed(ok, &finished) else try r.loaded(ok, &finished);
+            switch (kind) {
+                .destroy => try r.destroyed(ok, &finished),
+                .list => try r.loaded(ok, &finished),
+                .info => try r.infoLoaded(ok, &finished),
+                .checkpoint => try r.checkpointSaved(ok, &finished),
+                .rollback => try r.rolledBack(ok, &finished),
+                .none => {},
+            }
         }
         if (r.wanted and !r.busyReading(r.selected)) {
             r.wanted = false;
-            r.job = try r.start(r.layers[r.selected].id, if (r.screen == .destroy) "destroy" else "list");
+            const id = r.layers[r.selected].id;
+            const cmd: Str = switch (r.job_kind) {
+                .destroy => "destroy",
+                .list => "list",
+                .info => "info",
+                .checkpoint => "checkpoint",
+                .rollback => "rollback",
+                .none => return,
+            };
+            const arg: ?Str = if (r.job_kind == .rollback and r.job_arg_len > 0) r.job_arg[0..r.job_arg_len] else null;
+            r.job = try r.startArg(id, cmd, arg);
             r.job.?.closeInput(r.io);
         }
         // Everything else can wait for what the user is looking at.
@@ -461,8 +606,142 @@ pub const Review = struct {
         r.pan = 0;
         r.view = .{};
         r.screen = .files;
+        r.job_kind = .list;
         r.wanted = true;
         try r.tick();
+    }
+
+    // -- Checkpoints & info -----------------------------------------------
+
+    fn lastError(a: Allocator, job: *const Job, fallback: Str) !Str {
+        const why = std.mem.trim(u8, job.errors.items, " \n");
+        const last = why[if (std.mem.findScalarLast(u8, why, '\n')) |n| n + 1 else 0..];
+        const stripped = std.mem.cutPrefix(u8, last, "m.vfs: ") orelse last;
+        return if (stripped.len == 0) fallback else clean(a, stripped, false);
+    }
+
+    fn openInfo(r: *Review, from: @TypeOf(r.info_from)) !void {
+        if (r.job) |*job| r.end(job);
+        r.job = null;
+        r.job_kind = .none;
+        r.wanted = false;
+        _ = r.info_arena.reset(.free_all);
+        r.info = .{};
+        r.info_loaded = false;
+        r.ckpt_selected = 0;
+        r.view = .{};
+        r.info_from = from;
+        r.screen = .info;
+        r.job_kind = .info;
+        r.wanted = true;
+        try r.tick();
+    }
+
+    fn infoLoaded(r: *Review, ok: bool, job: *const Job) !void {
+        const l = &r.layers[r.selected];
+        const a = r.info_arena.allocator();
+        if (ok) if (parseInfo(a, try a.dupe(u8, job.output.items))) |parsed| {
+            r.info = parsed;
+            r.info_loaded = true;
+            r.ckpt_selected = 0;
+            for (parsed.checkpoints, 0..) |cp, i| if (cp.current) {
+                r.ckpt_selected = i;
+                break;
+            };
+            const la = r.arena.allocator();
+            l.fork = if (parsed.fork_of.len > 0) try la.dupe(u8, parsed.fork_of) else "";
+            l.parent = if (parsed.parent.len > 0) try la.dupe(u8, parsed.parent) else "";
+            l.at = if (parsed.at.len > 0) try la.dupe(u8, parsed.at) else "start";
+            l.checkpoints = parsed.checkpoints.len;
+            l.lowers = parsed.lowers.len;
+            l.policy = try policyTagCounts(la, parsed.read_only.len, parsed.deny.len);
+            return;
+        } else |err| if (err == error.OutOfMemory) return err;
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        const why = try lastError(scratch.allocator(), job, "couldn't read layer info");
+        if (!r.info_loaded) r.screen = switch (r.info_from) {
+            .list => .list,
+            .files => .files,
+        };
+        r.say("{s}: {s}", .{ l.id, why });
+    }
+
+    fn saveCheckpoint(r: *Review) !void {
+        if (r.job != null or r.wanted) return;
+        const l = r.layers[r.selected];
+        switch (l.state) {
+            .busy => return r.say("It's in use, so a checkpoint can't be saved.", .{}),
+            .nested => return r.say("{s}", .{l.text}),
+            else => {},
+        }
+        r.job_arg_len = 0;
+        r.job_kind = .checkpoint;
+        r.wanted = true;
+        try r.tick();
+    }
+
+    fn checkpointSaved(r: *Review, ok: bool, job: *const Job) !void {
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        if (!ok) {
+            const why = try lastError(scratch.allocator(), job, "couldn't save checkpoint");
+            if (std.mem.find(u8, job.errors.items, "busy") != null or std.mem.find(u8, job.errors.items, "still used") != null)
+                r.layers[r.selected].state = .busy;
+            return r.say("Checkpoint failed: {s}", .{why});
+        }
+        const name = std.mem.trim(u8, job.output.items, " \r\n");
+        r.say("Saved checkpoint {s}.", .{if (name.len > 0) try clean(scratch.allocator(), name, false) else "ok"});
+        r.job_kind = .info;
+        r.wanted = true;
+    }
+
+    fn confirmRollback(r: *Review) void {
+        if (r.job != null or r.wanted) return;
+        const l = r.layers[r.selected];
+        switch (l.state) {
+            .busy => return r.say("It's in use, so it can't be rolled back.", .{}),
+            .nested => return r.say("{s}", .{l.text}),
+            else => {},
+        }
+        if (!r.info_loaded or r.info.checkpoints.len == 0) return r.say("No checkpoints loaded yet.", .{});
+        r.ckpt_selected = @min(r.ckpt_selected, r.info.checkpoints.len - 1);
+        r.screen = .rollback;
+        r.view = .{};
+    }
+
+    fn startRollback(r: *Review) !void {
+        if (r.job != null or r.wanted or r.info.checkpoints.len == 0) return;
+        const name = r.info.checkpoints[r.ckpt_selected].name;
+        const n = @min(name.len, r.job_arg.len);
+        @memcpy(r.job_arg[0..n], name[0..n]);
+        r.job_arg_len = n;
+        r.job_kind = .rollback;
+        r.wanted = true;
+        try r.tick();
+    }
+
+    fn rolledBack(r: *Review, ok: bool, job: *const Job) !void {
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        r.screen = .info;
+        r.view = .{};
+        if (!ok) {
+            const why = try lastError(scratch.allocator(), job, "couldn't roll back");
+            if (std.mem.find(u8, job.errors.items, "busy") != null or std.mem.find(u8, job.errors.items, "still used") != null)
+                r.layers[r.selected].state = .busy;
+            return r.say("Rollback failed: {s}", .{why});
+        }
+        const target = if (r.job_arg_len > 0) r.job_arg[0..r.job_arg_len] else "checkpoint";
+        r.say("Rolled back to {s}.", .{try clean(scratch.allocator(), target, false)});
+        _ = r.detail.reset(.free_all);
+        r.contents = .{};
+        r.lines = &.{};
+        r.info_from = .list;
+        r.layers[r.selected].state = .waiting;
+        r.layers[r.selected].text = "";
+        r.job_kind = .info;
+        r.wanted = true;
     }
 
     fn loaded(r: *Review, ok: bool, job: *const Job) !void {
@@ -732,18 +1011,26 @@ pub const Review = struct {
                 switch (r.screen) {
                     .list => try r.listKey(key),
                     .files => try r.filesKey(key),
-                    .confirm, .destroy => {
+                    .info => try r.infoKey(key),
+                    .confirm, .destroy, .rollback => {
                         if (r.view.handleKey(key)) return;
                         switch (if (r.cramped and key.code == .enter) .pending else tui.Dialog.handleKey(key)) {
                             .pending => {},
                             .cancel => if (r.job == null and !r.wanted) {
-                                r.screen = if (r.screen == .confirm) .files else .list;
+                                r.screen = switch (r.screen) {
+                                    .confirm => .files,
+                                    .rollback => .info,
+                                    else => .list,
+                                };
                                 r.view = .{};
                             },
                             .accept => if (r.screen == .confirm) {
                                 r.close();
                                 r.chosen = true;
+                            } else if (r.screen == .rollback) {
+                                try r.startRollback();
                             } else if (r.job == null) {
+                                r.job_kind = .destroy;
                                 r.wanted = true;
                                 try r.tick();
                             },
@@ -762,6 +1049,7 @@ pub const Review = struct {
         if (tui.Dialog.handleKey(key) == .accept) return if (!r.cramped) r.enter();
         if (key.code != .character or key.ctrl or key.alt) return;
         switch (key.char) {
+            'c' => if (!r.cramped) try r.openInfo(.list),
             'd' => if (!r.cramped) switch (r.layers[r.selected].state) {
                 .busy => r.say("It's in use, so it can't be destroyed.", .{}),
                 .nested => r.say("{s}", .{r.layers[r.selected].text}),
@@ -779,10 +1067,35 @@ pub const Review = struct {
         }
     }
 
+    fn infoKey(r: *Review, key: tui.Key) !void {
+        if (tui.Dialog.handleKey(key) == .cancel) {
+            if (r.job_kind == .checkpoint or r.job_kind == .rollback) return;
+            if (r.job) |*job| r.end(job);
+            r.job = null;
+            r.job_kind = .none;
+            r.wanted = false;
+            r.screen = switch (r.info_from) {
+                .list => .list,
+                .files => .files,
+            };
+            r.view = .{};
+            return r.tick();
+        }
+        if (r.cramped) return;
+        if (r.info.checkpoints.len > 0 and tui.navigate(&r.ckpt_selected, r.info.checkpoints.len, @max(1, r.view.page), true, key)) return;
+        if (key.code != .character or key.ctrl or key.alt) return;
+        switch (key.char) {
+            's' => try r.saveCheckpoint(),
+            'r' => r.confirmRollback(),
+            else => {},
+        }
+    }
+
     fn filesKey(r: *Review, key: tui.Key) !void {
         if (tui.Dialog.handleKey(key) == .cancel) {
             if (r.job) |*job| r.end(job);
             r.job = null;
+            r.job_kind = .none;
             r.wanted = false;
             r.screen = .list;
             r.view = .{};
@@ -809,6 +1122,7 @@ pub const Review = struct {
                 'Y' => r.decide(.yes, true),
                 'N' => r.decide(.no, true),
                 ' ' => r.decide(null, false),
+                'c' => try r.openInfo(.files),
                 else => {},
             },
             else => {},
@@ -836,7 +1150,10 @@ pub const Review = struct {
                 const kind = r.lines[r.cursor].kind;
                 if ((kind == .file or kind == .hunk) and hit.col >= 2 and hit.col < 5) r.decide(null, kind == .file);
             },
-            .confirm, .destroy => if (wheel) {
+            .info => if (wheel and r.info.checkpoints.len > 0) {
+                _ = tui.navigate(&r.ckpt_selected, r.info.checkpoints.len, @max(1, v.page), true, .{ .code = if (down) .down else .up });
+            },
+            .confirm, .destroy, .rollback => if (wheel) {
                 _ = v.handleKey(.{ .code = if (down) .down else .up });
             },
         }
@@ -859,7 +1176,8 @@ pub const Review = struct {
         return switch (r.screen) {
             .list => r.drawList(a, canvas, cols, size.rows),
             .files => r.drawFiles(a, canvas, cols, size.rows),
-            .confirm, .destroy => r.drawQuestion(a, canvas, cols, size.rows),
+            .info => r.drawInfo(a, canvas, cols, size.rows),
+            .confirm, .destroy, .rollback => r.drawQuestion(a, canvas, cols, size.rows),
         };
     }
 
@@ -873,7 +1191,7 @@ pub const Review = struct {
         const content = try (tui.Dialog{
             .title = "Review subagent layers",
             .subtitle = try clean(a, r.root, false),
-            .footer = if (r.status.len > 0) r.status else "Enter review · d destroy · r refresh · Esc close",
+            .footer = if (r.status.len > 0) r.status else "Enter open · c ckpts · d del · r refresh · Esc",
             .border_style = border,
         }).draw(frame);
         if (r.layers.len == 0) _ = try content.text(0, 0, "No layers left for this project.", dim);
@@ -891,11 +1209,94 @@ pub const Review = struct {
             const head = try std.fmt.allocPrint(a, "{s} · {s} · {s} · {s}", .{ what, @import("sessions.zig").age(&buf, r.now_ms - l.created_ms), if (l.snapshot) "snapshot" else "live", l.owner });
             const x = 2 + try content.sub(2, at * 2, content.cols -| 2, 1).text(0, 0, l.id, if (picked) accent else .{});
             _ = try tui.drawPreview(content.sub(x + 2, at * 2, content.cols -| (x + 2), 1), head, if (l.state == .ready) .{} else dim);
-            _ = try tui.drawPreview(content.sub(4, at * 2 + 1, content.cols -| 4, 1), if (l.fork.len > 0 and l.text.len == 0) "a fork" else l.text, dim);
+            const meta = try layerMeta(a, l);
+            const sub = if (meta.len > 0 and l.text.len > 0)
+                try std.fmt.allocPrint(a, "{s} · {s}", .{ meta, l.text })
+            else if (meta.len > 0)
+                meta
+            else
+                l.text;
+            _ = try tui.drawPreview(content.sub(4, at * 2 + 1, content.cols -| 4, 1), sub, dim);
         }
         if (r.layers.len > v.page) try tui.drawScrollbar(frame.sub(cols - 2, content.y, 1, content.rows), r.layers.len, v.top, dim);
         r.rows = content;
         return .{ .row = content.y + (r.selected - v.top) * 2, .col = 3 };
+    }
+
+    fn drawInfo(r: *Review, a: Allocator, canvas: *tui.Canvas, cols: usize, rows: usize) !tui.Position {
+        const l = r.layers[r.selected];
+        const InfoRow = struct { text: Str, style: tui.Style = dim, cp: ?usize = null };
+        var list: std.ArrayList(InfoRow) = .empty;
+        if (!r.info_loaded) {
+            try list.append(a, .{ .text = "Reading layer metadata…", .style = dim });
+        } else {
+            if (r.info.fork_of.len > 0) try list.append(a, .{ .text = try std.fmt.allocPrint(a, "fork of {s}", .{try clean(a, r.info.fork_of, false)}), .style = .{ .fg = .cyan } });
+            if (r.info.parent.len > 0) try list.append(a, .{ .text = try std.fmt.allocPrint(a, "parent {s}", .{try clean(a, r.info.parent, false)}), .style = dim });
+            if (r.info.lowers.len > 0) {
+                try list.append(a, .{ .text = try std.fmt.allocPrint(a, "stack: {d} frozen layer{s}", .{ r.info.lowers.len, if (r.info.lowers.len == 1) "" else "s" }), .style = dim });
+                for (r.info.lowers) |lower| try list.append(a, .{ .text = try std.fmt.allocPrint(a, "  {s}", .{try clean(a, shortLower(lower), false)}), .style = dim });
+            }
+            for (r.info.read_only) |glob| try list.append(a, .{ .text = try std.fmt.allocPrint(a, "read-only  {s}", .{try clean(a, glob, false)}), .style = .{ .fg = .yellow } });
+            for (r.info.deny) |glob| try list.append(a, .{ .text = try std.fmt.allocPrint(a, "deny       {s}", .{try clean(a, glob, false)}), .style = .{ .fg = .red } });
+            if (r.info.checkpoints.len == 0) {
+                try list.append(a, .{ .text = "No checkpoints.", .style = dim });
+            } else {
+                try list.append(a, .{ .text = try std.fmt.allocPrint(a, "Checkpoints ({d})", .{r.info.checkpoints.len}), .style = .{ .bold = true } });
+                var buf: [32]u8 = undefined;
+                for (r.info.checkpoints, 0..) |cp, i| {
+                    const age = @import("sessions.zig").age(&buf, r.now_ms - cp.created_ms);
+                    const label = try std.fmt.allocPrint(a, "{s} · {s}{s}", .{ try clean(a, cp.name, false), age, if (cp.current) " · current" else "" });
+                    try list.append(a, .{ .text = label, .style = if (cp.current) .{ .fg = .green, .bold = i == r.ckpt_selected } else if (i == r.ckpt_selected) accent else .{}, .cp = i });
+                }
+            }
+        }
+        var selected_row: usize = 0;
+        for (list.items, 0..) |item, i| if (item.cp) |cp| if (cp == r.ckpt_selected) {
+            selected_row = i;
+            break;
+        };
+        const v = &r.view;
+        v.resize(list.items.len, @min(16, rows - 5));
+        if (r.ckpt_selected == 0 and selected_row < v.page) {
+            v.top = 0;
+        } else {
+            if (selected_row < v.top) v.top = selected_row;
+            if (v.page > 0 and selected_row >= v.end()) v.top = selected_row - v.page + 1;
+        }
+        const frame = try canvas.begin(.{ .cols = cols, .rows = @max(1, v.page) + 5 });
+        const mode = if (r.info.mode.len > 0) try clean(a, r.info.mode, false) else if (l.snapshot) "snapshot" else "live";
+        const sub = if (r.info_loaded)
+            try std.fmt.allocPrint(a, "{s} · stack:{d} · ro:{d} deny:{d}", .{
+                if (r.info.fork_of.len > 0) try std.fmt.allocPrint(a, "fork:{s}", .{try clean(a, r.info.fork_of, false)}) else "no fork",
+                r.info.lowers.len,
+                r.info.read_only.len,
+                r.info.deny.len,
+            })
+        else
+            try layerMeta(a, l);
+        const footer = if (r.status.len > 0)
+            r.status
+        else if (r.job_kind == .checkpoint)
+            "Saving checkpoint…"
+        else if (r.job_kind == .rollback)
+            "Rolling back…"
+        else
+            "s save · r rollback · Esc back";
+        const content = try (tui.Dialog{
+            .title = try std.fmt.allocPrint(a, "{s} · {s} · checkpoints", .{ l.id, mode }),
+            .subtitle = if (sub.len > 0) sub else "No fork or file policy",
+            .footer = footer,
+            .border_style = border,
+        }).draw(frame);
+        for (list.items[v.top..v.end()], 0..) |item, y| {
+            const row = content.sub(0, y, content.cols, 1);
+            const picked = item.cp != null and item.cp.? == r.ckpt_selected;
+            if (picked) _ = try row.text(0, 0, "›", accent);
+            _ = try tui.drawPreview(row.sub(if (item.cp != null) 2 else 0, 0, row.cols, 1), item.text, item.style);
+        }
+        if (list.items.len > v.page) try tui.drawScrollbar(frame.sub(cols - 2, content.y, 1, content.rows), list.items.len, v.top, dim);
+        r.rows = content;
+        return .{ .row = content.y + (selected_row -| v.top), .col = 3 };
     }
 
     fn drawFiles(r: *Review, a: Allocator, canvas: *tui.Canvas, cols: usize, rows: usize) !tui.Position {
@@ -904,11 +1305,13 @@ pub const Review = struct {
         r.follow();
         const l = r.layers[r.selected];
         const t = r.total().all;
+        const meta = try layerMeta(a, l);
+        const base_sub = try std.fmt.allocPrint(a, "{d} accepted · {d} rejected · {d} undecided", .{ t.yes, t.no, t.open });
         const frame = try canvas.begin(.{ .cols = cols, .rows = @max(1, v.page) + 5 });
         const content = try (tui.Dialog{
             .title = try std.fmt.allocPrint(a, "{s} · {s} · {d} file{s}", .{ l.id, if (l.snapshot) "snapshot" else "live", r.contents.files.len, if (r.contents.files.len == 1) "" else "s" }),
-            .subtitle = try std.fmt.allocPrint(a, "{d} accepted · {d} rejected · {d} undecided", .{ t.yes, t.no, t.open }),
-            .footer = if (r.status.len > 0) r.status else "y/n hunk · Y/N file · Tab next · Enter apply · Esc back",
+            .subtitle = if (meta.len > 0) try std.fmt.allocPrint(a, "{s} · {s}", .{ base_sub, meta }) else base_sub,
+            .footer = if (r.status.len > 0) r.status else "y/n hunk · Y/N file · c ckpts · Tab · Enter · Esc",
             .border_style = border,
         }).draw(frame);
         if (r.lines.len == 0) {
@@ -918,14 +1321,93 @@ pub const Review = struct {
         for (r.lines[v.top..v.end()], v.top.., 0..) |line, i, y| {
             const row = content.sub(0, y, content.cols, 1);
             if (i == r.cursor) _ = try row.text(0, 0, "›", accent);
-            try r.drawLine(a, row.sub(2, 0, row.cols, 1), line, i == r.cursor);
+            try r.drawLine(a, i, row.sub(2, 0, row.cols, 1), line, i == r.cursor);
         }
         if (r.lines.len > v.page) try tui.drawScrollbar(frame.sub(cols - 2, content.y, 1, content.rows), r.lines.len, v.top, dim);
         r.rows = content;
         return .{ .row = content.y + r.cursor - v.top, .col = 3 };
     }
 
-    fn drawLine(r: *Review, a: Allocator, view: tui.View, line: Line, here: bool) !void {
+    const BlockIter = struct {
+        items: []const Str,
+        index: usize = 0,
+        pub fn next(it: *BlockIter) ?Str {
+            if (it.index >= it.items.len) return null;
+            defer it.index += 1;
+            return it.items[it.index];
+        }
+    };
+
+    /// Computes intra-line changed span for a paired `-`/`+` line within its
+    /// contiguous removed/added block. Uses cleaned text so byte offsets match
+    /// what `drawLine` renders, and passes `room = 0` to keep `pan` intact.
+    fn wordSpan(r: *const Review, a: Allocator, index: usize) !line_diff.Span {
+        const line = r.lines[index];
+        if (line.kind != .line or line.text.len == 0) return .{};
+        const side = line.text[0];
+        if (side != '-' and side != '+') return .{};
+
+        // Walk to start of this [-]+ block within the same hunk.
+        var block_start = index;
+        if (side == '+') {
+            while (block_start > 0) {
+                const p = r.lines[block_start - 1];
+                if (p.kind == .line and p.file == line.file and p.hunk == line.hunk and p.text.len > 0 and p.text[0] == '+') {
+                    block_start -= 1;
+                } else break;
+            }
+            while (block_start > 0) {
+                const p = r.lines[block_start - 1];
+                if (p.kind == .line and p.file == line.file and p.hunk == line.hunk and p.text.len > 0 and p.text[0] == '-') {
+                    block_start -= 1;
+                } else break;
+            }
+        } else {
+            while (block_start > 0) {
+                const p = r.lines[block_start - 1];
+                if (p.kind == .line and p.file == line.file and p.hunk == line.hunk and p.text.len > 0 and p.text[0] == '-') {
+                    block_start -= 1;
+                } else break;
+            }
+        }
+
+        var minus_count: usize = 0;
+        var plus_count: usize = 0;
+        var block_end = block_start;
+        var seen_plus = false;
+        var pos_in_side: usize = 0;
+        const max_scan = 256;
+        while (block_end < r.lines.len) : (block_end += 1) {
+            const cur = r.lines[block_end];
+            if (cur.kind != .line or cur.file != line.file or cur.hunk != line.hunk or cur.text.len == 0) break;
+            const s = cur.text[0];
+            if (s == '-') {
+                if (seen_plus) break;
+                if (block_end == index) pos_in_side = minus_count;
+                minus_count += 1;
+                if (minus_count > max_scan) return .{};
+            } else if (s == '+') {
+                seen_plus = true;
+                if (block_end == index) pos_in_side = plus_count;
+                plus_count += 1;
+                if (plus_count > max_scan) return .{};
+            } else break;
+        }
+        if (minus_count == 0 or plus_count == 0) return .{};
+
+        const cleaned = try a.alloc(Str, block_end - block_start);
+        for (r.lines[block_start..block_end], 0..) |cur, k| {
+            const body = try clean(a, cur.text[1..], true);
+            const signed = try a.alloc(u8, 1 + body.len);
+            signed[0] = cur.text[0];
+            @memcpy(signed[1..], body);
+            cleaned[k] = signed;
+        }
+        const pairs: line_diff.Pairs = .of(BlockIter{ .items = cleaned }, 0);
+        return pairs.get(side, pos_in_side);
+    }
+
+    fn drawLine(r: *Review, a: Allocator, index: usize, view: tui.View, line: Line, here: bool) !void {
         const inset = view.sub(4, 0, view.cols, 1);
         switch (line.kind) {
             .head => _ = try tui.drawPreview(view, line.text, .{ .fg = .yellow }),
@@ -975,6 +1457,25 @@ pub const Review = struct {
                 var from: usize = 0;
                 while (from < text.len and tui.textWidth(text[0..from]) < r.pan) from += std.unicode.utf8ByteSequenceLength(text[from]) catch 1;
                 _ = try tui.drawPreview(view.sub(x + 2, 0, view.cols, 1), text[from..], style);
+                if (side == '-' or side == '+') {
+                    const span = try r.wordSpan(a, index);
+                    if (span.to > span.from and span.to > from) {
+                        const hi_from = @max(span.from, from);
+                        const hi_to = @min(span.to, text.len);
+                        if (hi_to > hi_from) {
+                            const before = tui.textWidth(text[from..hi_from]);
+                            const width = tui.textWidth(text[hi_from..hi_to]);
+                            const avail = view.cols -| (x + 2 + before);
+                            if (width > 0 and avail > 0) {
+                                const w = @min(width, avail);
+                                if (theme.wordShade(if (side == '-') .removed else .added)) |shade|
+                                    view.sub(x + 2 + before, 0, w, 1).tint(shade)
+                                else
+                                    view.paint(x + 2 + before, 0, w, .{ .bold = true });
+                            }
+                        }
+                    }
+                }
                 if (if (side == '-') theme.diffShade(.removed) else if (side == '+') theme.diffShade(.added) else null) |shade| view.tint(shade);
             },
         }
@@ -995,9 +1496,16 @@ pub const Review = struct {
     fn drawQuestion(r: *Review, a: Allocator, canvas: *tui.Canvas, cols: usize, rows: usize) !tui.Position {
         const l = r.layers[r.selected];
         const applying = r.screen == .confirm;
+        const rolling = r.screen == .rollback;
         var names: std.ArrayList(struct { Str, Str, tui.Style }) = .empty;
         var lost: usize = 0;
-        if (!applying) try names.append(a, .{ "", if (l.text.len > 0) l.text else "its changes haven't been read yet", dim });
+        const cp_name = if (rolling and r.ckpt_selected < r.info.checkpoints.len) try clean(a, r.info.checkpoints[r.ckpt_selected].name, false) else "checkpoint";
+        if (rolling) {
+            try names.append(a, .{ "", try std.fmt.allocPrint(a, "layer {s} · current edits discarded", .{l.id}), dim });
+            try names.append(a, .{ "", "checkpoints themselves are kept", dim });
+        } else if (!applying) {
+            try names.append(a, .{ "", if (l.text.len > 0) l.text else "its changes haven't been read yet", dim });
+        }
         for (r.contents.files) |f| {
             const t = f.tally();
             if (!applying or t.yes == 0) continue;
@@ -1014,10 +1522,26 @@ pub const Review = struct {
         const content = try (tui.Dialog{
             .title = if (applying)
                 try std.fmt.allocPrint(a, "Apply {d} file{s} to the project?", .{ n, if (n == 1) "" else "s" })
+            else if (rolling)
+                try std.fmt.allocPrint(a, "Rollback to {s}?", .{cp_name})
             else
                 try std.fmt.allocPrint(a, "Destroy layer {s}?", .{l.id}),
-            .subtitle = if (applying) (if (!r.undoable) "/undo can't take this back here. The layer is kept" else if (lost > 0) try std.fmt.allocPrint(a, "/undo can't take back {d} of these. The layer is kept", .{lost}) else "The layer is kept. Conflicts are left alone") else "Its changes are deleted for good, /undo can't help",
-            .footer = if (r.status.len > 0) r.status else if (!applying and (r.job != null or r.wanted)) "Destroying…" else if (applying) "Enter apply · Esc back" else "Enter destroy · Esc cancel",
+            .subtitle = if (applying)
+                (if (!r.undoable) "/undo can't take this back here. The layer is kept" else if (lost > 0) try std.fmt.allocPrint(a, "/undo can't take back {d} of these. The layer is kept", .{lost}) else "The layer is kept. Conflicts are left alone")
+            else if (rolling)
+                "Edits after this checkpoint are discarded"
+            else
+                "Its changes are deleted for good, /undo can't help",
+            .footer = if (r.status.len > 0)
+                r.status
+            else if (rolling)
+                (if (r.job != null or r.wanted) "Rolling back…" else "Enter rollback · Esc cancel")
+            else if (!applying and (r.job != null or r.wanted))
+                "Destroying…"
+            else if (applying)
+                "Enter apply · Esc back"
+            else
+                "Enter destroy · Esc cancel",
             .border_style = if (applying) border else .{ .fg = .red },
         }).draw(frame);
         for (names.items[v.top..v.end()], 0..) |item, y| {
@@ -1121,9 +1645,9 @@ test "every screen fits small terminals and lets no control byte or bidi overrid
     r.contents.files[0].hunks[0].choice = .yes;
     var canvas = tui.Canvas.init(testing.allocator);
     defer canvas.deinit();
-    for ([_]@TypeOf(r.screen){ .list, .files, .confirm, .destroy }) |screen| {
+    for ([_]@TypeOf(r.screen){ .list, .files, .info, .confirm, .destroy, .rollback }) |screen| {
         r.screen = screen;
-        for ([_]tui.Size{ .{ .cols = 10, .rows = 2 }, .{ .cols = 24, .rows = 7 }, .{ .cols = 40, .rows = 12 }, .{ .cols = 100, .rows = 40 } }) |size| {
+        for ([_]tui.Size{ .{ .cols = 10, .rows = 2 }, .{ .cols = 24, .rows = 7 }, .{ .cols = 40, .rows = 12 }, .{ .cols = 50, .rows = 16 }, .{ .cols = 100, .rows = 40 } }) |size| {
             const at = try r.draw(&canvas, size);
             try testing.expect(canvas.rows <= size.rows and at.row < canvas.rows and at.col < size.cols);
             // Nothing is decided blind.
@@ -1170,4 +1694,108 @@ test "clicks move and tick, the wheel scrolls, and busy layers stay shut" {
     try testing.expect(r.screen == .list);
     try press(&r, .{ .code = .escape });
     try testing.expect(!r.open);
+}
+
+const sample_info = "Msnapshot\x00U/tmp/cinnamon-vfs.A1b2C3d4E5/upper.1\x00B/tmp/cinnamon-vfs.Z9y8X7w6V5/base\x00" ++
+    "S/tmp/cinnamon-vfs.Z9y8X7w6V5/upper\x00Acp1\x00Cstart 1000 0\x00Ccp1 2000 1\x00Pparent1234\x00FZ9y8X7w6V5\x00" ++
+    "Rdocs/**\x00D.env\x00E\x00";
+
+test "info records parse and reject malformed input" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const info = try parseInfo(a, sample_info);
+    try testing.expectEqualStrings("snapshot", info.mode);
+    try testing.expectEqualStrings("Z9y8X7w6V5", info.fork_of);
+    try testing.expectEqualStrings("parent1234", info.parent);
+    try testing.expectEqualStrings("cp1", info.at);
+    try testing.expectEqual(1, info.lowers.len);
+    try testing.expectEqual(1, info.read_only.len);
+    try testing.expectEqualStrings("docs/**", info.read_only[0]);
+    try testing.expectEqual(1, info.deny.len);
+    try testing.expectEqualStrings(".env", info.deny[0]);
+    try testing.expectEqual(2, info.checkpoints.len);
+    try testing.expect(!info.checkpoints[0].current);
+    try testing.expect(info.checkpoints[1].current);
+    try testing.expectEqualStrings("cp1", info.checkpoints[1].name);
+    for ([_]Str{ "", "Mlive\x00", "C\x00E\x00", "Conlyname\x00E\x00", "Cbad ts 1\x00E\x00", "Cname 1 2\x00E\x00", "?\x00E\x00" }) |bad|
+        try testing.expectError(error.Malformed, parseInfo(a, bad));
+}
+
+test "checkpoint info panel requires confirmation before rollback and respects busy layers" {
+    const env: Env = .init(testing.allocator);
+    var r: Review = .init(testing.allocator, testing.io, &env);
+    defer r.deinit();
+    try bench(&r);
+    r.info = try parseInfo(r.info_arena.allocator(), sample_info);
+    r.info_loaded = true;
+    r.info_from = .list;
+    r.screen = .info;
+    r.ckpt_selected = 1;
+
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    const at = try r.draw(&canvas, .{ .cols = 50, .rows = 16 });
+    try testing.expect(canvas.rows <= 16 and at.row < canvas.rows and at.col < 50);
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try canvas.write(&out.writer);
+    for ([_]Str{ "fork of Z9y8X7w6V5", "read-only  docs/**", "deny       .env", "cp1", "current" }) |needle|
+        try testing.expect(std.mem.find(u8, out.written(), needle) != null);
+
+    // Move to first checkpoint and press r -> opens confirmation screen, does not launch job.
+    try press(&r, .{ .code = .up });
+    try testing.expectEqual(0, r.ckpt_selected);
+    try typed(&r, 'r');
+    try testing.expect(r.screen == .rollback and !r.wanted and r.job == null);
+
+    // Esc cancels rollback and returns to info without mutating.
+    try press(&r, .{ .code = .escape });
+    try testing.expect(r.screen == .info and !r.wanted and r.job == null);
+
+    // Busy layer refuses rollback and save safely.
+    r.selected = 1;
+    try typed(&r, 'r');
+    try testing.expect(r.screen == .info and !r.wanted and r.status.len > 0);
+    try typed(&r, 's');
+    try testing.expect(r.screen == .info and !r.wanted and r.status.len > 0);
+
+    // Esc from info returns to info_from.
+    try press(&r, .{ .code = .escape });
+    try testing.expect(r.screen == .list);
+}
+
+test "paired diff lines highlight intra-line changed spans without changing pan" {
+    const env: Env = .init(testing.allocator);
+    var r: Review = .init(testing.allocator, testing.io, &env);
+    defer r.deinit();
+    try bench(&r);
+    const paired_sample = "FMhtok1\x00pfile.zig\x00Ho1 3 1 3\x00L ctx\n-    old_state = 1;\n+    new_state = 1;\n end\x00I0\x00D0\x00X0\x00E\x00";
+    r.contents = try parse(r.detail.allocator(), paired_sample);
+    try r.lay();
+    r.pan = 0;
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old_idx = for (r.lines, 0..) |l, i| {
+        if (l.kind == .line and std.mem.startsWith(u8, l.text, "-")) break i;
+    } else unreachable;
+    const new_idx = old_idx + 1;
+
+    const old_span = try r.wordSpan(a, old_idx);
+    const new_span = try r.wordSpan(a, new_idx);
+    try testing.expectEqualStrings("old_state", r.lines[old_idx].text[1..][old_span.from..old_span.to]);
+    try testing.expectEqualStrings("new_state", r.lines[new_idx].text[1..][new_span.from..new_span.to]);
+    try testing.expectEqual(0, old_span.skip);
+    try testing.expectEqual(0, new_span.skip);
+
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    _ = try r.draw(&canvas, .{ .cols = 80, .rows = 16 });
+    try testing.expectEqual(0, r.pan);
+    try press(&r, .{ .code = .right });
+    try testing.expectEqual(pan_cols, r.pan);
+    _ = try r.draw(&canvas, .{ .cols = 80, .rows = 16 });
+    try testing.expectEqual(pan_cols, r.pan);
 }

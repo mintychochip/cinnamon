@@ -29,21 +29,39 @@ const max_total_bytes = 24 * 1024 * 1024;
 
 const Plan = struct { summary: Str, command: []const Str };
 
-/// `check-fast zig|cargo|go|python-tests|python-root`, for the shell
-/// alone. One line says `full` and why, or `subset` and what was picked,
-/// with the command's words one to a line after it.
+/// `check-fast zig|cargo|go|python-tests|python-root [--paths PATH...]`, for
+/// the shell alone. One line says `full` and why, or `subset` and what was
+/// picked, with the command's words one to a line after it.
+const ParsedArgs = struct { kind: Str, explicit_paths: ?[]const Str };
+
+fn parseArgs(args: []const Str) error{InvalidArgs}!ParsedArgs {
+    if (args.len == 0) return error.InvalidArgs;
+    if (args.len == 1) return .{ .kind = args[0], .explicit_paths = null };
+    if (std.mem.eql(u8, args[1], "--paths")) {
+        if (args.len == 2) return error.InvalidArgs;
+        return .{ .kind = args[0], .explicit_paths = args[2..] };
+    }
+    return error.InvalidArgs;
+}
+
 pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, args: []const Str) !u8 {
-    if (args.len != 1) return 1;
-    var git_env = env.clone(arena) catch return 1;
-    for ([_][2]Str{ .{ "LC_ALL", "C" }, .{ "GIT_OPTIONAL_LOCKS", "0" }, .{ "GIT_TERMINAL_PROMPT", "0" }, .{ "GIT_NO_LAZY_FETCH", "1" } }) |pair|
-        git_env.put(pair[0], pair[1]) catch return 1;
+    const parsed = parseArgs(args) catch return 1;
+    var git_env: ?std.process.Environ.Map = null;
+    if (parsed.explicit_paths == null) {
+        var cloned = env.clone(arena) catch return 1;
+        for ([_][2]Str{ .{ "LC_ALL", "C" }, .{ "GIT_OPTIONAL_LOCKS", "0" }, .{ "GIT_TERMINAL_PROMPT", "0" }, .{ "GIT_NO_LAZY_FETCH", "1" } }) |pair|
+            cloned.put(pair[0], pair[1]) catch return 1;
+        git_env = cloned;
+    }
     var s: Select = .{
         .a = arena,
         .io = io,
+        .root = Io.Dir.cwd(),
         .git_env = git_env,
+        .explicit_paths = parsed.explicit_paths,
         .deadline = Io.Clock.awake.now(io).toMilliseconds() + budget_ms,
     };
-    if (s.plan(args[0])) |plan| {
+    if (s.plan(parsed.kind)) |plan| {
         try out.print("subset\t{s}\n", .{plan.summary});
         for (plan.command) |word| try out.print("{s}\n", .{word});
     } else |err| {
@@ -57,7 +75,9 @@ pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *
 const Select = struct {
     a: Allocator,
     io: Io,
-    git_env: std.process.Environ.Map,
+    root: Io.Dir,
+    git_env: ?std.process.Environ.Map = null,
+    explicit_paths: ?[]const Str = null,
     deadline: i64,
     reason: Str = "selection couldn't establish what changed",
     changed: []const Str = &.{},
@@ -80,7 +100,7 @@ const Select = struct {
         const argv = try std.mem.concat(s.a, Str, &.{ &.{ "git", "--no-optional-locks", "-c", "core.fsmonitor=false" }, args });
         const result = @import("../core/optional_tool.zig").run(s.a, s.io, .{
             .argv = argv,
-            .environ_map = &s.git_env,
+            .environ_map = &s.git_env.?,
             .stdout_limit = .limited(8 * 1024 * 1024),
             .stderr_limit = .limited(64 * 1024),
             .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } },
@@ -129,6 +149,68 @@ const Select = struct {
         s.paths = paths.items;
     }
 
+    /// Explicit changed root-relative paths for `.git`-less trees such as
+    /// `--source` scratch overlays. Walks `s.root` directly without Git.
+    fn loadExplicit(s: *Select, explicit: []const Str) !void {
+        if (explicit.len > max_changed) return s.bail("too many explicit changed paths for a subset to mean anything");
+        var changed: std.ArrayList(Str) = .empty;
+        for (explicit) |path| {
+            if (!plain(path) or std.mem.eql(u8, path, ".git") or std.mem.startsWith(u8, path, ".git/"))
+                return s.bail("an explicit changed path isn't plain enough to map safely");
+            if (for (changed.items) |prev| {
+                if (std.mem.eql(u8, prev, path)) break false;
+            } else true) try changed.append(s.a, path);
+        }
+        s.changed = changed.items;
+        try s.walkTree();
+    }
+
+    fn walkTree(s: *Select) !void {
+        const top = s.root.openDir(s.io, ".", .{ .iterate = true, .follow_symlinks = false }) catch
+            return s.bail("the tree couldn't be listed");
+        defer top.close(s.io);
+        var queue: std.ArrayList(Str) = .empty;
+        var paths: std.ArrayList(Str) = .empty;
+        try queue.append(s.a, "");
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            try s.inTime();
+            const prefix = queue.items[head];
+            const dir = if (prefix.len == 0) top else top.openDir(s.io, prefix, .{ .iterate = true, .follow_symlinks = false }) catch
+                return s.bail(try std.fmt.allocPrint(s.a, "{s} couldn't be listed", .{prefix}));
+            defer if (prefix.len > 0) dir.close(s.io);
+            var it = dir.iterate();
+            while (it.next(s.io) catch return s.bail("the tree couldn't be listed")) |entry| {
+                const kind = if (entry.kind == .unknown)
+                    (dir.statFile(s.io, entry.name, .{ .follow_symlinks = false }) catch continue).kind
+                else
+                    entry.kind;
+                if (kind == .directory) {
+                    if (skipDir(entry.name)) continue;
+                    const sub = if (prefix.len == 0)
+                        try s.a.dupe(u8, entry.name)
+                    else
+                        try std.fmt.allocPrint(s.a, "{s}/{s}", .{ prefix, entry.name });
+                    if (queue.items.len >= max_paths) return s.bail("the tree is too large to map cheaply");
+                    try queue.append(s.a, sub);
+                } else if (kind == .file) {
+                    const rel = if (prefix.len == 0)
+                        try s.a.dupe(u8, entry.name)
+                    else
+                        try std.fmt.allocPrint(s.a, "{s}/{s}", .{ prefix, entry.name });
+                    if (paths.items.len >= max_paths) return s.bail("the tree is too large to map cheaply");
+                    try paths.append(s.a, rel);
+                }
+            }
+        }
+        std.mem.sort(Str, paths.items, {}, struct {
+            fn less(_: void, x: Str, y: Str) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        s.paths = paths.items;
+    }
+
     /// The changed files a mapping has to explain. Prose and CI config
     /// don't pick tests, and a path the shell protocol can't carry
     /// plainly sends the whole lane back to the full suite.
@@ -140,7 +222,10 @@ const Select = struct {
             try out.append(s.a, path);
         }
         if (out.items.len == 0)
-            return s.bail("nothing has changed since HEAD that a test could be picked for");
+            return s.bail(if (s.explicit_paths != null)
+                "nothing in the given paths can pick a test"
+            else
+                "nothing has changed since HEAD that a test could be picked for");
         return out.items;
     }
 
@@ -148,7 +233,7 @@ const Select = struct {
     /// file or too many of them is doubt, and doubt runs everything.
     fn read(s: *Select, path: Str) !?Str {
         try s.inTime();
-        const stat = Io.Dir.cwd().statFile(s.io, path, .{ .follow_symlinks = false }) catch |err| {
+        const stat = s.root.statFile(s.io, path, .{ .follow_symlinks = false }) catch |err| {
             if (err == error.FileNotFound) return null;
             return s.bail(try std.fmt.allocPrint(s.a, "{s} couldn't be read", .{path}));
         };
@@ -157,7 +242,7 @@ const Select = struct {
         s.bytes += @intCast(stat.size);
         if (s.scanned > max_files or stat.size > max_file_bytes or s.bytes > max_total_bytes)
             return s.bail("the tree is too large to map cheaply");
-        return Io.Dir.cwd().readFileAlloc(s.io, path, s.a, .limited(max_file_bytes)) catch
+        return s.root.readFileAlloc(s.io, path, s.a, .limited(max_file_bytes)) catch
             return s.bail(try std.fmt.allocPrint(s.a, "{s} couldn't be read", .{path}));
     }
 
@@ -172,12 +257,22 @@ const Select = struct {
             return s.bail("cargo test compiles the whole crate and its test names don't map back to changed files reliably");
         const python = std.mem.eql(u8, kind, "python-tests") or std.mem.eql(u8, kind, "python-root");
         if (!python and !std.mem.eql(u8, kind, "go")) return error.Unknown;
-        try s.load();
+        if (s.explicit_paths) |explicit| {
+            try s.loadExplicit(explicit);
+        } else {
+            try s.load();
+        }
         const changed = try s.relevant();
         if (python) return pythonPlan(s, if (std.mem.eql(u8, kind, "python-tests")) "tests" else "", changed);
         return goPlan(s, changed);
     }
 };
+
+fn skipDir(name: Str) bool {
+    for ([_]Str{ ".git", ".zig-cache", "zig-out", "zig-pkg", "node_modules", "__pycache__", ".cache", "target", "build", "dist" }) |skip|
+        if (std.mem.eql(u8, name, skip)) return true;
+    return false;
+}
 
 fn inert(path: Str) bool {
     if (std.mem.startsWith(u8, path, ".github/")) return true;
@@ -221,9 +316,9 @@ fn hasComponent(path: Str, want: Str) bool {
 
 /// `2 of 3 test files for the changes since HEAD (a, b)`, with the list
 /// cut short before it costs more to read than it tells anyone.
-fn describe(a: Allocator, picked: []const Str, total: usize, what: Str) !Str {
+fn describe(a: Allocator, picked: []const Str, total: usize, what: Str, basis: Str) !Str {
     var out: std.ArrayList(u8) = .empty;
-    try out.print(a, "{d} of {d} {s} for the changes since HEAD (", .{ picked.len, total, what });
+    try out.print(a, "{d} of {d} {s} for {s} (", .{ picked.len, total, what, basis });
     for (picked[0..@min(picked.len, 8)], 0..) |name, i| {
         if (i > 0) try out.appendSlice(a, ", ");
         try out.appendSlice(a, name);
@@ -413,7 +508,8 @@ fn pythonPlan(s: *Select, start: Str, changed: []const Str) !Plan {
     var command: std.ArrayList(Str) = .empty;
     try command.appendSlice(a, &.{ "python3", "-c", runner, if (start.len > 0) start else "." });
     try command.appendSlice(a, patterns.items);
-    return .{ .summary = try describe(a, names.items, total, "test files"), .command = command.items };
+    const basis: Str = if (s.explicit_paths != null) "the given paths" else "the changes since HEAD";
+    return .{ .summary = try describe(a, names.items, total, "test files", basis), .command = command.items };
 }
 
 /// The dotted names one Python file imports, read lexically. Docstrings
@@ -650,7 +746,8 @@ fn goPlan(s: *Select, changed: []const Str) !Plan {
     };
     if (names.items.len >= total)
         return s.bail("every package with tests reaches something that changed, so the likely tests are the whole suite");
-    return .{ .summary = try describe(a, names.items, total, "packages with tests"), .command = command.items };
+    const basis: Str = if (s.explicit_paths != null) "the given paths" else "the changes since HEAD";
+    return .{ .summary = try describe(a, names.items, total, "packages with tests", basis), .command = command.items };
 }
 
 fn underAny(path: Str, dirs: []const Str) bool {
@@ -727,4 +824,116 @@ test "go imports keep only this module, in either spelling" {
     try std.testing.expectEqualStrings("web", found[2]);
     try std.testing.expect(plain("tests/test_calc.py") and !plain("a b.py") and !plain("../x.py") and !plain("a//b"));
     try std.testing.expect(inert("docs/a.md") and inert(".github/workflows/ci.yml") and !inert("tests/data.json"));
+}
+
+test "parseArgs supports optional --paths and rejects malformed forms" {
+    const plain_call = try parseArgs(&.{"python-tests"});
+    try std.testing.expectEqualStrings("python-tests", plain_call.kind);
+    try std.testing.expect(plain_call.explicit_paths == null);
+
+    const with_paths = try parseArgs(&.{ "go", "--paths", "pkg/a/a.go", "pkg/b/b.go" });
+    try std.testing.expectEqualStrings("go", with_paths.kind);
+    try std.testing.expectEqual(2, with_paths.explicit_paths.?.len);
+    try std.testing.expectEqualStrings("pkg/a/a.go", with_paths.explicit_paths.?[0]);
+    try std.testing.expectEqualStrings("pkg/b/b.go", with_paths.explicit_paths.?[1]);
+
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{}));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "python-tests", "--paths" }));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "python-tests", "--bogus", "a.py" }));
+}
+
+test "explicit --paths selects python and go subsets without git and falls back safely" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // .git-less Python tree with an unrelated cache dir that skipDir ignores.
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.createDirPath(io, "tests");
+    try tmp.dir.createDirPath(io, "node_modules/bad");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/__init__.py", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.py", .data = "x = 1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/b.py", .data = "y = 2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/orphan.py", .data = "z = 3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tests/test_a.py", .data = "from pkg import a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tests/test_b.py", .data = "from pkg import b\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "node_modules/bad/dyn.py", .data = "__import__('os')\n" });
+
+    var py_ok: Select = .{
+        .a = a,
+        .io = io,
+        .root = tmp.dir,
+        .explicit_paths = &.{"pkg/a.py"},
+        .deadline = Io.Clock.awake.now(io).toMilliseconds() + budget_ms,
+    };
+    const py_plan = try py_ok.plan("python-tests");
+    try std.testing.expect(std.mem.indexOf(u8, py_plan.summary, "1 of 2 test files for the given paths (tests/test_a.py)") != null);
+    try std.testing.expectEqualStrings("test_a.py", py_plan.command[py_plan.command.len - 1]);
+
+    // Invalid explicit path falls back to full.
+    var py_bad: Select = .{
+        .a = a,
+        .io = io,
+        .root = tmp.dir,
+        .explicit_paths = &.{"../escape.py"},
+        .deadline = Io.Clock.awake.now(io).toMilliseconds() + budget_ms,
+    };
+    try std.testing.expectError(error.Full, py_bad.plan("python-tests"));
+    try std.testing.expect(std.mem.indexOf(u8, py_bad.reason, "plain enough") != null);
+
+    // .git path falls back to full.
+    var py_git: Select = .{
+        .a = a,
+        .io = io,
+        .root = tmp.dir,
+        .explicit_paths = &.{".git/config"},
+        .deadline = Io.Clock.awake.now(io).toMilliseconds() + budget_ms,
+    };
+    try std.testing.expectError(error.Full, py_git.plan("python-tests"));
+    try std.testing.expect(std.mem.indexOf(u8, py_git.reason, "plain enough") != null);
+
+    // Inert-only explicit path falls back to full with honest reason.
+    var py_inert: Select = .{
+        .a = a,
+        .io = io,
+        .root = tmp.dir,
+        .explicit_paths = &.{"docs/notes.md"},
+        .deadline = Io.Clock.awake.now(io).toMilliseconds() + budget_ms,
+    };
+    try std.testing.expectError(error.Full, py_inert.plan("python-tests"));
+    try std.testing.expect(std.mem.indexOf(u8, py_inert.reason, "given paths") != null);
+
+    // Unreached Python module falls back to full.
+    var py_orphan: Select = .{
+        .a = a,
+        .io = io,
+        .root = tmp.dir,
+        .explicit_paths = &.{"pkg/orphan.py"},
+        .deadline = Io.Clock.awake.now(io).toMilliseconds() + budget_ms,
+    };
+    try std.testing.expectError(error.Full, py_orphan.plan("python-tests"));
+    try std.testing.expect(std.mem.indexOf(u8, py_orphan.reason, "no test imports") != null);
+
+    // .git-less Go module selects only the affected package.
+    try tmp.dir.createDirPath(io, "one");
+    try tmp.dir.createDirPath(io, "two");
+    try tmp.dir.writeFile(io, .{ .sub_path = "go.mod", .data = "module example.com/m\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "one/one.go", .data = "package one\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "one/one_test.go", .data = "package one\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "two/two.go", .data = "package two\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "two/two_test.go", .data = "package two\n" });
+
+    var go_ok: Select = .{
+        .a = a,
+        .io = io,
+        .root = tmp.dir,
+        .explicit_paths = &.{"one/one.go"},
+        .deadline = Io.Clock.awake.now(io).toMilliseconds() + budget_ms,
+    };
+    const go_plan = try go_ok.plan("go");
+    try std.testing.expect(std.mem.indexOf(u8, go_plan.summary, "1 of 2 packages with tests for the given paths (./one)") != null);
+    try std.testing.expectEqualStrings("./one", go_plan.command[go_plan.command.len - 1]);
 }

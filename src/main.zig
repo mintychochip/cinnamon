@@ -53,6 +53,7 @@ const usage =
     \\       cmn trace analyze [--last N] [--json]
     \\       cmn trace list [--all] [--last N] [--json]
     \\       cmn trace replay [RUN] [--full] [--json]
+    \\       cmn trace capture [--redact] [--raw] [--out PATH] <RUN|PATH>
     \\       cmn modes [provider] | thinking [provider]
     \\       cmn extensions | plugins
     \\       cmn acp [--provider ID] [--model NAME] [--thinking LEVEL]
@@ -237,13 +238,13 @@ pub fn main(init: std.process.Init) !u8 {
     // Local reports do not load credentials or read stdin.
     if (first) |word| if (eql(word, "trace")) {
         const report = args.next() orelse "";
-        if (eql(report, "replay") or eql(report, "list")) {
+        if (eql(report, "replay") or eql(report, "list") or eql(report, "capture")) {
             var rest: std.ArrayList([]const u8) = .empty;
             try rest.append(arena, report);
             while (args.next()) |arg| try rest.append(arena, arg);
             return replay.run(init.gpa, arena, io, init.environ_map, out, err, rest.items);
         }
-        if (!eql(report, "analyze")) return usageError(err, "expected trace replay, trace list or trace analyze", .{});
+        if (!eql(report, "analyze")) return usageError(err, "expected trace replay, trace list, trace capture or trace analyze", .{});
         var last: usize = 20;
         var as_json = false;
         while (args.next()) |arg| {

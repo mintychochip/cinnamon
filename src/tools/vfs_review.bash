@@ -905,3 +905,67 @@ except (OSError, ValueError) as e:
 PY
   merge_main=$recover_lib$merge_main
 }
+
+# Read-only metadata for `/review`'s checkpoints and layer-info panel. Prints
+# NUL-separated records (a tag letter and a value), ending with 'E'.
+__cinnamon_vfs_review_info() {
+  local id=${1#/tmp/cinnamon-vfs.}
+  local layer=/tmp/cinnamon-vfs.$id
+  local ckpts stack name ts cur i
+  local -a slines=()
+  if [[ ! $id =~ ^[a-zA-Z0-9]{10}$ ]]; then
+    printf 'm.vfs: invalid layer ID %q\n' "$id" >&2
+    return 2
+  fi
+  [[ -d $layer && -O $layer && ! -L $layer ]] || {
+    printf 'm.vfs: unknown workspace %s\n' "$id" >&2
+    return 1
+  }
+  ckpts=$("$__cinnamon_exe" --cinnamon-tool vfs checkpoints "$id") || return 1
+  stack=$("$__cinnamon_exe" --cinnamon-tool vfs stack "$id") || return 1
+  mapfile -t slines <<<"$stack"
+  printf 'M%s\0' "${slines[0]-}"
+  if (( ${#slines[@]} > 2 )); then printf 'U%s\0' "${slines[2]}"; fi
+  if (( ${#slines[@]} > 3 )); then printf 'B%s\0' "${slines[3]}"; fi
+  for ((i = 4; i < ${#slines[@]}; i++)); do
+    [[ ${slines[i]} ]] && printf 'S%s\0' "${slines[i]}"
+  done
+  while IFS=' ' read -r name ts cur; do
+    [[ $name ]] || continue
+    ts=${ts#created_ms=}
+    if [[ $cur == current ]]; then
+      printf 'A%s\0C%s %s 1\0' "$name" "$name" "$ts"
+    else
+      printf 'C%s %s 0\0' "$name" "$ts"
+    fi
+  done <<<"$ckpts"
+  python3 -I -c '
+import json, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        sys.exit("m.vfs: invalid registry metadata")
+    with os.fdopen(fd, "r", errors="surrogateescape") as f:
+        fd = -1
+        rec = json.load(f)
+finally:
+    if fd >= 0:
+        os.close(fd)
+out = sys.stdout.buffer
+def put(kind, val):
+    out.write(kind.encode() + val.encode("utf-8", "surrogateescape") + b"\0")
+parent = rec.get("parent") or ""
+if parent:
+    put("P", parent)
+st = rec.get("state") or {}
+fork_of = st.get("fork_of") or ""
+if fork_of:
+    put("F", fork_of)
+pol = rec.get("policy") or {}
+for g in pol.get("read_only") or ():
+    put("R", g)
+for g in pol.get("deny") or ():
+    put("D", g)
+out.write(b"E\0")
+' "$layer/registry.json"
+}

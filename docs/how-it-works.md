@@ -47,8 +47,8 @@ The model's own `m.edit`, `m.patch` and rename edits move the baseline, so
 they don't come back as somebody else's work.
 
 The tracking only covers what cinnamon can honestly claim to know. A `cat`,
-`grep` or `sed` inside a script doesn't count, and neither do `m.inspect`
-or the experimental symbol, outline and match reads; an edit a script makes
+`grep` or `sed` inside a script doesn't count, and neither do `m.inspect`,
+`m.context` or the experimental symbol, outline and match reads; an edit a script makes
 outside the native tools can therefore show up as a change, because nothing
 told cinnamon who made it. Tracking follows the `m.read` call, so output a
 script captured without printing, or lost to the output limit, still counts
@@ -673,6 +673,12 @@ and tests. Matching uses tokens, not resolved types: unrelated symbols of the
 same name can appear. Comments and strings are not matches. Pass at most 32
 files of up to 1 MiB each. Results are capped per category. No matches, a
 parse error or a skipped file gives a nonzero exit status.
+
+Inside `execute`, `m.context [--blame] PATH [SYMBOL]` gathers a bounded
+pre-edit bundle in one step: risk/test flags and line count, recent `git log`
+(plus a short `git blame` window around the symbol with `--blame`), symbol
+declarations and repo callers (or a file outline when `SYMBOL` is omitted), and
+related test files.
 
     cmn trace analyze --last 5
     cmn trace analyze --last 20 --json

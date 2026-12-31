@@ -463,7 +463,10 @@ shell. The same demo also accepts `enclosure` and `knob`.
   a whole file, Space or a click on `[ ]` toggles, Tab jumps to the next change
   and ←/→ scroll long lines. Enter then lists what will be applied and asks
   once more. No model request is made; the next prompt tells the model what you
-  applied and rejected.
+  applied and rejected. Paired `-`/`+` diff lines highlight changed words.
+  Press `c` from either the layer list or a diff to inspect lineage, frozen
+  layers, file policies and checkpoints, where `s` saves a checkpoint and `r`
+  rolls back to the selected checkpoint after confirmation.
 
   Accepted hunks go through the same three-way merge as `m.vfs merge`. A hunk
   that conflicts with a later edit in the project says so and can't be taken. If

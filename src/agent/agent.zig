@@ -970,9 +970,14 @@ pub const Agent = struct {
                 if (!list_was_done and a.out.todoDone()) checklist_closed = true;
                 try results.append(arena, result);
                 try a.out.emit(.{ .tool_end = .{ .id = c.id.items, .name = c.name.items, .ok = result.ok, .output = result.text } });
-                if (a.out.servers) |servers| if (!interrupt.requested()) if (servers.newErrors(arena, evidence.edited_files.items)) |errors| {
+                if (a.out.servers) |servers| if (!interrupt.requested()) {
                     const kept = &results.items[results.items.len - 1];
-                    kept.text = try std.mem.concat(arena, u8, &.{ kept.text, errors });
+                    if (@import("../tools/sandbox.zig").active == null) if (servers.applySafeFixes(arena, evidence.edited_files.items)) |fixes| {
+                        kept.text = try std.mem.concat(arena, u8, &.{ kept.text, fixes });
+                    };
+                    if (servers.newErrors(arena, evidence.edited_files.items)) |errors| {
+                        kept.text = try std.mem.concat(arena, u8, &.{ kept.text, errors });
+                    }
                 };
             }
             // Only the model needs the nudge: the terminal and trace already

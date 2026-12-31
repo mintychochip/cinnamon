@@ -95,7 +95,7 @@ const Entry = struct {
 /// scheduling and planning helpers. Adding a capability means adding a
 /// row here, not a schema to every request.
 const catalog = blk: {
-    var entries: [tools.natives.len + 12]Entry = undefined;
+    var entries: [tools.natives.len + 13]Entry = undefined;
     for (tools.natives, 0..) |native, i| entries[i] = .{
         .name = native.tool.name,
         .description = native.tool.description,
@@ -204,6 +204,14 @@ const catalog = blk: {
         .contract = "never read, print or ask for key values. Search before asking where a key is. Save a pasted key with NAME=env:SECRET_…, the variable its marker names, and a generated one by piping it to NAME=-. Save or replace only when the user wants the key kept. Single-quote a shell command so that it, not the script, expands the variable",
         .example = "m.secret search stripe\nm.secret run STRIPE_KEY -- bash -c 'curl -sS -u \"$STRIPE_KEY:\" https://api.stripe.com/v1/balance'\nm.secret save GITHUB_TOKEN=env:SECRET_7F3A2C\nopenssl rand -hex 32 | m.secret save SESSION_SECRET=- --to .env",
         .concepts = "secret secrets key keys api token password credential credentials env dotenv inject environment save store remember keep add search find lookup locate where 1password op pass keyring vault login auth",
+    };
+    entries[tools.natives.len + 12] = .{
+        .name = "context",
+        .usage = "m.context [--blame] PATH [SYMBOL]",
+        .description = "One-shot bounded pre-edit context bundle for a project file: risk and test classification, line count, recent git history (plus bounded git blame around a symbol with --blame), symbol declarations/highlights and cross-file callers (or outline when SYMBOL is omitted), and related tests.",
+        .contract = "bounded read-only context bundle for a regular file inside the project; rejects missing, non-regular or external paths",
+        .example = "m.context --blame src/core/stakes.zig isRisky",
+        .concepts = "context pre-edit before editing risk history git log blame callers references tests outline symbol impact",
     };
     break :blk entries;
 };
@@ -2278,6 +2286,7 @@ const prelude_body =
     \\m.patch() { "$__cinnamon_exe" --cinnamon-tool patch "$@"; }
     \\m.rename() { "$__cinnamon_exe" --cinnamon-tool rename "$@"; }
     \\m.inspect() { "$__cinnamon_exe" --cinnamon-tool inspect "$@"; }
+    \\m.context() { "$__cinnamon_exe" --cinnamon-tool context "$@"; }
     \\m.secret() { "$__cinnamon_exe" --cinnamon-tool secret "$@"; }
     \\m.web_search() { "$__cinnamon_exe" --cinnamon-tool web_search "$@"; }
     \\m.term() { "$__cinnamon_exe" --cinnamon-tool term "$@"; }
@@ -2643,6 +2652,8 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         try ask.request(arena, io, args[1..])
     else if (std.mem.eql(u8, args[0], "inspect"))
         try @import("inspect.zig").run(arena, io, args[1..])
+    else if (std.mem.eql(u8, args[0], "context"))
+        try @import("pre_edit.zig").run(arena, io, env, args[1..])
     else if (std.mem.eql(u8, args[0], "web_search"))
         try web_search.runCli(gpa, arena, io, env, args[1..])
     else if (std.mem.eql(u8, args[0], "decide"))
@@ -3040,6 +3051,7 @@ test "a subagent inherits the provider, and depth is a hard stop" {
 
 test "include native VFS registry tests" {
     _ = @import("vfs.zig");
+    _ = @import("pre_edit.zig");
 }
 
 test "agent workspaces isolate parallel edits and retain failed work" {

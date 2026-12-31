@@ -242,6 +242,82 @@ def damaged_and_large_logs(t):
     t.cmn('replay', RUN)
 
 
+def capture_fixture(t):
+    t.model(0, 500, 1, tokens=dict(input=400, cache_read=100, output=60), first_content_ms=150)
+    cmd = (
+        "curl -H 'Authorization: Bearer tok_live_abc123def456' "
+        "-H 'X-Key: sk-ant-api03-Ab12Cd34Ef56Gh78Ij90Kl' "
+        "postgres://admin:s3cr3tp4ss@db.local/app /home/alice/repo/a.zig"
+    )
+    out = (
+        "TOKEN=my_token_value_123\n"
+        "SECRET=my_secret_value_456\n"
+        "PASSWORD=hunter2hunter2\n"
+        "gh=ghp_Ab12Cd34Ef56Gh78 o=gho_Zy98Xw76Vu54\n"
+        "aws=AKIAIOSFODNN7EXAMPLE\n"
+        "api_key=plain_api_key_999\n"
+        "path=/Users/bob/work/b.zig\n"
+        "[exited with code 1]"
+    )
+    t.script(500, 250, cmd, out, ok=False, edited_files=['/home/alice/repo/a.zig'], checks=['zig build test'])
+    t.model(750, 300, 2, tokens=dict(input=500, cache_read=200, output=40))
+
+    raw_json = t.cmn('capture', RUN)
+    for secret in (
+        'tok_live_abc123def456',
+        'Ab12Cd34Ef56Gh78Ij90Kl',
+        's3cr3tp4ss',
+        'my_token_value_123',
+        'my_secret_value_456',
+        'hunter2hunter2',
+        'ghp_Ab12Cd34Ef56Gh78',
+        'gho_Zy98Xw76Vu54',
+        'AKIAIOSFODNN7EXAMPLE',
+        'plain_api_key_999',
+        '/home/alice',
+        '/Users/bob',
+    ):
+        assert secret not in raw_json, (secret, raw_json)
+
+    fixture = json.loads(raw_json)
+    assert fixture['format'] == 'cinnamon.trace.fixture.v1', fixture
+    assert fixture['redacted'] is True
+    assert 'not system prompts' in fixture['note']
+    summary = fixture['summary']
+    assert (summary['turns'], summary['scripts'], summary['failures'], summary['wall_ms']) == (2, 1, 1, 1050), summary
+    assert summary['total_tokens'] == {'input': 900, 'cache_read': 300, 'output': 100}, summary
+    assert summary['edited_files'] == ['$HOME/repo/a.zig'], summary
+    assert summary['checks'] == ['zig build test'], summary
+    turns = fixture['turns']
+    assert [step['kind'] for step in turns] == ['model', 'script', 'model']
+    assert turns[1]['failure'] == 'exit 1'
+    assert '$HOME/repo/a.zig' in turns[1]['script']
+    assert 'Authorization: Bearer [REDACTED]' in turns[1]['script']
+    assert 'TOKEN=[REDACTED]' in turns[1]['output']
+    assert '$HOME/work/b.zig' in turns[1]['output']
+
+    # --out writes atomically and --redact is accepted explicitly.
+    out_path = Path(t.cwd) / 'fixtures' / 'run.json'
+    assert t.cmn('capture', '--redact', '--out', str(out_path), RUN[:8]) == ''
+    assert json.loads(out_path.read_text()) == fixture
+
+    # Direct JSONL file path works too.
+    trace_file = t.base / 'traces' / f'{ROOT}.jsonl'
+    from_file = json.loads(t.cmn('capture', str(trace_file)))
+    assert from_file['format'] == 'cinnamon.trace.fixture.v1'
+    assert len(from_file['turns']) == 1
+    assert 's3cr3tp4ss' not in json.dumps(from_file)
+
+    # --raw is opt-in and records redacted: false.
+    raw_fixture = json.loads(t.cmn('capture', '--raw', RUN))
+    assert raw_fixture['redacted'] is False
+    assert 's3cr3tp4ss' in raw_fixture['turns'][1]['script']
+
+    # Error handling.
+    for bad in (('capture',), ('capture', '--redact', '--raw', RUN), ('capture', '--out'), ('capture', '/no/such/file.jsonl')):
+        t.cmn(*bad, code=1 if bad[-1].endswith('.jsonl') else 2)
+
+
 for test in (timeline_and_totals, independent_scripts, repeated_reads, failures_and_retries,
-             gaps_are_not_all_loss, listing_and_choosing, damaged_and_large_logs):
+             gaps_are_not_all_loss, listing_and_choosing, damaged_and_large_logs, capture_fixture):
     scenario(test)

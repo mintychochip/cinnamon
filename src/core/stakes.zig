@@ -164,7 +164,7 @@ fn isData(path: Str) bool {
 
 /// Whole words only: `author.zig` is not about auth. Words with a common
 /// harmless meaning, such as token, lock and session, are left out.
-fn isRisky(path: Str) bool {
+pub fn isRisky(path: Str) bool {
     const words = [_]Str{
         "auth",      "authn",     "authz",      "authentication", "authorization", "oauth",      "oauth2",
         "login",     "password",  "passwords",  "permission",     "permissions",   "acl",        "rbac",

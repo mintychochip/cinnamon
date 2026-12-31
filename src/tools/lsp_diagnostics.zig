@@ -11,17 +11,64 @@ const Str = []const u8;
 const max_docs = 4096;
 const max_errors = 500;
 const max_text = 200;
+const max_meta = 64;
 const max_shown = 5;
 /// A server that leaves versions out is taken to have finished with a text
 /// once it published for it, or once this long has passed.
 const settled_ms = 5000;
 
-const Error = struct {
+pub const Position = struct {
+    line: u32 = 0,
+    character: u32 = 0,
+};
+
+pub const Range = struct {
+    start: Position = .{},
+    end: Position = .{},
+};
+
+pub const Code = union(enum) {
+    none,
+    int: i64,
+    str: Str,
+};
+
+pub const Error = struct {
     line: usize,
     message: Str,
     /// Its source line, so an error stays the same one when lines move.
     /// Zero when the text isn't known.
     source: u32,
+    range: Range = .{},
+    severity: u8 = 1,
+    code: Code = .none,
+    diag_source: ?Str = null,
+
+    pub fn jsonStringify(e: Error, out: *std.json.Stringify) !void {
+        try out.beginObject();
+        try out.objectField("range");
+        try out.write(e.range);
+        try out.objectField("severity");
+        try out.write(e.severity);
+        switch (e.code) {
+            .none => {},
+            .int => |n| {
+                try out.objectField("code");
+                try out.write(n);
+            },
+            .str => |s| {
+                try out.objectField("code");
+                try out.write(s);
+            },
+        }
+        if (e.diag_source) |src| {
+            try out.objectField("source");
+            try out.write(src);
+        }
+        try out.objectField("message");
+        try out.write(e.message);
+        try out.endObject();
+    }
 };
 
 const Set = struct {
@@ -157,6 +204,14 @@ pub fn waiting(d: *const Diagnostics) bool {
     return false;
 }
 
+/// Diagnostics for `doc` if the server has answered for its current text
+/// and project state. Valid until `doc` is next updated.
+pub fn currentDiagnostics(d: *const Diagnostics, doc: *const Doc) []const Error {
+    if (!d.current(doc)) return &.{};
+    const set = doc.latest orelse doc.known orelse return &.{};
+    return set.items;
+}
+
 fn field(value: Value, name: Str) Value {
     return if (value == .object) value.object.get(name) orelse .null else .null;
 }
@@ -177,6 +232,17 @@ fn clip(text: Str) Str {
     return line[0..end];
 }
 
+fn parsePos(value: Value) ?Position {
+    const line = field(value, "line");
+    if (line != .integer or line.integer < 0 or line.integer > std.math.maxInt(u32)) return null;
+    const character = field(value, "character");
+    const ch: u32 = if (character == .integer and character.integer >= 0 and character.integer <= std.math.maxInt(u32))
+        @intCast(character.integer)
+    else
+        0;
+    return .{ .line = @intCast(line.integer), .character = ch };
+}
+
 fn parse(d: *Diagnostics, doc: *const Doc, list: []const Value) !Set {
     var set: Set = .{ .arena = .init(d.gpa), .items = &.{}, .lines = doc.lines.len, .full = false };
     errdefer set.arena.deinit();
@@ -185,18 +251,38 @@ fn parse(d: *Diagnostics, doc: *const Doc, list: []const Value) !Set {
     for (list) |item| {
         const severity = field(item, "severity");
         const message = field(item, "message");
-        const line = field(field(field(item, "range"), "start"), "line");
+        const range_val = field(item, "range");
         if (severity != .integer or severity.integer != 1 or message != .string) continue;
-        if (line != .integer or line.integer < 0 or line.integer > std.math.maxInt(u32)) continue;
+        const start = parsePos(field(range_val, "start")) orelse continue;
+        const end_raw = parsePos(field(range_val, "end")) orelse start;
+        const end = if (end_raw.line > start.line or (end_raw.line == start.line and end_raw.character >= start.character))
+            end_raw
+        else
+            start;
         if (items.items.len == max_errors) {
             set.full = true;
             break;
         }
-        const at: usize = @intCast(line.integer);
+        const code_val = field(item, "code");
+        const code: Code = switch (code_val) {
+            .integer => |n| .{ .int = n },
+            .string => |s| if (s.len <= max_meta and std.unicode.utf8ValidateSlice(s)) .{ .str = try a.dupe(u8, s) } else .none,
+            else => .none,
+        };
+        const source_val = field(item, "source");
+        const diag_source: ?Str = if (source_val == .string and source_val.string.len <= max_meta and std.unicode.utf8ValidateSlice(source_val.string))
+            try a.dupe(u8, source_val.string)
+        else
+            null;
+        const at: usize = @intCast(start.line);
         try items.append(a, .{
             .line = at + 1,
             .message = try a.dupe(u8, clip(message.string)),
             .source = if (at < doc.lines.len) doc.lines[at] else 0,
+            .range = .{ .start = start, .end = end },
+            .severity = @intCast(severity.integer),
+            .code = code,
+            .diag_source = diag_source,
         });
     }
     set.items = items.items;
@@ -436,4 +522,64 @@ test "other files are asked about again, and notes stay short" {
     // Malformed answers change nothing.
     for ([_]Str{ "{}", "[]", "{\"uri\":1,\"diagnostics\":[]}", "{\"uri\":\"file:///p/%ff\",\"diagnostics\":[]}", "{\"uri\":\"file:///p/a.go\",\"diagnostics\":[1,{\"severity\":1,\"message\":\"x\",\"range\":{\"start\":{\"line\":-1}}}]}" }) |bad|
         try d.published(a, try std.json.parseFromSliceLeaky(Value, a, bad, .{}));
+}
+
+test "diagnostic metadata is preserved, bounded and serialized for code actions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Diagnostics = .{ .gpa = testing.allocator };
+    defer d.deinit();
+    const doc = try d.get("/p/a.ts");
+    try d.sending(doc, "const x = foo;\nconst y = bar;\nconst z = baz;\n", .{}, .edit, 0);
+    // Unanswered documents expose no current diagnostics.
+    try testing.expectEqual(@as(usize, 0), d.currentDiagnostics(doc).len);
+
+    const long_meta = try std.mem.join(a, "", &@as([max_meta + 1]Str, @splat("x")));
+    const payload = try std.fmt.allocPrint(a,
+        \\{{"uri":"file:///p/a.ts","version":1,"diagnostics":[
+        \\  {{"severity":1,"range":{{"start":{{"line":0,"character":10}},"end":{{"line":0,"character":13}}}},"code":"TS2304","source":"ts","message":"Cannot find name 'foo'."}},
+        \\  {{"severity":1,"range":{{"start":{{"line":1,"character":5}},"end":{{"line":0,"character":1}}}},"code":42,"source":"{s}","message":"Reversed end clamped"}},
+        \\  {{"severity":1,"range":{{"start":{{"line":2}}}},"code":"{s}","message":"Missing end and char"}}
+        \\]}}
+    , .{ long_meta, long_meta });
+    try d.published(a, try std.json.parseFromSliceLeaky(Value, a, payload, .{}));
+
+    const diags = d.currentDiagnostics(doc);
+    try testing.expectEqual(@as(usize, 3), diags.len);
+
+    try testing.expectEqual(@as(u32, 0), diags[0].range.start.line);
+    try testing.expectEqual(@as(u32, 10), diags[0].range.start.character);
+    try testing.expectEqual(@as(u32, 0), diags[0].range.end.line);
+    try testing.expectEqual(@as(u32, 13), diags[0].range.end.character);
+    try testing.expectEqual(@as(u8, 1), diags[0].severity);
+    try testing.expectEqualStrings("TS2304", diags[0].code.str);
+    try testing.expectEqualStrings("ts", diags[0].diag_source.?);
+    try testing.expectEqualStrings("Cannot find name 'foo'.", diags[0].message);
+
+    try testing.expectEqual(@as(u32, 1), diags[1].range.start.line);
+    try testing.expectEqual(@as(u32, 5), diags[1].range.start.character);
+    try testing.expectEqual(@as(u32, 1), diags[1].range.end.line);
+    try testing.expectEqual(@as(u32, 5), diags[1].range.end.character);
+    try testing.expectEqual(@as(i64, 42), diags[1].code.int);
+    try testing.expect(diags[1].diag_source == null);
+
+    try testing.expectEqual(@as(u32, 2), diags[2].range.start.line);
+    try testing.expectEqual(@as(u32, 0), diags[2].range.start.character);
+    try testing.expectEqual(@as(u32, 2), diags[2].range.end.line);
+    try testing.expectEqual(@as(u32, 0), diags[2].range.end.character);
+    try testing.expect(diags[2].code == .none);
+
+    const encoded = try std.json.Stringify.valueAlloc(a, diags[0], .{});
+    try testing.expectEqualStrings(
+        "{\"range\":{\"start\":{\"line\":0,\"character\":10},\"end\":{\"line\":0,\"character\":13}},\"severity\":1,\"code\":\"TS2304\",\"source\":\"ts\",\"message\":\"Cannot find name 'foo'.\"}",
+        encoded,
+    );
+    const encoded_minimal = try std.json.Stringify.valueAlloc(a, diags[2], .{});
+    try testing.expect(std.mem.find(u8, encoded_minimal, "\"code\"") == null);
+    try testing.expect(std.mem.find(u8, encoded_minimal, "\"source\"") == null);
+
+    // Editing invalidates currentDiagnostics until the server answers again.
+    try d.sending(doc, "const x = 1;\n", .{}, .edit, 1);
+    try testing.expectEqual(@as(usize, 0), d.currentDiagnostics(doc).len);
 }
