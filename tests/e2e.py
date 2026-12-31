@@ -5779,7 +5779,9 @@ for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
     if drawn:
         check("ghostty footer draws the logo beside a readable name",
               b"\x1b_Ga=T,U=1,q=2,f=32,s=64,v=64,c=2,r=1,i=" in startup
-              and startup.decode("utf-8", "replace").count(chr(0x10eeee)) == 2
+              # Two cells for the logo and two for the thinking level's body.
+              and b"s=36,v=36,c=2,r=1,i=" in startup
+              and startup.decode("utf-8", "replace").count(chr(0x10eeee)) == 4
               and b"Claude Opus 5.6" in startup
               and b"anthropic/claude-opus-5-6" not in startup, startup[-800:])
         # Clearing deletes the terminal's images, so the logo goes out again.
