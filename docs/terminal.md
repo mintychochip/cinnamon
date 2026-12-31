@@ -183,7 +183,7 @@ The final frame stays visible.
 Pin again to replay or reconnect, or `/unpin` to stop.
 
 To try it, pin `/pin /tmp/bracket.step` and run
-`python3 examples/live-step/revisions.py bracket /tmp/bracket.step` from another
+`zig run examples/live-step/revisions.zig -- bracket /tmp/bracket.step` from another
 shell. The same demo also accepts `enclosure` and `knob`.
 
 ## Slash commands

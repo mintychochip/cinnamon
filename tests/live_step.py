@@ -16,9 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bench'))
 from goal_evidence import Chat
 
-sys.path.insert(0, str(ROOT / 'examples' / 'live-step'))
-from revisions import MODELS, save
-
 UPLOAD = r'\x1b_Ga=t,q=2,f=32,s=640,v=320,o=z,i=(\d+),m=[01];'
 PLACEMENT = r'\x1b_Ga=p,U=1,q=2,i=(\d+),p=1,c=(\d+),r=(\d+)\x1b\\'
 BLOCK = r'[▀▄█]'
@@ -67,6 +64,13 @@ def bmp(path, rgb):
                      + pixels)
 
 
+def save(revisions, model, path):
+    """Replaces the pinned file once, with a model's last draft."""
+    made = path.with_name(f'.{model}.step')
+    subprocess.run([revisions, model, made, '--delay', '0'], check=True, stdout=subprocess.DEVNULL)
+    made.replace(path)
+
+
 def run(binary, graphics):
     with tempfile.TemporaryDirectory() as folder, HTTPServer(('127.0.0.1', 0), Chat) as server:
         root = Path(folder)
@@ -79,12 +83,14 @@ def run(binary, graphics):
                        check=True, stdout=subprocess.DEVNULL)
         (root / 'exports').mkdir()
         path = root / 'exports' / 'draft bracket.step'
-        script = ROOT / 'examples' / 'live-step' / 'revisions.py'
+        revisions = root / 'revisions'
+        subprocess.run(['zig', 'build-exe', ROOT / 'examples' / 'live-step' / 'revisions.zig',
+                        f'-femit-bin={revisions}'], cwd=root, check=True)
         server.calls = 0
         server.report = 'The agent finished its edits.'
         server.script = ("cd exports; m.pin 'draft bracket.step'; "
                          "while [[ ! -e ../start-export ]]; do sleep .05; done; "
-                         f"python3 {shlex.quote(str(script))} bracket 'draft bracket.step' --delay .8; "
+                         f"{shlex.quote(str(revisions))} bracket 'draft bracket.step' --delay .8; "
                          "while [[ ! -e ../finish-export ]]; do sleep .05; done")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -109,7 +115,7 @@ def run(binary, graphics):
                 # A partial export must not flash a waiting label or upload pixels.
                 path.write_text(path.read_text().split('END-ISO-10303-21;')[0])
                 assert "Waiting for" not in quiet(proc, graphics)
-                save(path, MODELS['knob'][2][1])
+                save(revisions, 'knob', path)
                 if graphics:
                     deleted(proc, previous[0])
                 current = image(proc, graphics)
@@ -125,7 +131,7 @@ def run(binary, graphics):
                 if graphics:
                     deleted(proc, resized[0])
                 drain(proc, .3)
-                save(path, MODELS['enclosure'][1][1])
+                save(revisions, 'enclosure', path)
                 quiet(proc, graphics)
                 assert server.calls == 2, server.calls
 

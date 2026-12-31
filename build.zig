@@ -45,8 +45,12 @@ pub fn build(b: *std.Build) void {
     browser_ab.setCwd(b.path("tests"));
     b.step("test-browser-ab", "Check trusted E2E latency against Playwright").dependOn(&browser_ab.step);
 
-    const docs = b.addSystemCommand(&.{ "python3", "-B", "docs/build.py" });
+    const docs = b.addRunArtifact(b.addExecutable(.{
+        .name = "docs",
+        .root_module = b.createModule(.{ .root_source_file = b.path("docs/build.zig"), .target = b.graph.host }),
+    }));
     docs.setCwd(b.path("."));
+    docs.addPassthruArgs();
     docs.has_side_effects = true;
     b.step("docs", "Build the docs site into zig-out/docs").dependOn(&docs.step);
 
@@ -64,4 +68,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const tui_tests = b.addTest(.{ .name = "tui-test", .root_module = tui });
     test_step.dependOn(&b.addRunArtifact(tui_tests).step);
+    const radar = b.createModule(.{ .root_source_file = b.path("scripts/model_radar.zig"), .target = b.graph.host });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "model-radar-test", .root_module = radar })).step);
 }

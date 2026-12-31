@@ -101,9 +101,9 @@ python3 tests/secrets.py       # hidden keys; needs pexpect
 python3 tests/secret_sources.py  # keys used by location
 python3 tests/lsp_rename.py    # language server renames
 tests/browser.sh               # real Chrome; needs bubblewrap
-python3 docs/build.py --check  # broken links and undocumented commands
+zig run docs/build.zig -- --check  # broken links and undocumented commands
 ```
 
 None of these call a model. The experiments in [bench](bench/README.md) can.
 `zig build docs` builds the docs as a website in `zig-out/docs`; new pages and
-sections also need a line in `NAV` in `docs/build.py`.
+sections also need a line in `nav` in `docs/build.zig`.

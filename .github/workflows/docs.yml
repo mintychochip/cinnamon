@@ -26,8 +26,11 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - run: python3 docs/build.py --check
-      - run: python3 docs/build.py --out _site
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig run docs/build.zig -- --check
+      - run: zig run docs/build.zig -- --out _site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
