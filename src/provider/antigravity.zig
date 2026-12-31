@@ -174,11 +174,11 @@ pub const Turn = struct {
 
     /// cinnamon's own binary and this agent's name, for agy's shell to reach
     /// the inbox with, then `agy` itself.
-    pub fn command(turn: Turn, arena: Allocator, args: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    pub fn command(turn: Turn, arena: Allocator, io: Io, args: []const []const u8) ![]const []const u8 {
         return std.mem.concat(arena, []const u8, &.{ &.{
             "env",
             try std.fmt.allocPrint(arena, inbox.id_variable ++ "={s}", .{turn.agent_id}),
-            try std.fmt.allocPrint(arena, inbox.exe_variable ++ "=/proc/{d}/exe", .{sys.getpid()}),
+            try std.fmt.allocPrint(arena, inbox.exe_variable ++ "={s}", .{try sys.ownExe(arena, io)}),
             "agy",
         }, args });
     }
@@ -193,7 +193,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try message(arena, turn) });
 
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, try turn.command(arena, &.{ "--input-format=stream-json", "--output-format=stream-json", "--disable-slash-commands" }));
+    try argv.appendSlice(arena, try turn.command(arena, io, &.{ "--input-format=stream-json", "--output-format=stream-json", "--disable-slash-commands" }));
     // A model that names its level refuses a different `--effort`.
     const model = if (turn.level == .auto) turn.model else splitLevel(turn.model)[0];
     try argv.append(arena, try std.fmt.allocPrint(arena, "--model={s}", .{model}));

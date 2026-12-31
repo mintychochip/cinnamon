@@ -1,13 +1,16 @@
-//! `cmn browser install`: one password prompt, no developer mode.
+//! `cmn browser install`: at most one password prompt, no developer mode.
 //!
 //! Chrome on Linux ignores --load-extension and per-user registration, but
-//! installs a packed extension named in its system folder. The browser packs
+//! installs a packed extension named in its system folder, which is what
+//! the password is for. On a Mac the same registration lives in the user's
+//! own profile, so there's nothing to ask. The browser packs
 //! it with a key made here, so nobody else can sign an update for this ID,
 //! and only that ID may start the native messaging host.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const sys = @import("sys");
 const Trace = @import("../core/trace.zig");
 const config = @import("../config/config.zig");
 const max_file_bytes = 4 * 1024 * 1024;
@@ -22,10 +25,14 @@ const files = [_]struct { name: []const u8, data: []const u8 }{
 };
 
 const Browser = struct { name: []const u8, binaries: []const []const u8, system: []const u8, profile: []const u8 };
-const browsers = [_]Browser{
+const browsers = if (sys.is_linux) [_]Browser{
     .{ .name = "Chrome", .binaries = &.{ "google-chrome", "google-chrome-stable" }, .system = "/usr/share/google-chrome/extensions", .profile = "google-chrome" },
     .{ .name = "Chromium", .binaries = &.{ "chromium", "chromium-browser" }, .system = "/usr/share/chromium/extensions", .profile = "chromium" },
     .{ .name = "Brave", .binaries = &.{ "brave-browser", "brave" }, .system = "/usr/share/chromium/extensions", .profile = "BraveSoftware/Brave-Browser" },
+} else [_]Browser{
+    .{ .name = "Chrome", .binaries = &.{"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}, .system = "", .profile = "Google/Chrome" },
+    .{ .name = "Chromium", .binaries = &.{"/Applications/Chromium.app/Contents/MacOS/Chromium"}, .system = "", .profile = "Chromium" },
+    .{ .name = "Brave", .binaries = &.{"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"}, .system = "", .profile = "BraveSoftware/Brave-Browser" },
 };
 const host_name = "dev.cinnamon.browser";
 
@@ -56,6 +63,11 @@ const Install = struct {
 
     fn find(s: Install, b: Browser) !?[]const u8 {
         for (b.binaries) |binary| {
+            // Applications aren't on PATH; they're where they're installed.
+            if (std.fs.path.isAbsolute(binary)) {
+                Io.Dir.cwd().access(s.io, binary, .{ .execute = true }) catch continue;
+                return binary;
+            }
             var dirs = std.mem.tokenizeScalar(u8, s.env.get("PATH") orelse "", ':');
             while (dirs.next()) |dir| {
                 const path = try std.fs.path.join(s.arena, &.{ dir, binary });
@@ -66,10 +78,20 @@ const Install = struct {
         return null;
     }
 
+    fn profileBase(s: Install) ![]const u8 {
+        const home = s.env.get("HOME") orelse return error.NoHome;
+        if (!sys.is_linux) return std.fs.path.join(s.arena, &.{ home, "Library/Application Support" });
+        return s.env.get("XDG_CONFIG_HOME") orelse try std.fs.path.join(s.arena, &.{ home, ".config" });
+    }
+
     fn hostManifest(s: Install, b: Browser) ![]const u8 {
-        const base = s.env.get("XDG_CONFIG_HOME") orelse
-            try std.fs.path.join(s.arena, &.{ s.env.get("HOME") orelse return error.NoHome, ".config" });
-        return std.fs.path.join(s.arena, &.{ base, b.profile, "NativeMessagingHosts", host_name ++ ".json" });
+        return std.fs.path.join(s.arena, &.{ try s.profileBase(), b.profile, "NativeMessagingHosts", host_name ++ ".json" });
+    }
+
+    /// Where the browser looks for an extension somebody else packed.
+    fn registration(s: Install, b: Browser, id: []const u8) ![]const u8 {
+        if (sys.is_linux) return std.fmt.allocPrint(s.arena, "{s}/{s}.json", .{ b.system, id });
+        return std.fs.path.join(s.arena, &.{ try s.profileBase(), b.profile, "External Extensions", try std.fmt.allocPrint(s.arena, "{s}.json", .{id}) });
     }
 
     /// Runs one short script as root, through the desktop's password prompt.
@@ -128,8 +150,7 @@ const Install = struct {
         const id = try crxId((try s.read(try s.at("extension.crx"))).?);
 
         // A native host can't be given arguments, hence the script.
-        var link: [std.fs.max_path_bytes]u8 = undefined;
-        const exe = link[0..try Io.Dir.cwd().readLink(s.io, "/proc/self/exe", &link)];
+        const exe = try sys.ownExePath(s.arena, s.io);
         const launcher = try s.at("host.sh");
         try config.save(s.io, launcher, try std.fmt.allocPrint(s.arena, "#!/bin/sh\nexec {s} --cinnamon-browser-host {s}\n", .{ try quoted(s.arena, exe), try quoted(s.arena, s.dir) }));
         try Io.Dir.cwd().setFilePermissions(s.io, launcher, @fromBackingInt(@as(std.posix.mode_t, 0o700)), .{});
@@ -149,14 +170,16 @@ const Install = struct {
         var targets: std.ArrayList([]const u8) = .empty;
         try targets.append(s.arena, entry);
         for (found.items) |b| {
-            const target = try std.fmt.allocPrint(s.arena, "{s}/{s}.json", .{ b.system, id });
+            const target = try s.registration(b, id);
             if (try s.read(target)) |old| if (std.mem.eql(u8, old, entry)) continue;
             try targets.append(s.arena, target);
         }
         if (targets.items.len > 1) {
-            try s.out.writeAll("Registering the extension needs your password once.\n");
-            if (!try s.asRoot("umask 022; entry=$1; shift; for f; do mkdir -p \"${f%/*}\" && printf %s \"$entry\" >\"$f\" || exit 1; done", targets.items))
-                return s.problem("the extension wasn't registered; run cmn browser install again to retry", .{});
+            if (sys.is_linux) {
+                try s.out.writeAll("Registering the extension needs your password once.\n");
+                if (!try s.asRoot("umask 022; entry=$1; shift; for f; do mkdir -p \"${f%/*}\" && printf %s \"$entry\" >\"$f\" || exit 1; done", targets.items))
+                    return s.problem("the extension wasn't registered; run cmn browser install again to retry", .{});
+            } else for (targets.items[1..]) |target| try config.save(s.io, target, entry);
         }
         try config.save(s.io, try s.at("id"), id);
         for (found.items) |b| try s.out.print("Installed for {s}.\n", .{b.name});
@@ -169,11 +192,13 @@ const Install = struct {
         const id = try s.read(try s.at("id")) orelse return s.problem("the browser extension isn't installed", .{});
         var targets: std.ArrayList([]const u8) = .empty;
         for (browsers) |b| {
-            const target = try std.fmt.allocPrint(s.arena, "{s}/{s}.json", .{ b.system, id });
+            const target = try s.registration(b, id);
             if (try s.read(target) != null) try targets.append(s.arena, target);
         }
-        if (targets.items.len > 0 and !try s.asRoot("rm -f -- \"$@\"", targets.items))
-            return s.problem("the extension is still registered; run cmn browser uninstall again to retry", .{});
+        if (sys.is_linux) {
+            if (targets.items.len > 0 and !try s.asRoot("rm -f -- \"$@\"", targets.items))
+                return s.problem("the extension is still registered; run cmn browser uninstall again to retry", .{});
+        } else for (targets.items) |target| Io.Dir.cwd().deleteFile(s.io, target) catch {};
         for (browsers) |b| Io.Dir.cwd().deleteFile(s.io, try s.hostManifest(b)) catch {};
         try Io.Dir.cwd().deleteTree(s.io, s.dir);
         try s.out.writeAll("Removed. The browser drops the extension when it next starts.\n");

@@ -2061,9 +2061,9 @@ fn execute(context: Context, arena: Allocator, io: Io, args: ExecuteArgs) !tools
     // read, write and edit the direct tools used to — exact-once edits and
     // all. So does m.agent, which is the whole harness again rather than a
     // second loop to keep in step with the first.
-    // Through /proc, so a rebuild that replaces the file mid-session can't
-    // pull the helpers out from under it: this stays the running binary.
-    const exe = try std.fmt.allocPrint(arena, "/proc/{d}/exe", .{sys.getpid()});
+    // The running binary itself, pinned where the kernel allows it, so a
+    // rebuild mid-session can't pull the helpers out from under it.
+    const exe = try sys.ownExe(arena, io);
     return executeWith(context, arena, io, exe, args.script, args.timeout);
 }
 
@@ -2116,7 +2116,7 @@ fn shellPrelude(context: Context, arena: Allocator, exe: []const u8, script: []c
         .quant => "m.find() { \"$__cinnamon_exe\" --cinnamon-tool find \"$@\"; }\n",
         else => "",
     };
-    return std.mem.concat(arena, u8, &.{ base, shell_options, prelude_body, commands, @embedFile("vfs.bash"), @embedFile("workspace.bash"), @embedFile("delegate.bash"), @embedFile("batch.bash"), helper, try pluginFunctions(arena, context.plugins) });
+    return std.mem.concat(arena, u8, &.{ base, shell_options, prelude_body, commands, vfs_body, @embedFile("workspace.bash"), @embedFile("delegate.bash"), batch_body, helper, try pluginFunctions(arena, context.plugins) });
 }
 
 fn pluginFunctions(arena: Allocator, set: plugins_mod.Set) ![]const u8 {
@@ -2218,10 +2218,30 @@ fn appendQuoted(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) !vo
 /// or script whose last statement is that pipeline, where 141 would
 /// otherwise remain the result even though execution rightly continued.
 ///
+// The vfs is OverlayFS through Bubblewrap and its shell code uses bash 4
+// descriptor allocation, which a stock Mac can't even parse. Darwin gets
+// names that explain themselves instead, and auto isolation falls back to
+// a worktree there.
+const vfs_body = if (sys.is_linux) @embedFile("vfs.bash") else
+    \\__cinnamon_vfs_unavailable() { printf 'm.vfs: private live views need Linux Bubblewrap; use --worktree or --shared\n' >&2; return 1; }
+    \\__cinnamon_vfs() { __cinnamon_vfs_unavailable; }
+    \\__cinnamon_mount_view() { __cinnamon_vfs_unavailable; }
+    \\__cinnamon_vfs_lock() { __cinnamon_vfs_unavailable; }
+    \\__cinnamon_vfs_capture() { __cinnamon_vfs_unavailable; }
+    \\__cinnamon_vfs_remove() { __cinnamon_vfs_unavailable; }
+    \\__cinnamon_vfs_create() { __cinnamon_vfs_unavailable; }
+    \\m.vfs() { __cinnamon_vfs_unavailable; }
+    \\
+;
+const batch_body = if (sys.is_linux) @embedFile("batch.bash") else
+    \\m.batch() { printf 'm.batch: batches need Linux private views; run m.agent tasks one at a time\n' >&2; return 1; }
+    \\
+;
+
 const shell_options =
     \\__cinnamon_fail_fast() { set -Euo pipefail; trap '__cinnamon_status=$?; (( __cinnamon_status == 141 )) || exit "$__cinnamon_status"' ERR; trap '__cinnamon_status=$?; if (( __cinnamon_status == 141 )); then exit 0; fi' EXIT; }
     \\__cinnamon_fail_fast
-    \\shopt -s lastpipe
+    \\if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then shopt -s lastpipe; fi
     \\
 ;
 
@@ -2283,7 +2303,7 @@ const prelude_body =
     \\    if wait "${pids[i]}"; then codes[i]=0; else codes[i]=$?; status=1; fi
     \\  done
     \\  for i in "${!jobs[@]}"; do
-    \\    size=$(stat -c %s "$dir/$i")
+    \\    size=$(wc -c <"$dir/$i"); size=${size//[[:space:]]/}
     \\    if (( size > __cinnamon_limit )); then
     \\      printf '[job %d output truncated; showing its last %d bytes]\n' "$((i + 1))" "$__cinnamon_limit"
     \\      tail -c "$__cinnamon_limit" "$dir/$i"

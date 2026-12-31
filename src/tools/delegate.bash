@@ -26,9 +26,12 @@ __cinnamon_delegate_job() {
     "$CINNAMON_AGENT_DEPTH" "${CINNAMON_AGENT_ID-}" "${CINNAMON_TRACE_RUN-}" "${CINNAMON_TRACE_PARENT-}" "${CINNAMON_TASK_ID-}" "${CINNAMON_STREAM_OPTIONS_REJECTED-0}"
   local args
   printf -v args ' %q' "$@" -p -- "$task"
+  # The runner outlives the session that started the job, so Linux names
+  # the binary through it. Elsewhere the real path has to do.
+  local exe_line
+  printf -v exe_line '__cinnamon_exe=/proc/$PPID/exe; [ -e "$__cinnamon_exe" ] || __cinnamon_exe=%q\n' "$__cinnamon_exe"
   m.term job "$name" "$defs
-__cinnamon_exe=/proc/\$PPID/exe
-${launch}__cinnamon_delegate$args </dev/null"
+$exe_line${launch}__cinnamon_delegate$args </dev/null"
 }
 
 m.agent() {
@@ -77,13 +80,13 @@ m.agent() {
       task+=$'\n\nDeliverable: make file changes in your isolated workspace and report them. An answer alone fails.'
     fi
     if [[ $async ]]; then
-      __cinnamon_delegate_job "$async" "$task" "$workspace" "$deliverable" "${__cinnamon_agent_args[@]}" "${role[@]}"
+      __cinnamon_delegate_job "$async" "$task" "$workspace" "$deliverable" ${__cinnamon_agent_args[@]+"${__cinnamon_agent_args[@]}"} ${role[@]+"${role[@]}"}
       return
     fi
     set -- "$task"
   fi
   if (( $# )); then set -- -- "$*"; fi
-  __cinnamon_delegate "$workspace" "$deliverable" "${__cinnamon_agent_args[@]}" "${role[@]}" -p "$@"
+  __cinnamon_delegate "$workspace" "$deliverable" ${__cinnamon_agent_args[@]+"${__cinnamon_agent_args[@]}"} ${role[@]+"${role[@]}"} -p "$@"
 }
 
 # Compare actual files, not a child claim, index updates or overlay copy-ups.

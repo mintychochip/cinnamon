@@ -1,6 +1,7 @@
 const std = @import("std");
 const vfs = @import("tools/vfs.zig");
 const Io = std.Io;
+const sys = @import("sys");
 
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
@@ -23,6 +24,11 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, first, "--cinnamon-tool")) {
         if (rest.items.len < 2 or !std.mem.eql(u8, rest.items[0], "vfs")) return 2;
         return vfs.run(arena, init.io, init.environ_map, &stdout.interface, &stderr.interface, rest.items[1..]);
+    }
+    if (!sys.is_linux) {
+        try stderr.interface.writeAll("cinnamon-vfs: private live views need Linux Bubblewrap\n");
+        try stderr.interface.flush();
+        return 1;
     }
     const script = try std.mem.concat(arena, u8, &.{ "__cinnamon_exe=/proc/$PPID/exe\n", @embedFile("tools/vfs.bash"), "\nm.vfs \"$@\"\n" });
     var argv: std.ArrayList([]const u8) = .empty;

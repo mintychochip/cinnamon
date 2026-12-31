@@ -83,7 +83,6 @@ pub fn renderSchemasOpts(comptime protocol: @import("../provider/auth.zig").Prot
 pub const max_bytes = 50 * 1024;
 const max_lines = 2000;
 const max_edit_file = 16 * 1024 * 1024;
-pub const max_proc_stat = 4096;
 const default_timeout_s = 120;
 
 pub const Result = struct {
@@ -365,7 +364,7 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", prelude, command });
     try secrets.learn(arena, command);
     var child = try std.process.spawn(io, .{
-        .argv = if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
+        .argv = if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ sys.bashPath(io), "-c", script },
         .environ_map = secrets.environment(),
         .stdin = .ignore,
         .stdout = .pipe,
@@ -530,34 +529,12 @@ fn stop(arena: Allocator, io: Io, pid: i32, own_group: bool) void {
 /// list grows outward from the root, so it is killed backward. Only a
 /// subagent needs this, since killing its group would kill the parent too.
 pub fn killTree(arena: Allocator, io: Io, root: i32) void {
-    const Proc = struct { pid: i32, parent: i32 };
-    var procs: std.ArrayList(Proc) = .empty;
-    if (Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true })) |dir| {
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (it.next(io) catch null) |entry| {
-            const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
-            const path = std.fmt.allocPrint(arena, "{s}/stat", .{entry.name}) catch break;
-            // A process can exit between the listing and the read, and proc
-            // files claim to be empty, so this can't size itself from a stat.
-            const file = dir.openFile(io, path, .{}) catch continue;
-            defer file.close(io);
-            var buf: [1024]u8 = undefined;
-            var reader = file.readerStreaming(io, &buf);
-            const stat = reader.interface.allocRemaining(arena, .limited(max_proc_stat)) catch continue;
-            const close = std.mem.findScalarLast(u8, stat, ')') orelse continue;
-            var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
-            _ = fields.next(); // state; the command name may hold spaces
-            const parent = std.fmt.parseInt(i32, fields.next() orelse continue, 10) catch continue;
-            procs.append(arena, .{ .pid = pid, .parent = parent }) catch break;
-        }
-    } else |_| {}
-
+    const procs = sys.processes(arena, io) catch &.{};
     var targets: std.ArrayList(i32) = .empty;
     targets.append(arena, root) catch return;
     var i: usize = 0;
     while (i < targets.items.len) : (i += 1) {
-        for (procs.items) |proc| if (proc.parent == targets.items[i])
+        for (procs) |proc| if (proc.parent == targets.items[i])
             targets.append(arena, proc.pid) catch break;
     }
     var n = targets.items.len;
@@ -566,7 +543,6 @@ pub fn killTree(arena: Allocator, io: Io, root: i32) void {
         _ = sys.kill(targets.items[n], .KILL);
     }
 }
-
 /// Keeps the end of a stream of any length in bounded memory.
 const Tail = struct {
     arena: Allocator,

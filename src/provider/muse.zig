@@ -112,10 +112,10 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     var argv: std.ArrayList([]const u8) = .empty;
     // Its shell reaches the inbox through these two. The id is written even
     // when empty, or it would speak as whoever started us, and the binary
-    // comes through /proc so a rebuild mid-session can't swap it out.
+    // is this running binary, pinned where the kernel allows it.
     try argv.appendSlice(arena, &.{ "env", "-u", "META_API_KEY" });
     try argv.append(arena, try std.fmt.allocPrint(arena, inbox.id_variable ++ "={s}", .{turn.agent_id}));
-    try argv.append(arena, try std.fmt.allocPrint(arena, inbox.exe_variable ++ "=/proc/{d}/exe", .{sys.getpid()}));
+    try argv.append(arena, try std.fmt.allocPrint(arena, inbox.exe_variable ++ "={s}", .{try sys.ownExe(arena, io)}));
     try argv.append(arena, "muse");
     try argv.appendSlice(arena, &.{ "exec", "--json", "--session-id", turn.session, "--model", turn.model, "--prompt-file", path });
     if (turn.effort) |effort| try argv.appendSlice(arena, &.{ "--reasoning-effort", effort });

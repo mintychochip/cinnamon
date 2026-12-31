@@ -7,6 +7,7 @@
 //! Markdown so the transcript can draw it.
 
 const std = @import("std");
+const sys = @import("sys");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const optional_tool = @import("../core/optional_tool.zig");
@@ -114,7 +115,7 @@ pub const Clipboard = struct {
     fn paste(ctx: *anyopaque) tui.ImageSource.Result {
         const c: *Clipboard = @ptrCast(@alignCast(ctx));
         return .{ .marker = c.take() catch |err| return .{ .problem = switch (err) {
-            error.NoTool => "Pasting images needs wl-clipboard or xclip",
+            error.NoTool => if (sys.is_linux) "Pasting images needs wl-clipboard or xclip" else "No supported image in the clipboard",
             error.NoImage => "No supported image in the clipboard",
             error.StreamTooLong => "That image is over 3.75 MB; paste a smaller one",
             error.TooWide => "That image is over 8000 pixels on a side; paste a smaller one",
@@ -134,6 +135,7 @@ pub const Clipboard = struct {
     }
 
     fn read(c: *Clipboard, arena: Allocator) ![]const u8 {
+        if (!sys.is_linux) return c.readDarwin(arena);
         var found = false;
         if (c.has("WAYLAND_DISPLAY")) {
             if (c.offer(arena, &.{ "wl-paste", "--list-types" }, &.{ "wl-paste", "--no-newline", "--type" })) |bytes| return bytes else |err| switch (err) {
@@ -149,6 +151,23 @@ pub const Clipboard = struct {
             }
         }
         return if (found) error.NoImage else error.NoTool;
+    }
+
+    /// AppleScript is the clipboard tool every Mac already has. It writes
+    /// the PNG to a scratch file, because binary data won't survive its
+    /// standard output.
+    fn readDarwin(c: *Clipboard, arena: Allocator) ![]const u8 {
+        const scratch = try sys.ScratchFile.init(arena, "cinnamon-clipboard");
+        defer scratch.deinit();
+        const script =
+            "on run argv\n" ++
+            "try\nset d to the clipboard as \u{ab}class PNGf\u{bb}\non error\nreturn \"none\"\nend try\n" ++
+            "set h to open for access POSIX file (item 1 of argv) with write permission\n" ++
+            "set eof of h to 0\nwrite d to h\nclose access h\nreturn \"ok\"\nend run";
+        const answer = c.output(arena, &.{ "osascript", "-e", script, scratch.path }) catch return error.NoImage;
+        if (!std.mem.startsWith(u8, answer, "ok")) return error.NoImage;
+        const bytes = Io.Dir.cwd().readFileAlloc(c.io, scratch.path, arena, .limited(max_bytes + 1)) catch return error.NoImage;
+        return if (bytes.len == 0) error.NoImage else bytes;
     }
 
     fn has(c: *Clipboard, name: []const u8) bool {
@@ -293,6 +312,7 @@ fn unescape(gpa: Allocator, text: []const u8) ![]u8 {
 }
 
 test "missing clipboard tools leave no child behind" {
+    if (!sys.is_linux) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     const env = std.process.Environ.Map.init(gpa);

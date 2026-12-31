@@ -1854,11 +1854,11 @@ pub const Output = struct {
         return report.whole(arena, text) catch null;
     }
 
-    // Wait only for the launcher. xdg-open itself can live as long as the
+    // Wait only for the launcher. The opener itself can live as long as the
     // browser. The URL is a positional argument, never shell source.
     fn openLink(io: std.Io, url: []const u8) void {
         var child = std.process.spawn(io, .{
-            .argv = &.{ "/bin/sh", "-c", "xdg-open \"$1\" &", "open-link", url },
+            .argv = &.{ "/bin/sh", "-c", sys.open_command ++ " \"$1\" &", "open-link", url },
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,

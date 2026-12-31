@@ -2,6 +2,7 @@
 //! composer on a browser callback, token refresh or catalog request.
 const std = @import("std");
 const posix = std.posix;
+const sys = @import("sys");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const max_output_bytes = 4 * 1024 * 1024;
@@ -20,8 +21,10 @@ pub const Job = struct {
         defer child_env.deinit();
         for ([_][]const u8{ "CINNAMON_PROVIDER", "CINNAMON_BASE_URL", "CINNAMON_MODEL", "CINNAMON_MODE" }) |name|
             _ = child_env.swapRemove(name);
+        const exe = try sys.ownExe(gpa, io);
+        defer gpa.free(exe);
         var argv: [16][]const u8 = undefined;
-        argv[0] = "/proc/self/exe";
+        argv[0] = exe;
         @memcpy(argv[1..][0..args.len], args);
         return .{ .child = try std.process.spawn(io, .{
             .argv = argv[0 .. args.len + 1],

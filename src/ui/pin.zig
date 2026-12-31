@@ -1,5 +1,6 @@
 //! One fixed live image viewport, owning just the last good raster.
 const std = @import("std");
+const sys = @import("sys");
 const Video = @import("video.zig").Video;
 const Player = @import("video.zig").Player;
 const tui = @import("tui");
@@ -86,7 +87,7 @@ pub const Pin = struct {
         }
         if (stat.kind != .file or stat.size == 0 or stat.size > tui.cad.max_bytes) return;
         var proc: [64]u8 = undefined;
-        const fd_path = std.fmt.bufPrint(&proc, "/proc/self/fd/{d}", .{handle.handle}) catch unreachable;
+        const fd_path = sys.fdPath(&proc, handle.handle);
         const file = dir.openFile(io, fd_path, .{}) catch return;
         defer file.close(io);
         const bytes = gpa.alloc(u8, @intCast(stat.size)) catch return;

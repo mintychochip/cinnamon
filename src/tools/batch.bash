@@ -27,7 +27,7 @@ m.batch() (
       if [[ ! $file =~ ^[a-zA-Z0-9_.][a-zA-Z0-9_./+-]*$ || /$file/ == *//* || /$file/ == */../* || /$file/ == */./* || /$file/ == */.git/* ]]; then
         echo 'm.batch: expected simple exact root-relative paths' >&2; return 2
       fi
-      for other in "${claims[@]}"; do
+      for other in ${claims[@]+"${claims[@]}"}; do
         if [[ $file/ == "$other/"* || $other/ == "$file/"* ]]; then
           printf 'm.batch: overlapping claims: %s and %s\n' "$file" "$other" >&2; return 2
         fi

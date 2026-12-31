@@ -117,12 +117,11 @@ const Server = struct {
         while (i > 0) {
             i -= 1;
             var buf: [64]u8 = undefined;
-            const proc = std.fmt.bufPrint(&buf, "/proc/{d}", .{s.running.items[i]}) catch continue;
-            Io.Dir.cwd().access(s.io, proc, .{}) catch {
+            if (!sys.processAlive(@intCast(s.running.items[i]))) {
                 const gone = std.fmt.bufPrint(&buf, "{{\"ev\":\"gone\",\"id\":{d}}}", .{s.running.items[i]}) catch continue;
                 _ = s.running.swapRemove(i);
                 try s.publish(gone);
-            };
+            }
         }
     }
 
@@ -166,7 +165,7 @@ fn writeAll(to: i32, bytes: []const u8) bool {
 }
 
 fn openBrowser(arena: Allocator, io: Io, url: []const u8) ?sys.pid_t {
-    const argv = @import("../core/optional_tool.zig").argv(arena, io, &.{ "xdg-open", url }) catch return null;
+    const argv = @import("../core/optional_tool.zig").argv(arena, io, &.{ sys.open_command, url }) catch return null;
     const child = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return null;
     return child.id;
 }
@@ -223,7 +222,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
                 try s.publish(try std.fmt.bufPrint(&buf, "{{\"ev\":\"decider\",\"id\":0,\"data\":\"{s}\"}}", .{name}));
             }
         }
-        // xdg-open can stay up as long as the browser does. Reap only
+        // The opener can stay up as long as the browser does. Reap only
         // our opener, and never block the event loop waiting for it.
         if (opener) |pid| {
             var status: i32 = undefined;

@@ -40,7 +40,11 @@ __cinnamon_workspace() (
     return 1
   fi
 
-  if [[ $(realpath -e -- "$tree/$prefix" 2>/dev/null) == "$tree${prefix:+/}${prefix%/}" ]]; then
+  # No GNU realpath on a Mac, and /tmp itself is a symlink there, so both
+  # sides get resolved the same way.
+  local real_tree real_cwd
+  real_tree=$(cd -- "$tree" && pwd -P)
+  if real_cwd=$(cd -- "$tree/$prefix" 2>/dev/null && pwd -P) && [[ $real_cwd == "$real_tree${prefix:+/}${prefix%/}" ]]; then
     (cd -- "$tree/$prefix" && unset OLDPWD && "$@") || status=$?
   else
     printf 'm.agent: current directory missing at HEAD; use --shared for uncommitted files\n' >&2

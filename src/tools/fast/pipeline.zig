@@ -1,6 +1,7 @@
 //! Run read-only pipelines inside one killable child. Keep the original Bash
 //! invocation intact: no bytes leave this worker until every stage accepts.
 const std = @import("std");
+const sys = @import("sys");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Env = std.process.Environ.Map;
@@ -93,7 +94,7 @@ pub fn worker(arena: Allocator, io: Io, env: *const Env, stdout: *Io.Writer, arg
         if (args.len == 1) return fallback;
         // exec, not spawn: the same pidfd, deadline, process group and pipes
         // remain under the parent's supervision during fallback.
-        return std.process.replace(io, .{ .argv = &.{ "bash", "-c", args[1] } });
+        return std.process.replace(io, .{ .argv = &.{ sys.bashPath(io), "-c", args[1] } });
     }
     try stdout.writeAll(pending.buffered());
     try stdout.flush();

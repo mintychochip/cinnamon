@@ -100,7 +100,7 @@ pub const Link = struct {
         if (l.hungUp()) _ = l.stop(gpa, arena, io);
         if (l.child == null) {
             l.child = try std.process.spawn(io, .{
-                .argv = try turn.command(arena, &args),
+                .argv = try turn.command(arena, io, &args),
                 .stdin = .pipe,
                 .stdout = .pipe,
                 .stderr = .ignore,
@@ -517,7 +517,7 @@ test "agy is never started with its approvals off" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const turn: antigravity.Turn = .{ .conversation = null, .model = "m", .prompt = "hi", .own_group = true };
-    const argv = try turn.command(arena_state.allocator(), &args);
+    const argv = try turn.command(arena_state.allocator(), testing.io, &args);
     try testing.expectEqualStrings("agy", argv[argv.len - 2]);
     try testing.expectEqualStrings("acp", argv[argv.len - 1]);
     // No replacement prompt or tool bridge is claimed either.

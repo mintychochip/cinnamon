@@ -362,8 +362,7 @@ fn serverFor(path: []const u8) ?struct { usize, []const u8 } {
 }
 
 fn workingDir(arena: Allocator, io: Io) ![]const u8 {
-    const buf = try arena.alloc(u8, std.fs.max_path_bytes);
-    return buf[0..try Io.Dir.cwd().readLink(io, "/proc/self/cwd", buf)];
+    return std.process.currentPathAlloc(io, arena);
 }
 
 fn fileUri(arena: Allocator, path: []const u8) ![]const u8 {

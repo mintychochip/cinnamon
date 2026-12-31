@@ -745,7 +745,7 @@ pub const Auth = struct {
 
     fn openBrowser(a: *Auth, url: []const u8) void {
         var child = std.process.spawn(a.io, .{
-            .argv = &.{ "xdg-open", url },
+            .argv = &.{ sys.open_command, url },
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
@@ -1228,7 +1228,8 @@ test "a process waiting on the store lock reuses the refreshed token" {
     const script = try std.fmt.allocPrint(alloc, "touch {s}/ready; sleep 0.3; printf '%s' '{{\"default\":\"claude\",\"providers\":{{\"claude\":{{\"type\":\"oauth\",\"access\":\"new\",\"refresh\":\"next\",\"expires\":{d}}}}}}}' > {s}/auth.json", .{ dir, a.now() + 3600, dir });
     const lock_path = try std.fmt.allocPrint(alloc, "{s}/auth.json.lock", .{dir});
     var child = try std.process.spawn(std.testing.io, .{
-        .argv = &.{ "flock", lock_path, "bash", "-c", script },
+        // A Mac has no flock command; python's is the same lock.
+        .argv = &.{ "python3", "-c", "import fcntl,subprocess,sys; f=open(sys.argv[1],'a+'); fcntl.flock(f,fcntl.LOCK_EX); subprocess.run(['bash','-c',sys.argv[2]])", lock_path, script },
         .stdout = .ignore,
         .stderr = .ignore,
     });

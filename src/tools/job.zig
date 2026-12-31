@@ -71,9 +71,8 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
     // mustn't stay behind if the runner never came up.
     defer Io.Dir.cwd().deleteFile(t.io, path) catch {};
 
-    // Through /proc, which still works after a build replaced the binary.
-    // This process outlasts the exec, since it waits for the file to go.
-    const exe = try std.fmt.allocPrint(a, "/proc/{d}/exe", .{sys.getpid()});
+    // This binary, which outlasts the exec since it waits for the file to go.
+    const exe = try sys.ownExe(a, t.io);
     const cwd = try std.process.currentPathAlloc(t.io, a);
     const runner = [_][]const u8{ exe, "--cinnamon-tool", "term-job", path };
     const r = try t.run(try std.mem.concat(a, []const u8, &.{
@@ -137,7 +136,7 @@ fn leaveToCommand(_: posix.SIG) callconv(.c) void {}
 
 fn execute(io: Io, env: *const std.process.Environ.Map, text: []const u8) !std.process.Child.Term {
     // As in a script, `build | tail` fails when the build does.
-    var child = try std.process.spawn(io, .{ .argv = &.{ "bash", "-o", "pipefail", "-c", text }, .environ_map = env });
+    var child = try std.process.spawn(io, .{ .argv = &.{ sys.bashPath(io), "-o", "pipefail", "-c", text }, .environ_map = env });
     return child.wait(io);
 }
 

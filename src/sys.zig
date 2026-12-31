@@ -694,6 +694,162 @@ pub fn anonymousFd(name: [*:0]const u8, cloexec: bool) !fd_t {
     return posix.memfd_create(std.mem.sliceTo(name, 0), if (cloexec) linux.MFD.CLOEXEC else 0);
 }
 
+// -- Naming this process and its descriptors -------------------------------
+//
+// Linux has /proc for all of this. Darwin doesn't, and the replacements
+// aren't all equivalent, so each one says what it loses.
+
+/// This binary, for calling it back as a helper. On Linux it goes through
+/// /proc, so a rebuild that replaces the file mid-session can't swap the
+/// helpers out from under a running session. Darwin has no such handle:
+/// the path is the real one, and a rebuild there does change what a later
+/// helper runs. Nothing better is on offer, short of copying the binary.
+pub fn ownExe(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
+    if (is_linux) return std.fmt.allocPrint(arena, "/proc/{d}/exe", .{getpid()});
+    return std.process.executablePathAlloc(io, arena);
+}
+
+/// The real path of this binary, where a file has to name it for later.
+pub fn ownExePath(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
+    const path = try std.process.executablePathAlloc(io, arena);
+    const mark = " (deleted)";
+    return if (std.mem.endsWith(u8, path, mark)) path[0 .. path.len - mark.len] else path;
+}
+
+/// A path that reopens what's already open on `fd`, rather than whatever
+/// a name points at now.
+pub fn fdPath(buf: []u8, fd: fd_t) []const u8 {
+    return std.fmt.bufPrint(buf, if (is_linux) "/proc/self/fd/{d}" else "/dev/fd/{d}", .{fd}) catch unreachable;
+}
+
+/// Where an open descriptor actually is, symlinks and all resolved.
+pub fn descriptorPath(fd: fd_t, buf: []u8) ?[]const u8 {
+    if (is_linux) {
+        var link: [64]u8 = undefined;
+        const n = readlinkat(AT.FDCWD, std.fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable, buf.ptr, buf.len);
+        return if (errno(n) == .SUCCESS) buf[0..n] else null;
+    }
+    const f_getpath = 50;
+    if (buf.len < 1024) return null;
+    buf[0] = 0;
+    if (c.fcntl(fd, f_getpath, buf.ptr) < 0) return null;
+    return std.mem.sliceTo(buf, 0);
+}
+
+pub fn processAlive(pid: pid_t) bool {
+    // Signal 0 asks whether it's there without sending anything. A process
+    // this user can't signal still exists.
+    return switch (errno(kill(pid, @fromBackingInt(0)))) {
+        .SUCCESS, .PERM => true,
+        else => false,
+    };
+}
+
+pub const Process = struct {
+    pid: pid_t,
+    parent: pid_t,
+    group: pid_t,
+    /// The foreground group of its terminal, or -1 without one.
+    foreground: pid_t,
+};
+
+/// Every process, with just enough to walk a tree or ask who holds a
+/// terminal. Linux lists /proc; Darwin has no readable equivalent worth
+/// binding to, so it asks `ps`, which is always there.
+pub fn processes(arena: std.mem.Allocator, io: std.Io) ![]const Process {
+    var out: std.ArrayList(Process) = .empty;
+    if (is_linux) {
+        const dir = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return out.items;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            const pid = std.fmt.parseInt(pid_t, entry.name, 10) catch continue;
+            const path = try std.fmt.allocPrint(arena, "{s}/stat", .{entry.name});
+            const file = dir.openFile(io, path, .{}) catch continue;
+            defer file.close(io);
+            var buf: [1024]u8 = undefined;
+            var reader = file.readerStreaming(io, &buf);
+            const stat = reader.interface.allocRemaining(arena, .limited(4096)) catch continue;
+            // The command name can hold spaces and parens; fields resume after it.
+            const at = std.mem.findScalarLast(u8, stat, ')') orelse continue;
+            var fields = std.mem.tokenizeScalar(u8, stat[at + 1 ..], ' ');
+            _ = fields.next(); // state
+            const parent = std.fmt.parseInt(pid_t, fields.next() orelse continue, 10) catch continue;
+            const group = std.fmt.parseInt(pid_t, fields.next() orelse continue, 10) catch continue;
+            _ = fields.next(); // session
+            _ = fields.next(); // tty
+            const foreground = std.fmt.parseInt(pid_t, fields.next() orelse continue, 10) catch -1;
+            try out.append(arena, .{ .pid = pid, .parent = parent, .group = group, .foreground = foreground });
+        }
+        return out.items;
+    }
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ "/bin/ps", "-axo", "pid=,ppid=,pgid=,tpgid=" },
+        .stdout_limit = .limited(4 * 1024 * 1024),
+        .stderr_limit = .limited(4096),
+    }) catch return out.items;
+    var lines = std.mem.tokenizeScalar(u8, result.stdout, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const pid = std.fmt.parseInt(pid_t, fields.next() orelse continue, 10) catch continue;
+        const parent = std.fmt.parseInt(pid_t, fields.next() orelse continue, 10) catch continue;
+        const group = std.fmt.parseInt(pid_t, fields.next() orelse continue, 10) catch continue;
+        const foreground = std.fmt.parseInt(pid_t, fields.next() orelse continue, 10) catch -1;
+        try out.append(arena, .{ .pid = pid, .parent = parent, .group = group, .foreground = foreground });
+    }
+    return out.items;
+}
+
+/// Binds or connects a Unix socket named `name` under an open directory.
+/// A socket path holds barely a hundred bytes and a state directory can be
+/// deeper than that, so Linux goes through /proc. Darwin has no path for a
+/// descriptor, so this steps into the directory, names the socket there and
+/// steps back; the process is single-threaded, so nothing else sees it.
+fn unixAt(comptime what: enum { bind, connect }, fd: fd_t, dir: fd_t, name: []const u8) usize {
+    var address: sockaddr.un = .{ .path = @splat(0) };
+    if (is_linux) {
+        _ = std.fmt.bufPrint(address.path[0 .. address.path.len - 1], "/proc/self/fd/{d}/{s}", .{ dir, name }) catch return failed(.NAMETOOLONG);
+        return switch (what) {
+            .bind => bind(fd, @ptrCast(&address), @sizeOf(sockaddr.un)),
+            .connect => connect(fd, @ptrCast(&address), @sizeOf(sockaddr.un)),
+        };
+    }
+    if (name.len >= address.path.len) return failed(.NAMETOOLONG);
+    @memcpy(address.path[0..name.len], name);
+    const here = posix.openat(AT.FDCWD, ".", .{ .DIRECTORY = true, .CLOEXEC = true }, 0) catch return failed(.NOENT);
+    defer _ = close(here);
+    if (c.fchdir(dir) != 0) return failed(c.errno(@as(c_int, -1)));
+    defer _ = c.fchdir(here);
+    const len: socklen_t = @intCast(@offsetOf(sockaddr.un, "path") + name.len + 1);
+    return switch (what) {
+        .bind => bind(fd, @ptrCast(&address), len),
+        .connect => connect(fd, @ptrCast(&address), len),
+    };
+}
+
+pub fn bindUnixAt(fd: fd_t, dir: fd_t, name: []const u8) usize {
+    return unixAt(.bind, fd, dir, name);
+}
+
+pub fn connectUnixAt(fd: fd_t, dir: fd_t, name: []const u8) usize {
+    return unixAt(.connect, fd, dir, name);
+}
+
+/// What opens a URL or file with whatever the desktop prefers.
+pub const open_command = if (is_linux) "xdg-open" else "open";
+
+/// The bash scripts run under. Apple still ships 3.2, which the prelude
+/// now tolerates, but a newer one is worth preferring when it's there:
+/// `lastpipe` and the fast command guards only exist from bash 4.
+pub fn bashPath(io: std.Io) []const u8 {
+    if (is_linux) return "bash";
+    for ([_][]const u8{ "/opt/homebrew/bin/bash", "/usr/local/bin/bash" }) |path| {
+        std.Io.Dir.cwd().access(io, path, .{ .execute = true }) catch continue;
+        return path;
+    }
+    return "bash";
+}
+
 test "results carry their error the same way on both kernels" {
     const t = std.testing;
     try t.expectEqual(E.SUCCESS, errno(0));

@@ -99,8 +99,8 @@ pub const Inbox = struct {
         forget(io, handle, id);
         const fd = try socket();
         errdefer _ = sys.close(fd);
-        const address = try addressOf(handle, id);
-        if (sys.errno(sys.bind(fd, @ptrCast(&address), @sizeOf(sys.sockaddr.un))) != .SUCCESS) return error.BindFailed;
+        var name_buf: [64]u8 = undefined;
+        if (sys.errno(sys.bindUnixAt(fd, handle.handle, try socketName(&name_buf, id))) != .SUCCESS) return error.BindFailed;
         errdefer forget(io, handle, id);
         const box: Inbox = .{ .gpa = gpa, .io = io, .dir = dir, .id = id, .fd = fd };
         var info: Info = before orelse .{
@@ -208,12 +208,10 @@ fn socket() !posix.fd_t {
     return @intCast(rc);
 }
 
-/// Through the open directory, because a socket path holds only 108 bytes
-/// and a state directory can be deeper than that.
-fn addressOf(dir: Io.Dir, id: []const u8) !sys.sockaddr.un {
-    var address: sys.sockaddr.un = .{ .path = @splat(0) };
-    _ = std.fmt.bufPrint(address.path[0 .. address.path.len - 1], "/proc/self/fd/{d}/{s}.sock", .{ dir.handle, id }) catch return error.NameTooLong;
-    return address;
+/// The socket's name under the open directory. How a path that short gets
+/// bound there is `sys`'s problem.
+fn socketName(buf: []u8, id: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}.sock", .{id}) catch error.NameTooLong;
 }
 
 fn remove(io: Io, dir: Io.Dir, id: []const u8, comptime ending: []const u8) void {
@@ -243,9 +241,10 @@ fn readInfo(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8) ?Info {
 
 /// A connected socket, or null once the agent behind it is gone.
 fn connect(dir: Io.Dir, id: []const u8) !?posix.fd_t {
-    const address = try addressOf(dir, id);
+    var name_buf: [64]u8 = undefined;
+    const name = try socketName(&name_buf, id);
     const fd = try socket();
-    if (sys.errno(sys.connect(fd, @ptrCast(&address), @sizeOf(sys.sockaddr.un))) == .SUCCESS) return fd;
+    if (sys.errno(sys.connectUnixAt(fd, dir.handle, name)) == .SUCCESS) return fd;
     _ = sys.close(fd);
     return null;
 }
@@ -636,8 +635,8 @@ test "inbox routes only to one other live editor in this workspace" {
     // A second socket lets us exercise ambiguity and delivery in one process.
     const fd = try socket();
     defer _ = sys.close(fd);
-    const address = try addressOf(dir, "11");
-    try t.expect(sys.errno(sys.bind(fd, @ptrCast(&address), @sizeOf(sys.sockaddr.un))) == .SUCCESS);
+    var name_buf: [64]u8 = undefined;
+    try t.expect(sys.errno(sys.bindUnixAt(fd, dir.handle, try socketName(&name_buf, "11"))) == .SUCCESS);
     var peer: Info = .{ .id = "11", .name = "peer", .cwd = cwd, .recent = recent };
     try publish(arena, t.io, box.dir, peer);
     _ = env.swapRemove(id_variable);

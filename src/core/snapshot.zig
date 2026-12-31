@@ -446,11 +446,8 @@ pub const Repo = struct {
     fn insideRoot(r: *Repo, path: []const u8) !?[]const u8 {
         const fd = posix.openat(posix.AT.FDCWD, path, sys.path_flags, 0) catch return null;
         defer _ = sys.close(fd);
-        var link: [64]u8 = undefined;
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        const n = sys.readlinkat(posix.AT.FDCWD, std.fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable, &buf, buf.len);
-        if (sys.errno(n) != .SUCCESS) return null;
-        const real = buf[0..n];
+        const real = sys.descriptorPath(fd, &buf) orelse return null;
         if (!std.mem.startsWith(u8, real, r.root) or real.len <= r.root.len or real[r.root.len] != '/' or std.mem.findScalar(u8, real, '\n') != null) return null;
         var out: std.ArrayList(u8) = .empty;
         for (real[r.root.len..]) |c| {

@@ -163,25 +163,12 @@ fn wait(t: Tmux, pane: []const u8, name: []const u8, rest: []const []const u8) !
 /// The shell's process group is the terminal's foreground group.
 pub fn shellHasTerminal(t: Tmux, described: []const u8) !bool {
     var it = std.mem.tokenizeAny(u8, described, " \n");
-    const pid = it.next() orelse return error.TerminalClosed;
-    const path = try std.fmt.allocPrint(t.arena, "/proc/{s}/stat", .{pid});
-    const file = Io.Dir.cwd().openFile(t.io, path, .{}) catch return error.TerminalClosed;
-    defer file.close(t.io);
-    // Streamed, because /proc reports every file as empty.
-    var buf: [1024]u8 = undefined;
-    var reader = file.readerStreaming(t.io, &buf);
-    const stat = reader.interface.allocRemaining(t.arena, .limited(tools.max_proc_stat)) catch return error.TerminalClosed;
-    // The command name can hold spaces and parens; fields resume after it.
-    const at = std.mem.findScalarLast(u8, stat, ')') orelse return false;
-    var fields = std.mem.tokenizeScalar(u8, stat[at + 1 ..], ' ');
-    _ = fields.next(); // state
-    _ = fields.next(); // ppid
-    const pgrp = fields.next() orelse return false;
-    _ = fields.next(); // session
-    _ = fields.next(); // tty
-    return std.mem.eql(u8, pgrp, fields.next() orelse return false);
+    const pid = std.fmt.parseInt(i32, it.next() orelse return error.TerminalClosed, 10) catch return error.TerminalClosed;
+    for (try sys.processes(t.arena, t.io)) |proc| {
+        if (proc.pid == pid) return proc.group == proc.foreground;
+    }
+    return error.TerminalClosed;
 }
-
 /// `cmn terminal [NAME]`: the user's end. Only returns on failure.
 pub fn attach(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !u8 {
     if (!validName(name)) return error.InvalidName;
