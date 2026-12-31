@@ -107,6 +107,7 @@ partial solution doesn't win.
 | `edit` | `m.replace`, which takes exact multiline old and new text in one heredoc |
 | `verify` | `m.check`, which runs the conventional Zig, Rust, Go, or Python unittest suite from the original directory |
 | `skills` | A catalog of `.agents/skills` in the system prompt: names and descriptions up to 300 bytes, 12 KiB of descriptions in all. Bodies are read with `m.read` |
+| `binary` | A second build given with `--candidate-cinnamon`, with both arms on the default harness |
 
 The named candidates don't combine. Exploration runs no project commands and
 labels the snapshot as untrusted data; links, binaries, hidden paths, and
@@ -306,6 +307,75 @@ good. Small samples still describe only these runs.
 ```sh
 python3 bench/ab_test.py --self-test  # stub agent; no model call
 ```
+
+The self-test also grades a reference and a flawed solution for each quality
+task and exercises the diff metrics, blind review and two-build comparison.
+
+## Code quality
+
+Passing checks doesn't show whether a change was a good one. Three additions
+measure that without touching the correctness or timing gates.
+
+**Diff metrics.** Every run records `diff` in `results.json` and saves its
+unified diff as `changes.patch`. The report gives paired candidate-minus-A
+medians, with lower and higher counts, for files changed, lines added and
+removed, lines added to tests, files outside the task's `expected` globs, and
+existing tests altered. They are under `summary.quality` and cover correct
+pairs only, including retried ones, since a restart doesn't change the graded
+diff. An altered test is an existing test, helper, class header or assignment
+in a test file whose code changed or disappeared; new tests, comments and
+formatting don't count. A changed test file that isn't Python counts once.
+Smaller isn't always better: extra lines may be good tests, and a rename has to
+alter tests. Tasks without `expected` leave unexpected files unknown. Archived
+runs have no metrics, and their reports say so.
+
+**Quality tasks.** `--tasks quality` runs four opt-in tasks, also available by
+name:
+
+- `quality-rename`: one caller builds the function's name, so searching for
+  the old name misses it
+- `quality-edge`: the obvious fix passes the visible tests and breaks bookings
+  nested inside others
+- `quality-reuse`: the project already has a helper for the hard part, and its
+  README requires the shared format
+- `quality-scope`: a small hotfix next to messy code; needless tidying passes
+  every check and shows up only in the diff metrics
+
+**Blind review.** Export the correct pairs of a completed schedule, have people
+or a model you run yourself fill in `scores.json`, then read it back:
+
+```sh
+python3 bench/ab_test.py --review-export bench/results/RUN/results.json /tmp/review
+python3 bench/ab_test.py --review-report /tmp/review-key.json /tmp/review/scores.json
+```
+
+Each numbered folder has the prompt, the original project, and the two diffs
+as X and Y in random order. The mapping goes in `DIR-key.json` beside the
+folder, so hand over only the folder. Pairs with identical diffs aren't
+exported and count as ties. Pass several score files to average reviewers
+within each pair before comparing. The report gives the median difference,
+better, worse and tied counts, and how often X beat Y as a check for position
+bias. It exits nonzero while pairs are unscored. Neither command calls a model.
+
+## Comparing two builds
+
+An edit to a shared prompt or tool description changes arm A too, so one
+binary can't measure it. Keep a copy of each build and compare them:
+
+```sh
+cp zig-out/bin/cinnamon /tmp/cinnamon-before   # before the change
+zig build --release=small
+cp zig-out/bin/cinnamon /tmp/cinnamon-after
+python3 bench/ab_test.py --cinnamon /tmp/cinnamon-before \
+  --candidate-cinnamon /tmp/cinnamon-after --tasks quality --dry-run
+```
+
+Drop `--dry-run` to run the models. Copies matter because a rebuild during the
+schedule would replace the binary being measured. Build both the same way. The
+results record both paths and hashes. This can't be combined with another
+`--candidate`, which would mix two changes. Both builds must write the stats
+and usage files the runner reads; if an older one doesn't, its pairs are
+blocked or its timings stay unknown.
 
 ## Browser actions
 

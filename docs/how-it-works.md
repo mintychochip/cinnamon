@@ -761,6 +761,11 @@ by the kernel.
 cinnamon's binary size and startup were remeasured on December 30, 2026. The memory
 figures come from an earlier, smaller build.
 
+`bench/ab_test.py` compares harness changes on fixed tasks. Correctness is a
+gate; how large, focused and reviewable each change was is reported beside it
+and can't move it. The runner can also compare two builds and export correct
+pairs for blind review. See [code quality](../bench/README.md#code-quality).
+
 ## The TUI library
 
 The terminal code is a standalone Zig library, exported as `tui` from
