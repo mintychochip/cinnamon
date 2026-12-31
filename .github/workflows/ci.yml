@@ -40,12 +40,12 @@ jobs:
           - platform: macos-x64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig build test
+      - run: zig build test --test-timeout 60s --summary all
       - run: zig build --release=small
       - run: ./zig-out/bin/cmn --version
