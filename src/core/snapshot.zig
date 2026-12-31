@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Env = std.process.Environ.Map;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 
 /// An untracked file over this isn't copied. One the snapshot already
@@ -295,10 +295,8 @@ pub const Repo = struct {
 
         fn finish(c: *Running) !Done {
             const r = c.r;
-            const rc = linux.pidfd_open(c.child.id.?, 0);
-            if (posix.errno(rc) == .SUCCESS) {
-                const fd: posix.fd_t = @intCast(rc);
-                defer _ = linux.close(fd);
+            if (sys.childExitFd(c.child.id.?)) |fd| {
+                defer _ = sys.close(fd);
                 var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
                 const left: i32 = @intCast(std.math.clamp(r.deadline - nowMs(r.io), 0, time_limit_ms));
                 if (try posix.poll(&fds, left) == 0) {
@@ -325,7 +323,7 @@ pub const Repo = struct {
     fn start(r: *Repo, as: As, cwd: []const u8, args: []const []const u8, input: []const u8) !Running {
         const n = r.count;
         r.count += 1;
-        const base = try std.fmt.allocPrint(r.arena, "{s}/io-{d}-{d}", .{ r.dir, linux.getpid(), n });
+        const base = try std.fmt.allocPrint(r.arena, "{s}/io-{d}-{d}", .{ r.dir, sys.getpid(), n });
         const dir = Io.Dir.cwd();
         const out_path = try std.mem.concat(r.arena, u8, &.{ base, ".out" });
         const err_path = try std.mem.concat(r.arena, u8, &.{ base, ".err" });
@@ -446,12 +444,12 @@ pub const Repo = struct {
 
     /// `path` as an ignore pattern, when it's below the repository's root.
     fn insideRoot(r: *Repo, path: []const u8) !?[]const u8 {
-        const fd = posix.openat(posix.AT.FDCWD, path, .{ .PATH = true, .CLOEXEC = true }, 0) catch return null;
-        defer _ = linux.close(fd);
+        const fd = posix.openat(posix.AT.FDCWD, path, sys.path_flags, 0) catch return null;
+        defer _ = sys.close(fd);
         var link: [64]u8 = undefined;
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        const n = linux.readlinkat(posix.AT.FDCWD, std.fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable, &buf, buf.len);
-        if (posix.errno(n) != .SUCCESS) return null;
+        const n = sys.readlinkat(posix.AT.FDCWD, std.fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable, &buf, buf.len);
+        if (sys.errno(n) != .SUCCESS) return null;
         const real = buf[0..n];
         if (!std.mem.startsWith(u8, real, r.root) or real.len <= r.root.len or real[r.root.len] != '/' or std.mem.findScalar(u8, real, '\n') != null) return null;
         var out: std.ArrayList(u8) = .empty;
@@ -505,16 +503,16 @@ pub const Repo = struct {
         {
             const file = Io.Dir.cwd().openFile(r.io, index, .{}) catch return null;
             defer file.close(r.io);
-            const stat = statOf(file.handle, "", linux.AT.EMPTY_PATH) catch return null;
+            const stat = statOf(file.handle, "", sys.AT.EMPTY_PATH) catch return null;
             const size = std.math.cast(usize, stat.size) orelse return null;
             const bytes = try a.alloc(u8, size);
             if ((file.readPositionalAll(r.io, bytes, 0) catch return null) != size) return null;
             try r.write("git/index", bytes);
             // Git compares files as young as their index by content. A copy
             // that looked newer would lose that.
-            const time: linux.timespec = .{ .sec = @intCast(stat.mtime.sec), .nsec = @intCast(stat.mtime.nsec) };
+            const time: sys.timespec = .{ .sec = @intCast(stat.mtime.sec), .nsec = @intCast(stat.mtime.nsec) };
             const copy = try a.dupeSentinel(u8, try r.at("git/index"), 0);
-            if (posix.errno(linux.utimensat(posix.AT.FDCWD, copy, &.{ time, time }, 0)) != .SUCCESS) return null;
+            if (sys.errno(sys.utimensat(posix.AT.FDCWD, copy, &.{ time, time }, 0)) != .SUCCESS) return null;
         }
         const listed = try r.run(.reader, &.{ "ls-files", "-z", "-s", "-v" }, "");
         if (!listed.ok) return null;
@@ -536,12 +534,12 @@ pub const Repo = struct {
         var attr = std.mem.splitScalar(u8, attrs_done.out, 0);
         var size = std.mem.splitScalar(u8, sizes_done.out, '\n');
 
-        const root = try posix.openat(posix.AT.FDCWD, r.root, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-        defer _ = linux.close(root);
+        const root = try posix.openat(posix.AT.FDCWD, r.root, sys.path_dir_flags, 0);
+        defer _ = sys.close(root);
         var redo: std.ArrayList([]const u8) = .empty;
         var gone: std.ArrayList(u8) = .empty;
         for (tracked) |t| {
-            var same = t.plain and (t.mode & linux.S.IFMT == linux.S.IFREG or t.mode & linux.S.IFMT == linux.S.IFLNK);
+            var same = t.plain and (t.mode & sys.S.IFMT == sys.S.IFREG or t.mode & sys.S.IFMT == sys.S.IFLNK);
             for (0..2) |_| {
                 if (!std.mem.eql(u8, attr.next() orelse return null, t.path)) return null;
                 _ = attr.next() orelse return null;
@@ -551,7 +549,7 @@ pub const Repo = struct {
             const expected = std.fmt.parseInt(u64, size.next() orelse return null, 10) catch null;
             if (same) {
                 const stat = statAt(root, t.path) catch null;
-                same = stat != null and expected != null and stat.?.size == expected.? and stat.?.mode & linux.S.IFMT == t.mode & linux.S.IFMT;
+                same = stat != null and expected != null and stat.?.size == expected.? and stat.?.mode & sys.S.IFMT == t.mode & sys.S.IFMT;
             }
             if (same) continue;
             try redo.append(a, t.path);
@@ -689,8 +687,8 @@ pub const Repo = struct {
             slot.value_ptr.* = line[0] != '?' or (slot.found_existing and slot.value_ptr.*);
         }
 
-        const root = try posix.openat(posix.AT.FDCWD, r.root, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-        defer _ = linux.close(root);
+        const root = try posix.openat(posix.AT.FDCWD, r.root, sys.path_dir_flags, 0);
+        defer _ = sys.close(root);
         var skipped: std.ArrayList(Skip) = .empty;
         var add: std.ArrayList(u8) = .empty;
         var drop: std.ArrayList(u8) = .empty;
@@ -707,9 +705,9 @@ pub const Repo = struct {
                     },
                     else => return err,
                 } orelse break :wanted false;
-                switch (stat.mode & linux.S.IFMT) {
-                    linux.S.IFLNK => break :wanted true,
-                    linux.S.IFREG => {},
+                switch (stat.mode & sys.S.IFMT) {
+                    sys.S.IFLNK => break :wanted true,
+                    sys.S.IFREG => {},
                     else => break :wanted false,
                 }
                 const large = stat.size > @as(u64, if (known) max_known else max_new);
@@ -721,7 +719,7 @@ pub const Repo = struct {
                 }
                 // Made before the turn, but not seen then under this name.
                 // With another name it could be an ignored file's too.
-                if (ended != null and !known and stat.mask.BTIME and stat.nlink == 1 and nanoseconds(stat.btime) < settled) try strangers.append(a, .{ .path = path, .stat = stat });
+                if (ended != null and !known and stat.btime != null and stat.nlink == 1 and nanoseconds(stat.btime.?) < settled) try strangers.append(a, .{ .path = path, .stat = stat });
                 copied += stat.size;
                 files += 1;
                 break :wanted true;
@@ -811,7 +809,7 @@ pub const Repo = struct {
         return std.fmt.parseInt(i96, text, 10) catch 0;
     }
 
-    const Stranger = struct { path: []const u8, stat: linux.Statx };
+    const Stranger = struct { path: []const u8, stat: sys.Stat };
 
     /// Which of these are files the index has under another name. Without
     /// an answer they're left alone, so a failure here is no more than that.
@@ -862,12 +860,9 @@ pub const Repo = struct {
         /// The index has room for half of an inode's number, and a number is
         /// used again once its file is gone. One made after git looked is
         /// another file.
-        fn is(e: Indexed, stat: linux.Statx) bool {
-            // As the C library packs a device's two numbers.
-            const major: u64 = stat.dev_major;
-            const minor: u64 = stat.dev_minor;
-            const dev = (major & 0xfff) << 8 | minor & 0xff | (minor & ~@as(u64, 0xff)) << 12;
-            return e.ino == @as(u32, @truncate(stat.ino)) and e.dev == @as(u32, @truncate(dev)) and nanoseconds(stat.btime) <= e.ctime;
+        fn is(e: Indexed, stat: sys.Stat) bool {
+            const born = stat.btime orelse return false;
+            return e.ino == @as(u32, @truncate(stat.ino)) and e.dev == @as(u32, @truncate(stat.dev)) and nanoseconds(born) <= e.ctime;
         }
     };
 
@@ -919,7 +914,7 @@ pub const Repo = struct {
         var held: std.StringHashMapUnmanaged(struct { all: usize = 0, back: usize = 0 }) = .empty;
         var left: std.ArrayList(Left) = .empty;
         const root = try r.openRoot();
-        defer _ = linux.close(root);
+        defer _ = sys.close(root);
         for (try skippedChanges(a, before, after)) |s| try left.append(a, .{ .path = s.path, .why = s.reason() });
         const all = try r.changes(before.tree, after.tree);
         for (all) |item| if (item.before) |old| {
@@ -1013,9 +1008,9 @@ pub const Repo = struct {
         /// written, and moving it within one also the time it was made,
         /// where that's known. A file the turn edited in place was made
         /// earlier too, so for those only the first can tell.
-        fn of(stat: linux.Statx, item: Item, began: i96) Age {
+        fn of(stat: sys.Stat, item: Item, began: i96) Age {
             const unwritten = nanoseconds(stat.mtime) < began;
-            const made = item.before == null and stat.mask.BTIME and nanoseconds(stat.btime) < began;
+            const made = item.before == null and stat.btime != null and nanoseconds(stat.btime.?) < began;
             return .{
                 .untouched = nanoseconds(stat.ctime) < began,
                 .old = stat.size > 0 and (made or unwritten),
@@ -1026,7 +1021,7 @@ pub const Repo = struct {
     };
 
     fn openRoot(r: *Repo) !posix.fd_t {
-        return posix.openat(posix.AT.FDCWD, r.root, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        return posix.openat(posix.AT.FDCWD, r.root, sys.path_dir_flags, 0);
     }
 
     /// What's at `path` now, hashed the way git names contents.
@@ -1042,26 +1037,26 @@ pub const Repo = struct {
     }
 
     fn lookIn(r: *Repo, dir: posix.fd_t, name: [*:0]const u8) !Now {
-        const stat = statOf(dir, name, linux.AT.SYMLINK_NOFOLLOW) catch |err| return if (err == error.FileNotFound) .absent else .other;
-        switch (stat.mode & linux.S.IFMT) {
-            linux.S.IFLNK => {
+        const stat = statOf(dir, name, sys.AT.SYMLINK_NOFOLLOW) catch |err| return if (err == error.FileNotFound) .absent else .other;
+        switch (stat.mode & sys.S.IFMT) {
+            sys.S.IFLNK => {
                 var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-                const n = linux.readlinkat(dir, name, &buf, buf.len);
-                if (posix.errno(n) != .SUCCESS) return .other;
+                const n = sys.readlinkat(dir, name, &buf, buf.len);
+                if (sys.errno(n) != .SUCCESS) return .other;
                 var hash: Hasher = .init(r.format, n);
                 hash.update(buf[0..n]);
                 return .{ .file = .{ .entry = .{ .mode = 0o120000, .oid = try hash.final(r.arena) }, .stat = stat } };
             },
-            linux.S.IFREG => {},
-            linux.S.IFDIR => return .dir,
+            sys.S.IFREG => {},
+            sys.S.IFDIR => return .dir,
             else => return .other,
         }
         const fd = posix.openatZ(dir, name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return .other;
-        defer _ = linux.close(fd);
-        const opened = statOf(fd, "", linux.AT.EMPTY_PATH) catch return .other;
+        defer _ = sys.close(fd);
+        const opened = statOf(fd, "", sys.AT.EMPTY_PATH) catch return .other;
         // No turn left a file this large, as none is copied. The user is
         // waiting while this one would be read.
-        if (opened.mode & linux.S.IFMT != linux.S.IFREG or opened.size > max_known) return .other;
+        if (opened.mode & sys.S.IFMT != sys.S.IFREG or opened.size > max_known) return .other;
         var hash: Hasher = .init(r.format, opened.size);
         var buf: [copy_buffer_bytes]u8 = undefined;
         var total: u64 = 0;
@@ -1122,7 +1117,7 @@ pub const Repo = struct {
     fn restoreAll(r: *Repo, before: *const Snapshot, items: []const Item, out: *Outcome, noted: []bool, moving: *bool) !void {
         const a = r.arena;
         const root = try r.openRoot();
-        defer _ = linux.close(root);
+        defer _ = sys.close(root);
         var blobs: Blobs = .{ .r = r };
         defer blobs.deinit();
 
@@ -1366,16 +1361,16 @@ pub const Repo = struct {
     /// Always between `temp` and `name`: `out` moves the file from its name
     /// to the other, `new` the reverse unless something is there.
     fn rename(r: *Repo, temp_dir: posix.fd_t, temp: [*:0]const u8, dir: posix.fd_t, name: [*:0]const u8, how: Rename) usize {
-        if (builtin.is_test) if (r.lacks.flags and how != .out) return @bitCast(-@as(isize, @backingInt(linux.E.INVAL)));
+        if (builtin.is_test) if (r.lacks.flags and how != .out) return sys.failed(.INVAL);
         return switch (how) {
-            .out => linux.renameat2(dir, name, temp_dir, temp, .{}),
-            .new => linux.renameat2(temp_dir, temp, dir, name, .{ .NOREPLACE = true }),
-            .swap => linux.renameat2(temp_dir, temp, dir, name, .{ .EXCHANGE = true }),
+            .out => sys.renameAt(dir, name, temp_dir, temp, .replace),
+            .new => sys.renameAt(temp_dir, temp, dir, name, .no_replace),
+            .swap => sys.renameAt(temp_dir, temp, dir, name, .exchange),
         };
     }
 
     fn unsupported(rc: usize) bool {
-        return switch (posix.errno(rc)) {
+        return switch (sys.errno(rc)) {
             .INVAL, .NOSYS, .OPNOTSUPP => true,
             else => false,
         };
@@ -1387,15 +1382,15 @@ pub const Repo = struct {
         if (!unsupported(rc)) return check(rc);
         // Not every file system can refuse to replace, but a second name
         // for a file is refused everywhere if it's taken.
-        const linked = if (builtin.is_test and r.lacks.links) @as(usize, @bitCast(-@as(isize, @backingInt(linux.E.PERM)))) else linux.linkat(dir, temp, dir, name, 0);
-        switch (posix.errno(linked)) {
-            .SUCCESS => return check(linux.unlinkat(dir, temp, 0)),
+        const linked = if (builtin.is_test and r.lacks.links) sys.failed(.PERM) else sys.linkat(dir, temp, dir, name, 0);
+        switch (sys.errno(linked)) {
+            .SUCCESS => return check(sys.unlinkat(dir, temp, 0)),
             .EXIST => return error.Changed,
             else => {},
         }
         // Where there are no second names either, this is as close as it gets.
-        if (statOf(dir, name, linux.AT.SYMLINK_NOFOLLOW)) |_| return error.Changed else |err| if (err != error.FileNotFound) return err;
-        try check(linux.renameat2(dir, temp, dir, name, .{}));
+        if (statOf(dir, name, sys.AT.SYMLINK_NOFOLLOW)) |_| return error.Changed else |err| if (err != error.FileNotFound) return err;
+        try check(sys.renameAt(dir, temp, dir, name, .replace));
     }
 
     /// Exchanges two files, so that `name` always has one of them.
@@ -1409,7 +1404,7 @@ pub const Repo = struct {
             try r.giveBack(place, &aside, path);
             return err;
         };
-        check(linux.renameat2(place.dir, &aside, place.dir, temp, .{})) catch |err| {
+        check(sys.renameAt(place.dir, &aside, place.dir, temp, .replace)) catch |err| {
             try r.strand(place, &aside, path);
             return err;
         };
@@ -1417,12 +1412,12 @@ pub const Repo = struct {
 
     /// Whether this is still the file `was` describes. A rename changes
     /// `ctime`, so that isn't compared.
-    fn unchanged(stat: linux.Statx, was: linux.Statx) bool {
+    fn unchanged(stat: sys.Stat, was: sys.Stat) bool {
         return stat.ino == was.ino and stat.size == was.size and nanoseconds(stat.mtime) == nanoseconds(was.mtime);
     }
 
-    fn isStill(dir: posix.fd_t, name: [*:0]const u8, was: linux.Statx) bool {
-        return unchanged(statOf(dir, name, linux.AT.SYMLINK_NOFOLLOW) catch return false, was);
+    fn isStill(dir: posix.fd_t, name: [*:0]const u8, was: sys.Stat) bool {
+        return unchanged(statOf(dir, name, sys.AT.SYMLINK_NOFOLLOW) catch return false, was);
     }
 
     // -- The backup -------------------------------------------------------
@@ -1440,7 +1435,7 @@ pub const Repo = struct {
 
         fn close(b: *Backup, r: *Repo) void {
             if (b.dir < 0) return;
-            _ = linux.close(b.dir);
+            _ = sys.close(b.dir);
             if (b.list) |file| file.close(r.io);
             if (!b.used) Io.Dir.cwd().deleteTree(r.io, b.path) catch {};
             b.* = .{};
@@ -1489,18 +1484,18 @@ pub const Repo = struct {
             const start_at = name.items.len;
             for (0..1000) |n| {
                 name.items.len = start_at;
-                if (n == 0) try name.appendSlice(r.arena, part) else try name.print(r.arena, "{s}~{d}", .{ part[0..@min(part.len, linux.NAME_MAX - 4)], n });
+                if (n == 0) try name.appendSlice(r.arena, part) else try name.print(r.arena, "{s}~{d}", .{ part[0..@min(part.len, sys.NAME_MAX - 4)], n });
                 const own = name.items[start_at..];
                 @memcpy(place.name[0..own.len], own);
                 place.name[own.len] = 0;
                 if (it.peek() == null) {
-                    _ = statOf(place.dir, &place.name, linux.AT.SYMLINK_NOFOLLOW) catch |err| if (err == error.FileNotFound) return .{ place, name.items } else return err;
+                    _ = statOf(place.dir, &place.name, sys.AT.SYMLINK_NOFOLLOW) catch |err| if (err == error.FileNotFound) return .{ place, name.items } else return err;
                     continue;
                 }
-                const made = linux.mkdirat(place.dir, &place.name, 0o700);
-                if (posix.errno(made) != .EXIST) {
+                const made = sys.mkdirat(place.dir, &place.name, 0o700);
+                if (sys.errno(made) != .EXIST) {
                     try check(made);
-                    try check(linux.fsync(place.dir));
+                    try check(sys.fsync(place.dir));
                 }
                 const dir = posix.openatZ(place.dir, &place.name, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
                     error.NotDir, error.SymLinkLoop => continue,
@@ -1527,7 +1522,7 @@ pub const Repo = struct {
     /// still where it was.
     fn keep(r: *Repo, dir: posix.fd_t, temp: [*:0]const u8, path: []const u8) !Kept {
         try r.openBackup();
-        const stat = try statOf(dir, temp, linux.AT.SYMLINK_NOFOLLOW);
+        const stat = try statOf(dir, temp, sys.AT.SYMLINK_NOFOLLOW);
         const place, const name = try r.spot(path);
         defer place.close();
         try r.record(stat.mode, name);
@@ -1535,19 +1530,19 @@ pub const Repo = struct {
         // The same file rather than a copy, so a program that still has it
         // open loses nothing either. Not with another name in the tree,
         // which would then share its new mode.
-        const kind = stat.mode & linux.S.IFMT;
-        const shared = kind != linux.S.IFREG or (stat.nlink == 1 and stat.uid == linux.geteuid());
-        if (shared and !(builtin.is_test and r.lacks.shared) and posix.errno(linux.renameat2(dir, temp, place.dir, &place.name, .{})) == .SUCCESS) {
+        const kind = stat.mode & sys.S.IFMT;
+        const shared = kind != sys.S.IFREG or (stat.nlink == 1 and stat.uid == sys.geteuid());
+        if (shared and !(builtin.is_test and r.lacks.shared) and sys.errno(sys.renameAt(dir, temp, place.dir, &place.name, .replace)) == .SUCCESS) {
             r.backup.used = true;
-            if (kind == linux.S.IFREG) _ = linux.fchmodat(place.dir, &place.name, 0o600);
+            if (kind == sys.S.IFREG) _ = sys.fchmodat(place.dir, &place.name, 0o600);
             return kept;
         }
         try r.copyFile(dir, temp, place.dir, &place.name, 0o600);
-        errdefer _ = linux.unlinkat(place.dir, &place.name, 0);
-        try check(linux.fsync(place.dir));
-        const now = try statOf(dir, temp, linux.AT.SYMLINK_NOFOLLOW);
+        errdefer _ = sys.unlinkat(place.dir, &place.name, 0);
+        try check(sys.fsync(place.dir));
+        const now = try statOf(dir, temp, sys.AT.SYMLINK_NOFOLLOW);
         if (!unchanged(now, stat) or nanoseconds(now.ctime) != nanoseconds(stat.ctime)) return error.Changed;
-        try check(linux.unlinkat(dir, temp, 0));
+        try check(sys.unlinkat(dir, temp, 0));
         r.backup.used = true;
         return kept;
     }
@@ -1555,35 +1550,35 @@ pub const Repo = struct {
     /// On disk when it returns, with the time it was written, which is how
     /// a file older than a turn is known.
     fn copyFile(r: *Repo, from_dir: posix.fd_t, from: [*:0]const u8, dir: posix.fd_t, name: [*:0]const u8, mode: u16) !void {
-        const stat = try statOf(from_dir, from, linux.AT.SYMLINK_NOFOLLOW);
-        const times = [_]linux.timespec{
+        const stat = try statOf(from_dir, from, sys.AT.SYMLINK_NOFOLLOW);
+        const times = [_]sys.timespec{
             .{ .sec = @intCast(stat.atime.sec), .nsec = @intCast(stat.atime.nsec) },
             .{ .sec = @intCast(stat.mtime.sec), .nsec = @intCast(stat.mtime.nsec) },
         };
-        if (stat.mode & linux.S.IFMT == linux.S.IFLNK) {
+        if (stat.mode & sys.S.IFMT == sys.S.IFLNK) {
             var target: [Io.Dir.max_path_bytes:0]u8 = undefined;
-            const n = linux.readlinkat(from_dir, from, &target, target.len);
+            const n = sys.readlinkat(from_dir, from, &target, target.len);
             try check(n);
             target[n] = 0;
-            try check(linux.symlinkat(&target, dir, name));
-            _ = linux.utimensat(dir, name, &times, linux.AT.SYMLINK_NOFOLLOW);
+            try check(sys.symlinkat(&target, dir, name));
+            _ = sys.utimensat(dir, name, &times, sys.AT.SYMLINK_NOFOLLOW);
             return;
         }
-        if (stat.mode & linux.S.IFMT != linux.S.IFREG) return error.NotAFile;
+        if (stat.mode & sys.S.IFMT != sys.S.IFREG) return error.NotAFile;
         const in = try posix.openatZ(from_dir, from, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0);
-        defer _ = linux.close(in);
+        defer _ = sys.close(in);
         const file = try newFile(dir, name, 0o600);
         defer file.close(r.io);
-        errdefer _ = linux.unlinkat(dir, name, 0);
+        errdefer _ = sys.unlinkat(dir, name, 0);
         var buf: [copy_buffer_bytes]u8 = undefined;
         while (true) {
             const n = try posix.read(in, &buf);
             if (n == 0) break;
             try file.writeStreamingAll(r.io, buf[0..n]);
         }
-        try check(linux.fchmod(file.handle, mode));
-        try check(linux.futimens(file.handle, &times));
-        try check(linux.fsync(file.handle));
+        try check(sys.fchmod(file.handle, mode));
+        try check(sys.futimens(file.handle, &times));
+        try check(sys.fsync(file.handle));
     }
 
     fn newFile(dir: posix.fd_t, name: [*:0]const u8, mode: posix.mode_t) !Io.File {
@@ -1601,7 +1596,7 @@ pub const Repo = struct {
         defer place.close();
         const temp = r.tempName();
         try r.copyFile(from.dir, &from.name, place.dir, &temp, kept.mode);
-        errdefer _ = linux.unlinkat(place.dir, &temp, 0);
+        errdefer _ = sys.unlinkat(place.dir, &temp, 0);
         try r.install(place.dir, &temp, &place.name);
     }
 
@@ -1625,17 +1620,17 @@ pub const Repo = struct {
         try r.openBackup();
         const place, const name = try r.spot(item.path);
         defer place.close();
-        errdefer _ = linux.unlinkat(place.dir, &place.name, 0);
+        errdefer _ = sys.unlinkat(place.dir, &place.name, 0);
         try r.record(want.mode, name);
         if (want.mode == 0o120000) {
-            try check(linux.symlinkat(try r.arena.dupeSentinel(u8, try blobs.small(want.oid), 0), place.dir, &place.name));
+            try check(sys.symlinkat(try r.arena.dupeSentinel(u8, try blobs.small(want.oid), 0), place.dir, &place.name));
         } else {
             const file = try newFile(place.dir, &place.name, 0o600);
             defer file.close(r.io);
             try blobs.copy(want.oid, file);
-            try check(linux.fsync(file.handle));
+            try check(sys.fsync(file.handle));
         }
-        try check(linux.fsync(place.dir));
+        try check(sys.fsync(place.dir));
         r.backup.used = true;
         return name;
     }
@@ -1669,7 +1664,7 @@ pub const Repo = struct {
     fn removeFolder(root: posix.fd_t, dir: []const u8) void {
         const place = parentOf(root, dir, false) catch return;
         defer place.close();
-        _ = linux.unlinkat(place.dir, &place.name, linux.AT.REMOVEDIR);
+        _ = sys.unlinkat(place.dir, &place.name, sys.AT.REMOVEDIR);
     }
 
     fn longer(_: void, a: []const u8, b: []const u8) bool {
@@ -1707,7 +1702,7 @@ pub const Repo = struct {
         const temp = r.tempName();
         if (want.mode == 0o120000) {
             const target = try blobs.small(want.oid);
-            try check(linux.symlinkat(try r.arena.dupeSentinel(u8, target, 0), place.dir, &temp));
+            try check(sys.symlinkat(try r.arena.dupeSentinel(u8, target, 0), place.dir, &temp));
         } else {
             // A file that's still there keeps its permissions, apart from
             // the executable bit; a new one gets what the umask allows.
@@ -1718,18 +1713,18 @@ pub const Repo = struct {
             const exec = want.mode == 0o100755;
             const file = try newFile(place.dir, &temp, if (kept != null) 0o600 else if (exec) 0o777 else 0o666);
             defer file.close(r.io);
-            errdefer _ = linux.unlinkat(place.dir, &temp, 0);
+            errdefer _ = sys.unlinkat(place.dir, &temp, 0);
             try blobs.copy(want.oid, file);
-            if (kept) |perm| try check(linux.fchmod(file.handle, if (exec) perm | (perm & 0o444) >> 2 | 0o100 else perm & ~@as(u16, 0o111)));
+            if (kept) |perm| try check(sys.fchmod(file.handle, if (exec) perm | (perm & 0o444) >> 2 | 0o100 else perm & ~@as(u16, 0o111)));
         }
-        const ours = statOf(place.dir, &temp, linux.AT.SYMLINK_NOFOLLOW) catch |err| {
-            _ = linux.unlinkat(place.dir, &temp, 0);
+        const ours = statOf(place.dir, &temp, sys.AT.SYMLINK_NOFOLLOW) catch |err| {
+            _ = sys.unlinkat(place.dir, &temp, 0);
             return err;
         };
         if (builtin.is_test) if (r.meddle) |m| try m.f.sh(m.script);
         (if (item.after == null) r.install(place.dir, &temp, &place.name) else r.swap(place, &temp, item.path)) catch |err| {
             // Nothing else can have this name.
-            _ = linux.unlinkat(place.dir, &temp, 0);
+            _ = sys.unlinkat(place.dir, &temp, 0);
             return if (err == error.FileNotFound and item.after != null) changed_since else err;
         };
         if (item.after != null) {
@@ -1745,13 +1740,13 @@ pub const Repo = struct {
 
     /// Undoes a `swap`, unless somebody has saved a newer file over it.
     /// What's deleted here is only ever the file undo itself wrote.
-    fn swapBack(r: *Repo, place: Place, temp: [*:0]const u8, ours: linux.Statx, path: []const u8) !void {
+    fn swapBack(r: *Repo, place: Place, temp: [*:0]const u8, ours: sys.Stat, path: []const u8) !void {
         if (builtin.is_test) if (r.meddle) |m| try m.f.sh(m.back);
         if (isStill(place.dir, &place.name, ours)) if (r.swap(place, temp, path)) {
-            if (isStill(place.dir, temp, ours)) return check(linux.unlinkat(place.dir, temp, 0));
+            if (isStill(place.dir, temp, ours)) return check(sys.unlinkat(place.dir, temp, 0));
             // Saved between those two calls, and so the newer of the two.
             r.swap(place, temp, path) catch {};
-            if (isStill(place.dir, temp, ours)) return check(linux.unlinkat(place.dir, temp, 0));
+            if (isStill(place.dir, temp, ours)) return check(sys.unlinkat(place.dir, temp, 0));
         } else |_| {};
         return r.strand(place, temp, path);
     }
@@ -1807,7 +1802,7 @@ const Now = union(enum) {
     file: struct {
         entry: Entry,
         /// From before the contents were read.
-        stat: linux.Statx,
+        stat: sys.Stat,
     },
 
     fn is(n: Now, wanted: ?Entry) bool {
@@ -1934,10 +1929,10 @@ const Hasher = union(Format) {
 /// The directory a path's last part is in, and that part.
 const Place = struct {
     dir: posix.fd_t,
-    name: [linux.NAME_MAX:0]u8,
+    name: [sys.NAME_MAX:0]u8,
 
     fn close(p: Place) void {
-        _ = linux.close(p.dir);
+        _ = sys.close(p.dir);
     }
 };
 
@@ -1950,44 +1945,38 @@ fn parentOf(root: posix.fd_t, path: []const u8, make: bool) !Place {
     var it = std.mem.splitScalar(u8, path, '/');
     var part = it.next().?;
     while (true) {
-        if (part.len == 0 or part.len > linux.NAME_MAX or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".git")) return error.BadPath;
+        if (part.len == 0 or part.len > sys.NAME_MAX or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".git")) return error.BadPath;
         @memcpy(place.name[0..part.len], part);
         place.name[part.len] = 0;
         part = it.next() orelse break;
-        if (make) switch (posix.errno(linux.mkdirat(place.dir, &place.name, 0o777))) {
+        if (make) switch (sys.errno(sys.mkdirat(place.dir, &place.name, 0o777))) {
             .SUCCESS, .EXIST => {},
             else => |e| return errorOf(e),
         };
-        const next = try posix.openatZ(place.dir, &place.name, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        const next = try posix.openatZ(place.dir, &place.name, sys.path_dir_nofollow_flags, 0);
         if (opened) place.close();
         place.dir = next;
         opened = true;
     }
     // Closing it is then always right.
-    if (!opened) place.dir = try posix.openat(root, ".", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (!opened) place.dir = try posix.openat(root, ".", sys.path_dir_flags, 0);
     return place;
 }
 
-const mask: linux.STATX = mask: {
-    var m: linux.STATX = .BASIC_STATS;
-    m.BTIME = true;
-    break :mask m;
-};
-
-fn statOf(dir: posix.fd_t, name: [*:0]const u8, flags: u32) !linux.Statx {
-    var stat: linux.Statx = undefined;
-    try check(linux.statx(dir, name, flags, mask, &stat));
+fn statOf(dir: posix.fd_t, name: [*:0]const u8, flags: u32) !sys.Stat {
+    var stat: sys.Stat = undefined;
+    try check(sys.statAt(dir, name, flags, &stat));
     return stat;
 }
 
 /// Null when nothing is there, or when a symlink is in the way.
-fn statAt(root: posix.fd_t, path: []const u8) !?linux.Statx {
+fn statAt(root: posix.fd_t, path: []const u8) !?sys.Stat {
     const place = parentOf(root, path, false) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.BadPath => return null,
         else => return err,
     };
     defer place.close();
-    return statOf(place.dir, &place.name, linux.AT.SYMLINK_NOFOLLOW) catch |err| switch (err) {
+    return statOf(place.dir, &place.name, sys.AT.SYMLINK_NOFOLLOW) catch |err| switch (err) {
         error.FileNotFound => null,
         else => err,
     };
@@ -1997,18 +1986,18 @@ fn readable(root: posix.fd_t, path: []const u8) bool {
     const place = parentOf(root, path, false) catch return false;
     defer place.close();
     const fd = posix.openatZ(place.dir, &place.name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return false;
-    _ = linux.close(fd);
+    _ = sys.close(fd);
     return true;
 }
 
 fn check(rc: usize) !void {
-    const e = posix.errno(rc);
+    const e = sys.errno(rc);
     // Only something somebody else put there, as names here are new.
     if (e == .EXIST) return error.Changed;
     if (e != .SUCCESS) return errorOf(e);
 }
 
-fn errorOf(e: linux.E) error{ FileNotFound, NotDir, AccessDenied, NoSpaceLeft, ReadOnlyFileSystem, IsBusy, Unexpected } {
+fn errorOf(e: sys.E) error{ FileNotFound, NotDir, AccessDenied, NoSpaceLeft, ReadOnlyFileSystem, IsBusy, Unexpected } {
     return switch (e) {
         .NOENT => error.FileNotFound,
         .NOTDIR, .LOOP => error.NotDir,
@@ -2039,7 +2028,7 @@ fn quoted(a: Allocator, text: []const u8) ![]const u8 {
     return out.items;
 }
 
-fn nanoseconds(time: linux.statx_timestamp) i96 {
+fn nanoseconds(time: sys.Timestamp) i96 {
     return @as(i96, time.sec) * std.time.ns_per_s + time.nsec;
 }
 
@@ -2053,10 +2042,8 @@ pub fn fileClock(io: Io) i96 {
 /// one written after. Now the first is always earlier and the second never.
 pub fn nextTick(io: Io) i96 {
     const now = fileClock(io);
-    var time: linux.timespec = undefined;
     for (0..100) |_| {
-        if (posix.errno(linux.clock_gettime(.REALTIME_COARSE, &time)) != .SUCCESS) return now;
-        const tick = @as(i96, time.sec) * std.time.ns_per_s + time.nsec;
+        const tick = sys.fileClockNs() orelse return now;
         if (tick > now) return tick;
         var none: [0]posix.pollfd = .{};
         _ = posix.poll(&none, 1) catch return now;
@@ -2360,7 +2347,7 @@ test "ignored files, nested repositories and large files are never at risk" {
 }
 
 test "files in a folder the snapshot couldn't open aren't taken for new ones" {
-    if (linux.geteuid() == 0) return error.SkipZigTest;
+    if (sys.geteuid() == 0) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -2469,9 +2456,9 @@ test "a file the turn only moved into view isn't removed" {
     var r = try f.repo();
     // Only where the file system knows when a file was made.
     const root = try r.openRoot();
-    defer _ = linux.close(root);
+    defer _ = sys.close(root);
     const now = try r.look(root, "new");
-    if (!now.file.stat.mask.BTIME) return error.SkipZigTest;
+    if (now.file.stat.btime == null) return error.SkipZigTest;
     const plan, const outcome = try f.undo(&before, &after);
     try expectPaths(&.{ "a", "b", "new" }, outcome.restored.items);
     try expectPaths(&.{ "env.bak", "notes", "out/o" }, plan.left);
@@ -2495,7 +2482,7 @@ test "a renamed file's only copy stays when its old name can't come back" {
 }
 
 test "a rename out of a folder that turned read-only loses nothing" {
-    if (linux.geteuid() == 0) return error.SkipZigTest;
+    if (sys.geteuid() == 0) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -2578,7 +2565,7 @@ test "older files from another file system, and hard links, aren't removed" {
 }
 
 test "what a failed undo can't put back is in the backup, and nothing stray in the tree" {
-    if (linux.geteuid() == 0) return error.SkipZigTest;
+    if (sys.geteuid() == 0) return error.SkipZigTest;
     for ([_]bool{ false, true }) |bare| {
         var f: Fixture = undefined;
         try f.init();
@@ -2688,8 +2675,8 @@ test "a file the turn renamed and then edited goes once its old name is back" {
     var after = try f.takeSince(.after, fileClock(testing.io));
     var r = try f.repo();
     const root = try r.openRoot();
-    defer _ = linux.close(root);
-    if (!(try r.look(root, "moved")).file.stat.mask.BTIME) return error.SkipZigTest;
+    defer _ = sys.close(root);
+    if ((try r.look(root, "moved")).file.stat.btime == null) return error.SkipZigTest;
     // Someone has since taken this one's old name, so it can't go back.
     try f.sh("printf theirs > mine");
     const plan, const outcome = try f.undo(&before, &after);
@@ -2729,8 +2716,8 @@ test "a file whose place in the index an ignored one has taken isn't mistaken fo
     var after = try f.takeSince(.after, fileClock(testing.io));
     var r = try f.repo();
     const root = try r.openRoot();
-    defer _ = linux.close(root);
-    if (!(try r.look(root, "env")).file.stat.mask.BTIME) return error.SkipZigTest;
+    defer _ = sys.close(root);
+    if ((try r.look(root, "env")).file.stat.btime == null) return error.SkipZigTest;
     const plan, _ = try f.undo(&before, &after);
     try expectPaths(&.{ "env", "linked" }, plan.left);
     try testing.expectEqualStrings("key211", try f.ask("cat env a b"));
@@ -2746,7 +2733,7 @@ test "a file that grew huge, or never stops growing, counts as changed" {
     var after = try f.take(.after);
     var r = try f.repo();
     const root = try r.openRoot();
-    defer _ = linux.close(root);
+    defer _ = sys.close(root);
     try f.sh("truncate -s 101M a");
     try testing.expect(try r.look(root, "a") == .other);
     const plan = try r.plan(&before, &after);
@@ -2754,7 +2741,7 @@ test "a file that grew huge, or never stops growing, counts as changed" {
     try expectPaths(&.{"a"}, plan.left);
     r.grows = .{ .file = try f.tmp.dir.openFile(testing.io, "repo/log", .{ .mode = .write_only }) };
     defer r.grows.?.file.close(testing.io);
-    _ = linux.lseek(r.grows.?.file.handle, 0, linux.SEEK.END);
+    _ = sys.lseek(r.grows.?.file.handle, 0, sys.SEEK.END);
     try testing.expect(try r.look(root, "log") == .other);
     try testing.expect(r.grows.?.times <= 2);
 }
@@ -2775,7 +2762,7 @@ test "folders that can't be tidied up don't hide what was undone" {
         // As when the question was up for longer than git may take.
         r.deadline = 0;
         // Git's output has nowhere to go, as on a full disk.
-        if (broken) for (0..9) |n| try Io.Dir.cwd().createDir(testing.io, try std.fmt.allocPrint(a, "{s}/io-{d}-{d}.out", .{ f.dir, linux.getpid(), r.count + n }), private_dir);
+        if (broken) for (0..9) |n| try Io.Dir.cwd().createDir(testing.io, try std.fmt.allocPrint(a, "{s}/io-{d}-{d}.out", .{ f.dir, sys.getpid(), r.count + n }), private_dir);
         const outcome = try r.restore(&before, plan.items);
         try testing.expectEqual(@as(usize, 4), outcome.restored.items.len + outcome.left.items.len + outcome.failed.items.len);
         try testing.expect(outcome.backup != null);
@@ -2842,7 +2829,7 @@ test "undo never follows a symlink out of the repository" {
 }
 
 test "a failure partway says which files came back and which didn't" {
-    if (linux.geteuid() == 0) return error.SkipZigTest;
+    if (sys.geteuid() == 0) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();

@@ -4,12 +4,21 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const tui = b.addModule("tui", .{
-        .root_source_file = b.path("src/tui.zig"),
+    // Its own module, because the terminal, the program and the vfs helper
+    // all need the kernel and none of them should know which one it is.
+    const sys = b.addModule("sys", .{
+        .root_source_file = b.path("src/sys.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const imports: []const std.Build.Module.Import = &.{.{ .name = "tui", .module = tui }};
+    const sys_import: []const std.Build.Module.Import = &.{.{ .name = "sys", .module = sys }};
+    const tui = b.addModule("tui", .{
+        .root_source_file = b.path("src/tui.zig"),
+        .imports = sys_import,
+        .target = target,
+        .optimize = optimize,
+    });
+    const imports: []const std.Build.Module.Import = &.{ .{ .name = "tui", .module = tui }, .{ .name = "sys", .module = sys } };
 
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -28,7 +37,7 @@ pub fn build(b: *std.Build) void {
     short.step.dependOn(&installed.step);
     b.getInstallStep().dependOn(&short.step);
 
-    const vfs_mod = b.createModule(.{ .root_source_file = b.path("src/cinnamon_vfs.zig"), .target = target, .optimize = optimize });
+    const vfs_mod = b.createModule(.{ .root_source_file = b.path("src/cinnamon_vfs.zig"), .imports = sys_import, .target = target, .optimize = optimize });
     const vfs_exe = b.addExecutable(.{ .name = "cinnamon-vfs", .root_module = vfs_mod });
     b.installArtifact(vfs_exe);
 
@@ -68,6 +77,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const tui_tests = b.addTest(.{ .name = "tui-test", .root_module = tui });
     test_step.dependOn(&b.addRunArtifact(tui_tests).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "sys-test", .root_module = sys })).step);
     const radar = b.createModule(.{ .root_source_file = b.path("scripts/model_radar.zig"), .target = b.graph.host });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "model-radar-test", .root_module = radar })).step);
 }

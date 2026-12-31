@@ -1,6 +1,7 @@
 //! Single-threaded Linux terminal session. stdin and the writer (stdout) must
 //! refer to the same tty. The caller owns the writer and the event loop.
 const std = @import("std");
+const sys = @import("sys");
 const posix = std.posix;
 const terminal = @import("terminal.zig");
 const events = @import("events.zig");
@@ -74,11 +75,11 @@ pub const Session = struct {
     /// Focus reports would do the same each time it's clicked, and
     /// bracketed paste would wrap whatever is pasted next.
     pub fn restore(s: *const Session) void {
-        if (frames.interrupted()) _ = std.os.linux.write(1, frames.end_mark, frames.end_mark.len);
-        if (s.link_pointer) _ = std.os.linux.write(1, text_pointer, text_pointer.len);
-        if (s.mouse_on) _ = std.os.linux.write(1, mouse_off, mouse_off.len);
-        if (s.focus_on) _ = std.os.linux.write(1, focus_off, focus_off.len);
-        if (s.paste_on) _ = std.os.linux.write(1, paste_off, paste_off.len);
+        if (frames.interrupted()) _ = sys.write(1, frames.end_mark, frames.end_mark.len);
+        if (s.link_pointer) _ = sys.write(1, text_pointer, text_pointer.len);
+        if (s.mouse_on) _ = sys.write(1, mouse_off, mouse_off.len);
+        if (s.focus_on) _ = sys.write(1, focus_off, focus_off.len);
+        if (s.paste_on) _ = sys.write(1, paste_off, paste_off.len);
         posix.tcsetattr(0, .NOW, s.original) catch {};
     }
 
@@ -324,7 +325,5 @@ pub const Session = struct {
 };
 
 pub fn milliseconds() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    if (std.os.linux.clock_gettime(.MONOTONIC, &ts) != 0) unreachable;
-    return ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000);
+    return sys.monotonicMs();
 }

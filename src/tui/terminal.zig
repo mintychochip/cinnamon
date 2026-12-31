@@ -1,7 +1,7 @@
 //! Inline terminal primitives. The application owns scrollback; a Region owns
 //! only the live rows below it. No alternate screen, timers or worker thread.
 const std = @import("std");
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const Writer = std.Io.Writer;
 
@@ -16,45 +16,36 @@ pub const Size = struct {
 };
 
 pub fn size() Size {
-    var ws: posix.winsize = undefined;
-    const rc = linux.ioctl(1, linux.T.IOCGWINSZ, @intFromPtr(&ws));
-    if (posix.errno(rc) != .SUCCESS) return .{ .cols = 80, .rows = 24 };
+    const ws = sys.windowSize(1) orelse return .{ .cols = 80, .rows = 24 };
     return .{
         .cols = if (ws.col > 0) ws.col else 80,
         .rows = if (ws.row > 0) ws.row else 24,
     };
 }
 
-/// Scope the signal mask to the input loop so subprocesses inherit it unchanged.
+/// The signal mask is scoped to the input loop, so subprocesses inherit it
+/// unchanged. How a resize becomes something to poll is `sys`'s problem.
 pub const Input = struct {
-    fd: posix.fd_t,
-    previous: posix.sigset_t,
+    resize: sys.ResizeWatch,
 
     pub fn init() !Input {
-        var mask = posix.sigemptyset();
-        posix.sigaddset(&mask, .WINCH);
-        const fd = try posix.signalfd(-1, &mask, linux.SFD.CLOEXEC);
-        var previous: posix.sigset_t = undefined;
-        posix.sigprocmask(posix.SIG.BLOCK, &mask, &previous);
-        return .{ .fd = fd, .previous = previous };
+        return .{ .resize = try sys.ResizeWatch.init() };
     }
 
     pub fn deinit(input: Input) void {
-        posix.sigprocmask(posix.SIG.SETMASK, &input.previous, null);
-        _ = linux.close(input.fd);
+        input.resize.deinit();
     }
 
     /// `wake` is another descriptor to stop for; -1 is none.
     pub fn wait(input: Input, timeout_ms: i32, wake: posix.fd_t) !enum { key, resize, timeout, wake } {
         var fds = [_]posix.pollfd{
             .{ .fd = 0, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = input.fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = input.resize.fd, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = wake, .events = posix.POLL.IN, .revents = 0 },
         };
         if (try posix.poll(&fds, timeout_ms) == 0) return .timeout;
         if (fds[1].revents != 0) {
-            var info: linux.signalfd_siginfo = undefined;
-            _ = try posix.read(input.fd, std.mem.asBytes(&info));
+            input.resize.drain();
             return .resize;
         }
         return if (fds[0].revents != 0) .key else .wake;

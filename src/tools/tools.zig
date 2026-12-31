@@ -1,7 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const secrets = @import("../ui/secrets.zig");
 const interrupt = @import("../core/interrupt.zig");
@@ -380,10 +380,8 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
         child.kill(io);
     }
 
-    const rc = linux.pidfd_open(pid, 0);
-    if (posix.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
-    const pidfd: posix.fd_t = @intCast(rc);
-    defer _ = linux.close(pidfd);
+    const pidfd = sys.childExitFd(pid) orelse return error.PidfdUnavailable;
+    defer _ = sys.close(pidfd);
 
     const pipe = child.stdout.?.handle;
     const progress_pipe = child.stderr.?.handle;
@@ -524,7 +522,7 @@ const Lines = struct {
 
 fn stop(arena: Allocator, io: Io, pid: i32, own_group: bool) void {
     if (own_group) {
-        _ = linux.kill(-pid, .KILL);
+        _ = sys.kill(-pid, .KILL);
     } else killTree(arena, io, pid);
 }
 
@@ -565,7 +563,7 @@ pub fn killTree(arena: Allocator, io: Io, root: i32) void {
     var n = targets.items.len;
     while (n > 0) {
         n -= 1;
-        _ = linux.kill(targets.items[n], .KILL);
+        _ = sys.kill(targets.items[n], .KILL);
     }
 }
 
@@ -750,9 +748,7 @@ pub const CompactOutput = struct {
 };
 
 fn nowMs() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
+    return sys.monotonicMs();
 }
 
 const testing = std.testing;
@@ -930,7 +926,7 @@ test "a timeout kills grandchildren, in a group or a subagent's tree" {
         const pid = try std.fmt.parseInt(i32, r.text[0..std.mem.findScalar(u8, r.text, '\n').?], 10);
         // Its new parent reaps it asynchronously.
         const deadline = nowMs() + 2000;
-        while (posix.errno(linux.kill(pid, @fromBackingInt(@as(u32, 0)))) == .SUCCESS) {
+        while (sys.errno(sys.kill(pid, @fromBackingInt(@as(u32, 0)))) == .SUCCESS) {
             if (nowMs() > deadline) return error.GrandchildSurvived;
         }
     }

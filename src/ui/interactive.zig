@@ -1,6 +1,7 @@
 //! Interactive cinnamon session: local commands and agent turns.
 
 const std = @import("std");
+const sys = @import("sys");
 const Allocator = std.mem.Allocator;
 const tui = @import("tui");
 const marker_margin = @import("output.zig").marker_margin;
@@ -1457,7 +1458,7 @@ fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connec
     state.evidence_goal = goal.snapshot();
     state.typed = try std.mem.concat(arena, u8, &.{ ed.term.bytes[ed.term.head..ed.term.tail], ed.deferred.items[ed.deferred_at..] });
     const fd = try reload.store(arena, agent.io, state);
-    defer _ = std.os.linux.close(fd);
+    defer _ = sys.close(fd);
     connection.dropWindowJob(agent.gpa, agent);
     if (agent.out.servers) |servers| servers.stop();
     history.stop();

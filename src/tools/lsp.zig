@@ -9,7 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const tui = @import("tui");
 const change = @import("change.zig");
@@ -82,9 +82,7 @@ const max_capture_bytes = 1024 * 1024;
 const capture_wait_s = 120;
 
 fn nowMs() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+    return sys.monotonicMs();
 }
 
 const Server = struct {
@@ -194,16 +192,14 @@ pub const Pool = struct {
             .pgid = 0,
         });
         // A full pipe must not block: the server may be blocked on its own.
-        const flags = linux.fcntl(child.stdin.?.handle, linux.F.GETFL, 0);
-        const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
-        if (posix.errno(flags) != .SUCCESS or posix.errno(linux.fcntl(child.stdin.?.handle, linux.F.SETFL, flags | nonblock)) != .SUCCESS) {
+        if (!sys.setNonBlocking(child.stdin.?.handle)) {
             child.kill(p.io);
             return error.NoPipe;
         }
         p.servers[i] = .{ .child = child, .arena = .init(p.gpa) };
         const root = try fileUri(arena, try workingDir(arena, p.io));
         try p.send(arena, &p.servers[i].?, .{ .id = 1, .method = "initialize", .params = .{
-            .processId = linux.getpid(),
+            .processId = sys.getpid(),
             .rootUri = root,
             .workspaceFolders = .{.{ .uri = root, .name = "project" }},
             .initializationOptions = try std.json.parseFromSliceLeaky(Value, arena, defs[i].options, .{}),
@@ -255,8 +251,8 @@ pub const Pool = struct {
             _ = try posix.poll(&fds, @intCast(left));
             if (fds[1].revents != 0) try p.fill(s);
             if (fds[0].revents == 0) continue;
-            const rc = linux.write(fds[0].fd, text[sent..].ptr, text.len - sent);
-            switch (posix.errno(rc)) {
+            const rc = sys.write(fds[0].fd, text[sent..].ptr, text.len - sent);
+            switch (sys.errno(rc)) {
                 .SUCCESS => sent += rc,
                 .AGAIN, .INTR => {},
                 else => return error.Closed,

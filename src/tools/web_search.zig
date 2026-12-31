@@ -10,6 +10,7 @@
 //! relaxed and noted instead of erasing every result.
 
 const std = @import("std");
+const sys = @import("sys");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
@@ -887,8 +888,8 @@ const HttpResponse = struct {
 fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) void {
     var sent: usize = 0;
     while (sent < bytes.len) {
-        const rc = std.os.linux.write(fd, bytes[sent..].ptr, bytes.len - sent);
-        switch (std.posix.errno(rc)) {
+        const rc = sys.write(fd, bytes[sent..].ptr, bytes.len - sent);
+        switch (sys.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) return;
                 sent += rc;
@@ -900,9 +901,7 @@ fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) void {
 }
 
 fn monotonicMs() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
+    return sys.monotonicMs();
 }
 
 fn httpRequestInner(
@@ -965,21 +964,21 @@ fn httpRequest(
     }
 
     var pipe_fds: [2]std.posix.fd_t = undefined;
-    if (std.posix.errno(std.os.linux.pipe2(&pipe_fds, .{ .CLOEXEC = true })) != .SUCCESS) {
+    if (sys.errno(sys.pipeCloexec(&pipe_fds)) != .SUCCESS) {
         return httpRequestInner(ctx, provider, method, url, headers, body, content_type, accept, user_agent);
     }
     const read_fd = pipe_fds[0];
     const write_fd = pipe_fds[1];
 
-    const pid_rc = std.os.linux.fork();
-    const pid_err = std.posix.errno(pid_rc);
+    const pid_rc = sys.fork();
+    const pid_err = sys.errno(pid_rc);
     if (pid_err != .SUCCESS) {
-        _ = std.os.linux.close(read_fd);
-        _ = std.os.linux.close(write_fd);
+        _ = sys.close(read_fd);
+        _ = sys.close(write_fd);
         return httpRequestInner(ctx, provider, method, url, headers, body, content_type, accept, user_agent);
     }
     if (pid_rc == 0) {
-        _ = std.os.linux.close(read_fd);
+        _ = sys.close(read_fd);
         // Fresh client inside child so parent's pool stays untouched.
         var child_auth = ctx.e.auth.*;
         child_auth.client = .{ .allocator = ctx.e.gpa, .io = ctx.e.io };
@@ -996,17 +995,17 @@ fn httpRequest(
             writeAllFd(write_fd, &hdr);
             writeAllFd(write_fd, msg[0..@min(msg.len, 1024)]);
         }
-        _ = std.os.linux.close(write_fd);
-        std.os.linux.exit_group(0);
+        _ = sys.close(write_fd);
+        sys.exitNow(0);
     }
 
-    const pid: std.os.linux.pid_t = @intCast(pid_rc);
-    _ = std.os.linux.close(write_fd);
-    defer _ = std.os.linux.close(read_fd);
+    const pid: sys.pid_t = @intCast(pid_rc);
+    _ = sys.close(write_fd);
+    defer _ = sys.close(read_fd);
 
-    const pidfd_rc = std.os.linux.pidfd_open(pid, 0);
-    if (std.posix.errno(pidfd_rc) != .SUCCESS) {
-        // Fallback: wait synchronously if pidfd is unavailable.
+    const pidfd_or_null = sys.childExitFd(pid);
+    if (pidfd_or_null == null) {
+        // Fallback: wait synchronously if the child's exit can't be watched.
         var buf: std.ArrayList(u8) = .empty;
         var tmp: [8192]u8 = undefined;
         while (buf.items.len < max_response_bytes + 4) {
@@ -1015,11 +1014,11 @@ fn httpRequest(
             try buf.appendSlice(ctx.e.arena, tmp[0..n]);
         }
         var status: i32 = 0;
-        _ = std.os.linux.waitpid(pid, &status, 0);
+        _ = sys.waitpid(pid, &status, 0);
         return decodeChildResult(ctx, provider, buf.items);
     }
-    const pidfd: std.posix.fd_t = @intCast(pidfd_rc);
-    defer _ = std.os.linux.close(pidfd);
+    const pidfd = pidfd_or_null.?;
+    defer _ = sys.close(pidfd);
 
     const deadline = monotonicMs() + @as(i64, timeout_ms);
     var out: std.ArrayList(u8) = .empty;
@@ -1033,7 +1032,7 @@ fn httpRequest(
         const left = deadline - monotonicMs();
         if (left <= 0) {
             timed_out = true;
-            _ = std.os.linux.kill(pid, .KILL);
+            _ = sys.kill(pid, .KILL);
             break;
         }
         const wait_ms: i32 = @intCast(@min(left, std.math.maxInt(i32)));
@@ -1062,7 +1061,7 @@ fn httpRequest(
         }
     }
     var status: i32 = 0;
-    _ = std.os.linux.waitpid(pid, &status, 0);
+    _ = sys.waitpid(pid, &status, 0);
     if (timed_out) {
         return ctx.fail(null, "{s} timed out after {d}s.", .{ provider.label(), @max(1, timeout_ms / 1000) });
     }
@@ -2415,7 +2414,7 @@ test "auto chain falls back past failing provider to next available one" {
     defer server.deinit(testing.io);
     const port = server.socket.address.getPort();
 
-    const pid = std.os.linux.fork();
+    const pid = sys.fork();
     if (pid == 0) {
         // Child: respond 429 for first request (Brave), 200 HTML for second (DDG).
         for (0..2) |idx| {
@@ -2431,7 +2430,7 @@ test "auto chain falls back past failing provider to next available one" {
             const ctype = if (idx == 0) "application/json" else "text/html";
             var resp_buf: [512]u8 = undefined;
             const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status_line, ctype, body.len, body }) catch std.process.exit(3);
-            _ = std.os.linux.write(stream.socket.handle, reply.ptr, reply.len);
+            _ = sys.write(stream.socket.handle, reply.ptr, reply.len);
         }
         std.process.exit(0);
     }
@@ -2460,7 +2459,7 @@ test "auto chain falls back past failing provider to next available one" {
     };
     const r = try run(&e, .{ .query = "zig programming" });
     var status: i32 = 0;
-    _ = std.os.linux.waitpid(@intCast(pid), &status, 0);
+    _ = sys.waitpid(@intCast(pid), &status, 0);
 
     try testing.expect(r.ok);
     try testing.expect(std.mem.find(u8, r.text, "Zig Home") != null);
@@ -2679,7 +2678,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
     defer server.deinit(testing.io);
     const port = server.socket.address.getPort();
 
-    const pid = std.os.linux.fork();
+    const pid = sys.fork();
     if (pid == 0) {
         for (cases) |c| {
             var stream = server.accept(testing.io) catch std.process.exit(10);
@@ -2694,7 +2693,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
             if (std.mem.find(u8, body, c.required_substr) == null) std.process.exit(23);
             var resp_buf: [1024]u8 = undefined;
             const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ c.ctype, c.resp_body.len, c.resp_body }) catch std.process.exit(13);
-            _ = std.os.linux.write(stream.socket.handle, reply.ptr, reply.len);
+            _ = sys.write(stream.socket.handle, reply.ptr, reply.len);
         }
         // Final request: Exa MCP without EXA_API_KEY.
         {
@@ -2710,7 +2709,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
             const mcp_body = "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: M\\nURL: https://m.example\\nText: ok\"}]}}";
             var resp_buf: [512]u8 = undefined;
             const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ mcp_body.len, mcp_body }) catch std.process.exit(13);
-            _ = std.os.linux.write(stream.socket.handle, reply.ptr, reply.len);
+            _ = sys.write(stream.socket.handle, reply.ptr, reply.len);
         }
         std.process.exit(0);
     }
@@ -2765,7 +2764,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
     try testing.expect(std.mem.find(u8, mcp_r.text, "https://m.example") != null);
 
     var status: i32 = 0;
-    _ = std.os.linux.waitpid(@intCast(pid), &status, 0);
+    _ = sys.waitpid(@intCast(pid), &status, 0);
     try testing.expectEqual(@as(i32, 0), status);
 }
 
@@ -2779,7 +2778,7 @@ test "hung provider times out and auto chain falls back to next provider" {
     defer server.deinit(testing.io);
     const port = server.socket.address.getPort();
 
-    const pid = std.os.linux.fork();
+    const pid = sys.fork();
     if (pid == 0) {
         // First request (Brave): accept and hold open without replying so the
         // client must hit its per-provider timeout to reach the fallback.
@@ -2795,7 +2794,7 @@ test "hung provider times out and auto chain falls back to next provider" {
         const body = "<div class=\"result\"><a class=\"result__a\" href=\"https://fallback.example\">Fallback Hit</a></div>";
         var resp_buf: [512]u8 = undefined;
         const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch std.process.exit(4);
-        _ = std.os.linux.write(stream.socket.handle, reply.ptr, reply.len);
+        _ = sys.write(stream.socket.handle, reply.ptr, reply.len);
         std.process.exit(0);
     }
 
@@ -2826,7 +2825,7 @@ test "hung provider times out and auto chain falls back to next provider" {
     const r = try run(&e, .{ .query = "timeout test" });
     const elapsed = monotonicMs() - start;
     var status: i32 = 0;
-    _ = std.os.linux.waitpid(@intCast(pid), &status, 0);
+    _ = sys.waitpid(@intCast(pid), &status, 0);
 
     try testing.expect(r.ok);
     try testing.expect(std.mem.find(u8, r.text, "Fallback Hit") != null);

@@ -10,7 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const context_mark = @import("compact.zig").context_mark;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const config = @import("../config/config.zig");
 const Recent = @import("../core/evidence.zig").Recent;
@@ -93,14 +93,14 @@ pub const Inbox = struct {
         const dir = try directory(arena, env);
         const handle = try openDir(io, dir);
         defer handle.close(io);
-        const id = try std.fmt.allocPrint(arena, "{d}", .{linux.getpid()});
+        const id = try std.fmt.allocPrint(arena, "{d}", .{sys.getpid()});
         const before = if (carried) readInfo(arena, io, handle, id) else null;
         // Left by a process that was killed and had this pid.
         forget(io, handle, id);
         const fd = try socket();
-        errdefer _ = linux.close(fd);
+        errdefer _ = sys.close(fd);
         const address = try addressOf(handle, id);
-        if (posix.errno(linux.bind(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.BindFailed;
+        if (sys.errno(sys.bind(fd, @ptrCast(&address), @sizeOf(sys.sockaddr.un))) != .SUCCESS) return error.BindFailed;
         errdefer forget(io, handle, id);
         const box: Inbox = .{ .gpa = gpa, .io = io, .dir = dir, .id = id, .fd = fd };
         var info: Info = before orelse .{
@@ -121,7 +121,7 @@ pub const Inbox = struct {
         const handle = openDir(box.io, box.dir) catch return;
         defer handle.close(box.io);
         forget(box.io, handle, box.id);
-        _ = linux.close(box.fd);
+        _ = sys.close(box.fd);
     }
 
     /// Marks a turn's start or end. A conversation's first task also names
@@ -168,8 +168,8 @@ pub const Inbox = struct {
         } else |_| {}
         const buf = try arena.alloc(u8, max_packet);
         while (messages.items.len < max_batch) {
-            const rc = linux.recvfrom(box.fd, buf.ptr, buf.len, linux.MSG.DONTWAIT, null, null);
-            switch (posix.errno(rc)) {
+            const rc = sys.recvfrom(box.fd, buf.ptr, buf.len, sys.MSG.DONTWAIT, null, null);
+            switch (sys.errno(rc)) {
                 .SUCCESS => {},
                 .INTR => continue,
                 else => break,
@@ -203,15 +203,15 @@ fn openDir(io: Io, path: []const u8) !Io.Dir {
 }
 
 fn socket() !posix.fd_t {
-    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
-    if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const rc = sys.socket(sys.AF.UNIX, sys.SOCK.DGRAM | sys.SOCK.CLOEXEC | sys.SOCK.NONBLOCK, 0);
+    if (sys.errno(rc) != .SUCCESS) return error.SocketFailed;
     return @intCast(rc);
 }
 
 /// Through the open directory, because a socket path holds only 108 bytes
 /// and a state directory can be deeper than that.
-fn addressOf(dir: Io.Dir, id: []const u8) !linux.sockaddr.un {
-    var address: linux.sockaddr.un = .{ .path = @splat(0) };
+fn addressOf(dir: Io.Dir, id: []const u8) !sys.sockaddr.un {
+    var address: sys.sockaddr.un = .{ .path = @splat(0) };
     _ = std.fmt.bufPrint(address.path[0 .. address.path.len - 1], "/proc/self/fd/{d}/{s}.sock", .{ dir.handle, id }) catch return error.NameTooLong;
     return address;
 }
@@ -245,8 +245,8 @@ fn readInfo(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8) ?Info {
 fn connect(dir: Io.Dir, id: []const u8) !?posix.fd_t {
     const address = try addressOf(dir, id);
     const fd = try socket();
-    if (posix.errno(linux.connect(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.un))) == .SUCCESS) return fd;
-    _ = linux.close(fd);
+    if (sys.errno(sys.connect(fd, @ptrCast(&address), @sizeOf(sys.sockaddr.un))) == .SUCCESS) return fd;
+    _ = sys.close(fd);
     return null;
 }
 
@@ -255,9 +255,9 @@ const DeliverError = error{ Gone, Full, TooLong, OutOfMemory, NameTooLong, Socke
 /// Queues a message on a running agent's socket.
 fn deliver(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8, message: Message) DeliverError!void {
     const fd = try connect(dir, id) orelse return error.Gone;
-    defer _ = linux.close(fd);
+    defer _ = sys.close(fd);
     const packet = try std.json.Stringify.valueAlloc(arena, message, .{});
-    while (true) switch (posix.errno(linux.sendto(fd, packet.ptr, packet.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0))) {
+    while (true) switch (sys.errno(sys.sendto(fd, packet.ptr, packet.len, sys.MSG.DONTWAIT | sys.MSG.NOSIGNAL, null, 0))) {
         .SUCCESS => break,
         .INTR => {},
         .AGAIN => return error.Full,
@@ -300,7 +300,7 @@ fn agents(arena: Allocator, io: Io, dir: Io.Dir) ![]Info {
             forget(io, dir, id);
             continue;
         };
-        _ = linux.close(fd);
+        _ = sys.close(fd);
         try found.append(arena, readInfo(arena, io, dir, id) orelse continue);
     }
     std.mem.sort(Info, found.items, {}, struct {
@@ -635,9 +635,9 @@ test "inbox routes only to one other live editor in this workspace" {
 
     // A second socket lets us exercise ambiguity and delivery in one process.
     const fd = try socket();
-    defer _ = linux.close(fd);
+    defer _ = sys.close(fd);
     const address = try addressOf(dir, "11");
-    try t.expect(posix.errno(linux.bind(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.un))) == .SUCCESS);
+    try t.expect(sys.errno(sys.bind(fd, @ptrCast(&address), @sizeOf(sys.sockaddr.un))) == .SUCCESS);
     var peer: Info = .{ .id = "11", .name = "peer", .cwd = cwd, .recent = recent };
     try publish(arena, t.io, box.dir, peer);
     _ = env.swapRemove(id_variable);

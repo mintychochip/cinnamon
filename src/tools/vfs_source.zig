@@ -5,7 +5,7 @@
 //! link out of it. So every component is opened without following links and
 //! nothing is resolved by path a second time.
 const std = @import("std");
-const linux = std.os.linux;
+const sys = @import("sys");
 const Io = std.Io;
 const Str = []const u8;
 
@@ -38,63 +38,63 @@ const Copy = struct {
             if (std.mem.eql(u8, part, bad)) return error.@"invalid Git path";
         };
         var folder = c.base;
-        var dir = try open(linux.AT.FDCWD, ".", .{ .DIRECTORY = true, .CLOEXEC = true });
-        defer _ = linux.close(dir);
+        var dir = try open(sys.AT.FDCWD, ".", .{ .DIRECTORY = true, .CLOEXEC = true });
+        defer _ = sys.close(dir);
         parts.reset();
         var name = parts.next().?;
         while (parts.next()) |next| : (name = next) {
             const sub = open(dir, name, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }) catch |err| return ifGone(err);
-            _ = linux.close(dir);
+            _ = sys.close(dir);
             dir = sub;
             folder = try std.fmt.allocPrint(c.arena, "{s}/{s}", .{ folder, name });
             const slot = try c.folders.getOrPut(c.arena, folder);
             if (slot.found_existing) continue;
             slot.value_ptr.* = (try stat(dir, "")).mode;
             try c.charge(0);
-            _ = try check(linux.mkdirat(linux.AT.FDCWD, &try std.posix.toPosixPath(folder), 0o700));
+            _ = try check(sys.mkdirat(sys.AT.FDCWD, &try std.posix.toPosixPath(folder), 0o700));
         }
         const info = stat(dir, name) catch |err| return ifGone(err);
         const dest = try std.posix.toPosixPath(try std.fmt.allocPrint(c.arena, "{s}/{s}", .{ folder, name }));
-        switch (info.mode & linux.S.IFMT) {
-            linux.S.IFDIR => {}, // A gitlink, or a file replaced by a directory.
-            linux.S.IFLNK => {
+        switch (info.mode & sys.S.IFMT) {
+            sys.S.IFDIR => {}, // A gitlink, or a file replaced by a directory.
+            sys.S.IFLNK => {
                 try c.charge(info.size);
                 var target: [max_path]u8 = undefined;
-                const n = try check(linux.readlinkat(dir, &try std.posix.toPosixPath(name), &target, target.len - 1));
+                const n = try check(sys.readlinkat(dir, &try std.posix.toPosixPath(name), &target, target.len - 1));
                 target[n] = 0;
-                _ = try check(linux.symlinkat(target[0..n :0], linux.AT.FDCWD, &dest));
+                _ = try check(sys.symlinkat(target[0..n :0], sys.AT.FDCWD, &dest));
             },
-            linux.S.IFREG => {
+            sys.S.IFREG => {
                 try c.charge(info.size);
                 const src = try open(dir, name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
-                defer _ = linux.close(src);
+                defer _ = sys.close(src);
                 const now = try stat(src, "");
-                if (now.ino != info.ino or now.dev_major != info.dev_major or now.dev_minor != info.dev_minor) return error.@"file replaced";
-                const out = try check(linux.openat(linux.AT.FDCWD, &dest, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
-                defer _ = linux.close(@intCast(out));
+                if (now.ino != info.ino or now.dev != info.dev) return error.@"file replaced";
+                const out = try check(sys.openat(sys.AT.FDCWD, &dest, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
+                defer _ = sys.close(@intCast(out));
                 try copyData(src, @intCast(out), info.size);
-                _ = try check(linux.fchmod(@intCast(out), info.mode & 0o777));
+                _ = try check(sys.fchmod(@intCast(out), info.mode & 0o777));
             },
             else => return error.@"unsupported file",
         }
     }
 
-    fn copyData(src: linux.fd_t, out: linux.fd_t, size: u64) !void {
+    fn copyData(src: sys.fd_t, out: sys.fd_t, size: u64) !void {
         var buf: [128 * 1024]u8 = undefined;
         var left = size;
         while (left > 0) {
-            const n = try check(linux.read(src, &buf, @intCast(@min(left, buf.len))));
+            const n = try check(sys.read(src, &buf, @intCast(@min(left, buf.len))));
             if (n == 0) return error.@"file shortened";
             var done: usize = 0;
-            while (done < n) done += try check(linux.write(out, buf[done..].ptr, n - done));
+            while (done < n) done += try check(sys.write(out, buf[done..].ptr, n - done));
             left -= n;
         }
     }
 
     fn run(c: *Copy, names: *Io.Reader) !void {
         at = c.base;
-        try c.folders.put(c.arena, c.base, (try stat(linux.AT.FDCWD, ".")).mode);
-        _ = try check(linux.mkdirat(linux.AT.FDCWD, &try std.posix.toPosixPath(c.base), 0o700));
+        try c.folders.put(c.arena, c.base, (try stat(sys.AT.FDCWD, ".")).mode);
+        _ = try check(sys.mkdirat(sys.AT.FDCWD, &try std.posix.toPosixPath(c.base), 0o700));
         while (names.takeDelimiterInclusive(0)) |name| {
             // The buffer is about to be reused, and folders keep their names.
             try c.copy(try c.arena.dupe(u8, name[0 .. name.len - 1]));
@@ -107,14 +107,14 @@ const Copy = struct {
         // Tells removal that some directories need their write bit back first.
         for (c.folders.values()) |mode| if (mode & 0o700 != 0o700) {
             const marker = try std.fmt.allocPrint(c.arena, "{s}.readonly", .{c.base});
-            _ = linux.close(@intCast(try check(linux.openat(linux.AT.FDCWD, &try std.posix.toPosixPath(marker), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600))));
+            _ = sys.close(@intCast(try check(sys.openat(sys.AT.FDCWD, &try std.posix.toPosixPath(marker), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600))));
             break;
         };
         // Children first: a parent may lose the bit that lets us reach them.
         var i = c.folders.count();
         while (i > 0) {
             i -= 1;
-            _ = try check(linux.fchmodat(linux.AT.FDCWD, &try std.posix.toPosixPath(c.folders.keys()[i]), c.folders.values()[i] & 0o777));
+            _ = try check(sys.fchmodat(sys.AT.FDCWD, &try std.posix.toPosixPath(c.folders.keys()[i]), c.folders.values()[i] & 0o777));
         }
     }
 };
@@ -128,7 +128,7 @@ fn ifGone(err: anyerror) !void {
 }
 
 fn check(rc: usize) !usize {
-    return switch (linux.errno(rc)) {
+    return switch (sys.errno(rc)) {
         .SUCCESS => rc,
         .NOENT => error.NOENT,
         .NOTDIR => error.NOTDIR,
@@ -140,15 +140,15 @@ fn check(rc: usize) !usize {
     };
 }
 
-fn open(dir: linux.fd_t, name: Str, flags: linux.O) !linux.fd_t {
-    return @intCast(try check(linux.openat(dir, &try std.posix.toPosixPath(name), flags, 0)));
+fn open(dir: sys.fd_t, name: Str, flags: sys.O) !sys.fd_t {
+    return @intCast(try check(sys.openat(dir, &try std.posix.toPosixPath(name), flags, 0)));
 }
 
 /// The entry itself, never a link's target. An empty name is the descriptor.
-fn stat(dir: linux.fd_t, name: Str) !linux.Statx {
-    var info: linux.Statx = undefined;
-    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | @as(u32, if (name.len == 0) linux.AT.EMPTY_PATH else 0);
-    _ = try check(linux.statx(dir, &try std.posix.toPosixPath(name), flags, .BASIC_STATS, &info));
+fn stat(dir: sys.fd_t, name: Str) !sys.Stat {
+    var info: sys.Stat = undefined;
+    const flags: u32 = sys.AT.SYMLINK_NOFOLLOW | @as(u32, if (name.len == 0) sys.AT.EMPTY_PATH else 0);
+    _ = try check(sys.statAt(dir, &try std.posix.toPosixPath(name), flags, &info));
     return info;
 }
 

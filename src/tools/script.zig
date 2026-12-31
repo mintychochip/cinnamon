@@ -9,6 +9,7 @@
 //! can't drift apart.
 
 const std = @import("std");
+const sys = @import("sys");
 const actions = @import("actions.zig");
 const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
@@ -2062,7 +2063,7 @@ fn execute(context: Context, arena: Allocator, io: Io, args: ExecuteArgs) !tools
     // second loop to keep in step with the first.
     // Through /proc, so a rebuild that replaces the file mid-session can't
     // pull the helpers out from under it: this stays the running binary.
-    const exe = try std.fmt.allocPrint(arena, "/proc/{d}/exe", .{std.os.linux.getpid()});
+    const exe = try std.fmt.allocPrint(arena, "/proc/{d}/exe", .{sys.getpid()});
     return executeWith(context, arena, io, exe, args.script, args.timeout);
 }
 

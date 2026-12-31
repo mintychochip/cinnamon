@@ -7,7 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const tools = @import("../tools/tools.zig");
 const decide = @import("../tools/decide.zig");
@@ -20,8 +20,8 @@ const max_reply = 64 * 1024 * 1024;
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
     var rest = bytes;
     while (rest.len > 0) {
-        const rc = linux.write(fd, rest.ptr, rest.len);
-        switch (posix.errno(rc)) {
+        const rc = sys.write(fd, rest.ptr, rest.len);
+        switch (sys.errno(rc)) {
             .SUCCESS => rest = rest[rc..],
             .INTR => {},
             else => return error.Closed,
@@ -68,7 +68,7 @@ pub fn host(gpa: Allocator, arena: Allocator, io: Io, dir: []const u8) !u8 {
     posix.sigaction(.PIPE, &ignore, null);
     var opened = try Io.Dir.cwd().createDirPathOpen(io, dir, .{ .permissions = @fromBackingInt(@as(posix.mode_t, 0o700)) });
     opened.close(io);
-    const path = try std.fmt.allocPrint(arena, "{s}/{d}.sock", .{ dir, linux.getpid() });
+    const path = try std.fmt.allocPrint(arena, "{s}/{d}.sock", .{ dir, sys.getpid() });
     Io.Dir.cwd().deleteFile(io, path) catch {};
     const address: Io.net.UnixAddress = try .init(path);
     var server = try address.listen(io, .{});
@@ -91,7 +91,7 @@ pub fn host(gpa: Allocator, arena: Allocator, io: Io, dir: []const u8) !u8 {
             const mine = std.fmt.bufPrint(&buf, "{{\"id\":{d},", .{id}) catch unreachable;
             if (client) |fd| if (std.mem.startsWith(u8, reply, mine)) {
                 writeFrame(fd, &.{reply}) catch {};
-                _ = linux.close(fd);
+                _ = sys.close(fd);
                 client = null;
             };
             continue;
@@ -99,15 +99,15 @@ pub fn host(gpa: Allocator, arena: Allocator, io: Io, dir: []const u8) !u8 {
         if (fds[1].revents == 0) continue;
         if (client) |fd| {
             // It has nothing more to say, so this is the caller leaving.
-            _ = linux.close(fd);
+            _ = sys.close(fd);
             client = null;
             continue;
         }
-        const rc = linux.accept4(server.socket.handle, null, null, linux.SOCK.CLOEXEC);
-        if (posix.errno(rc) != .SUCCESS) continue;
+        const rc = sys.acceptCloexec(server.socket.handle);
+        if (sys.errno(rc) != .SUCCESS) continue;
         const fd: posix.fd_t = @intCast(rc);
         const request = readFrame(gpa, fd) catch {
-            _ = linux.close(fd);
+            _ = sys.close(fd);
             continue;
         };
         defer gpa.free(request);
@@ -139,10 +139,10 @@ fn connect(arena: Allocator, io: Io, dir_path: []const u8) !?posix.fd_t {
         };
         const fd = stream.socket.handle;
         if (best == null or stat.mtime.nanoseconds > newest) {
-            if (best) |old| _ = linux.close(old);
+            if (best) |old| _ = sys.close(old);
             best = fd;
             newest = stat.mtime.nanoseconds;
-        } else _ = linux.close(fd);
+        } else _ = sys.close(fd);
     }
     return best;
 }
@@ -228,7 +228,7 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
     }
     const fd = try connect(arena, io, try Trace.statePath(arena, env, "browser")) orelse
         return tools.failure(arena, "no browser is connected. The user needs a running Chrome, Chromium or Brave with cinnamon's extension; `cmn browser install` sets it up", .{});
-    defer _ = linux.close(fd);
+    defer _ = sys.close(fd);
     try writeFrame(fd, &.{try std.json.Stringify.valueAlloc(arena, args, .{})});
     const reply = try std.json.parseFromSliceLeaky(Reply, arena, try readFrame(arena, fd), .{ .ignore_unknown_fields = true });
     if (!reply.ok and scoped and std.mem.eql(u8, reply.text, "see m.browser usage"))
@@ -291,8 +291,7 @@ fn chosen(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Envi
             choice.* = .{ .key = candidate.id, .meaning = clean[0..@min(220, clean.len)] };
         }
         const state = try std.fmt.allocPrint(arena, "Goal: {s}\nPage: {s} {s}", .{ query.query, list.title, list.url });
-        const picked = if (pool.len == 1) pool[0].id else try decide.choose(gpa, arena, io, env, state,
-            "Which part of the page is the one the goal needs?", choices, 0.4);
+        const picked = if (pool.len == 1) pool[0].id else try decide.choose(gpa, arena, io, env, state, "Which part of the page is the one the goal needs?", choices, 0.4);
         var wanted = pool[0..@min(3, pool.len)];
         if (picked) |id| for (pool, 0..) |candidate, i| {
             if (std.mem.eql(u8, candidate.id, id)) wanted = pool[i .. i + 1];
@@ -335,6 +334,5 @@ test "node ids and goals tell apart, and form values stay out" {
     const arena = state.allocator();
     for ([_][]const u8{ "12", "r4", "1.2", "1.r4", "1.frame" }) |id| try testing.expect(nodeId(id));
     for ([_][]const u8{ "checkout", "read full", "r", "1.2.3", "" }) |word| try testing.expect(!nodeId(word));
-    try testing.expectEqualStrings("[3 text \"Email\"] [4 button \"Go\"]",
-        try redact(arena, "[3 text \"Email\" = \"a@example.com\"] [4 button \"Go\"]"));
+    try testing.expectEqualStrings("[3 text \"Email\"] [4 button \"Go\"]", try redact(arena, "[3 text \"Email\" = \"a@example.com\"] [4 button \"Go\"]"));
 }

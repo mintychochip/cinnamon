@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 
 pub const Kind = enum { read, write, edit };
@@ -110,7 +110,7 @@ pub fn encode(arena: Allocator, change: Change, depth: u8) ![]const u8 {
         },
     }
     var out: std.ArrayList(u8) = .empty;
-    try out.print(arena, "{t}\t{d}\t{d}\t{d}\t{d}\t", .{ change.kind, linux.getpid(), depth, line, change.end });
+    try out.print(arena, "{t}\t{d}\t{d}\t{d}\t{d}\t", .{ change.kind, sys.getpid(), depth, line, change.end });
     try appendField(&out, arena, change.path, 300);
     try out.print(arena, "\t{d}\t{d}", .{ old.len, new.len });
     try appendLines(&out, arena, '-', old[0..@min(old.len, max_removed)], max_report / 2);
@@ -145,14 +145,13 @@ pub fn send(arena: Allocator, env: *const std.process.Environ.Map, change: Chang
     const depth = std.fmt.parseInt(u8, env.get("CINNAMON_AGENT_DEPTH") orelse "0", 10) catch 0;
     if (depth > 0 and change.kind == .read) return;
     // The script may have pointed fd 3 at a file of its own.
-    const get_pipe_size = 1032;
-    if (posix.errno(linux.fcntl(3, get_pipe_size, 0)) != .SUCCESS) return;
+    if (!sys.isPipe(3)) return;
     const report = encode(arena, change, depth) catch return;
     const line = std.mem.concat(arena, u8, &.{ report, "\n" }) catch return;
     // Room for PIPE_BUF bytes means this write can't block the script.
     var fds = [_]posix.pollfd{.{ .fd = 3, .events = posix.POLL.OUT, .revents = 0 }};
     if ((posix.poll(&fds, send_wait_ms) catch return) == 0 or fds[0].revents & posix.POLL.OUT == 0) return;
-    _ = linux.write(3, line.ptr, line.len);
+    _ = sys.write(3, line.ptr, line.len);
 }
 
 pub const Report = struct {

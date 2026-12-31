@@ -9,7 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
@@ -52,7 +52,7 @@ pub const Link = struct {
         if (l.child) |*child| {
             if (child.stdin) |file| file.close(io);
             if (child.stdout) |file| file.close(io);
-            _ = linux.kill(child.id.?, .TERM);
+            _ = sys.kill(child.id.?, .TERM);
             l.child = null;
         }
         l.forget(gpa);

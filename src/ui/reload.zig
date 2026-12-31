@@ -2,7 +2,7 @@
 //! carry the conversation across. Same pid and terminal, new code.
 
 const std = @import("std");
-const linux = std.os.linux;
+const sys = @import("sys");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const auth = @import("../provider/auth.zig");
@@ -79,8 +79,8 @@ pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
 
 /// The descriptor deliberately survives exec.
 pub fn store(arena: Allocator, io: Io, state: State) !i32 {
-    const fd = try std.posix.memfd_create("cinnamon-reload", 0);
-    errdefer _ = linux.close(fd);
+    const fd = try sys.anonymousFd("cinnamon-reload", false);
+    errdefer _ = sys.close(fd);
     const text = try std.json.Stringify.valueAlloc(arena, state, .{});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fdPath(arena, fd), .data = text });
     return fd;
@@ -89,7 +89,7 @@ pub fn store(arena: Allocator, io: Io, state: State) !i32 {
 pub fn load(arena: Allocator, io: Io, fd: i32) !State {
     const text = try Io.Dir.cwd().readFileAlloc(io, try fdPath(arena, fd), arena, .limited(max_state_bytes));
     // Tools and subagents mustn't inherit the conversation.
-    _ = linux.close(fd);
+    _ = sys.close(fd);
     return std.json.parseFromSliceLeaky(State, arena, text, .{});
 }
 

@@ -3309,15 +3309,15 @@ test "a region retransmits only changed rows and erases shrinkage" {
 }
 
 test "typeahead drafts the next prompt and queues one submit at a time" {
-    const linux = std.os.linux;
+    const sys = @import("sys");
     var buf: [4096]u8 = undefined;
     var w = Writer.fixed(&buf);
     var e = testEditor(&w);
     defer e.freeAllocations();
     var fds: [2]std.posix.fd_t = undefined;
-    try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
-    defer _ = linux.close(fds[0]);
-    defer _ = linux.close(fds[1]);
+    try std.testing.expectEqual(@as(usize, 0), sys.pipe(&fds));
+    defer _ = sys.close(fds[0]);
+    defer _ = sys.close(fds[1]);
     e.input_fd = fds[0];
 
     // The submitted line outlives the draft it came from: a turn runs on
@@ -3326,7 +3326,7 @@ test "typeahead drafts the next prompt and queues one submit at a time" {
     const line = try e.takeLine();
     try std.testing.expectEqualStrings("", e.text.items);
     var bytes: []const u8 = "next one";
-    _ = linux.write(fds[1], bytes.ptr, bytes.len);
+    _ = sys.write(fds[1], bytes.ptr, bytes.len);
     try e.pollInput();
     try std.testing.expectEqualStrings("first prompt", line);
     try std.testing.expectEqualStrings("next one", e.text.items);
@@ -3335,7 +3335,7 @@ test "typeahead drafts the next prompt and queues one submit at a time" {
     // The drain stops at the queued Enter. What followed it belongs to
     // the prompt after, byte for byte.
     bytes = "\rlater still\r";
-    _ = linux.write(fds[1], bytes.ptr, bytes.len);
+    _ = sys.write(fds[1], bytes.ptr, bytes.len);
     try e.pollInput();
     try std.testing.expectEqual(Editor.Action.submit, e.queued.?);
     try std.testing.expectEqualStrings("next one", e.text.items);
@@ -3350,35 +3350,35 @@ test "typeahead drafts the next prompt and queues one submit at a time" {
     // An Enter that completes a command isn't a submit, queued or not.
     e.setChoices(&.{.{ .text = "/help", .description = "List commands" }});
     bytes = "/he\r";
-    _ = linux.write(fds[1], bytes.ptr, bytes.len);
+    _ = sys.write(fds[1], bytes.ptr, bytes.len);
     try e.pollInput();
     try std.testing.expectEqualStrings("/help", e.text.items);
     try std.testing.expect(e.queued == null);
     bytes = "\r";
-    _ = linux.write(fds[1], bytes.ptr, bytes.len);
+    _ = sys.write(fds[1], bytes.ptr, bytes.len);
     try e.pollInput();
     try std.testing.expectEqual(Editor.Action.submit, e.queued.?);
 }
 
 test "an arrow prefix queues a draft for after the turn and shows it" {
     const testing = std.testing;
-    const linux = std.os.linux;
+    const sys = @import("sys");
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var e = testEditor(&out.writer);
     defer e.freeAllocations();
     e.chrome = .{ .placeholder = "ask", .footer_left = "model", .queue_style = .{ .bold = true } };
     var fds: [2]std.posix.fd_t = undefined;
-    try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
-    defer _ = linux.close(fds[0]);
-    defer _ = linux.close(fds[1]);
+    try testing.expectEqual(@as(usize, 0), sys.pipe(&fds));
+    defer _ = sys.close(fds[0]);
+    defer _ = sys.close(fds[1]);
     e.input_fd = fds[0];
     const helpers = struct {
         fn accept(text: []const u8) bool {
             return text[0] != '/';
         }
         fn send(ed: *Editor, fd: std.posix.fd_t, bytes: []const u8) !void {
-            _ = linux.write(fd, bytes.ptr, bytes.len);
+            _ = sys.write(fd, bytes.ptr, bytes.len);
             try ed.pollInput();
         }
         fn shows(ed: *Editor, rows: usize, text: []const u8) !bool {
@@ -3513,7 +3513,7 @@ test "command palette owns paste and Escape, tolerates tiny frames and choice re
 
 test "a modal behind a queued command can't consume earlier typeahead" {
     const testing = std.testing;
-    const linux = std.os.linux;
+    const sys = @import("sys");
     const Fake = struct {
         open: bool = false,
         seen: [8]u8 = undefined,
@@ -3551,9 +3551,9 @@ test "a modal behind a queued command can't consume earlier typeahead" {
     var e = testEditor(&out.writer);
     defer e.freeAllocations();
     var fds: [2]std.posix.fd_t = undefined;
-    try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
-    defer _ = linux.close(fds[0]);
-    defer _ = linux.close(fds[1]);
+    try testing.expectEqual(@as(usize, 0), sys.pipe(&fds));
+    defer _ = sys.close(fds[0]);
+    defer _ = sys.close(fds[1]);
     e.input_fd = fds[0];
     var fake: Fake = .{};
     e.modal = .{ .ctx = &fake, .submit = Fake.submit, .active = Fake.active, .polling = Fake.polling, .event = Fake.event, .render = Fake.render };
@@ -3564,20 +3564,20 @@ test "a modal behind a queued command can't consume earlier typeahead" {
     defer testing.allocator.free(first);
     @memcpy(first[0..5], "/new\r");
     @memset(first[5..], 'a');
-    _ = linux.write(fds[1], first.ptr, first.len);
+    _ = sys.write(fds[1], first.ptr, first.len);
     try e.pollInput();
     try testing.expectEqual(Editor.Action.submit, e.queued.?);
     const second = try testing.allocator.alloc(u8, 3001);
     defer testing.allocator.free(second);
     @memset(second[0..3000], 'b');
     second[3000] = '\r';
-    _ = linux.write(fds[1], second.ptr, second.len);
+    _ = sys.write(fds[1], second.ptr, second.len);
 
     fake.open = true;
     try e.pollInput();
     try testing.expectEqual(@as(usize, 0), fake.len);
     const answer = "y\rpost";
-    _ = linux.write(fds[1], answer.ptr, answer.len);
+    _ = sys.write(fds[1], answer.ptr, answer.len);
     try e.pollInput();
     try testing.expectEqualStrings("y\r", fake.seen[0..fake.len]);
     try testing.expectEqualStrings("/new", e.text.items);
@@ -3599,7 +3599,7 @@ test "a modal behind a queued command can't consume earlier typeahead" {
 
 test "focus reports update the session and reach neither the draft nor a modal" {
     const testing = std.testing;
-    const linux = std.os.linux;
+    const sys = @import("sys");
     const Fake = struct {
         open: bool = false,
         events: usize = 0,
@@ -3624,15 +3624,15 @@ test "focus reports update the session and reach neither the draft nor a modal" 
     var e = testEditor(&out.writer);
     defer e.freeAllocations();
     var fds: [2]std.posix.fd_t = undefined;
-    try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
-    defer _ = linux.close(fds[0]);
-    defer _ = linux.close(fds[1]);
+    try testing.expectEqual(@as(usize, 0), sys.pipe(&fds));
+    defer _ = sys.close(fds[0]);
+    defer _ = sys.close(fds[1]);
     e.input_fd = fds[0];
     var fake: Fake = .{};
     e.modal = .{ .ctx = &fake, .submit = Fake.submit, .active = Fake.active, .polling = Fake.polling, .event = Fake.event, .render = Fake.render };
     const type_ = struct {
         fn type_(ed: *Editor, fd: std.posix.fd_t, bytes: []const u8) !void {
-            _ = linux.write(fd, bytes.ptr, bytes.len);
+            _ = sys.write(fd, bytes.ptr, bytes.len);
             try ed.pollInput();
         }
     }.type_;

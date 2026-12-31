@@ -4,7 +4,7 @@
 //! the answer without spending a model turn.
 
 const std = @import("std");
-const linux = std.os.linux;
+const sys = @import("sys");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const auth = @import("../provider/auth.zig");
@@ -75,23 +75,23 @@ fn layaRunning(env: *const std.process.Environ.Map) bool {
     var path_buf: [256]u8 = undefined;
     const path = uri.path.toRaw(&path_buf) catch return false;
 
-    const created = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
-    if (linux.errno(created) != .SUCCESS) return false;
+    const created = sys.socket(sys.AF.INET, sys.SOCK.STREAM | sys.SOCK.CLOEXEC | sys.SOCK.NONBLOCK, 0);
+    if (sys.errno(created) != .SUCCESS) return false;
     const fd: i32 = @intCast(created);
-    defer _ = linux.close(fd);
-    const address: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, uri.port orelse 80), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-    switch (linux.errno(linux.connect(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in)))) {
+    defer _ = sys.close(fd);
+    const address: sys.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, uri.port orelse 80), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    switch (sys.errno(sys.connect(fd, @ptrCast(&address), @sizeOf(sys.sockaddr.in)))) {
         .SUCCESS, .INPROGRESS => {},
         else => return false,
     }
     var buf: [2048]u8 = undefined;
     const request = std.fmt.bufPrint(&buf, "GET {s}/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{path}) catch return false;
     if (!ready(fd, std.posix.POLL.OUT)) return false;
-    if (linux.errno(linux.sendto(fd, request.ptr, request.len, linux.MSG.NOSIGNAL, null, 0)) != .SUCCESS) return false;
+    if (sys.errno(sys.sendto(fd, request.ptr, request.len, sys.MSG.NOSIGNAL, null, 0)) != .SUCCESS) return false;
     var len: usize = 0;
     while (len < buf.len and ready(fd, std.posix.POLL.IN)) {
-        const n = linux.read(fd, buf[len..].ptr, buf.len - len);
-        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        const n = sys.read(fd, buf[len..].ptr, buf.len - len);
+        if (sys.errno(n) != .SUCCESS or n == 0) break;
         len += n;
         if (std.mem.find(u8, buf[0..len], "\"loaded\"") != null) return std.mem.startsWith(u8, buf[0..len], "HTTP/1.1 200");
     }

@@ -8,7 +8,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const config = @import("../config/config.zig");
 const inbox = @import("../agent/inbox.zig");
@@ -59,7 +59,7 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
     var env: std.ArrayList([]const u8) = .empty;
     for (t.env.keys(), t.env.values()) |key, value| try env.appendSlice(a, &.{ key, value });
     const dir = try inbox.directory(a, script_env);
-    const path = try std.fmt.allocPrint(a, "{s}/job-{d}", .{ dir, linux.getpid() });
+    const path = try std.fmt.allocPrint(a, "{s}/job-{d}", .{ dir, sys.getpid() });
     try config.save(t.io, path, try std.json.Stringify.valueAlloc(a, Spec{
         .name = name,
         .command = text,
@@ -73,7 +73,7 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
 
     // Through /proc, which still works after a build replaced the binary.
     // This process outlasts the exec, since it waits for the file to go.
-    const exe = try std.fmt.allocPrint(a, "/proc/{d}/exe", .{linux.getpid()});
+    const exe = try std.fmt.allocPrint(a, "/proc/{d}/exe", .{sys.getpid()});
     const cwd = try std.process.currentPathAlloc(t.io, a);
     const runner = [_][]const u8{ exe, "--cinnamon-tool", "term-job", path };
     const r = try t.run(try std.mem.concat(a, []const u8, &.{
@@ -105,7 +105,7 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     const pane = try std.fmt.allocPrint(arena, "={s}:", .{spec.name});
     // Ctrl-C is for the command. A handler, because exec resets one, while
     // the command would inherit an ignored signal.
-    const act: posix.Sigaction = .{ .handler = .{ .handler = leaveToCommand }, .mask = posix.sigemptyset(), .flags = linux.SA.RESTART };
+    const act: posix.Sigaction = .{ .handler = .{ .handler = leaveToCommand }, .mask = posix.sigemptyset(), .flags = sys.SA.RESTART };
     posix.sigaction(.INT, &act, null);
     posix.sigaction(.QUIT, &act, null);
     _ = try t.run(&.{ "set-option", "-t", pane, "@cinnamon_job", running });

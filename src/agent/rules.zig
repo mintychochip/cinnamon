@@ -5,7 +5,7 @@
 //! only if its own folder is trusted too.
 
 const std = @import("std");
-const linux = std.os.linux;
+const sys = @import("sys");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -35,7 +35,7 @@ pub const Trust = struct {
 };
 
 const File = struct { path: []const u8, text: []const u8 };
-const Identity = struct { major: u32, minor: u32, inode: u64 };
+const Identity = struct { dev: u64, inode: u64 };
 
 /// `here` is the open directory at `cwd`. Its own file is an error when it
 /// can't be read, and `failed` names it. One further up may be somebody
@@ -54,7 +54,7 @@ pub fn load(arena: Allocator, io: Io, here: Io.Dir, cwd: []const u8, trust: ?Tru
     // further up counts where it's closest and therefore strongest.
     while (true) {
         const local = dir.len == cwd.len;
-        const chosen = try choose(arena, if (local) here.handle else linux.AT.FDCWD, if (local) "" else dir);
+        const chosen = try choose(arena, if (local) here.handle else sys.AT.FDCWD, if (local) "" else dir);
         const path = try std.fs.path.join(arena, &.{ dir, chosen });
         if (local) failed.* = path;
         const allowed = local or (if (trust) |t| t.allows(t.ctx, dir) else false);
@@ -114,23 +114,23 @@ pub fn repositoryRoot(arena: Allocator, io: Io, cwd: []const u8) ![]const u8 {
 /// Which file speaks for `dir`, by its directory entries alone. An AGENTS.md
 /// that can't be read still wins, so the problem is reported, not hidden.
 fn choose(arena: Allocator, at: i32, dir: []const u8) ![]const u8 {
-    var stat: linux.Statx = undefined;
+    var stat: sys.Stat = undefined;
     const first = try std.fs.path.joinZ(arena, &.{ dir, name });
-    switch (linux.errno(linux.statx(at, first, 0, .BASIC_STATS, &stat))) {
-        .SUCCESS => if (stat.size > 0 or stat.mode & linux.S.IFMT != linux.S.IFREG) return name,
+    switch (sys.errno(sys.statAt(at, first, 0, &stat))) {
+        .SUCCESS => if (stat.size > 0 or stat.mode & sys.S.IFMT != sys.S.IFREG) return name,
         .NOENT => {},
         else => return name,
     }
     const second = try std.fs.path.joinZ(arena, &.{ dir, other_name });
-    return if (linux.errno(linux.statx(at, second, 0, .BASIC_STATS, &stat)) == .NOENT) name else other_name;
+    return if (sys.errno(sys.statAt(at, second, 0, &stat)) == .NOENT) name else other_name;
 }
 
 /// Whether there's a file with something in it that wasn't read by another
 /// path. This only looks at the directory entry.
 fn unseen(arena: Allocator, path: []const u8, seen: []const Identity) !bool {
-    var stat: linux.Statx = undefined;
-    if (linux.errno(linux.statx(linux.AT.FDCWD, try arena.dupeSentinel(u8, path, 0), 0, .BASIC_STATS, &stat)) != .SUCCESS or stat.size == 0) return false;
-    const id: Identity = .{ .major = stat.dev_major, .minor = stat.dev_minor, .inode = stat.ino };
+    var stat: sys.Stat = undefined;
+    if (sys.errno(sys.statAt(sys.AT.FDCWD, try arena.dupeSentinel(u8, path, 0), 0, &stat)) != .SUCCESS or stat.size == 0) return false;
+    const id: Identity = .{ .dev = stat.dev, .inode = stat.ino };
     for (seen) |other| if (std.meta.eql(id, other)) return false;
     return true;
 }
@@ -142,10 +142,10 @@ fn read(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, seen: *std.Arra
         else => |e| return e,
     };
     defer file.close(io);
-    var stat: linux.Statx = undefined;
+    var stat: sys.Stat = undefined;
     // Without an identity the worst case is reading the same text twice.
-    if (linux.statx(file.handle, "", linux.AT.EMPTY_PATH, .BASIC_STATS, &stat) == 0) {
-        const id: Identity = .{ .major = stat.dev_major, .minor = stat.dev_minor, .inode = stat.ino };
+    if (sys.statAt(file.handle, "", sys.AT.EMPTY_PATH, &stat) == 0) {
+        const id: Identity = .{ .dev = stat.dev, .inode = stat.ino };
         for (seen.items) |other| if (std.meta.eql(id, other)) return null;
         try seen.append(arena, id);
     }

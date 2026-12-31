@@ -7,7 +7,7 @@
 //! a random token and it listens on loopback only.
 
 const std = @import("std");
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -23,19 +23,19 @@ const poll_ms = 1000;
 // -- Sending ------------------------------------------------------------
 
 var fd: i32 = -1;
-var address: linux.sockaddr.un = undefined;
-var address_len: linux.socklen_t = 0;
+var address: sys.sockaddr.un = undefined;
+var address_len: sys.socklen_t = 0;
 
-fn socketAddress(path: []const u8) ?struct { linux.sockaddr.un, linux.socklen_t } {
-    var un: linux.sockaddr.un = .{ .path = @splat(0) };
+fn socketAddress(path: []const u8) ?struct { sys.sockaddr.un, sys.socklen_t } {
+    var un: sys.sockaddr.un = .{ .path = @splat(0) };
     if (path.len >= un.path.len) return null;
     @memcpy(un.path[0..path.len], path);
-    return .{ un, @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1) };
+    return .{ un, @intCast(@offsetOf(sys.sockaddr.un, "path") + path.len + 1) };
 }
 
 fn dgram() ?i32 {
-    const made = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
-    return if (linux.errno(made) == .SUCCESS) @intCast(made) else null;
+    const made = sys.socket(sys.AF.UNIX, sys.SOCK.DGRAM | sys.SOCK.CLOEXEC | sys.SOCK.NONBLOCK, 0);
+    return if (sys.errno(made) == .SUCCESS) @intCast(made) else null;
 }
 
 /// Without this, `send` does nothing.
@@ -50,11 +50,11 @@ pub fn send(comptime name: []const u8, data: anytype) void {
     if (fd < 0) return;
     var buf: [max_event]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    w.print("{{\"ev\":\"" ++ name ++ "\",\"id\":{d},\"data\":", .{linux.getpid()}) catch return;
+    w.print("{{\"ev\":\"" ++ name ++ "\",\"id\":{d},\"data\":", .{sys.getpid()}) catch return;
     std.json.Stringify.value(data, .{}, &w) catch return;
     w.writeByte('}') catch return;
     const bytes = w.buffered();
-    _ = linux.sendto(fd, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, @ptrCast(&address), address_len);
+    _ = sys.sendto(fd, bytes.ptr, bytes.len, sys.MSG.NOSIGNAL | sys.MSG.DONTWAIT, @ptrCast(&address), address_len);
 }
 
 /// The start of a text, cut between characters.
@@ -79,7 +79,7 @@ const Server = struct {
     running: std.ArrayList(i64) = .empty,
 
     fn drop(s: *Server, i: usize) void {
-        _ = linux.close(s.clients.items[i].fd);
+        _ = sys.close(s.clients.items[i].fd);
         _ = s.clients.swapRemove(i);
     }
 
@@ -129,8 +129,8 @@ const Server = struct {
     /// Returns whether to keep the connection.
     fn answer(s: *Server, client: *Client) bool {
         var buf: [8192]u8 = undefined;
-        const n = linux.read(client.fd, &buf, buf.len);
-        if (linux.errno(n) != .SUCCESS or n == 0 or client.streaming) return false;
+        const n = sys.read(client.fd, &buf, buf.len);
+        if (sys.errno(n) != .SUCCESS or n == 0 or client.streaming) return false;
         var words = std.mem.tokenizeScalar(u8, buf[0 .. std.mem.findScalar(u8, buf[0..n], '\r') orelse n], ' ');
         const get = std.mem.eql(u8, words.next() orelse "", "GET");
         const target = words.next() orelse "";
@@ -158,14 +158,14 @@ const Server = struct {
 fn writeAll(to: i32, bytes: []const u8) bool {
     var sent: usize = 0;
     while (sent < bytes.len) {
-        const n = linux.sendto(to, bytes[sent..].ptr, bytes.len - sent, linux.MSG.NOSIGNAL, null, 0);
-        if (linux.errno(n) != .SUCCESS or n == 0) return false;
+        const n = sys.sendto(to, bytes[sent..].ptr, bytes.len - sent, sys.MSG.NOSIGNAL, null, 0);
+        if (sys.errno(n) != .SUCCESS or n == 0) return false;
         sent += n;
     }
     return true;
 }
 
-fn openBrowser(arena: Allocator, io: Io, url: []const u8) ?linux.pid_t {
+fn openBrowser(arena: Allocator, io: Io, url: []const u8) ?sys.pid_t {
     const argv = @import("../core/optional_tool.zig").argv(arena, io, &.{ "xdg-open", url }) catch return null;
     const child = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return null;
     return child.id;
@@ -184,19 +184,19 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
     };
     try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
     const inbox = dgram() orelse return error.SocketFailed;
-    if (linux.errno(linux.connect(inbox, @ptrCast(&un), len)) == .SUCCESS) {
+    if (sys.errno(sys.connect(inbox, @ptrCast(&un), len)) == .SUCCESS) {
         try err.writeAll("cinnamon: another cmn watch is already running; use its page or stop it first\n");
         try err.flush();
         return 1;
     }
     // Whatever is there was left behind by a watcher that stopped.
     Io.Dir.cwd().deleteFile(io, path) catch {};
-    if (linux.errno(linux.bind(inbox, @ptrCast(&un), len)) != .SUCCESS) {
+    if (sys.errno(sys.bind(inbox, @ptrCast(&un), len)) != .SUCCESS) {
         try err.print("cinnamon: can't listen on {s}\n", .{path});
         try err.flush();
         return 1;
     }
-    _ = linux.chmod(@ptrCast(&un.path), 0o600);
+    _ = sys.chmod(@ptrCast(&un.path), 0o600);
 
     var loopback = try Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try loopback.listen(io, .{});
@@ -227,8 +227,8 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
         // our opener, and never block the event loop waiting for it.
         if (opener) |pid| {
             var status: i32 = undefined;
-            const rc = linux.waitpid(pid, &status, linux.W.NOHANG);
-            if (rc != 0 and linux.errno(rc) != .INTR) opener = null;
+            const rc = sys.waitpid(pid, &status, sys.W.NOHANG);
+            if (rc != 0 and sys.errno(rc) != .INTR) opener = null;
         }
         try s.reap();
         fds.clearRetainingCapacity();
@@ -244,14 +244,14 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
         }
         if (fds.items[0].revents != 0) while (true) {
             var buf: [max_event]u8 = undefined;
-            const n = linux.read(inbox, &buf, buf.len);
-            if (linux.errno(n) != .SUCCESS) break;
+            const n = sys.read(inbox, &buf, buf.len);
+            if (sys.errno(n) != .SUCCESS) break;
             try s.receive(buf[0..n]);
         };
         if (fds.items[1].revents != 0) {
             const stream = listener.accept(io) catch continue;
-            const wait: linux.timeval = .{ .sec = 1, .usec = 0 };
-            _ = linux.setsockopt(stream.socket.handle, linux.SOL.SOCKET, linux.SO.SNDTIMEO, @ptrCast(&wait), @sizeOf(linux.timeval));
+            const wait: sys.timeval = .{ .sec = 1, .usec = 0 };
+            _ = sys.setsockopt(stream.socket.handle, sys.SOL.SOCKET, sys.SO.SNDTIMEO, @ptrCast(&wait), @sizeOf(sys.timeval));
             if (s.clients.items.len >= 64) s.drop(0);
             try s.clients.append(gpa, .{ .fd = stream.socket.handle });
         }

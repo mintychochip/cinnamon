@@ -8,7 +8,7 @@
 //! nor hit a later turn.
 
 const std = @import("std");
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -66,24 +66,24 @@ pub fn startReader() !Io.File {
     const act: posix.Sigaction = .{ .handler = .{ .handler = canceled }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.USR1, &act, null);
     var fds: [2]i32 = undefined;
-    if (posix.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
-    const parent = linux.getpid();
-    const rc = linux.fork();
-    if (posix.errno(rc) != .SUCCESS) return error.ForkFailed;
+    if (sys.errno(sys.pipeCloexec(&fds)) != .SUCCESS) return error.PipeFailed;
+    const parent = sys.getpid();
+    const rc = sys.fork();
+    if (sys.errno(rc) != .SUCCESS) return error.ForkFailed;
     if (rc == 0) {
-        _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(posix.SIG.KILL), 0, 0, 0);
-        _ = linux.close(fds[0]);
-        if (linux.getppid() == parent) forward(parent, fds[1]) catch {};
+        sys.dieWithParent();
+        _ = sys.close(fds[0]);
+        if (sys.getppid() == parent) forward(parent, fds[1]) catch {};
         // The client is gone or the line was unusable: end the turn, and
         // the closed pipe then ends the server.
-        if (linux.getppid() == parent) _ = linux.kill(parent, .USR1);
-        linux.exit_group(0);
+        if (sys.getppid() == parent) _ = sys.kill(parent, .USR1);
+        sys.exitNow(0);
     }
-    _ = linux.close(fds[1]);
-    const none = linux.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (posix.errno(none) == .SUCCESS) {
-        _ = linux.dup2(@intCast(none), 0);
-        _ = linux.close(@intCast(none));
+    _ = sys.close(fds[1]);
+    const none = sys.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (sys.errno(none) == .SUCCESS) {
+        _ = sys.dup2(@intCast(none), 0);
+        _ = sys.close(@intCast(none));
     }
     return .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
 }
@@ -99,7 +99,7 @@ fn forward(parent: i32, to: i32) !void {
         while (std.mem.findScalar(u8, rest, '\n')) |at| {
             try line.appendSlice(gpa, rest[0 .. at + 1]);
             rest = rest[at + 1 ..];
-            if (stops(line.items)) _ = linux.kill(parent, .USR1);
+            if (stops(line.items)) _ = sys.kill(parent, .USR1);
             // The agent is busy running the script that asked.
             if (answers(line.items)) {
                 line.clearRetainingCapacity();
@@ -116,8 +116,8 @@ fn forward(parent: i32, to: i32) !void {
 fn writeAll(fd: i32, bytes: []const u8) !void {
     var rest = bytes;
     while (rest.len > 0) {
-        const rc = linux.write(fd, rest.ptr, rest.len);
-        switch (posix.errno(rc)) {
+        const rc = sys.write(fd, rest.ptr, rest.len);
+        switch (sys.errno(rc)) {
             .SUCCESS => rest = rest[rc..],
             .INTR => {},
             else => return error.WriteFailed,

@@ -5,6 +5,7 @@
 //! ChatGPT and OpenRouter, and GitHub's device flow for Copilot.
 
 const std = @import("std");
+const sys = @import("sys");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
@@ -827,8 +828,8 @@ const Callback = struct {
     fn respond(fd: std.posix.fd_t, status: []const u8, body: []const u8) void {
         var head: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&head, "HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, body.len }) catch return;
-        _ = std.os.linux.write(fd, text.ptr, text.len);
-        _ = std.os.linux.write(fd, body.ptr, body.len);
+        _ = sys.write(fd, text.ptr, text.len);
+        _ = sys.write(fd, body.ptr, body.len);
     }
 };
 

@@ -19,6 +19,7 @@
 //! photo around to draw it in a hundred columns helps nobody.
 
 const std = @import("std");
+const sys = @import("sys");
 const canvas = @import("canvas.zig");
 const terminal = @import("terminal.zig");
 const Svg = @import("svg.zig").Svg;
@@ -52,7 +53,7 @@ var next_id: u24 = 0;
 
 pub fn imageId() u24 {
     if (next_id == 0) {
-        const pid: u32 = @intCast(std.os.linux.getpid());
+        const pid: u32 = @intCast(sys.getpid());
         next_id = @truncate(pid *% 2654435761 ^ 0x6d636f);
         if (next_id == 0) next_id = 1;
     }

@@ -6,7 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
@@ -104,9 +104,9 @@ pub const Result = struct {
 
 pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) !void {
     // A prompt can be larger than argv allows, and `muse` wants a real file.
-    const fd = try posix.memfd_create("cinnamon-muse", linux.MFD.CLOEXEC);
-    defer _ = linux.close(fd);
-    const path = try std.fmt.allocPrint(arena, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
+    const scratch = try sys.ScratchFile.init(arena, "cinnamon-muse");
+    defer scratch.deinit();
+    const path = scratch.path;
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = turn.prompt });
 
     var argv: std.ArrayList([]const u8) = .empty;
@@ -115,7 +115,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     // comes through /proc so a rebuild mid-session can't swap it out.
     try argv.appendSlice(arena, &.{ "env", "-u", "META_API_KEY" });
     try argv.append(arena, try std.fmt.allocPrint(arena, inbox.id_variable ++ "={s}", .{turn.agent_id}));
-    try argv.append(arena, try std.fmt.allocPrint(arena, inbox.exe_variable ++ "=/proc/{d}/exe", .{linux.getpid()}));
+    try argv.append(arena, try std.fmt.allocPrint(arena, inbox.exe_variable ++ "=/proc/{d}/exe", .{sys.getpid()}));
     try argv.append(arena, "muse");
     try argv.appendSlice(arena, &.{ "exec", "--json", "--session-id", turn.session, "--model", turn.model, "--prompt-file", path });
     if (turn.effort) |effort| try argv.appendSlice(arena, &.{ "--reasoning-effort", effort });
@@ -180,7 +180,7 @@ pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File
             const now = tui.session.milliseconds();
             if (stopping == null) {
                 stopping = now;
-                _ = linux.kill(pid, .INT);
+                _ = sys.kill(pid, .INT);
                 // A second Ctrl-C exits cinnamon, and mustn't leave this behind.
                 if (own_group) interrupt.killChildNext(pid);
             } else if (now - stopping.? > 4000) {

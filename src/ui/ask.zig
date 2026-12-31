@@ -9,7 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const tui = @import("tui");
 const tools = @import("../tools/tools.zig");
@@ -57,8 +57,8 @@ fn validate(args: []const []const u8) ?[]const u8 {
 fn writeAll(fd: posix.fd_t, bytes: []const u8) bool {
     var rest = bytes;
     while (rest.len > 0) {
-        const rc = linux.write(fd, rest.ptr, rest.len);
-        switch (posix.errno(rc)) {
+        const rc = sys.write(fd, rest.ptr, rest.len);
+        switch (sys.errno(rc)) {
             .SUCCESS => rest = rest[rc..],
             .INTR => continue,
             else => return false,
@@ -102,31 +102,31 @@ pub fn request(arena: Allocator, io: Io, args: []const []const u8) error{OutOfMe
 }
 
 fn askOne(arena: Allocator, io: Io, args: []const []const u8, batch: bool) error{OutOfMemory}!tools.Result {
-    if (posix.errno(linux.fcntl(3, linux.F.GETFD, 0)) != .SUCCESS)
+    if (!sys.fdOpen(3))
         return tools.failure(arena, "m.ask requires an interactive parent session", .{});
 
     var id: [16]u8 = undefined;
     io.random(&id);
     const dir = try std.fmt.allocPrint(arena, "/tmp/cinnamon-ask-{s}", .{std.fmt.bytesToHex(id, .lower)});
     const dir_z = try arena.dupeSentinel(u8, dir, 0);
-    if (posix.errno(linux.mkdir(dir_z, 0o700)) != .SUCCESS)
+    if (sys.errno(sys.mkdir(dir_z, 0o700)) != .SUCCESS)
         return tools.failure(arena, "m.ask couldn't set up its reply channel", .{});
-    defer _ = linux.rmdir(dir_z);
+    defer _ = sys.rmdir(dir_z);
     const path = try std.fmt.allocPrint(arena, "{s}/answer", .{dir});
     const path_z = try arena.dupeSentinel(u8, path, 0);
-    if (posix.errno(linux.mknod(path_z, linux.S.IFIFO | 0o600, 0)) != .SUCCESS)
+    if (sys.errno(sys.makeFifo(path_z, 0o600)) != .SUCCESS)
         return tools.failure(arena, "m.ask couldn't set up its reply channel", .{});
-    defer _ = linux.unlink(path_z);
+    defer _ = sys.unlink(path_z);
     // Read-write, so the open doesn't wait for the parent and the reply
     // can't be missed between sending the question and listening for it.
-    const fd_rc = linux.open(path_z, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-    if (posix.errno(fd_rc) != .SUCCESS)
+    const fd_rc = sys.open(path_z, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (sys.errno(fd_rc) != .SUCCESS)
         return tools.failure(arena, "m.ask couldn't set up its reply channel", .{});
     const fd: posix.fd_t = @intCast(fd_rc);
-    defer _ = linux.close(fd);
+    defer _ = sys.close(fd);
 
     var line: std.ArrayList(u8) = .empty;
-    try line.print(arena, "ask\t{d}\t{s}", .{ linux.getpid(), path });
+    try line.print(arena, "ask\t{d}\t{s}", .{ sys.getpid(), path });
     // An empty field before the nonempty question marks a skippable prompt.
     if (batch) try line.append(arena, '\t');
     for (args) |arg| {
@@ -186,10 +186,10 @@ pub fn sendReply(path: []const u8, line: []const u8) void {
     buf[path.len] = 0;
     // Non-blocking: a worker that died before listening must not hang the
     // terminal on a FIFO nobody will ever read.
-    const rc = linux.open(@ptrCast(&buf), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
-    if (posix.errno(rc) != .SUCCESS) return;
+    const rc = sys.open(@ptrCast(&buf), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (sys.errno(rc) != .SUCCESS) return;
     const fd: posix.fd_t = @intCast(rc);
-    defer _ = linux.close(fd);
+    defer _ = sys.close(fd);
     _ = writeAll(fd, line);
 }
 

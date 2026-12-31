@@ -7,7 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const sys = @import("sys");
 const tools = @import("tools.zig");
 const job = @import("job.zig");
 const max_tmux_output = 4 * 1024 * 1024;
@@ -55,7 +55,7 @@ fn validName(name: []const u8) bool {
 
 pub fn runCli(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) error{OutOfMemory}!tools.Result {
     // The tmux server outlives the script and must not hold its pipe.
-    _ = linux.fcntl(3, linux.F.SETFD, linux.FD_CLOEXEC);
+    sys.setCloexec(3);
     const t: Tmux = .{ .arena = arena, .io = io, .env = try cleanEnv(arena, env) };
     return command(t, env, args) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,

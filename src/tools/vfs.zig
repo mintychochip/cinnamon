@@ -1,6 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
-const linux = std.os.linux;
+const sys = @import("sys");
 const Str = []const u8;
 const Env = std.process.Environ.Map;
 const prefix = "cinnamon-vfs.";
@@ -24,11 +24,10 @@ fn validId(id: Str) bool {
     return true;
 }
 
-fn checkOwned(fd: linux.fd_t, kind: u16) !void {
-    var stat: linux.Statx = undefined;
-    if (linux.statx(fd, "", linux.AT.EMPTY_PATH, .BASIC_STATS, &stat) != 0 or
-        !stat.mask.UID or stat.uid != linux.geteuid() or
-        !stat.mask.TYPE or stat.mode & linux.S.IFMT != kind) return error.InvalidLayer;
+fn checkOwned(fd: sys.fd_t, kind: u16) !void {
+    var stat: sys.Stat = undefined;
+    if (sys.statAt(fd, "", sys.AT.EMPTY_PATH, &stat) != 0 or
+        stat.uid != sys.geteuid() or stat.mode & sys.S.IFMT != kind) return error.InvalidLayer;
 }
 
 // Check the open descriptor, not a path that could change before open.
@@ -39,7 +38,7 @@ fn read(io: Io, dir: Io.Dir, name: Str, buf: []u8) !Str {
         .flags = .{ .nonblocking = true },
     };
     defer file.close(io);
-    try checkOwned(file.handle, linux.S.IFREG);
+    try checkOwned(file.handle, sys.S.IFREG);
     const n = try file.readPositionalAll(io, buf, 0);
     if (n == buf.len) return error.FileTooLarge;
     return buf[0..n];
@@ -50,11 +49,11 @@ fn layer(arena: std.mem.Allocator, io: Io, tmp: Io.Dir, id: Str, registration: ?
     var name: [prefix.len + 10]u8 = undefined;
     const dir = try tmp.openDir(io, try std.fmt.bufPrint(&name, prefix ++ "{s}", .{id}), .{ .follow_symlinks = false });
     defer dir.close(io);
-    try checkOwned(dir.handle, linux.S.IFDIR);
+    try checkOwned(dir.handle, sys.S.IFDIR);
     for ([_]Str{ "upper", "work" }) |child| {
         const sub = try dir.openDir(io, child, .{ .follow_symlinks = false });
         defer sub.close(io);
-        try checkOwned(sub.handle, linux.S.IFDIR);
+        try checkOwned(sub.handle, sys.S.IFDIR);
     }
 
     var buf: [limit + 1]u8 = undefined;
@@ -67,7 +66,7 @@ fn layer(arena: std.mem.Allocator, io: Io, tmp: Io.Dir, id: Str, registration: ?
     if (rec.snapshot) {
         const base = try dir.openDir(io, "base", .{ .follow_symlinks = false });
         defer base.close(io);
-        try checkOwned(base.handle, linux.S.IFDIR);
+        try checkOwned(base.handle, sys.S.IFDIR);
     }
     if (registration != null) {
         const data = try std.json.Stringify.valueAlloc(arena, rec, .{});
@@ -184,7 +183,7 @@ test "metadata FIFO is rejected without waiting for a writer" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try std.testing.expectEqual(0, linux.mknodat(tmp.dir.handle, registry, linux.S.IFIFO | 0o600, 0));
+    try std.testing.expectEqual(0, sys.makeFifoAt(tmp.dir.handle, registry, 0o600));
     var buf: [64]u8 = undefined;
     try std.testing.expectError(error.InvalidLayer, read(std.testing.io, tmp.dir, registry, &buf));
 }

@@ -3,7 +3,7 @@ const logos = @import("logos.zig");
 const StatsDisplay = @import("../config/settings.zig").StatsDisplay;
 const writeCompact = @import("../core/usage.zig").writeCompact;
 const json = @import("../core/json.zig");
-const linux = std.os.linux;
+const sys = @import("sys");
 const tui = @import("tui");
 const ask = @import("ask.zig");
 const Notifier = @import("notify.zig").Notifier;
@@ -289,15 +289,15 @@ pub const Output = struct {
                 o.answer.clearRetainingCapacity();
                 o.preview_step.clearRetainingCapacity();
                 watch.send("tool", watch.clip(t.display, 400));
-                forward("tool\t{d}\t{s}\n", .{ linux.getpid(), firstLine(t.display, 512) });
+                forward("tool\t{d}\t{s}\n", .{ sys.getpid(), firstLine(t.display, 512) });
             },
             .tool_end => {
                 o.preview_step.clearRetainingCapacity();
-                forward("tool\t{d}\t\n", .{linux.getpid()});
+                forward("tool\t{d}\t\n", .{sys.getpid()});
             },
-            .agent_start => |t| forward("start\t{d}\t{d}\t{s}\n", .{ linux.getpid(), t.depth, firstLine(std.mem.trim(u8, t.label, " \t\r\n"), 512) }),
+            .agent_start => |t| forward("start\t{d}\t{d}\t{s}\n", .{ sys.getpid(), t.depth, firstLine(std.mem.trim(u8, t.label, " \t\r\n"), 512) }),
             .agent_end => |t| {
-                forward("end\t{d}\t{d}\t{d}\n", .{ linux.getpid(), @intFromBool(t.ok), t.elapsed_ms });
+                forward("end\t{d}\t{d}\t{d}\n", .{ sys.getpid(), @intFromBool(t.ok), t.elapsed_ms });
                 watch.send("end", .{ .ok = t.ok });
             },
             // A subagent has no user to show its plan to, and its parent
@@ -321,20 +321,20 @@ pub const Output = struct {
     fn forward(comptime fmt: []const u8, args: anytype) void {
         var buf: [4096]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt, args) catch return;
-        _ = linux.write(3, line.ptr, line.len);
+        _ = sys.write(3, line.ptr, line.len);
     }
 
     /// Puts a subagent's row up while its model is still being picked. The
     /// agent's own start finds the row there and changes nothing.
     pub fn agentChoosing(depth: u8, task: []const u8) void {
-        forward("start\t{d}\t{d}\t{s}\n", .{ linux.getpid(), depth, firstLine(std.mem.trim(u8, task, " \t\r\n"), 512) });
-        forward("tool\t{d}\tpicking a model\n", .{linux.getpid()});
+        forward("start\t{d}\t{d}\t{s}\n", .{ sys.getpid(), depth, firstLine(std.mem.trim(u8, task, " \t\r\n"), 512) });
+        forward("tool\t{d}\tpicking a model\n", .{sys.getpid()});
     }
 
     /// A subagent's context size after a reply, for its progress row.
     pub fn contextUsed(o: *Output, tokens: u64) void {
         if (o.mode != .agent) return;
-        forward("context\t{d}\t{d}\n", .{ linux.getpid(), tokens });
+        forward("context\t{d}\t{d}\n", .{ sys.getpid(), tokens });
         watch.send("context", tokens);
     }
 
@@ -361,8 +361,8 @@ pub const Output = struct {
                 }
             }
         }
-        forward("about\t{d}\t{s}\n", .{ linux.getpid(), w.buffered() });
-        forward("tool\t{d}\t\n", .{linux.getpid()});
+        forward("about\t{d}\t{s}\n", .{ sys.getpid(), w.buffered() });
+        forward("tool\t{d}\t\n", .{sys.getpid()});
     }
 
     /// A question from a client cinnamon drives, answered in this process;
@@ -749,7 +749,7 @@ pub const Output = struct {
         if (std.mem.eql(u8, "at", action)) {
             if (list.count == 0) return false;
             const n = std.fmt.parseInt(usize, rest, 10) catch return false;
-                if (n < 1 or n > list.count) return false;
+            if (n < 1 or n > list.count) return false;
             list.current = n - 1;
             list.done = false;
             return true;
@@ -835,13 +835,13 @@ pub const Output = struct {
                 try o.showLive();
                 try o.out.flush();
             },
-            .agent => forward("tool\t{d}\t{s}, retrying in {d}s\n", .{ linux.getpid(), reason, seconds }),
+            .agent => forward("tool\t{d}\t{s}, retrying in {d}s\n", .{ sys.getpid(), reason, seconds }),
             .text, .json, .acp => o.warn("{s} (HTTP {d}), retrying in {d}s ({d}/{d})", .{ reason, status_code, seconds, attempt, limit }),
         }
     }
 
     pub fn endRetry(o: *Output) void {
-        if (o.mode == .agent) forward("tool\t{d}\t\n", .{linux.getpid()});
+        if (o.mode == .agent) forward("tool\t{d}\t\n", .{sys.getpid()});
     }
 
     /// One tool call as its arguments arrive. The terminal row stays
@@ -851,7 +851,7 @@ pub const Output = struct {
         if (o.mode == .agent) {
             if (display.len == 0 or std.mem.eql(u8, o.preview_step.items, display)) return;
             try o.setBuffer(&o.preview_step, display);
-            forward("tool\t{d}\t{s}\n", .{ linux.getpid(), firstLine(display, 512) });
+            forward("tool\t{d}\t{s}\n", .{ sys.getpid(), firstLine(display, 512) });
             return;
         }
         if (o.mode != .tty) return;
@@ -5459,7 +5459,7 @@ test "headless failures name the diagnostic, not the first useful line" {
 /// An editor on a pipe instead of a terminal, framed the way interactive
 /// frames it. The caller keeps the pipe's write end for typeahead.
 fn testComposer(w: *Writer, fds: *[2]std.posix.fd_t) tui.Editor {
-    _ = linux.pipe(fds);
+    _ = sys.pipe(fds);
     var ed: tui.Editor = .{
         .gpa = std.testing.allocator,
         .w = w,
@@ -5473,8 +5473,8 @@ fn testComposer(w: *Writer, fds: *[2]std.posix.fd_t) tui.Editor {
 }
 
 fn freeComposer(ed: *tui.Editor, fds: [2]std.posix.fd_t) void {
-    _ = linux.close(fds[0]);
-    _ = linux.close(fds[1]);
+    _ = sys.close(fds[0]);
+    _ = sys.close(fds[1]);
     ed.deinitHistory();
     ed.draft.deinit(std.testing.allocator);
     ed.rows.deinit(std.testing.allocator);
@@ -5691,7 +5691,7 @@ test "the composer stays under the whole turn and catches typeahead" {
     // Typeahead shows on the next event even when that event changes
     // nothing itself, which is most reasoning chunks.
     const typed: []const u8 = "queued draft";
-    _ = linux.write(fds[1], typed.ptr, typed.len);
+    _ = sys.write(fds[1], typed.ptr, typed.len);
     try o.emit(.{ .reasoning = "more secret" });
     try expectPlain(liveFrame(&ed), "thinking…");
     try expectPlain(liveFrame(&ed), "› queued draft");
@@ -6347,7 +6347,7 @@ test "SGR drag stays highlighted across streaming commits and copies the origina
     try o.recordSpans(&.{.{ .text = "abcdef" }}, .words);
     for (0..4) |_| try o.record(.blank);
     const drag = "\x1b[<64;1;1M\x1b[<0;2;1M\x1b[<32;4;1M\x1b[<65;1;1M";
-    _ = linux.write(fds[1], drag.ptr, drag.len);
+    _ = sys.write(fds[1], drag.ptr, drag.len);
     try ed.pollInput();
     try t.expect(ed.term.mouse_on and ed.holdingView());
     try t.expect(std.mem.find(u8, out.buffered(), "\x1b[0;7mbcd") != null);
@@ -6356,11 +6356,11 @@ test "SGR drag stays highlighted across streaming commits and copies the origina
     try o.showLive();
     try t.expectEqual(before, out.end);
     const release = "\x1b[<0;4;1m";
-    _ = linux.write(fds[1], release.ptr, release.len);
+    _ = sys.write(fds[1], release.ptr, release.len);
     try ed.pollInput();
     try t.expectEqualStrings("\x1b]52;c;YmNk\x1b\\", out.buffered()[before..]);
     const typed = "x";
-    _ = linux.write(fds[1], typed.ptr, typed.len);
+    _ = sys.write(fds[1], typed.ptr, typed.len);
     try ed.pollInput();
     try t.expect(!ed.holdingView());
     try t.expect(std.mem.find(u8, out.buffered()[before..], "new output") != null);

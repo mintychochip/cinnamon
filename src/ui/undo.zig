@@ -8,7 +8,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const sys = @import("sys");
 const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
@@ -140,7 +140,7 @@ pub const History = struct {
         h.abandon();
         h.queued = .empty;
         if (h.job) |*job| {
-            if (job.child.id) |pid| _ = linux.kill(-pid, .KILL);
+            if (job.child.id) |pid| _ = sys.kill(-pid, .KILL);
             job.deinit(h.gpa, h.io);
         }
         h.job = null;
@@ -621,7 +621,7 @@ fn cards(rows: *std.ArrayList(Row), a: Allocator, items: []const snapshot.Item, 
         const path = try snapshot.shown(a, item.path);
         // A file that became a link, or the reverse, is a removal and then
         // an addition.
-        const sections: usize = if (item.before != null and item.after != null and (item.before.?.mode ^ item.after.?.mode) & linux.S.IFMT != 0) 2 else 1;
+        const sections: usize = if (item.before != null and item.after != null and (item.before.?.mode ^ item.after.?.mode) & sys.S.IFMT != 0) 2 else 1;
         const at = rows.items.len;
         var binary = false;
         for (0..sections) |_| {

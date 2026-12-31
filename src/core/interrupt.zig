@@ -4,7 +4,7 @@
 //! through here as well, because the terminal has to be put back first.
 
 const std = @import("std");
-const linux = std.os.linux;
+const sys = @import("sys");
 const tui = @import("tui");
 const posix = std.posix;
 
@@ -34,7 +34,7 @@ pub fn install() void {
         .handler = .{ .sigaction = crashed },
         .mask = posix.sigemptyset(),
         // A stack overflow leaves no room for a handler on the stack itself.
-        .flags = linux.SA.SIGINFO | linux.SA.ONSTACK,
+        .flags = sys.SA.SIGINFO | sys.SA.ONSTACK,
     };
     for (fatal, &before) |sig, *old| {
         posix.sigaction(sig, &crash, old);
@@ -60,7 +60,7 @@ fn crashed(sig: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque) callcon
         .SEGV, .BUS, .ILL, .FPE => if (info.code > 0) return,
         else => {},
     }
-    _ = linux.tkill(linux.gettid(), sig);
+    sys.reraise(sig);
 }
 
 /// The root panic handler: the default one, on a terminal that works.
@@ -85,21 +85,19 @@ fn handler(_: posix.SIG) callconv(.c) void {
     const idle_now = idle.load(.seq_cst);
     if (again and !idle_now and quicklyAgain()) {
         restoreTerminal();
-        linux.exit_group(130);
+        sys.exitNow(130);
     }
     if (idle_now or again) {
         restoreTerminal();
-        linux.exit_group(130);
+        sys.exitNow(130);
     }
     shutdownSocket();
 }
 
-/// True when the previous Ctrl-C landed within the exit window. A raw vdso
-/// clock_gettime is async-signal-safe, so this stays usable in the handler.
+/// True when the previous Ctrl-C landed within the exit window. The clock
+/// behind this is async-signal-safe, so it stays usable in the handler.
 fn quicklyAgain() bool {
-    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
-    if (linux.clock_gettime(linux.CLOCK.MONOTONIC, &ts) != 0) return false;
-    const now: u64 = @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec);
+    const now = sys.monotonicNs() orelse return false;
     const prev: u64 = cancel_at;
     cancel_at = now;
     return prev != 0 and now -| prev < std.time.ns_per_s * 2;
@@ -107,12 +105,12 @@ fn quicklyAgain() bool {
 
 fn shutdownSocket() void {
     const fd = socket.load(.seq_cst);
-    if (fd >= 0) _ = linux.shutdown(fd, linux.SHUT.RDWR);
+    if (fd >= 0) _ = sys.shutdown(fd, sys.SHUT.RDWR);
 }
 
 fn killChild() void {
     const pid = child.load(.seq_cst);
-    if (pid > 0) _ = linux.kill(-pid, .KILL);
+    if (pid > 0) _ = sys.kill(-pid, .KILL);
 }
 
 /// Esc: cancels like Ctrl-C but never exits, so pressing it again is harmless.
@@ -166,24 +164,21 @@ pub fn clearChild() void {
 test "a crash puts the terminal back before it kills the process" {
     const t = std.testing;
     for ([_]enum { panic, fault, sent, bare }{ .panic, .fault, .sent, .bare }) |how| {
-        const master = try posix.openat(linux.AT.FDCWD, "/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
-        defer _ = linux.close(master);
-        var unlocked: c_int = 0;
-        try t.expectEqual(posix.E.SUCCESS, linux.errno(linux.ioctl(master, linux.T.IOCSPTLCK, @intFromPtr(&unlocked))));
-        const opened = linux.ioctl(master, linux.T.IOCGPTPEER, @as(u32, @bitCast(linux.O{ .ACCMODE = .RDWR, .NOCTTY = true })));
-        try t.expectEqual(posix.E.SUCCESS, linux.errno(opened));
-        const slave: posix.fd_t = @intCast(opened);
-        defer _ = linux.close(slave);
+        const pty = try sys.openPty();
+        const master = pty.master;
+        defer _ = sys.close(master);
+        const slave = pty.slave;
+        defer _ = sys.close(slave);
         const cooked = try posix.tcgetattr(slave);
 
-        const forked = linux.fork();
-        try t.expectEqual(posix.E.SUCCESS, linux.errno(forked));
+        const forked = sys.fork();
+        try t.expectEqual(posix.E.SUCCESS, sys.errno(forked));
         if (forked == 0) {
             crashChild(slave, how) catch {};
-            linux.exit_group(1);
+            sys.exitNow(1);
         }
         var status: i32 = 0;
-        while (linux.errno(linux.waitpid(@intCast(forked), &status, 0)) == .INTR) {}
+        while (sys.errno(sys.waitpid(@intCast(forked), &status, 0)) == .INTR) {}
         // It died of a signal rather than exiting.
         try t.expect(status & 0x7f != 0);
         try t.expectEqualDeep(cooked, try posix.tcgetattr(slave));
@@ -204,8 +199,8 @@ test "a crash puts the terminal back before it kills the process" {
 fn crashChild(slave: posix.fd_t, how: anytype) !void {
     // Neither a core file nor a stack trace belongs in the test's output.
     try posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 });
-    const quiet = try posix.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
-    for ([_]posix.fd_t{ slave, slave, quiet }, 0..) |fd, to| _ = linux.dup2(fd, @intCast(to));
+    const quiet = try posix.openat(sys.AT.FDCWD, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    for ([_]posix.fd_t{ slave, slave, quiet }, 0..) |fd, to| _ = sys.dup2(fd, @intCast(to));
     var out_buf: [256]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(std.testing.io, &out_buf);
     var ed = try tui.Editor.init(std.testing.allocator, &out.interface, .{ .text = "> " });
@@ -224,6 +219,6 @@ fn crashChild(slave: posix.fd_t, how: anytype) !void {
     switch (how) {
         .panic, .bare => unreachable,
         .fault => @as(*allowzero volatile u8, @ptrFromInt(0)).* = 0,
-        .sent => _ = linux.kill(linux.getpid(), .TRAP),
+        .sent => _ = sys.kill(sys.getpid(), .TRAP),
     }
 }

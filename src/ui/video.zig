@@ -2,7 +2,7 @@
 //! memory even when a modal covers the panel and the UI stops reading.
 const std = @import("std");
 const posix = std.posix;
-const linux = std.os.linux;
+const sys = @import("sys");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -25,11 +25,11 @@ pub const Video = struct {
         const partial = try gpa.alloc(u8, bytes);
         errdefer gpa.free(partial);
         var pair: [2]posix.fd_t = undefined;
-        if (posix.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.SocketPairFailed;
-        errdefer _ = linux.close(pair[0]);
-        defer _ = linux.close(pair[1]);
+        if (sys.errno(sys.socketpair(sys.AF.UNIX, sys.SOCK.STREAM | sys.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.SocketPairFailed;
+        errdefer _ = sys.close(pair[0]);
+        defer _ = sys.close(pair[1]);
         const capacity: i32 = bytes + 65536;
-        try posix.setsockopt(pair[1], linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&capacity));
+        try posix.setsockopt(pair[1], sys.SOL.SOCKET, sys.SO.SNDBUF, std.mem.asBytes(&capacity));
         // Never let a local playlist initiate a network request or a
         // streaming playlist open files on the host.
         const local = [_][]const u8{ "-protocol_whitelist", "file" };
@@ -48,9 +48,9 @@ pub const Video = struct {
 
     pub fn stop(v: *Video) void {
         // FFmpeg handles TERM and can hang flushing a full pipe on unpin.
-        _ = std.os.linux.kill(v.child.id.?, .KILL);
+        _ = sys.kill(v.child.id.?, .KILL);
         v.child.kill(v.io);
-        _ = linux.close(v.fd);
+        _ = sys.close(v.fd);
         v.gpa.free(v.partial);
     }
 
