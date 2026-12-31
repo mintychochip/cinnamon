@@ -1773,7 +1773,7 @@ pub const Output = struct {
         for (o.tty.activities.items[0..o.tty.active]) |*entry| {
             const end = try o.drawMetrics(view, row, entry, window);
             const queued = entry.preview != null and o.tty.phase == null;
-            try drawActivity(view, end, row, entry, if (queued) "○" else o.tty.frame(), if (queued) dim_style else .{ .fg = .{ .indexed = 215 } }, dim_style, "", o.tty.started != null and entry.preview == null);
+            try drawActivity(view, end, row, entry, if (queued) "○" else o.tty.frame(), if (queued) dim_style else .{ .fg = .{ .indexed = 215 } }, tool_style, "", o.tty.started != null and entry.preview == null);
             row += activityRows(entry);
         }
         try o.setLive(rows, .activity);
@@ -1795,7 +1795,7 @@ pub const Output = struct {
     fn drawCommitted(o: *Output, cols: usize, entry: *const Activity, ok: bool, suffix: []const u8, top: usize) Writer.Error!void {
         const icon = if (ok) "✓" else "✗";
         const style: tui.Style = if (ok) dim_style else .{ .fg = .red, .bold = true };
-        const verb_style = if (ok) dim_style else failed_style;
+        const verb_style = if (ok) tool_style else failed_style;
         const x = Gutter.marker(cols, entry.depth);
         const raw = std.mem.trim(u8, entry.name.items, " \t\r\n");
         const name_width = @min(nameRoom(entry, cols), @min(tui.textWidth(raw), cols -| (x + Gutter.step)));
@@ -1822,7 +1822,7 @@ pub const Output = struct {
             const view = try o.beginFrame(cols, top + shown.len);
             _ = view.text(x, top, icon, style) catch return error.WriteFailed;
             for (shown, top..) |line, row| {
-                _ = view.text(x + Gutter.step, row, line.label, if (row == top) verb_style else dim_style) catch return error.WriteFailed;
+                _ = view.text(x + Gutter.step, row, line.label, if (row == top) verb_style else tool_style) catch return error.WriteFailed;
                 const place = view.sub(looks_x, row, room, 1);
                 var used = if (line.text.len > 0) drawDetail(place, entry, detail, line.text) catch return error.WriteFailed else 0;
                 if (line.note.len > 0 and line.note[0] != '+') {
@@ -2153,7 +2153,7 @@ pub const Output = struct {
             .write => "Write ",
             .edit => "Edit ",
         };
-        var col = x + (view.text(x, top, verb, dim_style) catch return error.WriteFailed);
+        var col = x + (view.text(x, top, verb, tool_style) catch return error.WriteFailed);
         if (cols >= x + verb_cols + 12) col = x + verb_cols;
         var buf: [64]u8 = undefined;
         var removed_buf: [16]u8 = undefined;
@@ -3504,6 +3504,8 @@ fn drawNote(view: tui.View, row: usize, used: usize, edge: usize, text: []const 
     if (at < view.cols) _ = try view.text(at, row, text, dim_style);
 }
 
+/// A tool's name reads like the words beside it, in the terminal's own text.
+const tool_style: tui.Style = .{};
 const failed_style: tui.Style = .{ .fg = .red };
 
 /// A machine name as the label a person reads: `bash` becomes `Bash`.
@@ -6392,7 +6394,8 @@ test "every tool row shares one mark, one verb style and one right edge" {
     // A wide terminal doesn't pull the time away from its command.
     try o.drawCommitted(160, &entry, true, "", 0);
     try expectPlain(plainText(try o.frameBytes(), &plain), pad("  ✓ Execute  zig build test", "3.8s", 100));
-    // Only a failure colours the verb.
+    // Only a failure colours the verb, which is never dim.
+    try testing.expect(std.mem.find(u8, try o.frameBytes(), "\x1b[2mExecute") == null);
     try testing.expect(std.mem.find(u8, try o.frameBytes(), "\x1b[31m") == null);
     try o.drawCommitted(80, &entry, false, "", 0);
     try testing.expect(std.mem.find(u8, try o.frameBytes(), "\x1b[31mExecute") != null);
