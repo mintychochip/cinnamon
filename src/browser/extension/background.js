@@ -4,9 +4,9 @@
 // Cancel there releases them.
 importScripts('page.js', 'tree.js', 'mark.js');
 
-// tab id -> { worlds: frame -> context, sessions: child -> parent, numbers: frame -> number, focus, note, baseline, doing, until, marks, queued, shooting }
+// tab id -> { worlds: frame -> context, sessions: child -> parent, numbers: frame -> number, focus, note, baseline, doing, until, marks, queued, shooting, owner, used, asked, landed, failed }
 const driven = new Map();
-let port, current, windowId;
+let port, current, windowId, uses = 0;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const cdp = (tabId, method, params, sessionId) => chrome.debugger.sendCommand({ tabId, ...(sessionId && { sessionId }) }, method, params);
 const FRAMES = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
@@ -215,6 +215,7 @@ function webURL(value) {
   return url.href;
 }
 
+const NOT_DRIVEN = 'no such driven tab; use m.browser open URL, or ask the user to click the cinnamon button on theirs';
 const KEYS = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, PageUp: 33, PageDown: 34, Home: 36, End: 35 };
 const COUNT = { open: 1, tabs: 0, read: 0, nread: 0, shortlist: 1, changes: 0, click: 1, click_in: 2, type: 2, type_in: 3, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
 
@@ -249,10 +250,50 @@ async function wholePage(tabId) {
   return { title: main.title, url: main.url, nodes, full };
 }
 
+// The tab an agent goes on in: the last it used of those it opened. Other
+// agents drive this browser too, and a shared tab is the user's, so neither
+// is ever navigated away without being named.
+function ownTab(owner) {
+  let best;
+  if (owner) for (const [id, tab] of driven) if (tab.owner === owner && !(driven.get(best)?.used > tab.used)) best = id;
+  return best;
+}
+// Whether the tab still shows what opening `url` would. A redirect counts,
+// and a page that failed doesn't.
+async function showing(tabId, url) {
+  const tab = driven.get(tabId), at = (await chrome.tabs.get(tabId)).url;
+  if (tab.failed || (at !== url && !(tab.asked === url && tab.landed === at))) return false;
+  const expression = "performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0";
+  const status = await cdp(tabId, 'Runtime.evaluate', { expression, returnByValue: true }).then(r => r.result.value, () => 0);
+  return !(status >= 400);
+}
+
+// Goes to `url` in a tab cinnamon has, or stays when it's there already: a
+// reload would lose a form half filled in, or a check the user is doing.
+async function reopen(tabId, url, reload) {
+  const tab = driven.get(tabId);
+  current = tabId;
+  tab.used = ++uses;
+  busy(tabId, 'open');
+  if (!reload && await showing(tabId, url)) return where(tabId, 'already open, and left as it was; --reload loads it again');
+  // Navigating to the same address with a # in it wouldn't load anything.
+  if (reload && (await chrome.tabs.get(tabId)).url === url) await cdp(tabId, 'Page.reload');
+  else {
+    const { errorText } = await cdp(tabId, 'Page.navigate', { url });
+    tab.failed = !!errorText;
+    if (errorText) throw new Error(`couldn't open ${url}: ${errorText}`);
+  }
+  await settle(tabId);
+  tab.asked = url;
+  tab.landed = (await chrome.tabs.get(tabId)).url;
+  return where(tabId, 'opened');
+}
+
 async function run(args) {
-  let tabId = current;
-  if (args[0] === '-t') { tabId = Number(args[1]); args = args.slice(2); }
+  let tabId = current, named = false;
+  if (args[0] === '-t') { named = true; tabId = Number(args[1]); args = args.slice(2); }
   let [op, a, b, within] = args;
+  const owner = op === 'open' ? within : undefined;
   if (!Object.hasOwn(COUNT, op) || args.length - 1 < COUNT[op]) throw new Error('see m.browser usage');
   // Scoped actions have names of their own, so that an extension too old
   // to know about scopes refuses them instead of ignoring the scope.
@@ -265,21 +306,23 @@ async function run(args) {
     return { text: list.map(t => `${t.id}${t.id === current ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the cinnamon button on theirs' };
   }
   if (op === 'open') {
-    const url = webURL(a);
+    // An older cinnamon sends no owner, and gets a new tab as it always did.
+    const url = webURL(a), mode = b;
+    const reuse = named ? tabId : mode === 'new' ? undefined : ownTab(owner);
+    if (named && !driven.has(reuse)) throw new Error(NOT_DRIVEN);
+    if (reuse !== undefined) return reopen(reuse, url, mode === 'reload');
     // Its own window, so the user's isn't taken over.
     if (windowId && !await chrome.windows.get(windowId).catch(() => null)) windowId = undefined;
     let tab;
     if (windowId) tab = await chrome.tabs.create({ windowId, url: 'about:blank' });
     else { const w = await chrome.windows.create({ url: 'about:blank', focused: false, width: 1280, height: 900 }); windowId = w.id; [tab] = w.tabs; }
     await drive(tab.id);
-    busy(tab.id, op);
-    const { errorText } = await cdp(tab.id, 'Page.navigate', { url });
-    if (errorText) throw new Error(`couldn't open ${url}: ${errorText}`);
-    await settle(tab.id);
-    return where(tab.id, 'opened');
+    driven.get(tab.id).owner = owner;
+    return reopen(tab.id, url);
   }
-  if (!driven.has(tabId)) throw new Error('no such driven tab; use m.browser open URL, or ask the user to click the cinnamon button on theirs');
+  if (!driven.has(tabId)) throw new Error(NOT_DRIVEN);
   current = tabId;
+  driven.get(tabId).used = ++uses;
   busy(tabId, op);
   switch (op) {
   case 'read': {

@@ -13,9 +13,10 @@ const tools = @import("../tools/tools.zig");
 const decide = @import("../tools/decide.zig");
 const Trace = @import("../core/trace.zig");
 const Browsing = @import("../ui/browsing.zig");
+const inbox = @import("../agent/inbox.zig");
 
 pub const usage_full = "m.browser [-t TAB] open URL | read | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
-pub const usage = "m.browser [-t TAB] open URL | read [GOAL ... | rN | css=SELECTOR | full] | changes | click ELEMENT [--in TEXT] | type ELEMENT TEXT [--in TEXT] | key KEY | wait TEXT|css=SELECTOR [SECONDS] | tabs | shot PATH | eval JS | back | close";
+pub const usage = "m.browser [-t TAB] open URL [--new | --reload] | read [GOAL ... | rN | css=SELECTOR | full] | changes | click ELEMENT [--in TEXT] | type ELEMENT TEXT [--in TEXT] | key KEY | wait TEXT|css=SELECTOR [SECONDS] | tabs | shot PATH | eval JS | back | close";
 const max_reply = 64 * 1024 * 1024;
 
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
@@ -204,6 +205,19 @@ fn aim(arena: Allocator, args: [][]const u8) !union(enum) { ok: [][]const u8, ba
     return .{ .ok = scoped };
 }
 
+/// Tells the extension who is opening a page, so that it goes on in that
+/// agent's own tab. An extension too old to know ignores the extra words.
+fn opening(arena: Allocator, args: [][]const u8, named: bool, owner: []const u8) !union(enum) { ok: [][]const u8, bad: []const u8 } {
+    if (!std.mem.eql(u8, args[0], "open")) return .{ .ok = args };
+    const bad = "usage: m.browser [-t TAB] open URL [--new | --reload]; --new takes no TAB";
+    if (args.len < 2 or args.len > 3) return .{ .bad = bad };
+    var mode: []const u8 = "";
+    if (args.len == 3) {
+        if (std.mem.eql(u8, args[2], "--new") and !named) mode = "new" else if (std.mem.eql(u8, args[2], "--reload")) mode = "reload" else return .{ .bad = bad };
+    }
+    return .{ .ok = try arena.dupe([]const u8, &.{ "open", args[1], mode, owner }) };
+}
+
 fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, given: []const []const u8) !tools.Result {
     if (given.len == 0) return tools.failure(arena, "usage: {s}", .{usage});
     var args = try arena.dupe([]const u8, given);
@@ -215,6 +229,10 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
             scoped = std.mem.endsWith(u8, rest[0], "_in");
             args = try std.mem.concat(arena, []const u8, &.{ args[0..at], rest });
         },
+    }
+    switch (try opening(arena, args[at..], at > 0, env.get(inbox.id_variable) orelse "")) {
+        .bad => |text| return tools.failure(arena, "{s}", .{text}),
+        .ok => |rest| args = try std.mem.concat(arena, []const u8, &.{ args[0..at], rest }),
     }
     const which = arm(env);
     var deciding = false;
@@ -330,6 +348,24 @@ test "a scoped action gets a name old extensions refuse, and loose words are err
     }
     for ([_][]const []const u8{ &.{"click"}, &.{ "click", "Buy", "now" }, &.{ "click", "Buy", "--in" }, &.{ "type", "Name", "Ada", "Example" } }) |bad|
         try testing.expect(try aim(arena, try arena.dupe([]const u8, bad)) == .bad);
+}
+
+test "opening a page says whose tab it is, and loose words are errors" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    for ([_]struct { []const []const u8, bool, []const u8 }{
+        .{ &.{ "open", "a.test" }, false, "" },
+        .{ &.{ "open", "a.test", "--new" }, false, "new" },
+        .{ &.{ "open", "a.test", "--reload" }, true, "reload" },
+    }) |case| {
+        const got = (try opening(arena, try arena.dupe([]const u8, case[0]), case[1], "me")).ok;
+        for ([_][]const u8{ "open", "a.test", case[2], "me" }, got) |want, word| try testing.expectEqualStrings(want, word);
+    }
+    for ([_][]const []const u8{ &.{"open"}, &.{ "open", "a.test", "b.test" }, &.{ "open", "a.test", "--new", "--reload" } }) |bad|
+        try testing.expect(try opening(arena, try arena.dupe([]const u8, bad), false, "me") == .bad);
+    try testing.expect(try opening(arena, try arena.dupe([]const u8, &.{ "open", "a.test", "--new" }), true, "me") == .bad);
 }
 
 test "node ids and goals tell apart, and form values stay out" {

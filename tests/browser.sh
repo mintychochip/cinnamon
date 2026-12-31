@@ -203,5 +203,35 @@ has "$(b click css=cinnamon-control 2>&1 || true)" 'nothing visible'
 has "$(b click Show more 2>&1 || true)" 'quote a name'
 has "$(b click 1 --in Tent 2>&1 || true)" 'already means one element'
 has "$(b wait css=.price 2)" 'found'; has "$(b wait css=.missing 1 2>&1 || true)" "didn't appear"
+# An agent stays in its own tab, and a page that's showing is left alone.
+as() { local id=$1; shift; CINNAMON_AGENT_ID=$id b "$@"; }
+tab() { sed -n 's/^tab \([0-9]*\):.*/\1/p' <<<"$1"; }
+same() { [[ -n $1 && $1 == "$2" ]] || { echo "FAILED: $3 ($1, $2)"; exit 1; }; echo "ok $3"; }
+other() { [[ -n $1 && $1 != "$2" ]] || { echo "FAILED: $3 ($1, $2)"; exit 1; }; echo "ok $3"; }
+ann=$(tab "$(as ann open http://127.0.0.1:8931/)")
+as ann type Email half@done >/dev/null
+again=$(as ann open http://127.0.0.1:8931/); has "$again" 'left as it was'; same "$(tab "$again")" "$ann" 'the same page stays in its tab'
+has "$(as ann read)" 'half@done'
+bob=$(tab "$(as bob open http://127.0.0.1:8931/two.html)"); other "$bob" "$ann" 'another agent gets a tab of its own'
+has "$(as ann -t "$ann" read)" 'half@done'
+again=$(as ann open http://127.0.0.1:8931/ --reload); same "$(tab "$again")" "$ann" 'a reload stays in the tab'
+[[ $(as ann read) != *half@done* ]] || { echo 'FAILED: it did not reload'; exit 1; }
+as ann type Email hash@x >/dev/null; as ann eval 'location.hash="part"' >/dev/null
+as ann open 'http://127.0.0.1:8931/#part' --reload >/dev/null; [[ $(as ann read) != *hash@x* ]] || { echo 'FAILED: a # kept it from reloading'; exit 1; }
+same "$(tab "$(as ann open http://127.0.0.1:8931/aim.html)")" "$ann" 'another page takes the same tab'
+second=$(tab "$(as ann open http://127.0.0.1:8931/two.html --new)"); other "$second" "$ann" '--new keeps both'
+same "$(tab "$(as ann open http://127.0.0.1:8931/big.html)")" "$second" 'it goes on in the one last used'
+same "$(tab "$(as ann -t "$ann" open http://127.0.0.1:8931/two.html)")" "$ann" '-t names the tab to use'
+as ann open http://127.0.0.1:1/ >/dev/null 2>&1 && { echo 'FAILED: opened a dead address'; exit 1; }
+as ann open http://127.0.0.1:1/ >/dev/null 2>&1 && { echo 'FAILED: took a failed page for an open one'; exit 1; }
+has "$(as ann open http://127.0.0.1:8931/missing.html)" 'opened'; has "$(as ann open http://127.0.0.1:8931/missing.html)" 'opened'
+as ann -t "$second" close >/dev/null; same "$(tab "$(as ann open http://127.0.0.1:8931/)")" "$ann" 'a closed tab gives way to the one before'
+# A tab the user shares is theirs, even when it's the current one.
+[[ -n $(b tabs) ]] && for id in $(b tabs | grep 'two.html' | sed 's/[ :].*//'); do b -t "$id" close >/dev/null; done
+kill -USR1 $driver; sleep 2
+theirs=$(b tabs | grep 'two.html' | sed 's/[ :].*//'); has "$(b tabs)" "$theirs (current)"
+same "$(tab "$(as ann open http://127.0.0.1:8931/aim.html)")" "$ann" 'a shared tab is not taken over'
+other "$(tab "$(as cy open http://127.0.0.1:8931/aim.html)")" "$theirs" 'nor by an agent without a tab'
+has "$(b tabs)" "$theirs: Two"
 "$cinnamon" browser uninstall
 [[ -z $(ls "$d/chrome" "$d/chromium" | grep json || true) ]] && echo 'ok uninstall removes registration'

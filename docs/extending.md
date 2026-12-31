@@ -277,6 +277,11 @@ click, and both stay, calmer, while it waits. They go when you take the tab back
 within a few seconds after Cancel, and are left out of screenshots and of what
 the model reads.
 
+`open` goes on in the tab the agent last used of those it opened. A page that's
+already showing is left as it is, with whatever is filled in; `--reload` loads
+it again, and `--new` opens a second tab. Each agent has its own tab, and one you
+shared is navigated only when the agent names it with `-t`.
+
 On a large page, `read` takes a goal, such as `m.browser read 'invoice 42'`, and
 returns only the parts whose words match; without one it returns an outline, and
 `read full` returns everything. `changes` lists what's different since the last
