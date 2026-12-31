@@ -605,6 +605,11 @@ of git/rg and selected project names, not a recursive index or file bodies.
 Inside execute, `m.verify unit zig build test` runs the given command and
 returns its status. Use a short non-sensitive label. Reports show observed
 exit codes, `m.write`/`m.edit` paths and `m.todo done` where available.
+When a script changes code and no `m.verify` has passed since, its result
+carries one note saying so. Checking in the same script avoids the note. A
+failed or trivial check, or one an edit overlapped, does not count. Files such
+as Markdown and images are skipped, and an active `/goal` keeps its own gate.
+The note rides on a result the model reads anyway, and never blocks an answer.
 These are best-effort shell reports, not an audit log: arbitrary shell writes
 are not tracked, child paths can be isolated, and a completed checklist does
 not certify that every requirement was met. Closing a checklist in the same

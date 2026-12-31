@@ -11,10 +11,12 @@ checks: std.ArrayList(Str) = .empty,
 plan_done: ?bool = null,
 goal_checks: ?*@import("goal_checks.zig") = null,
 evaluation: ?*@import("completion.zig") = null,
+unchecked: ?*@import("unchecked.zig") = null,
 
 pub fn edited(e: *Evidence, raw: Str) void {
     if (raw.len == 0) return;
     if (e.goal_checks) |checks| checks.invalidate();
+    if (e.unchecked) |unchecked| unchecked.edited(raw);
     if (e.evaluation) |evaluation| {
         evaluation.edited = true;
         evaluation.invalidate();
@@ -38,11 +40,15 @@ pub fn observe(e: *Evidence, line: Str) void {
     const action = fields.next() orelse return;
     if (std.mem.eql(u8, kind, "todo")) {
         if (std.mem.eql(u8, action, "done")) e.plan_done = true else if (std.mem.eql(u8, action, "set") or std.mem.eql(u8, action, "at")) e.plan_done = false;
+    } else if (std.mem.eql(u8, kind, "verifying")) {
+        const depth = std.fmt.parseInt(u8, fields.next() orelse return, 10) catch return;
+        if (depth == e.depth) if (e.unchecked) |unchecked| unchecked.started(action);
     } else if (std.mem.eql(u8, kind, "verify")) {
         const status = std.fmt.parseInt(u8, action, 10) catch return;
         const label = fields.next() orelse return;
         if (fields.next()) |depth| {
             if ((std.fmt.parseInt(u8, depth, 10) catch return) == e.depth) {
+                if (e.unchecked) |unchecked| unchecked.finished(label, status, fields.rest());
                 if (e.goal_checks) |checks| checks.record(label, status, fields.rest());
                 if (e.evaluation) |evaluation| evaluation.observe(label, status, fields.rest());
             }

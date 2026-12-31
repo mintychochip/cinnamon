@@ -155,6 +155,8 @@ pub const Agent = struct {
     /// The plan the model offered for this work, if it offered one, and
     /// how this turn is going against it.
     planning: plan_mod.Session = .{},
+    /// Code this turn changed that no check has passed on since.
+    unchecked: @import("../core/unchecked.zig") = .{},
     /// Where other agents' messages arrive; null when it couldn't be opened.
     inbox: ?*const Inbox = null,
     /// Turns in a row that a message started rather than the user.
@@ -678,6 +680,7 @@ pub const Agent = struct {
         a.answer = null;
         defer if (previous) |text| a.gpa.free(text);
         a.planning.beginTurn();
+        a.unchecked = .{};
         const before_prompt = a.body.writer.end;
         // A planning suggestion judged here, from the prompt alone, so it
         // costs no request. Only the agent with the user gets one: a
@@ -811,7 +814,7 @@ pub const Agent = struct {
             var checklist_closed = false;
             if (reply.calls.items.len > 0) if (a.before_tools) |hook| hook.run(hook.ctx);
             for (reply.calls.items) |*c| {
-                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth, .evaluation = a.verification };
+                var evidence: @import("../core/evidence.zig") = .{ .arena = arena, .depth = a.depth, .evaluation = a.verification, .unchecked = &a.unchecked };
                 if (a.current_goal) |g| {
                     if (g.state == .active and g.kind == .goal) {
                         if (g.checks) |*checks| evidence.goal_checks = checks else evidence.evaluation = &g.evaluation;
@@ -895,6 +898,12 @@ pub const Agent = struct {
                 const last = &results.items[results.items.len - 1];
                 if (checklist_closed and a.planning.plans_this_turn > 0) if (a.planning.current) |plan| {
                     if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[cinnamon: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
+                };
+                // A failed script already has the model's attention, and an
+                // active goal or a check-only turn has its own gate.
+                const gated = a.verification != null or (if (a.current_goal) |g| g.state == .active and g.kind == .goal else false);
+                if (last.ok and !gated) if (try a.unchecked.note(arena)) |nudge| {
+                    last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
                 };
                 if (try a.out.todoNudge(arena)) |nudge|
                     last.text = try std.mem.concat(arena, u8, &.{ last.text, nudge });
