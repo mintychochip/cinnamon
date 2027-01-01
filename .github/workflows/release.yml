@@ -27,9 +27,25 @@ jobs:
           - platform: linux-x64
             runner: ubuntu-24.04
             target: x86_64-linux-musl
+            test: true
+            smoke: true
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             target: aarch64-linux-musl
+            test: true
+            smoke: true
+          # macOS is cross-built on the Linux runners: this repository has no
+          # macOS runners, and the port has never been run on a Mac anyway.
+          - platform: macos-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-macos
+            test: false
+            smoke: false
+          - platform: macos-x64
+            runner: ubuntu-24.04
+            target: x86_64-macos
+            test: false
+            smoke: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -40,19 +56,43 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig build test
+      # macOS is experimental, so its jobs build and start instead of gating on
+      # the unit tests, which only the supported platform runs.
+      - if: matrix.test
+        run: zig build test
       # An explicit target keeps the runner's CPU features out of the binary.
-      - run: zig build --release=small -Dtarget=${{ matrix.target }}
-      - run: zig-out/bin/srn --version
+      # zig-out is cleared so the archive below can only list this target's files.
+      - name: Build
+        run: |
+          rm -rf zig-out
+          zig build --release=small -Dtarget=${{ matrix.target }}
+      - name: Run the binary
+        if: matrix.smoke
+        run: zig-out/bin/srn --version
+      - name: Check the binary it cannot run
+        if: ${{ !matrix.smoke }}
+        run: |
+          # BSD file prints the architecture after "executable", so match both apart.
+          case ${{ matrix.target }} in
+            x86_64-macos) arch=x86_64 ;;
+            aarch64-macos) arch=arm64 ;;
+            *) echo "no check for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          file zig-out/bin/sairen
+          file zig-out/bin/sairen | grep -q Mach-O || { echo 'not a Mach-O binary'; exit 1; }
+          file zig-out/bin/sairen | grep -q "$arch" || { echo "not built for $arch"; exit 1; }
       # The binary embeds these icon sets, and their licenses ask for the notice.
       - run: cat src/tui/icons/README.md src/ui/logos/README.md > THIRD_PARTY_NOTICES.md
-      # Every installed binary, so the archive matches a source build.
-      - run: |
-          tar -czf sairen-${{ matrix.platform }}.tar.gz -C zig-out/bin sairen srn sairen-vfs \
+      # The list comes from the build: Linux installs sairen-vfs and macOS does
+      # not, and the loop below fails if the archive misses anything installed.
+      - name: Package the archive
+        run: |
+          files=$(cd zig-out/bin && ls)
+          tar -czf sairen-${{ matrix.platform }}.tar.gz -C zig-out/bin $files \
             -C "$PWD" LICENSE THIRD_PARTY_NOTICES.md
-          for f in zig-out/bin/*; do
-            tar -tzf sairen-${{ matrix.platform }}.tar.gz | grep -qx "$(basename "$f")" ||
-              { echo "archive is missing $(basename "$f")"; exit 1; }
+          for f in $files; do
+            tar -tzf sairen-${{ matrix.platform }}.tar.gz | grep -qx "$f" ||
+              { echo "archive is missing $f"; exit 1; }
           done
       - uses: actions/upload-artifact@v4
         with:

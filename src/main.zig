@@ -129,7 +129,7 @@ const usage =
     \\
 ;
 
-const version_string = "sairen 0.0.1\n";
+const version_string = "sairen 0.1.0\n";
 
 const Options = struct {
     print: bool = false,

@@ -36,9 +36,7 @@ Outside Git, subagents edit your files directly by default.
 
 ## Install
 
-On Linux x64 or arm64, the installer downloads the latest release into
-`~/.local/bin`. It needs `curl`, `tar` and either `sha256sum` or `shasum`.
-Sairen uses Bash 4.4 or newer to run commands.
+On Linux x64 or arm64, or macOS on Apple silicon or Intel, the installer downloads the latest release into `~/.local/bin`. It needs `curl`, `tar` and either `sha256sum` or `shasum`. Sairen uses Bash 4.4 or newer to run commands.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/install.sh | sh
@@ -61,9 +59,9 @@ curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/up
 Both scripts verify the archive against `SHA256SUMS`. Export `SAIREN_INSTALL_DIR`
 to use a different absolute bin directory for both commands. From a checkout,
 run `scripts/install.sh` or `scripts/update.sh`, optionally followed by a tag
-such as `v0.0.1`. For a manual install, extract the matching archive from
-[Releases](https://github.com/mintychochip/sairen/releases) and keep `srn`,
-`sairen` and `sairen-vfs` together on your `PATH`.
+such as `v0.1.0`. For a manual install, extract the matching archive from
+[Releases](https://github.com/mintychochip/sairen/releases) and keep `srn` and
+`sairen` together on your `PATH`; the Linux archives also carry `sairen-vfs`.
 
 If the installer reports an unmanaged file, use `command -v srn` to check
 which installation you're running. Choose a separate `SAIREN_INSTALL_DIR`
@@ -72,8 +70,9 @@ from an updated checkout instead.
 
 ### Build from source
 
-There is no native Windows build, and the [macOS port](./macos.mdx) compiles
-but has never been run on a Mac.
+The macOS binaries compile and start, but nothing has been run on a Mac yet, so
+treat them as experimental; see [macOS](./macos.mdx). There is no Windows
+build.
 
 To build it yourself you need Linux and Zig 0.17:
 

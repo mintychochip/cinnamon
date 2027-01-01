@@ -11,7 +11,9 @@ description: "Experimental macOS build instructions, known differences from Linu
 
 ## Installing on a Mac
 
-Release archives are Linux-only. To build from source on macOS, install Zig 0.17 and Git first. macOS ships with Bash 3.2, but Sairen's scripts require Bash 4.4 or newer:
+Prebuilt archives ship with each [release](https://github.com/mintychochip/sairen/releases): `sairen-macos-arm64.tar.gz` for Apple silicon and `sairen-macos-x64.tar.gz` for Intel. `scripts/install.sh` picks one from `uname`.
+
+To build from source instead, install Zig 0.17 and Git first. macOS ships with Bash 3.2, but Sairen's scripts require Bash 4.4 or newer:
 
 ```sh
 brew install bash
