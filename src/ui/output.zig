@@ -6671,7 +6671,11 @@ test "local links open folders and table cells, and dead links lose their underl
     const file_scheme = if (comptime platform.is_windows) "file:///" else "file://";
     for ([_][]const u8{ "src", "src/example-dir", "src/table-dir", "src/table-test.zig" }) |name| {
         const osc = try std.fmt.allocPrint(a, "\x1b]8;;{s}{s}/{s}\x1b\\", .{ file_scheme, root_uri, name });
-        try t.expect(std.mem.find(u8, out.written(), osc) != null);
+        if (std.mem.find(u8, out.written(), osc) == null) {
+            const probe = try std.fmt.allocPrint(a, "{s}/src", .{root_uri});
+            std.debug.print("\nMISSING: name={s}\nOSC={s}\nLT={?s}\nOUT={s}\n", .{ name, osc, tui.highlight.localTarget(probe), out.written() });
+            return error.TestUnexpectedResult;
+        }
     }
     for ([_][]const u8{ "gone", "a@example.org" }) |label| {
         var found: ?tui.Span = null;
