@@ -190,6 +190,13 @@ Because static imports miss dynamic loading and data files read by name, a subse
 
 When selection is not sound, `m.check --fast` runs the full suite and explains why. That includes Zig and Rust (where compilation dominates), build files like `pyproject.toml` and `go.mod`, changed files no test reaches, a clean tree, and anything it cannot establish. Plain `m.check` is unchanged.
 
+## Script memory limit
+
+On Linux, Sairen stops a script that uses too much memory and says so in its output. The default limit is half of the machine's memory or three quarters of what is free, whichever is lower, and never below 256 MiB.
+
+- `SAIREN_MEMORY_LIMIT=8G` sets the limit, with a `K`, `M`, `G`, or `T` suffix. `off` or `0` removes it.
+- `SAIREN_MEMORY_GUARD=off` turns the guard off entirely.
+
 ## Edit warnings and diagnostics
 
 Two edit warnings fire at most once each per turn and never both on the same tool result:

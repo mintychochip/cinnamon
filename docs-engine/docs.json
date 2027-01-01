@@ -1,0 +1,323 @@
+{
+  "$schema": "./schema.json",
+  "name": "Sairen",
+  "tagline": "A coding agent that runs in your terminal.",
+  "backend": {
+    "type": "fumadocs",
+    "docs_dir": "docs",
+    "content_dir": "docs/content/docs",
+    "nav_file": "docs/content/docs/meta.json",
+    "site_output": "zig-out/docs",
+    "generator_script": "docs/scripts/generate-references.py"
+  },
+  "state_dir": "docs-engine/.state",
+  "output_dir": "docs-engine/out",
+  "viewer_mirror": "zig-out/docs-viewer/index.html",
+  "repository": {
+    "url": "https://github.com/mintychochip/sairen",
+    "branch": "main"
+  },
+  "policy": {
+    "max_packet_diff_lines": 800,
+    "deny_unknown_tokens": true,
+    "require_up_to_date_marker": true,
+    "ignore_globs": [
+      "tests/**",
+      "bench/**",
+      "**/*.md",
+      "docs-engine/**"
+    ]
+  },
+  "updates": {
+    "srn": { "provider": "chatgpt", "limit_tokens": "80k" },
+    "settle_s": 120,
+    "cooldown_s": 900,
+    "max_pages_per_run": 4,
+    "max_pages_per_day": 40
+  },
+  "extractors": {
+    "readme": {
+      "path": "README.md",
+      "target_page": "index"
+    },
+    "cli_usage": {
+      "main_path": "src/main.zig",
+      "modeling_path": "src/tools/modeling.zig",
+      "target_page": "command-line"
+    },
+    "slash_commands": {
+      "interactive_path": "src/ui/interactive.zig",
+      "typing_path": "src/ui/typing.zig",
+      "catalog_page": "slash-commands"
+    },
+    "settings_keys": {
+      "path": "src/config/settings.zig",
+      "target_page": "settings"
+    },
+    "env_vars": {
+      "root": "src",
+      "prefix": "SAIREN_",
+      "internal": [
+        "SAIREN_AGENT_CWD", "SAIREN_AGENT_DEPTH", "SAIREN_AGENT_ID", "SAIREN_RELOADED_FROM",
+        "SAIREN_SANDBOX_ROOT", "SAIREN_STATS_DIR", "SAIREN_STREAM_OPTIONS_REJECTED",
+        "SAIREN_TRACE_PARENT", "SAIREN_TRACE_RUN", "SAIREN_VFS_ID"
+      ]
+    }
+  },
+  "navigation": [
+    {
+      "group": "Start",
+      "pages": [
+        "index",
+        "your-first-session",
+        "providers",
+        "inside-paseo-and-other-clients",
+        "macos"
+      ]
+    },
+    {
+      "group": "Everyday use",
+      "pages": [
+        "using-the-terminal",
+        "keys-and-passwords-in-the-composer",
+        "keys-that-already-live-somewhere",
+        "the-prompt",
+        "slash-commands",
+        "the-transcript",
+        "while-it-drives-a-browser",
+        "images-cad-models-and-video",
+        "bar-charts",
+        "comparison-tables",
+        "usage",
+        "christmas-mode-and-the-pet"
+      ]
+    },
+    {
+      "group": "Configure and extend",
+      "pages": [
+        "settings",
+        "folder-trust",
+        "sandbox",
+        "skills",
+        "plugins",
+        "mcp-servers",
+        "browser-and-terminal",
+        "language-servers"
+      ]
+    },
+    {
+      "group": "How it works",
+      "pages": [
+        "architecture",
+        "two-tools-and-where-the-turns-go",
+        "task-runtime",
+        "tool-traces",
+        "how-it-stays-small",
+        "measured"
+      ]
+    },
+    {
+      "group": "Reference",
+      "pages": [
+        "command-line",
+        "the-tui-library",
+        "model-picker-radar"
+      ]
+    }
+  ],
+  "pages": {
+    "index": {
+      "mode": "generated",
+      "sources": ["README.md"],
+      "generator": "readme"
+    },
+    "your-first-session": {
+      "mode": "assisted",
+      "sources": ["src/main.zig", "src/ui/interactive.zig"]
+    },
+    "providers": {
+      "mode": "assisted",
+      "sources": [
+        "src/provider/provider.zig",
+        "src/provider/modes.zig",
+        "src/provider/thinking.zig",
+        "src/provider/auth.zig"
+      ]
+    },
+    "inside-paseo-and-other-clients": {
+      "mode": "assisted",
+      "sources": [
+        "src/agent/acp.zig",
+        "src/provider/agy_acp.zig",
+        "src/provider/vibe_acp.zig"
+      ]
+    },
+    "macos": {
+      "mode": "assisted",
+      "sources": ["src/core/platform_darwin.zig", "src/core/platform.zig"]
+    },
+    "using-the-terminal": {
+      "mode": "assisted",
+      "sources": ["src/ui/interactive.zig", "src/ui/output.zig"]
+    },
+    "keys-and-passwords-in-the-composer": {
+      "mode": "assisted",
+      "sources": ["src/ui/secrets.zig", "src/tools/secret.zig"]
+    },
+    "keys-that-already-live-somewhere": {
+      "mode": "assisted",
+      "sources": ["src/provider/auth.zig", "src/tools/secret.zig"]
+    },
+    "the-prompt": {
+      "mode": "assisted",
+      "sources": [
+        "src/agent/rules.zig",
+        "src/agent/orientation.zig",
+        "src/agent/skills.zig"
+      ]
+    },
+    "slash-commands": {
+      "mode": "assisted",
+      "sources": [
+        "src/ui/interactive.zig",
+        "src/ui/typing.zig",
+        "src/agent/goal.zig",
+        "src/ui/review.zig",
+        "src/ui/undo.zig"
+      ]
+    },
+    "the-transcript": {
+      "mode": "assisted",
+      "sources": [
+        "src/tui/markdown.zig",
+        "src/tui/mermaid.zig",
+        "src/tui/table.zig",
+        "src/ui/output.zig"
+      ]
+    },
+    "while-it-drives-a-browser": {
+      "mode": "assisted",
+      "sources": ["src/ui/browsing.zig", "src/browser/browser.zig"]
+    },
+    "images-cad-models-and-video": {
+      "mode": "assisted",
+      "sources": [
+        "src/ui/image.zig",
+        "src/ui/model_view.zig",
+        "src/tui/cad.zig",
+        "src/tools/modeling.zig"
+      ]
+    },
+    "bar-charts": {
+      "mode": "assisted",
+      "sources": ["src/tui/plot.zig", "src/tui/canvas.zig"]
+    },
+    "comparison-tables": {
+      "mode": "assisted",
+      "sources": ["src/tui/table.zig"]
+    },
+    "usage": {
+      "mode": "assisted",
+      "sources": [
+        "src/core/usage.zig",
+        "src/core/spending.zig",
+        "src/provider/limits.zig",
+        "src/provider/plans.zig"
+      ]
+    },
+    "christmas-mode-and-the-pet": {
+      "mode": "editorial",
+      "sources": ["src/config/season.zig", "src/tui/snow.zig", "src/tui/pet.zig"]
+    },
+    "settings": {
+      "mode": "assisted",
+      "sources": [
+        "src/config/settings.zig",
+        "src/config/config.zig",
+        "src/ui/settings_overlay.zig"
+      ]
+    },
+    "folder-trust": {
+      "mode": "assisted",
+      "sources": ["src/ui/trust.zig", "src/config/config.zig"]
+    },
+    "sandbox": {
+      "mode": "assisted",
+      "sources": ["src/tools/sandbox.zig"]
+    },
+    "skills": {
+      "mode": "assisted",
+      "sources": ["src/agent/skills.zig"]
+    },
+    "plugins": {
+      "mode": "assisted",
+      "sources": ["src/config/plugins.zig"]
+    },
+    "mcp-servers": {
+      "mode": "assisted",
+      "sources": ["src/tools/tools.zig", "src/config/config.zig", "src/tools/mcp"]
+    },
+    "browser-and-terminal": {
+      "mode": "assisted",
+      "sources": [
+        "src/browser/browser.zig",
+        "src/browser/browser_install.zig",
+        "src/tools/term.zig"
+      ]
+    },
+    "language-servers": {
+      "mode": "assisted",
+      "sources": [
+        "src/tools/lsp.zig",
+        "src/tools/lsp_diagnostics.zig",
+        "src/tools/lsp_rename.zig"
+      ]
+    },
+    "architecture": {
+      "mode": "assisted",
+      "sources": [
+        "src/main.zig",
+        "src/agent/agent.zig",
+        "src/provider/provider.zig",
+        "src/tools/tools.zig"
+      ]
+    },
+    "two-tools-and-where-the-turns-go": {
+      "mode": "editorial",
+      "sources": ["src/agent/agent.zig", "src/tools/script.zig", "src/tools/tools.zig", "src/tools/web_search.zig"]
+    },
+    "task-runtime": {
+      "mode": "assisted",
+      "sources": ["src/tools/job.zig", "src/tools/vfs.zig", "src/tools/vfs_fork.zig", "src/tools/vfs_source.zig", "src/tools/memguard.zig"]
+    },
+    "tool-traces": {
+      "mode": "assisted",
+      "sources": ["src/core/trace.zig", "src/core/replay.zig"]
+    },
+    "how-it-stays-small": {
+      "mode": "editorial",
+      "sources": ["src/main.zig", "build.zig"]
+    },
+    "measured": {
+      "mode": "editorial",
+      "sources": ["bench"]
+    },
+    "command-line": {
+      "mode": "generated",
+      "sources": ["src/main.zig", "src/tools/modeling.zig"],
+      "generator": "cli_usage"
+    },
+    "the-tui-library": {
+      "mode": "assisted",
+      "sources": ["src/tui.zig", "src/tui/widgets.zig", "src/tui/layout.zig"]
+    },
+    "model-picker-radar": {
+      "mode": "assisted",
+      "sources": [
+        "scripts/model_radar.zig",
+        "src/ui/model_radar.zig",
+        "src/config/pick.zig"
+      ]
+    }
+  }
+}
