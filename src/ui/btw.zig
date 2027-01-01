@@ -106,8 +106,8 @@ pub fn askSync(arena: Allocator, gpa: Allocator, io: Io, env: *const std.process
             job.deinit(gpa, io);
             return "The side question was cancelled.";
         }
-        var none: [0]std.posix.pollfd = .{};
-        _ = std.posix.poll(&none, 10) catch {};
+        var none: [0]platform.posix.pollfd = .{};
+        _ = platform.posix.poll(&none, 10) catch {};
     }
 }
 

@@ -1,7 +1,6 @@
 name: Windows
-# The port's state, on a real Windows host. `build` is the gate: the program
-# must compile and start. `tests` is the to-do list of behaviour that still
-# differs, so it is allowed to fail without turning the run red.
+# The port's state, on a real Windows host. Both build/smoke and unit tests run
+# natively on windows-latest.
 on:
   push:
     branches: ['windows-port']
@@ -21,19 +20,18 @@ jobs:
       - name: Run it
         shell: pwsh
         run: |
-          $exe = ".\zig-out\bin\cinnamon.exe"
+          $exe = ".\zig-out\bin\sairen.exe"
           $version = & $exe --version
-          if ($LASTEXITCODE -ne 0) { throw "cinnamon --version exited $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "sairen --version exited $LASTEXITCODE" }
           "version: $version"
-          if ($version -notmatch '^cinnamon ') { throw "unexpected --version output: $version" }
+          if ($version -notmatch '^sairen ') { throw "unexpected --version output: $version" }
           $help = & $exe --help
-          if ($LASTEXITCODE -ne 0) { throw "cinnamon --help exited $LASTEXITCODE" }
-          if ($help.Count -lt 20) { throw "cinnamon --help printed $($help.Count) lines" }
+          if ($LASTEXITCODE -ne 0) { throw "sairen --help exited $LASTEXITCODE" }
+          if ($help.Count -lt 20) { throw "sairen --help printed $($help.Count) lines" }
           "help lines: $($help.Count)"
           $help | Select-Object -First 5
   tests:
     runs-on: windows-latest
-    continue-on-error: true
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

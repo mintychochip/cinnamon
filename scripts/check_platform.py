@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
-PLATFORM = {"core/platform.zig", "core/platform_darwin.zig"}
+PLATFORM = {"core/platform.zig", "core/platform_darwin.zig", "core/platform_windows.zig"}
 
 # Refused on macOS as a whole, before any of it runs.
 LINUX_ONLY = {"tools/vfs.bash", "tools/vfs_review.bash", "tools/vfs_review.zig", "tools/vfs_baseline.zig",
@@ -27,6 +27,7 @@ PROC = {
     "tools/term.zig": (2, "shellHasTerminal returns first on macOS"),
     "tools/delegate.bash": (2, "chosen only where /proc/self/exe exists"),
     "tools/fast/pipeline.zig": (2, "matches text in scripts"),
+    "tools/fast/find.zig": (1, "declines volatile /proc tree"),
     "browser/browser_install.zig": (1, "refused on macOS"),
     "ui/image.zig": (3, "a test macOS skips"),
     "tools/memguard.zig": (1, "a test macOS skips"),

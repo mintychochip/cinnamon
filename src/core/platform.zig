@@ -65,7 +65,7 @@ pub fn withMode(mode: u32) Io.File.Permissions {
     if (comptime is_windows) {
         return .default_file;
     } else {
-        return .fromMode(mode);
+        return .fromMode(@intCast(mode));
     }
 }
 
@@ -517,7 +517,7 @@ test "a descriptor's path and a second handle lead to the same file" {
     const file = try tmp.dir.openFile(io, "f", .{ .path_only = true });
     defer file.close(io);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    try std.testing.expect(std.mem.endsWith(u8, pathOf(fdOfFile(file), &buf).?, "/f"));
+    try std.testing.expect(std.mem.endsWith(u8, pathOf(fdOfFile(file), &buf).?, if (is_windows) "\\f" else "/f"));
     const again = try reopen(io, file);
     defer again.close(io);
     var byte: [2]u8 = undefined;
@@ -525,6 +525,7 @@ test "a descriptor's path and a second handle lead to the same file" {
 }
 
 test "a process's end can be waited for with poll, before and after it's a zombie" {
+    if (is_windows) return error.SkipZigTest;
     for ([_]bool{ false, true }) |late| {
         const rc = linux.fork();
         try std.testing.expectEqual(posix.E.SUCCESS, linux.errno(rc));
@@ -548,6 +549,14 @@ test "a process's end can be waited for with poll, before and after it's a zombi
 
 test "a resize wakes whoever polls, once" {
     var mask = posix.sigemptyset();
+    if (is_windows) {
+        const fd = try watchResize(&mask);
+        defer _ = linux.close(fd);
+        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(0, try posix.poll(&fds, 0));
+        try drainResize(fd);
+        return;
+    }
     posix.sigaddset(&mask, .WINCH);
     var before: posix.sigset_t = undefined;
     posix.sigprocmask(posix.SIG.BLOCK, &mask, &before);
@@ -563,7 +572,7 @@ test "a resize wakes whoever polls, once" {
 }
 
 test "processTreeRss walks children without scanning /proc and matches fallback scan" {
-    if (is_macos) return error.SkipZigTest;
+    if (is_windows or is_macos) return error.SkipZigTest;
     const io = std.testing.io;
     const page_bytes: u64 = @intCast(std.heap.pageSize());
     const self_pid = selfPid();

@@ -58,7 +58,7 @@ const Header = struct {
 
 /// Never fails a layer: without this file its changes are view-only.
 pub fn record(io: Io, layer: Io.Dir, root: Str) void {
-    if (platform.is_macos) return;
+    if (platform.is_macos or platform.is_windows) return;
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     write(arena.allocator(), io, layer, root, limit_ms) catch layer.deleteFile(io, name) catch {};
@@ -238,7 +238,7 @@ fn int(out: *std.ArrayList(u8), a: Allocator, comptime T: type, value: T) !void 
 }
 
 test "a record names each file, marks young ones and ends in its own hash" {
-    if (platform.is_macos) return error.SkipZigTest;
+    if (platform.is_macos or platform.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -274,7 +274,7 @@ test "a record names each file, marks young ones and ends in its own hash" {
 }
 
 test "no folder is opened once there's no time left" {
-    if (platform.is_macos) return error.SkipZigTest;
+    if (platform.is_macos or platform.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

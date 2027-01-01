@@ -26,10 +26,12 @@ pub fn build(b: *std.Build) void {
     const installed = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&installed.step);
     // The name people type.
-    const short = b.addSystemCommand(&.{ "ln", "-sfn", "sairen", "srn" });
-    short.setCwd(.{ .relative = .{ .base = .install_prefix, .sub_path = "bin" } });
-    short.step.dependOn(&installed.step);
-    b.getInstallStep().dependOn(&short.step);
+    if (target.result.os.tag != .windows) {
+        const short = b.addSystemCommand(&.{ "ln", "-sfn", "sairen", "srn" });
+        short.setCwd(.{ .relative = .{ .base = .install_prefix, .sub_path = "bin" } });
+        short.step.dependOn(&installed.step);
+        b.getInstallStep().dependOn(&short.step);
+    }
 
     // Bubblewrap and OverlayFS are Linux's.
     if (target.result.os.tag == .linux) {

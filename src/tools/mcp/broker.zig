@@ -46,7 +46,7 @@ const read_bytes = 64 * 1024;
 /// `until` when the call is out of time.
 pub fn connect(gpa: Allocator, arena: Allocator, io: Io, env: *const Env, owner: i32, server: *const config.Server, until: i64) !posix.fd_t {
     // This relies on abstract sockets, namespaces and a subreaper.
-    if (platform.is_macos) return error.Unsupported;
+    if (platform.is_macos or platform.is_windows) return error.Unsupported;
     var address: linux.sockaddr.un = .{ .path = @splat(0) };
     const name = try std.fmt.bufPrint(address.path[1..], "sairen-mcp-{s}", .{try key(arena, io, owner, server)});
     const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);

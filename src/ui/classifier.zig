@@ -490,7 +490,9 @@ pub const Classifier = struct {
         if (c.child) |*child| {
             // The serve loop catches SIGTERM and waits on stdin, so TERM
             // alone would leave kill() waiting forever for it.
-            if (child.id) |pid| posix.kill(pid, .KILL) catch {};
+            if (comptime !platform.is_windows) if (child.id) |pid| {
+                _ = platform.linux.kill(pid, .KILL);
+            };
             child.kill(c.io);
             c.child = null;
         }

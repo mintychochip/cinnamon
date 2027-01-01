@@ -2992,7 +2992,7 @@ test "a lost mouse release stops holding the view after press_hold_ms, resize, o
     var w = Writer.fixed(&buf);
     var e = testEditor(&w);
     defer e.freeAllocations();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);

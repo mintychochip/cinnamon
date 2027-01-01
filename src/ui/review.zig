@@ -423,7 +423,7 @@ pub const Review = struct {
 
     /// Opens the list, or says why there's nothing to list.
     pub fn show(r: *Review, a: Allocator) ![]const Row {
-        if (platform.is_macos) return message(a, "/review needs Linux (Bubblewrap and OverlayFS), so it's unavailable on macOS. Subagents leave Git worktrees here instead.");
+        if (platform.is_macos or platform.is_windows) return message(a, "/review needs Linux (Bubblewrap and OverlayFS), so it's unavailable here. Subagents leave Git worktrees instead.");
         // A sandboxed command can give git here programs to run.
         if (sandbox.active != null) return message(a, "/review is off in the sandbox, because it runs git outside it. Open a session without --sandbox to review layers.");
         r.stop();

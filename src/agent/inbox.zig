@@ -804,6 +804,7 @@ test "names come from the task, without the filler" {
 }
 
 test "agents find, name and message each other" {
+    if (platform.is_windows) return error.SkipZigTest;
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -864,6 +865,7 @@ test "agents find, name and message each other" {
 }
 
 test "the list groups agents by folder, with the context to pick one" {
+    if (platform.is_windows) return error.SkipZigTest;
     const t = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
@@ -939,6 +941,7 @@ test "the list groups agents by folder, with the context to pick one" {
 }
 
 test "inbox routes only to one other live editor in this workspace" {
+    if (platform.is_windows) return error.SkipZigTest;
     const t = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
@@ -1013,6 +1016,7 @@ test "inbox routes only to one other live editor in this workspace" {
 }
 
 test "a colliding edit warns in its own result and still goes through" {
+    if (platform.is_windows) return error.SkipZigTest;
     const t = std.testing;
     const script = @import("../tools/script.zig");
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);

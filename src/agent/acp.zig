@@ -13,8 +13,9 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const Value = std.json.Value;
 
-const linux = @import("platform").linux;
-const posix = @import("platform").posix;
+const platform = @import("platform");
+const linux = platform.linux;
+const posix = platform.posix;
 const tui = @import("tui");
 
 const config_file = @import("../config/config.zig");

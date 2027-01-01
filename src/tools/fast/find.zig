@@ -272,7 +272,8 @@ pub fn stage(io: Io, env: *const Env, args: []const []const u8, out: *Io.Writer)
 
 pub fn run(arena: mem.Allocator, io: Io, env: *const Env, args: []const []const u8) u8 {
     // A closed stdout would be reused by the first directory we open.
-    const flags = posix.system.fcntl(1, posix.F.GETFD, @as(usize, 0));
+    const linux = @import("platform").linux;
+    const flags = linux.fcntl(1, linux.F.GETFD, @as(usize, 0));
     if (posix.errno(flags) != .SUCCESS) return fallback;
     const stdout = Io.File.stdout();
     // GNU quotes names on a terminal, and reports device errors its own way.

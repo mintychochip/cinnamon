@@ -413,7 +413,9 @@ pub const Project = struct {
     fn capture(a: Allocator, io: Io, argv: []const Str, clock: Clock) !Str {
         var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
         defer child.kill(io);
-        errdefer if (child.id) |pid| posix.kill(pid, .KILL) catch {};
+        errdefer if (comptime !platform.is_windows) if (child.id) |pid| {
+            _ = platform.linux.kill(pid, .KILL);
+        };
         const fd = platform.fdOfHandle(child.stdout.?.handle);
         var out: std.ArrayList(u8) = .empty;
         while (true) {

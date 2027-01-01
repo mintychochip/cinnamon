@@ -2401,13 +2401,13 @@ fn execute(context: Context, arena: Allocator, io: Io, args: ExecuteArgs) !tools
 
 /// The built-in stand-ins for ls, grep and so on copy GNU's output, which
 /// isn't what a Mac's own tools print.
-const accelerated = !@import("builtin").is_test and !platform.is_macos;
+const accelerated = !@import("builtin").is_test and !platform.is_macos and !platform.is_windows;
 
 fn executeWith(context: Context, arena: Allocator, io: Io, exe: []const u8, script: []const u8, timeout: ?u31) !tools.Result {
     // Unit tests inject fake agent executables which cannot run file workers.
     var prelude = try shellPrelude(context, arena, exe, script, accelerated);
     // Everything here shares one bounded argument, so only its users pay.
-    if (!platform.is_macos and std.mem.find(u8, script, "--attempts") != null)
+    if (!platform.is_macos and !platform.is_windows and std.mem.find(u8, script, "--attempts") != null)
         prelude = try std.fmt.allocPrint(arena, "{s}__sairen_timeout={d}\n{s}\n", .{ prelude, timeout orelse tools.default_timeout_s, @embedFile("attempts.bash") });
     // Override only registered helpers, after loading all their implementations.
     // This gates actual calls, not quoted strings or unexecuted shell branches.

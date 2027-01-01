@@ -41,6 +41,14 @@ extern "kernel32" fn GetConsoleScreenBufferInfo(handle: windows.HANDLE, info: *C
 extern "kernel32" fn GetFinalPathNameByHandleW(handle: windows.HANDLE, buf: [*]u16, len: windows.DWORD, flags: windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn CreatePipe(read: *windows.HANDLE, write: *windows.HANDLE, attrs: ?*anyopaque, size: windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: windows.DWORD, share: windows.DWORD, attrs: ?*anyopaque, disposition: windows.DWORD, flags: windows.DWORD, template: ?windows.HANDLE) callconv(.winapi) windows.HANDLE;
+extern "kernel32" fn Sleep(ms: windows.DWORD) callconv(.winapi) void;
+extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+extern "kernel32" fn SetFilePointerEx(handle: windows.HANDLE, distance: i64, new_pos: ?*i64, move_method: windows.DWORD) callconv(.winapi) windows.DWORD;
+extern "kernel32" fn DuplicateHandle(src_proc: windows.HANDLE, src_handle: windows.HANDLE, dst_proc: windows.HANDLE, dst_handle: *windows.HANDLE, access: windows.DWORD, inherit: windows.DWORD, options: windows.DWORD) callconv(.winapi) windows.DWORD;
+extern "kernel32" fn GetCurrentProcess() callconv(.winapi) windows.HANDLE;
+
+const FILE_BEGIN: windows.DWORD = 0;
+const DUPLICATE_SAME_ACCESS: windows.DWORD = 0x00000002;
 
 const STD_INPUT_HANDLE: windows.DWORD = @bitCast(@as(i32, -10));
 const STD_OUTPUT_HANDLE: windows.DWORD = @bitCast(@as(i32, -11));
@@ -165,6 +173,7 @@ pub const posix = struct {
         BUSY = 16,
         TXTBSY = 26,
         INVAL = 22,
+        NOSYS = 38,
         OPNOTSUPP = 95,
         ROFS = 30,
         LOOP = 40,
@@ -173,8 +182,7 @@ pub const posix = struct {
         NOBUFS = 105,
         TIMEDOUT = 110,
 
-        pub const NOSYS = E.SUCCESS;
-        pub const NOTSUP = E.ACCES;
+        pub const NOTSUP = E.OPNOTSUPP;
     };
     pub const errno_t = i32;
 
@@ -210,21 +218,23 @@ pub const posix = struct {
 
     pub const PollError = error{ SystemResources, Unexpected };
 
-    fn ready(handle: windows.HANDLE) !bool {
+    const ReadyState = enum { none, ready, hup };
+
+    fn ready(handle: windows.HANDLE) ReadyState {
         switch (GetFileType(handle)) {
             FILE_TYPE_CHAR => {
                 var events: windows.DWORD = 0;
-                if (GetNumberOfConsoleInputEvents(handle, &events) != 0) return events > 0;
-                return true;
+                if (GetNumberOfConsoleInputEvents(handle, &events) != 0) return if (events > 0) .ready else .none;
+                return .ready;
             },
             FILE_TYPE_PIPE => {
                 var available: windows.DWORD = 0;
-                if (PeekNamedPipe(handle, null, 0, null, &available, null) != 0) return available > 0;
+                if (PeekNamedPipe(handle, null, 0, null, &available, null) != 0) return if (available > 0) .ready else .none;
                 // A pipe whose other end closed still counts as readable so the
                 // reader sees the end and stops.
-                return GetLastError() == 109;
+                return if (GetLastError() == 109) .hup else .none;
             },
-            else => return true,
+            else => return .ready,
         }
     }
 
@@ -234,20 +244,25 @@ pub const posix = struct {
             var count: usize = 0;
             for (fds) |*p| {
                 p.revents = 0;
+                if (p.fd < 0) continue;
                 const handle = handleOf(p.fd) orelse {
                     p.revents = POLL.NVAL;
                     count += 1;
                     continue;
                 };
-                if (try ready(handle)) {
-                    p.revents = p.events | POLL.IN;
-                    count += 1;
-                }
+                if ((p.events & POLL.OUT) != 0) p.revents |= POLL.OUT;
+                if ((p.events & POLL.IN) != 0) switch (ready(handle)) {
+                    .ready => p.revents |= POLL.IN,
+                    .hup => p.revents |= POLL.IN | POLL.HUP,
+                    .none => {},
+                };
+                if (p.revents != 0) count += 1;
             }
             if (count > 0 or timeout_ms == 0) return count;
             if (timeout_ms > 0 and waited_ms >= timeout_ms) return 0;
-            std.Io.sleep(undefined, .fromMilliseconds(2), .awake) catch {};
-            waited_ms += 2;
+            const step: windows.DWORD = if (timeout_ms > 0) @intCast(@min(2, timeout_ms - waited_ms)) else 2;
+            Sleep(step);
+            waited_ms += @intCast(step);
         }
     }
 
@@ -930,8 +945,10 @@ pub const linux = struct {
         }
         return std.math.maxInt(usize);
     }
-    pub fn clock_gettime(_: CLOCK, _: *timespec) usize {
-        return std.math.maxInt(usize);
+    pub fn clock_gettime(_: CLOCK, ts: *timespec) usize {
+        const ms = GetTickCount64();
+        ts.* = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+        return 0;
     }
     pub fn setitimer(_: u32, _: *const itimerspec, _: ?*itimerspec) usize {
         return std.math.maxInt(usize);
@@ -1014,8 +1031,24 @@ pub const linux = struct {
     pub const SYS = struct {};
     pub const AT = posix.AT;
     pub const SFD = struct { pub const CLOEXEC: u32 = 0; };
-    pub fn pipe(_: *[2]fd_t) usize {
-        return std.math.maxInt(usize);
+    pub fn pipe(fds: *[2]fd_t) usize {
+        var r: windows.HANDLE = undefined;
+        var w: windows.HANDLE = undefined;
+        if (CreatePipe(&r, &w, null, 0) == 0) return std.math.maxInt(usize);
+        const rfd = Table.adopt(r);
+        if (rfd < 0) {
+            _ = CloseHandle(r);
+            _ = CloseHandle(w);
+            return std.math.maxInt(usize);
+        }
+        const wfd = Table.adopt(w);
+        if (wfd < 0) {
+            _ = CloseHandle(w);
+            posix.close(rfd);
+            return std.math.maxInt(usize);
+        }
+        fds.* = .{ rfd, wfd };
+        return 0;
     }
     pub const MFD = struct { pub const CLOEXEC: u32 = 0x0001; };
     pub const FD_CLOEXEC: u32 = 1;
@@ -1043,18 +1076,22 @@ pub const linux = struct {
     pub fn getpid() i32 {
         return @intCast(GetCurrentProcessId());
     }
-    /// A failed call answers `maxInt`, which is how the callers see EIO.
+    /// Negative signed returns and `maxInt` unsigned returns signal failure.
     pub fn errno(rc: anytype) posix.E {
-        return if (rc == std.math.maxInt(@TypeOf(rc))) .SUCCESS else .SUCCESS;
+        return switch (@typeInfo(@TypeOf(rc))) {
+            .int => |info| if (info.signedness == .signed)
+                (if (rc < 0) .NOSYS else .SUCCESS)
+            else
+                (if (rc == std.math.maxInt(@TypeOf(rc))) .NOSYS else .SUCCESS),
+            else => .SUCCESS,
+        };
     }
     pub fn close(fd: fd_t) void {
         posix.close(fd);
     }
     pub fn pipe2(fds: *[2]i32, flags: struct { CLOEXEC: bool = false }) usize {
-        _ = fds;
         _ = flags;
-        // No anonymous pipes from here yet; the caller reports PipeFailed.
-        return std.math.maxInt(usize);
+        return pipe(fds);
     }
     pub const SHUT = struct { pub const RD = 0; pub const WR = 1; pub const RDWR = 2; };
     pub fn shutdown(fd: fd_t, how: u8) usize {
@@ -1090,7 +1127,7 @@ pub const linux = struct {
         return std.math.maxInt(usize);
     }
     pub fn fork() usize {
-        return 0;
+        return std.math.maxInt(usize);
     }
     pub fn exit_group(code: u8) noreturn {
         std.process.exit(code);
@@ -1120,8 +1157,8 @@ const exeBg = struct {
                 len = std.unicode.utf16LeToUtf8(&buf, wide[0..n]) catch 0;
             }
             if (len == 0) {
-                buf[0..12].* = "cinnamon.exe".*;
-                len = 12;
+                buf[0..10].* = "sairen.exe".*;
+                len = 10;
             }
         }
         return buf[0..len];
@@ -1150,14 +1187,14 @@ fn envVar(buf: []u8, comptime name: []const u8) ?[]const u8 {
     return buf[0..len];
 }
 
-/// Git for Windows ships bash.exe; CINNAMON_BASH overrides it.
+/// Git for Windows ships bash.exe; SAIREN_BASH overrides it.
 pub fn bash(io: Io) []const u8 {
     const found = struct {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         var path: []const u8 = "";
     };
     if (found.path.len > 0) return found.path;
-    if (envVar(&found.buf, "CINNAMON_BASH")) |named| if (named.len > 0) {
+    if (envVar(&found.buf, "SAIREN_BASH")) |named| if (named.len > 0) {
         found.path = named;
         return found.path;
     };
@@ -1180,9 +1217,9 @@ pub fn bashProblem(arena: Allocator, io: Io) !?[]const u8 {
         if (result.term.success()) return null;
     } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     return try std.fmt.allocPrint(arena,
-        \\cinnamon's tools are Bash scripts, and none was found. Install Git for
+        \\sairen's tools are Bash scripts, and none was found. Install Git for
         \\Windows (https://gitforwindows.org) and its bash.exe will be used, or set
-        \\CINNAMON_BASH to the path of one. --no-tools works without it.
+        \\SAIREN_BASH to the path of one. --no-tools works without it.
     , .{});
 }
 
@@ -1190,8 +1227,8 @@ pub fn bashProblem(arena: Allocator, io: Io) !?[]const u8 {
 pub const shell_overrides =
     \\m.vfs() { printf 'm.vfs: needs Linux (Bubblewrap and OverlayFS), so it is unavailable on Windows\n' >&2; return 2; }
     \\m.batch() { printf 'm.batch: needs Linux (Bubblewrap and OverlayFS), so it is unavailable on Windows\n' >&2; return 2; }
-    \\__cinnamon_vfs() { printf 'm.agent: --vfs, --snapshot and --source need Linux (Bubblewrap and OverlayFS)\n' >&2; return 2; }
-    \\__cinnamon_attempts_options() { printf 'm.agent: --attempts needs Linux (Bubblewrap and OverlayFS), so it is unavailable on Windows\n' >&2; return 2; }
+    \\__sairen_vfs() { printf 'm.agent: --vfs, --snapshot and --source need Linux (Bubblewrap and OverlayFS)\n' >&2; return 2; }
+    \\__sairen_attempts_options() { printf 'm.agent: --attempts needs Linux (Bubblewrap and OverlayFS), so it is unavailable on Windows\n' >&2; return 2; }
     \\
 ;
 
@@ -1244,7 +1281,10 @@ pub fn pathOf(fd: posix.fd_t, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
 
 pub fn reopen(io: Io, file: Io.File) !Io.File {
     _ = io;
-    return file;
+    var dup: windows.HANDLE = undefined;
+    const proc = GetCurrentProcess();
+    if (DuplicateHandle(proc, file.handle, proc, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0) return error.SystemResources;
+    return .{ .handle = dup, .flags = file.flags };
 }
 
 pub fn socketPath(buf: []u8, dir: posix.fd_t, name: []const u8) error{NameTooLong}!void {
@@ -1275,16 +1315,23 @@ pub fn processTreeRss(_: Io, _: i32) u64 {
 }
 
 pub fn stash(arena: Allocator, io: Io, data: []const u8) !i32 {
-    const h = try Handoff.init(arena, io, "cinnamon-reload", data);
+    const h = try Handoff.init(arena, io, "sairen-reload", data);
     return h.fd;
 }
 
 pub fn unstash(arena: Allocator, io: Io, fd: i32, limit: usize) ![]const u8 {
-    _ = fd;
     _ = io;
-    _ = limit;
-    _ = arena;
-    return error.OperationNotSupported;
+    const handle = handleOf(fd) orelse return error.InvalidStash;
+    if (SetFilePointerEx(handle, 0, null, FILE_BEGIN) == 0) return error.InvalidStash;
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = posix.read(fd, &buf) catch return error.InvalidStash;
+        if (n == 0) break;
+        if (out.items.len + n > limit) return error.StreamTooLong;
+        try out.appendSlice(arena, buf[0..n]);
+    }
+    return out.toOwnedSlice(arena);
 }
 
 /// A file with a path for another program to read, in the user's temp folder.
@@ -1309,6 +1356,7 @@ pub const Handoff = struct {
         const h: Handoff = .{ .fd = fd, .path = path };
         errdefer h.deinit(io);
         try writeAll(io, fd, data);
+        if (handleOf(fd)) |handle| _ = SetFilePointerEx(handle, 0, null, FILE_BEGIN);
         return h;
     }
 

@@ -8549,7 +8549,7 @@ test "a modal can center itself between transcript rows above live output" {
     };
     var buf: [8192]u8 = undefined;
     var out = Writer.fixed(&buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = std.testing.allocator, .composer = &ed };
@@ -10017,7 +10017,7 @@ test "a classified shell call reads as its class and one outcome line" {
 
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{

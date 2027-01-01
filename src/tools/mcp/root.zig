@@ -47,7 +47,7 @@ const keep_files_ns = 7 * std.time.ns_per_day;
 pub var active: ?struct { env: *const Env, trust: rules.Trust } = null;
 
 fn configured(arena: Allocator, io: Io) error{OutOfMemory}!config.Set {
-    if (platform.is_macos) return .{};
+    if (platform.is_macos or platform.is_windows) return .{};
     const a = active orelse return .{};
     const cwd = std.process.currentPathAlloc(io, arena) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{};
     return config.load(arena, io, a.env, cwd, a.trust);
