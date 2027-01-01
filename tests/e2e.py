@@ -1056,7 +1056,7 @@ check("usage rejects arguments before work and appears in help",
       bad.returncode == bad_flag.returncode == 2
       and "unexpected argument extra" in bad.stderr
       and "unexpected argument --bogus" in bad_flag.stderr
-      and "cmn usage [--json]" in help_run.stdout and not mock.requests,
+      and "cmn usage [--plans] [--json]" in help_run.stdout and not mock.requests,
       (bad, bad_flag, help_run.stdout))
 
 # A strict endpoint needn't name the optional field it rejected. The same

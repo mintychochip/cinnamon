@@ -108,8 +108,8 @@ const usage =
     \\Signing in makes a provider the default. cmn settings saves provider,
     \\model, endpoint, protocol, isolation and tracing defaults; flags and
     \\environment variables win for one run, and credentials aren't settings.
-    \\cmn usage reports provider-reported token counts recorded locally; it
-    \\doesn't show a provider's remaining quota; /usage in a session does.
+    \\cmn usage reports provider-reported token counts recorded locally; add
+    \\--plans to include remaining provider quotas, like /usage in a session.
     \\CINNAMON_TRACE=0 or trace off in settings turns recording off. Trace analysis shows the 20 most recently
     \\active tasks by default; use --last N to select up to 1000. Trace replay
     \\shows a timeline of the latest run in this directory, or of RUN from cmn
@@ -271,6 +271,14 @@ pub fn main(init: std.process.Init) !u8 {
         while (args.next()) |arg| {
             if (eql(arg, "--json")) as_json = true else if (eql(arg, "--plans")) with_plans = true else return usageError(err, "unexpected argument {s}", .{arg});
         }
+        const path = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
+            error.NoStateDirectory => {
+                try err.writeAll("cinnamon: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
+                try err.flush();
+                return 1;
+            },
+            else => return e,
+        };
         if (with_plans) {
             const plans_mod = @import("provider/plans.zig");
             var plan_auth = try auth.Auth.init(init.gpa, arena, io, init.environ_map);
@@ -280,23 +288,10 @@ pub fn main(init: std.process.Init) !u8 {
             const current = saved_settings.provider orelse "";
             const ids = try plans_mod.signedIn(arena, &plan_auth.store, init.environ_map, current);
             const list = try plans_mod.load(init.gpa, arena, io, init.environ_map, ids);
-            if (as_json) {
-                try std.json.Stringify.value(.{ .plans = list }, .{}, out);
-                try out.writeByte('\n');
-                try out.flush();
-                return 0;
-            }
+            if (as_json) return usage_mod.runJsonWithPlans(init.gpa, arena, io, out, err, path, list);
             try usage_mod.writePlansText(arena, out, list, plans_mod.clock(io));
             try out.flush();
         }
-        const path = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
-            error.NoStateDirectory => {
-                try err.writeAll("cinnamon: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
-                try err.flush();
-                return 1;
-            },
-            else => return e,
-        };
         return usage_mod.run(init.gpa, arena, io, out, err, path, if (as_json) .json else .text);
     };
 

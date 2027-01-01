@@ -434,6 +434,72 @@ test "provider Auto settles from echoed effort first, then streamed reasoning" {
     try std.testing.expectEqual(@as(?thinking.Level, .on), settledLevel(&.{ .off, .on }, null, 100000, 0));
 }
 
+/// Warms the shared plan-limit cache in the background when a session opens
+/// so `/usage` usually reads fresh data instantly without waiting on providers.
+const PlanWarm = struct {
+    gpa: Allocator,
+    io: std.Io,
+    loader: ?plans.Loader = null,
+
+    fn start(self: *PlanWarm, connection: *Connection, agent: *Agent) void {
+        if (self.loader != null or connection.problem != null) return;
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const ids = plans.signedIn(scratch.allocator(), &connection.auth.store, connection.auth.env, agent.config.id) catch return;
+        if (ids.len == 0) return;
+        var loader = plans.Loader.start(self.gpa, self.io, connection.auth.env, ids) catch return;
+        if (loader.done) {
+            loader.deinit(self.gpa, self.io);
+            return;
+        }
+        self.loader = loader;
+    }
+
+    fn tick(self: *PlanWarm) void {
+        const loader = &(self.loader orelse return);
+        _ = loader.poll(self.gpa, self.io) catch {
+            loader.deinit(self.gpa, self.io);
+            self.loader = null;
+            return;
+        };
+        if (loader.done) {
+            loader.deinit(self.gpa, self.io);
+            self.loader = null;
+        }
+    }
+
+    fn takeMatching(self: *PlanWarm, ids: []const []const u8) ?plans.Loader {
+        const loader = self.loader orelse return null;
+        if (!sameIds(loader.ids, ids)) return null;
+        self.loader = null;
+        return loader;
+    }
+
+    fn deinit(self: *PlanWarm) void {
+        if (self.loader) |*loader| {
+            loader.deinit(self.gpa, self.io);
+            self.loader = null;
+        }
+    }
+};
+
+fn sameIds(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+const BackgroundTasks = struct {
+    history: *undo_mod.History,
+    plans: *PlanWarm,
+
+    fn tick(ctx: *anyopaque) void {
+        const self: *BackgroundTasks = @ptrCast(@alignCast(ctx));
+        undo_mod.History.tick(self.history);
+        self.plans.tick();
+    }
+};
+
 /// Non-interrupting read-only panel shown over the composer while a turn
 /// runs (for `/usage`, `./usage`, `/context`, `./context`), so checking limits
 /// or context never blocks queued prompts, pauses `/goal`, or interrupts work.
@@ -449,6 +515,7 @@ const InfoPanel = struct {
     page: usize = 1,
     loader: ?plans.Loader = null,
     io: ?std.Io = null,
+    history: []u8 = &.{},
 
     fn init(gpa: Allocator) InfoPanel {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -468,6 +535,10 @@ const InfoPanel = struct {
 
     fn close(p: *InfoPanel) void {
         p.stopLoader();
+        if (p.history.len > 0) {
+            p.gpa.free(p.history);
+            p.history = &.{};
+        }
         p.open = false;
         p.scroll = 0;
         p.spans = &.{};
@@ -479,13 +550,23 @@ const InfoPanel = struct {
         return p.open and p.loader != null and !p.loader.?.done;
     }
 
-    fn openUsage(p: *InfoPanel, connection: *Connection, agent: *Agent) !void {
+    fn openUsage(p: *InfoPanel, connection: *Connection, agent: *Agent, usage_path: ?[]const u8, width: usize, warm: *PlanWarm) !void {
         p.close();
         p.title = "Usage";
         p.io = agent.io;
+        var scratch: std.heap.ArenaAllocator = .init(p.gpa);
+        defer scratch.deinit();
+        var hist: Writer.Allocating = .init(p.gpa);
+        errdefer hist.deinit();
+        if (usage_path) |path| {
+            _ = try usage.run(p.gpa, scratch.allocator(), agent.io, &hist.writer, &hist.writer, path, .{ .transcript = width });
+        } else try hist.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
+        p.history = try hist.toOwnedSlice();
         const arena = p.arena.allocator();
         const ids = try plans.signedIn(arena, &connection.auth.store, connection.auth.env, agent.config.id);
-        p.loader = try plans.Loader.start(p.gpa, agent.io, connection.auth.env, ids);
+        var loader = warm.takeMatching(ids) orelse try plans.Loader.start(p.gpa, agent.io, connection.auth.env, ids);
+        _ = loader.poll(p.gpa, agent.io) catch {};
+        p.loader = loader;
         try p.renderPlans();
         if (p.loader.?.done) p.stopLoader();
         p.open = true;
@@ -497,7 +578,9 @@ const InfoPanel = struct {
         defer scratch.deinit();
         var captured: Writer.Allocating = .init(p.gpa);
         defer captured.deinit();
-        try usage.writePlans(scratch.allocator(), &captured.writer, loader.plans, plans.clock(p.io.?));
+        const pending = try loader.pendingFlags(scratch.allocator());
+        try usage.writePlansLive(scratch.allocator(), &captured.writer, loader.plans, plans.clock(p.io.?), pending);
+        if (p.history.len > 0) try captured.writer.writeAll(p.history);
         _ = p.arena.reset(.retain_capacity);
         p.text = try p.arena.allocator().dupe(u8, std.mem.trim(u8, captured.written(), "\n"));
         p.spans = try usage.spans(p.arena.allocator(), p.text);
@@ -675,6 +758,8 @@ const ModalRouter = struct {
     undo: *undo_mod.Confirm,
     review: *Review,
     info: *InfoPanel,
+    usage_path: ?[]const u8 = null,
+    plans: *PlanWarm,
 
     fn modal(self: *ModalRouter) tui.Modal {
         return .{ .ctx = self, .submit = submit, .queue_submit = queueSubmit, .active = active, .polling = polling, .event = event, .render = render };
@@ -701,7 +786,8 @@ const ModalRouter = struct {
         if (std.mem.findAny(u8, trimmed, " \t") != null) return false;
         switch (input.known) {
             .usage => {
-                try self.info.openUsage(self.connection, self.agent);
+                const cols = tui.size().usable();
+                try self.info.openUsage(self.connection, self.agent, self.usage_path, cols -| 6, self.plans);
                 return true;
             },
             .context => {
@@ -1257,15 +1343,19 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer agent.out.classifier = null;
     agent.before_tools = .{ .ctx = &history, .run = undo_mod.History.wait };
     defer agent.before_tools = null;
-    agent.out.background = .{ .ctx = &history, .run = undo_mod.History.tick };
+    var plan_warm: PlanWarm = .{ .gpa = gpa, .io = agent.io };
+    defer plan_warm.deinit();
+    var background: BackgroundTasks = .{ .history = &history, .plans = &plan_warm };
+    agent.out.background = .{ .ctx = &background, .run = BackgroundTasks.tick };
     defer agent.out.background = null;
     history.begin();
+    plan_warm.start(connection, agent);
     var layers: Review = .init(gpa, agent.io, connection.auth.env);
     defer layers.deinit();
     if (agent.inbox) |box| layers.me = box.id;
     var info: InfoPanel = .init(gpa);
     defer info.deinit();
-    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .goal = &goal, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers, .info = &info };
+    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .goal = &goal, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers, .info = &info, .usage_path = usage_path, .plans = &plan_warm };
     ed.modal = router.modal();
     var thinking_cycle: ThinkingCycle = .{ .connection = connection, .agent = agent, .ed = &ed, .footer = &footer };
     ed.cycle = .{ .ctx = &thinking_cycle, .run = ThinkingCycle.run };
@@ -1767,10 +1857,15 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     defer captured.deinit();
                     const width = size.usable();
                     if (input.known == .usage) {
-                        _ = usage_path;
                         const ids = try plans.signedIn(arena.allocator(), &connection.auth.store, connection.auth.env, agent.config.id);
-                        const list = try plans.load(gpa, arena.allocator(), agent.io, connection.auth.env, ids);
-                        try usage.writePlans(arena.allocator(), &captured.writer, list, plans.clock(agent.io));
+                        var loader = plan_warm.takeMatching(ids) orelse try plans.Loader.start(gpa, agent.io, connection.auth.env, ids);
+                        defer loader.deinit(gpa, agent.io);
+                        try loader.wait(gpa, agent.io);
+                        const pending = try loader.pendingFlags(arena.allocator());
+                        try usage.writePlansLive(arena.allocator(), &captured.writer, loader.plans, plans.clock(agent.io), pending);
+                        if (usage_path) |path| {
+                            _ = try usage.run(gpa, arena.allocator(), agent.io, &captured.writer, &captured.writer, path, .{ .transcript = width });
+                        } else try captured.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
                     } else if (agent.usesAgy() or agent.usesVibe()) {
                         try usage.writeAgy(arena.allocator(), &captured.writer, agent.agy_context, agent.agy_window);
                     } else {

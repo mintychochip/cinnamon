@@ -515,8 +515,10 @@ shell. The same demo also accepts `enclosure` and `knob`.
   `/model review` starts at that role's picker.
 - `/context` shows what fills the current context window.
 - `/usage` shows what's left of the plans you're signed in to and when each
-  limit resets. Run `cmn usage` for recorded token history (`--plans` adds plan
-  limits).
+  limit resets, then recorded token use. Sessions warm the shared plan cache
+  in the background and label entries as `cached`, `checked ... ago`,
+  `checking…`, or `refreshing…`. Run `cmn usage` for recorded token history
+  alone (`--plans` adds plan limits).
 - `/login` picks a provider to sign in to, and `/login claude` goes straight
   to that provider's sign-in. Type to search the list; Ctrl-L there signs in
   again. Both use the same panel as `/settings`. If a saved

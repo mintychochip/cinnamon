@@ -116,7 +116,6 @@ pub const Loader = struct {
             if (plan.fresh(self.started) or within(self.started, plan.tried, retry_ms)) continue;
             asked = true;
             plan.tried = self.started;
-            plan.problem = "didn't answer in time";
             slot.* = Job.start(gpa, io, env, &.{ "--cinnamon-plan", id }) catch {
                 plan.problem = "couldn't be asked";
                 continue;
@@ -125,6 +124,12 @@ pub const Loader = struct {
         }
         if (!asked) self.done = true;
         return self;
+    }
+
+    pub fn pendingFlags(self: *const Loader, arena: Allocator) ![]const bool {
+        const flags = try arena.alloc(bool, self.jobs.len);
+        for (self.jobs, flags) |slot, *flag| flag.* = slot != null;
+        return flags;
     }
 
     /// Advances any finished jobs without blocking. Returns true when plan
@@ -159,17 +164,33 @@ pub const Loader = struct {
     }
 
     fn finish(self: *Loader, gpa: Allocator, io: Io) void {
-        for (self.jobs) |*slot| if (slot.*) |*job| {
+        for (self.jobs, self.plans) |*slot, *plan| if (slot.*) |*job| {
+            plan.problem = "didn't answer in time";
             job.deinit(gpa, io);
             slot.* = null;
         };
         const arena = self.arena.allocator();
         // Read again, so what another session learned meanwhile isn't lost.
+        const disk = read(arena, io, self.file).plans;
         var all: std.ArrayList(Plan) = .empty;
-        all.appendSlice(arena, self.plans) catch return;
-        appendOthers(arena, &all, read(arena, io, self.file).plans, self.ids) catch return;
+        for (self.plans) |plan| {
+            all.append(arena, newerPlan(plan, disk)) catch return;
+        }
+        appendOthers(arena, &all, disk, self.ids) catch return;
         write(arena, io, self.file, all.items);
         self.done = true;
+    }
+
+    /// Blocks until every pending job finishes, times out, or is interrupted.
+    pub fn wait(self: *Loader, gpa: Allocator, io: Io) !void {
+        while (!self.done) {
+            _ = try self.poll(gpa, io);
+            if (self.done) break;
+            // Stopping the wait says nothing about the provider: don't keep it.
+            if (interrupt.requested()) break;
+            var none: [0]std.posix.pollfd = .{};
+            _ = std.posix.poll(&none, poll_ms) catch {};
+        }
     }
 
     pub fn deinit(self: *Loader, gpa: Allocator, io: Io) void {
@@ -186,14 +207,7 @@ pub const Loader = struct {
 pub fn load(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, ids: []const []const u8) ![]const Plan {
     var loader = try Loader.start(gpa, io, env, ids);
     defer loader.deinit(gpa, io);
-    while (!loader.done) {
-        _ = try loader.poll(gpa, io);
-        if (loader.done) break;
-        // Stopping the wait says nothing about the provider: don't keep it.
-        if (interrupt.requested()) break;
-        var none: [0]std.posix.pollfd = .{};
-        _ = std.posix.poll(&none, poll_ms) catch {};
-    }
+    try loader.wait(gpa, io);
     const text = try std.json.Stringify.valueAlloc(arena, loader.plans, .{});
     return std.json.parseFromSliceLeaky([]const Plan, arena, text, .{});
 }
@@ -206,6 +220,13 @@ pub fn forget(arena: Allocator, io: Io, env: *const std.process.Environ.Map, id:
     var all: std.ArrayList(Plan) = .empty;
     appendOthers(arena, &all, kept.plans, &.{id}) catch return;
     write(arena, io, file, all.items);
+}
+
+fn newerPlan(plan: Plan, disk: []const Plan) Plan {
+    for (disk) |other| {
+        if (std.mem.eql(u8, other.provider, plan.provider) and other.at > plan.at) return other;
+    }
+    return plan;
 }
 
 fn appendOthers(arena: Allocator, all: *std.ArrayList(Plan), plans: []const Plan, ids: []const []const u8) !void {
@@ -459,4 +480,15 @@ test "each provider's report becomes windows" {
     try t.expectEqualStrings("http://127.0.0.1:9/v1/usage", try usageUrl(arena, "http://127.0.0.1:9/v1"));
     try t.expectEqual(@as(?i64, 0), parseTime("1970-01-01T01:00:00+01:00"));
     try t.expectEqual(@as(?i64, null), parseTime("tomorrow, at the latest"));
+}
+
+test "newerPlan preserves fresher cached data from another session" {
+    const t = std.testing;
+    const stale: Plan = .{ .provider = "claude", .at = 100, .problem = "HTTP 429" };
+    const fresh: Plan = .{ .provider = "claude", .at = 500, .windows = &.{.{ .name = "5-hour", .used = 20 }} };
+    const other: Plan = .{ .provider = "opencode-go", .at = 999 };
+    const merged = newerPlan(stale, &.{ other, fresh });
+    try t.expectEqual(@as(i64, 500), merged.at);
+    try t.expectEqual(@as(usize, 0), merged.problem.len);
+    try t.expectEqual(@as(i64, 500), newerPlan(fresh, &.{ other, stale }).at);
 }

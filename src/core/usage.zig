@@ -259,6 +259,15 @@ pub const Format = union(enum) { text, json, transcript: usize };
 /// Reads only the small usage log, never credentials or tool traces, so the
 /// command works offline and a broken auth file can't hide the report.
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, path: []const u8, format: Format) !u8 {
+    return runInner(gpa, arena, io, out, err, path, format, null);
+}
+
+/// Like `run` with `.json`, also embedding provider plan limits.
+pub fn runJsonWithPlans(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, path: []const u8, extra_plans: []const plans.Plan) !u8 {
+    return runInner(gpa, arena, io, out, err, path, .json, extra_plans);
+}
+
+fn runInner(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, path: []const u8, format: Format, extra_plans: ?[]const plans.Plan) !u8 {
     const indent = if (std.meta.activeTag(format) == .transcript) "  " else "";
     var report: Report = .{};
     const now = Io.Clock.real.now(io).toMilliseconds();
@@ -284,7 +293,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.W
     std.mem.sort(Model, report.models.items, {}, modelLess);
     switch (format) {
         .text => try writeText(arena, out, path, &report),
-        .json => try writeJson(out, now, &report),
+        .json => try writeJson(out, now, &report, extra_plans),
         .transcript => |width| try writeTranscript(arena, out, path, &report, width),
     }
     try out.flush();
@@ -507,15 +516,20 @@ const meter_cells = 10;
 
 /// What providers say is left of their plans, for `/usage`.
 pub fn writePlans(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64) !void {
-    return writePlansInner(arena, w, list, now_ms, true);
+    return writePlansInner(arena, w, list, now_ms, true, null);
+}
+
+/// Like `writePlans`, also marking providers whose refresh is still in flight.
+pub fn writePlansLive(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64, pending: ?[]const bool) !void {
+    return writePlansInner(arena, w, list, now_ms, true, pending);
 }
 
 /// Plain-text plan limits for `cmn usage --plans` (no transcript ink bytes).
 pub fn writePlansText(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64) !void {
-    return writePlansInner(arena, w, list, now_ms, false);
+    return writePlansInner(arena, w, list, now_ms, false, null);
 }
 
-fn writePlansInner(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64, styled: bool) !void {
+fn writePlansInner(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64, styled: bool, pending: ?[]const bool) !void {
     const pad: []const u8 = if (styled) "  " else "";
     const title_on = if (styled) title_ink else "";
     const bold_on = if (styled) bold_ink else "";
@@ -524,12 +538,18 @@ fn writePlansInner(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, no
     try w.print("{s}{s}Plan limits{s}\n", .{ title_on, pad, off });
     if (list.len == 0)
         try w.print("{s}{s}No provider you're signed in to reports any.{s}\n", .{ dim_on, pad, off });
-    for (list) |plan| {
+    for (list, 0..) |plan, i| {
+        const is_pending = if (pending) |flags| i < flags.len and flags[i] else false;
         const def = @import("../provider/auth.zig").find(plan.provider);
         try w.print("\n{s}{s}{s}{s}", .{ pad, bold_on, if (def) |d| d.name else try clean(arena, plan.provider), off });
         if (plan.note.len > 0) try w.print(" · {s}", .{try clean(arena, plan.note)});
-        if (plan.at > 0 and now_ms - plan.at >= std.time.ms_per_min)
-            try w.print("{s} · checked {s} ago{s}", .{ dim_on, try duration(arena, @divFloor(now_ms - plan.at, 1000)), off });
+        if (plan.at > 0 and now_ms - plan.at >= std.time.ms_per_min) {
+            try w.print("{s} · checked {s} ago{s}{s}", .{ dim_on, try duration(arena, @divFloor(now_ms - plan.at, 1000)), if (is_pending) " · refreshing…" else "", off });
+        } else if (plan.at > 0) {
+            try w.print("{s} · cached{s}{s}", .{ dim_on, if (is_pending) " · refreshing…" else "", off });
+        } else if (is_pending) {
+            try w.print("{s} · checking…{s}", .{ dim_on, off });
+        }
         try w.writeByte('\n');
         var group: []const u8 = "";
         for (plan.windows) |window| {
@@ -563,7 +583,7 @@ fn writePlansInner(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, no
                 try w.print(" · refreshes in {s}", .{try clean(arena, window.refresh)});
             try w.print("{s}\n", .{off});
         }
-        if (plan.problem.len > 0)
+        if (!is_pending and plan.problem.len > 0)
             try w.print("{s}{s}  Couldn't check: {s}{s}\n", .{ dim_on, pad, try clean(arena, plan.problem), off });
     }
     try w.writeByte('\n');
@@ -597,9 +617,30 @@ test "plans show what's left, when it resets and what failed" {
         "88% left · resets in 3h 12m",
         "0% left · has reset since",
         "Couldn't check: HTTP 429",
+        "Antigravity (Google plan) · cached",
         "    Gemini\n",
         "40% left · refreshes in 3 days",
     }) |wanted| try std.testing.expect(std.mem.find(u8, text.items, wanted) != null);
+}
+
+test "live plans show checking and refreshing status without premature errors" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = 1_000_000_000;
+    var out: Io.Writer.Allocating = .init(arena);
+    try writePlansLive(arena, &out.writer, &.{
+        .{ .provider = "claude", .at = now - 10 * std.time.ms_per_min, .problem = "HTTP 429", .windows = &.{
+            .{ .name = "5-hour", .used = 20 },
+        } },
+        .{ .provider = "opencode-go", .at = 0, .problem = "didn't answer in time" },
+    }, now, &.{ true, true });
+    var text: std.ArrayList(u8) = .empty;
+    for (try spans(arena, out.written())) |part| try text.appendSlice(arena, part.text);
+    try std.testing.expect(std.mem.find(u8, text.items, "Claude Pro/Max · checked 10m ago · refreshing…") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "80% left") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "OpenCode Go · checking…") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "Couldn't check:") == null);
 }
 
 /// The live conversation, for `/context`: the context window as one grid of
@@ -952,7 +993,7 @@ fn clean(arena: Allocator, text: []const u8) ![]const u8 {
     return copy;
 }
 
-fn writeJson(w: *Io.Writer, now: i64, report: *const Report) !void {
+fn writeJson(w: *Io.Writer, now: i64, report: *const Report, extra_plans: ?[]const plans.Plan) !void {
     try w.print("{{\"version\":1,\"generated_at_ms\":{d},\"periods\":{{", .{now});
     for ([_][]const u8{ "last_24_hours", "last_7_days", "all_time" }, [_]*const Aggregate{ &report.last_day, &report.last_week, &report.all }, 0..) |name, a, i| {
         if (i > 0) try w.writeByte(',');
@@ -973,7 +1014,12 @@ fn writeJson(w: *Io.Writer, now: i64, report: *const Report) !void {
         try aggregateJson(w, &m.all);
         try w.writeByte('}');
     }
-    try w.print("],\"skipped_records\":{d},\"unreadable_files\":{d}}}\n", .{ report.skipped, report.unreadable });
+    try w.print("],\"skipped_records\":{d},\"unreadable_files\":{d}", .{ report.skipped, report.unreadable });
+    if (extra_plans) |list| {
+        try w.writeAll(",\"plans\":");
+        try std.json.Stringify.value(list, .{}, w);
+    }
+    try w.writeAll("}\n");
 }
 
 fn aggregateJson(w: *Io.Writer, a: *const Aggregate) !void {
@@ -1097,4 +1143,32 @@ test "context grid is always full, fits the width and keeps small parts" {
     const counts = squares(.{ 1, 1, 1, 1, 1, 1, 1, 1_000_000 }, 100);
     try std.testing.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 93 }, counts);
     try std.testing.expectEqual([8]usize{ 1, 1, 0, 0, 0, 0, 0, 1 }, squares(.{ 1, 1, 1, 1, 1, 1, 1, 9 }, 3));
+}
+
+test "usage JSON embeds plans only when requested" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var report: Report = .{};
+    try report.add(arena, 1000, .{
+        .version = 1,
+        .timestamp_ms = 1000,
+        .provider = "custom",
+        .model = "mock-1",
+        .tokens = .{ .input = 10, .output = 5, .total = 15 },
+    });
+
+    var plain: Io.Writer.Allocating = .init(arena);
+    try writeJson(&plain.writer, 1000, &report, null);
+    const plain_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, plain.written(), .{});
+    try std.testing.expect(plain_val.object.get("periods") != null);
+    try std.testing.expect(plain_val.object.get("plans") == null);
+
+    var with_plans: Io.Writer.Allocating = .init(arena);
+    try writeJson(&with_plans.writer, 1000, &report, &.{
+        .{ .provider = "claude", .windows = &.{.{ .name = "5-hour", .used = 25 }} },
+    });
+    const plans_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, with_plans.written(), .{});
+    try std.testing.expect(plans_val.object.get("periods") != null);
+    try std.testing.expectEqual(@as(usize, 1), plans_val.object.get("plans").?.array.items.len);
 }
