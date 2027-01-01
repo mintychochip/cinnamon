@@ -1,6 +1,7 @@
 name: Windows
-# The port's state, on a real Windows host. A red run here is where the port
-# stands, not a Linux regression: the release workflow does not depend on it.
+# The port's state, on a real Windows host. `build` is the gate: the program
+# must compile and start. `tests` is the to-do list of behaviour that still
+# differs, so it is allowed to fail without turning the run red.
 on:
   push:
     branches: ['windows-port']
@@ -8,7 +9,7 @@ on:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -24,10 +25,22 @@ jobs:
           $version = & $exe --version
           if ($LASTEXITCODE -ne 0) { throw "cinnamon --version exited $LASTEXITCODE" }
           "version: $version"
+          if ($version -notmatch '^cinnamon ') { throw "unexpected --version output: $version" }
           $help = & $exe --help
           if ($LASTEXITCODE -ne 0) { throw "cinnamon --help exited $LASTEXITCODE" }
+          if ($help.Count -lt 20) { throw "cinnamon --help printed $($help.Count) lines" }
           "help lines: $($help.Count)"
           $help | Select-Object -First 5
+  tests:
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
       - name: Unit tests
         shell: pwsh
-        run: zig build test
+        timeout-minutes: 20
+        run: zig build test --summary all

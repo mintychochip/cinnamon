@@ -42,8 +42,11 @@ pub fn fileHandle(fd: posix.fd_t) FileHandle {
 
 /// The descriptor for a raw handle, for a socket or a child process.
 pub fn fdOfHandle(handle: anytype) posix.fd_t {
-    if (is_windows) return win.posix.toFd(handle);
-    return handle;
+    if (comptime is_windows) return win.posix.toFd(handle);
+    return switch (@typeInfo(@TypeOf(handle))) {
+        .optional => handle orelse -1,
+        else => handle,
+    };
 }
 
 /// The permission bits, for code that reports them. Windows has no mode bits,
@@ -539,7 +542,7 @@ test "a process's end can be waited for with poll, before and after it's a zombi
         try std.testing.expectEqual(@as(usize, @intCast(pid)), linux.waitpid(pid, &status, 0));
         try std.testing.expectEqual(0, status);
         // Gone altogether: nothing left to wait for.
-        try std.testing.expectEqual(posix.E.SRC, linux.errno(linux.pidfd_open(pid, 0)));
+        try std.testing.expectEqual(posix.E.SRCH, linux.errno(linux.pidfd_open(pid, 0)));
     }
 }
 

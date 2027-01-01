@@ -120,7 +120,7 @@ const Server = struct {
             var buf: [64]u8 = undefined;
             const pid = std.math.cast(i32, s.running.items[i]) orelse 0;
             // Signal 0 only asks. Another user's process answers EPERM.
-            if (pid <= 0 or linux.errno(linux.kill(pid, @fromBackingInt(0))) == .SRC) {
+            if (pid <= 0 or linux.errno(linux.kill(pid, @fromBackingInt(0))) == .SRCH) {
                 const gone = std.fmt.bufPrint(&buf, "{{\"ev\":\"gone\",\"id\":{d}}}", .{s.running.items[i]}) catch continue;
                 _ = s.running.swapRemove(i);
                 try s.publish(gone);
