@@ -9,7 +9,6 @@
 //! can't drift apart.
 
 const std = @import("std");
-const picture = @import("../ui/image.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -24,6 +23,7 @@ const auth = @import("../provider/auth.zig");
 const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
 const ask = @import("../ui/ask.zig");
+const picture = @import("../ui/image.zig");
 const Output = @import("../ui/output.zig").Output;
 const actions = @import("actions.zig");
 const change = @import("change.zig");
@@ -3255,8 +3255,7 @@ test "search ranks an exact name, a paraphrase, and nothing at all" {
 test "parallel jobs overlap, and their output keeps the written order" {
     var t: TestArena = .init();
     defer t.arena.deinit();
-    const start = Io.Clock.awake.now(testing.io).nanoseconds;
-    const r = try executeWith(.{}, t.allocator(), testing.io, "/bin/false",
+    const script =
         \\m.parallel <<'JOBS'
         \\sleep 0.4; echo first
         \\---
@@ -3265,7 +3264,13 @@ test "parallel jobs overlap, and their output keeps the written order" {
         \\sleep 0.4; echo third
         \\JOBS
         \\echo after
-    , null);
+    ;
+    // The first parallel run arms the session memory guard, whose anchor
+    // re-execs this test binary and costs the better part of a second. Time a
+    // warm run, so the budget measures job overlap and nothing else.
+    _ = try executeWith(.{}, t.allocator(), testing.io, "/bin/false", script, null);
+    const start = Io.Clock.awake.now(testing.io).nanoseconds;
+    const r = try executeWith(.{}, t.allocator(), testing.io, "/bin/false", script, null);
     const elapsed_ms = @divTrunc(Io.Clock.awake.now(testing.io).nanoseconds - start, std.time.ns_per_ms);
     try testing.expect(r.ok);
     try testing.expectEqualStrings("first\nsecond\nthird\nafter\n", r.text);
