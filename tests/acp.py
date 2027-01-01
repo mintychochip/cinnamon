@@ -37,10 +37,18 @@ def finish(reason="stop"):
     return {"choices": [{"delta": {}, "finish_reason": reason}]}
 
 
+def tool_call(ident, name, arguments, index=0):
+    call = {"index": index, "id": ident, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)}}
+    return call
+
+
+def calls(*items):
+    return [{"choices": [{"delta": {"tool_calls": list(items)}, "finish_reason": None}]}, finish("tool_calls")]
+
+
 def execute(ident, script):
-    call = {"index": 0, "id": ident, "type": "function",
-            "function": {"name": "execute", "arguments": json.dumps({"script": script})}}
-    return [{"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": None}]}, finish("tool_calls")]
+    return calls(tool_call(ident, "execute", {"script": script}))
 
 
 steps, requests = [], []
@@ -102,7 +110,7 @@ plugin.mkdir(parents=True)
 (plugin / "plugin.json").write_text(json.dumps({"description": "d", "commands": [{"name": "greet", "description": "Say hello", "prompt": "Greet $ARGUMENTS warmly"}]}))
 env = {k: v for k, v in os.environ.items() if not k.startswith("CINNAMON_") and not k.endswith("_API_KEY")}
 env.update(HOME=str(tmp), CINNAMON_CONFIG_DIR=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"),
-           XDG_RUNTIME_DIR=str(tmp / "runtime"), CINNAMON_RETRIES="0", LAYA_API_BASE="http://127.0.0.1:9")
+           XDG_RUNTIME_DIR=str(tmp / "runtime"), CINNAMON_RETRIES="0", CINNAMON_DECIDER="off")
 url = f"http://127.0.0.1:{server.server_port}/v1"
 
 
@@ -205,7 +213,9 @@ try:
           again["toolCallId"] != start["toolCallId"] and c.of("tool_call_update")[0]["status"] == "failed", c.updates)
 
     long = "\n".join(f"line {i}" for i in range(40))
-    steps[:] = [execute("call_e", f"m.edit marker.txt here there; m.write long.txt <<'E'\n{long}\nE"), [text("Edited."), finish()]]
+    steps[:] = [calls(tool_call("call_e", "edit", {"path": "marker.txt", "old": "here", "new": "there"}, 0),
+                      tool_call("call_w", "write", {"path": "long.txt", "content": long + "\n"}, 1)),
+                [text("Edited."), finish()]]
     c.ask(sid, "edit")
     cards = {u["title"]: u for u in c.of("tool_call") if u["kind"] == "edit"}
     diff = cards["Edit marker.txt"]["content"][0]
@@ -249,7 +259,7 @@ try:
           and "from-shell" in json.dumps(requests[-1]["messages"]), requests[-1]["messages"][-1])
 
     before = (tmp / "b" / "marker.txt").read_text()
-    steps[:] = [execute("call_u", "m.edit marker.txt there elsewhere"), [text("ok"), finish()]]
+    steps[:] = [calls(tool_call("call_u", "edit", {"path": "marker.txt", "old": "there", "new": "elsewhere"})), [text("ok"), finish()]]
     c.ask(sid, "edit it")
     c.answer, c.asked = "Keep them", []
     c.ask(sid, "/undo")

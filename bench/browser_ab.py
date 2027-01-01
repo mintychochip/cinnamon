@@ -3,8 +3,8 @@
 
 The arms are the control (`web_full`, the earlier whole-page read and its
 prompt), `web_vector` (cinnamon's default: nodes in the extension, ranked
-against the goal the model passes), and `web_decide` (the same shortlist, with a local
-decision model picking the one part that serves the goal). Both
+against the goal the model passes), and `web_decide` (the same shortlist, with the
+configured decision model picking the one part that serves the goal). Both
 candidates also get `changes`, and both get identical prompt wording, so
 a difference between them is the selector rather than the wording.
 
@@ -27,14 +27,12 @@ import argparse
 import json
 import os
 import random
-import shutil
 import signal
 import statistics
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -251,31 +249,6 @@ def start_browser(cinnamon: Path, work: Path) -> subprocess.Popen:
     raise SystemExit("the browser never connected; see chrome.log in the output")
 
 
-def decider_up() -> bool:
-    try:
-        with urllib.request.urlopen("http://localhost:8000/health", timeout=2) as reply:
-            return b'"loaded"' in reply.read()
-    except OSError:
-        return False
-
-
-def start_decider(work: Path) -> subprocess.Popen | None:
-    if decider_up():
-        return None
-    if not shutil.which("laya-serve"):
-        raise SystemExit("the decider arm needs laya-serve, which isn't installed")
-    print("starting laya-serve; loading the model can take a while")
-    server = subprocess.Popen(["laya-serve"], stdout=(work / "laya.log").open("w"),
-                              stderr=subprocess.STDOUT, start_new_session=True)
-    for _ in range(360):
-        if decider_up():
-            return server
-        if server.poll() is not None:
-            break
-        time.sleep(1)
-    raise SystemExit("laya-serve didn't come up; see laya.log in the output")
-
-
 def trace_files(work: Path) -> set[Path]:
     return set((work / "state/cinnamon").glob("*/*.jsonl"))
 
@@ -291,10 +264,11 @@ def run_one(args, work: Path, port: int, task: str, repeat: int, arm: str) -> di
         "CINNAMON_HARNESS": arm, "CINNAMON_RETRIES": "0",
         "CINNAMON_STATS_DIR": str(run_dir / "stats"),
     }
-    # A running decider would also put m.decide in the other arms'
-    # prompts. Pointing them at a dead port keeps the control honest.
+    # An available decider would also put m.decide in the other arms'
+    # prompts. Turning it off keeps the control honest; the decider arm
+    # uses the configured model (OpenCode Go jev-1.16 by default).
     if arm != "web_decide":
-        env["LAYA_API_BASE"] = "http://localhost:9"
+        env["CINNAMON_DECIDER"] = "off"
     url = f"http://127.0.0.1:{port}/{task}?run={run}"
     prompt = (f"Open {url} in the browser and do this there: {TASKS[task]['prompt']} "
               "It's a local test site, so there's no need to ask before acting. "
@@ -444,7 +418,8 @@ def main() -> int:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
     chrome = start_browser(args.cinnamon, work)
-    laya = start_decider(work) if "web_decide" in arms else None
+    if "web_decide" in arms:
+        print(f"decision model: {os.environ.get('CINNAMON_DECIDER', 'opencode/jev-1.16')}")
     try:
         if args.probe:
             probe(args, work, port)
@@ -470,12 +445,11 @@ def main() -> int:
         print(f"\nFull results: {args.output / 'results.json'}")
         return 0
     finally:
-        for process in (chrome, laya):
-            if process:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        if chrome:
+            try:
+                os.killpg(chrome.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         server.shutdown()
 
 

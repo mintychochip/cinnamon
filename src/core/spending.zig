@@ -83,7 +83,7 @@ fn amount(text: []const u8, scale: f64) ?u64 {
     return if (value >= 1 and value <= 1e15) @intFromFloat(value) else null;
 }
 
-/// Dollars per token, as OpenRouter's model list gives them.
+/// Dollars per token, however the model list that gave them spells it.
 pub const Price = extern struct {
     prompt: f64 = 0,
     completion: f64 = 0,
@@ -95,7 +95,8 @@ pub const Price = extern struct {
     /// meaning that it depends, which isn't a price either.
     pub fn from(entry: std.json.Value) ?Price {
         if (entry != .object) return null;
-        const listed = entry.object.get("pricing") orelse return null;
+        if (entry.object.get("pricing") == null) return opencode(entry);
+        const listed = entry.object.get("pricing").?;
         const prompt = dollars(listed, "prompt") orelse return null;
         return .{
             .prompt = prompt,
@@ -104,6 +105,35 @@ pub const Price = extern struct {
             .cache_write = dollars(listed, "input_cache_write") orelse prompt,
             .request = dollars(listed, "request") orelse 0,
         };
+    }
+
+    /// OpenCode lists dollars per million tokens under `cost.text`,
+    /// and a cache write can carry a price per lifetime. This price
+    /// only lets a cost limit start and stands in where a reply
+    /// reported nothing, because a Go reply names its own list cost,
+    /// peak hours and long context included.
+    fn opencode(entry: std.json.Value) ?Price {
+        const text = member(member(entry, "cost") orelse return null, "text") orelse return null;
+        const input = member(text, "input") orelse return null;
+        const prompt = perMillion(number(input, "price")) orelse return null;
+        const cache = member(input, "cache");
+        const written: ?f64 = if (cache) |c| switch (member(c, "write") orelse .null) {
+            .integer, .float => number(c, "write"),
+            // The shorter lifetime is the one a conversation pays for.
+            .object => number(member(c, "write").?, "30m") orelse number(member(c, "write").?, "5m"),
+            else => null,
+        } else null;
+        return .{
+            .prompt = prompt,
+            .completion = perMillion(number(member(text, "output") orelse return null, "price")) orelse return null,
+            .cache_read = if (cache) |c| perMillion(number(c, "read")) orelse prompt else prompt,
+            .cache_write = perMillion(written) orelse prompt,
+        };
+    }
+
+    fn perMillion(value: ?f64) ?f64 {
+        const dollars_ = value orelse return null;
+        return if (dollars_ >= 0 and dollars_ < 100_000) dollars_ / 1_000_000 else null;
     }
 
     fn dollars(listed: std.json.Value, name: []const u8) ?f64 {
@@ -128,15 +158,23 @@ fn nanos(value: f64) ?u64 {
     return if (value >= 0 and value < 1e6) @intFromFloat(@round(value * nano)) else null;
 }
 
-/// The charge OpenRouter puts beside a reply's token counts. With the
-/// user's own upstream key its `cost` is only OpenRouter's fee.
+/// The charge a gateway puts beside a reply's token counts. With the
+/// user's own upstream key OpenRouter's `cost` is only its fee, and
+/// OpenCode Go charges nothing inside its allowance, so its list cost
+/// is the figure a limit can hold a run to — which is what OpenCode's
+/// own documentation says to track.
 pub fn reportedCost(value: ?std.json.Value) ?u64 {
     const v = value orelse return null;
+    if (member(v, "opencode")) |opencode_| if (number(opencode_, "list_cost")) |listed| return nanos(listed);
     var total = number(v, "cost") orelse return null;
     if (v.object.get("is_byok")) |own| if (own == .bool and own.bool) {
         total += number(v.object.get("cost_details") orelse return null, "upstream_inference_cost") orelse return null;
     };
     return nanos(total);
+}
+
+fn member(v: std.json.Value, name: []const u8) ?std.json.Value {
+    return if (v == .object) v.object.get(name) else null;
 }
 
 fn number(v: std.json.Value, name: []const u8) ?f64 {
@@ -158,8 +196,8 @@ pub fn printPrice(out: *Io.Writer, models: std.json.Value, model: []const u8) !u
 
 /// In a child process, so that a stuck connection has a deadline.
 fn lookUp(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, config: *const auth.Config) ?Price {
-    // The only provider whose list has prices in a documented unit.
-    if (!std.mem.eql(u8, config.id, "openrouter")) return null;
+    // The providers whose lists have prices in a documented unit.
+    if (!std.mem.eql(u8, config.id, "openrouter") and !std.mem.eql(u8, config.id, "opencode-go")) return null;
     const query = std.json.Stringify.valueAlloc(gpa, auth.WindowQuery.from(config.*), .{}) catch return null;
     defer gpa.free(query);
     var job = Job.start(gpa, io, env, &.{"--cinnamon-price"}) catch return null;
@@ -691,10 +729,24 @@ test "prices come only from a list that gives them" {
         // Numbers are dollars per million tokens in some other lists.
         "{\"pricing\":{\"prompt\":0.5,\"completion\":0.5}}",
     }) |text| try testing.expectEqual(null, Price.from(try parse(std.json.Value, arena, text, .{})));
+    // OpenCode gives dollars per million, and a cache write can be
+    // priced by lifetime.
+    const go = Price.from(try parse(std.json.Value, arena, "{\"cost\":{\"text\":{\"input\":{\"price\":0.1,\"cache\":{\"read\":0.01,\"write\":{\"30m\":0.125,\"12h\":0.25}}},\"output\":{\"price\":0.5}}}}", .{})).?;
+    try testing.expectEqual(10_000 + 9_000 + 1_250 + 5_000, go.of(.{ .input = 1010, .cache_read = 900, .cache_write = 10, .output = 10 }));
+    for ([_][]const u8{
+        "{\"cost\":{\"text\":{\"input\":{\"price\":0.1}}}}",
+        "{\"cost\":{\"text\":{\"input\":{\"price\":-1},\"output\":{\"price\":0.5}}}}",
+        "{\"cost\":{\"text\":{\"input\":{\"price\":\"0.1\"},\"output\":{\"price\":0.5}}}}",
+    }) |text| try testing.expectEqual(null, Price.from(try parse(std.json.Value, arena, text, .{})));
     for ([_]struct { []const u8, ?u64 }{
         .{ "{\"cost\":0.25}", 250_000_000 },
         .{ "{\"cost\":0.01,\"is_byok\":true,\"cost_details\":{\"upstream_inference_cost\":0.2}}", 210_000_000 },
         .{ "{\"cost\":0.01,\"is_byok\":true}", null },
+        // Inside the allowance Go charges nothing, and a limit held to
+        // that figure would never stop a run.
+        .{ "{\"cost\":0,\"opencode\":{\"billing_source\":\"go\",\"list_cost\":0.00412,\"allowance\":0.001}}", 4_120_000 },
+        .{ "{\"cost\":0.00412,\"opencode\":{\"billing_source\":\"balance\",\"list_cost\":0.00412}}", 4_120_000 },
+        .{ "{\"cost\":0,\"opencode\":{\"billing_source\":\"go\",\"list_cost\":0}}", 0 },
         .{ "{\"prompt_tokens\":5}", null },
         .{ "3", null },
     }) |case| try testing.expectEqual(case[1], reportedCost(try parse(std.json.Value, arena, case[0], .{})));

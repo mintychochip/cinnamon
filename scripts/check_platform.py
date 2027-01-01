@@ -29,6 +29,7 @@ PROC = {
     "tools/fast/pipeline.zig": (2, "matches text in scripts"),
     "browser/browser_install.zig": (1, "refused on macOS"),
     "ui/image.zig": (3, "a test macOS skips"),
+    "tools/memguard.zig": (1, "a test macOS skips"),
 }
 
 RAW = re.compile(r"\bos\.linux\b|std\.posix\.(system|errno|memfd_create|signalfd|prctl)\b|\bsyscall\d\b|asm volatile \(")

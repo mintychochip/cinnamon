@@ -2,7 +2,8 @@
 //!
 //! Two questions, answered apart. What the work needs, light or strong,
 //! comes from the role's own words: a decision model judges them when one is
-//! up, normally a local Laya, and a word list does otherwise. Which models
+//! configured (OpenCode Go jev-1.16 by default when signed in), and a word
+//! list does otherwise. Which models
 //! suit that comes from their names, since decision models don't know one
 //! model from another. No language model is asked, so it costs no tokens.
 //!
@@ -236,9 +237,15 @@ const Picker = struct {
     }
 
     /// Only subscriptions are weighed: a key's spending cap isn't a plan.
+    /// Go shares one allowance across its models, so a nearly spent one
+    /// gives way exactly as Claude's does, key and all.
     fn limits(p: *Picker) ![]const Limit {
         var ids: std.ArrayList([]const u8) = .empty;
-        for ([_][]const u8{ "claude", "chatgpt", antigravity.id }) |id| if (p.store.get(id) != null) try ids.append(p.arena, id);
+        for ([_][]const u8{ "claude", "chatgpt", antigravity.id, "opencode-go" }) |id| {
+            const def = auth.find(id).?;
+            const key = if (def.env_key) |name| if (p.env.get(name)) |value| value.len > 0 else false else false;
+            if (key or p.store.get(id) != null) try ids.append(p.arena, id);
+        }
         var out: std.ArrayList(Limit) = .empty;
         for (try plans.load(p.gpa, p.arena, p.io, p.env, ids.items)) |plan| {
             // An answer kept from before a failure may have reset since.

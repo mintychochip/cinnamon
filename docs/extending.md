@@ -16,7 +16,7 @@ when to use it:
     1. Create `migrations/NNNN_name.sql` ...
 
 cinnamon lists each folder name and description in the system prompt, and the model
-reads the file with `m.read` when the work fits. By default it lists the
+reads the file with `read` when the work fits. By default it lists the
 project's skills, from the current directory up to the repository root. As with
 `AGENTS.md`, folders above the current one count only if you've trusted them,
 and the nearest skill wins when two share a name.
@@ -196,7 +196,7 @@ from highlighting and works in headless scripts too. Only text edits to
 existing workspace files are supported; file create, move and delete
 operations are rejected. An apply is not a multi-file transaction.
 
-In a session, the lines an `m.edit` or `m.write` adds take their colours from a
+In a session, the lines an `edit` or `write` adds take their colours from a
 language server, which can tell a parameter from a local or a type from a value.
 cinnamon uses `zls`, `rust-analyzer`, `gopls`, `typescript-language-server`,
 `basedpyright` and `clangd`, from your `PATH` first and then from its own state

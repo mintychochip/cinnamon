@@ -67,35 +67,39 @@ while line := sys.stdin.buffer.readline():
             if mode == 'others' and uri.endswith('a.ts'):
                 publish(uri.replace('a.ts', 'b.ts'), open('b.ts').read(), None)
 '''
-READ = 'm.read a.ts\nsleep 0.6'
-ADD = "m.edit a.ts '// here' 'x.BADnew'"
+def tool(name, **args):
+    return (name, args)
+
+
+READ = [tool('read', path='a.ts'), tool('execute', script='sleep 0.6')]
+ADD = [tool('edit', path='a.ts', old='// here', new='x.BADnew')]
 NEW = '1 new error: "a.ts":3 "Property \'BADnew\' does not exist"]'
 
-# Each step is a script, the mode it runs in, and what its result says.
+# Each step is a tool-call list or script, the mode it runs in, and what its result says.
 CASES = [
     ('new, old, fixed', [
         (READ, 'on', None), (ADD, 'on', NEW),
-        ("m.edit a.ts 'one' $'zero\\none'", 'on', None),
-        ("m.edit a.ts 'x.BADnew' 'x'", 'on', None),
-        ("m.edit a.ts 'y.BADold' 'y'", 'on', None),
-        ("m.edit a.ts 'x' 'x.BADnew'", 'on', '1 new error: "a.ts":4')]),
-    ('no baseline', [('m.write new.ts <<< x.BADone', 'on', '1 error now, with no earlier check to compare: "new.ts":1')]),
-    ('at most five', [(READ, 'on', None), ("m.write a.ts < <(printf 'BAD%s\\n' a b c d e f g)", 'on', '7 new errors:')]),
-    ('deletion', [(READ, 'on', None), ("m.edit a.ts $'\\n// here' ''", 'on', None)]),
-    ('late', [(READ, 'late', None), (ADD, 'late', None), ("m.edit a.ts one two", 'late', None)]),
-    ('late, then a longer script', [(READ, 'late', None), (ADD + '\nsleep 0.8', 'late', NEW)]),
+        ([tool('edit', path='a.ts', old='one', new='zero\none')], 'on', None),
+        ([tool('edit', path='a.ts', old='x.BADnew', new='x')], 'on', None),
+        ([tool('edit', path='a.ts', old='y.BADold', new='y')], 'on', None),
+        ([tool('edit', path='a.ts', old='x', new='x.BADnew')], 'on', '1 new error: "a.ts":4')]),
+    ('no baseline', [([tool('write', path='new.ts', content='x.BADone\n')], 'on', '1 error now, with no earlier check to compare: "new.ts":1')]),
+    ('at most five', [(READ, 'on', None), ([tool('write', path='a.ts', content=''.join(f'BAD{c}\n' for c in 'abcdefg'))], 'on', '7 new errors:')]),
+    ('deletion', [(READ, 'on', None), ([tool('edit', path='a.ts', old='\n// here', new='')], 'on', None)]),
+    ('late', [(READ, 'late', None), (ADD, 'late', None), ([tool('edit', path='a.ts', old='one', new='two')], 'late', None)]),
+    ('late, then a longer script', [(READ, 'late', None), (ADD + [tool('execute', script='sleep 0.8')], 'late', None), ([tool('edit', path='a.ts', old='one', new='two')], 'late', NEW)]),
     ('stale version', [(READ, 'on', None), (ADD, 'stale', None)]),
     ('stale, then current', [(READ, 'on', None), (ADD, 'recovers', NEW)]),
     ('no versions', [(READ, 'unversioned', None), (ADD, 'unversioned', NEW)]),
-    ('crash', [(READ, 'on', None), (ADD, 'crash', None), ("m.edit a.ts one two", 'on', None)]),
+    ('crash', [(READ, 'on', None), (ADD, 'crash', None), ([tool('edit', path='a.ts', old='one', new='two')], 'on', None)]),
     ('resting', [(READ, 'on', None), (ADD, 'mute', None)]),
-    ('another file', [(READ, 'others', None), ('sleep 0.1; printf x.BADthere > b.ts\n' + "m.edit a.ts one two", 'others',
+    ('another file', [(READ, 'others', None), ([tool('execute', script='sleep 0.1; printf x.BADthere > b.ts'), tool('edit', path='a.ts', old='one', new='two')], 'others',
                       '1 new error: "b.ts":1 "Property \'BADthere\'')]),
-    ('changed again by a command', [(READ, 'on', None), (ADD + "\nsed -i s/BADnew/ok/ a.ts", 'on', None)]),
-    ('fixed by a later edit', [(READ, 'on', None), (ADD + "\nm.edit a.ts BADnew ok", 'on', None)]),
-    ('two files', [(READ, 'on', None), (ADD + "\nm.write c.ts <<< BADc", 'on', NEW[:-1])]),
-    ('a failed script', [(READ, 'on', None), (ADD + '\nfalse', 'on', NEW)]),
-    ('nothing to ask about', [(READ, 'on', None), ('m.write a.md <<< BADx', 'on', None), ('printf ready', 'on', None)]),
+    ('changed again by a command', [(READ, 'on', None), (ADD + [tool('execute', script='sed -i s/BADnew/ok/ a.ts')], 'on', None)]),
+    ('fixed by a later edit', [(READ, 'on', None), (ADD + [tool('edit', path='a.ts', old='BADnew', new='ok')], 'on', None)]),
+    ('two files', [(READ, 'on', None), (ADD + [tool('write', path='c.ts', content='BADc\n')], 'on', NEW[:-1])]),
+    ('a failed script', [(READ, 'on', None), (ADD + [tool('execute', script='false')], 'on', NEW)]),
+    ('nothing to ask about', [(READ, 'on', None), ([tool('write', path='a.md', content='BADx\n')], 'on', None), ('printf ready', 'on', None)]),
 ]
 
 
@@ -108,11 +112,18 @@ class Model(Chat):
         s.bodies.append(body)
         s.calls += 1
         if s.calls <= len(s.steps):
-            script, mode, _ = s.steps[s.calls - 1]
+            spec, mode, _ = s.steps[s.calls - 1]
             (s.root / 'mode').write_text(mode)
-            script = "trap 'date +%s.%N > end' EXIT\n" + script
-            delta = {'tool_calls': [{'index': 0, 'id': f'run{s.calls}', 'type': 'function',
-                     'function': {'name': 'execute', 'arguments': json.dumps({'script': script})}}]}
+            if isinstance(spec, list):
+                items = list(spec) + [tool('execute', script="date +%s.%N > end")]
+                calls = [{'index': i, 'id': f'run{s.calls}_{i}', 'type': 'function',
+                          'function': {'name': name, 'arguments': json.dumps(args)}}
+                         for i, (name, args) in enumerate(items)]
+            else:
+                script = "trap 'date +%s.%N > end' EXIT\n" + spec
+                calls = [{'index': 0, 'id': f'run{s.calls}', 'type': 'function',
+                          'function': {'name': 'execute', 'arguments': json.dumps({'script': script})}}]
+            delta = {'tool_calls': calls}
             finish = 'tool_calls'
         else:
             delta, finish = {'content': 'All-finished.'}, 'stop'
@@ -133,7 +144,7 @@ def session(server, binary, steps, *flags):
         (root / 'mode').write_text('on')
         server.steps, server.calls, server.bodies, server.waits = steps, 0, [], []
         env = dict(HOME=home, CINNAMON_CONFIG_DIR=home, XDG_STATE_HOME=home, XDG_RUNTIME_DIR=home, TERM='xterm-256color',
-                   PATH=f"{bin_}:{os.environ['PATH']}", LAYA_API_BASE='http://127.0.0.1:9')
+                   PATH=f"{bin_}:{os.environ['PATH']}", CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off')
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1', *flags]
         if '-p' in flags:
@@ -146,7 +157,13 @@ def session(server, binary, steps, *flags):
                 chat.send('/exit\r')
                 chat.expect(pexpect.EOF)
         assert server.calls == len(steps) + 1, server.calls
-        results = [m['content'] for m in server.bodies[-1]['messages'] if m['role'] == 'tool']
+        turn_results = []
+        for m in server.bodies[-1]['messages']:
+            if m['role'] == 'tool':
+                turn_results[-1].append(m['content'])
+            elif m['role'] == 'assistant' and m.get('tool_calls'):
+                turn_results.append([])
+        results = ['\n'.join(r) for r in turn_results]
         log = (root / 'log').read_text().split() if (root / 'log').exists() else []
         if (root / 'pid').exists():
             try:
@@ -180,7 +197,7 @@ def main():
                     assert max(waits[1:]) < .15 and 'textDocument/didChange' not in log, (took, log)
                 print(f'ok {name} (ms after each script: {took})')
             for name, flags in (('-p', ['-p']), ('sandbox', ['--sandbox'])):
-                results, _, log = session(server, binary, [('m.write new.ts <<< x.BADone', 'on', None)], *flags)
+                results, _, log = session(server, binary, [([tool('write', path='new.ts', content='x.BADone\n')], 'on', None)], *flags)
                 assert NOTE not in str(results) and not log, (name, results, log)
                 print('ok no server with', name)
         finally:

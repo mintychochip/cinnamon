@@ -294,9 +294,13 @@ pub fn selfCgroupPath(arena: Allocator, io: Io) ?[]const u8 {
 }
 
 /// Sum of resident memory (bytes) for `root` and its descendants via /proc.
-/// Returns 0 on macOS or if /proc cannot be read.
-pub fn processTreeRss(arena: Allocator, io: Io, root: i32) u64 {
+/// Returns 0 on macOS or if /proc cannot be read. It is polled for as long as
+/// a command runs, so everything it reads is freed before it returns.
+pub fn processTreeRss(io: Io, root: i32) u64 {
     if (is_macos) return 0;
+    var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
     const dir = Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return 0;
     defer dir.close(io);
     var procs: std.ArrayList(Process) = .empty;

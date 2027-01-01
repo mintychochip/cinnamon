@@ -16,8 +16,11 @@ const Browsing = @import("../ui/browsing.zig");
 const inbox = @import("../agent/inbox.zig");
 
 pub const usage_full = "m.browser [-t TAB] open URL | read | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
-pub const usage = "m.browser [-t TAB] open URL [--new | --reload] | read [GOAL ... | rN | css=SELECTOR | full] | changes | click ELEMENT [--in TEXT] | type ELEMENT TEXT [--in TEXT] | key KEY | wait TEXT|css=SELECTOR [SECONDS] | tabs | shot PATH | eval JS | back | close";
+pub const usage = "m.browser [-t TAB] open URL [--new | --reload] | read [GOAL ... | rN | css=SELECTOR | full] | changes | click ELEMENT [--in TEXT] | type ELEMENT TEXT [--in TEXT] | capture-key PROVIDER ELEMENT [--in TEXT] | key KEY | wait TEXT|css=SELECTOR [SECONDS] | tabs | shot PATH | eval JS | back | close";
 const max_reply = 64 * 1024 * 1024;
+const auth = @import("../provider/auth.zig");
+const plans = @import("../provider/plans.zig");
+const Settings = @import("../config/settings.zig").Settings;
 
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
     var rest = bytes;
@@ -149,7 +152,15 @@ fn connect(arena: Allocator, io: Io, dir_path: []const u8) !?posix.fd_t {
     return best;
 }
 
-const Reply = struct { ok: bool, text: []const u8 = "", image: ?[]const u8 = null };
+/// True when at least one browser extension host socket answers right now.
+pub fn connected(arena: Allocator, io: Io, env: *const std.process.Environ.Map) bool {
+    const dir = Trace.statePath(arena, env, "browser") catch return false;
+    const fd = (connect(arena, io, dir) catch return false) orelse return false;
+    _ = linux.close(fd);
+    return true;
+}
+
+const Reply = struct { ok: bool, text: []const u8 = "", image: ?[]const u8 = null, secret: ?[]const u8 = null };
 
 pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) error{OutOfMemory}!tools.Result {
     const action = try Browsing.Action.parse(arena, args);
@@ -205,6 +216,108 @@ fn aim(arena: Allocator, args: [][]const u8) !union(enum) { ok: [][]const u8, ba
     return .{ .ok = scoped };
 }
 
+/// Checks a capture-key command and maps it to extension op `capture`/`capture_in`.
+const CaptureArgs = struct { provider: []const u8, send: [][]const u8 };
+fn parseCapture(arena: Allocator, args: [][]const u8) !union(enum) { none, ok: CaptureArgs, bad: []const u8 } {
+    if (!std.mem.eql(u8, args[0], "capture-key")) return .none;
+    const bad = "usage: m.browser [-t TAB] capture-key PROVIDER ELEMENT [--in TEXT]";
+    if (args.len != 3 and args.len != 5) return .{ .bad = bad };
+    if (args.len == 5 and !std.mem.eql(u8, args[3], "--in")) return .{ .bad = bad };
+    const def = auth.find(args[1]) orelse return .{ .bad = "unknown provider; run cmn providers" };
+    if (def.kind != .api_key and def.kind != .openrouter) return .{ .bad = "capture-key is only for API-key providers and OpenRouter" };
+    const send = if (args.len == 5)
+        try arena.dupe([]const u8, &.{ "capture_in", args[2], args[4] })
+    else
+        try arena.dupe([]const u8, &.{ "capture", args[2] });
+    return .{ .ok = .{ .provider = def.id, .send = send } };
+}
+
+fn secretOk(secret: []const u8) bool {
+    if (secret.len < 8 or secret.len > 512) return false;
+    for (secret) |c| if (c < 0x20 or c >= 0x7f) return false;
+    return true;
+}
+
+const KeyCheck = enum { verified, public_endpoint, rejected, unverified };
+
+fn verifyKeyAt(gpa: Allocator, arena: Allocator, io: Io, protocol: auth.Protocol, models_url: []const u8, key: []const u8) KeyCheck {
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var headers_buf: [2]std.http.Header = undefined;
+    var header_count: usize = 0;
+    if (protocol == .anthropic) {
+        headers_buf[0] = .{ .name = "x-api-key", .value = key };
+        headers_buf[1] = .{ .name = "anthropic-version", .value = "2023-06-01" };
+        header_count = 2;
+    } else {
+        headers_buf[0] = .{ .name = "Authorization", .value = std.fmt.allocPrint(arena, "Bearer {s}", .{key}) catch return .unverified };
+        header_count = 1;
+    }
+    var body: Io.Writer.Allocating = .init(arena);
+    const authed = client.fetch(.{
+        .location = .{ .url = models_url },
+        .method = .GET,
+        .response_writer = &body.writer,
+        .redirect_behavior = .not_allowed,
+        .headers = .{ .authorization = .omit, .accept_encoding = .{ .override = "identity" }, .user_agent = .{ .override = "cinnamon" } },
+        .extra_headers = headers_buf[0..header_count],
+    }) catch return .unverified;
+    const code = @backingInt(authed.status);
+    if (code == 401 or code == 403) return .rejected;
+    if (code < 200 or code >= 300) return .unverified;
+    // Probe without auth to tell auth-gated verification from public catalogs.
+    var probe_body: Io.Writer.Allocating = .init(arena);
+    const anon = client.fetch(.{
+        .location = .{ .url = models_url },
+        .method = .GET,
+        .response_writer = &probe_body.writer,
+        .redirect_behavior = .not_allowed,
+        .headers = .{ .authorization = .omit, .accept_encoding = .{ .override = "identity" }, .user_agent = .{ .override = "cinnamon" } },
+    }) catch return .public_endpoint;
+    const anon_code = @backingInt(anon.status);
+    return if (anon_code == 401 or anon_code == 403) .verified else .public_endpoint;
+}
+
+fn saveCapturedKey(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, def: *const auth.Definition, raw_secret: []const u8, models_url_override: ?[]const u8) !tools.Result {
+    const secret = std.mem.trim(u8, raw_secret, " \t\r\n");
+    if (!secretOk(secret))
+        return tools.failure(arena, "captured value is not a valid single-line API key; nothing saved", .{});
+    const base = std.mem.trimEnd(u8, def.base_url, "/");
+    const models_url = models_url_override orelse try std.fmt.allocPrint(arena, "{s}/models", .{base});
+    const check = verifyKeyAt(gpa, arena, io, def.protocol, models_url, secret);
+    if (check == .rejected)
+        return tools.failure(arena, "captured key was rejected by {s} (HTTP 401/403); existing credential unchanged", .{def.name});
+
+    var a = try auth.Auth.init(gpa, arena, io, env);
+    defer a.deinit();
+    const lock = try a.store.lock(arena, io);
+    defer lock.close(io);
+    try a.store.load(arena, io);
+    const existing = a.store.get(def.id);
+    if (check == .unverified and existing != null and existing.?.key != null)
+        return tools.failure(arena, "couldn't verify the captured key against {s}; existing saved key kept unchanged", .{models_url});
+    const credential: auth.Credential = .{
+        .type = "api_key",
+        .key = secret,
+        .model = if (existing) |c| c.model else null,
+        .base_url = if (existing) |c| c.base_url else null,
+    };
+    try a.store.put(arena, def.id, credential);
+    try a.store.save(arena, io);
+    plans.forget(arena, io, env, def.id);
+    var saved = try Settings.init(arena, io, env);
+    saved.load() catch {};
+    saved.selectProvider(def.id) catch {
+        return .{ .ok = true, .text = try std.fmt.allocPrint(arena, "Saved API key for {s}, but settings couldn't select it: {s}", .{ def.name, saved.message }) };
+    };
+    return switch (check) {
+        .verified => .{ .ok = true, .text = try std.fmt.allocPrint(arena, "Saved verified API key for {s} and selected it as the default provider.", .{def.name}) },
+        .public_endpoint => .{ .ok = true, .text = try std.fmt.allocPrint(arena, "Saved API key for {s} and selected it as the default provider (/models is public, so run a prompt to confirm the key).", .{def.name}) },
+        .unverified => .{ .ok = true, .text = try std.fmt.allocPrint(arena, "Saved API key for {s} and selected it as the default provider (couldn't verify against /models).", .{def.name}) },
+        .rejected => unreachable,
+    };
+}
+
 /// Checks an open, and turns its flag into the word the extension takes.
 fn opening(arena: Allocator, args: [][]const u8, named: bool) !union(enum) { ok: [][]const u8, bad: []const u8 } {
     if (!std.mem.eql(u8, args[0], "open")) return .{ .ok = args };
@@ -233,13 +346,23 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
     var args = try arena.dupe([]const u8, given);
     const at: usize = if (args.len >= 3 and std.mem.eql(u8, args[0], "-t")) 2 else 0;
     var scoped = false;
-    switch (try aim(arena, args[at..])) {
+    var capture_provider: ?[]const u8 = null;
+    switch (try parseCapture(arena, args[at..])) {
+        .none => {},
+        .bad => |text| return tools.failure(arena, "{s}", .{text}),
+        .ok => |cap| {
+            capture_provider = cap.provider;
+            scoped = std.mem.endsWith(u8, cap.send[0], "_in");
+            args = try std.mem.concat(arena, []const u8, &.{ args[0..at], cap.send });
+        },
+    }
+    if (capture_provider == null) switch (try aim(arena, args[at..])) {
         .bad => |text| return tools.failure(arena, "{s}", .{text}),
         .ok => |rest| {
             scoped = std.mem.endsWith(u8, rest[0], "_in");
             args = try std.mem.concat(arena, []const u8, &.{ args[0..at], rest });
         },
-    }
+    };
     switch (try opening(arena, args[at..], at > 0)) {
         .bad => |text| return tools.failure(arena, "{s}", .{text}),
         .ok => |rest| args = try std.mem.concat(arena, []const u8, &.{ args[0..at], rest }),
@@ -270,13 +393,20 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
         old = true;
         reply = try ask(arena, io, dir, args) orelse return tools.failure(arena, no_browser, .{});
     }
+    if (!reply.ok and capture_provider != null and std.mem.eql(u8, reply.text, unknown))
+        return tools.failure(arena, "the browser has an older cinnamon extension without sealed capture-key; paste the key into cmn login {s} or ask the user to run `cmn browser install` and restart the browser", .{capture_provider.?});
     if (!reply.ok and scoped and std.mem.eql(u8, reply.text, unknown))
         return tools.failure(arena, "the browser has an older cinnamon extension without --in, so nothing was done. The user can run `cmn browser install` and restart the browser; until then, use a number from read", .{});
     if (!reply.ok) return tools.failure(arena, "{s}", .{reply.text});
+    if (capture_provider) |id| {
+        const secret = reply.secret orelse
+            return tools.failure(arena, "the browser extension returned no sealed key; nothing saved", .{});
+        return saveCapturedKey(gpa, arena, io, env, auth.find(id).?, secret, null);
+    }
     if (old and std.mem.eql(u8, args[at], "open"))
         return .{ .ok = true, .text = try std.fmt.allocPrint(arena, "{s}\nThe browser has an older cinnamon extension, where every open makes another tab. Stay in this one with click, back and eval, and close it when you're done. Tell the user that running `cmn browser install` and restarting the browser fixes this.", .{reply.text}) };
     if (deciding) return chosen(gpa, arena, io, env, reply.text);
-    const image = reply.image orelse return .{ .ok = true, .text = reply.text };
+    const image = reply.image orelse return .{ .ok = true, .text = try redactSecrets(arena, reply.text) };
     const decoder = std.base64.standard.Decoder;
     const png = try arena.alloc(u8, try decoder.calcSizeForSlice(image));
     try decoder.decode(png, image);
@@ -295,6 +425,127 @@ const Shortlist = struct {
     queries: []const struct { query: []const u8, candidates: []const Candidate } = &.{},
 };
 
+/// Redacts API keys from browser output before the model sees it: known
+/// key prefixes, values inside key/secret/token controls, and bare
+/// high-entropy tokens (alphanumeric or UUID-shaped) on sensitive lines.
+pub fn redactSecrets(arena: Allocator, text: []const u8) ![]const u8 {
+    const prefixes = [_][]const u8{
+        "sk-ant-", "oc_sk_", "sk-proj-", "sk-or-", "sk-", "gsk_", "xai-",
+        "AIza", "hf_", "LLM_", "nvapi-", "csk-", "fw_", "vck_", "r8_",
+    };
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var first_line = true;
+    while (lines.next()) |line| {
+        if (!first_line) try out.append(arena, '\n');
+        first_line = false;
+        const sensitive_line = isSensitiveLine(line);
+        var i: usize = 0;
+        while (i < line.len) {
+            // Preserve element ref while redacting `= "value"` inside key/secret/token controls.
+            if (std.mem.startsWith(u8, line[i..], " = \"")) {
+                const val_start = i + 4;
+                if (std.mem.findScalarPos(u8, line, val_start, '"')) |val_end| {
+                    const val = line[val_start..val_end];
+                    if ((sensitive_line and looksLikeBareKey(val)) or isHighEntropyKey(val)) {
+                        try out.appendSlice(arena, " = \"[redacted key]\"");
+                        i = val_end + 1;
+                        continue;
+                    }
+                }
+            }
+            const at_boundary = i == 0 or !isKeyChar(line[i - 1]);
+            if (at_boundary) {
+                var matched_prefix = false;
+                for (prefixes) |prefix| {
+                    if (std.mem.startsWith(u8, line[i..], prefix)) {
+                        const start = i + prefix.len;
+                        var end = start;
+                        while (end < line.len and isKeyChar(line[end])) end += 1;
+                        const min_tail: usize = if (std.mem.eql(u8, prefix, "sk-")) 20 else 16;
+                        if (end - start >= min_tail) {
+                            try out.appendSlice(arena, prefix);
+                            try out.appendSlice(arena, "[redacted]");
+                            i = end;
+                            matched_prefix = true;
+                            break;
+                        }
+                    }
+                }
+                if (matched_prefix) continue;
+                var end = i;
+                while (end < line.len and isKeyChar(line[end])) end += 1;
+                const tok = line[i..end];
+                const after_url_scheme = i >= 3 and std.mem.eql(u8, line[i - 3 .. i], "://");
+                if (!after_url_scheme and tok.len >= 16 and (isHighEntropyKey(tok) or (sensitive_line and looksLikeBareKey(tok)))) {
+                    try out.appendSlice(arena, "[redacted key]");
+                    i = end;
+                    continue;
+                }
+            }
+            try out.append(arena, line[i]);
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
+fn isSensitiveLine(line: []const u8) bool {
+    const words = [_][]const u8{ "api key", "api_key", "api-key", "apikey", "secret", "token", "bearer", "credential" };
+    for (words) |w| if (containsIgnoreCase(line, w)) return true;
+    return false;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isUuidShape(tok: []const u8) bool {
+    if (tok.len != 36) return false;
+    for (tok, 0..) |c, i| {
+        if (i == 8 or i == 13 or i == 18 or i == 23) {
+            if (c != '-') return false;
+        } else if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+/// True for bare tokens on sensitive lines (UUIDs or >=16 chars with >=2 classes).
+fn looksLikeBareKey(tok: []const u8) bool {
+    if (tok.len < 16 or std.mem.findScalar(u8, tok, ' ') != null) return false;
+    if (std.ascii.startsWithIgnoreCase(tok, "http://") or std.ascii.startsWithIgnoreCase(tok, "https://")) return false;
+    if (isUuidShape(tok)) return true;
+    var lower = false;
+    var upper = false;
+    var digit = false;
+    for (tok) |c| {
+        if (std.ascii.isLower(c)) lower = true else if (std.ascii.isUpper(c)) upper = true else if (std.ascii.isDigit(c)) digit = true;
+    }
+    return (@as(u8, @intFromBool(lower)) + @intFromBool(upper) + @intFromBool(digit)) >= 2;
+}
+
+/// True anywhere for strong unprefixed key shapes: >=24 chars with lower+upper+digit.
+fn isHighEntropyKey(tok: []const u8) bool {
+    if (tok.len < 24 or std.mem.findScalar(u8, tok, '/') != null) return false;
+    var lower = false;
+    var upper = false;
+    var digit = false;
+    for (tok) |c| {
+        if (!isKeyChar(c)) return false;
+        if (std.ascii.isLower(c)) lower = true else if (std.ascii.isUpper(c)) upper = true else if (std.ascii.isDigit(c)) digit = true;
+    }
+    return lower and upper and digit;
+}
+
+fn isKeyChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
+}
+
 /// Form values stay out of what the decider sees, as passwords already
 /// stay out of reads. Labels write them as `= "value"`.
 fn redact(arena: Allocator, text: []const u8) ![]const u8 {
@@ -311,10 +562,10 @@ fn redact(arena: Allocator, text: []const u8) ![]const u8 {
 }
 
 /// The decision-model arm. Lexical search finds the candidates, because
-/// a small decider reads about 512 tokens and can't judge a page; the
-/// decider then picks the one that serves the goal. When it isn't sure,
-/// or isn't running, the model gets the top candidates instead, which
-/// is the vector arm's answer with less of it.
+/// a decider answers a short typed choice rather than judging a whole
+/// page; the configured decider then picks the one that serves the goal.
+/// When it isn't sure or isn't available, the model gets the top
+/// candidates instead, which is the vector arm's answer with less of it.
 fn chosen(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, raw: []const u8) !tools.Result {
     const list = std.json.parseFromSliceLeaky(Shortlist, arena, raw, .{ .ignore_unknown_fields = true }) catch
         return .{ .ok = true, .text = raw };
@@ -394,4 +645,127 @@ test "node ids and goals tell apart, and form values stay out" {
     for ([_][]const u8{ "12", "r4", "1.2", "1.r4", "1.frame" }) |id| try testing.expect(nodeId(id));
     for ([_][]const u8{ "checkout", "read full", "r", "1.2.3", "" }) |word| try testing.expect(!nodeId(word));
     try testing.expectEqualStrings("[3 text \"Email\"] [4 button \"Go\"]", try redact(arena, "[3 text \"Email\" = \"a@example.com\"] [4 button \"Go\"]"));
+}
+
+test "API key prefixes are redacted and capture-key parses safely" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    try testing.expectEqualStrings(
+        "Key: oc_sk_[redacted] and sk-ant-[redacted] and gsk_[redacted]",
+        try redactSecrets(arena, "Key: oc_sk_1234567890abcdefghij and sk-ant-api03-abcdefghijklmnop and gsk_1234567890abcdefgh"),
+    );
+    // Unprefixed keys (Mistral-style alphanumeric, UUID-style Scaleway secret,
+    // and input value on a key control) are redacted while keeping refs intact.
+    try testing.expectEqualStrings(
+        "API key: [redacted key] [3 text \"API key\" = \"[redacted key]\"]",
+        try redactSecrets(arena, "API key: 9xK2mP7qR4tV8wY1zB3cD5eF6gH0jL2n [3 text \"API key\" = \"a1b2c3d4-e5f6-4890-abcd-ef1234567890\"]"),
+    );
+    try testing.expectEqualStrings(
+        "Secret: [redacted key]",
+        try redactSecrets(arena, "Secret: b8f2a1c4d9e0f3a7b6c5d4e3f2a1"),
+    );
+    // Bare high-entropy mixed-case token is redacted even without a label.
+    try testing.expectEqualStrings(
+        "Value [redacted key] done",
+        try redactSecrets(arena, "Value 9xK2mP7qR4tV8wY1zB3cD5eF6gH0jL2n done"),
+    );
+    // Short prefixes / ordinary words / kebab-case stay intact.
+    try testing.expectEqualStrings("task-123456789012345678901234", try redactSecrets(arena, "task-123456789012345678901234"));
+    try testing.expectEqualStrings("my-workspace-settings-panel", try redactSecrets(arena, "my-workspace-settings-panel"));
+    try testing.expectEqualStrings("sk-short", try redactSecrets(arena, "sk-short"));
+    try testing.expect(secretOk("oc_sk_1234567890abcdefghij"));
+    try testing.expect(!secretOk("short"));
+    try testing.expect(!secretOk("oc_sk_bad\nline1234567890"));
+    const cap = (try parseCapture(arena, try arena.dupe([]const u8, &.{ "capture-key", "opencode-go", "css=.key", "--in", "API keys" }))).ok;
+    try testing.expectEqualStrings("opencode-go", cap.provider);
+    try testing.expectEqualStrings("capture_in", cap.send[0]);
+    try testing.expect((try parseCapture(arena, try arena.dupe([]const u8, &.{ "capture-key", "claude", "3" }))) == .bad);
+}
+
+test "saveCapturedKey verifies against local mock server without overwriting on reject or error" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("CINNAMON_CONFIG_DIR", cfg_dir);
+
+    const script =
+        \\import http.server, sys
+        \\mode = sys.argv[1]
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, *a): pass
+        \\    def do_GET(self):
+        \\        ok = (mode == "public") or (mode == "auth_gated" and self.headers.get("Authorization") == "Bearer good-key-1234567890")
+        \\        code = 200 if ok else 401
+        \\        body = b'{"data":[]}' if ok else b'{}'
+        \\        self.send_response(code)
+        \\        self.send_header("Content-Length", str(len(body)))
+        \\        self.end_headers()
+        \\        self.wfile.write(body)
+        \\srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        \\print(srv.server_port, flush=True)
+        \\srv.serve_forever()
+    ;
+    const def = auth.find("groq").?;
+    const Helper = struct {
+        fn start(io_: Io, arena_: Allocator, code: []const u8, mode: []const u8) !struct { child: std.process.Child, url: []const u8 } {
+            var child = try std.process.spawn(io_, .{
+                .argv = &.{ "python3", "-c", code, mode },
+                .stdin = .ignore,
+                .stdout = .pipe,
+                .stderr = .ignore,
+            });
+            var buf: [64]u8 = undefined;
+            var r = child.stdout.?.readerStreaming(io_, &buf);
+            const line = (try r.interface.takeDelimiter('\n')) orelse return error.NoPort;
+            const port = std.mem.trim(u8, line, " \r\n");
+            return .{ .child = child, .url = try std.fmt.allocPrint(arena_, "http://127.0.0.1:{s}/models", .{port}) };
+        }
+        fn stop(io_: Io, child: *std.process.Child) void {
+            _ = linux.kill(child.id.?, .TERM);
+            _ = child.wait(io_) catch {};
+        }
+    };
+
+    // 1. Auth-gated 200 -> verified and saved, secret absent from returned message.
+    {
+        var srv = try Helper.start(io, arena, script, "auth_gated");
+        defer Helper.stop(io, &srv.child);
+        const res = try saveCapturedKey(testing.allocator, arena, io, &env, def, "good-key-1234567890", srv.url);
+        try testing.expect(res.ok);
+        try testing.expect(std.mem.find(u8, res.text, "verified") != null);
+        try testing.expect(std.mem.find(u8, res.text, "good-key-1234567890") == null);
+        var a = try auth.Auth.init(testing.allocator, arena, io, &env);
+        defer a.deinit();
+        try a.store.load(arena, io);
+        try testing.expectEqualStrings("good-key-1234567890", a.store.get("groq").?.key.?);
+    }
+    // 2. Rejected 401 -> fails and keeps existing credential.
+    {
+        var srv = try Helper.start(io, arena, script, "reject_all");
+        defer Helper.stop(io, &srv.child);
+        const res = try saveCapturedKey(testing.allocator, arena, io, &env, def, "bad-key-1234567890", srv.url);
+        try testing.expect(!res.ok);
+        try testing.expect(std.mem.find(u8, res.text, "bad-key-1234567890") == null);
+        var a = try auth.Auth.init(testing.allocator, arena, io, &env);
+        defer a.deinit();
+        try a.store.load(arena, io);
+        try testing.expectEqualStrings("good-key-1234567890", a.store.get("groq").?.key.?);
+    }
+    // 3. Public /models -> saves with honest note.
+    {
+        var srv = try Helper.start(io, arena, script, "public");
+        defer Helper.stop(io, &srv.child);
+        const res = try saveCapturedKey(testing.allocator, arena, io, &env, def, "pub-key-1234567890", srv.url);
+        try testing.expect(res.ok);
+        try testing.expect(std.mem.find(u8, res.text, "public") != null);
+        try testing.expect(std.mem.find(u8, res.text, "pub-key-1234567890") == null);
+    }
 }

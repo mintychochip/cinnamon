@@ -39,13 +39,15 @@ of child readings is not the unique physical memory cost.
 
 ## Goal completion replay
 
-With a local `laya-serve` running and Python `pexpect` installed:
+With Python `pexpect` installed and the user's OpenCode Go sign-in (or `CINNAMON_DECIDER` set):
 
     zig build
     python3 bench/goal_ab.py
     python3 bench/goal_ab.py zig-out/bin/cinnamon goal_holdout.json
 
-`LAYA_API_BASE` overrides the default http://127.0.0.1:8000. Each pair runs
+`CINNAMON_DECIDER` overrides the default `opencode/jev-1.16`; the harness copies
+the user's credential file into its temporary config without their settings or
+state. Each pair runs
 fresh interactive sessions in alternating order, with identical scripted chat
 replies ending in `GOAL: DONE`. A trusts that marker; B uses the real decision
 model too. A false done accepts an insufficient report. A false pause rejects
@@ -66,8 +68,8 @@ report must not replace a paused goal’s evidence or trigger another goal turn.
 
 Run `python3 -B tests/goal_review.py` to check semantic review routing,
 rejection reasons and request counts with a scripted local reviewer. This tests
-how Cinnamon handles judgments, not model accuracy. To compare with a real local
-Laya model, add `--review` to `bench/goal_evidence.py` (also works with
+how Cinnamon handles judgments, not model accuracy. To compare with the real
+decision model, add `--review` to `bench/goal_evidence.py` (also works with
 `--coding` or `--holdout`). This compares B (command relevance) with C
 (`/goal --review`, test relevance and report coverage in one request).
 
@@ -407,9 +409,8 @@ way `tests/browser.sh` does it. Pages render from what the site
 recorded, so a model that reloads to check its work sees the work. A
 task passes when the site recorded the right actions and no wrong ones,
 and `eval` or `curl` in a trace fails it however the events look. The
-decider only exists for its own arm; the others point `LAYA_API_BASE`
-at a dead port, because a running decider would otherwise put
-`m.decide` in their prompts too.
+decider only exists for its own arm; the others set `CINNAMON_DECIDER=off`,
+because an available decider would otherwise put `m.decide` in their prompts too.
 
 ```sh
 python3 bench/browser_ab.py --probe      # drive the arms; call no model

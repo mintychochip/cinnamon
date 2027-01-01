@@ -58,7 +58,7 @@ def main():
                    GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
                    CINNAMON_HARNESS='verify', GOFLAGS='-mod=mod', GOPROXY='off',
                    GOCACHE=str(root / 'gocache'), GOPATH=str(root / 'gopath'),
-                   LAYA_API_BASE='http://127.0.0.1:9')
+                   CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off')
 
         def git(cwd, *args):
             subprocess.run(['git', '-C', str(cwd), '-c', 'user.name=A',
@@ -113,7 +113,7 @@ def main():
             # report's test too. The unrelated test stays alone, the
             # wording says subset before and after, and the unchecked
             # note is still standing afterwards.
-            text = run("m.write calc.py <<<'VALUE = 1  # touched'\nm.check --fast", repo)
+            text = run([('write', {'path': 'calc.py', 'content': 'VALUE = 1  # touched\n'}), ('execute', {'script': 'm.check --fast'})], repo)
             assert counter.read_text().split() == ['calc', 'report'], (counter.read_text(), text)
             assert 'subset only' in text and '2 of 3' in text and 'subset passed' in text, text
             assert 'a full pass' in text, text
@@ -122,14 +122,14 @@ def main():
 
             # The lane goes through m.verify, so the identical subset
             # comes back from the check cache, still as a subset.
-            text = run("m.write calc.py <<<'VALUE = 1  # touched'\nm.check --fast", repo)
+            text = run([('write', {'path': 'calc.py', 'content': 'VALUE = 1  # touched\n'}), ('execute', {'script': 'm.check --fast'})], repo)
             assert counter.read_text().split() == ['calc', 'report'], text
             assert 'cached subset pass' in text and NOTE in text, text
             print('ok an identical subset is cached as a subset')
 
             # A failing selected test fails the lane.
-            text = run("m.write calc.py <<<'VALUE = 99'\n"
-                       "m.check --fast || printf 'lane rc=%s\\n' \"$?\"", repo)
+            text = run([('write', {'path': 'calc.py', 'content': 'VALUE = 99\n'}),
+                        ('execute', {'script': "m.check --fast || printf 'lane rc=%s\\n' \"$?\""})], repo)
             assert 'lane rc=1' in text and 'subset failed' in text, text
             assert counter.read_text().split() == ['calc', 'report'] * 2, text
             print('ok a failing selected test fails the lane')
@@ -137,8 +137,8 @@ def main():
             # pyproject.toml can change every test, so the lane runs the
             # whole suite, says why, and that pass does settle the note.
             (repo / 'calc.py').write_text('VALUE = 1  # touched\n')
-            text = run("m.write pyproject.toml <<'EOF'\n[project]\nname = \"x\"\nversion = \"2\"\nEOF\n"
-                       'm.check --fast', repo)
+            text = run([('write', {'path': 'pyproject.toml', 'content': '[project]\nname = "x"\nversion = "2"\n'}),
+                        ('execute', {'script': 'm.check --fast'})], repo)
             assert 'full suite because' in text and 'pyproject.toml' in text, text
             assert counter.read_text().split()[-3:] == ['calc', 'other', 'report'], (counter.read_text(), text)
             assert NOTE not in text, text
@@ -150,7 +150,8 @@ def main():
             (repo / 'calc.py').write_text('VALUE = 1\n')
             (repo / 'pyproject.toml').write_text('[project]\nname = "x"\nversion = "1"\n')
             before = counter.read_text().split()
-            text = run("m.write orphan.py <<<'VALUE = 3'\nm.check --fast", repo)
+            text = run([('write', {'path': 'orphan.py', 'content': 'VALUE = 3\n'}),
+                        ('execute', {'script': 'm.check --fast'})], repo)
             assert 'full suite because' in text and 'orphan.py' in text, text
             assert sorted(counter.read_text().split()[len(before):]) == ['calc', 'other', 'report'], text
             print('ok an unmappable change runs the full suite')
@@ -164,7 +165,8 @@ def main():
             else:
                 goal_repo, _ = make_python('goal')
                 server.calls, server.bodies = 0, []
-                server.script = "m.write calc.py <<<'VALUE = 1  # touched'\nm.check --fast"
+                server.script = [('write', {'path': 'calc.py', 'content': 'VALUE = 1  # touched\n'}),
+                                 ('execute', {'script': 'm.check --fast'})]
                 server.report = 'All checks passed.'
                 goal_env = {**env, 'TERM': 'xterm-256color'}
                 subprocess.run([binary, 'settings', 'trust', 'add'], env=goal_env,
@@ -203,16 +205,16 @@ def main():
                     f'\tf.WriteString({json.dumps(pkg + chr(10))})\n\tf.Close()\n'
                     f'\tif {want} {{\n\t\tt.Fatal("wrong value")\n\t}}\n}}\n')
             commit(repo)
-            text = run("m.write calc/calc.go <<'EOF'\npackage calc\n\nconst Value = 1 // touched\nEOF\n"
-                       'm.check --fast', repo)
+            text = run([('write', {'path': 'calc/calc.go', 'content': 'package calc\n\nconst Value = 1 // touched\n'}),
+                        ('execute', {'script': 'm.check --fast'})], repo)
             assert sorted(counter.read_text().split()) == ['calc', 'report'], (counter.read_text(), text)
             assert 'subset only' in text and '2 of 3' in text and 'subset passed' in text, text
             assert NOTE in text, text
             print('ok a changed Go package selects its packages, transitively, and only those')
 
             before = counter.read_text().split()
-            text = run("m.write go.mod <<'EOF'\nmodule example.com/x // touched\n\ngo 1.23\nEOF\n"
-                       'm.check --fast', repo)
+            text = run([('write', {'path': 'go.mod', 'content': 'module example.com/x // touched\n\ngo 1.23\n'}),
+                        ('execute', {'script': 'm.check --fast'})], repo)
             assert 'full suite because' in text and 'go.mod' in text, text
             # Go's own cache may spare calc and report. The point is
             # that other, which the lane had left alone, runs now.

@@ -211,9 +211,12 @@ File headers such as `Edit src/ui/output.zig  +1 -1` show the model
 request's usage on the right when there is room: `↑` input tokens, `↓`
 output tokens and tok/s. File headers from the same request share its
 usage; they are not separate charges. The footer under the composer
-shows the total across completed requests for the current turn. Its
-rate is timed output divided by the combined model request time,
-including the wait for the first token, not time spent running tools.
+shows the total across completed requests for the current turn. The
+rate is output tokens divided by the generation time, from the first
+token to the last, so the wait before a reply and time spent running
+tools don't count against it. While a reply streams the rate follows
+the output as it arrives, estimated from the text until the provider
+reports its count.
 The composer's bottom edge fills up as the context does, heavy
 dashes in the frame's colour with the thin ones showing what's left, and
 no label on it. That size comes from the last reported input count,
@@ -271,7 +274,7 @@ endpoint still never receives a catalog credential; its key, when it
 needs one, comes from `CINNAMON_API_KEY`.
 
 Flags win over settings, and so do `CINNAMON_PROVIDER`, `CINNAMON_MODEL`,
-`CINNAMON_BASE_URL`, `CINNAMON_MODE`, `CINNAMON_THINKING`, `CINNAMON_SKILLS`, `CINNAMON_TRACE`, `CINNAMON_CLASSIFY`, `CINNAMON_CLASSIFY_PROVIDER` and `CINNAMON_CLASSIFY_MODEL`, each for a single run. Choosing a
+`CINNAMON_BASE_URL`, `CINNAMON_MODE`, `CINNAMON_THINKING`, `CINNAMON_SKILLS`, `CINNAMON_TRACE`, `CINNAMON_CLASSIFY`, `CINNAMON_CLASSIFY_PROVIDER`, `CINNAMON_CLASSIFY_MODEL` and `CINNAMON_DECIDER`, each for a single run. Choosing a
 provider or endpoint for one run inherits nothing saved, model
 included, which is also why subagents keep their parent's exact
 provider and model unless a role says otherwise.
@@ -322,8 +325,10 @@ The total is a small file in `/tmp`. The last process using it removes it, and i
 all of them were killed, the next start with a limit does.
 
 A cost limit needs a price, and cinnamon doesn't guess one. Only OpenRouter
-lists prices and reports what each reply cost, so anywhere else a run with
-`--limit-cost` is refused before its first request; use `--limit-tokens` there. A
+and OpenCode Go list prices and report what each reply cost — Go by its
+list cost, since a reply inside the allowance charges nothing — so
+anywhere else a run with `--limit-cost` is refused before its first
+request; use `--limit-tokens` there. A
 subagent on a model without a known price is refused too. Model-backed web
 searches count toward tokens but not dollars, and `m.decide` toward
 neither. Muse Code and Antigravity send their own requests, so they can't be
@@ -371,17 +376,18 @@ Leave the model out and cinnamon picks one from what the role says it is:
 
     cmn settings role set task --prompt "Small, well-specified edits. Be quick."
 
-cinnamon first judges whether the work is light or needs careful reasoning. A
-local Laya decides that from the role's description (or its prompt) when
-`laya-serve` is up, and a word list does when it isn't or Laya is unsure. Then it ranks every
+cinnamon first judges whether the work is light or needs careful reasoning. The
+configured decision model decides that from the role's description (or its
+prompt) — OpenCode Go's `jev-1.16` when you're signed in to it — and a word
+list does when there isn't one or it is unsure. Then it ranks every
 model your signed-in providers list by name: size words such as Haiku, Flash
 or Opus, parameter counts and version numbers. Light work gets a small model
 and the rest a large one, on your current provider when it has one that fits.
 No language model is asked, so picking costs no tokens. A name cinnamon doesn't
 know counts as medium-sized.
 
-A ranking is kept for a day when Laya judged it and an hour when the word
-list did, or until the role or your providers change. Every launch then takes
+A ranking is kept for a day when a decision model judged it and an hour when
+the word list did, or until the role or your providers change. Every launch then takes
 the best one whose plan is under 80% used. Only Claude and ChatGPT
 subscriptions report that; other providers always count as having room.
 `cmn watch` shows how it was picked. If no listed model suits, the subagent
@@ -494,43 +500,54 @@ random token, and keeps everything in memory.
 ### Tool classification
 
 In interactive chat, hovering or clicking any `Execute` row opens its full
-script, summary, and output tail with no extra setup or model calls. To also
-have a separate headless `cinnamon --serve` process label each `Execute` call
-when it starts and summarize its outcome when it finishes, turn classification
-on:
+script, summary, and output tail with no extra setup or model calls. A
+separate headless `cinnamon --serve` process also labels each `Execute` call
+when it starts and summarizes its outcome when it finishes. That is on by
+default, using the session's active model (it follows `/model` switches and
+custom endpoints). `/settings` lists it as **Tool classifier**, searchable as
+`classify`, and that row's toggle turns it off or on for the running session
+at once. To label with a cheaper model or change the saved default:
 
-    cmn settings set classify on
     cmn settings set classify-provider groq
     cmn settings set classify-model MODEL
+    cmn settings set classify off
 
-Without `classify-provider` or `classify-model`, the classifier uses the
-session's active model (and follows `/model` switches). `CINNAMON_CLASSIFY`,
-`CINNAMON_CLASSIFY_PROVIDER` and `CINNAMON_CLASSIFY_MODEL` override the saved
-values for a single run.
+A provider that can't run headless (Muse Code, Antigravity, Mistral Vibe) or
+a classifier that keeps failing turns off for that session with a one-line
+notice saying why; naming a working `classify-provider` (and its model) fixes
+it. `CINNAMON_CLASSIFY`, `CINNAMON_CLASSIFY_PROVIDER` and
+`CINNAMON_CLASSIFY_MODEL` override the saved values for a single run.
 
 ### Decision models
 
-Decision ("System One") models such as Laya and Jev answer a typed question
+Decision ("System One") models such as Jev and Laya answer a typed question
 with a pick and its probability instead of prose. By default (`auto`) cinnamon
-uses a local Laya whenever `laya-serve` answers on localhost:8000, to judge
+uses OpenCode Go's `jev-1.16` when you're signed in to OpenCode Go, to judge
 model roles and to give scripts `m.decide`, so the model can sort or branch
 without spending a turn on it. Without one, roles fall back to the word list
-and `m.decide` isn't offered. You can also name one, or use `off`:
+and `m.decide` isn't offered. A local `laya-serve` is no longer probed
+automatically; name one, or use `off`:
 
-    cmn settings set decider laya                          # Laya, even if it isn't up yet
-    cmn settings set decider typesafe                      # TYPESAFE_API_KEY
-    cmn settings set decider openrouter/typesafe/jev-1.16  # your OpenRouter sign-in
-    cmn settings set decider http://host:9000/v1#MODEL     # any /v1/systemone server
+    cmn settings set decider opencode                       # OpenCode Go jev-1.16, the default
+    cmn settings set decider opencode/jev-1.14              # another OpenCode Go decision model
+    cmn settings set decider laya                           # a local Laya, when you name it
+    cmn settings set decider typesafe                       # TYPESAFE_API_KEY
+    cmn settings set decider openrouter/typesafe/jev-1.16   # your OpenRouter sign-in
+    cmn settings set decider http://host:9000/v1#MODEL      # any /v1/systemone server
 
     kind=$(m.decide --min 0.8 'What failed?' build='compile error' test='failing test' <<<"$out")
 
 Without options it answers yes or no; `--score` rates against ordered levels.
 It fails when the answer isn't one of the options or is less sure than
-`--min`. `LAYA_API_BASE` and `LAYA_API_KEY` move or unlock the Laya server,
-and `CINNAMON_DECIDER_API_KEY` is the key for a URL. The text you ask about goes
-to that service. Laya reads about 512 tokens and cinnamon says when it cut the
-rest. For roles it only judges the kind of work: Laya judges text well but
-doesn't know one model name from another.
+`--min`. `CINNAMON_DECIDER` overrides the saved value for one run.
+`LAYA_API_BASE` and `LAYA_API_KEY` point at and unlock an explicitly named
+Laya server, and `CINNAMON_DECIDER_API_KEY` is the key for a URL. The text
+you ask about goes to that service; goal evidence reviews send criteria and
+shell-expanded check arguments, and the browser shortlist sends the redacted
+candidate text. Jev reads up to its 64k context; a smaller model such as Laya
+reads about 512 tokens, and cinnamon says when it cut the rest. For roles it
+only judges the kind of work: it judges text well but doesn't know one model
+name from another.
 
 Settings live in `settings.json` beside the credential file, at 0600.
 Keys never go in that file or in argv: the panel sends a hidden key

@@ -45,8 +45,8 @@ PROJECT = {
     'tests/test_retry.py': 'from net.retry import with_retry\ndef test_it():\n    with_retry(print)\n',
     'client.py': 'import time\n\n# end\n',
 }
-WRITE = f"m.write api.py <<'EOF'\nimport time\n\n{AGAIN}EOF"
-EDIT = f"m.edit client.py '# end' \"$(cat <<'EOF'\n{AGAIN}EOF\n)\""
+WRITE = [('write', {'path': 'api.py', 'content': f'import time\n\n{AGAIN}'})]
+EDIT = [('edit', {'path': 'client.py', 'old': '# end', 'new': AGAIN.rstrip('\n')})]
 FULL = '\\n[cinnamon: Similar existing code: "net/retry.py":3 with_retry, used in "billing.py", tested in "tests/test_retry.py". Reuse it if it fits.]'
 
 # name, files, script, expected text or None, use Git
@@ -54,14 +54,12 @@ CASES = [
     ('new file', PROJECT, WRITE, FULL, False),
     ('edit', PROJECT, EDIT, FULL, False),
     ('new file in Git', PROJECT, WRITE, FULL, True),
-    ('from a subdirectory', PROJECT, f'cd tests/..\nmkdir -p sub; cd sub\n{WRITE}', FULL, False),
-    ('unrelated function', PROJECT, f"m.write api.py <<'EOF'\n{OTHER}EOF", None, False),
-    ('no new function', PROJECT, "m.write api.py <<< 'x = 1'", None, False),
-    ('rewritten in place', PROJECT, 'm.write net/retry.py < net/retry.py.new', None, False),
-    ('failed script', PROJECT, WRITE + '\nfalse', None, False),
+    ('unrelated function', PROJECT, [('write', {'path': 'api.py', 'content': OTHER})], None, False),
+    ('no new function', PROJECT, [('write', {'path': 'api.py', 'content': 'x = 1\n'})], None, False),
+    ('rewritten in place', PROJECT, [('write', {'path': 'net/retry.py', 'content': HELPER.replace('0.5', '0.7')})], None, False),
     ('ignored by Git', {**PROJECT, '.gitignore': 'net/\n'}, WRITE, None, True),
     ('odd path', {'a "b"\n[x].py': HELPER}, WRITE, 'a \\"b\\"\\n[x].py', True),
-    ('both written now', {}, f"m.write a.py <<'EOF'\n{HELPER}EOF\n{WRITE}", None, False),
+    ('both written now', {}, [('write', {'path': 'a.py', 'content': HELPER}), *WRITE], None, False),
 ]
 PROJECT['net/retry.py.new'] = HELPER.replace('0.5', '0.7')
 
@@ -86,7 +84,7 @@ def main():
                     git(root, 'init', '-q')
                     git(root, 'add', '.')
                 env = dict(HOME=home, CINNAMON_CONFIG_DIR=home, XDG_STATE_HOME=home, XDG_RUNTIME_DIR=home,
-                           PATH=os.environ['PATH'], LAYA_API_BASE='http://127.0.0.1:9')
+                           PATH=os.environ['PATH'], CINNAMON_DECIDER='off')
                 env.update(prepare(root))
                 server.calls, server.bodies, server.script = 0, [], script
                 began = time.monotonic()
@@ -98,8 +96,8 @@ def main():
                 assert server.calls == 2, (name, server.calls)
                 assert 'defined\t' not in run.stdout + run.stderr, (name, run.stderr)
                 results = [m['content'] for m in server.bodies[1]['messages'] if m['role'] == 'tool']
-                assert len(results) == 1 and 'defined\t' not in results[0], (name, results)
-                return results[0], took, sorted(p.name for p in Path(root).iterdir())
+                assert results and 'defined\t' not in ''.join(results), (name, results)
+                return '\n'.join(results), took, sorted(p.name for p in Path(root).iterdir())
 
         try:
             for name, files, script, wanted, in_git in CASES:
@@ -133,7 +131,7 @@ def main():
                 Path(root, 'bin/git').write_text('#!/bin/bash\ncase "$*" in *ls-files*) trap "" TERM; while :; do sleep 0.2; done;; esac\nexit 1\n')
                 Path(root, 'bin/git').chmod(0o755)
                 return {'PATH': f'{root}/bin:' + os.environ['PATH']}
-            plain = min(ask('plain', PROJECT, 'm.write api.py <<< x=1', True)[1] for _ in range(3))
+            plain = min(ask('plain', PROJECT, [('write', {'path': 'api.py', 'content': 'x=1\n'})], True)[1] for _ in range(3))
             text, took, _ = ask('stuck', PROJECT, WRITE, True, stuck)
             assert NOTE not in text and took - plain < 1, (text, took, plain)
             print(f'ok hung git is dropped, {1000 * (took - plain):.0f} ms over a plain write')

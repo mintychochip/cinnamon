@@ -17,7 +17,7 @@ def main():
     binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
     with tempfile.TemporaryDirectory() as root, HTTPServer(('127.0.0.1', 0), Chat) as server:
         env = dict(HOME=root, CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   TERM='xterm-256color', PATH=os.environ['PATH'], LAYA_API_BASE='http://127.0.0.1:9')
+                   TERM='xterm-256color', PATH=os.environ['PATH'], CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off')
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
         subprocess.run([binary, 'settings', 'trust', 'add'], env=env, cwd=root, check=True,
                        stdout=subprocess.DEVNULL)
@@ -38,12 +38,12 @@ def main():
                 for command, script, expected in [
                     ('/verify', 'm.verify unit test 4 = 4', 'unit [passed]'),
                     ('./verify Check addition', 'm.verify math false || :', 'math [failed] exit 1'),
-                    ('/verify Check files', 'm.write observed.txt <<< changed', 'No checks recorded.'),
+                    ('/verify Check files', [('write', {'path': 'observed.txt', 'content': 'changed\n'})], 'No checks recorded.'),
                 ]:
                     server.calls = 0
                     server.script = script
                     proc.send(command + '\r')
-                    proc.expect_exact('Verification: edits observed' if 'm.write' in script else 'Verification checks:')
+                    proc.expect_exact('Verification: edits observed' if isinstance(script, list) else 'Verification checks:')
                     proc.expect_exact(expected)
                     proc.send('/eval\r')
                     proc.expect_exact('unit [failed] exit 1')

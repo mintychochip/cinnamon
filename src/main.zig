@@ -46,10 +46,10 @@ pub const panic = std.debug.FullPanic(interrupt.panic);
 
 const usage =
     \\usage: cmn [options] [prompt...]
-    \\       cmn login [provider] [--manual] [--model NAME]
+    \\       cmn login [provider] [--manual] [--model NAME]  (--manual prints URL without opening browser)
     \\       cmn login <provider> --api-key - | --api-key-env VAR
     \\       cmn logout <provider> | providers | models [provider]
-    \\       cmn usage [--json]
+    \\       cmn usage [--plans] [--json]
     \\       cmn trace analyze [--last N] [--json]
     \\       cmn trace list [--all] [--last N] [--json]
     \\       cmn trace replay [RUN] [--full] [--json]
@@ -114,7 +114,9 @@ const usage =
     \\active tasks by default; use --last N to select up to 1000. Trace replay
     \\shows a timeline of the latest run in this directory, or of RUN from cmn
     \\trace list, and where it lost time. --full adds scripts and their output,
-    \\which can hold secrets.
+    \\which can hold secrets. Trace capture exports a run or JSONL trace file
+    \\as a redacted JSON fixture (pass --raw to skip redaction, --out PATH to
+    \\write atomically).
     \\
     \\Commands the model runs are not confirmed, and not sandboxed without
     \\--sandbox or cmn settings set sandbox on.
@@ -265,8 +267,27 @@ pub fn main(init: std.process.Init) !u8 {
     };
     if (first) |word| if (eql(word, "usage")) {
         var as_json = false;
+        var with_plans = false;
         while (args.next()) |arg| {
-            if (eql(arg, "--json")) as_json = true else return usageError(err, "unexpected argument {s}", .{arg});
+            if (eql(arg, "--json")) as_json = true else if (eql(arg, "--plans")) with_plans = true else return usageError(err, "unexpected argument {s}", .{arg});
+        }
+        if (with_plans) {
+            const plans_mod = @import("provider/plans.zig");
+            var plan_auth = try auth.Auth.init(init.gpa, arena, io, init.environ_map);
+            defer plan_auth.deinit();
+            var saved_settings = try Settings.init(arena, io, init.environ_map);
+            saved_settings.load() catch {};
+            const current = saved_settings.provider orelse "";
+            const ids = try plans_mod.signedIn(arena, &plan_auth.store, init.environ_map, current);
+            const list = try plans_mod.load(init.gpa, arena, io, init.environ_map, ids);
+            if (as_json) {
+                try std.json.Stringify.value(.{ .plans = list }, .{}, out);
+                try out.writeByte('\n');
+                try out.flush();
+                return 0;
+            }
+            try usage_mod.writePlansText(arena, out, list, plans_mod.clock(io));
+            try out.flush();
         }
         const path = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
             error.NoStateDirectory => {
@@ -1161,6 +1182,7 @@ test {
     _ = @import("agent/compact.zig");
     _ = @import("agent/window.zig");
     _ = @import("provider/overflow.zig");
+    _ = @import("provider/vibe_acp.zig");
     _ = inbox_mod;
     _ = @import("ui/project.zig");
     _ = secrets;

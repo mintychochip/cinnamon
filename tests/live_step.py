@@ -192,7 +192,7 @@ def run(binary, graphics):
                    TERM='xterm-kitty' if graphics else 'xterm-256color',
                    # Finish the mock reply (including its GOAL footer) before testing idle pins.
                    CINNAMON_WPM='0', CINNAMON_MOUSE='0', CINNAMON_CHRISTMAS='0',
-                   LAYA_API_BASE='http://127.0.0.1:9')
+                   CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off')
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env,
                        check=True, stdout=subprocess.DEVNULL)

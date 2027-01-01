@@ -28,7 +28,7 @@ def main():
         root = Path(folder)
         env = dict(PATH=os.environ['PATH'], HOME=folder, CINNAMON_CONFIG_DIR=folder,
                    XDG_STATE_HOME=folder, XDG_RUNTIME_DIR=folder, TERM='xterm-256color',
-                   CINNAMON_MOUSE='0', CINNAMON_CHRISTMAS='0', LAYA_API_BASE='http://127.0.0.1:9')
+                   CINNAMON_MOUSE='0', CINNAMON_CHRISTMAS='0', CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off')
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env,
                        check=True, stdout=subprocess.DEVNULL)
         clip = root / 'colors.mp4'

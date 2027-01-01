@@ -59,7 +59,11 @@ class Mock(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Mock.gets.append(self.path)
-        body = json.dumps({"data": [{"id": "mock", "context_window": 1000, "pricing": Mock.pricing}, {"id": "bare"}]}).encode()
+        body = json.dumps({"data": [{"id": "mock", "context_window": 1000, "pricing": Mock.pricing},
+                                     {"id": "go-mock", "type": "chat", "cost": {"text": {
+                                         "input": {"price": 1, "cache": {"read": 0.1}},
+                                         "output": {"price": 10}}}},
+                                     {"id": "bare"}]}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -112,10 +116,11 @@ work = tmp / "work"
 work.mkdir()
 env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "GIT_", "XDG_")) and "API_KEY" not in k}
 env.update(HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"), XDG_RUNTIME_DIR=str(tmp / "runtime"),
-           TMUX_TMPDIR=str(tmp), CINNAMON_TRACE="0", CINNAMON_RETRIES="0", LAYA_API_BASE="http://127.0.0.1:9",
-           TERM="xterm-256color", OPENROUTER_API_KEY="mock-key")
+           TMUX_TMPDIR=str(tmp), CINNAMON_TRACE="0", CINNAMON_RETRIES="0", CINNAMON_DECIDER="off", CINNAMON_CLASSIFY="off",
+           TERM="xterm-256color", OPENROUTER_API_KEY="mock-key", OPENCODE_API_KEY="mock-key")
 custom = ["--base-url", url, "--model", "mock"]
 router = ["--provider", "openrouter", "--base-url", url, "--model", "mock"]
+go = ["--provider", "opencode-go", "--base-url", url, "--model", "go-mock"]
 
 
 def run(*args, select=custom, stdin=None, **extra):
@@ -328,6 +333,18 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
     queue(say(["true"], 1010, cost=0), say("never"))
     r = run("--limit-cost", "0.001", "-p", "root", select=router)
     check("a zero charge for a priced model uses the listed price", r.returncode == 3 and "about $0.0011" in r.stderr, r)
+
+    # Go charges nothing inside its allowance, so a limit held to `cost`
+    # would never stop a run. Its list cost is the exact figure, and
+    # the catalog's per-million prices stand in where a reply has none.
+    queue(say(["true"], 100, cost=0, opencode={"billing_source": "go", "list_cost": 0.0011}), say("never"))
+    r = run("--limit-cost", "0.001", "-p", "root", select=go)
+    check("a Go run is held to its list cost, not its zero charge",
+          r.returncode == 3 and "and $0.0011 of $0.0010" in r.stderr, r)
+    queue(say(["true"], 1010), say("never"))
+    r = run("--limit-cost", "0.001", "-p", "root", select=go)
+    check("Go catalog prices stand in where a reply reports none",
+          r.returncode == 3 and "about $0.0011 of $0.0010" in r.stderr, r)
 
     # --- the saved setting ------------------------------------------------------
     def settings(*args):

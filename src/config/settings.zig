@@ -787,7 +787,7 @@ pub const Settings = struct {
                 return s.fail("thinking must be " ++ thinking.names, .{}) },
             .decider => {
                 if (decide.Target.parse(text) == null)
-                    return s.fail("decider must be auto, off, laya, typesafe, openrouter/MODEL, or an http(s) URL with an optional #MODEL", .{});
+                    return s.fail("decider must be auto, off, opencode[/MODEL], laya, typesafe, openrouter/MODEL, or an http(s) URL with an optional #MODEL", .{});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .theme => {
@@ -950,7 +950,7 @@ pub const Settings = struct {
     }
 
     pub fn classifyEnabled(s: *const Settings) bool {
-        return s.classifyEnv() orelse s.classify orelse false;
+        return s.classifyEnv() orelse s.classify orelse true;
     }
 
     pub fn classifyProvider(s: *const Settings) []const u8 {
@@ -971,6 +971,11 @@ pub const Settings = struct {
 
     pub fn christmasEnabled(s: *const Settings) bool {
         return s.christmasOverride() orelse season.december(s.io, s.env);
+    }
+
+    pub fn deciderValue(s: *const Settings) []const u8 {
+        if (s.env.get("CINNAMON_DECIDER")) |value| return value;
+        return s.decider orelse "auto";
     }
 
     pub fn traceEnabled(s: *const Settings) bool {
@@ -1054,7 +1059,10 @@ pub const Settings = struct {
                 .value = if (s.notifyEnabled()) "on" else "off",
                 .source = if (s.notify != null) "saved · chat only" else "default · chat only",
             },
-            .decider => .{ .value = s.decider orelse "auto", .source = if (s.decider != null) "saved" else "default · a local laya-serve when it's up" },
+            .decider => if (s.env.get("CINNAMON_DECIDER")) |value|
+                .{ .value = shown(value), .source = "CINNAMON_DECIDER" }
+            else
+                .{ .value = s.decider orelse "auto", .source = if (s.decider != null) "saved" else "default · OpenCode Go jev-1.16 when signed in" },
             .christmas => .{
                 .value = if (s.christmasEnabled()) "on" else "off",
                 .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "CINNAMON_CHRISTMAS" else "default · December only",
@@ -1085,7 +1093,7 @@ pub const Settings = struct {
             },
             .classify => .{
                 .value = if (s.classifyEnabled()) "on" else "off",
-                .source = if (s.classifyEnv() != null) "CINNAMON_CLASSIFY" else if (s.classify != null) "saved · chat only" else "default · chat only",
+                .source = if (s.classifyEnv() != null) "CINNAMON_CLASSIFY" else if (s.classify != null) "saved · chat only" else "default · chat only (on)",
             },
             .classify_provider => .{
                 .value = if (s.classifyProvider().len > 0) s.classifyProvider() else null,
@@ -1129,11 +1137,12 @@ pub const Settings = struct {
             .mode => if (s.env.get("CINNAMON_MODE") != null) "CINNAMON_MODE" else selection,
             .thinking => if (s.env.get("CINNAMON_THINKING") != null) "CINNAMON_THINKING" else selection,
             .trace => if (s.env.get("CINNAMON_TRACE") != null) "CINNAMON_TRACE" else null,
+            .decider => if (s.env.get("CINNAMON_DECIDER") != null) "CINNAMON_DECIDER" else null,
             .skills => if (s.skillsOverride() != null) "CINNAMON_SKILLS" else null,
             .classify => if (s.classifyEnv() != null) "CINNAMON_CLASSIFY" else null,
             .classify_provider => if (s.env.get("CINNAMON_CLASSIFY_PROVIDER") != null) "CINNAMON_CLASSIFY_PROVIDER" else null,
             .classify_model => if (s.env.get("CINNAMON_CLASSIFY_MODEL") != null) "CINNAMON_CLASSIFY_MODEL" else null,
-            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost, .hedge, .hedge_role, .hedge_after => null,
+            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .compaction, .theme, .christmas, .pet, .limit_tokens, .limit_cost, .hedge, .hedge_role, .hedge_after => null,
         };
     }
 
@@ -1625,7 +1634,8 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  secrets    on or off: hide keys and passwords entered in the composer
         \\  christmas  auto (December only), on, or off: festive greeting and snow
         \\  pet        on or off: a pixel person above the prompt
-        \\  decider    decision model: auto, off, laya, typesafe,
+        \\  decider    decision model: auto (OpenCode Go jev-1.16), off,
+        \\             opencode[/MODEL], laya, typesafe,
         \\             openrouter/MODEL, or URL#MODEL
         \\  limit-tokens  most tokens one -p, --json or goal run may use: 500k, 2m, none
         \\  limit-cost    the same in US dollars, where the price is known: 2.50, none
@@ -1893,6 +1903,9 @@ test "roles round-trip, and replace the parent's choice without mixing endpoints
     _ = try s.setText(.decider, "laya/english");
     try s.load();
     try std.testing.expectEqualStrings("laya/english", s.decider.?);
+    _ = try s.setText(.decider, "opencode/jev-1.16");
+    try s.load();
+    try std.testing.expectEqualStrings("opencode/jev-1.16", s.decider.?);
 
     try s.setRole(.{ .name = "fast", .model = "small" });
     try s.setRole(.{ .name = "deep", .model = "big", .provider = "groq", .mode = .{ .named = "flex" }, .description = "hard reviews" });
@@ -1956,10 +1969,15 @@ test "classify settings persist, validate, and yield to environment overrides" {
 
     var s = try Settings.init(arena.allocator(), std.testing.io, &env);
     try s.load();
-    try std.testing.expect(!s.classifyEnabled());
+    // Tool classification labels execute rows out of the box.
+    try std.testing.expect(s.classifyEnabled());
+    try std.testing.expectEqualStrings("on", s.effective(.classify).value.?);
     try std.testing.expectEqualStrings("", s.classifyProvider());
     try std.testing.expectEqualStrings("", s.classifyModel());
 
+    _ = try s.setText(.classify, "off");
+    try s.load();
+    try std.testing.expect(!s.classifyEnabled());
     _ = try s.setText(.classify, "on");
     _ = try s.setText(.classify_provider, "groq");
     _ = try s.setText(.classify_model, "fast-model");
@@ -1977,11 +1995,16 @@ test "classify settings persist, validate, and yield to environment overrides" {
     try std.testing.expectEqualStrings("override-model", s.classifyModel());
     try std.testing.expectEqualStrings("CINNAMON_CLASSIFY", s.effective(.classify).source);
 
+    try env.put("CINNAMON_DECIDER", "off");
+    try std.testing.expectEqualStrings("off", s.deciderValue());
+    try std.testing.expectEqualStrings("CINNAMON_DECIDER", s.effective(.decider).source);
+    _ = env.swapRemove("CINNAMON_DECIDER");
+
     _ = env.swapRemove("CINNAMON_CLASSIFY");
     _ = env.swapRemove("CINNAMON_CLASSIFY_MODEL");
     try std.testing.expect((try s.unset(.classify)).existed);
     try std.testing.expect((try s.unset(.classify_provider)).existed);
     try std.testing.expect((try s.unset(.classify_model)).existed);
     try s.load();
-    try std.testing.expect(!s.classifyEnabled());
+    try std.testing.expect(s.classifyEnabled());
 }

@@ -61,6 +61,10 @@ def tool_call(ident, name, arguments, index=0):
     ]
 
 
+def call_tool(ident, name, **kwargs):
+    return tool_call(ident, name, json.dumps(kwargs))
+
+
 def execute(ident, script, mmd=None):
     arguments = {"script": script}
     if mmd is not None:
@@ -85,7 +89,7 @@ class Mock:
 
     def __init__(self):
         self.steps, self.requests, self.gets, self.connections = [], [], [], 0
-        self.plan = {}
+        self.plan, self.go_plan = {}, {}
         self.models = [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]
         mock = self
 
@@ -122,6 +126,7 @@ class Mock:
                 mock.gets.append((self.path, dict(self.headers)))
                 body = json.dumps({"status": "ok", "loaded": ["english"]} if self.path == "/health"
                                   else mock.plan if self.path == "/api/oauth/usage"
+                                  else mock.go_plan if self.path == "/v1/usage"
                                   else {"data": mock.models}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -173,7 +178,8 @@ env = {k: v for k, v in os.environ.items()
 env["GROQ_API_KEY"] = "must-not-leak"
 env["TERM"] = "xterm-256color"
 env["CINNAMON_CHRISTMAS"] = "0"  # Generic terminal snapshots must not depend on the test date.
-env["LAYA_API_BASE"] = "http://127.0.0.1:9"  # not a Laya the developer runs
+env["CINNAMON_DECIDER"] = "off"  # keep tests off the network
+env["CINNAMON_CLASSIFY"] = "off"  # no extra classifier child against the mock
 env["CINNAMON_CONFIG_DIR"] = str(tmp / "config")
 env["XDG_STATE_HOME"] = str(tmp / "state")  # traces are on by default
 env["XDG_RUNTIME_DIR"] = str(tmp / "runtime")  # apart from the agents you're running
@@ -198,34 +204,28 @@ def slow_stream(handler):
 (tmp / "f.txt").write_text("alpha\nbeta\n")
 (tmp / "g.txt").write_text("one\n")
 mock.reset([
-    [text("Looking. ")] + execute("c1", """m.parallel <<'JOBS'
-m.edit f.txt beta gamma
----
-m.edit g.txt one two
----
-printf 'status ok\\n'
-JOBS
-m.read f.txt
-"""),
+    [text("Looking. ")] + tool_call("c1", "edit", json.dumps({"path": "f.txt", "old": "beta", "new": "gamma"}))[:-1]
+    + tool_call("c2", "edit", json.dumps({"path": "g.txt", "old": "one", "new": "two"}), index=1)[:-1]
+    + tool_call("c3", "execute", json.dumps({"script": "printf 'status ok\\n'"}), index=2),
+    tool_call("c4", "read", json.dumps({"path": "f.txt"})),
     reply("Done."),
 ])
 r = run("-p", "change beta to gamma and one to two")
 check("tool loop exit", r.returncode == 0, r.stderr)
 check("one turn edited both files",
       (tmp / "f.txt").read_text() == "alpha\ngamma\n"
-      and (tmp / "g.txt").read_text() == "two\n" and len(mock.requests) == 2,
+      and (tmp / "g.txt").read_text() == "two\n" and len(mock.requests) == 3,
       mock.requests)
 check("answer on stdout, tools on stderr",
-      r.stdout == "Looking. \nDone.\n" and "[Execute]" in r.stderr, repr((r.stdout, r.stderr)))
-body = mock.requests[1][0]
+      r.stdout == "Looking. \nDone.\n" and "[Edit]" in r.stderr and "[Execute]" in r.stderr, repr((r.stdout, r.stderr)))
+body = mock.requests[2][0]
 messages = body["messages"]
-check("the model only sees execute and search",
-      [t["function"]["name"] for t in body["tools"]] == ["execute", "search"]
-      and "m.edit PATH OLD NEW" in messages[0]["content"]
-      and '"required":["path","old","new"]' not in messages[0]["content"], body)
+check("the model sees read, write, edit, patch, execute and search",
+      [t["function"]["name"] for t in body["tools"]] == ["execute", "search", "read", "write", "edit", "patch"]
+      and "m.edit PATH OLD NEW" not in messages[0]["content"], body)
 check("history pairs tool results",
-      [m["role"] for m in messages] == ["system", "user", "assistant", "tool"]
-      and messages[3]["content"].endswith("status ok\nalpha\ngamma\n"), messages)
+      [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "tool", "tool", "assistant", "tool"]
+      and messages[-1]["content"] == "alpha\ngamma\n", messages)
 check("connection reused", mock.connections == 1, mock.connections)
 check("custom URL gets no preset key",
       all("Authorization" not in h for _, h in mock.requests))
@@ -270,12 +270,12 @@ mock.reset([
     tool_call("c1", "search", json.dumps({"query": "fix a typo in a sentence"})),
     execute("c2", "out=$(echo 'check failed: teh is not a word'; exit 1) "
                   "|| m.guide 'check failed' <<<\"$out\"\ntouch downstream-ran\n"),
-    execute("c3", "m.edit h.txt teh the"),
+    call_tool("c3", "edit", path="h.txt", old="teh", new="the"),
     reply("Fixed."),
 ])
 r = run("-p", "fix the typo")
 check("search found the edit function and its schema",
-      "m.edit PATH OLD NEW" in mock.requests[1][0]["messages"][3]["content"]
+      "edit({path, old, new})" in mock.requests[1][0]["messages"][3]["content"]
       and '"required":["path","old","new"]' in mock.requests[1][0]["messages"][3]["content"],
       mock.requests[1][0]["messages"])
 check("guide stopped the script and the next turn fixed the file",
@@ -300,11 +300,11 @@ approach: change the owner first, then the callers that read it
 verify: read plan.txt back
 risks: a caller could keep the old shape
 PLAN
-m.edit plan.txt old new
+python3 -c 'from pathlib import Path; p=Path("plan.txt"); p.write_text(p.read_text().replace("old","new"))'
 m.todo done
 """
 mock.reset([
-    execute("c1", "m.read plan.txt"),
+    call_tool("c1", "read", path="plan.txt"),
     execute("c2", plan_script),
     reply("Planned and done."),
 ])
@@ -313,7 +313,7 @@ check("a suggested plan precedes execution without an extra turn",
       r.returncode == 0 and len(mock.requests) == 3
       and (tmp / "plan.txt").read_text() == "new\n"
       and r.stdout == "Planned and done.\n"
-      and "Planned verification: read plan.txt back" in mock.requests[2][0]["messages"][-1]["content"]
+      and "Planned verification: read plan.txt back" in mock.requests[2][0]["messages"][-2]["content"]
       and "Plan — move token handling behind one seam" in r.stderr
       and r.stderr.index("Plan —") < r.stderr.rindex("[Execute]"),
       (r.returncode, r.stdout, r.stderr, mock.requests))
@@ -329,7 +329,7 @@ check("the suggestion rides the prompt and leaves the call to the model",
 (tmp / "plan2.txt").write_text("old\n")
 mock.reset([
     execute("c1", "m.plan <<'PLAN'\ngoal: fix it\n1. Edit it\n2. Check it\n"
-                  "verify: read it back\nPLAN\nm.edit plan2.txt old bad\n"),
+                  "verify: read it back\nPLAN\necho bad > plan2.txt\n"),
     execute("c2", plan_script.replace("plan.txt", "plan2.txt")),
     reply("Fixed."),
 ])
@@ -451,7 +451,7 @@ check("parallel subagents overlap and keep a fresh full context",
       and {c["messages"][1]["content"].strip() for c in children} == {"review auth", "review tools"}
       and all("You are a subagent at depth 1 of 2" in c["messages"][0]["content"]
               and "Always frob" in c["messages"][0]["content"]
-              and [t["function"]["name"] for t in c["tools"]] == ["execute", "search"]
+              and [t["function"]["name"] for t in c["tools"]] == ["execute", "search", "read", "write", "edit", "patch"]
               and c["model"] == "mock-1" for c in children)
       and mock.requests[3][0]["messages"][3]["content"] == "child done.\nchild done.\n",
       (r.returncode, elapsed, r.stderr, mock.requests))
@@ -464,7 +464,8 @@ check("parallel subagents overlap and keep a fresh full context",
 mock.reset([
     execute("c1", "m.agent 'child task'"),
     [text("Looking. ")] + execute("c2", "m.agent <<'TASK'\ngrandchild task\nTASK\n"),
-    execute("c3", "m.edit s.txt old new\nm.agent 'too deep'\n"),
+    tool_call("c3", "edit", json.dumps({"path": "s.txt", "old": "old", "new": "new"}))[:-1]
+    + tool_call("c4", "execute", json.dumps({"script": "m.agent 'too deep'\n"}), index=1),
     reply("grandchild answer"),
     reply("child answer"),
     reply("Done."),
@@ -474,7 +475,7 @@ check("nested subagents work to depth two and return answers only",
       r.returncode == 0 and len(mock.requests) == 6
       and "You are a subagent at depth 2 of 2" in mock.requests[2][0]["messages"][0]["content"]
       and "edited s.txt" in mock.requests[3][0]["messages"][3]["content"]
-      and "subagents stop at depth 2" in mock.requests[3][0]["messages"][3]["content"]
+      and "subagents stop at depth 2" in mock.requests[3][0]["messages"][4]["content"]
       and mock.requests[5][0]["messages"][3]["content"] == "child answer\n"
       and (tmp / "s.txt").read_text() == "new\n",
       (r.returncode, r.stderr, mock.requests))
@@ -549,10 +550,10 @@ try:
     r = roles("settings", "role", "set", "task", "--prompt", "Small edits only.")
     assert r.returncode == 0, (r.stdout, r.stderr)
     elsewhere.models = [{"id": m} for m in ("embed-9", "wide-5-pro", "wide-4-pro", "wide-4-flash", "wide-5-flash")]
-    def picked(extra=(), laya=None):
+    def picked(extra=(), judge=None):
         mock.reset([execute("c1", "m.agent --role task 'look'\n"), *extra, reply("Done.")])
-        elsewhere.reset(([laya] if laya else []) + [reply("picked answer")])
-        return run("-p", "delegate", environ={**role_env, "LAYA_API_BASE": elsewhere.url} if laya else role_env)
+        elsewhere.reset(([judge] if judge else []) + [reply("picked answer")])
+        return run("-p", "delegate", environ={**role_env, "CINNAMON_DECIDER": elsewhere.url} if judge else role_env)
     r = picked()
     check("a role without a model gets one by its words, asking no model",
           r.returncode == 0 and len(mock.requests) == 2
@@ -564,15 +565,15 @@ try:
           r.returncode == 0 and len(elsewhere.requests) == 1
           and not mock.gets and not elsewhere.gets, (r.stderr, mock.requests, mock.gets))
     roles("settings", "role", "set", "task", "--prompt", "Small edits, says the word list.")
-    def laya(handler):
+    def judge(handler):
         data = json.dumps({"answers": {"need": {"probabilities": {"light": .2, "strong": .8}},
                                        "simple": {"noul": .1}}}).encode()
         handler.send_response(200)
         handler.send_header("Content-Length", str(len(data)))
         handler.end_headers()
         handler.wfile.write(data)
-    r = picked(laya=laya)
-    check("a running Laya judges the role instead of the word list",
+    r = picked(judge=judge)
+    check("the configured decision model judges the role instead of the word list",
           r.returncode == 0 and len(elsewhere.requests) == 2
           and elsewhere.requests[0][0]["state"] == "Kind of work: Small edits, says the word list."
           and elsewhere.requests[1][0]["model"] == "wide-5-pro"
@@ -663,8 +664,9 @@ def deciding_with(answer):
         handler.wfile.write(data)
     return step
 decide_paths = []
-decide_env = {**env, "CINNAMON_CONFIG_DIR": str(tmp / "decide-config"), "CINNAMON_API_KEY": "chat-key",
-              "CINNAMON_DECIDER_API_KEY": "decide-key"}
+decide_env = {k: v for k, v in env.items() if k != "CINNAMON_DECIDER"}
+decide_env.update(CINNAMON_CONFIG_DIR=str(tmp / "decide-config"), CINNAMON_API_KEY="chat-key",
+                  CINNAMON_DECIDER_API_KEY="decide-key")
 r = subprocess.run([CINNAMON, "settings", "set", "decider", mock.url + "#tiny"], env=decide_env,
                    capture_output=True, text=True, timeout=10)
 assert r.returncode == 0, r.stderr
@@ -699,7 +701,7 @@ check("malformed arguments go back to the model",
       r.stderr)
 first = mock.requests[0][0]["messages"]
 check("AGENTS.md sits beside the system prompt, piped stdin included",
-      "Work through execute" in first[0]["content"]
+      "Use the read, write, edit and patch tools directly" in first[0]["content"]
       and "Project instructions (AGENTS.md):\nAlways frob" in first[0]["content"]
       and first[1]["content"] == "summarize\n\npiped context\n", first)
 check("malformed arguments not echoed back",
@@ -1131,8 +1133,8 @@ check("SIGINT cancels a retry wait promptly",
 # the inherited environment, and the stats side channel counts both agents.
 (tmp / "timeout.txt").write_text(
     "fn initialize() {\n    timeout = 30;\n}\nfn reconnect() {\n    timeout = 30;\n}\n")
-ambiguous = "m.edit timeout.txt 'timeout = 30;' 'timeout = 5;'"
-mock.reset([execute("c1", ambiguous), reply("Seen.")])
+ambiguous = ("edit", {"path": "timeout.txt", "old": "timeout = 30;", "new": "timeout = 5;"})
+mock.reset([call_tool("c1", ambiguous[0], **ambiguous[1]), reply("Seen.")])
 r = run("-p", "change reconnect", environ={**env, "CINNAMON_HARNESS": "a",
                                              "CINNAMON_STATS_DIR": str(tmp / "stats-a")})
 stats_a = [json.loads(f.read_text()) for f in (tmp / "stats-a").glob("*.json")]
@@ -1141,11 +1143,11 @@ check("arm A keeps the current prompt and sparse edit error",
       and "next decision" not in mock.requests[0][0]["messages"][0]["content"]
       and "initialize" not in mock.requests[1][0]["messages"][3]["content"]
       and stats_a == [{"depth": 0, "model_requests": 2, "tool_calls": 1,
-                       "execute_calls": 1, "search_calls": 0, "tool_failures": 1}],
+                       "execute_calls": 0, "search_calls": 0, "tool_failures": 1}],
       (r.returncode, r.stderr, mock.requests, stats_a))
 
 mock.reset([execute("c1", "m.agent 'child task'"),
-            execute("c2", ambiguous), reply("child seen"), reply("Done.")])
+            call_tool("c2", ambiguous[0], **ambiguous[1]), reply("child seen"), reply("Done.")])
 r = run("-p", "change reconnect", environ={**env, "CINNAMON_HARNESS": "b",
                                              "CINNAMON_STATS_DIR": str(tmp / "stats-b")})
 stats_b = [json.loads(f.read_text()) for f in (tmp / "stats-b").glob("*.json")]
@@ -1775,7 +1777,7 @@ def install_reload(data):
 good_build = Path(CINNAMON).read_bytes()
 install_reload(good_build)
 (tmp / "reload-note.txt").write_text("helper-still-works\n")
-mock.reset([reply("Before reload."), execute("r1", "m.read reload-note.txt"), reply("Helper ran."),
+mock.reset([reply("Before reload."), execute("r1", "m.inspect answer inspect.zig && cat reload-note.txt"), reply("Helper ran."),
             reply("After reload."), reply("Again reloaded.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
@@ -2893,7 +2895,8 @@ check("/context shows the window; /usage completes and includes the current sess
 plan_config, plan_state = tmp / "plan-config", tmp / "plan-state"
 plan_config.mkdir()
 (plan_config / "auth.json").write_text(json.dumps({"default": "claude", "providers": {
-    "claude": {"type": "oauth", "access": "plan-token", "base_url": mock.url}}}))
+    "claude": {"type": "oauth", "access": "plan-token", "base_url": mock.url},
+    "opencode-go": {"type": "api_key", "key": "go-token", "base_url": mock.url}}}))
 plan_env = {**env, "CINNAMON_CONFIG_DIR": str(plan_config), "XDG_STATE_HOME": str(plan_state)}
 folder_trust("add", plan_env)
 plan_cache = plan_state / "cinnamon/picks/plan.usage.json"
@@ -2915,18 +2918,24 @@ def plan_gets():
     return [headers for path, headers in mock.gets if path == "/api/oauth/usage"]
 mock.reset([])
 mock.plan = {"five_hour": {"utilization": 12, "resets_at": "2999-01-01T00:00:00Z"}, "seven_day": {"utilization": 83, "resets_at": None}}
+mock.go_plan = {"usage": {name: {"status": "ok", "percent": used, "resetsAt": "2999-01-01T00:00:00.000Z"}
+                          for name, used in (("rolling", 30), ("weekly", 100), ("monthly", 50))}}
 seen = plan_usage()
 again = plan_usage()
 check("/usage shows plan limits and sessions share one answer",
-      all("Claude Pro/Max" in x and "88% left · resets in" in x and "17% left" in x for x in (seen, again))
+      all("Claude Pro/Max" in x and "88% left · resets in" in x and "17% left" in x
+          and "OpenCode Go" in x and "70% left" in x and "0% left" in x and "50% left" in x
+          and "Monthly" in x for x in (seen, again))
       and len(plan_gets()) == 1 and plan_gets()[0]["Authorization"] == "Bearer plan-token"
-      and "plan-token" not in plan_cache.read_text(), (seen, again, mock.gets))
+      and [h["Authorization"] for p, h in mock.gets if p == "/v1/usage"] == ["Bearer go-token"]
+      and "plan-token" not in plan_cache.read_text() and "go-token" not in plan_cache.read_text(),
+      (seen, again, mock.gets))
 kept = json.loads(plan_cache.read_text())
 for plan in kept["plans"]:
     plan["at"] -= 10 * 60000
     plan["tried"] = 0
 plan_cache.write_text(json.dumps(kept))
-mock.plan = {}
+mock.plan, mock.go_plan = {}, {}
 stale = plan_usage()
 plan_usage()
 check("a failed plan check keeps the last answer, says its age and backs off",
@@ -3011,10 +3020,13 @@ check("steering session exits 0", proc.wait(timeout=5) == 0)
 # File work shows inline through fd 3, while the model's result stays as it was.
 (tmp / "inline.txt").write_text("first\nold line\nlast\n")
 mock.reset([
-    execute("i1", "m.read inline.txt\nm.edit inline.txt 'old line' 'new line'\nm.write made.txt <<'EOF'\nhello\nEOF\n"
-                  "exec 3>own.txt\nm.edit inline.txt last end\n"),
+    tool_call("i1", "read", json.dumps({"path": "inline.txt"}))[:-1]
+    + tool_call("i1e", "edit", json.dumps({"path": "inline.txt", "old": "old line", "new": "new line"}), index=1)[:-1]
+    + tool_call("i1w", "write", json.dumps({"path": "made.txt", "content": "hello\n"}), index=2)[:-1]
+    + tool_call("i1x", "execute", json.dumps({"script": "exec 3>own.txt\nprintf 'ok\\n'\n"}), index=3),
     execute("i2", "m.agent 'child edit'"),
-    execute("i3", "m.read inline.txt\nm.edit inline.txt first 1st"),
+    tool_call("i3", "read", json.dumps({"path": "inline.txt"}))[:-1]
+    + tool_call("i3e", "edit", json.dumps({"path": "inline.txt", "old": "first", "new": "1st"}), index=1),
     reply("child done."),
     reply("Inline done."),
 ])
@@ -3033,12 +3045,8 @@ check("reads and edits show inline, a subagent's edits included",
       and seen.count(b"Read     inline.txt:") == 1, seen)
 check("a finished subagent shows its model, then its task below",
       re.search("✓ Subagent  Mock 1 · .*\\s+child edit\\s".encode(), seen) and b"system prompt" not in seen, seen)
-# The edit after the redirect never reported itself, so it comes back as a
-# stale-file diff after the result; the result itself is untouched.
-check("inline rendering leaves results and the script's own fd 3 alone",
-      [m for m in mock.requests[1][0]["messages"] if m["role"] == "tool"][-1]["content"]
-      == "first\nold line\nlast\nedited inline.txt at line 2\nwrote 6 bytes to made.txt\nedited inline.txt at line 3\n"
-      and (tmp / "own.txt").read_text() == "", mock.requests[1][0]["messages"][-2:])
+check("inline rendering leaves the script's own fd 3 alone",
+      (tmp / "own.txt").read_text() == "", mock.requests[1][0]["messages"][-2:])
 send("/quit\r")
 check("inline session exits 0", proc.wait(timeout=5) == 0)
 
@@ -3067,7 +3075,7 @@ while line := sys.stdin.buffer.readline():
 (lsp_bin / "zls").chmod(0o755)
 for kind in ("works", "silent"):
     lsp_pid = tmp / f"lsp-{kind}.pid"
-    mock.reset([execute("l1", "m.write colour.zig <<'EOF'\nconst wanted = 1;\nEOF"), reply("Coloured.")])
+    mock.reset([call_tool("l1", "write", path="colour.zig", content="const wanted = 1;\n"), reply("Coloured.")])
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     proc = spawn_tty(slave, environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}", "FAKE_LSP": kind, "FAKE_LSP_PID": str(lsp_pid)})
@@ -3091,8 +3099,9 @@ for kind in ("works", "silent"):
 # Only an interactive session has cards to colour.
 for flags in (["-p"], ["--json"]):
     lsp_pid = tmp / "lsp-headless.pid"
-    mock.reset([execute("l1", "m.write colour.zig <<'EOF'\nconst wanted = 1;\nEOF\nm.agent 'child write'"),
-                execute("l2", "m.write child.zig <<'EOF'\nconst wanted = 1;\nEOF"),
+    mock.reset([tool_call("l1", "write", json.dumps({"path": "colour.zig", "content": "const wanted = 1;\n"}))[:-1]
+                + tool_call("l1a", "execute", json.dumps({"script": "m.agent 'child write'"}), index=1),
+                call_tool("l2", "write", path="child.zig", content="const wanted = 1;\n"),
                 reply("Child wrote."), reply("Wrote.")])
     r = run(*flags, "write it", environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}",
                                          "FAKE_LSP": "works", "FAKE_LSP_PID": str(lsp_pid)})
@@ -3346,8 +3355,8 @@ mock.reset([
     [{"type": "message_start"},
      {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
      {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hmm"}},
-     {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "execute"}},
-     {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"script\": \"m.read f.t"}},
+     {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read"}},
+     {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"f.t"}},
      {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "xt\"}"}},
      {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
      {"type": "message_stop"}],
@@ -3361,7 +3370,7 @@ check("anthropic tool loop", r.returncode == 0 and "Anthropic done." in r.stdout
 body = mock.requests[1][0]
 check("anthropic history shape",
       "input_schema" in body["tools"][0] and isinstance(body["system"], str)
-      and "Work through execute" in body["system"]
+      and "Use the read, write, edit and patch tools directly" in body["system"]
       and "Project instructions (AGENTS.md):\nAlways frob" in body["system"]
       and [t["name"] for t in body["tools"]] == ["execute", "search"]
       and body["messages"][1]["content"][-1]["type"] == "tool_use"
@@ -3384,8 +3393,8 @@ check("responses tool loop", r.returncode == 0 and "Responses done." in r.stdout
 body = mock.requests[1][0]
 kinds = [(i.get("type"), i.get("role")) for i in body["input"]]
 check("responses history shape",
-      body["store"] is False and [t["name"] for t in body["tools"]] == ["execute", "search"]
-      and "Work through execute" in body["input"][0]["content"][0]["text"]
+      body["store"] is False and [t["name"] for t in body["tools"]] == ["execute", "search", "read", "write", "edit", "patch"]
+      and "Use the read, write, edit and patch tools directly" in body["input"][0]["content"][0]["text"]
       and "Project instructions (AGENTS.md):\nAlways frob" in body["input"][0]["content"][0]["text"]
       and ("function_call", None) in kinds and ("function_call_output", None) in kinds
       and "responses" in body["input"][-1]["output"], body)
@@ -3408,7 +3417,8 @@ for line in r.stdout.splitlines()[1:]:
     fields = line.split()
     provider_ids.append(fields[1] if fields[0] == "*" else fields[0])
 expected_providers = [
-    "claude", "chatgpt", "copilot", "muse-code", "antigravity", "openrouter", "anthropic", "openai",
+    "claude", "chatgpt", "copilot", "muse-code", "antigravity", "openrouter", "opencode-go",
+    "anthropic", "openai",
     "google", "xai", "deepseek", "mistral", "groq", "cerebras", "together",
     "fireworks", "nvidia", "huggingface", "moonshot", "zai", "baseten",
     "deepinfra", "inception", "minimax", "nebius", "novita", "ollama-cloud",
@@ -3416,11 +3426,12 @@ expected_providers = [
     "muse", "stepfun", "stepfun-plan",
     "ollama", "lmstudio", "llamacpp",
 ]
-check("providers lists exactly 39 providers with auth methods",
-      provider_ids == expected_providers and len(set(provider_ids)) == 39
+check("providers lists exactly 40 providers with auth methods",
+      provider_ids == expected_providers and len(set(provider_ids)) == 40
       and "*  groq" in r.stdout and "key saved" in r.stdout
       and "oauth/key" in r.stdout and "local/key" in r.stdout
-      and "NVIDIA_API_KEY" in r.stdout and "AI_GATEWAY_API_KEY" in r.stdout,
+      and "NVIDIA_API_KEY" in r.stdout and "AI_GATEWAY_API_KEY" in r.stdout
+      and "OPENCODE_API_KEY" in r.stdout,
       r.stdout)
 r = bare("models", "groq")
 check("models lists endpoint models", r.stdout == "mock-1\nmock-2\n", (r.stdout, r.stderr))
@@ -3466,6 +3477,52 @@ check("all key and local providers log in and route credentials",
       not failures and len(mock.gets) == len(key_providers)
       and all(routed(i, ident) for i, ident in enumerate(key_providers)),
       (failures, mock.gets))
+
+# OpenCode Go refuses a request that doesn't name its conversation, and
+# its catalog carries decision and embedding models beside the chat ones.
+mock.models = [
+    {"id": "glm-5.3-flash", "type": "chat", "limit": {"context": 1000000, "output": 131072},
+     "capabilities": {"reasoning": {"supported": True, "effort": ["low", "high", "max"]}}},
+    {"id": "claude-haiku-5-5", "type": "chat",
+     "capabilities": {"reasoning": {"supported": True, "toggle": True,
+                                     "effort": ["low", "medium", "high", "xhigh", "max"]}}},
+    {"id": "minimax-m3", "type": "chat",
+     "capabilities": {"reasoning": {"supported": True, "toggle": True}}},
+    {"id": "jev-1.16", "type": "decision"},
+    {"id": "text-embedding-3-small", "type": "embedding"},
+]
+r = bare("models", "opencode-go")
+levels = bare("models", "--cinnamon-levels", "opencode-go")
+check("Go lists only its chat models, with the levels it publishes",
+      r.stdout == "glm-5.3-flash\nclaude-haiku-5-5\nminimax-m3\n"
+      and levels.stdout == "glm-5.3-flash\tlow,high,max\n"
+                            "claude-haiku-5-5\toff,low,medium,high,xhigh,max\n"
+                            "minimax-m3\toff,on\n",
+      (r.stdout, levels.stdout, levels.stderr))
+mock.models = [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]
+# The parent reasons, delegates, then continues. Its two requests are one
+# conversation and the child's is another, and DeepSeek-style reasoning
+# has to go back with the tool call it led to.
+mock.reset([[chunk({"reasoning_content": "go reasoning"}), *execute("c1", "m.agent 'child task'")],
+            reply("child answer"), reply("Go worked.")])
+r = bare("--provider", "opencode-go", "--thinking", "low", "-p", "go")
+sessions = [h.get("x-opencode-session", "") for _, h in mock.requests]
+check("Go requests name one conversation each, subagents included",
+      r.returncode == 0 and "Go worked." in r.stdout and len(mock.requests) == 3
+      and all(re.fullmatch(r"ses_[0-9a-f]{32}", s) for s in sessions)
+      and sessions[0] == sessions[2] != sessions[1]
+      and all(h.get("Authorization") == "Bearer fake-opencode-go" for _, h in mock.requests)
+      and all(h.get("user-agent") == "cinnamon" for _, h in mock.requests)
+      and all(body["model"] == "glm-5.3-flash" for body, _ in mock.requests)
+      and mock.requests[0][0]["reasoning_effort"] == "low"
+      and any(m.get("reasoning_content") == "go reasoning"
+              for m in mock.requests[2][0]["messages"]),
+      (r.stdout, r.stderr, sessions, mock.requests))
+# Nobody else gets the header, however the conversation was reached.
+mock.reset([reply("plain")])
+r = run("-p", "go")
+check("a provider that never asked gets no session header",
+      r.returncode == 0 and "x-opencode-session" not in mock.requests[0][1], mock.requests)
 
 # The reported bug: NVIDIA is the saved default and has a key, but no model
 # was ever chosen. Bare cinnamon must still open and use the catalog default.
@@ -3987,7 +4044,7 @@ read_until("Provider login")
 send("\r")
 read_until("Choose a provider")
 send("groq")
-read_until("1 of 39")
+read_until("1 of 40")
 send("\x0c")                              # Ctrl-L signs in again
 read_until("Paste or type the API key")
 send("new-secret\r")
@@ -4322,8 +4379,10 @@ check("the anchored session exits cleanly", proc.wait(timeout=5) == 0)
 
 # Hovering a folded write lights its fold row, and a click opens it in place.
 body = "\n".join(f"fold {n}" for n in range(1, 31))
-mock.reset([execute("w1", f"m.write folded.txt <<'EOF'\n{body}\nEOF\n"), reply("After the fold."),
-            execute("w2", "seq 9 > s; m.write small.txt < s; m.write last.txt <<<last; until [ -e go-fold ]; do sleep .02; done"),
+mock.reset([call_tool("w1", "write", path="folded.txt", content=body + "\n"), reply("After the fold."),
+            tool_call("w2", "write", json.dumps({"path": "small.txt", "content": "\n".join(str(i) for i in range(1, 10)) + "\n"}))[:-1]
+            + tool_call("w2b", "write", json.dumps({"path": "last.txt", "content": "last\n"}), index=1)[:-1]
+            + tool_call("w2x", "execute", json.dumps({"script": "until [ -e go-fold ]; do sleep .02; done"}), index=2),
             reply("Small done.")])
 (tmp / "go-fold").unlink(missing_ok=True)
 master, slave = pty.openpty()
@@ -4786,6 +4845,18 @@ if a and a[0] == "acp":
             text = p["prompt"][0]["text"]; words = text.split(); why = "end_turn"
             note(prompt=text, settings=dict(settings), kinds=[b["type"] for b in p["prompt"]])
             if "vanish" in words: os._exit(1)
+            if "question" in words:
+                # Like the real one, a form if the client takes them and chat if not.
+                q = lambda title, *names: {"type": "string", "title": title, "oneOf": [{"const": str(i), "title": n} for i, n in enumerate(names, 1)]}
+                fields = {"q1": q("Which color?", "(Recommended) Blue", "Green"), "q1_other": {"type": "string", "title": "Other"}}
+                if "two" in words: fields.update(q2=q("Which size?", "Small", "Large"), q2_other={"type": "string", "title": "Other"})
+                if "several" in words: fields = {"q1": {"type": "array", "title": "Which sizes?", "items": {"anyOf": [{"const": "1", "title": "Small"}, {"const": "2", "title": "Large"}]}}, "q1_other": {"type": "string", "title": "Other"}}
+                if "unsupported" in words: fields = {"q1": {"type": "integer", "title": "How many?"}}
+                put(id="f1", method="elicitation/create", params={"sessionId": sid, "mode": "form",
+                    "message": "The agent has 2 questions." if "two" in words else fields["q1"]["title"], "requestedSchema": {"type": "object", "properties": fields}})
+                m2 = json.loads(sys.stdin.readline()); note(form=m2.get("result"), refused="error" in m2)
+                update("agent_message_chunk", content={"type": "text", "text": "Asking in chat." if "error" in m2 else "Heard you."})
+                put(id=m["id"], result={"stopReason": "end_turn"}); continue
             if "hang" in words:
                 update("agent_message_chunk", content={"type": "text", "text": "Partial."})
                 while json.loads(sys.stdin.readline()).get("method") != "session/cancel": pass
@@ -4928,6 +4999,28 @@ start = agy_seen("init")[0]
 check("cinnamon names itself to agy, which approves everything by default", start["args"] == ["acp", "--dangerously-skip-permissions"]
       and start["init"]["clientInfo"]["name"] == "cinnamon" and "_meta" not in start["init"]
       and agy_seen("new")[0]["new"]["mcpServers"] == [], start)
+check("cinnamon tells agy it takes questions as forms", start["init"]["clientCapabilities"] == {"elicitation": {"form": {}}}, start)
+def agy_ask(prompt, *steps, ends="Heard you."):
+    before = len(agy_seen("form"))
+    send(prompt + "\r")
+    for wait, keys in steps:
+        shown = pump(wait, settle=.4)
+        send(keys)
+    agy_until(lambda: len(agy_seen("form")) > before)
+    pump(ends, settle=.5)
+    return agy_seen("form")[-1], shown if steps else screen.lines()
+got, lines = agy_ask("question one", ("Which color?", "2"))
+check("an agy question comes up as choices", any("› 1. (Recommended) Blue" in x for x in lines) and any("2. Green" in x for x in lines)
+      and any("Type another answer" in x for x in lines), lines)
+check("choosing one answers agy", got["form"] == {"action": "accept", "content": {"q1": "2"}}, got)
+got, _ = agy_ask("question two", ("1 of 2 — Which color?", "purple\r"), ("2 of 2 — Which size?", "\x1b"))
+check("a typed answer reaches agy and Esc skips one question", got["form"] == {"action": "accept", "content": {"q1_other": "purple"}}, got)
+got, _ = agy_ask("question again", ("Which color?", "\x1b"))
+check("Esc on the only question cancels it", got["form"] == {"action": "cancel"}, got)
+got, lines = agy_ask("question several", ("Which sizes?", " "), ("[x] 1. Small", "2\r"))
+check("a multi-select agy question toggles choices and submits an array", any("[x] 1. Small" in x for x in lines) and got["form"] == {"action": "accept", "content": {"q1": ["1", "2"]}}, (got, lines))
+got, _ = agy_ask("question unsupported", ends="Asking in chat.")
+check("a question the composer can't show goes back to chat", got["refused"], got)
 # The picker moves the live conversation to another model, levels included.
 send("/model\r")
 pump("claude-opus-5-5", settle=.3)
@@ -5453,7 +5546,7 @@ blocked_requests = len(mock.requests)
 send("/login\r")
 read_until("Choose a provider to sign in to")
 send("groq")       # which has a saved key
-read_until("1 of 39")
+read_until("1 of 40")
 send("\r")
 read_until("Paste or type the API key")
 send("live-key\r")

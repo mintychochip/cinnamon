@@ -64,7 +64,7 @@ server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
 url = f"http://127.0.0.1:{server.server_port}/v1"
 env = {k: v for k, v in os.environ.items() if "API_KEY" not in k and not k.startswith("CINNAMON_")}
-env.update(TERM="xterm-256color", CINNAMON_CONFIG_DIR=str(config), CINNAMON_CHRISTMAS="0", CINNAMON_WPM="0",
+env.update(TERM="xterm-256color", CINNAMON_CONFIG_DIR=str(config), CINNAMON_CHRISTMAS="0", CINNAMON_WPM="0", CINNAMON_CLASSIFY="off",
            XDG_STATE_HOME=str(tmp / "state"), XDG_RUNTIME_DIR=str(tmp / "runtime"))
 
 

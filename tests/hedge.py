@@ -66,11 +66,11 @@ def tool(script, total=None, ident="c1"):
 
 class Mock:
     plan = None
-    requests, gone, ports = [], [], []
+    requests, gone, ports, headers = [], [], [], []
 
     @staticmethod
     def reset(plan):
-        Mock.plan, Mock.requests, Mock.gone, Mock.ports = plan, [], [], []
+        Mock.plan, Mock.requests, Mock.gone, Mock.ports, Mock.headers = plan, [], [], [], []
 
     @staticmethod
     def models():
@@ -143,6 +143,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         Mock.requests.append(body)
+        Mock.headers.append(dict(self.headers))
         Mock.ports.append(self.client_address[1])
         try:
             Mock.plan(body, self)
@@ -161,7 +162,7 @@ work.mkdir()
 env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "GIT_", "XDG_")) and "API_KEY" not in k}
 env.update(HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"),
            XDG_RUNTIME_DIR=str(tmp / "runtime"), TMUX_TMPDIR=str(tmp), CINNAMON_TRACE="0",
-           CINNAMON_RETRIES="0", LAYA_API_BASE="http://127.0.0.1:9", TERM="xterm-256color",
+           CINNAMON_RETRIES="0", CINNAMON_DECIDER="off", CINNAMON_CLASSIFY="off", TERM="xterm-256color",
            OPENROUTER_API_KEY="mock-key")
 custom = ["--base-url", url, "--model", "mock-1"]
 
@@ -456,6 +457,23 @@ try:
           r.returncode == 0 and r.stdout == "primary anyway\n" and elapsed < 8
           and Mock.models() == ["mock-1"] and "renewing it" in r.stderr,
           (r, elapsed, Mock.models()))
+    # OpenCode Go routes by conversation and refuses a request that
+    # names none, so the fallback has to hear about the conversation
+    # the primary is having rather than a fresh one per race.
+    (config_dir / "auth.json").write_text(json.dumps({"providers": {
+        "opencode-go": {"type": "api_key", "key": "go-key", "base_url": url}}}))
+    settings("role", "set", "go", "go-1", "--provider", "opencode-go")
+    settings("set", "hedge-role", "go")
+    Mock.reset(lambda body, h: h.sse(reply("go answered")) if body["model"] == "go-1"
+               else wait_gone(h, body["model"]))
+    r = run("-p", "x", select=["--provider", "opencode-go", "--model", "mock-1"])
+    go_sessions = [h.get("x-opencode-session", "") for h in Mock.headers]
+    check("a Go fallback answers the same conversation",
+          r.returncode == 0 and r.stdout == "go answered\n" and Mock.models() == ["mock-1", "go-1"]
+          and len(go_sessions) == 2 and go_sessions[0] == go_sessions[1]
+          and re.fullmatch(r"ses_[0-9a-f]{32}", go_sessions[0])
+          and all(h.get("Authorization") == "Bearer go-key" for h in Mock.headers),
+          (r, Mock.models(), go_sessions))
     settings("set", "hedge-role", "fast")
 
     # --- the other surfaces ---------------------------------------------------------

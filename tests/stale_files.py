@@ -40,9 +40,15 @@ class Chat(BaseHTTPRequestHandler):
         if hook:
             hook()
         if self.server.calls <= len(self.server.scripts):
-            script = self.server.scripts[self.server.calls - 1]
-            delta = {'tool_calls': [{'index': 0, 'id': f'run{self.server.calls}', 'type': 'function',
-                       'function': {'name': 'execute', 'arguments': json.dumps({'script': script})}}]}
+            spec = self.server.scripts[self.server.calls - 1]
+            if isinstance(spec, list):
+                calls = [{'index': i, 'id': f'run{self.server.calls}_{i}', 'type': 'function',
+                          'function': {'name': name, 'arguments': json.dumps(args)}}
+                         for i, (name, args) in enumerate(spec)]
+            else:
+                calls = [{'index': 0, 'id': f'run{self.server.calls}', 'type': 'function',
+                          'function': {'name': 'execute', 'arguments': json.dumps({'script': spec})}}]
+            delta = {'tool_calls': calls}
             finish = 'tool_calls'
         else:
             delta = {'content': 'Done.'}
@@ -70,7 +76,7 @@ def main():
                     Path(root, path).write_text(text)
                 env = dict(HOME=home, CINNAMON_CONFIG_DIR=home, XDG_STATE_HOME=home,
                            XDG_RUNTIME_DIR=home, PATH=os.environ['PATH'],
-                           LAYA_API_BASE='http://127.0.0.1:9')
+                           CINNAMON_DECIDER='off')
                 server.calls, server.bodies, server.scripts = 0, [], scripts
                 server.hooks = {at: (lambda fn=fn: fn(Path(root))) for at, fn in (hooks or {}).items()}
                 got = subprocess.run([binary, '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
@@ -91,7 +97,7 @@ def main():
                                                 .replace('delta\n', 'delta\ninserted line\n'))
                 (root / 'sub/inner.txt').write_text('inner one\ninner two changed\n')
             bodies = run('small diff', {'notes.txt': LINES, 'sub/inner.txt': 'inner one\ninner two\n'},
-                         ['m.read notes.txt\ncd sub && m.read --hash inner.txt', 'printf ok'], {2: changed})
+                         [[('read', {'path': 'notes.txt'}), ('read', {'path': 'sub/inner.txt', 'hash': True})], 'printf ok'], {2: changed})
             assert not notes(bodies[1]), bodies[1]
             (note,) = notes(bodies[2])
             for wanted in ('"notes.txt" changed:', '@@ -', ' alpha', '-charlie', '+charlie changed',
@@ -102,8 +108,9 @@ def main():
             # The model's own edit moves the baseline, so a later diff
             # covers only what somebody else did.
             bodies = run('own edit', {'notes.txt': LINES},
-                         ['m.read notes.txt',
-                          "m.edit notes.txt 'bravo' 'bravo mine'\nm.write made.txt <<'EOF'\nmade one\nmade two\nEOF",
+                         [[('read', {'path': 'notes.txt'})],
+                          [('edit', {'path': 'notes.txt', 'old': 'bravo', 'new': 'bravo mine'}),
+                           ('write', {'path': 'made.txt', 'content': 'made one\nmade two\n'})],
                           'printf ok'],
                          {3: lambda root: ((root / 'notes.txt').write_text(
                              (root / 'notes.txt').read_text().replace('golf', 'golf theirs')),
@@ -116,21 +123,21 @@ def main():
             # A rewrite is a plain instruction to reread, with none of the
             # new text in it.
             big = ''.join(f'line {i:03d} original content here\n' for i in range(120))
-            bodies = run('large change', {'big.txt': big}, ['m.read big.txt', 'printf ok'],
+            bodies = run('large change', {'big.txt': big}, [[('read', {'path': 'big.txt'})], 'printf ok'],
                          {2: lambda root: (root / 'big.txt').write_text(big.replace('original', 'replaced-token'))})
             (note,) = notes(bodies[2])
             assert '"big.txt" changed' in note and 'reread' in note, note
             assert 'replaced-token' not in note and '@@' not in note, note
             print('ok large change')
 
-            bodies = run('deletion', {'notes.txt': LINES}, ['m.read notes.txt', 'printf ok'],
+            bodies = run('deletion', {'notes.txt': LINES}, [[('read', {'path': 'notes.txt'})], 'printf ok'],
                          {2: lambda root: (root / 'notes.txt').unlink()})
             (note,) = notes(bodies[2])
             assert '"notes.txt" was deleted' in note, note
             print('ok deletion')
 
             # A touched file with the same contents adds nothing.
-            bodies = run('unchanged', {'notes.txt': LINES}, ['m.read notes.txt', 'printf ok'],
+            bodies = run('unchanged', {'notes.txt': LINES}, [[('read', {'path': 'notes.txt'})], 'printf ok'],
                          {2: lambda root: os.utime(root / 'notes.txt', (2_000_000_000, 2_000_000_000))})
             assert not any(notes(b) for b in bodies), bodies
             print('ok unchanged')
@@ -147,7 +154,7 @@ def main():
             def elsewhere(root):
                 (root / 'many.txt').write_text(many.replace('line 12 original', 'line 12 inside')
                                                .replace('line 50 original', 'line 50 outside-token'))
-            bodies = run('range read', {'many.txt': many}, ['m.read many.txt 10 5', 'printf ok'], {2: elsewhere})
+            bodies = run('range read', {'many.txt': many}, [[('read', {'path': 'many.txt', 'offset': 10, 'limit': 5})], 'printf ok'], {2: elsewhere})
             (note,) = notes(bodies[2])
             assert '+line 12 inside' in note and 'outside the lines you read' in note, note
             assert 'outside-token' not in note, note
@@ -160,7 +167,7 @@ def main():
                 (root / 'notes.txt').write_bytes(b'alpha\x00\xff binary now\n')
             bodies = run('env and binary',
                          {'.env': 'API_KEY=sk-oldsecretvalue1234567890\n', 'notes.txt': LINES},
-                         ['m.read .env\nm.read notes.txt', 'printf ok'], {2: hidden})
+                         [[('read', {'path': '.env'}), ('read', {'path': 'notes.txt'})], 'printf ok'], {2: hidden})
             (note,) = notes(bodies[2])
             assert '".env" changed' in note and '"notes.txt" changed' in note, note
             assert note.count('reread') == 2 and 'secretvalue' not in note, note
@@ -172,9 +179,9 @@ def main():
                 Path(root, 'notes.txt').write_text(LINES)
                 env = dict(HOME=home, CINNAMON_CONFIG_DIR=home, XDG_STATE_HOME=home,
                            XDG_RUNTIME_DIR=home, PATH=os.environ['PATH'],
-                           LAYA_API_BASE='http://127.0.0.1:9')
+                           CINNAMON_DECIDER='off')
                 server.calls, server.bodies = 0, []
-                server.scripts, server.hooks = ['m.read notes.txt'], {}
+                server.scripts, server.hooks = [[('read', {'path': 'notes.txt'})]], {}
                 proc = subprocess.Popen([binary, 'acp', '--base-url',
                                          f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1'],
                                         cwd=root, env=env, stdin=subprocess.PIPE,

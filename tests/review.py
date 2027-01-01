@@ -54,7 +54,7 @@ layers = []
 env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "GIT_")) and "API_KEY" not in k and k != "HF_TOKEN"}
 env.update(HOME=str(tmp / "home"), CINNAMON_CONFIG_DIR=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"),
            XDG_RUNTIME_DIR=str(tmp / "runtime"), XDG_CONFIG_HOME=str(tmp / "home/.config"), TERM="xterm-256color",
-           CINNAMON_CHRISTMAS="0", LAYA_API_BASE="http://127.0.0.1:9", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+           CINNAMON_CHRISTMAS="0", CINNAMON_DECIDER="off", CINNAMON_CLASSIFY="off", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
 for name in ("home", "config", "state", "runtime"):
     (tmp / name).mkdir(mode=0o700)
 project = tmp / "my project"

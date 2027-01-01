@@ -72,6 +72,36 @@ pub fn build(b: *std.Build) void {
     });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    const scene = b.addExecutable(.{
+        .name = "scene3d",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/scene3d/main.zig"), .target = target, .optimize = optimize }),
+    });
+    b.step("scene3d", "Install the headless scene CLI").dependOn(&b.addInstallArtifact(scene, .{}).step);
+    const scene_module = b.createModule(.{ .root_source_file = b.path("src/scene3d/root.zig"), .target = target });
+    const scene_tests = b.addRunArtifact(b.addTest(.{ .root_module = scene_module }));
+    test_step.dependOn(&scene_tests.step);
+    inline for (.{ false, true }) |live| {
+        const step = if (live) b.step("test-scene3d-live", "Compare scenes with local Blender") else b.step("test-scene3d", "Replay frozen Blender artifacts");
+        step.dependOn(&scene_tests.step);
+        inline for (.{ "suite", "workflow", "profiles" }) |name| {
+            const check = b.addSystemCommand(&.{ "python3", "-B", "tests/scene3d/" ++ name ++ ".py" });
+            check.addArtifactArg(scene);
+            if (live) check.addArg("--live");
+            step.dependOn(&check.step);
+        }
+        if (live) {
+            inline for (.{ "silhouette", "deform", "blend_roundtrip", "usda", "ply", "constraints", "linked", "mesh_edits" }) |name| {
+                const check = b.addSystemCommand(&.{ "python3", "-B", "tests/scene3d/" ++ name ++ ".py" });
+                check.addArtifactArg(scene);
+                step.dependOn(&check.step);
+            }
+            const report = b.addSystemCommand(&.{ "python3", "-B", "tests/scene3d/parity.py" });
+            report.addArtifactArg(scene);
+            report.addArg("--live-passed");
+            report.step.dependOn(step);
+            b.step("scene3d-parity", "Run live checks and index Blender behaviors without probes").dependOn(&report.step);
+        }
+    }
     const tui_tests = b.addTest(.{ .name = "tui-test", .root_module = tui });
     test_step.dependOn(&b.addRunArtifact(tui_tests).step);
     const radar = b.createModule(.{ .root_source_file = b.path("scripts/model_radar.zig"), .target = b.graph.host });

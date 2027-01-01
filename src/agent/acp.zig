@@ -1504,7 +1504,7 @@ const Offer = struct { command: interactive.Command, about: []const u8, hint: []
 /// What clients list. Commands about the terminal itself are left out.
 const offered = [_]Offer{
     .{ .command = .goal, .about = "Keep working until it's done", .hint = "[--verify] what you want | pause | resume | clear" },
-    .{ .command = .autoresearch, .about = "Improve a metric by experiments", .hint = "what to improve | pause | resume | clear" },
+    .{ .command = .autoresearch, .about = "Improve metrics by experiments", .hint = "what to improve | pause | resume | clear" },
     .{ .command = .verify, .about = "Check the last task without fixing it", .hint = "[what to check]" },
     .{ .command = .eval, .about = "Show the goal's checks" },
     .{ .command = .diff, .about = "Show files changed this session" },

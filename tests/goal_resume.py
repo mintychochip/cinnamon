@@ -19,7 +19,7 @@ def main():
         env = {k: v for k, v in os.environ.items()
                if not k.startswith('CINNAMON_') and 'API_KEY' not in k and k != 'HF_TOKEN'}
         env.update(CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   CINNAMON_GOAL_REVIEW='evidence', LAYA_API_BASE='http://127.0.0.1:9',
+                   CINNAMON_GOAL_REVIEW='evidence', CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off',
                    TERM='xterm-256color')
         server = HTTPServer(('127.0.0.1', 0), Chat)
         server.calls = 0

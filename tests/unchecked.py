@@ -14,13 +14,12 @@ from goal_evidence import Chat
 
 NOTE = 'changed and no m.verify has passed since'
 CASES = [
-    ('edit only', 'm.write a.py <<< x=1', True),
-    ('edit then check', 'm.write a.py <<< x=1\nm.verify unit test -s a.py', False),
-    ('check then edit', 'm.verify unit test -d .\nm.write a.py <<< x=1', True),
-    ('masked failure', 'm.write a.py <<< x=1\nm.verify unit false || true', True),
-    ('trivial check', 'm.write a.py <<< x=1\nm.verify unit true', True),
-    ('overlapped check', "m.parallel <<'JOBS'\nm.verify unit sleep 1\n---\nsleep 0.3; m.write a.py <<< x=1\nJOBS", True),
-    ('docs only', 'm.write a.md <<< hello', False),
+    ('edit only', [('write', {'path': 'a.py', 'content': 'x=1\n'})], True),
+    ('edit then check', [('write', {'path': 'a.py', 'content': 'x=1\n'}), ('execute', {'script': 'm.verify unit test -s a.py'})], False),
+    ('check then edit', [('execute', {'script': 'm.verify unit test -d .'}), ('write', {'path': 'a.py', 'content': 'x=1\n'})], True),
+    ('masked failure', [('write', {'path': 'a.py', 'content': 'x=1\n'}), ('execute', {'script': 'm.verify unit false || true'})], True),
+    ('trivial check', [('write', {'path': 'a.py', 'content': 'x=1\n'}), ('execute', {'script': 'm.verify unit true'})], True),
+    ('docs only', [('write', {'path': 'a.md', 'content': 'hello\n'})], False),
     ('no edit', 'printf ready', False),
 ]
 
@@ -51,7 +50,7 @@ def main():
                 with tempfile.TemporaryDirectory() as root:
                     # TemporaryDirectory is under /tmp, but edits use relative paths.
                     env = dict(HOME=root, CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                               PATH=os.environ['PATH'], LAYA_API_BASE='http://127.0.0.1:9')
+                               PATH=os.environ['PATH'], CINNAMON_DECIDER='off')
                     server.calls, server.bodies, server.script = 0, [], script
                     run = subprocess.run([binary, '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
                                           '--model', 'mock-1', '-p', 'go'], env=env, cwd=root,

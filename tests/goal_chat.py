@@ -37,19 +37,18 @@ class Mock(Chat):
         turn = len(self.server.chats)
         if turn in (1, 3, 6, 9, 11):
             if turn == 6:
-                script = "m.agent --shared <<'TASK'\ninspect the registry only\nTASK"
+                calls = [{'index': 0, 'id': f'run{turn}', 'type': 'function', 'function': {'name': 'execute', 'arguments': json.dumps({'script': "m.agent --shared <<'TASK'\ninspect the registry only\nTASK"})}}]
             elif turn == 9:
-                script = 'echo before > gamma.txt; m.verify goal1 test -s gamma.txt; echo after > gamma.txt'
+                calls = [{'index': 0, 'id': f'run{turn}', 'type': 'function', 'function': {'name': 'execute', 'arguments': json.dumps({'script': 'echo before > gamma.txt; m.verify goal1 test -s gamma.txt; echo after > gamma.txt'})}}]
             elif turn == 11:
-                script = 'm.verify goal1 test -s gamma.txt'
+                calls = [{'index': 0, 'id': f'run{turn}', 'type': 'function', 'function': {'name': 'execute', 'arguments': json.dumps({'script': 'm.verify goal1 test -s gamma.txt'})}}]
             else:
                 name = 'alpha.txt' if turn == 1 else 'beta.txt'
-                script = (f'm.write {name} <<< data\n'
-                          'm.verify goal1 grep -q data alpha.txt; '
-                          f'm.verify goal2 grep -q data {name}')
-            function = {'name': 'execute', 'arguments': json.dumps({'script': script})}
-            delta = {'tool_calls': [{'index': 0, 'id': f'run{turn}', 'type': 'function',
-                                     'function': function}]}
+                calls = [
+                    {'index': 0, 'id': f'run{turn}w', 'type': 'function', 'function': {'name': 'write', 'arguments': json.dumps({'path': name, 'content': 'data\n'})}},
+                    {'index': 1, 'id': f'run{turn}v', 'type': 'function', 'function': {'name': 'execute', 'arguments': json.dumps({'script': f'm.verify goal1 grep -q data alpha.txt; m.verify goal2 grep -q data {name}'})}},
+                ]
+            delta = {'tool_calls': calls}
             finish = 'tool_calls'
         else:
             replies = {2: 'All done.\nGOAL: DONE', 4: 'Verified both files.\nGOAL: DONE',
@@ -84,7 +83,7 @@ def main():
         url = f'http://127.0.0.1:{server.server_port}'
         env = dict(PATH=os.environ['PATH'], HOME=root, CINNAMON_CONFIG_DIR=root,
                    XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root, TERM='xterm-256color',
-                   CINNAMON_GOAL_REVIEW='evidence', LAYA_API_BASE=url)
+                   CINNAMON_GOAL_REVIEW='evidence', CINNAMON_DECIDER=url, CINNAMON_CLASSIFY='off')
         args = ['--base-url', url + '/v1', '--model', 'mock-1']
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env,
                        check=True, stdout=subprocess.DEVNULL)
@@ -101,7 +100,7 @@ def main():
                 assert all(s in first for s in ('goal1', 'goal2', 'm.verify')), first
                 assert Path(root, 'alpha.txt').read_text().strip() == 'data'
                 assert not Path(root, 'beta.txt').exists()
-                # Auto discovery may probe /health at startup, but no judgment is needed.
+                # No decision model is asked before evidence is present.
                 assert not server.reviews, server.reviews
 
                 proc.send('please finish it\r')

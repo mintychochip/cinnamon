@@ -602,7 +602,7 @@ fn program(a: Allocator, item: Str) !Str {
         "clang",  "cc",      "tsc",    "npx",      "uv",      "pip",      "java",      "mvn",     "gradle",  "curl",  "wget",      "tar",
         "rm",     "mv",      "cp",     "mkdir",    "touch",   "chmod",    "ln",        "sed",     "awk",     "jq",    "diff",      "cmp",
         "test",   "sleep",   "kill",   "read",     "echo",    "printf",   "cmn",       "patch",   "timeout", "psql",  "sqlite3",   "ssh",
-        "m.vfs",  "m.batch", "m.term", "m.verify", "m.guide", "m.rename", "m.inspect", "m.context", "m.patch", "m.grep",  "m.lsp", "m.browser", "m.agent",
+        "m.vfs",  "m.batch", "m.term", "m.verify", "m.guide", "m.rename", "m.inspect", "m.tradeoff", "m.context", "m.patch", "m.grep",  "m.lsp", "m.browser", "m.agent",
     }) |tool| if (std.mem.eql(u8, name, tool)) return tool;
     return "command";
 }

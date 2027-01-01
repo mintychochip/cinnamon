@@ -127,7 +127,7 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
         path.mkdir(parents=True)
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('CINNAMON_', 'GIT_', 'XDG_', 'TMUX')) and 'API_KEY' not in k}
-    env |= {'HOME': str(home), 'XDG_RUNTIME_DIR': str(runtime), 'CINNAMON_LSP': '0', 'LAYA_API_BASE': 'http://127.0.0.1:9',
+    env |= {'HOME': str(home), 'XDG_RUNTIME_DIR': str(runtime), 'CINNAMON_LSP': '0', 'CINNAMON_DECIDER': 'off',
             'GIT_CONFIG_NOSYSTEM': '1', 'TERM': 'xterm-256color'}
     private_root = Path(f'/tmp/cinnamon-sandbox-{os.getuid()}')
     earlier = set(private_root.glob('*'))
@@ -148,7 +148,7 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
         section('off by default')
 
         text = boxed(f'''
-            echo ok > made; m.write sub/new <<< text; m.edit a.txt a b; mkdir -p /tmp/kept; echo 7 > /tmp/kept/n
+            echo ok > made; mkdir -p sub; printf 'text\\n' > sub/new; python3 -c 'p=open("a.txt").read(); open("a.txt","w").write(p.replace("a","b",1))'; mkdir -p /tmp/kept; echo 7 > /tmp/kept/n
             echo "cwd $PWD"; git status --short; git diff --stat; git log --oneline; git blame a.txt | tail -1; echo ran >> once''')
         assert f'cwd {project}' in text and ' M a.txt' in text and '1 file changed' in text and ' one' in text and 'the sandbox' not in text, text
         assert (project / 'once').read_text() == 'ran\n'
@@ -185,7 +185,7 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
             mount -o remount,rw / 2>/dev/null && echo WROTE remount
             unshare -rm sh -c 'mount -o remount,rw,bind / 2>/dev/null; echo x > {outside}/w' 2>/dev/null && echo WROTE namespace
             unshare -rm sh -c 'umount /run; umount /tmp; ls /tmp/cmn-sb-*' 2>/dev/null && echo WROTE uncovered
-            m.write {outside}/w <<< x 2>/dev/null && echo WROTE m.write
+            m.write {outside}/w <<< x 2>/dev/null && echo WROTE m.write || true
             sudo -n true 2>/dev/null && echo WROTE sudo
             echo end''')
         assert 'WROTE' not in text and text.strip().endswith('end'), text
@@ -843,14 +843,14 @@ TASK
         (bin_ / 'zls').chmod(0o755)
         set_('trust', 'add')
         set_('set', 'secrets', 'off')
-        live = {**env, 'PATH': f"{bin_}:{env['PATH']}", 'CINNAMON_LSP': '1'}
+        live = {**env, 'PATH': f"{bin_}:{env['PATH']}", 'CINNAMON_LSP': '1', 'CINNAMON_CLASSIFY': 'off'}
         for flags in (['--sandbox'], ['--no-sandbox']):
             with pexpect.spawn(str(binary), ['--base-url', url, '--model', 'mock', *flags], env=live, cwd=str(project),
                                dimensions=(40, 160), encoding='utf8', timeout=15) as chat:
                 chat.expect_exact('Ask cinnamon')
                 chat.send(f'!touch {outside}/bang; echo bang-$((40+2))\r')
                 chat.expect_exact('bang-42')
-                chat.send(f"Run m.write x.zig <<< 'const a = 1;'; echo wrote-$((40+2))\r")
+                chat.send(f"Run printf 'const a = 1;\\n' > x.zig; echo wrote-$((40+2))\r")
                 chat.expect_exact('wrote-42')
                 time.sleep(1)
                 if flags == ['--sandbox']:

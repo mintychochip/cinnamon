@@ -1,45 +1,48 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const secrets = @import("../ui/secrets.zig");
-const interrupt = @import("../core/interrupt.zig");
-const json = @import("../core/json.zig");
-const image = @import("../ui/image.zig");
-const script = @import("../tools/script.zig");
-const goal = @import("goal.zig");
-const rules_mod = @import("rules.zig");
-const skills_mod = @import("skills.zig");
-const plan_mod = @import("plan.zig");
-const compaction = @import("compact.zig");
+
+const plugins_mod = @import("../config/plugins.zig");
 const Compaction = @import("../config/settings.zig").Compaction;
 const Skills = @import("../config/settings.zig").Skills;
-const inbox_mod = @import("inbox.zig");
-const Inbox = inbox_mod.Inbox;
-const plugins_mod = @import("../config/plugins.zig");
-const explore = @import("explore.zig");
-const tools = @import("../tools/tools.zig");
-const Trace = @import("../core/trace.zig");
+const interrupt = @import("../core/interrupt.zig");
+const json = @import("../core/json.zig");
 const spending = @import("../core/spending.zig");
 const Budget = spending.Budget;
-const Output = @import("../ui/output.zig").Output;
-const provider_mod = @import("../provider/provider.zig");
+const Trace = @import("../core/trace.zig");
 const Context = @import("../core/usage.zig").Context;
+const agy_acp = @import("../provider/agy_acp.zig");
+const antigravity = @import("../provider/antigravity.zig");
+const Config = @import("../provider/auth.zig").Config;
+const limits = @import("../provider/limits.zig");
+const modes = @import("../provider/modes.zig");
+const muse = @import("../provider/muse.zig");
+const provider_mod = @import("../provider/provider.zig");
 const Provider = provider_mod.Provider;
 const Reply = provider_mod.Reply;
-const Config = @import("../provider/auth.zig").Config;
-const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
-const limits = @import("../provider/limits.zig");
-const muse = @import("../provider/muse.zig");
-const antigravity = @import("../provider/antigravity.zig");
-const agy_acp = @import("../provider/agy_acp.zig");
+const vibe_acp = @import("../provider/vibe_acp.zig");
+const script = @import("../tools/script.zig");
+const tools = @import("../tools/tools.zig");
+const image = @import("../ui/image.zig");
+const Output = @import("../ui/output.zig").Output;
+const secrets = @import("../ui/secrets.zig");
+const compaction = @import("compact.zig");
+const explore = @import("explore.zig");
+const goal = @import("goal.zig");
+const inbox_mod = @import("inbox.zig");
+const Inbox = inbox_mod.Inbox;
+const plan_mod = @import("plan.zig");
+const rules_mod = @import("rules.zig");
+const skills_mod = @import("skills.zig");
+
 /// Capacity kept between requests; anything larger is freed.
 const scratch_keep_bytes = 64 * 1024;
 const body_keep_bytes = 64 * 1024;
 
 const preamble =
     \\You are cinnamon, a coding agent working in the user's terminal.
-    \\Look at the relevant code before changing it. Prefer m.edit over m.write for existing files. Check your work when a quick check exists. For a bug fix, reproduce it with a failing test first when practical, then fix it and run that same test.
+    \\Look at the relevant code before changing it. Prefer edit over write for existing files. Check your work when a quick check exists. For a bug fix, reproduce it with a failing test first when practical, then fix it and run that same test.
     \\Let the request set how far you go. Do what it needs without asking, but before anything that reaches beyond the local work or is hard to undo, have the user's go-ahead for that step; approval covers what it was given for, not later work. Otherwise finish locally, show the result and offer the next step.
     \\When the scope is unclear, first say in your own words what you think the user wants and where you will stop, then carry on with that reading. Ask instead only when a wrong guess would be costly or hard to undo.
 ;
@@ -64,9 +67,17 @@ pub const Agent = struct {
     /// Serialized request without the closing `suffix`. Each conversation
     /// appends to the same system and tool prefix.
     body: Io.Writer.Allocating,
+    /// True while `provider.stream` holds `body` with its closing `]}`
+    /// already appended, so mid-turn `/context` doesn't close it twice.
+    body_closed: bool = false,
     prefix_len: usize,
     prompt_cache_routing: bool,
-    prompt_cache_key: ?[32]u8 = null,
+    /// Which conversation requests belong to, for a provider that
+    /// routes or caches by one: OpenAI's prompt cache key, and the
+    /// session header OpenCode Go requires. It dies with the
+    /// conversation, so a new one in the same session gets its own,
+    /// and it never reaches saved history or a trace.
+    conversation_id: ?[32]u8 = null,
     prompt_cache_rejected: bool = false,
     /// Bytes of AGENTS.md inside the system prompt, from every directory.
     project_len: usize = 0,
@@ -142,6 +153,8 @@ pub const Agent = struct {
     muse_sessions: ?[]const u8 = null,
     /// The `agy` an interactive Antigravity session keeps running.
     agy: agy_acp.Link = .{},
+    /// The `vibe-acp` a Mistral Vibe session keeps running.
+    vibe: vibe_acp.Link = .{},
     /// What agy last said its context holds, and can hold. Its history is
     /// its own, so the size of ours says nothing about either.
     agy_context: u64 = 0,
@@ -286,9 +299,10 @@ pub const Agent = struct {
         try a.provider.configure(config);
         a.config = config;
         if (!a.usesAgy()) a.agy.close(a.gpa, a.io);
+        if (!a.usesVibe()) a.vibe.close(a.gpa, a.io);
         a.agy_context = 0;
         a.agy_window = null;
-        a.prompt_cache_key = null;
+        a.conversation_id = null;
         a.prompt_cache_rejected = false;
         a.pending_thinking = null;
         a.cap = limits.initial(config.id, config.protocol, config.model);
@@ -358,13 +372,13 @@ pub const Agent = struct {
         };
         const next_id = a.next_id;
         const recent = a.recent_edits;
-        const cache_key = if (same_route) a.prompt_cache_key else null;
+        const conversation = if (same_route) a.conversation_id else null;
         try a.connect(config);
         if (moved.as_text) {
             try a.addContext(kept);
             a.next_id = next_id;
         } else try a.restore(kept, next_id);
-        a.prompt_cache_key = cache_key;
+        a.conversation_id = conversation;
         a.recent_edits = recent;
         a.publishEdits();
         return moved;
@@ -568,7 +582,7 @@ pub const Agent = struct {
     /// Rewrites the request prefix with a new system prompt while keeping the
     /// Provider's HTTP/TLS connection pool alive.
     pub fn resetSystem(a: *Agent, system: []const u8) !void {
-        a.prompt_cache_key = null;
+        a.conversation_id = null;
         a.body.writer.end = 0;
         a.next_id = 0;
         a.explored = false;
@@ -636,6 +650,7 @@ pub const Agent = struct {
     pub fn deinit(a: *Agent) void {
         a.clearAnswer();
         a.agy.close(a.gpa, a.io);
+        a.vibe.close(a.gpa, a.io);
         a.gpa.free(a.rules_note);
         if (a.project) |*project| project.arena.deinit();
         a.planning.deinit(a.gpa);
@@ -666,7 +681,7 @@ pub const Agent = struct {
     }
 
     fn clearConversation(a: *Agent) void {
-        a.prompt_cache_key = null;
+        a.conversation_id = null;
         a.body.writer.end = a.prefix_len;
         a.compact_from = 0;
         a.next_id = 0;
@@ -1276,7 +1291,7 @@ pub const Agent = struct {
         a.seen.clear();
         if (fresh) {
             try a.out.emit(.{ .notice = "handoff ready; continuing in a fresh conversation. /resume has the original" });
-            a.prompt_cache_key = null;
+            a.conversation_id = null;
             a.measured = null;
             a.compact_from = 0;
             a.trimBody();
@@ -1333,15 +1348,21 @@ pub const Agent = struct {
     }
 
     fn isClient(id: []const u8) bool {
-        return std.mem.eql(u8, id, muse.id) or std.mem.eql(u8, id, antigravity.id);
+        return std.mem.eql(u8, id, muse.id) or std.mem.eql(u8, id, antigravity.id) or std.mem.eql(u8, id, vibe_acp.id);
     }
 
     pub fn usesAgy(a: *const Agent) bool {
         return std.mem.eql(u8, a.config.id, antigravity.id);
     }
 
+    pub fn usesVibe(a: *const Agent) bool {
+        return std.mem.eql(u8, a.config.id, vibe_acp.id);
+    }
+
     fn sessionMark(a: *const Agent) []const u8 {
-        return if (a.usesAgy()) "antigravity conversation " else "muse session ";
+        if (a.usesAgy()) return "antigravity conversation ";
+        if (a.usesVibe()) return "mistral-vibe session ";
+        return "muse session ";
     }
 
     /// agy names a conversation once it starts, and only then can the
@@ -1396,7 +1417,8 @@ pub const Agent = struct {
         a.provider.status = null;
         if (a.no_tools) {
             a.body.writer.end = rewind;
-            return a.provider.fail("{s} always has its own tools, so it can't be used without them; choose another provider, such as {s}", .{ a.config.id, if (a.usesAgy()) "google" else "muse" });
+            const alt = if (a.usesAgy()) "google" else if (a.usesVibe()) "mistral" else "muse";
+            return a.provider.fail("{s} always has its own tools, so it can't be used without them; choose another provider, such as {s}", .{ a.config.id, alt });
         }
         var start = rewind;
         var shown = typed;
@@ -1423,10 +1445,10 @@ pub const Agent = struct {
                         return err;
                     },
                     error.OutOfMemory, error.WriteFailed => |e| return e,
-                    else => result.failure = try std.fmt.allocPrint(arena, "couldn't run {s} ({t})", .{ if (a.usesAgy()) "agy" else "muse", err }),
+                    else => result.failure = try std.fmt.allocPrint(arena, "couldn't run {s} ({t})", .{ if (a.usesAgy()) "agy" else if (a.usesVibe()) "vibe-acp" else "muse", err }),
                 };
                 if (!result.lost) break;
-                try a.out.emit(.{ .notice = "agy no longer has this conversation, so it starts a new one without the earlier context" });
+                try a.out.emit(.{ .notice = if (a.usesVibe()) "vibe-acp no longer has this session, so it starts a new one without the earlier context" else "agy no longer has this conversation, so it starts a new one without the earlier context" });
                 session, prompt = try a.unsentPrompt(arena, true);
                 result = .{};
             }
@@ -1446,11 +1468,8 @@ pub const Agent = struct {
             // split its tool loop into requests, so this is the finest
             // evidence it offers; guidance counts as its own request.
             a.out.finishThinking(result.settled_thinking, result.reasoning_tokens);
-            if (!a.usesAgy() and !result.model_used) a.out.warn("muse didn't report using {s}; cmn models muse-code lists its models", .{a.config.model});
-            if (a.out.composer != null) {
-                try a.out.modelProgress(false, result.tokens.output);
-                a.out.modelDone(result.context orelse result.tokens.input);
-            }
+            if (!a.usesAgy() and !a.usesVibe() and !result.model_used) a.out.warn("muse didn't report using {s}; cmn models muse-code lists its models", .{a.config.model});
+            if (a.out.composer != null) a.out.modelDone(result.context orelse result.tokens.input, result.tokens.output);
             // It can't be steered mid-turn, so guidance is the next turn,
             // and waiting mail rides along with it. Without guidance a
             // session leaves mail for its prompt loop, which keeps the
@@ -1475,6 +1494,14 @@ pub const Agent = struct {
             return;
         }
         const agent_id = if (a.inbox) |box| box.id else "";
+        if (a.usesVibe()) return a.vibe.run(a.gpa, arena, a.io, .{
+            .conversation = session,
+            .model = a.config.model,
+            .prompt = prompt,
+            .images = images,
+            .level = a.config.thinking,
+            .env = a.review_env,
+        }, a.out, result);
         if (!a.usesAgy()) return muse.run(arena, a.io, .{
             .session = session.?,
             .model = a.config.model,
@@ -1505,7 +1532,8 @@ pub const Agent = struct {
     /// session starts with the instructions the client wouldn't know about,
     /// and has no name yet when the client is the one that picks it.
     fn unsentPrompt(a: *Agent, arena: Allocator, afresh: bool) !struct { ?[]const u8, []const u8 } {
-        const body = try std.mem.concat(arena, u8, &.{ a.body.writer.buffered(), suffix });
+        const raw = a.body.writer.buffered();
+        const body = if (a.body_closed) raw else try std.mem.concat(arena, u8, &.{ raw, suffix });
         const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
         const items = root.object.get("messages").?.array.items;
         var session: ?[]const u8 = null;
@@ -1521,7 +1549,7 @@ pub const Agent = struct {
         }
         if (afresh) session = null;
         if (session == null) {
-            if (!a.usesAgy()) {
+            if (!a.usesAgy() and !a.usesVibe()) {
                 session = try arena.dupe(u8, &muse.newSession(a.io));
                 try a.message("system", try std.mem.concat(arena, u8, &.{ a.sessionMark(), session.? }));
             }
@@ -1590,6 +1618,17 @@ pub const Agent = struct {
         }
     };
 
+    /// This conversation's identity, made on the first request that
+    /// needs one and kept until the conversation ends.
+    fn conversationId(a: *Agent) [32]u8 {
+        if (a.conversation_id == null) {
+            var bytes: [16]u8 = undefined;
+            a.io.random(&bytes);
+            a.conversation_id = std.fmt.bytesToHex(bytes, .lower);
+        }
+        return a.conversation_id.?;
+    }
+
     // Request-only: never persist the routing key in saved history.
     fn writePromptCacheKey(a: *Agent, w: *Io.Writer) !void {
         if (!a.prompt_cache_routing or a.prompt_cache_rejected) return;
@@ -1602,12 +1641,7 @@ pub const Agent = struct {
             else => return,
         };
         if (!std.mem.eql(u8, a.config.endpoint, endpoint)) return;
-        if (a.prompt_cache_key == null) {
-            var bytes: [16]u8 = undefined;
-            a.io.random(&bytes);
-            a.prompt_cache_key = std.fmt.bytesToHex(bytes, .lower);
-        }
-        try w.print(",\"prompt_cache_key\":\"{s}\"", .{a.prompt_cache_key.?});
+        try w.print(",\"prompt_cache_key\":\"{s}\"", .{a.conversationId()});
     }
 
     /// Where a fallback model comes from. Main owns the settings and the
@@ -1645,7 +1679,7 @@ pub const Agent = struct {
             const a = self.agent;
             if (self.config == null) {
                 var reason: ?[]const u8 = null;
-                const config = a.hedge.?.resolve(a.hedge.?.context, &a.config, &reason) orelse {
+                var config = a.hedge.?.resolve(a.hedge.?.context, &a.config, &reason) orelse {
                     a.noHedge(reason orelse "the fallback role couldn't be resolved");
                     return null;
                 };
@@ -1669,6 +1703,10 @@ pub const Agent = struct {
                 // faster to go, and racing itself would only cost twice.
                 if (std.mem.eql(u8, config.endpoint, a.config.endpoint) and std.mem.eql(u8, config.model, a.config.model))
                     return null;
+                // The fallback is answering this conversation, so a
+                // provider that routes by one hears about the same one
+                // rather than a fresh conversation per race.
+                if (config.session_header != null) config.session = a.conversationId();
                 self.body = a.hedgeBody(arena, config, self.end, self.inject_cache, self.silent) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     a.noHedge("this conversation couldn't be rewritten for another model");
@@ -1786,6 +1824,9 @@ pub const Agent = struct {
     }
 
     fn request(a: *Agent, arena: Allocator, reply: *Reply) !void {
+        // Compaction and tool turns belong to the conversation they
+        // serve, so every request here names the same one.
+        if (a.config.session_header != null) a.provider.setSession(a.conversationId());
         if (a.budget) |b| if (b.refusal(&a.config)) |why| {
             a.provider.status = null;
             return a.provider.fail("{s}", .{why});
@@ -1857,6 +1898,8 @@ pub const Agent = struct {
             try w.writeAll(a.config.thinking_fields);
             try w.writeByte('}');
             if (hedge_state) |*st| st.hedge.fallback_won = false;
+            a.body_closed = true;
+            defer a.body_closed = false;
             a.provider.stream(arena, try secrets.scrubRequest(arena, w.buffered()), reply, a.out, sink, calls, if (hedge_state) |*st| &st.hedge else null) catch |err| {
                 if (a.budget) |b| if (a.provider.status == 200 or (a.provider.status == null and a.provider.sent)) {
                     const config = if (hedge_state) |*st| st.winnerConfig() else a.config;
@@ -1994,7 +2037,8 @@ pub const Agent = struct {
     /// back only when asked, so turns carry no bookkeeping for it.
     pub fn contextUse(a: *Agent, arena: Allocator) !Context {
         var c: Context = .{};
-        const body = try std.mem.concat(arena, u8, &.{ a.body.writer.buffered(), suffix });
+        const raw = a.body.writer.buffered();
+        const body = if (a.body_closed) raw else try std.mem.concat(arena, u8, &.{ raw, suffix });
         const root = (try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{ .duplicate_field_behavior = .use_last })).object;
         if (root.get("tools")) |v| c.add(.tools, try jsonLen(arena, v));
         if (root.get("system")) |v| try addContent(arena, &c, .system, v);
@@ -2121,13 +2165,7 @@ pub const Agent = struct {
                     try w.writeAll(if (a.config.protocol == .responses) "{\"type\":\"message\",\"role\":\"user\",\"content\":[" else "{\"role\":\"user\",\"content\":[");
                 }
                 attached = true;
-                switch (a.config.protocol) {
-                    .chat => try w.print("{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:{s};base64,", .{kind.mime()}),
-                    .anthropic => try w.print("{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"{s}\",\"data\":\"", .{kind.mime()}),
-                    .responses => try w.print("{{\"type\":\"input_image\",\"image_url\":\"data:{s};base64,", .{kind.mime()}),
-                }
-                try std.base64.standard.Encoder.encodeWriter(w, bytes);
-                try w.writeAll(if (a.config.protocol == .responses) "\"}" else "\"}}");
+                try a.imageBlock(kind, bytes);
             }
         }
         if (!attached) {
@@ -2371,16 +2409,57 @@ pub const Agent = struct {
         }
     }
 
+    fn imageBlock(a: *Agent, kind: image.Kind, bytes: []const u8) !void {
+        const w = &a.body.writer;
+        switch (a.config.protocol) {
+            .chat => try w.print("{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:{s};base64,", .{kind.mime()}),
+            .anthropic => try w.print("{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"{s}\",\"data\":\"", .{kind.mime()}),
+            .responses => try w.print("{{\"type\":\"input_image\",\"image_url\":\"data:{s};base64,", .{kind.mime()}),
+        }
+        try std.base64.standard.Encoder.encodeWriter(w, bytes);
+        try w.writeAll(if (a.config.protocol == .responses) "\"}" else "\"}}");
+    }
+
+    /// A result's text, followed by its picture where the protocol takes
+    /// one there.
+    fn resultContent(a: *Agent, result: tools.Result) !void {
+        const w = &a.body.writer;
+        const bytes = result.image orelse return json.string(w, result.text);
+        const kind = image.sniff(bytes) orelse return json.string(w, result.text);
+        try w.writeAll(if (a.config.protocol == .responses) "[{\"type\":\"input_text\",\"text\":" else "[{\"type\":\"text\",\"text\":");
+        try json.string(w, result.text);
+        try w.writeAll("},");
+        try a.imageBlock(kind, bytes);
+        try w.writeByte(']');
+    }
+
     fn toolResults(a: *Agent, reply: *Reply, results: []const tools.Result) !void {
         const w = &a.body.writer;
         switch (a.config.protocol) {
-            .chat => for (reply.calls.items, results) |*c, result| {
+            .chat => {
+                var pictured = false;
+                for (reply.calls.items, results) |*c, result| {
+                    try a.separator();
+                    try w.writeAll("{\"role\":\"tool\",\"tool_call_id\":");
+                    try json.string(w, c.id.items);
+                    try w.writeAll(",\"content\":");
+                    try json.string(w, result.text);
+                    try w.writeByte('}');
+                    if (result.image != null) pictured = true;
+                }
+                // Tool messages here hold text only, so pictures follow them.
+                if (!pictured) return;
                 try a.separator();
-                try w.writeAll("{\"role\":\"tool\",\"tool_call_id\":");
-                try json.string(w, c.id.items);
-                try w.writeAll(",\"content\":");
-                try json.string(w, result.text);
+                try w.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
+                try json.string(w, compaction.image_note);
                 try w.writeByte('}');
+                for (results) |result| {
+                    const bytes = result.image orelse continue;
+                    const kind = image.sniff(bytes) orelse continue;
+                    try w.writeByte(',');
+                    try a.imageBlock(kind, bytes);
+                }
+                try w.writeAll("]}");
             },
             .anthropic => {
                 try a.separator();
@@ -2390,7 +2469,7 @@ pub const Agent = struct {
                     try w.writeAll("{\"type\":\"tool_result\",\"tool_use_id\":");
                     try json.string(w, c.id.items);
                     try w.print(",\"is_error\":{},\"content\":", .{!result.ok});
-                    try json.string(w, result.text);
+                    try a.resultContent(result);
                     try w.writeByte('}');
                 }
                 try w.writeAll("]}");
@@ -2400,7 +2479,7 @@ pub const Agent = struct {
                 try w.writeAll("{\"type\":\"function_call_output\",\"call_id\":");
                 try json.string(w, c.id.items);
                 try w.writeAll(",\"output\":");
-                try json.string(w, result.text);
+                try a.resultContent(result);
                 try w.writeByte('}');
             },
         }
@@ -2830,7 +2909,7 @@ test "prompt cache routing is opt-in, stable per conversation and restricted to 
     a.prompt_cache_routing = true;
     try a.message("user", "first");
     try a.writePromptCacheKey(&w);
-    const first = a.prompt_cache_key.?;
+    const first = a.conversation_id.?;
     const expected = ",\"prompt_cache_key\":\"" ++ first ++ "\"";
     try testing.expectEqualStrings(expected, w.buffered());
     w.end = 0;
@@ -2878,7 +2957,7 @@ test "prompt cache routing is opt-in, stable per conversation and restricted to 
     a.config.id = "chatgpt";
     try a.writePromptCacheKey(&w);
     try testing.expectEqual(expected.len, w.end);
-    try testing.expect(std.mem.find(u8, a.history(), &a.prompt_cache_key.?) == null);
+    try testing.expect(std.mem.find(u8, a.history(), &a.conversation_id.?) == null);
 }
 
 test "switching models keeps a conversation the new one can read" {
@@ -3125,17 +3204,44 @@ test "ChatGPT cache refusal retries unkeyed once and records only routing flags"
     const record = try tmp.dir.readFileAlloc(t.io, "cinnamon/requests/" ++ trace.agent_id ++ ".jsonl", arena, .limited(16384));
     try t.expectEqual(1, std.mem.count(u8, record, "\"prompt_cache_routed\":true"));
     try t.expectEqual(2, std.mem.count(u8, record, "\"prompt_cache_routed\":false"));
-    try t.expect(std.mem.find(u8, record, &a.prompt_cache_key.?) == null);
+    try t.expect(std.mem.find(u8, record, &a.conversation_id.?) == null);
 
-    const first = a.prompt_cache_key.?;
+    const first = a.conversation_id.?;
     var next = config;
     next.model = "other";
     _ = try a.switchModel(next);
-    try t.expectEqualStrings(&first, &a.prompt_cache_key.?);
+    try t.expectEqualStrings(&first, &a.conversation_id.?);
     next.id = "openai";
     next.oauth = false;
     next.endpoint = "https://api.openai.com/v1/responses";
     _ = try a.switchModel(next);
-    try t.expect(a.prompt_cache_key == null);
+    try t.expect(a.conversation_id == null);
     try t.expect(!a.prompt_cache_rejected);
+}
+
+test "a pictured tool result is valid JSON in every protocol" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sink_buf: [64]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
+    var dummy_provider: Provider = undefined;
+    for ([_]@FieldType(Config, "protocol"){ .chat, .anthropic, .responses }) |protocol| {
+        var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
+            .id = "t", .model = "m", .endpoint = "http://localhost", .models_url = "", .base_url = "", .protocol = protocol, .headers = &.{}, .user_agent = "t",
+        }, 0, .{});
+        defer a.deinit();
+        var reply: Reply = .{};
+        var call: @TypeOf(reply.calls.items[0]) = .{};
+        try call.id.appendSlice(arena, "1");
+        try reply.calls.append(arena, call);
+        const start = a.body.writer.end;
+        try a.toolResults(&reply, &.{.{ .ok = true, .text = "shot.png", .image = "\x89PNG\r\n\x1a\nxx" }});
+        const written = std.mem.trimStart(u8, a.body.writer.buffered()[start..], ",");
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.mem.concat(arena, u8, &.{ "[", written, "]" }), .{});
+        try testing.expectEqual(@as(usize, if (protocol == .chat) 2 else 1), parsed.array.items.len);
+        try testing.expect(std.mem.find(u8, written, "iVBORw0KGgp4eA==") != null);
+    }
 }

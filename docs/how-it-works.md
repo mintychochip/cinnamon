@@ -4,27 +4,24 @@
 
 ## Two tools, and where the turns go
 
-The model sees `execute` and `search`. `execute` runs one Bash script with
-the native file tools inlined as `m.read`, `m.write` and `m.edit`, beside
-ordinary commands, so a batch of work doesn't cost a round trip per call.
+The model sees `read`, `write`, `edit`, `patch`, `execute` and `search`.
+`read`, `write`, `edit` and `patch` are structured tools called directly.
+`execute` runs one Bash script with the scheduling and workflow helpers
+(`m.parallel`, `m.verify`, `m.agent`, etc.) beside ordinary commands, so a
+batch of work doesn't cost a round trip per call.
 The prompt carries their signatures and nothing heavier, which is usually
 enough to write the script straight away. When it isn't, `search` ranks the
 same catalog by name and by meaning — "fix a typo" finds `edit` — and
 returns the usage, an example and the argument schema that the prompt left
-out. At four native tools that isn't a smaller prompt yet. It's a prompt
-that grows by a signature instead of a schema when a capability arrives,
-and a history that holds the output the script chose to print rather than
-every intermediate result.
+out. It's a prompt that grows by a signature instead of a schema when a
+capability arrives, and a history that holds the output the script chose to
+print rather than every intermediate result.
 
-For line-based changes, run `m.read --hash PATH [OFFSET [LIMIT]]` and copy
-its `LINE#hhhh` anchors into `m.patch`. For example, using illustrative hashes:
+For line-based changes, call `read` with `hash: true` (`path`, `offset`, `limit`)
+and copy its `LINE#hhhh` anchors into `patch`:
 
-```bash
-m.read --hash src/config.zig 42 2
-m.patch src/config.zig <<'PATCH'
-@ 42#a3f1,43#0e2b
-const timeout = 60;
-PATCH
+```json
+{"path": "src/config.zig", "patch": "@ 42#a3f1,43#0e2b\nconst timeout = 60;\n"}
 ```
 
 A bare anchor replaces one line; list consecutive anchors separated by
@@ -32,7 +29,7 @@ commas to replace a block. Prefix with `-` to delete (`@ -42#a3f1`), or
 use `@ +42#a3f1` to insert after a line (`@ +0` prepends). Copy every
 changed line's anchor. The patch validates all hunks before writing;
 stale anchors fail with fresh context. These short fingerprints are an
-optimistic check, not a lock. Plain `m.read` and exact-text `m.edit` still work.
+optimistic check, not a lock. Plain `read` and exact-text `edit` still work.
 
 Cinnamon also remembers those line reads, plain and `--hash` alike, along
 with whole files the model wrote. Before a request it was going to make
@@ -43,14 +40,14 @@ elsewhere in the file is named without its text, since line numbers may
 have moved even though nothing the model saw did. A deletion gets its own
 note. A large change, a binary or unreadable file, and an env file or one
 holding a hidden value get a plain instruction to reread instead of bytes.
-The model's own `m.edit`, `m.patch` and rename edits move the baseline, so
+The model's own `edit`, `patch` and rename edits move the baseline, so
 they don't come back as somebody else's work.
 
 The tracking only covers what cinnamon can honestly claim to know. A `cat`,
 `grep` or `sed` inside a script doesn't count, and neither do `m.inspect`,
 `m.context` or the experimental symbol, outline and match reads; an edit a script makes
 outside the native tools can therefore show up as a change, because nothing
-told cinnamon who made it. Tracking follows the `m.read` call, so output a
+told cinnamon who made it. Tracking follows the `read` call, so output a
 script captured without printing, or lost to the output limit, still counts
 as read. At most 48 files are followed, evicting the least recently used, with
 a 512 KiB baseline each, 8 MiB in all, and diffs capped at 4 KiB per file
@@ -81,8 +78,15 @@ redirections and stateful commands stay with Bash from the start.
 - `ls` handles one directory with `-1`, `-a` or `-A` and bytewise sorting
   (C, POSIX or C.UTF-8). Long listings and other locales use system `ls`.
 - Zig workers handle literal `grep`, `cat`, `head`, `tail`, `wc`, numeric
-  `sed -n` print ranges, bytewise `sort`, `uniq` and single-field `cut` on
-  small regular files (128 KiB total). `grep` lives in `src/tools/fast/grep`.
+  `sed -n` print ranges, bytewise `sort`, `uniq` and `cut` (one field, or
+  `-b` and `-c` lists) on small regular files (128 KiB total). `cut -c`
+  declines non-ASCII input. `grep` lives in `src/tools/fast/grep`.
+- `grep -E` covers a small linear-time subset of extended expressions, and
+  `grep -r` searches one directory in GNU's order with bounded files and
+  output. Anything uncertain goes to system `grep`.
+- `find` handles one starting directory with `-name`, `-path`, `-type`,
+  `-maxdepth`, `-mindepth` and `-print`. Other predicates and actions use
+  system `find`.
 - For larger files, `head`, `tail` and finite numeric `sed -n` ranges read
   just the requested edge. Line reads start at 4 KiB and grow up to 128 KiB.
   If the window cannot prove the answer, the original command takes over.
@@ -131,9 +135,9 @@ a command's output has to decide what happens next, `m.guide` stops there
 and hands that evidence back for a turn:
 
     m.parallel <<'JOBS'
-    m.edit src/a.zig 'old a' 'new a'
+    grep -n foo src/a.zig || true
     ---
-    m.edit src/b.zig 'old b' 'new b'
+    grep -n bar src/b.zig || true
     JOBS
     out=$(zig build test 2>&1) || m.guide 'tests failed' <<<"$out"
 
@@ -322,8 +326,11 @@ and credentials remain shared. Interrupted runs can leave temporary layers.
 
 `m.todo` updates a read-only task panel shown between live tool rows and the
 composer during multi-step work (up to 12 short items). Pass one task per
-line on stdin to set or replace the list, a 1-based number to mark earlier
-items done and make that item current, or `done` when finished. Completed
+line on stdin to set or replace the list, `add` with tasks as arguments or
+on stdin to append new ones without losing progress, `remove` with 1-based
+numbers to drop tasks (shifting remaining dependencies), a 1-based number
+to mark earlier items done and make that item current, or `done` when
+finished. Completed
 lists settle to a single summary line at turn end; unfinished lists print in
 full and persist until finished or cleared with `/new`. The composer's
 bottom edge doubles as the progress line, filling in heavy dashes from
@@ -399,7 +406,6 @@ failures since the plan earn a reminder to do exactly that.
     verify: zig build test and the e2e refresh case
     risks: a racing refresh could spend the token twice
     PLAN
-    m.edit src/provider/auth.zig 'old' 'new'
     m.todo 2
 
 A plan holds a goal, an approach, two to twelve steps as a short title and
@@ -540,9 +546,11 @@ state directory described below, in `cinnamon/usage/` rather than with tool
 traces, and carry only the time, provider, model, mode, any different tier served,
 and token counts.
 
-Inside a session, `/usage` starts with what providers say is left of your
-plans: Claude, ChatGPT, Copilot and Antigravity sign-ins, and an OpenRouter
-key's limit and spending. It asks them side by side, waits at most six
+Inside a session, `/usage` shows what providers say is left of your
+plans: Claude, ChatGPT, Copilot and Antigravity sign-ins, OpenCode Go's
+5-hour, weekly and monthly meters, and an OpenRouter key's limit and
+spending (run `cmn usage` for recorded token history, or `cmn usage --plans`
+for both). It asks them side by side, waits at most eleven
 seconds, and keeps the answers for five minutes in `cinnamon/picks/` under the
 state directory, shared by every session and by roles set to `auto`. When one
 fails, its last answer stays with its age, and it isn't asked again for a
@@ -725,7 +733,7 @@ of git/rg and selected project names, not a recursive index or file bodies.
 
 Inside execute, `m.verify unit zig build test` runs the given command and
 returns its status. Use a short non-sensitive label. Reports show observed
-exit codes, `m.write`/`m.edit` paths and `m.todo done` where available.
+exit codes, `write`/`edit`/`patch` paths and `m.todo done` where available.
 When a script changes code and no `m.verify` has passed since, its result
 carries one note saying so. Checking in the same script avoids the note. A
 failed or trivial check, or one an edit overlapped, does not count. Files such
@@ -787,7 +795,7 @@ starts that review itself, and says nothing if one already ran, in a subagent,
 or during a `/goal`. Merged layers don't report line counts, so there only the
 path can prompt a review.
 
-When `m.write` or `m.edit` adds a named function in Zig, Python, TypeScript,
+When `write` or `edit` adds a named function in Zig, Python, TypeScript,
 JavaScript, Go or Rust, cinnamon looks for one elsewhere in the project that
 likely does the same job. A match adds one line to that result with its place,
 callers and test. It compares names, the calls and constants in both bodies,

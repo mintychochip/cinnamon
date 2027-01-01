@@ -56,7 +56,7 @@ def main():
                    XDG_STATE_HOME=str(root / 'state'), XDG_CACHE_HOME=str(root / 'cache'),
                    XDG_RUNTIME_DIR=str(root), PATH=os.environ['PATH'],
                    GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
-                   LAYA_API_BASE='http://127.0.0.1:9')
+                   CINNAMON_DECIDER='off')
 
         def git(cwd, *args):
             subprocess.run(['git', '-C', str(cwd), '-c', 'user.name=A',
@@ -95,16 +95,16 @@ def main():
             # the cached pass must still settle the unchecked edit.
             assert 'real check output' in run(f'm.verify unit {command}')
             assert runs() == 1
-            text = run(f"m.write a.py <<<'x=1'\nm.verify again {command}")
+            text = run([('write', {'path': 'a.py', 'content': 'x=1\n'}), ('execute', {'script': f'm.verify again {command}'})])
             assert runs() == 1, text
             assert 'cached pass' in text and 'real check output' not in text, text
             assert NOTE not in text, text
             print('ok identical inputs do not rerun, and evidence still lands')
 
             # Anything the check could read in the tree moves the key.
-            run(f"m.write a.py <<<'x=2'\nm.verify unit {command}")
+            run([('write', {'path': 'a.py', 'content': 'x=2\n'}), ('execute', {'script': f'm.verify unit {command}'})])
             assert runs() == 2
-            run(f"m.write new.py <<<'y=1'\nm.verify unit {command}")
+            run([('write', {'path': 'new.py', 'content': 'y=1\n'}), ('execute', {'script': f'm.verify unit {command}'})])
             assert runs() == 3
             run(f"printf 'secret=1\\n' > ignored.txt\nm.verify unit {command}")
             assert runs() == 4

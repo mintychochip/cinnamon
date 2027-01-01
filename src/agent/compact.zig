@@ -181,7 +181,8 @@ pub fn transcript(arena: Allocator, history: []const u8) ![]const u8 {
         if (std.mem.eql(u8, kind, "function_call")) {
             try entry(arena, &out, "Tool call: ", textOf(object, "name"), textOf(object, "arguments"), carried_call);
         } else if (std.mem.eql(u8, kind, "function_call_output")) {
-            try entry(arena, &out, "Tool result", "", textOf(object, "output"), carried_call);
+            const words = if (object.get("output")) |o| pictureText(o) orelse textOf(object, "output") else "";
+            try entry(arena, &out, "Tool result", "", words, carried_call);
         } else if (std.mem.eql(u8, role, "tool")) {
             try entry(arena, &out, "Tool result", "", textOf(object, "content"), carried_call);
         } else if (role.len > 0) {
@@ -196,7 +197,7 @@ pub fn transcript(arena: Allocator, history: []const u8) ![]const u8 {
                         try entry(arena, &out, "Tool call: ", textOf(block.object, "name"), try std.json.Stringify.valueAlloc(arena, input, .{}), carried_call);
                     } else if (std.mem.eql(u8, tag, "tool_result")) {
                         const result = block.object.get("content") orelse continue;
-                        const text = if (result == .string) result.string else try std.json.Stringify.valueAlloc(arena, result, .{});
+                        const text = if (result == .string) result.string else pictureText(result) orelse try std.json.Stringify.valueAlloc(arena, result, .{});
                         try entry(arena, &out, "Tool result", "", text, carried_call);
                     } else if (std.mem.eql(u8, tag, "image") or std.mem.eql(u8, tag, "input_image") or std.mem.eql(u8, tag, "image_url")) {
                         try entry(arena, &out, who, "", "[an image, not carried over]", null);
@@ -318,7 +319,33 @@ fn userText(arena: Allocator, item: []const u8) !?[]const u8 {
             text = t.string;
         };
     }
-    return text;
+    return if (std.mem.startsWith(u8, text, image_note)) null else text;
+}
+
+/// Opens the message that carries `read`'s pictures where a tool result can't.
+/// It is nobody's request, and it goes with the results it follows.
+pub const image_note = "[cinnamon: the pictures returned by read]";
+const image_item = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" ++ image_note;
+const dropped_image = " [picture dropped to save room; read it again if needed]";
+
+/// The words of a result that came with a picture, or null for other arrays.
+fn pictureText(value: std.json.Value) ?[]const u8 {
+    if (value != .array) return null;
+    var text: ?[]const u8 = null;
+    var pictured = false;
+    for (value.array.items) |block| {
+        if (block != .object) continue;
+        const kind = textOf(block.object, "type");
+        if (std.mem.eql(u8, kind, "image") or std.mem.eql(u8, kind, "input_image") or std.mem.eql(u8, kind, "image_url")) pictured = true;
+        if (text == null and (std.mem.eql(u8, kind, "text") or std.mem.eql(u8, kind, "input_text"))) text = textOf(block.object, "text");
+    }
+    return if (pictured) text orelse "" else null;
+}
+
+fn dropPicture(arena: Allocator, value: *std.json.Value) !bool {
+    const text = pictureText(value.*) orelse return false;
+    value.* = .{ .string = try std.mem.concat(arena, u8, &.{ text, dropped_image }) };
+    return true;
 }
 
 const testing = std.testing;
@@ -328,6 +355,7 @@ const testing = std.testing;
 fn resultItem(item: []const u8) bool {
     return std.mem.startsWith(u8, item, "{\"role\":\"tool\",") or
         std.mem.startsWith(u8, item, "{\"type\":\"function_call_output\",") or
+        std.mem.startsWith(u8, item, image_item) or
         std.mem.startsWith(u8, item, "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",");
 }
 
@@ -380,13 +408,15 @@ fn trim(arena: Allocator, history: []const u8, keep_recent: bool) !?[]const u8 {
         var msg = try std.json.parseFromSliceLeaky(std.json.Value, arena, item, .{});
         const field = msg.object.getPtr("content") orelse msg.object.getPtr("output") orelse continue;
         var changed = false;
-        if (field.* == .array) {
+        if (std.mem.startsWith(u8, item, image_item) or std.mem.eql(u8, textOf(msg.object, "type"), "function_call_output")) {
+            changed = try dropPicture(arena, field) or try excerpt(arena, field);
+        } else if (field.* == .array) {
             for (field.array.items) |*block| {
                 if (block.* != .object) continue;
                 const kind = block.object.get("type") orelse continue;
                 if (kind != .string or !std.mem.eql(u8, kind.string, "tool_result")) continue;
                 const content = block.object.getPtr("content") orelse continue;
-                if (try excerpt(arena, content)) changed = true;
+                if (try dropPicture(arena, content) or try excerpt(arena, content)) changed = true;
             }
         } else changed = try excerpt(arena, field);
         if (!changed) continue;
@@ -509,4 +539,25 @@ test "the user's request survives any number of compactions and whatever cinnamo
     const nested = try opening(arena, "later", try opening(arena, "earlier", "fix it", true), false);
     try testing.expectEqualStrings("fix it", requestIn(nested).?);
     try testing.expectEqual(null, requestIn(try opening(arena, "summary", "", true)));
+}
+
+test "pictures from read are nobody's request, are dropped when old, and stay out of transcripts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const data = &@as([6000]u8, @splat('A'));
+    const chat = image_item ++ "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," ++ data ++ "\"}}]}";
+    try testing.expect(try userText(arena, chat) == null);
+    const anthropic = "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":[{\"type\":\"text\",\"text\":\"shot.png\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ data ++ "\"}}]}]}";
+    const responses = "{\"type\":\"function_call_output\",\"call_id\":\"1\",\"output\":[{\"type\":\"input_text\",\"text\":\"shot.png\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64," ++ data ++ "\"}]}";
+    for ([_][]const u8{ anthropic, responses, chat }) |item| {
+        const smaller = (try shakeAll(arena, item)).?;
+        try testing.expect(smaller.len < 600);
+        try testing.expect(std.mem.find(u8, smaller, "picture dropped") != null);
+    }
+    for ([_][]const u8{ anthropic, responses }) |item| {
+        const text = try transcript(arena, item);
+        try testing.expect(std.mem.find(u8, text, "shot.png") != null);
+        try testing.expect(std.mem.find(u8, text, "AAAA") == null);
+    }
 }

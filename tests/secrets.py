@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-secrets-") as tmp:
         "christmas": "off", "isolation": "shared", "trusted_folders": {str(project): True}}))
     settings.chmod(0o600)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "SECRET_"))}
-    env.update(HOME=str(tmp), CINNAMON_CONFIG_DIR=str(config), XDG_STATE_HOME=str(state), TERM="xterm-256color")
+    env.update(HOME=str(tmp), CINNAMON_CONFIG_DIR=str(config), XDG_STATE_HOME=str(state), TERM="xterm-256color", CINNAMON_CLASSIFY="off")
     chat = pexpect.spawn(CINNAMON, cwd=str(project), env=env, dimensions=(40, 100), timeout=15)
     screen = b""
 

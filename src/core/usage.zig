@@ -86,6 +86,26 @@ pub const Tokens = struct {
         if (nested(o, &.{ "output_tokens_details", "completion_tokens_details" }, &.{"reasoning_tokens"}) orelse
             first(o, &.{"reasoning_tokens"})) |n| t.reasoning = n;
         if (first(o, &.{"total_tokens"})) |n| t.total = n;
+        // OpenCode also names the tokens it billed for, which is where
+        // a translated model's cache and reasoning counts turn up when
+        // the ordinary fields don't carry them. Its input excludes the
+        // cache, unlike chat completions, so the cache joins it here.
+        const billed = if (o.get("opencode")) |opencode|
+            if (opencode == .object) opencode.object.get("tokens") else null
+        else
+            null;
+        if (billed) |tokens| if (tokens == .object) {
+            const b = tokens.object;
+            if (t.cache_read == null) t.cache_read = first(b, &.{"cache_read"});
+            if (t.cache_write == null) if (first(b, &.{"cache_write_5m"}) != null or first(b, &.{"cache_write_1h"}) != null) {
+                t.cache_write = (first(b, &.{"cache_write_5m"}) orelse 0) +| (first(b, &.{"cache_write_1h"}) orelse 0);
+            };
+            if (t.input == null) if (first(b, &.{"input"})) |n| {
+                t.input = n +| (t.cache_read orelse 0) +| (t.cache_write orelse 0);
+            };
+            if (t.output == null) t.output = first(b, &.{"output"});
+            if (t.reasoning == null) t.reasoning = first(b, &.{"reasoning"});
+        };
     }
 
     /// Anthropic reports uncached input separately from its cache counts,
@@ -487,34 +507,53 @@ const meter_cells = 10;
 
 /// What providers say is left of their plans, for `/usage`.
 pub fn writePlans(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64) !void {
-    try w.writeAll(title_ink ++ "  Plan limits" ++ plain_ink ++ "\n");
+    return writePlansInner(arena, w, list, now_ms, true);
+}
+
+/// Plain-text plan limits for `cmn usage --plans` (no transcript ink bytes).
+pub fn writePlansText(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64) !void {
+    return writePlansInner(arena, w, list, now_ms, false);
+}
+
+fn writePlansInner(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64, styled: bool) !void {
+    const pad: []const u8 = if (styled) "  " else "";
+    const title_on = if (styled) title_ink else "";
+    const bold_on = if (styled) bold_ink else "";
+    const dim_on = if (styled) dim_ink else "";
+    const off = if (styled) plain_ink else "";
+    try w.print("{s}{s}Plan limits{s}\n", .{ title_on, pad, off });
     if (list.len == 0)
-        try w.writeAll(dim_ink ++ "  No provider you're signed in to reports any.\n" ++ plain_ink);
+        try w.print("{s}{s}No provider you're signed in to reports any.{s}\n", .{ dim_on, pad, off });
     for (list) |plan| {
         const def = @import("../provider/auth.zig").find(plan.provider);
-        try w.print("\n  " ++ bold_ink ++ "{s}" ++ plain_ink, .{if (def) |d| d.name else try clean(arena, plan.provider)});
+        try w.print("\n{s}{s}{s}{s}", .{ pad, bold_on, if (def) |d| d.name else try clean(arena, plan.provider), off });
         if (plan.note.len > 0) try w.print(" · {s}", .{try clean(arena, plan.note)});
         if (plan.at > 0 and now_ms - plan.at >= std.time.ms_per_min)
-            try w.print(dim_ink ++ " · checked {s} ago" ++ plain_ink, .{try duration(arena, @divFloor(now_ms - plan.at, 1000))});
+            try w.print("{s} · checked {s} ago{s}", .{ dim_on, try duration(arena, @divFloor(now_ms - plan.at, 1000)), off });
         try w.writeByte('\n');
         var group: []const u8 = "";
         for (plan.windows) |window| {
             if (!std.mem.eql(u8, group, window.group)) {
                 group = window.group;
-                try w.print("    {s}\n", .{try clean(arena, group)});
+                try w.print("{s}  {s}\n", .{ pad, try clean(arena, group) });
             }
             const name = try clean(arena, window.name);
             const remaining = 100 - @min(100, window.used);
             const full = (@as(usize, remaining) * meter_cells + 50) / 100;
-            try w.print("    {s}", .{name});
+            try w.print("{s}  {s}", .{ pad, name });
             try w.splatByteAll(' ', 18 -| name.len);
-            try w.writeAll(if (remaining <= 20) output_ink else cache_ink);
-            try w.splatBytesAll("▆", full);
-            try w.writeAll(free_ink);
-            try w.splatBytesAll("▆", meter_cells - full);
-            try w.writeAll(plain_ink);
+            if (styled) {
+                try w.writeAll(if (remaining <= 20) output_ink else cache_ink);
+                try w.splatBytesAll("▆", full);
+                try w.writeAll(free_ink);
+                try w.splatBytesAll("▆", meter_cells - full);
+                try w.writeAll(plain_ink);
+            } else {
+                try w.splatBytesAll("#", full);
+                try w.splatBytesAll("-", meter_cells - full);
+            }
             try right(w, try std.fmt.allocPrint(arena, "{d}%", .{remaining}), 5);
-            try w.writeAll(" left" ++ dim_ink);
+            try w.print(" left{s}", .{dim_on});
             const until = window.resets_at - @divFloor(now_ms, 1000);
             if (window.resets_at > 0 and until <= 0)
                 try w.writeAll(" · has reset since")
@@ -522,10 +561,10 @@ pub fn writePlans(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now
                 try w.print(" · resets in {s}", .{try duration(arena, until)})
             else if (window.refresh.len > 0)
                 try w.print(" · refreshes in {s}", .{try clean(arena, window.refresh)});
-            try w.writeAll(plain_ink ++ "\n");
+            try w.print("{s}\n", .{off});
         }
         if (plan.problem.len > 0)
-            try w.print(dim_ink ++ "    Couldn't check: {s}\n" ++ plain_ink, .{try clean(arena, plan.problem)});
+            try w.print("{s}{s}  Couldn't check: {s}{s}\n", .{ dim_on, pad, try clean(arena, plan.problem), off });
     }
     try w.writeByte('\n');
 }
@@ -979,6 +1018,17 @@ test "cumulative chat and Responses counts replace, and subsets aren't added twi
     }, false);
     try std.testing.expectEqual(@as(?u64, 100), responses.total);
     try std.testing.expectEqual(@as(?u64, null), responses.cache_write);
+
+    // OpenCode's billed counts fill in what a translated model left
+    // out, and its input needs the cache put back.
+    const go = try testTokens(arena, &.{
+        \\{"prompt_tokens":9200,"completion_tokens":300,"cost":0,"opencode":{"billing_source":"go","list_cost":0.00412,"tokens":{"input":1200,"output":300,"reasoning":120,"cache_read":8000,"cache_write_5m":0,"cache_write_1h":0}}}
+    }, false);
+    try std.testing.expectEqual(Tokens{ .input = 9200, .cache_read = 8000, .cache_write = 0, .output = 300, .reasoning = 120, .total = 9500 }, go);
+    const bare = try testTokens(arena, &.{
+        \\{"opencode":{"tokens":{"input":1200,"output":300,"reasoning":120,"cache_read":8000,"cache_write_5m":10,"cache_write_1h":5}}}
+    }, false);
+    try std.testing.expectEqual(Tokens{ .input = 9215, .cache_read = 8000, .cache_write = 15, .output = 300, .reasoning = 120, .total = 9515 }, bare);
 }
 
 test "Anthropic start and delta merge, then cache joins input" {

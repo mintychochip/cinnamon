@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-skills-") as tmp:
     settings.chmod(0o600)
     env = {k: v for k, v in os.environ.items() if not k.startswith("CINNAMON_")}
     env.update(HOME=str(tmp / "home"), CINNAMON_CONFIG_DIR=str(config), XDG_STATE_HOME=str(tmp / "state"),
-               TERM="xterm-256color")
+               TERM="xterm-256color", CINNAMON_CLASSIFY="off")
 
     def cinnamon(*args, **extra):
         return subprocess.run([CINNAMON, *args], cwd=project, env={**env, **extra}, stdin=subprocess.DEVNULL,

@@ -15,37 +15,34 @@ from goal_evidence import Chat
 TEST = 'lines in an existing test file'
 REVIEW = 'Consider a review with fresh eyes'
 OLD = 'def test_a():\n    assert f(1) == 1\n\n\ndef test_b():\n    assert f(2) == 2\n'
-CODE = 'm.write a.py <<< x=1\n'
-LOOSEN = "m.edit tests/test_a.py 'f(1) == 1' 'f(1)'\n"
-CHECK = '\nm.verify unit test -s a.py'
-BIG = "m.write a.py <<< \"$(seq 200 | sed 's/^/x = /')\"\n"
-AUTH = 'm.write src/auth.py <<< x=1\n'
-SPREAD = """import sys
-s = open('tests/test_a.py').read()
-sys.stdout.write('import f\\n' + s.replace('def test_b', 'def test_c():\\n    pass\\n\\n\\ndef test_b') + '# end\\n')"""
+CODE = ('write', {'path': 'a.py', 'content': 'x=1\n'})
+LOOSEN = ('edit', {'path': 'tests/test_a.py', 'old': 'f(1) == 1', 'new': 'f(1)'})
+CHECK = ('execute', {'script': 'm.verify unit test -s a.py'})
+BIG = ('write', {'path': 'a.py', 'content': ''.join(f'x = {i}\n' for i in range(1, 201))})
+AUTH = ('write', {'path': 'src/auth.py', 'content': 'x=1\n'})
+SPREAD_CONTENT = 'import f\n' + OLD.replace('def test_b', 'def test_c():\n    pass\n\n\ndef test_b') + '# end\n'
 
-# Each case lists the scripts, then what each result should carry.
+# Each case lists the turns (each a list of (tool, args) calls or a script string), then what each turn's last result should carry.
 CASES = [
-    ('test and code', [CODE + LOOSEN], [TEST]),
-    ('code in a later script', [LOOSEN, CODE, 'true'], ['', TEST, '']),
-    ('test alone', [LOOSEN], ['']),
-    ('new test file', [CODE + "m.write tests/test_n.py <<< 'assert 1'\nm.edit tests/test_n.py 'assert 1' 'assert 2'"], ['']),
-    ('added test', [CODE + "m.edit tests/test_a.py 'def test_b' $'def test_c():\\n    pass\\n\\n\\ndef test_b'"], ['']),
-    ('tests added by a rewrite', [CODE + f'new=$(python3 -c "{SPREAD}")\nm.write tests/test_a.py <<<"$new"'], ['']),
-    ('test lost in a rewrite', [CODE + 'm.write tests/test_a.py <<< "$(head -2 tests/test_a.py)"'], [TEST]),
-    ('from a subfolder', [CODE + "cd tests\nm.edit test_a.py 'f(1) == 1' 'f(1)'"], [TEST]),
-    ('large and checked', [BIG + CHECK, 'true'], [REVIEW, '']),
-    ('large but unchecked', [BIG], ['']),
-    ('checked later', [BIG, CHECK], ['', REVIEW]),
-    ('small and checked', [CODE + CHECK], ['']),
-    ('small change by a rewrite', ["sed -n p big.py | sed 's/= 7$/= 0/' > new\nm.write big.py < new\nm.verify unit test -s big.py"], ['']),
-    ('sensitive and checked', [AUTH + 'm.verify unit test -s src/auth.py'], [REVIEW]),
-    ('not about auth', ['m.write src/author.py <<< x=1\nm.verify unit test -s src/author.py'], ['']),
-    ('one at a time', [BIG + LOOSEN + CHECK, 'true', 'true'], [TEST, REVIEW, '']),
-    ('failed script', [BIG + LOOSEN + CHECK + '\nfalse', 'true'], ['', TEST]),
-    ('already reviewed', ['m.agent --shared --role review look', BIG + CHECK], ['', '']),
-    ('review turned off', [BIG + CHECK], ['m.agent with the original request']),
-    ('in a subagent', ["m.agent --shared <<'T'\nCHILD " + json.dumps(BIG + CHECK) + '\nT'], ['']),
+    ('test and code', [[CODE, LOOSEN]], [TEST]),
+    ('code in a later script', [[LOOSEN], [CODE], 'true'], ['', TEST, '']),
+    ('test alone', [[LOOSEN]], ['']),
+    ('new test file', [[CODE, ('write', {'path': 'tests/test_n.py', 'content': 'assert 1\n'}), ('edit', {'path': 'tests/test_n.py', 'old': 'assert 1', 'new': 'assert 2'})]], ['']),
+    ('added test', [[CODE, ('edit', {'path': 'tests/test_a.py', 'old': 'def test_b', 'new': 'def test_c():\n    pass\n\n\ndef test_b'})]], ['']),
+    ('tests added by a rewrite', [[CODE, ('write', {'path': 'tests/test_a.py', 'content': SPREAD_CONTENT})]], ['']),
+    ('test lost in a rewrite', [[CODE, ('write', {'path': 'tests/test_a.py', 'content': ''.join(OLD.splitlines(True)[:2])})]], [TEST]),
+    ('large and checked', [[BIG, CHECK], 'true'], [REVIEW, '']),
+    ('large but unchecked', [[BIG]], ['']),
+    ('checked later', [[BIG], [CHECK]], ['', REVIEW]),
+    ('small and checked', [[CODE, CHECK]], ['']),
+    ('small change by a rewrite', [[('write', {'path': 'big.py', 'content': ''.join(f'x{i} = {0 if i == 7 else i}\n' for i in range(400))}), CHECK]], ['']),
+    ('sensitive and checked', [[AUTH, ('execute', {'script': 'm.verify unit test -s src/auth.py'})]], [REVIEW]),
+    ('not about auth', [[('write', {'path': 'src/author.py', 'content': 'x=1\n'}), ('execute', {'script': 'm.verify unit test -s src/author.py'})]], ['']),
+    ('one at a time', [[BIG, LOOSEN, CHECK], 'true', 'true'], [TEST, REVIEW, '']),
+    ('failed script', [[BIG, LOOSEN, ('execute', {'script': 'm.verify unit test -s a.py\nfalse'})], 'true'], ['', TEST]),
+    ('already reviewed', ['m.agent --shared --role review look', [BIG, CHECK]], ['', '']),
+    ('review turned off', [[BIG, CHECK]], ['m.agent with the original request']),
+    ('in a subagent', ["m.agent --shared <<'T'\nCHILD " + json.dumps([[BIG[0], BIG[1]], [CHECK[0], CHECK[1]]]) + '\nT'], ['']),
 ]
 
 
@@ -58,15 +55,22 @@ class Mock(Chat):
         task = next(str(m['content']) for m in messages if m['role'] == 'user')
         results = [str(m['content']) for m in messages if m['role'] == 'tool']
         if task == 'go':
-            self.server.bodies.append(results)
+            self.server.bodies.append(messages)
             scripts = self.server.scripts
         else:
             self.server.children.append(results)
             scripts = [json.loads(task.splitlines()[0][6:])] if task.startswith('CHILD ') else []
-        if len(results) < len(scripts):
-            call = {'name': 'execute', 'arguments': json.dumps({'script': scripts[len(results)]})}
-            delta = {'tool_calls': [{'index': 0, 'id': f'c{len(results)}', 'type': 'function', 'function': call}]}
-            finish = 'tool_calls'
+        turn = sum(1 for m in messages if m['role'] == 'assistant')
+        if turn < len(scripts):
+            spec = scripts[turn]
+            if isinstance(spec, list):
+                calls = [{'index': i, 'id': f'c{turn}_{i}', 'type': 'function',
+                          'function': {'name': name, 'arguments': json.dumps(args)}}
+                         for i, (name, args) in enumerate(spec)]
+            else:
+                calls = [{'index': 0, 'id': f'c{turn}', 'type': 'function',
+                          'function': {'name': 'execute', 'arguments': json.dumps({'script': spec})}}]
+            delta, finish = {'tool_calls': calls}, 'tool_calls'
         else:
             delta, finish = {'content': 'Done.'}, 'stop'
         events = [{'choices': [{'delta': delta, 'finish_reason': None}]}, {'choices': [{'delta': {}, 'finish_reason': finish}]}]
@@ -88,15 +92,21 @@ def main():
                     roles = {'review': None if name == 'review turned off' else {'model': 'mock-1'}}
                     (Path(tmp) / 'settings.json').write_text(json.dumps({'roles': roles}))
                     env = dict(HOME=tmp, CINNAMON_CONFIG_DIR=tmp, XDG_STATE_HOME=tmp, XDG_RUNTIME_DIR=tmp,
-                               PATH=os.environ['PATH'], LAYA_API_BASE='http://127.0.0.1:9', CINNAMON_RETRIES='0')
+                               PATH=os.environ['PATH'], CINNAMON_DECIDER='off', CINNAMON_RETRIES='0')
                     server.bodies, server.children, server.scripts = [], [], scripts
                     run = subprocess.run([binary, '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
                                           '--model', 'mock-1', '-p', 'go'], env=env, cwd=root,
                                          capture_output=True, text=True, timeout=60)
                     assert run.returncode == 0, (name, run.stderr)
-                    # One request per script and one for the answer.
+                    # One request per turn and one for the answer.
                     assert len(server.bodies) == len(scripts) + 1, (name, len(server.bodies))
-                    results = server.bodies[-1]
+                    turn_results = []
+                    for m in server.bodies[-1]:
+                        if m['role'] == 'tool':
+                            turn_results[-1].append(str(m['content']))
+                        elif m['role'] == 'assistant' and m.get('tool_calls'):
+                            turn_results.append([])
+                    results = ['\n'.join(r) for r in turn_results]
                     assert len(results) == len(wanted), (name, results)
                     for text, want in zip(results, wanted):
                         assert text.count(TEST) + text.count(REVIEW) == bool(want) and want in text, (name, want, results)

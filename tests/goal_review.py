@@ -39,7 +39,7 @@ def run_case(binary, name, script, report, *, weak=None, truncated=False,
              goal='Verify addition; Verify subtraction'):
     with tempfile.TemporaryDirectory(prefix='cinnamon-goal-review-') as root:
         env = dict(PATH=os.environ['PATH'], HOME=root, CINNAMON_CONFIG_DIR=root,
-                   XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root, TERM='xterm-256color')
+                   XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root, TERM='xterm-256color', CINNAMON_CLASSIFY='off')
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env,
                        check=True, stdout=subprocess.DEVNULL)
         with ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
@@ -48,7 +48,7 @@ def run_case(binary, name, script, report, *, weak=None, truncated=False,
             server.weak, server.truncated = weak, truncated
             threading.Thread(target=server.serve_forever, daemon=True).start()
             local_url = f'http://127.0.0.1:{server.server_port}'
-            env['LAYA_API_BASE'] = local_url
+            env['CINNAMON_DECIDER'] = local_url
             args = ['--base-url', local_url + '/v1', '--model', 'mock-1']
             try:
                 with pexpect.spawn(binary, args, env=env, cwd=root,

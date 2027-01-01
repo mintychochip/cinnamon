@@ -26,7 +26,7 @@ class Mock(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         messages = body['messages']
         global result
-        script = None
+        call = None
         prompt = next(m['content'] for m in messages if m['role'] == 'user')
         if messages[-1]['role'] == 'tool':
             if prompt.startswith('Run '):
@@ -35,7 +35,7 @@ class Mock(BaseHTTPRequestHandler):
                     owners = subprocess.check_output([binary,'inbox','owners','a.txt'],cwd=repo,env=env,text=True)
                     result += '\nOWNER: ' + owners
         elif prompt.startswith('Run '):
-            script = prompt[4:]
+            call = {'name': 'execute', 'arguments': json.dumps({'script': prompt[4:]})}
         elif prompt.startswith('Edit only these exact paths:'):
             target = prompt.split(': ',1)[1].split('. Source-only',1)[0]
             with lock:
@@ -49,15 +49,14 @@ class Mock(BaseHTTPRequestHandler):
             if 'rogue' in prompt:
                 target = 'rogue.txt'
             if 'write-v1' in prompt:
-                script = f'm.write {target} <<< "from one"'
+                call = {'name': 'write', 'arguments': json.dumps({'path': target, 'content': 'from one\n'})}
             elif 'write-v2' in prompt:
-                script = f'm.write {target} <<< "from two"'
+                call = {'name': 'write', 'arguments': json.dumps({'path': target, 'content': 'from two\n'})}
             elif 'no-patch' not in prompt:
-                script = f'm.write {target} <<< "new {target[0]}"'
-        if script is None:
+                call = {'name': 'write', 'arguments': json.dumps({'path': target, 'content': f'new {target[0]}\n'})}
+        if call is None:
             delta, finish = {'content': 'done'}, 'stop'
         else:
-            call = {'name': 'execute', 'arguments': json.dumps({'script': script})}
             delta, finish = {'tool_calls': [{'index': 0, 'type': 'function', 'id': 'batch-test', 'function': call}]}, 'tool_calls'
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')

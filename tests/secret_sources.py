@@ -24,8 +24,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
         requests.append(body)
         delta = {"content": "done"}
         if len(requests) == 1:  # later ones may carry mail
-            delta = {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {
-                "name": "execute", "arguments": json.dumps({"script": script})}}]}
+            if isinstance(script, list):
+                calls = [{"index": i, "id": f"c{i+1}", "type": "function", "function": {
+                    "name": name, "arguments": json.dumps(args)}} for i, (name, args) in enumerate(script)]
+            else:
+                calls = [{"index": 0, "id": "c1", "type": "function", "function": {
+                    "name": "execute", "arguments": json.dumps({"script": script})}}]
+            delta = {"tool_calls": calls}
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
@@ -99,13 +104,14 @@ case $verb in store) [ ! -e ../noring ] || exit 1; shift; cat > "$*" ;; lookup) 
         seen = json.dumps(requests) + r.stdout + r.stderr + "".join(
             p.read_text(errors="replace") for p in state.rglob("*") if p.is_file())
         leaks = traces(seen)
-        check(f"no leak: {text.splitlines()[0][:60]}", not leaks, (leaks, requests[1]["messages"][-1]))
-        return requests[1]["messages"][-1]["content"]
+        label = (text[0][0] + " " + str(text[0][1])) if isinstance(text, list) else text.splitlines()[0]
+        check(f"no leak: {label[:60]}", not leaks, (leaks, requests[1]["messages"][-1]))
+        return "\n".join(m["content"] for m in requests[1]["messages"] if m["role"] == "tool")
 
     def saved(name):
         return (project / name).read_text()
 
-    out = run("cat .env; m.read api/.env; env | grep SHELL_TOKEN")
+    out = run([("execute", {"script": "cat .env; env | grep SHELL_TOKEN"}), ("read", {"path": "api/.env"})])
     check("the prompt advertises it", "m.secret run NAME" in requests[0]["messages"][0]["content"])
     check("printing env files shows names and markers", "APP_KEY=[hidden value; use it with m.secret run APP_KEY -- COMMAND]" in out
           and "m.secret run API_TOKEN=api/.env -- COMMAND]" in out and "PORT=3000" in out and "DB_PASSWORD=postgres" in out, out)
@@ -128,12 +134,16 @@ case $verb in store) [ ! -e ../noring ] || exit 1; shift; cat > "$*" ;; lookup) 
     check("status passes through, and failures are clear", "status 7" in out and "NOPE isn't in" in out and "missing" in out, out)
     check("without the agent's pipe nothing runs", "refused" in out and not (project / "ran").exists() and saved("file") == "", out)
 
-    out = run("m.read .env | m.write copy || true\ncat .env; rm .env")
+    out = run([("read", {"path": ".env"}), ("execute", {"script": "cat .env; rm .env"})])
     check("deleting the file doesn't unhide it", "[hidden value;" in out, out)
     (project / ".env").write_text(dotenv)
     marked = "APP_KEY=[hidden value; use it with m.secret run APP_KEY -- COMMAND]"
-    out = run(f"m.write .env <<'EOF' || echo blocked\n{marked}\nEOF\nm.edit .env PORT=3000 '{marked}' || echo blocked\nm.edit .env PORT=3000 PORT=4000")
-    check("a marker can't overwrite a key", out.count("blocked") == 2 and saved(".env") == dotenv.replace("3000", "4000"), out)
+    out = run([
+        ("write", {"path": ".env", "content": marked + "\n"}),
+        ("edit", {"path": ".env", "old": "PORT=3000", "new": marked}),
+        ("edit", {"path": ".env", "old": "PORT=3000", "new": "PORT=4000"}),
+    ])
+    check("a marker can't overwrite a key", out.count("nothing was written:") == 2 and saved(".env") == dotenv.replace("3000", "4000"), out)
 
     out = run("m.secret search app key; m.secret search api token; m.secret search nothing-like-this")
     check("search matches words and gives usable arguments", "APP_KEY  (.env)" in out and "API_TOKEN=api/.env  (api/.env)" in out
@@ -194,7 +204,9 @@ case $verb in store) [ ! -e ../noring ] || exit 1; shift; cat > "$*" ;; lookup) 
     for way in ("cd api; cat .env", "d=api; cat $d/.env", "grep -r TOKEN .", "cat ~/project/api/.env"):
         out = run(way)
         check("  and shows a marker", "[hidden value; use it with m.secret run API_TOKEN=" in out, out)
-    run("m.write n < .env; m.edit n PORT=4000 PORT=1; m.read n")
+    run([("write", {"path": "n", "content": (project / ".env").read_text()}),
+         ("edit", {"path": "n", "old": "PORT=4000", "new": "PORT=1"}),
+         ("read", {"path": "n"})])
     (project / "server1.pem").write_text("x")
     env["TLS_KEY"] = str(project / "server1.pem")
     run("m.agent --shared 'read things'; echo $TLS_KEY; pwd")

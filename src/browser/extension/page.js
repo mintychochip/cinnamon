@@ -34,10 +34,44 @@ function cinnamonPage(prefix, op, target, value) {
     return el.getAttribute('role') || { A: 'link', SELECT: 'select', TEXTAREA: 'text' }[el.tagName] ||
       (el.tagName === 'INPUT' ? el.type : el.isContentEditable ? 'text' : el.matches(INTERACTIVE) ? 'button' : el.localName);
   }
+  const SECRET_LABEL = /\b(api[-_\s]?key|secret[-_\s]?key|access[-_\s]?token|auth[-_\s]?token|bearer|secret|token|credential|private[-_\s]?key)\b/i;
+  const BARE_KEY = /^[A-Za-z0-9._\-/+:=]{16,}$/;
+  function looksLikeKey(raw) {
+    const s = clean(raw);
+    if (!s || s.includes(' ') || s.length < 16) return false;
+    if (/^https?:\/\//i.test(s)) return false;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+    const classes = (/[a-z]/.test(s) ? 1 : 0) + (/[A-Z]/.test(s) ? 1 : 0) + (/\d/.test(s) ? 1 : 0);
+    return classes >= 2;
+  }
+  function isSecretField(el) {
+    if (!el || !el.matches?.('input,textarea')) return false;
+    if (el.type === 'password') return true;
+    if (el.readOnly && looksLikeKey(el.value)) return true;
+    const hint = `${name(el)} ${el.id || ''} ${el.name || ''} ${el.placeholder || ''} ${el.getAttribute?.('data-testid') || ''}`;
+    if (SECRET_LABEL.test(hint) && looksLikeKey(el.value)) return true;
+    const near = el.closest?.('tr,li,label,form,fieldset,dialog')?.innerText ?? '';
+    return SECRET_LABEL.test(near.slice(0, 200)) && looksLikeKey(el.value);
+  }
+  function redactTextNode(node, raw) {
+    if (!raw || raw.length < 16) return raw;
+    const parent = node.parentElement;
+    const nearEl = parent?.closest?.('tr,li,p,div,code,pre,samp,kbd,td,section,dialog');
+    const inCode = !!parent?.closest?.('code,pre,samp,kbd');
+    const nearText = clean(nearEl?.innerText).slice(0, 300);
+    const sensitive = inCode || SECRET_LABEL.test(nearText);
+    if (!sensitive) return raw;
+    return raw.replace(/[A-Za-z0-9._\-/+:=]{16,}/g, tok => {
+      if (!BARE_KEY.test(tok) || !looksLikeKey(tok)) return tok;
+      if (!inCode && !SECRET_LABEL.test(nearText)) return tok;
+      return '[redacted key]';
+    });
+  }
   function describe(el) {
     const kind = controlKind(el);
     let state = '';
     if (el.type === 'password') state = el.value ? ' (filled)' : '';
+    else if (isSecretField(el)) state = el.value ? ' (hidden key)' : '';
     else if (el.type === 'checkbox' || el.type === 'radio') state = el.checked ? ' (checked)' : '';
     else if (el.tagName === 'SELECT') state = ` = "${clean(el.selectedOptions[0]?.text)}"`;
     else if (el.matches('input,textarea') && el.value) state = ` = "${clean(el.value).slice(0, 80)}"`;
@@ -51,7 +85,7 @@ function cinnamonPage(prefix, op, target, value) {
     (function walk(node) {
       if (out.length > 40000) return;
       if (node.nodeType === Node.TEXT_NODE) {
-        const s = node.data.replace(/\s+/g, ' ');
+        const s = redactTextNode(node, node.data).replace(/\s+/g, ' ');
         if (s !== ' ' || !/\s$/.test(out)) out += s;
         return;
       }
@@ -90,7 +124,7 @@ function cinnamonPage(prefix, op, target, value) {
       if (nodes.length > 8000) return;
       if (node.nodeType === Node.TEXT_NODE) {
         if (parent && clean(node.data))
-          parent.text = (parent.text + ' ' + clean(node.data)).trim().slice(0, 600);
+          parent.text = (parent.text + ' ' + clean(redactTextNode(node, node.data))).trim().slice(0, 600);
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -231,6 +265,14 @@ function cinnamonPage(prefix, op, target, value) {
       return { value: hit?.tagName === 'IFRAME' || hit?.shadowRoot ? '' : `<${hit?.tagName.toLowerCase() ?? 'nothing'}> "${clean(hit?.innerText).slice(0, 60)}"` };
     }
     const el = find();
+    if (op === 'capture') {
+      const raw = (el.matches('input,textarea') ? el.value : el.textContent) ?? '';
+      const secret = raw.trim();
+      if (!secret) throw 'no API key found in that element';
+      if (secret.length < 8 || secret.length > 512 || /[\r\n\0]/.test(secret))
+        throw 'that element does not hold a single-line API key (8-512 chars); target the key value itself';
+      return { value: { secret } };
+    }
     if (el.disabled) throw `${describe(el)} is disabled`;
     if (op === 'type') {
       if (el.tagName === 'SELECT') {

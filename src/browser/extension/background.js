@@ -35,7 +35,7 @@ connect();
 // -- Showing who has the tab ------------------------------------------------
 
 // What the page says cinnamon is doing. Never what it types or runs.
-const DOING = { open: 'opening a page', read: 'reading', nread: 'reading', shortlist: 'reading', changes: 'checking what changed', click: 'clicking', type: 'typing', key: 'pressing a key', wait: 'waiting for the page', shot: 'taking a screenshot', eval: 'running JavaScript', back: 'going back', close: 'closing the tab' };
+const DOING = { open: 'opening a page', read: 'reading', nread: 'reading', shortlist: 'reading', changes: 'checking what changed', click: 'clicking', type: 'typing', capture: 'capturing an API key', key: 'pressing a key', wait: 'waiting for the page', shot: 'taking a screenshot', eval: 'running JavaScript', back: 'going back', close: 'closing the tab' };
 const RENEW = 1500, LINGER = 1500, PATIENCE = 1000;
 
 // Marks queue per tab so they land in order, and nothing that drives the
@@ -284,7 +284,7 @@ function notDriven(owner, tabId) {
   return new Error(`no such driven tab${lost ? ` (tab ${id}: ${lost.why})` : ''}; use m.browser open URL, or ask the user to click the cinnamon button on theirs`);
 }
 const KEYS = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, PageUp: 33, PageDown: 34, Home: 36, End: 35 };
-const COUNT = { open: 1, tabs: 0, read: 0, nread: 0, shortlist: 1, changes: 0, click: 1, click_in: 2, type: 2, type_in: 3, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
+const COUNT = { open: 1, tabs: 0, read: 0, nread: 0, shortlist: 1, changes: 0, click: 1, click_in: 2, type: 2, type_in: 3, capture: 1, capture_in: 2, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
 
 // Every frame's nodes as one page, with today's full rendering beside
 // them. Scoring here rather than in the page gives the selector one
@@ -382,6 +382,7 @@ async function run(args) {
   // Scoped actions have names of their own, so that an extension too old
   // to know about scopes refuses them instead of ignoring the scope.
   if (op === 'click_in') [op, within] = ['click', b];
+  else if (op === 'capture_in') [op, within] = ['capture', b];
   else if (op === 'type_in') op = 'type';
   else within = undefined;
   const inside = within === undefined ? '' : ` in "${within}"`;
@@ -493,6 +494,11 @@ async function run(args) {
       else await press(tabId, 'Delete');
     }
     return where(tabId, `filled ${done ?? label}${inside}`);
+  }
+  case 'capture': {
+    const { frame, ref } = await locate(tabId, a, within);
+    const { secret } = await page(tabId, frame, 'capture', ref);
+    return { text: 'captured', secret };
   }
   case 'key':
     if (!KEYS[a]) throw new Error(`keys: ${Object.keys(KEYS).join(' ')}`);
