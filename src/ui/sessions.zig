@@ -665,8 +665,13 @@ test "goal changes are saved even without a chat turn; v5 sessions have no goal"
     try s.save(state);
     state.evidence_goal.?.status[0] = .failed;
     try s.save(state);
+    state.evidence_goal.?.clarified = "concrete parser fix";
+    try s.save(state);
     s.reset();
-    try testing.expect((try s.open(arena, id)).evidence_goal.?.status[0] == .failed);
+    const reopened = (try s.open(arena, id)).evidence_goal.?;
+    try testing.expect(reopened.status[0] == .failed);
+    try testing.expectEqualStrings("check diff", reopened.objective);
+    try testing.expectEqualStrings("concrete parser fix", reopened.clarified);
     state.evidence_goal = null;
     try s.save(state);
     s.reset();

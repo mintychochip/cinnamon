@@ -906,9 +906,14 @@ pub const Agent = struct {
             var results: std.ArrayList(tools.Result) = .empty;
             var failed_scripts: usize = 0;
             var checklist_closed = false;
-            if (reply.calls.items.len > 0) if (a.current_goal) |g| {
-                if (g.tryClarify(a.io, a.review_env, reply.text.items)) |note|
-                    try a.out.emit(.{ .notice = note });
+            var clarified_checked = false;
+            var pending_clarify: ?goal.PendingClarify = null;
+            defer if (pending_clarify) |*p| if (a.current_goal) |g| g.cancelClarify(a.io, p);
+            if (reply.calls.items.len > 0 and !interrupt.requested()) if (a.current_goal) |g| {
+                clarified_checked = true;
+                var immediate: ?[]const u8 = null;
+                pending_clarify = g.beginClarify(a.io, a.review_env, reply.text.items, &immediate);
+                if (immediate) |note| try a.out.emit(.{ .notice = note });
             };
             if (reply.calls.items.len > 0) if (a.before_tools) |hook| hook.run(hook.ctx);
             if (reply.calls.items.len > 0) if (a.out.servers) |servers| servers.beforeTools(arena);
@@ -1047,6 +1052,13 @@ pub const Agent = struct {
             }
             if (results.items.len != 0) try a.toolResults(&reply, results.items);
             if (interrupt.requested()) return error.Interrupted;
+            if (pending_clarify) |*p| {
+                if (a.current_goal) |g| {
+                    const note = g.finishClarify(a.io, p);
+                    pending_clarify = null;
+                    if (note) |text| try a.out.emit(.{ .notice = text });
+                }
+            }
             // Send the error results back once, so the model can replace a
             // call that never ran without losing the turn. A second
             // consecutive cutoff means it didn't get smaller, so stop there
@@ -1062,12 +1074,14 @@ pub const Agent = struct {
             // submissions share the next request, even after a final answer.
             const guidance = try a.out.takeSteering();
             const mail = try a.takeMail(arena, results.items.len == 0);
+            if (!clarified_checked and results.items.len == 0 and !interrupt.requested()) if (a.current_goal) |g| {
+                if (g.tryClarify(a.io, a.review_env, reply.text.items)) |note|
+                    try a.out.emit(.{ .notice = note });
+            };
             if (results.items.len == 0 and guidance.len == 0 and mail.len == 0) {
                 try a.saveAnswer(reply.text.items);
                 // Before `done`, which prints the list.
                 if (a.current_goal) |g| {
-                    if (g.tryClarify(a.io, a.review_env, reply.text.items)) |note|
-                        try a.out.emit(.{ .notice = note });
                     g.checkCompletion(a.io, a.review_env, reply.text.items);
                     if (g.accepts(reply.text.items) and !interrupt.requested()) a.out.finishTodo();
                 }
@@ -1499,7 +1513,11 @@ pub const Agent = struct {
             const mail = try a.takeMail(arena, guidance.len == 0);
             if (guidance.len == 0 and mail.len == 0) {
                 try a.saveAnswer(result.text.items);
-                if (a.current_goal) |g| g.checkCompletion(a.io, a.review_env, result.text.items);
+                if (a.current_goal) |g| {
+                    if (!interrupt.requested()) if (g.tryClarify(a.io, a.review_env, result.text.items)) |note|
+                        try a.out.emit(.{ .notice = note });
+                    g.checkCompletion(a.io, a.review_env, result.text.items);
+                }
                 return a.out.emit(.done);
             }
             start = a.body.writer.end;

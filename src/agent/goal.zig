@@ -24,6 +24,12 @@ pub const max_turns = 50;
 const max_stalled = 2;
 const review_wait_ms = 2000;
 
+pub const PendingClarify = struct {
+    job: Job,
+    proposed: []u8,
+    started: std.Io.Timestamp,
+};
+
 pub const Verdict = enum { done, blocked };
 pub const Clarification = enum { none, accepted, rejected, unavailable };
 
@@ -363,46 +369,103 @@ pub const Goal = struct {
         };
     }
 
-    /// Checks an inline GOAL: DEFINE ... END GOAL block against the original
-    /// user objective and updates using the decision worker. Never replaces
+    /// Starts an inline GOAL: DEFINE ... END GOAL alignment check so it can
+    /// overlap with tool calls in the same assistant reply. Never replaces
     /// `objective` and fails closed when unavailable or misaligned.
-    pub fn tryClarify(g: *Goal, io: std.Io, env: ?*const std.process.Environ.Map, answer: []const u8) ?[]const u8 {
+    pub fn beginClarify(g: *Goal, io: std.Io, env: ?*const std.process.Environ.Map, answer: []const u8, immediate: *?[]const u8) ?PendingClarify {
+        immediate.* = null;
         if (g.kind != .goal or g.state != .active or g.following or g.clarified.len > 0) return null;
         const proposed = parseDefinition(answer) orelse return null;
+        const unavail = "Goal clarification unavailable; keeping the original goal.";
         const vars = env orelse {
             g.clarification = .unavailable;
-            return "Goal clarification unavailable; keeping the original goal.";
+            immediate.* = unavail;
+            return null;
         };
         var storage = std.heap.ArenaAllocator.init(g.gpa);
         defer storage.deinit();
         const arena = storage.allocator();
         const state = std.json.Stringify.valueAlloc(arena, .{ .objective = g.objective, .updates = g.updates, .proposed = proposed }, .{}) catch {
             g.clarification = .unavailable;
-            return "Goal clarification unavailable; keeping the original goal.";
+            immediate.* = unavail;
+            return null;
         };
         if (state.len > 4095) {
             g.clarification = .unavailable;
-            return "Goal clarification skipped: input too long.";
+            immediate.* = "Goal clarification skipped: input too long.";
+            return null;
         }
-        const result = g.decision(arena, io, vars, "--sairen-goal-clarify", state) catch {
+        const proposed_copy = g.gpa.dupe(u8, proposed) catch {
             g.clarification = .unavailable;
-            return "Goal clarification unavailable; keeping the original goal.";
+            immediate.* = unavail;
+            return null;
         };
-        if (std.mem.eql(u8, result, "aligned")) {
-            const copy = g.gpa.dupe(u8, proposed) catch {
+        var job = Job.start(g.gpa, io, vars, &.{"--sairen-goal-clarify"}) catch {
+            g.gpa.free(proposed_copy);
+            g.clarification = .unavailable;
+            immediate.* = unavail;
+            return null;
+        };
+        job.answer(io, state) catch {
+            job.deinit(g.gpa, io);
+            g.gpa.free(proposed_copy);
+            g.clarification = .unavailable;
+            immediate.* = unavail;
+            return null;
+        };
+        return .{ .job = job, .proposed = proposed_copy, .started = std.Io.Clock.awake.now(io) };
+    }
+
+    pub fn cancelClarify(g: *Goal, io: std.Io, pending: *PendingClarify) void {
+        pending.job.deinit(g.gpa, io);
+        g.gpa.free(pending.proposed);
+    }
+
+    pub fn finishClarify(g: *Goal, io: std.Io, pending: *PendingClarify) ?[]const u8 {
+        defer pending.job.deinit(g.gpa, io);
+        defer g.gpa.free(pending.proposed);
+        if (g.kind != .goal or g.state != .active or g.following or g.clarified.len > 0) return null;
+        const unavail = "Goal clarification unavailable; keeping the original goal.";
+        while (!interrupt.requested() and pending.started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < review_wait_ms) {
+            const done = pending.job.poll(g.gpa, io) catch {
                 g.clarification = .unavailable;
-                return "Goal clarification unavailable; keeping the original goal.";
+                return unavail;
             };
-            g.clarified = copy;
-            g.clarification = .accepted;
-            return "Goal clarified and aligned.";
-        }
-        if (std.mem.eql(u8, result, "misaligned")) {
-            g.clarification = .rejected;
-            return "Goal clarification rejected: not aligned with the original goal.";
+            if (done) |ok| {
+                if (!ok) {
+                    g.clarification = .unavailable;
+                    return unavail;
+                }
+                const result = std.mem.trimEnd(u8, pending.job.output.items, "\n");
+                if (std.mem.eql(u8, result, "aligned")) {
+                    g.clarified = pending.proposed;
+                    pending.proposed = &.{};
+                    g.clarification = .accepted;
+                    return "Goal clarified and aligned.";
+                }
+                if (std.mem.eql(u8, result, "misaligned")) {
+                    g.clarification = .rejected;
+                    return "Goal clarification rejected: not aligned with the original goal.";
+                }
+                g.clarification = .unavailable;
+                return unavail;
+            }
+            io.sleep(.fromMilliseconds(5), .awake) catch {
+                g.clarification = .unavailable;
+                return unavail;
+            };
         }
         g.clarification = .unavailable;
-        return "Goal clarification unavailable; keeping the original goal.";
+        return unavail;
+    }
+
+    /// Checks an inline GOAL: DEFINE ... END GOAL block against the original
+    /// user objective and updates using the decision worker. Never replaces
+    /// `objective` and fails closed when unavailable or misaligned.
+    pub fn tryClarify(g: *Goal, io: std.Io, env: ?*const std.process.Environ.Map, answer: []const u8) ?[]const u8 {
+        var immediate: ?[]const u8 = null;
+        var pending = g.beginClarify(io, env, answer, &immediate) orelse return immediate;
+        return g.finishClarify(io, &pending);
     }
 
     fn say(g: *Goal, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -453,7 +516,22 @@ pub const Goal = struct {
         var buf: [4095]u8 = undefined;
         var storage = std.heap.ArenaAllocator.init(g.gpa);
         defer storage.deinit();
-        const state = if (g.checks) |*checks| try checks.payload(storage.allocator(), report, if (g.policy.semantic) g.updates else "") else try std.fmt.bufPrint(&buf, "Original objective: {s}{s}\nFinal report: {s}", .{ g.objective, g.updates, report });
+        const state = if (g.checks) |*checks| blk: {
+            const updates = if (g.policy.semantic) g.updates else "";
+            const with_clarified = try checks.payloadWith(storage.allocator(), report, updates, g.clarified);
+            // Advisory refinement must never push an otherwise reviewable payload over the pipe cap.
+            break :blk if (with_clarified.len <= buf.len or g.clarified.len == 0)
+                with_clarified
+            else
+                try checks.payloadWith(storage.allocator(), report, updates, "");
+        } else blk: {
+            if (g.clarified.len > 0) {
+                if (std.fmt.bufPrint(&buf, "Original objective: {s}{s}\nAligned clarification (advisory, does not replace original): {s}\nFinal report: {s}", .{ g.objective, g.updates, g.clarified, report })) |s|
+                    break :blk s
+                else |_| {}
+            }
+            break :blk try std.fmt.bufPrint(&buf, "Original objective: {s}{s}\nFinal report: {s}", .{ g.objective, g.updates, report });
+        };
         if (state.len > buf.len) return .unavailable;
         // A restored goal can outlive the environment that enabled it.
         // Never route expanded checks through the report-only worker.

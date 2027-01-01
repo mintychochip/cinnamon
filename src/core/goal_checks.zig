@@ -163,13 +163,18 @@ pub fn allDirect(c: *const Checks) bool {
     return true;
 }
 
-pub const ReviewInput = struct { entries: []const Entry, report: ?Str, updates: Str = "" };
+pub const ReviewInput = struct { entries: []const Entry, report: ?Str, updates: Str = "", clarified: Str = "" };
 
 pub fn payload(c: *const Checks, arena: std.mem.Allocator, report: Str, updates: Str) !Str {
+    return c.payloadWith(arena, report, updates, "");
+}
+
+pub fn payloadWith(c: *const Checks, arena: std.mem.Allocator, report: Str, updates: Str, clarified: Str) !Str {
     if (c.overflow or c.count == 0 or c.missing() != null) return error.Incomplete;
     var entries: [limit]Entry = undefined;
     for (c.items[0..c.count], 0..) |*item, i| entries[i] = .{ .criterion = item.criterion, .command = item.command[0..item.len] };
-    if (c.semantic or updates.len != 0) return std.json.Stringify.valueAlloc(arena, ReviewInput{ .entries = entries[0..c.count], .report = if (c.semantic) report else null, .updates = updates }, .{});
+    if (c.semantic or updates.len != 0 or clarified.len != 0)
+        return std.json.Stringify.valueAlloc(arena, ReviewInput{ .entries = entries[0..c.count], .report = if (c.semantic) report else null, .updates = updates, .clarified = clarified }, .{});
     return std.json.Stringify.valueAlloc(arena, entries[0..c.count], .{});
 }
 
@@ -187,6 +192,15 @@ test "every clause needs a fresh success, not an unrelated label or earlier pass
     try std.testing.expectEqual(@as(?usize, 1), c.missing());
     const too_many = init("1;2;3;4;5;6;7;8;9");
     try std.testing.expectError(error.Incomplete, too_many.payload(std.testing.allocator, "", ""));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var sem = init("Fix parser");
+    sem.semantic = true;
+    sem.record("goal1", 0, "zig test");
+    const encoded = try sem.payloadWith(arena.allocator(), "Fixed.", "", "Handle empty input in parse().");
+    const decoded = try std.json.parseFromSliceLeaky(ReviewInput, arena.allocator(), encoded, .{});
+    try std.testing.expectEqualStrings("Handle empty input in parse().", decoded.clarified);
+    try std.testing.expectEqualStrings("Fix parser", decoded.entries[0].criterion);
 }
 
 test "raw shell rewrites, unchanged deliverables and missing outputs cannot earn a pass" {

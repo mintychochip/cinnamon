@@ -81,6 +81,8 @@ Pick the level of checking you want:
 
   A goal also pauses after a provider error, two consecutive turns without a tool call, 50 turns since starting or resuming, or a [spending limit](./settings.mdx#spending-limits). The model normally judges completion itself, but an unresolved failed `m.verify` pauses a completion claim—rerun the same label to resolve it.
 
+  On the first turn, the model may propose one inline `GOAL: DEFINE` / `END GOAL` clarification block (including alongside tool calls). Sairen asks the configured [decision model](./settings.mdx#decision-models) whether it is both aligned with the original objective and concrete enough to verify (both scores ≥ 0.7, experimental). An accepted clarification never replaces your original objective, is shown in `/goal`, blocks further `GOAL: DEFINE` proposals until cleared by a semantic update, and is preserved across `/reload` and session restore for goals with numbered checks. Misaligned or unavailable reviews keep the original goal and report that status in `/goal`.
+
 ### Changing a goal
 
 While a goal is running or blocked on your reply, type a lasting change such as "also test empty input". Except for the exact local rules below, Sairen asks the configured [decision model](./settings.mdx#decision-models) (which may be remote) to classify the goal, existing updates, and new message.
@@ -127,7 +129,7 @@ For example, "test empty input and do the work yourself" can add a review requir
 
   Separate up to eight requirements with semicolons or newlines. Sairen requires a fresh `m.verify goalN` per requirement and settles direct file checks locally as in evidence mode below. Missing, failed, stale, and trivial checks pause before model review.
 
-  For other checks, one request to the configured decision model asks whether each command exercises the requested behavior and whether the report accounts for it. Both scores must reach 0.7 (an experimental threshold). The reviewer receives the criteria, shell-expanded commands, and final report—not stdout, source code, or chat history. Keep secrets out of those fields. `/eval` shows the first weak check or report gap; `/goal resume` continues. A missing reviewer, timeout, oversized input, or incomplete response pauses the goal. A passing review is not independent execution of the tests.
+  For other checks, one request to the configured decision model asks whether each command exercises the requested behavior and whether the report accounts for it. Both scores must reach 0.7 (an experimental threshold). The reviewer receives the criteria, shell-expanded commands, final report, and any accepted clarification that fits within the input limit—not stdout, source code, or chat history. The clarification is advisory and does not replace the original objective. Keep secrets out of those fields. `/eval` shows the first weak check or report gap; `/goal resume` continues. A missing reviewer, timeout, oversized input, or incomplete response pauses the goal. A passing review is not independent execution of the tests.
 
 <a id="verify" className="command-anchor" />
 
@@ -135,7 +137,7 @@ For example, "test empty input and do the work yourself" can add a review requir
 
 ### Optional goal review settings
 
-- **`SAIREN_GOAL_REVIEW=1`** selects report-only review instead of the default local policy (an explicit `--verify` still requires a check). A proposed `GOAL: DONE` in `/goal` sends the objective, updates, and final report to the configured decision model (which may be remote), asking about missing work and coverage in one request.
+- **`SAIREN_GOAL_REVIEW=1`** selects report-only review instead of the default local policy (an explicit `--verify` still requires a check). A proposed `GOAL: DONE` in `/goal` sends the objective, updates, final report, and any accepted clarification that fits within the input limit to the configured decision model (which may be remote), asking about missing work and coverage in one request. The clarification is advisory and does not replace the original objective.
 
   A disputed claim, unavailable model, timeout (2 seconds), or oversized/truncated input pauses the goal instead of clearing it. Use `/goal resume` to continue or `/goal clear` to drop it. This experimental check can miss omissions because it reads claims, not files or tool results. It does not review ordinary chat or `/autoresearch`. `/new` starts without a goal. `/reload` drops ordinary goals; Up recalls them.
 
