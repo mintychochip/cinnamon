@@ -1667,13 +1667,17 @@ pub const Output = struct {
             ed.?.sendIcons() catch return error.WriteFailed;
             o.tty.presented = null;
         }
-        const pad = if (draft != null) region.padding(content) + todo_gap else todo_gap;
+        const panel = if (ed) |e| e.overlayFrame() else false;
+        const pad = if (draft != null and !panel) region.padding(content) + todo_gap else todo_gap;
         // The browser, agents, tasks and image pin sit on the composer, below
         // the padding. Without any of them, padding stays under the live rows.
         const lead = if (seated) pad else 0;
         const tail = blank + (if (seated) 0 else pad);
 
-        const w = region.begin();
+        const w = if (panel)
+            ed.?.beginPanel(o.tty.screen, above + lead) catch return error.WriteFailed
+        else
+            region.begin();
         if (shown > 0) {
             const status_row: usize = @min(fallback, shown);
             if (shown > status_row) {
@@ -1753,8 +1757,9 @@ pub const Output = struct {
             try w.writeAll(pixels);
         }
         const body = above + lead;
-        if (draft != null) for (0..tail + @intFromBool(above > 0)) |_| try w.writeByte('\n');
+        if (draft != null and !panel) for (0..tail + @intFromBool(above > 0)) |_| try w.writeByte('\n');
         const cursor: tui.Position = if (draft) |d| cursor: {
+            if (panel) break :cursor ed.?.panelCursor(d.cursor);
             ed.?.writeDraft(w) catch return error.WriteFailed;
             break :cursor .{ .row = body + tail + d.cursor.row, .col = d.cursor.col };
         } else .{ .row = body -| 1, .col = lastRowCols(w.buffered()) };
@@ -8368,6 +8373,38 @@ const TestModal = struct {
 
 fn lastRow(frame: []const u8) []const u8 {
     return if (std.mem.findScalarLast(u8, frame, '\n')) |at| frame[at + 1 ..] else frame;
+}
+
+test "a modal can center itself between transcript rows above live output" {
+    const Center = struct {
+        fn placement(_: *anyopaque) tui.Modal.Placement {
+            return .center;
+        }
+    };
+    var buf: [8192]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = std.testing.allocator, .composer = &ed };
+    defer o.deinit();
+    ed.transcript = o.transcript();
+    var modal: TestModal = .{ .open = true };
+    ed.modal = .{ .ctx = &modal, .submit = TestModal.submit, .active = TestModal.active, .placement = Center.placement, .polling = TestModal.polling, .event = TestModal.event, .render = TestModal.render };
+    const screen: tui.Size = .{ .cols = 60, .rows = 18 };
+    o.tty.screen = screen;
+    for ([_][]const u8{ "first", "second", "third", "fourth" }) |text| try o.record(.{ .prompt = text });
+    const draft = try ed.composeDraft(screen);
+    const w = try ed.beginPanel(screen, 2);
+    try w.writeAll("live\nstatus");
+    const cursor = ed.panelCursor(draft.cursor);
+    try ed.region().present(&out, cursor);
+    try std.testing.expectEqual(@as(usize, 2), cursor.row);
+    try std.testing.expectEqual(screen.rows, ed.region().height);
+    var lines = std.mem.splitScalar(u8, liveFrame(&ed), '\n');
+    for ([_][]const u8{ "first", "second", "Settings" }) |text| try expectPlain(lines.next().?, text);
+    for (1..draft.rows) |_| _ = lines.next();
+    for ([_][]const u8{ "third", "fourth", "live", "status" }) |text| try expectPlain(lines.next().?, text);
 }
 
 test "the composer holds the bottom through streaming, tools, menu and modal" {

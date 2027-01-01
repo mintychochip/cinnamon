@@ -99,6 +99,7 @@ const MouseList = struct {
 };
 
 pub const Overlay = struct {
+    placement: tui.Modal.Placement = .top,
     gpa: Allocator,
     saved: *Settings,
     open: bool = false,
@@ -246,7 +247,11 @@ pub const Overlay = struct {
     }
 
     pub fn modal(o: *Overlay) tui.Modal {
-        return .{ .ctx = o, .submit = submit, .active = active, .polling = polling, .event = event, .render = render };
+        return .{ .ctx = o, .submit = submit, .active = active, .placement = modalPlacement, .polling = polling, .event = event, .render = render };
+    }
+
+    fn modalPlacement(ctx: *anyopaque) tui.Modal.Placement {
+        return cast(ctx).placement;
     }
 
     fn cast(ctx: *anyopaque) *Overlay {

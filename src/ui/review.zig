@@ -339,6 +339,7 @@ const Line = struct {
 };
 
 pub const Review = struct {
+    placement: tui.Modal.Placement = .top,
     gpa: Allocator,
     io: Io,
     env: *const Env,

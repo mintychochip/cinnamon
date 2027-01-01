@@ -281,10 +281,32 @@ pub const Modal = struct {
     /// without blocking queued prompts or stopping the active turn.
     queue_submit: ?*const fn (*anyopaque, []const u8) anyerror!bool = null,
     active: *const fn (*anyopaque) bool,
+    placement: *const fn (*anyopaque) Placement = defaultPlacement,
     /// Background work needs timeout events; an idle modal costs none.
     polling: *const fn (*anyopaque) bool,
     event: *const fn (*anyopaque, Event) anyerror!void,
     render: *const fn (*anyopaque, *Canvas, Size) anyerror!Position,
+
+    /// Overlays share the screen with the transcript. Bottom prompts take
+    /// the composer's place, so they stay below live output.
+    pub const Placement = enum {
+        top,
+        center,
+        bottom,
+
+        pub fn origin(self: Placement, available: usize, rows: usize) usize {
+            const spare = available -| rows;
+            return switch (self) {
+                .top => 0,
+                .center => spare / 2,
+                .bottom => spare,
+            };
+        }
+    };
+
+    fn defaultPlacement(_: *anyopaque) Placement {
+        return .top;
+    }
 };
 
 /// A live header above the composer, for a session that hasn't said
@@ -503,6 +525,9 @@ pub const Editor = struct {
     /// Set while work runs that Esc can cancel.
     interrupt: ?*const fn () void = null,
     modal: ?Modal = null,
+    frame_placement: Modal.Placement = .bottom,
+    // While set, the region owns the transcript as well as the panel.
+    panel_origin: ?usize = null,
     cycle: ?Cycle = null,
     splash: ?Splash = null,
     footer_animation: ?FooterAnimation = null,
@@ -752,19 +777,19 @@ pub const Editor = struct {
                 _ = e.panelMouse(null);
             } else if (e.panelMouse(m)) return;
         }
-        // The live region can include padding and tool output above the
-        // panel. Only its last frame.rows rows belong to the panel.
+        // Use the displayed origin for overlays and the bottom edge for prompts.
         if (e.modalActive() and m.action == .press and e.term.options.mouse and
             (m.button == .left or m.button == .wheel_up or m.button == .wheel_down))
         {
             const screen = terminal.size();
+            const origin = e.panel_origin orelse Modal.Placement.bottom.origin(screen.rows, e.frame.rows);
             if (e.term.region.anchor != null and !e.screen_dirty and !e.anchorStale(screen) and
                 e.drawn_cols == screen.cols and m.col < e.frame.cols and
-                m.row < screen.rows and m.row >= screen.rows -| e.frame.rows)
+                m.row >= origin and m.row - origin < e.frame.rows)
             {
                 e.pressed = null;
                 var local = m;
-                local.row -= screen.rows -| e.frame.rows;
+                local.row -= origin;
                 if (e.modal) |modal| if (modal.active(modal.ctx))
                     return modal.event(modal.ctx, .{ .mouse = local });
                 e.palette.mouse(e, local);
@@ -870,6 +895,7 @@ pub const Editor = struct {
 
     /// Start over at a new size, with the transcript laid out for it.
     pub fn resized(e: *Editor, screen: Size) !void {
+        e.panel_origin = null;
         e.discardSelection();
         const t = e.transcript orelse return e.clearScreenAt(screen);
         const page = try t.compose(t.ctx, screen);
@@ -926,7 +952,9 @@ pub const Editor = struct {
     }
 
     pub fn gappedFor(e: *const Editor, screen: Size, content: usize) bool {
-        if (e.transcript == null or e.modalActive() or e.splashActive()) return false;
+        if (e.panel_origin != null) return !e.overlayFrame();
+        if (e.modalActive()) return false;
+        if (e.transcript == null or e.splashActive()) return false;
         const region_ = &e.term.region;
         const least = @max(8, screen.rows / 4);
         return region_.displaced >= least and region_.padding(content) >= least;
@@ -1259,6 +1287,14 @@ pub const Editor = struct {
     /// along with all bytes after them. In output mode Ctrl-C signals.
     pub fn modalActive(e: *const Editor) bool {
         return e.palette.open or (if (e.modal) |modal| modal.active(modal.ctx) else false);
+    }
+
+    pub fn overlayFrame(e: *const Editor) bool {
+        return e.frame_placement != .bottom;
+    }
+
+    pub fn panelCursor(e: *const Editor, cursor: Position) Position {
+        return .{ .row = e.panel_origin.? + cursor.row, .col = cursor.col };
     }
 
     fn splashActive(e: *const Editor) bool {
@@ -1969,6 +2005,45 @@ pub const Editor = struct {
         unreachable; // every cursor position belongs to a row
     }
 
+    /// A panel borrows the whole region without scrolling permanent rows
+    /// into history. Split the transcript around the panel, reserving
+    /// the last rows for live output the caller is about to append.
+    pub fn beginPanel(e: *Editor, screen: Size, live: usize) !*Writer {
+        const r = e.region();
+        const height = @max(1, screen.rows);
+        if (e.panel_origin == null or r.anchor == null or r.anchor.?.span != height) {
+            try e.w.writeAll("\x1b[H");
+            r.reset();
+            r.anchorAt(height, height);
+        }
+        const w = r.begin();
+        const room = height -| live -| e.frame.rows;
+        const origin = e.frame_placement.origin(height -| live, e.frame.rows);
+        e.panel_origin = origin;
+        var page: Transcript.Page = .{ .bytes = "", .rows = 0, .full = false };
+        if (room > 0) if (e.transcript) |t| if (t.snapshot) |snapshot| {
+            page = try snapshot(t.ctx, screen, room);
+        };
+        // Snapshot rows end in newlines. Keep the latest rows below the
+        // panel when the transcript is shorter than the available space.
+        const below = room - origin;
+        const above_rows = page.rows -| below;
+        var lines = std.mem.splitScalar(u8, page.bytes, '\n');
+        for (0..above_rows) |_| {
+            try w.writeAll(lines.next().?);
+            try w.writeByte('\n');
+        }
+        try w.splatByteAll('\n', origin - above_rows);
+        try e.writeDraft(w);
+        if (page.rows > above_rows) {
+            try w.writeByte('\n');
+            const rest = lines.rest();
+            try w.writeAll(std.mem.cutSuffix(u8, rest, "\n") orelse rest);
+        }
+        try w.splatByteAll('\n', (below -| page.rows) + @intFromBool(live > 0));
+        return w;
+    }
+
     fn draw(e: *Editor, full: bool) !void {
         const screen = terminal.size();
         // Terminal reflow makes the old rows unreachable by counting, so a
@@ -2008,6 +2083,10 @@ pub const Editor = struct {
         // rows that changed, so a draft growing into the gap costs the
         // composer rows it was going to rewrite anyway. The full draw
         // that leaves scrollback carries none.
+        if (!full and e.overlayFrame()) {
+            _ = try e.beginPanel(screen, 0);
+            return e.term.region.present(e.w, e.panelCursor(cursor));
+        }
         const pad = if (full) 0 else e.term.region.padding(e.frame.rows);
         const w = e.term.region.begin();
         for (0..pad) |_| try w.writeByte('\n');
@@ -2054,9 +2133,17 @@ pub const Editor = struct {
         e.pulse_shown = false;
         const screen_rows = @max(1, screen.rows);
         const cols = screen.usable();
-        if (!full) if (e.modal) |modal| if (modal.active(modal.ctx))
-            return modal.render(modal.ctx, &e.frame, .{ .cols = cols, .rows = screen_rows });
-        if (!full and e.palette.open) return e.palette.draw(e, cols, screen_rows);
+        // Resolve once per frame. Mouse events use the final, displayed origin.
+        e.frame_placement = .bottom;
+        const panel_rows = screen_rows - @min(4, screen_rows -| 10);
+        if (!full) if (e.modal) |modal| if (modal.active(modal.ctx)) {
+            e.frame_placement = modal.placement(modal.ctx);
+            return modal.render(modal.ctx, &e.frame, .{ .cols = cols, .rows = if (e.overlayFrame()) panel_rows else screen_rows });
+        };
+        if (!full and e.palette.open) {
+            e.frame_placement = e.palette.placement;
+            return e.palette.draw(e, cols, if (e.overlayFrame()) panel_rows else screen_rows);
+        }
         // The splash takes the top rows only while the composer still
         // has a working screen under it. A short terminal or a draft
         // that needs the room gets the ordinary prompt instead.
@@ -2298,6 +2385,7 @@ fn drawChoice(view: View, y: usize, choice: Choice, name_width: usize, selected:
 }
 
 const CommandPalette = struct {
+    placement: Modal.Placement = .top,
     open: bool = false,
     query: TextInput = .{},
     matches: std.ArrayList(Choice) = .empty,

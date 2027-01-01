@@ -719,6 +719,7 @@ fn listLeft(rows: *std.ArrayList(Row), a: Allocator, left: []const snapshot.Left
 
 /// What `/undo` is about to do, over the composer.
 pub const Confirm = struct {
+    placement: tui.Modal.Placement = .top,
     arena: std.heap.ArenaAllocator,
     open: bool = false,
     /// Left for the session loop, which can write to the transcript.

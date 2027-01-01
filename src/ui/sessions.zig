@@ -331,6 +331,7 @@ const dim: tui.Style = .{ .dim = true };
 
 /// `/resume`, over the composer.
 pub const Picker = struct {
+    placement: tui.Modal.Placement = .top,
     arena: std.heap.ArenaAllocator,
     open: bool = false,
     /// Left for the session loop, which can redraw the transcript.

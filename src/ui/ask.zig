@@ -247,6 +247,7 @@ pub const Shown = struct {
 };
 
 pub const Queue = struct {
+    placement: tui.Modal.Placement = .bottom,
     gpa: ?Allocator = null,
     current: ?Request = null,
     waiting: std.ArrayList(Request) = .empty,

@@ -504,6 +504,7 @@ const BackgroundTasks = struct {
 /// runs (for `/usage`, `./usage`, `/context`, `./context`), so checking limits
 /// or context never blocks queued prompts, pauses `/goal`, or interrupts work.
 const InfoPanel = struct {
+    placement: tui.Modal.Placement = .top,
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
     open: bool = false,
@@ -762,16 +763,42 @@ const ModalRouter = struct {
     plans: *PlanWarm,
 
     fn modal(self: *ModalRouter) tui.Modal {
-        return .{ .ctx = self, .submit = submit, .queue_submit = queueSubmit, .active = active, .polling = polling, .event = event, .render = render };
+        return .{ .ctx = self, .submit = submit, .queue_submit = queueSubmit, .active = active, .placement = placement, .polling = polling, .event = event, .render = render };
     }
 
     fn cast(ctx: *anyopaque) *ModalRouter {
         return @ptrCast(@alignCast(ctx));
     }
 
+    // Focus order is independent of where the visible widget wants to sit.
+    const Layer = union(enum) {
+        settings: tui.Modal,
+        picker: *sessions.Picker,
+        undo: *undo_mod.Confirm,
+        review: *Review,
+        info: *InfoPanel,
+        question: *@import("ask.zig").Queue,
+    };
+
+    fn front(self: *ModalRouter) ?Layer {
+        if (self.settings.active(self.settings.ctx)) return .{ .settings = self.settings };
+        if (self.picker.open) return .{ .picker = self.picker };
+        if (self.undo.open) return .{ .undo = self.undo };
+        if (self.review.open) return .{ .review = self.review };
+        if (self.info.open) return .{ .info = self.info };
+        if (self.out.questions.active()) return .{ .question = &self.out.questions };
+        return null;
+    }
+
     fn active(ctx: *anyopaque) bool {
-        const self = cast(ctx);
-        return self.settings.active(self.settings.ctx) or self.picker.open or self.undo.open or self.review.open or self.info.open or self.out.questions.active();
+        return cast(ctx).front() != null;
+    }
+
+    fn placement(ctx: *anyopaque) tui.Modal.Placement {
+        return switch (cast(ctx).front().?) {
+            .settings => |s| s.placement(s.ctx),
+            inline else => |widget| widget.placement,
+        };
     }
 
     fn polling(ctx: *anyopaque) bool {
@@ -880,8 +907,9 @@ const ModalRouter = struct {
     // stealing input halfway through a login.
     fn event(ctx: *anyopaque, ev: tui.Event) anyerror!void {
         const self = cast(ctx);
-        const s = self.settings;
-        if (s.active(s.ctx)) {
+        const layer = self.front() orelse return;
+        if (layer == .settings) {
+            const s = layer.settings;
             const before = theme.current();
             try s.event(s.ctx, ev);
             if (self.overlay.christmas_changed) {
@@ -906,27 +934,23 @@ const ModalRouter = struct {
             if (!s.active(s.ctx) and (self.agent.rulesNoteWaiting() or self.overlay.pending_prompt != null)) self.ed.term.woken = true;
             return;
         }
-        if (self.picker.open) {
-            try self.picker.handle(ev);
-            // Ends `readLine` as a message would, so the loop can act.
-            if (self.picker.chosen != null) self.ed.term.woken = true;
-            return;
+        switch (layer) {
+            .settings => unreachable,
+            .picker => |picker| {
+                try picker.handle(ev);
+                if (picker.chosen != null) self.ed.term.woken = true;
+            },
+            .undo => |undo| {
+                undo.handle(ev);
+                if (undo.chosen) self.ed.term.woken = true;
+            },
+            .review => |review| {
+                try review.handle(ev);
+                if (review.chosen) self.ed.term.woken = true;
+            },
+            .info => |info| info.handle(ev),
+            .question => |question| try question.handle(ev),
         }
-        if (self.undo.open) {
-            self.undo.handle(ev);
-            if (self.undo.chosen) self.ed.term.woken = true;
-            return;
-        }
-        if (self.review.open) {
-            try self.review.handle(ev);
-            if (self.review.chosen) self.ed.term.woken = true;
-            return;
-        }
-        if (self.info.open) {
-            self.info.handle(ev);
-            return;
-        }
-        return self.out.questions.handle(ev);
     }
 
     /// A picked model moves the session, at once when it's idle and before
@@ -963,14 +987,10 @@ const ModalRouter = struct {
     }
 
     fn render(ctx: *anyopaque, canvas: *tui.Canvas, size: tui.Size) anyerror!tui.Position {
-        const self = cast(ctx);
-        const s = self.settings;
-        if (s.active(s.ctx)) return s.render(s.ctx, canvas, size);
-        if (self.picker.open) return self.picker.draw(canvas, size);
-        if (self.undo.open) return self.undo.draw(canvas, size);
-        if (self.review.open) return self.review.draw(canvas, size);
-        if (self.info.open) return self.info.draw(canvas, size);
-        return self.out.questions.draw(canvas, size);
+        return switch (cast(ctx).front().?) {
+            .settings => |s| s.render(s.ctx, canvas, size),
+            inline else => |widget| widget.draw(canvas, size),
+        };
     }
 };
 

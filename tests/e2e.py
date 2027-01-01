@@ -4339,8 +4339,8 @@ send("/settings\r")
 opened = pump(settle=.6)
 send(b"\x1b")
 lines = pump("Ask cinnamon…", settle=.6)
-check("closing a full-screen panel brings the transcript back",
-      not any("tall line 29" in x for x in opened)
+check("settings leaves conversation below and Esc restores the composer",
+      "Settings" in opened[0] and any("tall line 29" in x for x in opened[-4:])
       and any("tall line 29" in x for x in lines[8:12]) and lines[12].startswith("╭"), (opened, lines))
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 80, 0, 0))
 screen.resize(10)
@@ -5407,6 +5407,8 @@ screen = Screen(20, 80)
 pump("Ask cinnamon…")
 send("ask me\r")
 lines = pump("Which release should I prepare?")
+check("m.ask stays at the bottom of the terminal",
+      lines[-1].startswith("╰") and any("Which release should I prepare?" in x for x in lines[-10:]), lines)
 check("m.ask draws choices in the composer and search can find it",
       any("1. stable" in x for x in lines) and any("2. preview" in x for x in lines)
       and any("Type another answer" in x for x in lines)
@@ -5475,7 +5477,9 @@ time.sleep(.4)
 lines = pump()
 settings_kept_keyboard = any("Provider login" in x for x in lines)
 send(b"\x1b")
-pump("Question behind settings?")
+lines = pump("Question behind settings?")
+check("a question waiting behind settings returns to the bottom",
+      lines[-1].startswith("╰") and any("Question behind settings?" in x for x in lines[-10:]), lines)
 send("\r")
 pump("Settings question done.")
 check("settings keeps the keyboard and the question waits behind it",
