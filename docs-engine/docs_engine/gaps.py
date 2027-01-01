@@ -56,6 +56,8 @@ Rules:
 - Include a feature only when the source or page shows how a user reaches it: a command, key, setting or visible result. "Opt-in", "experimental" or test-only code with no switch shown is not for users, so leave it out.
 - Don't reword text that is already right, and don't drop facts from it.
 - Say what it is for, then how to use it, with a real command when the source shows one. Leave out implementation.
+- Open a new page with what the feature does for the reader and the full command that starts it. Never show a flag or file format without the command that reads it.
+- Don't restate source comments, validation rules or algorithms. Explain what the reader does and sees.
 - Short sentences, plain words, sections with ## headings. No marketing, no introduction about the page itself.
 - "old" is copied exactly from the page and occurs there once. To add a section, repeat a nearby line in "new".
 - The body is MDX without frontmatter or a # title: put code, braces and angle brackets in backticks or fenced blocks.
