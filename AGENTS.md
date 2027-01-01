@@ -62,10 +62,11 @@ until the local workflow is reliable.
 
 ## Building and testing
 
-Local runs are the only gate for code, because CI never runs `zig build test`
-or anything in `tests/`. Its docs workflow checks and publishes the site
-when a push to `main` touches the README, `docs/`, or a source file the
-docs read (or on demand), and the weekly model-radar workflow tests only
+Local runs are the only gate for code, because CI runs `zig build test` only
+when a release is tagged, and nothing in `tests/`. Its docs workflow checks
+and publishes the site when a push to `main` touches the README, `docs/`, or a
+source file the docs read (or on demand), and the weekly model-radar workflow
+tests only
 `scripts/model_radar.zig` before refreshing its percentiles.
 
 Start a Zig change with `zig build test`, which runs the unit tests for the
