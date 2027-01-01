@@ -37,6 +37,8 @@ The dependency direction stays deliberately flat: startup builds the agent, the 
 3. **Run calls.** Parse each call for the active harness, emit its display form, execute it, and collect a `tools.Result`. Calls within one reply run in order; independent commands and subagents run concurrently only when an `execute` script schedules them with `m.parallel`.
 4. **Continue or finish.** Append all results and request another reply if calls ran. A reply without calls finishes the turn.
 
+With an active goal, a clarification check can start before the tool calls run and finish after their results are appended. A reply without tool calls can also be checked for clarification before the agent checks whether the goal is complete.
+
 Overflow recovery, truncation handling, and compaction wrap this loop rather than living inside individual providers. Scratch storage resets between rounds while the serialized conversation prefix stays intact for the next request.
 
 ## Tool execution
