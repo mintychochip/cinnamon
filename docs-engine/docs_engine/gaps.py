@@ -375,18 +375,21 @@ def _record(runner: str, trigger: str, started: float, **fields: Any) -> dict[st
     }
 
 
-def run_gap_cycle(cfg: DocsConfig, trigger: str = "gaps", topic: str | None = None) -> dict[str, Any]:
+def run_gap_cycle(
+    cfg: DocsConfig, trigger: str = "gaps", topic: str | None = None, only: set[str] | None = None
+) -> dict[str, Any]:
     """Sort new uncovered files and stage drafts for the user-facing ones, within the limits.
 
     With `topic`, redo only that page's draft, replacing one that is waiting.
+    `only` limits the search to some paths, for a checkout without saved verdicts.
     """
     from .worker import append_run, calls_left_today, load_runs
 
     started = time.monotonic()
-    found = find_uncovered(cfg)
+    found = {p: f for p, f in find_uncovered(cfg).items() if only is None or p in only}
     state = load_gaps(cfg)
     state["files"] = {p: e for p, e in state["files"].items() if p in found}
-    result: dict[str, Any] = {"uncovered": len(found), "sorted": 0, "staged": [], "waiting": [], "errors": []}
+    result: dict[str, Any] = {"uncovered": len(found), "sorted": 0, "staged": [], "waiting": [], "errors": [], "failed": False}
 
     def needs_sorting(path: str) -> bool:
         entry = state["files"].get(path)
@@ -401,7 +404,7 @@ def run_gap_cycle(cfg: DocsConfig, trigger: str = "gaps", topic: str | None = No
         room -= calls
         _save_gaps(cfg, state)
         user = sum(1 for p in todo if state["files"].get(p, {}).get("verdict") == "user")
-        result |= {"sorted": len(todo), "errors": errors}
+        result |= {"sorted": len(todo), "errors": errors, "failed": bool(errors)}
         append_run(cfg, _record("srn", trigger, started, kind="sort", runner_calls=calls, errors=errors,
                                 title=f"Sorted {len(todo)} uncovered files: {user} user-facing"))
 
@@ -441,6 +444,7 @@ def run_gap_cycle(cfg: DocsConfig, trigger: str = "gaps", topic: str | None = No
         fields: dict[str, Any] = {"kind": "draft", "title": f"Draft for {target}", "runner_calls": 1}
         if isinstance(draft, Exception):  # The call failed, so leave the topic to be tried again.
             result["errors"].append(f"{target}: {draft}")
+            result["failed"] = True
             append_run(cfg, _record("srn", trigger, started, **fields, errors=[str(draft)], verify_ok=False))
             continue
         problem, diff = draft.get("problem", ""), ""

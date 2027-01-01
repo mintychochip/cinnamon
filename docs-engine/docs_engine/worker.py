@@ -430,6 +430,8 @@ def run_worker_cycle(
     by_status: dict[str, list[str]] = {"up_to_date": [], "rejected": [], "skipped": []}
     errors: list[str] = []
     deferred: list[str] = []
+    failed: list[str] = []
+    notes: dict[str, str] = {}
     runner_calls = 0
     changes: dict[str, bytes] = {}
     changed_files = explicit_changed or []
@@ -494,6 +496,10 @@ def run_worker_cycle(
                 updated_slugs.append(r.slug)
             elif r.status in by_status:
                 by_status[r.status].append(r.slug)
+            if r.status == "updated":
+                notes[r.slug] = r.reason
+            if r.status == "error":
+                failed.append(r.slug)
             if r.status in {"rejected", "error"}:
                 errors.append(f"{r.slug}: {r.reason}")
         _count_attempts(cfg, facts, by_status["rejected"])
@@ -591,6 +597,9 @@ def run_worker_cycle(
         "rejected": by_status["rejected"],
         "skipped": by_status["skipped"],
         "deferred": deferred,
+        "failed": failed,
+        "notes": notes,
+        "git_head": git_head(cfg.root),
         "runner_calls": runner_calls,
         "errors": errors,
         "verify_ok": bool(verify_report["ok"]),

@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import shlex
+import sys
 
+from .ci import CiError, run_ci
 from .config import load_config
 from .daemon import (
     DispatcherDaemon,
@@ -90,6 +92,12 @@ def main(argv: list[str] | None = None) -> int:
     p_gaps.add_argument("--draft", action="store_true", help="Sort new files with srn and stage drafts for review")
     p_gaps.add_argument("--topic", metavar="PAGE", help="With --draft, redo only this page's draft")
     p_gaps.add_argument("--trigger", default="gaps")
+
+    p_ci = sub.add_parser("ci", help="Update docs for BASE...HEAD in a clean checkout and write a pull request body")
+    p_ci.add_argument("--base", required=True, help="Last commit whose source changes are already handled")
+    p_ci.add_argument("--provider", default="", help="srn provider (default: docs.json)")
+    p_ci.add_argument("--model", default="", help="srn model for --provider")
+    p_ci.add_argument("--body", type=Path, required=True, help="Where to write the pull request body")
 
     # Foreground dispatcher + webhook HTTP server
     p_serve = sub.add_parser("serve", help="Run foreground watcher, webhook API, and live viewer server")
@@ -225,6 +233,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         print("DOCSYNC_RESULT:" + json.dumps(record, ensure_ascii=False))
         return 0 if record["verify_ok"] else 1
+
+    if args.cmd == "ci":
+        try:
+            body = run_ci(cfg, args.base, provider=args.provider, model=args.model)
+        except CiError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        args.body.write_text(body, encoding="utf-8")
+        print(body)
+        return 0
 
     if args.cmd == "gaps":
         if args.draft:

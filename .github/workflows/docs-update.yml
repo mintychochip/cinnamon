@@ -1,0 +1,116 @@
+name: Update docs
+# Opens one pull request with doc edits for source that landed on main. While
+# that request is open nothing runs; merging it triggers a catch-up run.
+# Setup: see docs-engine/README.md.
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/**
+      - README.md
+      - docs/content/**
+      - docs-engine/**
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: docs-update
+  cancel-in-progress: false
+jobs:
+  # Holds the model key and can't write to the repository.
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      ready: ${{ steps.update.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide whether to run
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_KEY: ${{ secrets.DOCS_API_KEY != '' }}
+          PROVIDER: ${{ vars.DOCS_PROVIDER }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ $HAS_KEY != true || -z $PROVIDER ]]; then
+            echo "::notice::Skipped: set the DOCS_API_KEY secret and DOCS_PROVIDER variable"; exit 0
+          fi
+          open=$(gh pr list --base main --head docs/auto-update --state open --json number --jq length)
+          if [[ $open != 0 ]]; then echo "::notice::Skipped: a docs pull request is already open"; exit 0; fi
+          git fetch -q origin '+refs/docs-sync/*:refs/docs-sync/*'
+          for base in refs/docs-sync/main "$BEFORE" HEAD~1; do
+            if [[ -n $base ]] && sha=$(git rev-parse -q --verify "$base^{commit}") && git merge-base --is-ancestor "$sha" HEAD; then
+              echo "base=$sha" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          done
+          echo "::error::No earlier commit to compare with"; exit 1
+      - if: steps.gate.outputs.base
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - if: steps.gate.outputs.base
+        run: npm --prefix docs ci --ignore-scripts
+      - name: Install srn
+        if: steps.gate.outputs.base
+        env:
+          # Release v0.1.0 was packed under the project's earlier name.
+          URL: https://github.com/mintychochip/sairen/releases/download/v0.1.0/cinnamon-linux-x64.tar.gz
+          SHA256: 68604d47569cb03500aa3db527af41c8a532ad3333112fc9d73ed56d8bf8b97a
+        run: |
+          curl -fsSL "$URL" -o "$RUNNER_TEMP/srn.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/srn.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/srn.tar.gz" -C "$RUNNER_TEMP/bin"
+          ln -s "$(find "$RUNNER_TEMP/bin" -type f -name cinnamon | head -1)" "$RUNNER_TEMP/bin/srn"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Update the docs
+        id: update
+        if: steps.gate.outputs.base
+        env:
+          DOCS_API_KEY: ${{ secrets.DOCS_API_KEY }}
+          PROVIDER: ${{ vars.DOCS_PROVIDER }}
+          MODEL: ${{ vars.DOCS_MODEL }}
+          BASE: ${{ steps.gate.outputs.base }}
+        run: |
+          srn login "$PROVIDER" --api-key-env DOCS_API_KEY
+          mkdir out
+          python3 docs-engine/docsync ci --base "$BASE" --provider "$PROVIDER" --model "$MODEL" --body out/body.md
+          cat out/body.md >> "$GITHUB_STEP_SUMMARY"
+          git add -A -- docs/content docs/lib docs-engine/docs.json
+          git diff --cached --binary > out/docs.patch
+          echo ready=true >> "$GITHUB_OUTPUT"
+      - if: steps.update.outputs.ready
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs-update
+          path: out
+          retention-days: 7
+  # Can write to the repository and never sees the model key.
+  publish:
+    needs: write
+    if: needs.write.outputs.ready == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs-update
+          path: ${{ runner.temp }}/out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: docs-engine/ci/publish.sh "$RUNNER_TEMP/out/docs.patch" "$RUNNER_TEMP/out/body.md" "$GITHUB_SHA"

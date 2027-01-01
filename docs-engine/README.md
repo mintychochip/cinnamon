@@ -46,6 +46,23 @@ After each update run, the daemon looks for files under `extractors.gaps.roots` 
 
 `docsync gaps` lists uncovered files and how each was sorted; `docsync gaps --draft` runs the search now, and `--topic PAGE` redoes one draft.
 
+## Updates on GitHub
+
+`.github/workflows/docs-update.yml` opens one pull request with doc edits when source lands on `main`. It updates affected pages and drafts docs for files added since the last processed commit; older uncovered files stay with the local daemon.
+
+Setup, once:
+
+1. Add a repository secret `DOCS_API_KEY` with a model provider's API key. Account sign-ins such as ChatGPT or Claude plans don't work here.
+2. Add a repository variable `DOCS_PROVIDER` with that provider's ID from `srn providers`, and optionally `DOCS_MODEL`.
+3. In Settings > Actions > General, turn on "Allow GitHub Actions to create and approve pull requests".
+
+Without the secret and variable, the workflow does nothing.
+
+- While its pull request is open, nothing runs. Merging it starts a run for everything that landed meanwhile. After closing one unmerged, the next push carries on, and the closed edits aren't made again.
+- `refs/docs-sync/main` marks the last processed commit. It moves only after the pull request opens, so a failed run loses nothing.
+- The job with the API key can't write to the repository, and the job that can write never sees the key. Pull requests, including those from forks, never start it.
+- `ci_max_pages` in `docs.json` caps the pages per run. Pages over the cap are listed in the pull request.
+
 Mark generated blocks in MDX with `{/* docs-engine:auto:settings */}` … `{/* /docs-engine:auto:settings */}`.
 
 ## Commands
