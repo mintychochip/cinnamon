@@ -1322,6 +1322,7 @@ fn unixNow(io: Io) i64 {
 }
 
 test "a process waiting on the store lock reuses the refreshed token" {
+    if (platform.is_windows) return error.SkipZigTest; // uses flock
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1392,6 +1393,7 @@ test "a deferred renewal resolves at once and says the token is stale" {
 }
 
 test "loopback callback receives code and state" {
+    if (platform.is_windows) return error.SkipZigTest; // uses Winsock accept + curl
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var server = try Callback.listen(std.testing.io, 0, "/callback");
