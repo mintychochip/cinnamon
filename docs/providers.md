@@ -269,7 +269,11 @@ Esc or Ctrl-C cancels the wait. It gives up at once when the total wait would pa
 minutes or the error contains `insufficient_quota`. A reply that has started
 streaming is never resent. A subagent's waits still count against its script's
 timeout. `CINNAMON_RETRIES` sets the retry count (0–255); `0` disables
-these HTTP retries.
+these HTTP retries. A streaming reply that goes silent for five minutes is
+abandoned, because a provider that stops sending would otherwise be waited on
+forever. `CINNAMON_STALL_MS` sets the deadline in milliseconds; `0` waits
+forever. If nothing had streamed yet, the request is resent like any other
+retry; once the reply started, the turn ends with the reason instead.
 
 ### Output limits
 

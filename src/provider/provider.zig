@@ -662,6 +662,11 @@ const InteractiveRead = struct {
     out: *Output,
     calls: ?CallHook = null,
     race: ?*Race = null,
+    /// No-data deadline for this attempt; 0 waits forever.
+    stall_ms: u32 = 0,
+    last_event: ?i64 = null,
+    /// Set when the deadline above, not the user, ended the wait.
+    stalled: bool = false,
 
     const vtable = blk: {
         var v = std.Io.failing.vtable.*;
@@ -671,6 +676,7 @@ const InteractiveRead = struct {
 
     fn operate(ctx: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
         const self: *InteractiveRead = @ptrCast(@alignCast(ctx.?));
+        if (self.last_event == null) self.last_event = tui.session.milliseconds();
         while (true) {
             if (interrupt.requested()) {
                 if (self.race) |r| r.lose();
@@ -690,7 +696,18 @@ const InteractiveRead = struct {
             } else _ = std.posix.poll(fds[0..2], if (left) |ms| @min(ms, stream_poll_ms) else stream_poll_ms) catch return error.Canceled;
             // A pause in the stream still earns the coalesced preview.
             if (self.calls) |hook| hook.flush(hook.context, false) catch return error.Canceled;
-            if (fds[0].revents != 0) break;
+            if (fds[0].revents != 0) {
+                self.last_event = tui.session.milliseconds();
+                break;
+            }
+            // A stream that goes silent is dead: neither the protocol nor
+            // the operating system ends a 200 that stops sending, so the
+            // reader's deadline does. A running hedge still gets its
+            // chance, because the caller waits for it once this cancels.
+            if (self.stall_ms != 0 and tui.session.milliseconds() - self.last_event.? > self.stall_ms) {
+                self.stalled = true;
+                return error.Canceled;
+            }
             // The primary gets first look above, so a near tie goes to
             // it and the fallback is only read once it's really ahead.
             if (self.race) |r| {
@@ -1266,6 +1283,10 @@ pub const Provider = struct {
     sent: bool = false,
     /// How often one request may be resent after a rate limit or overload.
     retries: u8 = default_retries,
+    /// How long a streaming reply may go silent before the request is
+    /// abandoned; 0 waits forever. Only the response is covered: name
+    /// lookup and TCP connect have no reader to interpose on.
+    stall_ms: u32 = default_stall_ms,
     cache_key_refused: bool = false,
     /// The last request didn't fit the model's context, and nothing came back.
     too_long: bool = false,
@@ -1275,6 +1296,10 @@ pub const Provider = struct {
     pub const default_retries = 5;
     /// Past this much waiting on one request, the error is more useful.
     const max_wait_ms = 120_000;
+    /// Five minutes of streaming silence. Generous on purpose: a gateway
+    /// that buffers a whole reply and flushes it at the end looks silent
+    /// for as long as the model takes, and the env override is for those.
+    pub const default_stall_ms = 300_000;
 
     /// `arena` must outlive the provider.
     pub fn init(gpa: Allocator, arena: Allocator, io: std.Io, config: Config) !Provider {
@@ -1518,7 +1543,7 @@ pub const Provider = struct {
     fn streamInner(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, timing: ?*TimingState, calls: ?CallHook, race: ?*Race) !void {
         var req: http.Client.Request = undefined;
         var response: http.Client.Response = undefined;
-        var input: InteractiveRead = .{ .io = p.client.io, .out = out, .calls = calls, .race = race };
+        var input: InteractiveRead = .{ .io = p.client.io, .out = out, .calls = calls, .race = race, .stall_ms = p.stall_ms };
         while (true) {
             const reused = p.client.connection_pool.free.first != null;
             if (timing) |s| s.timing.connection_reused = reused;
@@ -1588,7 +1613,20 @@ pub const Provider = struct {
             return p.refused(errorMessage(arena, text), null);
         }
 
-        return p.readStream(arena, reader, reply, out, timing, calls, race);
+        p.readStream(arena, reader, reply, out, timing, calls, race) catch |err| {
+            // The reader's deadline ended a silent stream, not the user.
+            // The connection is closed rather than drained, because a
+            // body that never ends would wait out the very stall it hit.
+            if (input.stalled and !interrupt.requested()) {
+                req.connection.?.closing = true;
+                // Nothing was received, so a resend repeats nothing the
+                // user or the history saw. Once content has streamed, the
+                // reply stays half-finished instead, per the policy above.
+                if (!reply.content) p.retryable = true;
+                return p.fail("the provider stopped streaming: no data for {d} seconds", .{p.stall_ms / 1000});
+            }
+            return err;
+        };
     }
 
     fn open(p: *Provider) !http.Client.Request {

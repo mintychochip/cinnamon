@@ -51,6 +51,79 @@ def silent(conn):
     stuck.set()
 
 
+def half_call(conn):
+    """Streams half a tool call, then goes silent with the reply open."""
+    f = conn.makefile("rb")
+    while True:
+        line = f.readline()
+        if not line:
+            return
+        length = 0
+        head = line
+        while line not in (b"\r\n", b""):
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":")[1])
+            line = f.readline()
+        if head.startswith(b"GET"):
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            continue
+        f.read(length)
+        call = {"index": 0, "id": "c1", "type": "function", "function": {
+            "name": "execute", "arguments": json.dumps({"script": "true"})[:12]}}
+        event = {"choices": [{"delta": {"tool_calls": [call]}}]}
+        head_bytes = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        conn.sendall(head_bytes + b"data: " + json.dumps(event).encode() + b"\n\n")
+        stuck.set()
+        return  # never finishes the reply
+
+
+def stalls_first_then_answers(served):
+    """The first reply is a silent 200; later ones complete the turn."""
+    state = {"turns": 0}
+
+    def serve(conn):
+        f = conn.makefile("rb")
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            length = 0
+            head = line
+            while line not in (b"\r\n", b""):
+                if line.lower().startswith(b"content-length:"):
+                    length = int(line.split(b":")[1])
+                line = f.readline()
+            if head.startswith(b"GET"):
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                continue
+            f.read(length)
+            state["turns"] += 1
+            posts.append(length)
+            if state["turns"] == 1:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                             b"Connection: close\r\n\r\n")
+                stuck.set()
+                return  # silent until the watchdog gives up
+            served(conn, state["turns"])
+    return serve
+
+
+def complete(conn, turn=None):
+    """Answers one request: a tool call on odd turns, a plain reply after."""
+    if turn is None or turn % 2 == 1:
+        delta = {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {
+            "name": "execute", "arguments": json.dumps({"script": "true"})}}]}
+        finish = "tool_calls"
+    else:
+        delta = {"content": "done"}
+        finish = "stop"
+    event = {"choices": [{"delta": delta, "finish_reason": finish}]}
+    body = b"data: " + json.dumps(event).encode() + b"\n\ndata: [DONE]\n\n"
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                 b"Connection: close\r\n\r\n" + body)
+    conn.close()
+
+
 def half_reader(conn):
     """Answers one turn with a huge tool call, then stops reading its echo."""
     f = conn.makefile("rb")
@@ -80,8 +153,9 @@ def half_reader(conn):
                      b"Content-Length: %d\r\n\r\n" % len(body) + body)
 
 
-def case(name, url):
+def case(name, url, extra_env=None, expect=None):
     stuck.clear()
+    posts.clear()
     tmp = Path(tempfile.mkdtemp(prefix="cinnamon-stall-test-")).resolve()
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("CINNAMON_", "GIT_", "XDG_")) and "API_KEY" not in k}
@@ -89,6 +163,7 @@ def case(name, url):
                XDG_RUNTIME_DIR=str(tmp / "runtime"), TMUX_TMPDIR=str(tmp), CINNAMON_TRACE="0",
                CINNAMON_RETRIES="0", CINNAMON_DECIDER="off", CINNAMON_CLASSIFY="off", TERM="xterm-256color",
                OPENROUTER_API_KEY="mock-key")
+    env.update(extra_env or {})
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 90, 0, 0))
     proc = subprocess.Popen([CINNAMON, "--base-url", url, "--model", "mock-1", "go"], cwd=tmp, env=env,
@@ -122,6 +197,13 @@ def case(name, url):
         os.write(master, b"zqj")
         if not until(lambda: all(c in seen[mark:] for c in (b"z", b"q", b"j")), 5):
             raise AssertionError(f"{name}: frozen, typing wasn't echoed: {bytes(seen[mark:])!r}")
+        if expect is not None:
+            # The watchdog must end the wait on its own, one way or the other.
+            if not until(lambda: expect(bytes(seen)), 30):
+                raise AssertionError(f"{name}: the stall never resolved: "
+                                     f"{re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', bytes(seen))[-900:].decode(errors='replace')!r}")
+            print(f"ok {name}")
+            return
         os.write(master, b"\x03")
         mark = len(seen)
         if not until(lambda: b"nterrupted" in seen[mark:], 5):
@@ -135,10 +217,18 @@ def case(name, url):
 
 
 failed = 0
-for name, url in (("silent TLS handshake", f"https://127.0.0.1:{listener(silent)}/v1"),
-                  ("stalled upload", f"http://127.0.0.1:{listener(half_reader)}/v1")):
+for name, url, extra_env, expect in (
+    ("silent TLS handshake", f"https://127.0.0.1:{listener(silent)}/v1", None, None),
+    ("stalled upload", f"http://127.0.0.1:{listener(half_reader)}/v1", None, None),
+    ("silent mid-stream tool call", f"http://127.0.0.1:{listener(half_call)}/v1",
+     {"CINNAMON_STALL_MS": "2000", "CINNAMON_RETRIES": "0"},
+     lambda seen: b"stopped streaming" in seen),
+    ("silent 200 is resent", f"http://127.0.0.1:{listener(stalls_first_then_answers(complete))}/v1",
+     {"CINNAMON_STALL_MS": "2000", "CINNAMON_RETRIES": "2"},
+     lambda seen: b"done" in seen and len(posts) >= 2),
+):
     try:
-        case(name, url)
+        case(name, url, extra_env, expect)
     except AssertionError as e:
         failed += 1
         print(f"FAIL {e}")

@@ -649,6 +649,9 @@ pub fn main(init: std.process.Init) !u8 {
     if (init.environ_map.get("CINNAMON_RETRIES")) |text|
         provider.retries = std.fmt.parseInt(u8, text, 10) catch
             return usageError(err, "CINNAMON_RETRIES must be a number from 0 to 255, not {s}", .{text});
+    if (init.environ_map.get("CINNAMON_STALL_MS")) |text|
+        provider.stall_ms = std.fmt.parseInt(u32, text, 10) catch
+            return usageError(err, "CINNAMON_STALL_MS must be a number of milliseconds, not {s}", .{text});
     const depth = if (init.environ_map.get("CINNAMON_AGENT_DEPTH")) |text|
         std.fmt.parseInt(u8, text, 10) catch 0
     else
