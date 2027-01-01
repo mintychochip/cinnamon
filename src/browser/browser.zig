@@ -686,6 +686,7 @@ test "API key prefixes are redacted and capture-key parses safely" {
 }
 
 test "saveCapturedKey verifies against local mock server without overwriting on reject or error" {
+    if (platform.is_windows) return error.SkipZigTest; // spawns python3 loopback server helper
     const testing = std.testing;
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

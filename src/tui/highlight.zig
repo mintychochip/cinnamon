@@ -519,7 +519,7 @@ pub fn localTarget(raw: []const u8) ?[]const u8 {
     if (std.mem.findAny(u8, s, "#?")) |at| s = s[0..at];
     s = withoutLine(s) orelse return null;
     if (s.len == 0) return null;
-    for (s) |c| if (c < ' ' or c == 0x7f or c == ':') return null;
+    for (s, 0..) |c, i| if (c < ' ' or c == 0x7f or (c == ':' and !(i == 1 and std.ascii.isAlphabetic(s[0])))) return null;
     return s;
 }
 

@@ -41,7 +41,9 @@ pub fn sample(io: Io, path: Str) Stamp {
         else => .invalid,
     };
     if (entry.kind != .file or entry.size > limit) return .invalid;
-    const file: Io.File = .{
+    const file: Io.File = if (comptime platform.is_windows)
+        dir.openFile(io, name, .{}) catch return .invalid
+    else .{
         .handle = platform.fileHandle(posix.openat(platform.fdOfHandle(dir.handle), name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return .invalid),
         .flags = .{ .nonblocking = true },
     };
@@ -163,9 +165,11 @@ test "observe contents without following links" {
     defer large.close(io);
     try large.setLength(io, limit + 1);
     try expect(sample(io, root ++ "large") == .invalid);
-    const linux = @import("platform").linux;
-    try expect(linux.mknodat(platform.fdOfHandle(tmp.dir.handle), "fifo", linux.S.IFIFO | 0o600, 0) == 0);
-    try expect(sample(io, root ++ "fifo") == .invalid);
+    if (comptime !platform.is_windows) {
+        const linux = @import("platform").linux;
+        try expect(linux.mknodat(platform.fdOfHandle(tmp.dir.handle), "fifo", linux.S.IFIFO | 0o600, 0) == 0);
+        try expect(sample(io, root ++ "fifo") == .invalid);
+    }
     try tmp.dir.symLink(io, "a", "link", .{});
     try tmp.dir.symLink(io, ".", "dir", .{});
     for ([_]Str{ root ++ "link", root ++ "dir/a", root ++ "../x", "/dev/null" }) |bad| try expect(sample(io, bad) == .invalid);
