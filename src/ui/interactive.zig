@@ -1003,6 +1003,7 @@ const ModalRouter = struct {
         }
         if (try self.claimInfo(trimmed)) return true;
         if (std.mem.eql(u8, trimmed, "/theme") or std.mem.eql(u8, trimmed, "./theme")) {
+            _ = theme.setTerminalBackground(self.ed.term.background);
             self.overlay.signed_out = self.connection.problem != null;
             self.overlay.active_label = self.connection.label;
             const before = theme.current();
@@ -1740,6 +1741,12 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             try w.flush();
         }
         try tellRules(agent, &printer);
+        if (theme.setTerminalBackground(ed.term.background)) {
+            if (saved.theme) |id| if (std.mem.eql(u8, id, theme.custom_id) and !settings.open) {
+                _ = try ed.composeDraft(tui.size());
+                ed.screen_dirty = true;
+            };
+        }
         if (!settings.open) {
             var theme_err: [256]u8 = undefined;
             switch (theme.refreshCustom(gpa, agent.io, connection.auth.env, &theme_err)) {
@@ -2218,10 +2225,17 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         try footer.apply(&ed, connection, agent);
         try tellRules(agent, &printer);
         if (theming) {
+            _ = theme.setTerminalBackground(ed.term.background);
             const start = std.mem.findAny(u8, sent, " \t") orelse sent.len;
             const vibe = std.mem.trim(u8, sent[start..], " \t");
             const tpath = try theme.path(plugin_arena.allocator(), connection.auth.env);
-            const request = try themeVibePrompt(plugin_arena.allocator(), tpath, vibe);
+            const request = try themeVibePromptFor(
+                plugin_arena.allocator(),
+                tpath,
+                vibe,
+                theme.terminalBackground(),
+                theme.parseColorFgBg(connection.auth.env.get("COLORFGBG")),
+            );
             if (agent.empty()) store.entitle(sent);
             if (try turnTyped(agent, &ed, &goal, &history, request, sent, .user)) {
                 unsent = null;
@@ -2232,7 +2246,26 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         theme.use(t);
                         _ = try ed.composeDraft(tui.size());
                         ed.screen_dirty = true;
-                        try printer.commit(&.{ .{ .text = "  Theme ", .style = dim }, .{ .text = t.name }, .{ .text = " applied", .style = dim } }, .words);
+                        const term_bg = theme.terminalBackground();
+                        const report = theme.wcagEffective(t, term_bg);
+                        var note_buf: [160]u8 = undefined;
+                        if (term_bg) |tbg| if (theme.polarityMismatch(t.base, tbg)) {
+                            var tbg_hex: [7]u8 = undefined;
+                            const note = std.fmt.bufPrint(&note_buf, " · {t} theme on {t} terminal {s}", .{
+                                theme.polarityOf(t.base),
+                                theme.polarityOf(tbg),
+                                theme.formatHex(tbg, &tbg_hex),
+                            }) catch "";
+                            try printer.commit(&.{ .{ .text = "  Theme ", .style = dim }, .{ .text = t.name }, .{ .text = " applied", .style = dim }, .{ .text = note, .style = .{ .fg = .yellow } } }, .words);
+                            try ed.blankLine();
+                            try w.flush();
+                            continue;
+                        };
+                        const note = if (report.passesAA())
+                            std.fmt.bufPrint(&note_buf, " · WCAG {s} (min {d:.1}:1)", .{ report.grade(), report.worstRatio() }) catch ""
+                        else
+                            std.fmt.bufPrint(&note_buf, " · WCAG fail: {s} {d:.1}:1 (need 4.5)", .{ report.worstName(), report.worstRatio() }) catch "";
+                        try printer.commit(&.{ .{ .text = "  Theme ", .style = dim }, .{ .text = t.name }, .{ .text = " applied", .style = dim }, .{ .text = note, .style = if (report.passesAA()) dim else .{ .fg = .yellow } } }, .words);
                         try ed.blankLine();
                         try w.flush();
                     },
@@ -2805,6 +2838,33 @@ fn mailPrompt(arena: Allocator, messages: []const inbox.Message, how: []const u8
 pub const verify_prompt = "Verification only. Inspect the current implementation and run targeted, non-destructive m.verify LABEL COMMAND checks. Do not edit files, fix issues or change settings. Treat earlier completion claims as unverified. Report findings, failing checks and anything not exercised. Do not emit a goal verdict.\nScope: ";
 
 pub fn themeVibePrompt(allocator: Allocator, file_path: []const u8, vibe: []const u8) ![]u8 {
+    return themeVibePromptFor(allocator, file_path, vibe, null, null);
+}
+
+pub fn themeVibePromptFor(
+    allocator: Allocator,
+    file_path: []const u8,
+    vibe: []const u8,
+    term_bg: ?u24,
+    env_polarity: ?theme.Polarity,
+) ![]u8 {
+    var bg_buf: [160]u8 = undefined;
+    const bg_line: []const u8 = if (term_bg) |bg| blk: {
+        var hex: [7]u8 = undefined;
+        break :blk std.fmt.bufPrint(
+            &bg_buf,
+            "- Detected terminal background: `{s}` ({t}). Match this polarity unless asked otherwise, and ensure WCAG AA (>= 4.5:1) against BOTH `{s}` and `base`.\n",
+            .{ theme.formatHex(bg, &hex), theme.polarityOf(bg), theme.formatHex(bg, &hex) },
+        ) catch "";
+    } else if (env_polarity) |pol|
+        std.fmt.bufPrint(
+            &bg_buf,
+            "- Detected terminal polarity: {t} (from COLORFGBG). Match this polarity unless asked otherwise.\n",
+            .{pol},
+        ) catch ""
+    else
+        "- Match `base` to dark or light based on the description (or ask if unsure).\n";
+
     return std.fmt.allocPrint(
         allocator,
         \\Create or update the user's custom Sairen theme by writing JSON to `{s}`.
@@ -2812,13 +2872,13 @@ pub fn themeVibePrompt(allocator: Allocator, file_path: []const u8, vibe: []cons
         \\
         \\Format:
         \\- Required: `"name"` (short name), `"base"` (`#rrggbb` background), `"accent"` (`#rrggbb` main highlight).
-        \\- Optional: `"about"` (short subtitle) and any explicit `#rrggbb` overrides among `surface`, `text`, `muted`, `red`, `orange`, `yellow`, `green`, `teal`, `cyan`, `blue`, `lavender`, `purple`, `pink`. Any omitted colour is derived automatically from `base` and `accent` with readable contrast.
-        \\- Match `base` to dark or light based on the description; pick distinct, readable colours that fit the mood.
-        \\- Sairen validates and applies `{s}` automatically as soon as this turn finishes. Briefly list the name and key hex colours you chose.
+        \\- Optional: `"about"` (short subtitle) and any explicit `#rrggbb` overrides among `surface`, `text`, `muted`, `red`, `orange`, `yellow`, `green`, `teal`, `cyan`, `blue`, `lavender`, `purple`, `pink`. Any omitted colour is derived automatically from `base` and `accent` to meet WCAG AA contrast.
+        \\{s}- WCAG AA requirement: keep `text`, `muted`, and every explicit foreground hue at >= 4.5:1 contrast ratio (aim for >= 7:1 for `text`).
+        \\- Sairen validates and applies `{s}` automatically as soon as this turn finishes. Briefly list the name, key hex colours, and contrast check.
         \\
         \\Requested vibe: {s}
     ,
-        .{ file_path, file_path, vibe },
+        .{ file_path, bg_line, file_path, vibe },
     );
 }
 

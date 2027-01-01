@@ -87,7 +87,7 @@ A theme is a full palette: the composer, syntax highlighting, links, diffs, usag
 
 ### Custom theme file
 
-Custom themes live in `theme.json` in the same configuration directory as `settings.json` (respecting `SAIREN_CONFIG_DIR` and `XDG_CONFIG_HOME`). Only `base` and `accent` are required; missing hues are derived automatically with readable contrast:
+Custom themes live in `theme.json` in the same configuration directory as `settings.json` (respecting `SAIREN_CONFIG_DIR` and `XDG_CONFIG_HOME`). Only `base` and `accent` are required; missing colours are derived to meet **WCAG AA** contrast (`>= 4.5:1` for `muted` and every foreground hue, targeting `>= 7:1` AAA for `text`) against both `base` and your terminal's detected background (OSC 11, or `COLORFGBG` polarity when unavailable):
 
 ```json
 {
@@ -97,9 +97,9 @@ Custom themes live in `theme.json` in the same configuration directory as `setti
 }
 ```
 
-You can also set `"about"` and override any of `surface`, `text`, `muted`, `red`, `orange`, `yellow`, `green`, `teal`, `cyan`, `blue`, `lavender`, `purple`, or `pink` with `#rrggbb` (or `#rgb`) hex values. Edits to `theme.json` are detected and applied automatically while `"theme"` is set to `custom`.
+You can also set `"about"` and override any of `surface`, `text`, `muted`, `red`, `orange`, `yellow`, `green`, `teal`, `cyan`, `blue`, `lavender`, `purple`, or `pink` with `#rrggbb` (or `#rgb`) hex values. Edits to `theme.json` are detected and applied automatically while `"theme"` is set to `custom`, and derived hues re-tune automatically when your terminal reports its background.
 
-From the shell, run `cin settings set theme dracula` (or `custom`, or `terminal` to hand colours back). Use `cin theme` to print the resolved custom palette and `cin theme check` to validate `theme.json` (exit status 2 when missing or invalid). Headless text and JSON output never change.
+From the shell, run `cin settings set theme dracula` (or `custom`, or `terminal` to hand colours back). Use `cin theme [--bg #RRGGBB]` to print the resolved palette with WCAG contrast ratios, and `cin theme check [--bg #RRGGBB]` to validate `theme.json`, WCAG AA contrast, and dark/light polarity against `--bg` (exit status 2 on failure). Headless text and JSON output never change.
 
 ## Token stats and context
 

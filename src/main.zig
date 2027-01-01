@@ -74,7 +74,7 @@ const usage =
     \\       cin settings [list] | get <key> | set <key> <value> | unset <key>
     \\       cin settings trust [list|add|remove]
     \\       cin settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
-    \\       cin theme [check]
+    \\       cin theme [check] [--bg #RRGGBB]
     \\
     \\Opens an interactive session, or answers one prompt and exits when -p or
     \\--json is given or when stdin or stdout is not a terminal.
@@ -344,9 +344,19 @@ pub fn main(init: std.process.Init) !u8 {
         return settings_mod.run(&saved, rest.items, out, err);
     };
     if (first) |word| if (eql(word, "theme")) {
-        const sub = args.next();
-        if (args.next()) |arg| return usageError(err, "unexpected argument {s}", .{arg});
-        return runTheme(arena, io, init.environ_map, sub, out, err);
+        var checking = false;
+        var bg_opt: ?u24 = null;
+        while (args.next()) |arg| {
+            if (eql(arg, "check") and !checking) {
+                checking = true;
+            } else if (eql(arg, "--bg")) {
+                const raw = args.next() orelse return usageError(err, "--bg needs a hex colour like #1e1e2e", .{});
+                bg_opt = theme.parseHex(raw) orelse return usageError(err, "invalid --bg hex colour {s}", .{raw});
+            } else {
+                return usageError(err, "unexpected argument {s}", .{arg});
+            }
+        }
+        return runTheme(arena, io, init.environ_map, checking, bg_opt, out, err);
     };
 
     var a = auth.Auth.init(init.gpa, arena, io, init.environ_map) catch |e| switch (e) {
@@ -1202,22 +1212,50 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn runTheme(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, sub: ?[]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+fn runTheme(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, checking: bool, bg_opt: ?u24, out: *Io.Writer, err: *Io.Writer) !u8 {
+    if (bg_opt) |bg| {
+        _ = theme.setTerminalBackground(.{ @intCast(bg >> 16), @truncate(bg >> 8), @truncate(bg) });
+    }
     const file_path = try theme.path(arena, env);
     var err_buf: [256]u8 = undefined;
-    const checking = if (sub) |word| blk: {
-        if (eql(word, "check")) break :blk true;
-        return usageError(err, "usage: cin theme [check]", .{});
-    } else false;
     switch (theme.loadCustomAt(arena, io, file_path, &err_buf)) {
         .loaded => |t| {
+            const report = theme.wcagEffective(t, bg_opt);
+            const mismatch = if (bg_opt) |bg| theme.polarityMismatch(t.base, bg) else false;
+            var hex: [7]u8 = undefined;
             if (checking) {
-                try out.print("ok: {s} ({s})\n", .{ t.name, file_path });
+                if (mismatch) {
+                    try err.print("sairen: polarity mismatch: {t} theme ({s}) on {t} terminal {s}\n", .{
+                        theme.polarityOf(t.base),
+                        t.name,
+                        theme.polarityOf(bg_opt.?),
+                        theme.formatHex(bg_opt.?, &hex),
+                    });
+                    try err.flush();
+                    return 2;
+                }
+                if (!report.passesAA()) {
+                    try err.print("sairen: WCAG AA failed for {s}: {s} is {d:.2}:1 (need 4.5:1)\n", .{
+                        t.name,
+                        report.worstName(),
+                        report.worstRatio(),
+                    });
+                    try err.flush();
+                    return 2;
+                }
+                try out.print("ok: {s} · WCAG {s} (min {d:.2}:1, {s})\n", .{ t.name, report.grade(), report.worstRatio(), file_path });
             } else {
-                var hex: [7]u8 = undefined;
                 try out.print("{s} ({s})\n", .{ t.name, theme.custom_id });
                 try out.print("  about:    {s}\n", .{t.about});
                 try out.print("  file:     {s}\n", .{file_path});
+                if (bg_opt) |bg| try out.print("  term bg:  {s} ({t}{s})\n", .{ theme.formatHex(bg, &hex), theme.polarityOf(bg), if (mismatch) ", mismatch!" else "" });
+                try out.print("  wcag:     {s} (text {d:.2}:1, muted {d:.2}:1, min hue {s} {d:.2}:1)\n", .{
+                    report.grade(),
+                    report.text,
+                    report.muted,
+                    report.min_hue_name,
+                    report.min_hue,
+                });
                 const pairs = [_]struct { []const u8, u24 }{
                     .{ "base", t.base },
                     .{ "surface", t.surface },
@@ -1235,7 +1273,13 @@ fn runTheme(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Ma
                     .{ "pink", t.pink },
                 };
                 for (pairs) |pair| {
-                    try out.print("  {s:<9} {s}\n", .{ pair[0], theme.formatHex(pair[1], &hex) });
+                    if (std.mem.eql(u8, pair[0], "base") or std.mem.eql(u8, pair[0], "surface")) {
+                        try out.print("  {s:<9} {s}\n", .{ pair[0], theme.formatHex(pair[1], &hex) });
+                    } else {
+                        const r_base = theme.contrastRatio(pair[1], t.base);
+                        const ratio = if (bg_opt) |bg| (if (!mismatch) @min(r_base, theme.contrastRatio(pair[1], bg)) else r_base) else r_base;
+                        try out.print("  {s:<9} {s}  {d:>5.2}:1\n", .{ pair[0], theme.formatHex(pair[1], &hex), ratio });
+                    }
                 }
             }
             try out.flush();

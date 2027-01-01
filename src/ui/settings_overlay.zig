@@ -1561,7 +1561,7 @@ pub const Overlay = struct {
 
     fn beginThemeBuild(o: *Overlay) !void {
         var hex: [7]u8 = undefined;
-        const base_default: u24 = if (theme.customSpec()) |s| s.base else if (theme.current()) |t| t.base else 0x1e1e2e;
+        const base_default: u24 = if (theme.customSpec()) |s| s.base else if (theme.terminalBackground()) |bg| bg else if (theme.current()) |t| t.base else 0x1e1e2e;
         const accent_default: u24 = if (theme.customSpec()) |s| s.accent else if (theme.current()) |t| t.lavender else 0xcba6f7;
         const name_default: []const u8 = if (theme.customSpec()) |s| s.name else "";
         const nlen = @min(name_default.len, o.theme_name_buf.len);
@@ -1619,7 +1619,7 @@ pub const Overlay = struct {
         spec.surface = null;
         spec.text = null;
         spec.muted = null;
-        o.theme_draft = theme.derive(spec);
+        o.theme_draft = theme.deriveFor(spec, theme.terminalBackground());
         theme.use(&o.theme_draft);
         o.theme_changed = true;
     }
@@ -1707,7 +1707,14 @@ pub const Overlay = struct {
                 o.mode = .browse;
                 o.status.clearRetainingCapacity();
                 o.status_bad = false;
-                try o.status.print(o.gpa, "Theme {s} saved", .{installed.name});
+                const report = theme.wcagEffective(installed, theme.terminalBackground());
+                if (theme.terminalBackground()) |tbg| if (theme.polarityMismatch(installed.base, tbg)) {
+                    var tbg_hex: [7]u8 = undefined;
+                    o.status_bad = true;
+                    try o.status.print(o.gpa, "Theme {s} saved · {t} theme on {t} terminal {s}", .{ installed.name, theme.polarityOf(installed.base), theme.polarityOf(tbg), theme.formatHex(tbg, &tbg_hex) });
+                    return;
+                };
+                try o.status.print(o.gpa, "Theme {s} saved · WCAG {s} (min {d:.1}:1)", .{ installed.name, report.grade(), report.worstRatio() });
             },
         }
     }
@@ -2973,9 +2980,14 @@ pub const Overlay = struct {
     fn drawThemeBuild(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
         const preview = body.cols >= 60;
         const left = body.sub(0, 0, if (preview) 28 else body.cols, body.rows);
+        var base_hint_buf: [48]u8 = undefined;
+        const base_hint: []const u8 = if (theme.terminalBackground()) |tbg| blk: {
+            var tbg_hex: [7]u8 = undefined;
+            break :blk std.fmt.bufPrint(&base_hint_buf, "terminal bg {s} ({t})", .{ theme.formatHex(tbg, &tbg_hex), theme.polarityOf(tbg) }) catch "hex background, e.g. #1e1e2e";
+        } else "hex background, e.g. #1e1e2e";
         const steps = [_]struct { step: ThemeStep, label: []const u8, hint: []const u8 }{
             .{ .step = .name, .label = "Name", .hint = "e.g. Midnight Plum" },
-            .{ .step = .base, .label = "Base", .hint = "hex background, e.g. #1e1e2e" },
+            .{ .step = .base, .label = "Base", .hint = base_hint },
             .{ .step = .accent, .label = "Accent", .hint = "hex highlight, e.g. #cba6f7" },
         };
         var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
@@ -3019,6 +3031,23 @@ pub const Overlay = struct {
                 const col = 2 + n * 2;
                 if (col < left.cols) _ = try left.text(col, swatch_row, "●", .{ .fg = theme.ink(color) });
             }
+        }
+        const wcag_row = swatch_row + 2;
+        if (wcag_row < left.rows) {
+            var wbuf: [64]u8 = undefined;
+            const term_bg = theme.terminalBackground();
+            const report = theme.wcagEffective(&o.theme_draft, term_bg);
+            const mismatch = if (term_bg) |tbg| theme.polarityMismatch(o.theme_draft.base, tbg) else false;
+            const line_text = if (mismatch) blk: {
+                var tbg_hex: [7]u8 = undefined;
+                break :blk std.fmt.bufPrint(&wbuf, "! {t} on {t} term {s}", .{
+                    theme.polarityOf(o.theme_draft.base),
+                    theme.polarityOf(term_bg.?),
+                    theme.formatHex(term_bg.?, &tbg_hex),
+                }) catch "terminal bg mismatch";
+            } else std.fmt.bufPrint(&wbuf, "WCAG {s} · {d:.1}:1 min", .{ report.grade(), report.worstRatio() }) catch "WCAG";
+            const style = if (mismatch or !report.passesAA()) bad else good;
+            _ = try tui.drawPreview(left.sub(2, wcag_row, left.cols -| 2, 1), line_text, style);
         }
         if (preview) try drawThemePreview(body.sub(30, 0, body.cols - 30, body.rows), &o.theme_draft);
         return cursor;

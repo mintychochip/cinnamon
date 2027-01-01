@@ -4281,24 +4281,32 @@ read_until("Ask sairen…")
 send("/exit\r")
 vibe_exit = proc.wait(timeout=5)
 vibe_req = json.dumps(mock.requests[0][0])
-theme_show = configured("theme")
-theme_ok = configured("theme", "check")
+theme_show = configured("theme", "--bg", "#0b0d12")
+theme_ok = configured("theme", "check", "--bg", "#0b0d12")
+theme_mismatch = configured("theme", "check", "--bg", "#fdf6e3")
+theme_json.write_text(json.dumps({"name": "Low", "base": "#120f08", "accent": "#ffb347", "muted": "#2a241a"}))
+theme_low_wcag = configured("theme", "check")
 theme_json.write_text("{bad")
 theme_bad = configured("theme", "check")
 theme_json.unlink()
 configured("settings", "unset", "theme")
-check("/theme switches directly, vibes up theme.json, and srn theme validates it",
+check("/theme switches directly, vibes up theme.json, and srn theme checks WCAG + terminal bg",
       missing_check.returncode == 2
       and b"Theme Dracula" in direct_out
       and "write" in vibe_req and str(theme_json) in vibe_req and "warm amber CRT glow" in vibe_req
-      and b"Theme Amber CRT applied" in vibe_out
+      and "WCAG AA" in vibe_req
+      and b"Theme Amber CRT applied" in vibe_out and b"WCAG" in vibe_out
       and vibe_exit == 0
       and json.loads(settings_file.read_text())["theme"] == "custom"
       and theme_show.returncode == 0 and "Amber CRT" in theme_show.stdout and "#ffb347" in theme_show.stdout
-      and theme_ok.returncode == 0 and "ok: Amber CRT" in theme_ok.stdout
+      and "wcag:" in theme_show.stdout and "term bg:  #0b0d12" in theme_show.stdout
+      and theme_ok.returncode == 0 and "ok: Amber CRT" in theme_ok.stdout and "WCAG" in theme_ok.stdout
+      and theme_mismatch.returncode == 2 and "polarity mismatch" in theme_mismatch.stderr
+      and theme_low_wcag.returncode == 2 and "muted" in theme_low_wcag.stderr
       and theme_bad.returncode == 2,
       (missing_check.returncode, missing_check.stderr, direct_out[-200:], vibe_out[-300:],
-       theme_show.stdout, theme_ok.stdout, theme_bad.returncode, theme_bad.stderr))
+       theme_show.stdout, theme_ok.stdout, theme_mismatch.stderr, theme_low_wcag.stderr,
+       theme_bad.returncode, theme_bad.stderr))
 
 # A tiny terminal, so bottom anchoring is asserted on screen rows rather
 # than on the arithmetic believed to imply them: line feeds scroll real

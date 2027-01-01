@@ -129,6 +129,52 @@ var custom_about_len: usize = 0;
 var custom_sig: ?FileSig = null;
 var custom_path_buf: [512]u8 = undefined;
 var custom_path_len: usize = 0;
+var terminal_bg: ?u24 = null;
+
+pub const Polarity = enum { dark, light };
+
+pub const Wcag = struct {
+    pub const aa_text: f64 = 4.5;
+    pub const aa_ui: f64 = 3.0;
+    pub const aaa_text: f64 = 7.0;
+
+    bg: u24,
+    text: f64,
+    muted: f64,
+    accent: f64,
+    min_hue: f64,
+    min_hue_name: []const u8,
+
+    pub fn passesAA(w: Wcag) bool {
+        return w.text >= aa_text and w.muted >= aa_text and w.min_hue >= aa_text;
+    }
+
+    pub fn passesAAA(w: Wcag) bool {
+        return w.text >= aaa_text and w.muted >= aa_text and w.min_hue >= aa_text;
+    }
+
+    pub fn grade(w: Wcag) []const u8 {
+        if (w.passesAAA()) return "AAA";
+        if (w.passesAA()) return "AA";
+        if (w.text >= aa_text and w.min_hue >= aa_ui) return "AA-large";
+        return "fail";
+    }
+
+    pub fn worstName(w: Wcag) []const u8 {
+        var name: []const u8 = "text";
+        var ratio = w.text;
+        if (w.muted < ratio) {
+            ratio = w.muted;
+            name = "muted";
+        }
+        if (w.min_hue < ratio) name = w.min_hue_name;
+        return name;
+    }
+
+    pub fn worstRatio(w: Wcag) f64 {
+        return @min(w.text, @min(w.muted, w.min_hue));
+    }
+};
 
 /// The schemes people already have in their editors, with their own
 /// published colours. A few run short of hues — Nord has no pink,
@@ -281,35 +327,154 @@ fn relLuminance(color: u24) f64 {
     return total;
 }
 
-fn contrastRatio(a: u24, b: u24) f64 {
+pub fn rgbToHex(rgb: [3]u8) u24 {
+    return (@as(u24, rgb[0]) << 16) | (@as(u24, rgb[1]) << 8) | rgb[2];
+}
+
+pub fn terminalBackground() ?u24 {
+    return terminal_bg;
+}
+
+/// Records the terminal's reported background colour (OSC 11). If a custom
+/// theme is loaded, its derived colours are tuned against the new background.
+/// Returns true when the recorded value changed.
+pub fn setTerminalBackground(rgb: ?[3]u8) bool {
+    const next: ?u24 = if (rgb) |c| rgbToHex(c) else null;
+    if (next == terminal_bg) return false;
+    terminal_bg = next;
+    if (custom_present) {
+        var stored = custom_spec;
+        stored.name = custom_name_buf[0..custom_name_len];
+        stored.about = custom_about_buf[0..custom_about_len];
+        custom_theme = deriveFor(stored, terminal_bg);
+        if (active == &custom_theme) use(&custom_theme);
+    }
+    return true;
+}
+
+pub fn parseColorFgBg(value: ?[]const u8) ?Polarity {
+    const raw = value orelse return null;
+    var it = std.mem.splitScalar(u8, std.mem.trim(u8, raw, " \t\r\n"), ';');
+    var last: []const u8 = "";
+    while (it.next()) |part| last = part;
+    const idx = std.fmt.parseInt(u8, last, 10) catch return null;
+    return if (idx == 7 or (idx >= 9 and idx <= 15)) .light else if (idx <= 8) .dark else null;
+}
+
+pub fn isLightColor(color: u24) bool {
+    return relLuminance(color) > 0.2;
+}
+
+pub fn polarityOf(color: u24) Polarity {
+    return if (isLightColor(color)) .light else .dark;
+}
+
+pub fn polarityMismatch(theme_base: u24, term_bg: u24) bool {
+    return isLightColor(theme_base) != isLightColor(term_bg);
+}
+
+pub fn contrastRatio(a: u24, b: u24) f64 {
     const x = relLuminance(a);
     const y = relLuminance(b);
     return (@max(x, y) + 0.05) / (@min(x, y) + 0.05);
 }
 
-fn baseIsLight(base: u24) bool {
-    const rgb = channels(base);
-    return @as(u16, rgb[0]) + rgb[1] + rgb[2] > 384;
-}
-
-fn ensureContrast(color: u24, base: u24, light: bool, min_ratio: f64) u24 {
-    if (contrastRatio(color, base) >= min_ratio) return color;
-    var hsl = rgbToHsl(color);
-    var i: usize = 0;
-    while (i < 40) : (i += 1) {
-        hsl.l = if (light) @max(0.05, hsl.l - 0.03) else @min(0.95, hsl.l + 0.03);
-        const candidate = hslToRgb(hsl);
-        if (contrastRatio(candidate, base) >= min_ratio) return candidate;
+pub fn wcag(t: *const Theme, bg: u24) Wcag {
+    const named = [_]struct { []const u8, u24 }{
+        .{ "red", t.red },
+        .{ "orange", t.orange },
+        .{ "yellow", t.yellow },
+        .{ "green", t.green },
+        .{ "teal", t.teal },
+        .{ "cyan", t.cyan },
+        .{ "blue", t.blue },
+        .{ "lavender", t.lavender },
+        .{ "purple", t.purple },
+        .{ "pink", t.pink },
+    };
+    var min_hue: f64 = std.math.inf(f64);
+    var min_name: []const u8 = "lavender";
+    for (named) |entry| {
+        const r = contrastRatio(entry[1], bg);
+        if (r < min_hue) {
+            min_hue = r;
+            min_name = entry[0];
+        }
     }
-    const dark_pole: u24 = 0x111111;
-    const light_pole: u24 = 0xf2f2f2;
-    return if (contrastRatio(dark_pole, base) >= contrastRatio(light_pole, base)) dark_pole else light_pole;
+    return .{
+        .bg = bg,
+        .text = contrastRatio(t.text, bg),
+        .muted = contrastRatio(t.muted, bg),
+        .accent = contrastRatio(t.lavender, bg),
+        .min_hue = min_hue,
+        .min_hue_name = min_name,
+    };
 }
 
-/// Derives a complete, readable 14-colour palette from `base` and `accent`,
-/// preserving any explicit colours in `spec`.
+/// Checks WCAG contrast against both `t.base` and `term_bg` (when `term_bg`
+/// has the same dark/light polarity as `t.base`), reporting the worse ratio.
+pub fn wcagEffective(t: *const Theme, term_bg: ?u24) Wcag {
+    const base_report = wcag(t, t.base);
+    const bg = term_bg orelse return base_report;
+    if (polarityMismatch(t.base, bg)) return base_report;
+    const term_report = wcag(t, bg);
+    const use_term_hue = term_report.min_hue < base_report.min_hue;
+    return .{
+        .bg = if (@min(term_report.text, @min(term_report.muted, term_report.min_hue)) <
+            @min(base_report.text, @min(base_report.muted, base_report.min_hue))) bg else t.base,
+        .text = @min(base_report.text, term_report.text),
+        .muted = @min(base_report.muted, term_report.muted),
+        .accent = @min(base_report.accent, term_report.accent),
+        .min_hue = if (use_term_hue) term_report.min_hue else base_report.min_hue,
+        .min_hue_name = if (use_term_hue) term_report.min_hue_name else base_report.min_hue_name,
+    };
+}
+
+fn minContrast(color: u24, base: u24, term_bg: ?u24) f64 {
+    const base_r = contrastRatio(color, base);
+    const bg = term_bg orelse return base_r;
+    return @min(base_r, contrastRatio(color, bg));
+}
+
+fn ensureContrastFor(color: u24, base: u24, term_bg: ?u24, light: bool, min_ratio: f64) u24 {
+    // Only optimize against `term_bg` simultaneously when it shares polarity
+    // with `base`; opposite poles cannot both clear WCAG AA cleanly.
+    const same_term = if (term_bg) |bg| (if (isLightColor(bg) == light) bg else null) else null;
+    if (minContrast(color, base, same_term) >= min_ratio) return color;
+    var hsl = rgbToHsl(color);
+    var best = color;
+    var best_ratio = minContrast(color, base, same_term);
+    var i: usize = 0;
+    while (i < 48) : (i += 1) {
+        hsl.l = if (light) @max(0.02, hsl.l - 0.025) else @min(0.98, hsl.l + 0.025);
+        const candidate = hslToRgb(hsl);
+        const r = minContrast(candidate, base, same_term);
+        if (r >= min_ratio) return candidate;
+        if (r > best_ratio) {
+            best_ratio = r;
+            best = candidate;
+        }
+    }
+    for ([_]u24{ 0x000000, 0xffffff }) |pole| {
+        const r = minContrast(pole, base, same_term);
+        if (r > best_ratio) {
+            best_ratio = r;
+            best = pole;
+        }
+    }
+    return best;
+}
+
+/// Derives a complete, WCAG AA compliant 14-colour palette from `base` and
+/// `accent`, preserving any explicit colours in `spec`.
 pub fn derive(spec: Spec) Theme {
-    const light = baseIsLight(spec.base);
+    return deriveFor(spec, null);
+}
+
+/// Like `derive`, additionally enforcing WCAG AA contrast against the user's
+/// detected terminal background when it shares dark/light polarity with `base`.
+pub fn deriveFor(spec: Spec, term_bg: ?u24) Theme {
+    const light = isLightColor(spec.base);
     const base_hsl = rgbToHsl(spec.base);
     const accent_hsl = rgbToHsl(spec.accent);
     const tint_s = @min(base_hsl.s, 0.25);
@@ -319,34 +484,38 @@ pub fn derive(spec: Spec) Theme {
         .s = @min(base_hsl.s, 0.32),
         .l = if (light) @max(0.0, base_hsl.l - 0.08) else @min(1.0, base_hsl.l + 0.09),
     });
-    const text = spec.text orelse ensureContrast(
-        hslToRgb(.{ .h = base_hsl.h, .s = tint_s, .l = if (light) 0.20 else 0.89 }),
+    // Target AAA (7.0:1) for main reading text, and strictly >= AA (4.6:1 margin)
+    // for muted text and every semantic foreground hue.
+    const text = spec.text orelse ensureContrastFor(
+        hslToRgb(.{ .h = base_hsl.h, .s = tint_s, .l = if (light) 0.16 else 0.90 }),
         spec.base,
+        term_bg,
         light,
-        5.0,
+        7.0,
     );
-    const muted = spec.muted orelse ensureContrast(
-        hslToRgb(.{ .h = base_hsl.h, .s = @min(base_hsl.s, 0.22), .l = if (light) 0.43 else 0.62 }),
+    const muted = spec.muted orelse ensureContrastFor(
+        hslToRgb(.{ .h = base_hsl.h, .s = @min(base_hsl.s, 0.20), .l = if (light) 0.38 else 0.66 }),
         spec.base,
+        term_bg,
         light,
-        2.6,
+        4.6,
     );
 
     // Anchor saturation to the accent so a muted accent yields a calm
     // palette and a vivid accent yields a punchy one, while keeping the
     // semantic hues recognisable across errors, diffs and syntax.
     const hue = struct {
-        fn make(target_h: f64, target_s: f64, accent_s: f64, accent_l: f64, base: u24, is_light: bool) u24 {
+        fn make(target_h: f64, target_s: f64, accent_s: f64, accent_l: f64, base: u24, tbg: ?u24, is_light: bool) u24 {
             const s = std.math.clamp(target_s * 0.45 + accent_s * 0.55, 0.28, 0.90);
             const l = if (is_light)
-                std.math.clamp(0.36 + (accent_l - 0.5) * 0.14, 0.28, 0.44)
+                std.math.clamp(0.34 + (accent_l - 0.5) * 0.12, 0.24, 0.42)
             else
-                std.math.clamp(0.73 + (accent_l - 0.6) * 0.18, 0.65, 0.82);
-            return ensureContrast(hslToRgb(.{ .h = target_h, .s = s, .l = l }), base, is_light, 3.2);
+                std.math.clamp(0.74 + (accent_l - 0.6) * 0.16, 0.66, 0.84);
+            return ensureContrastFor(hslToRgb(.{ .h = target_h, .s = s, .l = l }), base, tbg, is_light, 4.6);
         }
     }.make;
 
-    const lavender = spec.lavender orelse ensureContrast(spec.accent, spec.base, light, 2.8);
+    const lavender = spec.lavender orelse ensureContrastFor(spec.accent, spec.base, term_bg, light, 4.6);
     const about = if (spec.about.len > 0)
         spec.about
     else if (light)
@@ -362,16 +531,16 @@ pub fn derive(spec: Spec) Theme {
         .surface = surface,
         .text = text,
         .muted = muted,
-        .red = spec.red orelse hue(352, 0.78, accent_hsl.s, accent_hsl.l, spec.base, light),
-        .orange = spec.orange orelse hue(26, 0.80, accent_hsl.s, accent_hsl.l, spec.base, light),
-        .yellow = spec.yellow orelse hue(46, 0.76, accent_hsl.s, accent_hsl.l, spec.base, light),
-        .green = spec.green orelse hue(128, 0.58, accent_hsl.s, accent_hsl.l, spec.base, light),
-        .teal = spec.teal orelse hue(172, 0.56, accent_hsl.s, accent_hsl.l, spec.base, light),
-        .cyan = spec.cyan orelse hue(194, 0.72, accent_hsl.s, accent_hsl.l, spec.base, light),
-        .blue = spec.blue orelse hue(216, 0.78, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .red = spec.red orelse hue(352, 0.78, accent_hsl.s, accent_hsl.l, spec.base, term_bg, light),
+        .orange = spec.orange orelse hue(26, 0.80, accent_hsl.s, accent_hsl.l, spec.base, term_bg, light),
+        .yellow = spec.yellow orelse hue(46, 0.76, accent_hsl.s, accent_hsl.l, spec.base, term_bg, light),
+        .green = spec.green orelse hue(128, 0.58, accent_hsl.s, accent_hsl.l, spec.base, term_bg, light),
+        .teal = spec.teal orelse hue(172, 0.56, accent_hsl.s, accent_hsl.l, spec.base, term_bg, light),
+        .cyan = spec.cyan orelse hue(194, 0.72, accent_hsl.s, accent_hsl.l, spec.base, term_bg, light),
+        .blue = spec.blue orelse hue(216, 0.78, accent_hsl.s, accent_hsl.l, spec.base, term_bg, light),
         .lavender = lavender,
-        .purple = spec.purple orelse hue(276, 0.74, accent_hsl.s, accent_hsl.l, spec.base, light),
-        .pink = spec.pink orelse hue(326, 0.76, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .purple = spec.purple orelse hue(276, 0.74, accent_hsl.s, accent_hsl.l, spec.base, term_bg, light),
+        .pink = spec.pink orelse hue(326, 0.76, accent_hsl.s, accent_hsl.l, spec.base, term_bg, light),
     };
 }
 
@@ -385,7 +554,7 @@ fn installCustom(spec: Spec, sig: ?FileSig, file_path: ?[]const u8) *const Theme
     const trimmed_about = std.mem.trim(u8, spec.about, " \t\r\n");
     const about_src = if (trimmed_about.len > 0)
         trimmed_about
-    else if (baseIsLight(spec.base))
+    else if (isLightColor(spec.base))
         light_custom_about
     else
         dark_custom_about;
@@ -397,7 +566,7 @@ fn installCustom(spec: Spec, sig: ?FileSig, file_path: ?[]const u8) *const Theme
     stored.name = custom_name_buf[0..custom_name_len];
     stored.about = custom_about_buf[0..custom_about_len];
     custom_spec = stored;
-    custom_theme = derive(stored);
+    custom_theme = deriveFor(stored, terminal_bg);
     custom_present = true;
     custom_sig = sig;
     if (file_path) |p| {
@@ -909,13 +1078,42 @@ test "custom themes parse, derive readable palettes, save and refresh" {
     var hex_buf: [7]u8 = undefined;
     try testing.expectEqualStrings("#0a1b2c", formatHex(0x0a1b2c, &hex_buf));
 
-    // Extreme base/accent pairs always keep readable preview text, and
-    // realistic dark/light bases keep diff shades readable too.
+    // Extreme base/accent pairs always satisfy WCAG AA (4.5:1) for text,
+    // muted, and every semantic hue, and realistic dark/light bases keep
+    // diff shades readable too.
     for ([_]u24{ 0x000000, 0xffffff, 0x002b36, 0xfdf6e3, 0x1a0d2e, 0x00ff00, 0xff5500 }) |base| {
         for ([_]u24{ 0x000000, 0xffffff, 0xff0000, 0x00ff88, 0x7c3aed, 0x333333 }) |accent| {
             const derived = derive(.{ .name = "Test", .base = base, .accent = accent });
-            try testing.expect(contrastRatio(derived.text, derived.base) >= 4.5);
+            const report = wcag(&derived, base);
+            try testing.expect(report.passesAA());
+            try testing.expect(report.text >= Wcag.aa_text);
+            try testing.expect(report.muted >= Wcag.aa_text);
+            try testing.expect(report.min_hue >= Wcag.aa_text);
         }
+    }
+
+    // Derived themes also clear WCAG AA against a different same-polarity
+    // terminal background, and flag polarity mismatches explicitly.
+    const dual = deriveFor(.{ .name = "Slate", .base = 0x262638, .accent = 0x6d4c91 }, 0x0c0e14);
+    try testing.expect(wcagEffective(&dual, 0x0c0e14).passesAA());
+    try testing.expect(wcag(&dual, 0x262638).passesAA());
+    try testing.expect(wcag(&dual, 0x0c0e14).passesAA());
+    try testing.expect(!polarityMismatch(0x262638, 0x0c0e14));
+    try testing.expect(polarityMismatch(0xfdf6e3, 0x0c0e14));
+    try testing.expectEqual(Polarity.dark, parseColorFgBg("15;0").?);
+    try testing.expectEqual(Polarity.light, parseColorFgBg("0;15").?);
+    try testing.expect(parseColorFgBg(null) == null);
+
+    // Updating the detected terminal background re-tunes an active custom theme.
+    {
+        defer {
+            _ = setTerminalBackground(null);
+            clearCustom();
+        }
+        _ = installCustom(.{ .name = "Retune", .base = 0x262638, .accent = 0x5c3d7a }, null, null);
+        use(custom());
+        try testing.expect(setTerminalBackground(.{ 0x0b, 0x0d, 0x12 }));
+        try testing.expect(wcagEffective(custom().?, 0x0b0d12).passesAA());
     }
     for ([_]u24{ 0x000000, 0xffffff, 0x002b36, 0xfdf6e3, 0x1a0d2e, 0x120f08 }) |base| {
         for ([_]u24{ 0x000000, 0xffffff, 0xff0000, 0x00ff88, 0x7c3aed, 0x333333 }) |accent| {
