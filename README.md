@@ -68,8 +68,8 @@ from an updated checkout instead.
 ### Build from source
 
 The macOS binaries compile and start, but nothing has been run on a Mac yet, so
-treat them as experimental; see [macOS](docs/macos.md). There is no Windows
-build.
+treat them as experimental; see [macOS](docs/macos.md). Windows x64 builds
+need Git for Windows and leave out some features; see [Windows](docs/content/docs/windows.mdx).
 
 To build it yourself you need Linux and Zig 0.17:
 
@@ -132,6 +132,7 @@ Sairen is also young, and Linux is the only system it has been run on.
 - [Skills, plugins, MCP servers, language servers, editors and the browser](docs/extending.md)
 - [How it works](docs/how-it-works.md)
 - [macOS, experimental](docs/macos.md)
+- [Windows](docs/content/docs/windows.mdx)
 
 ## Development
 

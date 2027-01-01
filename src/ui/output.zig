@@ -192,6 +192,9 @@ pub const Output = struct {
     /// When true in `.json` mode (`--serve`), buffers text/usage and emits a
     /// single `{"type":"turn",...}` JSONL line on `.done` (one flush per turn).
     buffer_json: bool = false,
+    /// Skips the playback tail on the next `.done`, for a goal turn that
+    /// another turn follows, so the loop doesn't wait on typing.
+    flush_tail: bool = false,
     buffered_model: []const u8 = "",
     buffered_input: ?u64 = null,
     buffered_output: ?u64 = null,
@@ -689,13 +692,15 @@ pub const Output = struct {
     /// Between events, socket and child waits can also refresh the draft.
     fn emitTty(o: *Output, event: Event) Writer.Error!void {
         if (event == .done) {
+            const flush_tail = o.flush_tail;
+            o.flush_tail = false;
             // Only a successful final reply gets a short playback tail.
-            // Tool boundaries, interruptions and queued input drain immediately.
+            // Tool boundaries, goal turns with more to come, interruptions and queued input drain immediately.
             const end = tui.session.milliseconds() + 1200;
             // No turn is left to steer once this one is done. A prompt
             // sent while the answer finishes typing out is the next one.
             if (o.composer) |ed| ed.accept = null;
-            if (o.composer) |ed| while (o.tty.typing.pending() and ed.queued == null and ed.pending.items.len == 0 and !@import("../core/interrupt.zig").requested()) {
+            if (!flush_tail) if (o.composer) |ed| while (o.tty.typing.pending() and ed.queued == null and ed.pending.items.len == 0 and !@import("../core/interrupt.zig").requested()) {
                 const left = end - tui.session.milliseconds();
                 if (left <= 0) break;
                 var fds: [1]posix.pollfd = undefined;

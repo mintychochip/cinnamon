@@ -1083,7 +1083,9 @@ pub const Agent = struct {
                 // Before `done`, which prints the list.
                 if (a.current_goal) |g| {
                     g.checkCompletion(a.io, a.review_env, reply.text.items);
-                    if (g.accepts(reply.text.items) and !interrupt.requested()) a.out.finishTodo();
+                    const done = g.accepts(reply.text.items);
+                    if (done and !interrupt.requested()) a.out.finishTodo();
+                    if (g.state == .active and !g.following and !done) a.out.flush_tail = true;
                 }
                 try a.out.emit(.done);
                 child_ok = true;

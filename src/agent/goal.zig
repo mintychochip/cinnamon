@@ -385,6 +385,12 @@ pub const Goal = struct {
             immediate.* = unavail;
             return null;
         };
+        // With no decider there is nobody to ask, so don't start a worker.
+        if (vars.get("SAIREN_DECIDER")) |decider| if (std.mem.eql(u8, decider, "off")) {
+            g.clarification = .unavailable;
+            immediate.* = unavail;
+            return null;
+        };
         var storage = std.heap.ArenaAllocator.init(g.gpa);
         defer storage.deinit();
         const arena = storage.allocator();
@@ -870,6 +876,12 @@ test "inline goal definition parses cleanly, persists, and resets on semantic st
 
     // No env fails closed without overwriting objective.
     try t.expectEqualStrings("Goal clarification unavailable; keeping the original goal.", g.tryClarify(t.io, null, reply).?);
+    var off = std.process.Environ.Map.init(t.allocator);
+    defer off.deinit();
+    try off.put("SAIREN_DECIDER", "off");
+    var immediate: ?[]const u8 = null;
+    try t.expect(g.beginClarify(t.io, &off, reply, &immediate) == null);
+    try t.expectEqualStrings("Goal clarification unavailable; keeping the original goal.", immediate.?);
     try t.expectEqual(Clarification.unavailable, g.clarification);
     try t.expectEqualStrings("fix parser", g.objective);
     const after_unavail = try g.message(a);
