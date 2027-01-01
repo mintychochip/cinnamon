@@ -8,7 +8,7 @@ from pathlib import Path
 import shlex
 import sys
 
-from .ci import CiError, run_ci
+from .autopilot import AutopilotError, run_autopilot, run_autopilot_revise
 from .config import load_config
 from .daemon import (
     DispatcherDaemon,
@@ -93,11 +93,37 @@ def main(argv: list[str] | None = None) -> int:
     p_gaps.add_argument("--topic", metavar="PAGE", help="With --draft, redo only this page's draft")
     p_gaps.add_argument("--trigger", default="gaps")
 
-    p_ci = sub.add_parser("ci", help="Update docs for BASE...HEAD in a clean checkout and write a pull request body")
-    p_ci.add_argument("--base", required=True, help="Last commit whose source changes are already handled")
-    p_ci.add_argument("--provider", default="", help="srn provider (default: docs.json)")
-    p_ci.add_argument("--model", default="", help="srn model for --provider")
-    p_ci.add_argument("--body", type=Path, required=True, help="Where to write the pull request body")
+    p_auto = sub.add_parser("autopilot", help="Research changes with a sandboxed srn agent and draft docs edits")
+    auto_sub = p_auto.add_subparsers(dest="autopilot_cmd", required=True)
+
+    p_auto_run = auto_sub.add_parser("run", help="Research BASE...HEAD in a sandbox and emit docs patch + PR metadata")
+    p_auto_run.add_argument("--base", required=True, help="Last commit already processed")
+    p_auto_run.add_argument("--head", default="HEAD", help="Target commit/ref (default: HEAD)")
+    p_auto_run.add_argument("--pr-context", type=Path, help="Optional JSON file with merged PR discussions")
+    p_auto_run.add_argument("--out-dir", type=Path, required=True, help="Directory for docs.patch, body.md, meta.json")
+    p_auto_run.add_argument("--runner", choices=("srn", "command"), default="srn")
+    p_auto_run.add_argument("--runner-cmd", help="Command string when --runner=command")
+    p_auto_run.add_argument("--provider", default="", help="srn provider (default: docs.json)")
+    p_auto_run.add_argument("--model", default="", help="srn model")
+    p_auto_run.add_argument("--thinking", default="", help="srn thinking level")
+    p_auto_run.add_argument("--no-sandbox", action="store_true", help="Disable srn --sandbox (local debugging only)")
+    p_auto_run.add_argument("--daily", action="store_true", help="With no new commits, fact-check a few pages instead")
+    p_auto_run.add_argument("--trigger", default="autopilot")
+
+    p_auto_rev = auto_sub.add_parser("revise", help="Revise an open docs PR from review comments (capped rounds)")
+    p_auto_rev.add_argument("--comments", type=Path, required=True, help="JSON file with PR review comments")
+    p_auto_rev.add_argument("--base-branch", default="main")
+    p_auto_rev.add_argument("--pr", type=int, default=0, help="Pull request number")
+    p_auto_rev.add_argument("--round", type=int, default=None, help="Override revision round number")
+    p_auto_rev.add_argument("--max-revisions", type=int, default=None, help="Override max revision rounds")
+    p_auto_rev.add_argument("--out-dir", type=Path, required=True, help="Directory for docs.patch, reply.md, meta.json")
+    p_auto_rev.add_argument("--runner", choices=("srn", "command"), default="srn")
+    p_auto_rev.add_argument("--runner-cmd", help="Command string when --runner=command")
+    p_auto_rev.add_argument("--provider", default="", help="srn provider (default: docs.json)")
+    p_auto_rev.add_argument("--model", default="", help="srn model")
+    p_auto_rev.add_argument("--thinking", default="", help="srn thinking level")
+    p_auto_rev.add_argument("--no-sandbox", action="store_true", help="Disable srn --sandbox (local debugging only)")
+    p_auto_rev.add_argument("--trigger", default="autopilot_revise")
 
     # Foreground dispatcher + webhook HTTP server
     p_serve = sub.add_parser("serve", help="Run foreground watcher, webhook API, and live viewer server")
@@ -234,14 +260,46 @@ def main(argv: list[str] | None = None) -> int:
         print("DOCSYNC_RESULT:" + json.dumps(record, ensure_ascii=False))
         return 0 if record["verify_ok"] else 1
 
-    if args.cmd == "ci":
+    if args.cmd == "autopilot":
+        cmd_list = shlex.split(args.runner_cmd) if args.runner_cmd else None
         try:
-            body = run_ci(cfg, args.base, provider=args.provider, model=args.model)
-        except CiError as exc:
+            if args.autopilot_cmd == "run":
+                meta = run_autopilot(
+                    cfg,
+                    args.base,
+                    head=args.head,
+                    pr_context_path=args.pr_context,
+                    runner=args.runner,
+                    runner_cmd=cmd_list,
+                    sandbox=not args.no_sandbox,
+                    provider=args.provider,
+                    model=args.model,
+                    thinking=args.thinking,
+                    out_dir=args.out_dir,
+                    trigger=args.trigger,
+                    is_daily=args.daily,
+                )
+            else:
+                meta = run_autopilot_revise(
+                    cfg,
+                    args.comments,
+                    base_branch=args.base_branch,
+                    pr_number=args.pr,
+                    revision_round=args.round,
+                    max_revisions=args.max_revisions,
+                    runner=args.runner,
+                    runner_cmd=cmd_list,
+                    sandbox=not args.no_sandbox,
+                    provider=args.provider,
+                    model=args.model,
+                    thinking=args.thinking,
+                    out_dir=args.out_dir,
+                    trigger=args.trigger,
+                )
+        except AutopilotError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
-        args.body.write_text(body, encoding="utf-8")
-        print(body)
+        print(json.dumps(meta, indent=2, ensure_ascii=False))
         return 0
 
     if args.cmd == "gaps":

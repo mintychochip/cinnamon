@@ -34,9 +34,16 @@
     "cooldown_s": 900,
     "max_pages_per_run": 4,
     "max_pages_per_day": 40,
-    "ci_max_pages": 12,
     "max_drafts_per_run": 3,
     "max_waiting_drafts": 5
+  },
+  "autopilot": {
+    "limit_tokens": "1500k",
+    "max_revisions": 3,
+    "max_repair_rounds": 1,
+    "timeout_s": 900,
+    "daily_pages": 3,
+    "preferences_file": "docs-engine/preferences.md"
   },
   "extractors": {
     "gaps": { "roots": ["src"], "suffixes": [".zig", ".bash", ".js"] },

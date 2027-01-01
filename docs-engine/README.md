@@ -23,9 +23,9 @@ Self-maintaining documentation engine (Mintlify-style control plane & separate w
 - **Scheduled audits** never call the configured runner; file changes, webhooks and manual triggers do.
 - **Access**: without a token, POST requests from other websites are refused. The viewer asks for the token when one is set.
 
-## Automatic updates
+## Automatic updates on this computer
 
-With `--runner srn --isolation inplace`, source changes update the affected `assisted` pages in the working tree. Nothing is committed.
+These follow the working tree, so they can describe code that isn't committed yet. Prefer the GitHub loop below. With `--runner srn --isolation inplace`, source changes update the affected `assisted` pages in the working tree. Nothing is committed.
 
 - `srn` runs without tools and returns small exact edits. Each edited page must use known flags, commands and variables, compile as MDX (`mdx_check.mjs`, needs `npm --prefix docs ci`) and pass verification, or it is dropped.
 - A page edited by someone else during a run is left alone.
@@ -48,20 +48,35 @@ After each update run, the daemon looks for files under `extractors.gaps.roots` 
 
 ## Updates on GitHub
 
-`.github/workflows/docs-update.yml` opens one pull request with doc edits when source lands on `main`. It updates affected pages and drafts docs for files added since the last processed commit; older uncovered files stay with the local daemon.
+`docs-update.yml` and `docs-revise.yml` run an agent loop modeled on the behavior Mintlify describes for Autopilot:
 
-Setup, once:
+1. **Start:** commits land on `main`, or it's 09:00 UTC. With no new commits, the daily run fact-checks a few pages in rotation instead.
+2. **Research:** `srn` works with its normal tools in a sandboxed checkout. It gets the commits, merged pull request discussions, saved preferences, and how you treated earlier docs pull requests.
+3. **Decide:** it edits docs, or reports what it checked and why nothing changed. A run without that report fails, and its commits are tried again.
+4. **Check:** each edited page needs quotes from the source, which are looked up. Pages must also compile and pass `docsync verify`. Refused edits get one repair round.
+5. **Pull request:** it opens one on `docs/auto-update`, or adds to the one that is open. If that one conflicts with `main`, runs wait until you resolve it.
+6. **Your comments:** comments from owners, members and collaborators start a revision and a reply, up to `max_revisions` times. Standing rules are saved in `preferences.md`, which you can edit.
+
+The checks can't tell whether a quote really proves a claim, so read the pull request before merging.
+
+### Setup
 
 1. Add a repository secret `DOCS_API_KEY` with a model provider's API key. Account sign-ins such as ChatGPT or Claude plans don't work here.
-2. Add a repository variable `DOCS_PROVIDER` with that provider's ID from `srn providers`, and optionally `DOCS_MODEL`.
+2. Add repository variables `DOCS_PROVIDER` (`opencode-go`, `openai` or `openrouter`) and `DOCS_MODEL`. Without all three, the workflows skip themselves. `ENDPOINTS` in `keyproxy.py` lists the supported providers.
 3. In Settings > Actions > General, turn on "Allow GitHub Actions to create and approve pull requests".
 
-Without the secret and variable, the workflow does nothing.
+### Safety
 
-- While its pull request is open, nothing runs. Merging it starts a run for everything that landed meanwhile. After closing one unmerged, the next push carries on, and the closed edits aren't made again.
-- `refs/docs-sync/main` marks the last processed commit. It moves only after the pull request opens, so a failed run loses nothing.
-- The job with the API key can't write to the repository, and the job that can write never sees the key. Pull requests, including those from forks, never start it.
-- `ci_max_pages` in `docs.json` caps the pages per run. Pages over the cap are listed in the pull request.
+The repository is public, so everything the agent reads or leaves behind is treated as untrusted:
+
+- Commands it runs have no network and can write only in their own checkout.
+- The key stays in `keyproxy.py`, outside the sandbox. `srn` gets a throwaway token that only works for that run.
+- Only page files, `meta.json`, and `navigation` and `pages` in `docs.json` are taken from its checkout. `docs.json` also names a script that runs outside the sandbox, so its other settings can't change.
+- One job has the key and can't write to the repository. Another writes and never sees the key, and checks the file list again.
+
+`refs/docs-sync/main` marks the last handled commit. Settings are under `autopilot` in `docs.json`; `limit_tokens` counts context that is read again at each step, so a run uses far more than the size of the change.
+
+To try it locally without publishing: `docsync autopilot run --base HEAD~1 --out-dir /tmp/docs-out`. This uses your own `srn` sign-in and default model.
 
 Mark generated blocks in MDX with `{/* docs-engine:auto:settings */}` … `{/* /docs-engine:auto:settings */}`.
 
