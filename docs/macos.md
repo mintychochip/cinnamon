@@ -7,11 +7,14 @@ with the [checklist](#checklist-for-the-first-mac).
 
 ## Installing on a Mac
 
-You need Zig 0.17, Git and a newer Bash. macOS comes with Bash 3.2, and the
-scripts need 4.4.
+The release archives are for Linux. To build from source on macOS, install
+Zig 0.17 and Git first. macOS comes with Bash 3.2; Cinnamon's scripts need
+4.4 or newer. With Homebrew:
 
 ```sh
 brew install bash
+git clone https://github.com/mintychochip/cinnamon
+cd cinnamon
 zig build --release=small
 export PATH="$PWD/zig-out/bin:$PATH"
 cmn --version
@@ -86,8 +89,8 @@ By hand, roughly by how likely each is to break:
 zig build check-macos
 ```
 
-This compiles the program and every test binary for both architectures, from
-Linux and without an SDK. It also runs `scripts/check_platform.py`, which finds
+This cross-compiles Cinnamon and the application, TUI and platform tests
+for both architectures from Linux without an SDK. It also runs `scripts/check_platform.py`, which finds
 what the compiler accepts and a Mac wouldn't: raw Linux syscalls, `/proc` paths
 and GNU-only flags in the shell prelude. Nothing it builds is run.
 

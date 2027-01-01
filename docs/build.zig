@@ -9,6 +9,7 @@
 //! and any static host.
 const std = @import("std");
 const mem = std.mem;
+
 const Strings = std.ArrayList([]const u8);
 
 const repo = "https://github.com/mintychochip/cinnamon/blob/main/";
@@ -21,6 +22,7 @@ const Group = struct { name: []const u8, entries: []const Entry };
 const nav = [_]Group{
     .{ .name = "Start", .entries = &.{
         .{ "Cinnamon", "Overview" },
+        .{ "Your first session", null },
         .{ "Providers", null },
         .{ "Inside Paseo and other clients", "Paseo and other clients" },
         .{ "macOS", "macOS (experimental)" },
@@ -65,7 +67,7 @@ const nav = [_]Group{
 
 /// Files that stay one page instead of splitting at each `##`.
 fn isWhole(source: []const u8) bool {
-    for ([_][]const u8{ "README.md", "docs/model-radar.md", "docs/macos.md" }) |whole| if (mem.eql(u8, source, whole)) return true;
+    for ([_][]const u8{ "README.md", "docs/first-session.md", "docs/model-radar.md", "docs/macos.md" }) |whole| if (mem.eql(u8, source, whole)) return true;
     return false;
 }
 
@@ -434,10 +436,17 @@ const Renderer = struct {
         return release(&held, out.items, false);
     }
 
-    fn codeBlock(given: []const []const u8) ![]const u8 {
+    fn indexText(r: *Renderer, text: []const u8) !void {
+        const sections = r.page.index.items;
+        try sections[sections.len - 1].text.append(a, try collapse(text));
+    }
+
+    fn codeBlock(r: *Renderer, given: []const []const u8) ![]const u8 {
         var lines = given;
         while (lines.len > 0 and blank(lines[lines.len - 1])) lines.len -= 1;
-        const text = try esc(try mem.join(a, "\n", lines));
+        const raw = try mem.join(a, "\n", lines);
+        try r.indexText(raw);
+        const text = try esc(raw);
         var out: std.ArrayList(u8) = .empty;
         // Trailing comments carry the explanation, so set them apart.
         var i: usize = 0;
@@ -478,6 +487,11 @@ const Renderer = struct {
             try names.append(a, name);
         }
         const name = try r.unique(try mem.join(a, "-", names.items));
+        // Keep old fragment links, but don't promote incidental mentions in
+        // checklists above the command's own documentation in search.
+        if (r.commands.get(text[0..end])) |target| {
+            if (words.items.len == 1 and !mem.startsWith(u8, target, r.page.file)) return name;
+        }
         const title = try fmt("/{s}", .{try mem.join(a, " ", words.items)});
         try r.page.toc.append(a, .{ .anchor = name, .title = title });
         try r.section(title, name);
@@ -507,6 +521,7 @@ const Renderer = struct {
 
     fn row(r: *Renderer, tag: []const u8, line: []const u8, sides: []const []const u8) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
+        try r.indexText(try plain(line));
         const values = try cells(line);
         const n = @min(values.len, sides.len);
         for (values[0..n], sides[0..n]) |value, side| {
@@ -552,13 +567,13 @@ const Renderer = struct {
             } else if (ticks >= 3) {
                 while (end < lines.len and !mem.eql(u8, rstrip(lines[end]), line[0..ticks])) end += 1;
                 if (end == lines.len) try problem("{s}: unclosed code fence", .{r.page.heading});
-                try out.append(a, try codeBlock(lines[i + 1 .. end]));
+                try out.append(a, try r.codeBlock(lines[i + 1 .. end]));
                 end += 1;
             } else if (mem.startsWith(u8, line, "    ")) {
                 while (end < lines.len and (mem.startsWith(u8, lines[end], "    ") or blank(lines[end]))) end += 1;
                 const code = try a.dupe([]const u8, lines[i..end]);
                 for (code) |*l| l.* = l.*[@min(4, l.len)..];
-                try out.append(a, try codeBlock(code));
+                try out.append(a, try r.codeBlock(code));
             } else if (pictureOf(trimmed)) |picture| {
                 try out.append(a, try r.image(picture));
             } else if (line[0] == '>') {
@@ -610,8 +625,7 @@ const Renderer = struct {
                 const parts = try a.dupe([]const u8, lines[i..end]);
                 for (parts) |*l| l.* = strip(l.*);
                 const text = try mem.join(a, "\n", parts);
-                const sections = r.page.index.items;
-                try sections[sections.len - 1].text.append(a, try collapse(try plain(text)));
+                try r.indexText(try plain(text));
                 try out.append(a, try fmt("<p>{s}</p>", .{try r.inlineText(text)}));
             }
             i = end;
@@ -709,21 +723,30 @@ fn readCommands() ![]Command {
 /// The `--help` text in the source, as an indented code block.
 fn readHelp() ![]const []const u8 {
     var out: Strings = .empty;
-    var usage = false;
-    for (try splitLines(try read("src/main.zig"))) |line| {
-        if (mem.cutPrefix(u8, mem.trimStart(u8, line, " "), "\\\\")) |text| {
-            if (mem.startsWith(u8, text, "usage: cmn [options]")) usage = true;
-            try out.append(a, try fmt("    {s}", .{text}));
-        } else {
-            if (usage) return out.items;
-            out.clearRetainingCapacity();
-        }
-    }
-    if (!usage) {
-        try problem("no help text found in src/main.zig", .{});
-        return &.{};
-    }
+    try appendUsage(&out, "src/main.zig", "const usage =", "");
     return out.items;
+}
+
+// Fail on unfamiliar concatenations instead of silently truncating the page.
+fn appendUsage(out: *Strings, path: []const u8, declaration: []const u8, indent: []const u8) !void {
+    const start = out.items.len;
+    var active = false;
+    for (try splitLines(try read(path))) |line| {
+        if (!active) {
+            active = mem.eql(u8, strip(line), declaration);
+            continue;
+        }
+        if (mem.cutPrefix(u8, mem.trimStart(u8, line, " "), "\\\\")) |text| {
+            try out.append(a, try fmt("    {s}{s}", .{ if (out.items.len == start) indent else "", text }));
+        } else if (mem.eql(u8, strip(line), ";") and out.items.len > start) {
+            return;
+        } else if (mem.eql(u8, path, "src/main.zig") and mem.eql(u8, strip(line),
+            \\++ "\n       " ++ @import("tools/modeling.zig").usage ++ "\n" ++
+        )) {
+            try appendUsage(out, "src/tools/modeling.zig", "pub const usage =", "       ");
+        } else break;
+    }
+    try problem("could not read complete help text in {s}", .{path});
 }
 
 /// Sets titles and sidebar groups. Returns the pages in reading order.

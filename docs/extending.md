@@ -36,8 +36,10 @@ first paragraph. Older `.claude/commands/*.md` files aren't read.
 folders, or from only `CINNAMON_SKILLS_DIR` if it's set. They're off by default because
 the list goes out with every request, whether or not a skill applies: 38 of
 them added about 4,000 input tokens each time. Descriptions are cut at 300
-bytes, and past 12 KiB the rest are listed by name only.
-`cmn settings set skills off` lists none.
+bytes, and past 12 KiB the rest are listed by name only. cinnamon reads the
+first 8 KiB of each `SKILL.md` for the listing and lists at most 200 skills.
+`cmn settings set skills off` lists none. For one run, set `CINNAMON_SKILLS`
+to `project`, `all` or `off`.
 
 To keep a skill for certain [model roles](settings.md#model-roles), name them in its
 frontmatter:
@@ -56,7 +58,8 @@ listed; it doesn't stop an agent from reading the file.
 
 Skills marked `disable-model-invocation: true` aren't listed. cinnamon says which
 ones it left out because their `SKILL.md` can't be read or has no description.
-Muse Code and Antigravity use their own prompts, so this list doesn't reach them.
+Muse Code, Antigravity and Mistral Vibe use their own tools, so cinnamon leaves
+this list, plugin instructions and script helpers out of their prompts.
 
 ## Plugins
 
@@ -84,7 +87,10 @@ A plugin is a directory in `~/.config/cinnamon/plugins` (or `plugins` under
       }]
     }
 
-Every field at the top is optional.
+Every field at the top is optional. Plugin folder, tool and command names must
+start with a lowercase letter and contain 1 to 32 lowercase letters, digits,
+`-` or `_`. Tools and commands need a one-line description. A tool's `run`
+is a path relative to the plugin folder, not a shell command.
 
 - **Tools** become `m.NAME` inside `execute`, for subagents too. The program
   gets the arguments and stdin, runs in the script's current directory, and
@@ -113,10 +119,14 @@ install one. `--no-tools`, `--serve` and `--system-file` leave them out.
     cmn mcp add github --header 'Authorization: Bearer ${GITHUB_TOKEN}' https://api.githubcopilot.com/mcp/
     cmn mcp list            # servers, and the tools last seen
     cmn mcp list files      # ask the server, and print each tool's arguments
+    cmn mcp list files read_file  # one tool's full input schema
     cmn mcp remove files
 
-`add` saves the server, starts it once to check that it works, and remembers
-its tools. The definitions are in `~/.config/cinnamon/mcp.json` (or `mcp.json`
+`add` saves the server before checking it, so a failed check leaves the
+entry in place. Use `cmn mcp list NAME` to retry or remove it before adding
+it again. For a command, pass `--env NAME=VALUE` before `--`; for a URL,
+pass `--header 'NAME: VALUE'` before the URL. Both accept `--timeout S`.
+The definitions are in `~/.config/cinnamon/mcp.json` (or `mcp.json`
 under `$CINNAMON_CONFIG_DIR` or `$XDG_CONFIG_HOME/cinnamon`), in the
 `mcpServers` shape other clients use:
 
@@ -172,8 +182,8 @@ reaches the model, so add only servers you trust.
 
 OAuth sign-in isn't supported: use a server that takes a token in a header.
 Neither are the older HTTP+SSE transport, resuming a dropped stream, resources,
-prompts, sampling or elicitation. Muse Code and Antigravity models use their
-own tools, so `m.mcp` isn't offered to them.
+prompts, sampling or elicitation. Muse Code, Antigravity and Mistral Vibe use
+their own tools, so `m.mcp` isn't offered to them.
 
 ## Language servers
 
@@ -201,12 +211,16 @@ language server, which can tell a parameter from a local or a type from a value.
 cinnamon uses `zls`, `rust-analyzer`, `gopls`, `typescript-language-server`,
 `basedpyright` and `clangd`, from your `PATH` first and then from its own state
 directory. A server starts when a script first touches a file it understands and
-stops with the session. Automatic highlighting only runs in interactive
-sessions, not in `-p`, `--json`, `--serve` or subagents. Starting may hold
-a card up for 0.4s and an answer for 0.25s; after a miss, cards stop
-waiting for 3s. Without an answer, and for removed lines, the built-in
+stops with the session. Automatic language servers only run in unsandboxed
+interactive terminal sessions, not in ACP, `-p`, `--json`, `--serve` or
+subagents. A card can wait up to 0.4s for startup and 0.25s for an answer;
+after a miss, cards stop waiting for 3s. Without an answer, and for removed lines, the built-in
 highlighter's colours stand. The same servers tell the model about
-[errors its edits cause](how-it-works.md). `CINNAMON_LSP=0` turns both off.
+[errors its edits cause](how-it-works.md). After an edit, cinnamon can also
+automatically apply a server's preferred quick fix or organise imports in
+files the tool edited. It accepts inline edits only, not server commands.
+`CINNAMON_LSP=0` turns off automatic highlighting, fixes and error reporting,
+not explicit renames.
 
 Nothing is installed until you run `cmn lsp install`. It uses the toolchain
 each server belongs to: `zig`, `rustup`, `go`, `npm` and `uv`, skipping any you
@@ -216,9 +230,10 @@ state directory. The `zls` build is the one made for your Zig version.
 ## Inside Paseo and other clients
 
 `cmn acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
-on stdin and stdout, so another program can be the interface. For
-[Paseo](https://paseo.sh), add this to `~/.paseo/config.json` and run
-`paseo reload`:
+on stdin and stdout, so another program can be the interface. To choose the
+starting model and thinking level, pass `--provider ID`, `--model NAME` and
+`--thinking LEVEL` after `acp`. For [Paseo](https://paseo.sh), add this to
+`~/.paseo/config.json` and run `paseo reload`:
 
     "agents": { "providers": { "cinnamon": {
       "extends": "acp",
@@ -262,12 +277,12 @@ aren't used; cinnamon's [own](#mcp-servers) are. An
     cmn browser uninstall
     cmn terminal [name]      # join a terminal cinnamon is using
 
-`m.browser` drives your own Chrome, Chromium or Brave. Installing needs no
-developer mode or web store: the browser packs cinnamon's extension with a key
-made on your machine, and the password prompt covers one file in the
-browser's system extension folder, which registers it for every user here.
-Restart the browser afterwards. Run install again after updating cinnamon; it
-asks for the password only when the extension changed.
+On Linux, `m.browser` drives your own Chrome, Chromium or Brave. Installing
+needs no developer mode or web store: the browser packs cinnamon's extension
+with a key made on your machine. The password prompt covers system-wide
+registration for the supported browsers it finds. Restart the browser, then
+start a new cinnamon session. Run install again after updating cinnamon; it
+asks for the password only when registration needs updating.
 
 cinnamon can drive only tabs it opens, in a window of its own, and tabs you share
 by clicking its toolbar button. Click again, or press Cancel in the browser's
@@ -292,9 +307,10 @@ of reach; it can open another address there or go back, and carries on by itself
 the frame goes away. To let it use such a page, turn that extension off for the site.
 
 On a large page, `read` takes a goal, such as `m.browser read 'invoice 42'`, and
-returns only the parts whose words match; without one it returns an outline, and
-`read full` returns everything. `changes` lists what's different since the last
-look. The matching runs inside the extension.
+matches words, not meanings. Without a goal it returns an outline; `read rN`
+opens a numbered region and `read full` returns everything. `changes` lists
+what's different since the last `read` or `changes`. The matching runs inside
+the extension.
 
 An element can be named several ways, and one that matches more than once is an
 error that lists the candidates:
@@ -311,7 +327,7 @@ error that lists the candidates:
 `--in` matches whole words, so `Invoice 4` isn't Invoice 42. After updating
 cinnamon, run `cmn browser install` again to get new abilities in the browser. The terminal
 [shows the page and each action](terminal.md#while-it-drives-a-browser) as it
-happens. Both kinds use your logins. The model is told
+happens. Both agent-opened and shared tabs use your logins. The model is told
 to ask before it buys, sends, publishes or deletes, but nothing enforces that.
 Password values are left out of what it reads, though `eval` can still reach
 them. The extension talks to cinnamon through a private Unix socket, so no port is
@@ -320,11 +336,18 @@ from other sites; their controls get numbers such as `1.2`. `eval` runs only in
 the page itself. Firefox, Flatpak browsers and custom `--user-data-dir` profiles
 aren't supported.
 
+For API-key providers and OpenRouter, `m.browser capture-key PROVIDER ELEMENT`
+reads a key from the page without printing it for the model. cinnamon checks
+it against the provider's `/models` endpoint before saving it and selecting
+that provider as the default. A public endpoint can't confirm the key.
+
 `m.term` keeps terminals running between scripts, for servers, REPLs and
 full-screen programs. They live on cinnamon's own tmux server, apart from your
 tmux sessions, and stay up until stopped, even after cinnamon exits. It needs
 `tmux`. In `cmn terminal`, you and the model share one screen and keyboard,
-so don't type secrets there; Ctrl-B D leaves it running.
+so don't type secrets there; Ctrl-B D leaves it running. Without a name,
+`cmn terminal` uses `shared`. It creates the named terminal if it doesn't
+exist. `m.term list` shows the terminal names.
 
 `m.term job build 'zig build test'` runs a Bash command in such a terminal and
 returns at once. When it ends, the agent that started it gets a message with
@@ -349,4 +372,6 @@ Like a job, the watch sends one result and wakes an idle session. You don't
 need to type “done”. A timeout or error isn't verification, and a successful
 check doesn't approve a later action. `m.term stop login` cancels silently.
 
-The model hears about each only on machines that have it.
+cinnamon advertises `m.browser` only when the extension is installed and
+`m.term` only when `tmux` is available. The [sandbox](settings.md#sandbox)
+disables both.

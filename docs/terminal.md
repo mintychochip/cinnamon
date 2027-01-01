@@ -11,11 +11,12 @@ binary cinnamon started from has been rebuilt or reinstalled since, `/new`
 also restarts into it. After that, or `/reload`, a line says whether the build
 changed and how long ago it was installed.
 
-Picking another model in `/model` keeps the conversation. The new model has
-nothing cached, so older tool output is trimmed and the previous model's
-reasoning is dropped. If it speaks another API, the conversation goes over as
-a plain-text record with long tool calls and results cut short. `/resume` has
-the full original.
+Picking another model in `/model` keeps the conversation. With a compatible
+API, cinnamon trims older tool output and drops the previous model’s reasoning
+when it manages the history itself. Switch APIs or move to or from Muse Code,
+Antigravity or Mistral Vibe and the conversation goes over as a plain-text
+record with long tool calls and results cut short. Cinnamon tries to save the
+original for `/resume` before switching.
 
 ## Christmas mode and the pet
 
@@ -39,7 +40,7 @@ preview is pinned, and in panes too short to spare his seven rows.
 
 ## The transcript
 
-Replies sit one small step off your terminal's own background, with a clear
+**Reading changes.** Replies sit one small step off your terminal's own background, with a clear
 gap above each heading. cinnamon asks the terminal for that colour once at
 startup, so the shade keeps its tint; without an answer, or without
 `COLORTERM=truecolor`, replies stay plain. An edit or write tints the lines it adds (green) and removes
@@ -64,30 +65,33 @@ asks for. Without `COLORTERM=truecolor` colours take the nearest
 256-colour entry, and `NO_COLOR` drops the reply and diff backgrounds.
 
 Your own messages are one soft grey, with file names in blue, so they sit back
-from the replies. Replies are plain text, and the model is asked to bold the
+from the replies. The model is asked to bold the
 one phrase worth seeing if you read nothing else. The composer stays plain
 while you type.
 
-The transcript keeps the conversation in front. Replies render as Markdown
+**Replies and diagrams.** Replies render as Markdown
 in a gutter across the terminal's width, wrapped by words as they stream, while
 reasoning appears only as `thinking…` in the composer footer. A `mermaid` or
 `mmd` fence becomes a terminal flowchart when it closes, and `execute` can
 carry the same source in its optional `mmd` detail when the branches belong
-with that call. Every agent gets told, Muse included, since its
-own prompt would otherwise have it hand-draw boxes in a text fence. A `chart` fence becomes a bar chart, described
-[below](#bar-charts). An `md` or `markdown` fence renders its contents, with
+with that call. A `chart` fence becomes a [bar chart](#bar-charts).
+An `md` or `markdown` fence renders its contents, with
 nested code fences highlighted. Code fences colour keywords, types, strings
 and comments for the common languages, from Go, Odin, Zig, Rust and C to
 Python, TypeScript, SQL and HTML; `src/tui/languages.zig` has the whole list, and
 a new language is one entry there. In Ghostty and Kitty the fence's label is
 the language's colour icon, from `src/tui/language_icons.zig`; other terminals
-and languages without an icon show the name. A tool call runs
+and languages without an icon show the name.
+
+**Tool results.** A tool call runs
 as one live line and settles in place with its outcome; successful output
 doesn't enter scrollback, except under a Muse Code Bash row, and failures keep their diagnostic tail. A shell
 row says what the work was rather than repeating the shell that did it.
-Muse Code already sends the model's short label with each Bash result, so
-that row settles with `Inspect footer metrics` as its title, the actions it
-ran under that, and the first two lines it printed. Click the title or
+When enabled, the tool classifier gives otherwise unlabeled `Execute` calls a
+short title; it can be turned on or off in `/settings`. Muse Code already sends
+the model's short label with each Bash result, so that row settles with
+`Inspect footer metrics` as its title, the actions it ran under that, and the
+first two lines it printed. Click the title or
 `+12 lines` to open the rest, up to 200 lines. Meanwhile cinnamon's own scripts
 and any call without a usable label become actions such as `read
 src/tui.zig:2002–2145 · search "metrics" in src · zig build test`.
@@ -111,7 +115,8 @@ script runs, each `read` shows its file and line range, and each `edit`
 and `write` shows the lines it changed, up to 24 added and 16 removed.
 A write longer than 7 lines folds to its first and last three. Hover its
 header or fold row and click to open it in place, and click again to close it.
-Click a link in a reply to open it: web links go to your default browser,
+
+**Links and selection.** Click a link in a reply to open it: web links go to your default browser,
 while files and folders go to whatever your system opens them with, in
 tables as well as in prose. A link whose target isn't there, or which
 names a program, doesn't keep its underline. Ctrl-click also works when
@@ -119,9 +124,10 @@ the terminal forwards it. Dragging does not open links.
 The wheel scrolls recent transcript rows while links and cards stay clickable.
 While you’re scrolled up, new output waits without moving the rows you’re
 reading. Scroll back to the bottom or type to catch up. Drag to highlight
-visible text. Release to copy it in terminals that allow OSC 52 clipboard
-writes. The highlight holds the view still until you click, scroll, press
-Esc or type. In Ghostty, use Shift-drag for native selection and Shift-wheel
+text. Keep the left button down and scroll the wheel to extend the selection
+beyond the visible rows. Release to copy it in terminals that allow OSC 52
+clipboard writes. The highlight stays put and new output waits until you
+click, scroll, press Esc, or type. In Ghostty, use Shift-drag for native selection and Shift-wheel
 for older terminal scrollback.
 `CINNAMON_MOUSE=0` leaves the mouse alone, and cards stay folded.
 Subagents show their edits and writes but not their reads. This is only for
@@ -165,29 +171,49 @@ Escape closes the palette. In `/resume` and the main `/settings` lists,
 clicking a row selects it without activating it, and the wheel moves the
 selection. The wheel scrolls the `/undo` file preview; only plain Enter confirms.
 
-The prompt is a small inline editor. Alt- or Shift-Enter adds a line, the
-arrows move within a multiline draft before they reach history, and going
-back through history keeps the draft you were typing. Ctrl- and Alt-arrows
-move by word, pasted text keeps its line breaks, and a draft taller than the
-screen scrolls within the prompt instead of losing its top. The composer
-stays editable even while the model or a tool is silent. Press Enter to
-steer the current run: your messages go to the model in order with the
-next request, after any tool results. Start a prompt with `->` to
+**Editing a draft.** Pasted text keeps its line breaks. A tall draft scrolls
+inside the composer, and browsing history preserves your unfinished text.
+
+- Alt-Enter, Shift-Enter or Ctrl-J inserts a line. If your terminal sends
+  Shift-Enter as plain Enter, use Ctrl-J.
+- Up and Down move through wrapped lines before reaching history. Shift-Up
+  and Shift-Down jump straight to history. Page Up recalls the oldest entry;
+  Page Down returns to your draft.
+- Ctrl-Left and Ctrl-Right (or Alt-B and Alt-F) move by word. Ctrl-W deletes
+  the previous word; Alt-D deletes the next one.
+- Ctrl-A and Ctrl-E go to the start and end of the line. Ctrl-U and Ctrl-K
+  delete from the cursor to the start and end respectively.
+- Type `./` or `../` for path suggestions. Use the arrows to choose, Tab to
+  complete and Esc to dismiss the menu.
+
+**Steer or queue.** During a run, press Enter to steer it: your messages go
+in order with the next model request, after any tool results. Start with `->` to
 queue it instead: the arrow leaves the text, the frame changes color and says
 so, and Backspace at the start of the draft turns it off again, leaving the `-` for
 the next Backspace. Waiting tasks
 are listed above the frame, and each queued task starts its own turn, in order, once the
 current run finishes. Esc, Ctrl-C or a failed run drops the queue, and Up recalls
-what it held. The composer stays fixed at the bottom
+what it held.
+
+**During a turn.** The composer stays fixed at the bottom
 of the terminal, idle and during turns alike, and its footer carries the
 spinner: the current phase or command, elapsed time, and the live token
 rate, estimated from the streamed text until the provider reports its count.
+In Ghostty and kitty outside tmux, the live mark changes with the activity:
+for example, a page for reading, a flask for testing and an hourglass while
+waiting. Parallel tasks can show different marks. Cinnamon picks from 30
+animations using the current phase, tool name and visible labels, not a
+separate model call. Other terminals keep the text spinner.
 Tools and subagents keep their own live rows above
 it, and the gap that holds the composer down never reaches scrollback. The top
 edge of the frame names the project directory and its git branch. An unsent draft
-stays in place when the run ends. Local commands wait until the run finishes,
-except `/model`, `/login` and `/settings`, which open over the composer right
-away.
+stays in place when the run ends.
+
+Commands that change the conversation, like `/new`, wait for the turn to end.
+You can open `/model`, `/login` and `/settings` right away, toggle `/todo`
+or `/pet`, or use `/pin`, `/modeling` and `/unpin`. The bare commands `/help`,
+`/usage`, `/context`, `/eval` and `/extensions` also open panels without
+interrupting the run.
 
 While the session is idle, that footer names the connection on the left and
 its bottom edge shows how full the context is. Ghostty and
@@ -202,18 +228,24 @@ picker.
 
 ## Images, CAD models and video
 
-Ctrl-V pastes an image from the clipboard, using `wl-paste` on Wayland or
-`xclip` on X11. It shows as a small picture icon in your text, and
-the model gets the picture along with it. The icon needs a Nerd Font, which
-Ghostty has built in. You can paste several, and Backspace
-removes one whole. PNG, JPEG, WebP and GIF up to 3.75 MB work, and the
-model has to accept images. Copies stay in `~/.local/state/cinnamon/images`
+**Send an image to the model.** Ctrl-V uses `wl-paste` on Wayland, `xclip`
+on X11 or `osascript` on macOS. Each image appears as a picture icon in your
+draft. The icon needs a Nerd Font, which Ghostty has built in. You can paste
+several, and Backspace removes one whole. The model must accept images.
+PNG, JPEG, WebP and GIF work up to 3.75 MB each. macOS converts the clipboard
+to PNG first. PNGs must also fit within 8,000 pixels per side.
+Copies stay in `~/.local/state/cinnamon/images`
 (under `$XDG_STATE_HOME` if set) until you delete them. Your terminal's own
 paste shortcut still pastes text.
 
-A reply can show a local file too: `![caption](path)` on its own line draws
-PNG, JPEG, GIF, BMP, SVG and CAD models in the transcript, as real pixels in
-Ghostty and kitty and as half-block cells elsewhere. STEP, IGES, STL, OBJ,
+**Show a file in a reply.** `![caption](path)` on its own line draws a local
+file in the transcript. Ghostty and kitty outside tmux can show real pixels;
+other terminals use half-block cells. PNG, JPEG, GIF, BMP and SVG work
+natively, with a 16 MiB file limit. For other image formats such as WebP,
+cinnamon tries `ffmpeg` if installed. For playback rather than a still
+frame, use `/pin demo.gif`. Remove a pin with `/unpin`.
+
+**CAD formats.** STEP, IGES, STL, OBJ,
 PLY, OFF, AMF, 3MF and glTF models are drawn from the front right and above,
 in their own colours where the file has them; DXF and other flat drawings are
 seen straight on. Everything is read natively, so no CAD program is needed.
@@ -232,10 +264,10 @@ a subset of static binary USDC polygon meshes (no transforms or time samples)
 and stored USDZ packages, not general external composition. Rhino `.3dm`
 geometry is limited to points, lines and polylines. A labeled thumbnail is
 a saved bitmap, possibly stale, not geometry you can rotate or measure.
-Models can be up to 64 MB (8 MB for Minecraft JSON). A file that can't be drawn, DWG and SolidWorks
+Models can be up to 64 MiB (8 MiB for Minecraft JSON). A file that can't be drawn, DWG and SolidWorks
 or other native CAD files included, stays a link.
 
-For a live CAD view, type `/modeling quad parts/bracket.step`. The four
+**Explore a model.** Type `/modeling quad parts/bracket.step`. The four
 views are angled and front above right and top. Use `/modeling front`,
 `/modeling right`, `/modeling top`, `/modeling iso` or `/modeling auto` to
 switch the current pin without a model call. `auto` is the default and faces
@@ -280,7 +312,7 @@ zoom. A click on a named part isolates it; click again to show everything.
   green additions, red removals, muted unchanged primitives. Coordinates must
   already use the same scale and origin. `/modeling normal` leaves these views.
 
-For offline checks, `cmn modeling` and the agent’s `m.3d` use the same
+**Offline checks.** `cmn modeling` and the agent’s `m.3d` use the same
 preview geometry. They do not edit the original. For example:
 
 ```sh
@@ -290,7 +322,7 @@ cmn modeling validate ring.step
 cmn modeling slice ring.step z
 cmn modeling verify ring.step fit.json
 cmn modeling export ring.step posed.glb --rotate 0,90,0
-cmn modeling check ring.stl
+cmn modeling check ring.step
 cmn modeling ring ring.step
 cmn modeling diff before.step after.step changes.ppm
 cmn modeling dimensions ring.step sizes.ppm
@@ -335,7 +367,7 @@ frames and `result.json` to a new directory. For example, from the repo root
 run the last command above, then `/modeling quad new-output/orrery.gltf`.
 A preview is not a lossless editor for any of the imported formats.
 
-For an export that changes while the agent works, use `/pin path/to/part.step`
+**Follow saves.** For an export that changes while the agent works, use `/pin path/to/part.step`
 (or have the agent call `m.pin path/to/part.step` in an interactive script).
 One fixed image area above the composer follows saves at that path, even
 between turns. Only the image changes: updates add no captions, revision
@@ -349,7 +381,7 @@ models with external textures, materials or buffers, save the main file last.
 terminal, not unmerged edits in an isolated subagent workspace. Use ordinary
 image Markdown for a snapshot you want in the transcript.
 
-You can also pin a changing PNG, JPEG or BMP, or play a local video with
+**Video and live feeds.** You can also pin a changing PNG, JPEG or BMP, or play a local video with
 `/pin demo.mp4` (also WebM, MOV, MKV, AVI, TS, M4V and animated GIF).
 For a live feed, type `/pin http://localhost:8080/live.m3u8` with a direct
 HTTP(S) media URL, not a web page. Only the slash command accepts URLs;
@@ -365,7 +397,14 @@ shell. The same demo also accepts `enclosure` and `knob`.
 
 ## Slash commands
 
+**Conversation and context**
+
+- `/help` lists built-in and plugin commands. Press Ctrl-G at an empty
+  [prompt](#the-prompt) to search by name or description.
+- `/new` clears the screen, chat context, goal and task panel, but keeps your
+  model and prompt history. If the binary changed, it also restarts cinnamon.
 - `/clear` clears the screen without resetting the conversation (Ctrl-L).
+- `/todo` hides or shows the task panel without stopping the work.
 - `/handoff [next task]` starts a fresh conversation and immediately
   continues the work. For example, `/handoff test the parser on empty files`
   asks for a summary focused on that task, then sends the task as your next
@@ -396,20 +435,60 @@ shell. The same demo also accepts `enclosure` and `knob`.
   in `/resume`. If that save fails,
   cinnamon says so, and an earlier one stays as it was. If the summary fails,
   the conversation stays as it was.
-- `/goal TEXT` works toward a goal across as many turns as it takes. When
+
+**Goals and verification**
+
+To check existing results without spending a model turn, use `/eval`. To ask
+for new checks just once, use `/verify`. To require checks before a goal can
+finish, use `/goal --verify` or `/goal --review`.
+
+- `/goal TEXT` starts a loop. When
   the model stops without saying the goal is done or blocked, cinnamon starts
   the next turn. Steer it as usual by typing. Esc or Ctrl-C pauses it right away;
   `/goal pause` waits for the current turn. `/goal resume` or `.` continues,
   `/goal` shows the goal, and `/goal clear` drops it. If the model is blocked
   on you, your next prompt continues the goal. It also pauses after a
-  provider error, two turns without a tool call, 50 turns, or a
+  provider error, two consecutive turns without a tool call, 50 turns since
+  starting or resuming, or a
   [spending limit](settings.md#spending-limits). The model
   normally judges completion itself, but an unresolved failed `m.verify`
   pauses a completion claim. Rerun the same label to resolve it.
-- `/goal --verify TEXT` also requires at least one fresh passing `m.verify`
-  from the parent after the last observed edit. `/eval` or `./eval` shows the
-  current checks or the last completed local checks until the next goal or
-  reset. Neither command requests another model turn. Up to 32 distinct labels
+
+  **Changing a goal.** While a goal is running or blocked on your reply, type
+  a lasting change like “also test empty input”. Except for the exact local
+  rules below, cinnamon asks the configured [decision model](settings.md#decision-models)
+  (possibly remote) to classify the goal, existing updates and new message.
+  Keep secrets out of them. Confident changes appear verbatim in `/goal` and
+  carry into later turns and reviews. Later corrections take precedence.
+  If the classification request exceeds 4,095 bytes including JSON formatting,
+  takes over two seconds or yields no confident decision, the message still
+  goes through as ordinary guidance. Paused asides
+  don't change the goal. For a different set of numbered checks, set a new goal.
+
+  `/goal` shows which rules are active. A single message can change several:
+
+  - **Local blockers.** “No more questions”, “no subagents” and “no web search”
+    disable `m.ask`, `m.agent`/`m.batch` and `m.web_search` respectively in
+    subsequent parent scripts. These exact phrases work offline, alone or
+    separated by semicolons or newlines. “Do not talk to me again” also blocks
+    questions. Undo them independently with “you can ask me again”, “allow
+    subagents” or “allow web search”. These are helper restrictions, not a
+    sandbox. They don't stop running tools, grant approvals or mute the report.
+  - **Semantic review.** Other lasting requirements, like “also test empty
+    input”, invalidate old passes. Even a plain goal now sends the updated
+    objective and final report to the decision model at completion. A gap or
+    unavailable review pauses the goal. With numbered checks, the existing
+    reviewer checks updates in the same request using its usual evidence.
+    A report review assesses claims, not the underlying files.
+
+  For example, “test empty input and do the work yourself” can add a review
+  requirement and block delegation in one classification request. Tool-only
+  updates don't add a completion request.
+- `/eval` shows the current goal checks without a model request. After a goal
+  finishes, its local labels and outcomes remain available until the next goal
+  or reset. This is not an archive of numbered reviews.
+- `/goal --verify TEXT` requires at least one fresh passing `m.verify` from
+  the parent after the last observed edit. Up to 32 distinct labels
   are tracked per goal; exceeding that pauses completion. Direct `true`, `:`,
   `echo` and `printf` are not evidence. This checks execution, not whether
   the command tests the right behavior. For a single explicit file objective
@@ -418,8 +497,9 @@ shell. The same demo also accepts `enclosure` and `knob`.
   `m.verify file test -s result.txt` from the project root, passing the path
   as a separate argument. This uses the same simple relative regular file
   limits as evidence mode below. Other raw shell edits can go undetected.
-  Use evidence mode below for per-requirement review instead.
-- `/goal --review TEXT` opts into a local second opinion on completion.
+  For a check per requirement, use `--review` or evidence mode instead.
+- `/goal --review TEXT` checks each requirement and can request a second
+  opinion from the configured decision model.
   For example, `/goal --review Search returns relevant matches; empty queries show no results`.
   Separate up to eight requirements with semicolons or newlines. Cinnamon requires
   a fresh `m.verify goalN` per requirement and settles direct file checks
@@ -439,9 +519,12 @@ shell. The same demo also accepts `enclosure` and `knob`.
   non-destructive checks, not fixes, and shows observed `m.verify` results
   separately from the model’s report. It does not resume or complete a paused
   goal. This is an instruction to the model, not a read-only sandbox.
+
+**Optional goal review settings**
+
 - `CINNAMON_GOAL_REVIEW=1` selects report-only review instead of the default local
   policy (an explicit `--verify` still requires a check). A proposed
-  `GOAL: DONE` in `/goal` sends the original objective and final report to
+  `GOAL: DONE` in `/goal` sends the objective, updates and final report to
   the configured decision model (which may be remote). It asks about missing
   work and coverage in one request. A disputed claim, unavailable model,
   timeout (2 seconds), or oversized/truncated input pauses the goal instead
@@ -475,15 +558,21 @@ shell. The same demo also accepts `enclosure` and `knob`.
   establish that the command ran. This sends criteria and shell-expanded
   check arguments, not stdout or the final report. Keep secrets out of
   arguments. The configured model may be remote; unavailable or truncated
-  reviews pause. Checks survive pause and
-  context compaction. An unfinished evidence goal follows its conversation
-  through `/reload`, `/resume` and `cmn --continue`, even if the new shell
-  lacks the flag. It reopens paused, with old passes marked stale. Run `/goal`
+  reviews pause.
+
+  **Restoring numbered checks.** Both evidence mode and `/goal --review`
+  keep checks across pauses and context compaction. An unfinished goal with
+  numbered checks follows its saved conversation through `/reload`, `/resume`
+  and `cmn --continue`, even without the original flag. It reopens paused,
+  with old passes marked stale. Run `/goal`
   to inspect it, `/goal resume` to recheck, or `/goal clear` to discard it.
   Goal metadata stores the objective, statuses and file baseline hashes, not expanded arguments;
   the normal chat history can still contain commands and their output.
   Shell reports are not tamper-proof:
   raw shell writes may go unnoticed and a passing command may test too little.
+
+**Experiments**
+
 - `/autoresearch TEXT` improves something you can measure, such as
   `/autoresearch make the parser benchmark faster without breaking the tests`.
   The model tracks one metric or several when there's a tradeoff (such as speed
@@ -498,27 +587,42 @@ shell. The same demo also accepts `enclosure` and `knob`.
   branches (`autoresearch/NAME-expN`), and logs every result, failures included,
   in `autoresearch.md` there. When it finishes, it recommends one version and
   lays out worthwhile alternatives as concrete parameter-to-outcome choices. It
-  runs on the `/goal` loop, so steering, `pause`, `resume`, `clear`, Esc and
-  the 50-turn pause work the same, and only one of the two can be active.
+  shares the `/goal` loop. Use `/autoresearch pause`, `/autoresearch resume`
+  or `/autoresearch clear`. Esc and the 50-turn pause work the same. Only
+  one loop can be active. Steering guides the work but doesn't update the
+  objective through the goal classifier.
   Without a target or limit in TEXT it keeps experimenting until it pauses.
   These rules are instructions to the model, not a sandbox, and every turn uses
   tokens.
+
+**Models, settings and display**
+
 - `/wpm` shows the reply speed. Set it for this session with `/wpm 180`
   (30–600 words per minute), or use `/wpm 0` for instant output. Set
   `CINNAMON_WPM` to change the startup default of 180. Interactive replies
   pause at punctuation and catch up on long bursts. Tools and piped output
   do not wait for playback.
-- `/model` opens the model picker itself, for the model cinnamon starts on.
-  Every signed-in provider sits under its own heading, typing filters, and
-  Tab reaches the model roles. The highlighted model's thinking levels sit
-  under the list, and Shift-Tab cycles them. `/model roles` starts at that list, and
-  `/model review` starts at that role's picker.
+- `/model` opens the model picker itself, with **LLM**, **Decision**, and
+  **Roles** categories (`Tab` cycles between them). Under **LLM**, every
+  signed-in provider sits under its own heading, typing filters, and the
+  highlighted model's thinking levels sit under the list (Shift-Tab cycles
+  them). `/model decision` opens the Decision (System One) category for
+  `m.decide` and role judging, `/model roles` starts at the roles list
+  (including `default` and `decision`), and `/model review` starts at that
+  role's picker. Choosing a default switches this session after any running
+  turn. Even across APIs the conversation carries over, as text if necessary.
+- `/mode` shows the current inference mode and available choices. Use
+  `/mode NAME` for this session or `/mode none` to turn it off.
+- `/thinking` lists the model's thinking levels. `/thinking LEVEL` changes
+  this session; `/model` saves a level. In the composer, Shift-Tab cycles
+  levels unless a completion menu is open. Alt-T cycles even with the menu
+  open, and Alt-Shift-T goes back. A running turn keeps its original level.
 - `/context` shows what fills the current context window.
 - `/usage` shows what's left of the plans you're signed in to and when each
-  limit resets, then recorded token use. Sessions warm the shared plan cache
+  limit resets, just like `cmn usage`. Sessions warm the shared plan cache
   in the background and label entries as `cached`, `checked ... ago`,
-  `checking…`, or `refreshing…`. Run `cmn usage` for recorded token history
-  alone (`--plans` adds plan limits).
+  `checking…`, or `refreshing…`. Run `cmn usage --tokens` for recorded
+  token history.
 - `/login` picks a provider to sign in to, and `/login claude` goes straight
   to that provider's sign-in. Type to search the list; Ctrl-L there signs in
   again. Both use the same panel as `/settings`. If a saved
@@ -527,29 +631,36 @@ shell. The same demo also accepts `enclosure` and `knob`.
   provider's logo shows beside the list and its sign-in when the panel is
   wide enough.
 - `/settings` opens a panel over the composer, even while cinnamon is
-  working. It contains provider logins, the decision model, themes, and
-  switches for token stats and notifications, and typing searches those settings. Models and
-  roles live in `/model` instead. Choosing the default model there moves
-  this session to it, mid-turn from the next prompt, and keeps the
-  conversation. A model on a different API (say Anthropic to OpenAI), or a
-  move to or from Muse Code or Antigravity, can't read it, so that one
-  starts with `/new`.
+  working. It contains provider logins, themes, and switches for token stats,
+  notifications and other options, and typing searches those settings. Models,
+  decision models and roles live in `/model` instead.
+- `/extensions` lists loaded [plugins](extending.md#plugins), their tools
+  and commands, and any loading errors. Use `/reload` to pick up changes.
+- `/christmas` toggles [Christmas mode](#christmas-mode-and-the-pet) for this session.
+- `/pet` shows or hides the pixel pet and saves the choice.
+- `/pin PATH` follows a changing image or model, or plays video. See
+  [images, CAD models and video](#images-cad-models-and-video) for supported formats.
+- `/modeling [VIEW] PATH` opens a live CAD preview. Try `/modeling quad part.step`.
+- `/unpin` removes the preview and stops playback.
+
+**Saved conversations and file changes**
+
 - `/resume` lists the other conversations saved from this directory, and
   Enter reopens one with its model and your prompts. Type to filter by title,
   use ↑/↓ or Page Up/Down to choose, and Ctrl-U to clear the filter. `cmn --continue` (`-c`)
   reopens the latest from the shell, skipping any that another terminal has
   open. cinnamon saves after each turn, so closing the terminal midway loses
-  only the turn that was running. The transcript isn't redrawn. Evidence goals
-  come back paused; ordinary goals and task panels do not. Sessions live in
+  only the turn that was running. The transcript isn't redrawn. Goals with
+  numbered checks come back paused; ordinary goals and task panels do not. Sessions live in
   `~/.local/state/cinnamon/sessions` (under `$XDG_STATE_HOME` if set), including
   whatever the model read. Ones untouched for 30 days are deleted. Turning
   tracing off, with `CINNAMON_TRACE=0` or in settings, also stops saving. After an
   update that changes the format, older ones aren't offered.
 - `/undo` puts files back as they were before the last turn that changed any,
   however it changed them: edits, `sed -i`, `rm`, or a subagent writing to
-  this working tree. It lists
-  what it will revert first; Enter goes ahead and Esc cancels. Typing it
-  again goes back another turn. A file changed since that turn, by you or
+  this working tree. Check the proposed list first. Plain Enter confirms;
+  Esc cancels. Repeat `/undo` to step back through up to 100 recorded turns
+  that changed files. A file changed since that turn, by you or
   another program, is left alone and named, and each one is checked again
   as it's taken out. Also left alone is anything new in a folder cinnamon
   couldn't read before the turn, and any file older than the turn's first
@@ -578,19 +689,26 @@ shell. The same demo also accepts `enclosure` and `knob`.
   or a background job writes between turns belongs to no turn and stays; what
   it writes during a later one counts as that turn's. `/undo` also marks a
   goal's passed evidence as stale, since it was gathered on the files before.
-- `/diff` shows everything that changed since the session started, whoever
-  changed it, without asking the model.
+- `/diff` compares the current files to the session's starting snapshot,
+  not to Git HEAD. It includes edits by anyone, even between turns, and
+  doesn't ask the model. If the initial snapshot failed, the heading says
+  when tracking began. It shows up to 200 hunks, then only file names.
 
-  Both cover the whole git repository, tracked and untracked files alike, and
-  work only inside one. Ignored files, submodules and nested repositories are
-  left out, as are files over 10 MB that git doesn't have yet (100 MB for ones
-  it does); `/undo` names a skipped file that changed. Contents, the
+  **Snapshot limits.** `/diff` and `/undo` require Git and cover the whole
+  repository, including untracked files. They exclude ignored files,
+  submodules and nested repositories. A newly seen untracked file over
+  10 MiB or a known file over 100 MiB is skipped. A snapshot can fail if
+  it needs to copy more than 1 GiB or 200,000 files at once. Contents, the
   executable bit and symlinks come back exactly, but other permissions, empty
   folders and git's own state, such as commits, don't. cinnamon keeps its copies
   in `~/.local/state/cinnamon/undo` (under `$XDG_STATE_HOME` if set), never in
   your `.git`, and deletes them when the session ends. If it was killed, the
-  next session in a repository does. `/reload` starts over, so earlier turns
+  next session in a repository does. `/new` and `/resume` don't reset file
+  history unless cinnamon restarts. `/reload` starts over, so earlier turns
   can't be undone after it, and `/diff` begins from there.
+
+**Reviewing subagent work**
+
 - `/review` lists the layers subagents left for this project, with their age,
   owner and changed files. Enter opens one as a diff. `y` accepts the hunk under
   the cursor and `n` rejects it, each moving on to the next; `Y` and `N` decide
@@ -634,13 +752,16 @@ shell. The same demo also accepts `enclosure` and `knob`.
   `--snapshot`) don't have these limits.
 
   Applying is undone with `/undo` like a turn, in a Git repository, except for
-  what `/undo` keeps no copy of, such as untracked files over 10 MB. The question
+  what `/undo` keeps no copy of, such as new untracked files over 10 MiB. The question
   and the result say when that's so. Rejecting
   changes nothing: the layer stays as it is, and `/review` offers the same hunks
   again. `d` in the list destroys a layer for good, after asking. One a subagent
   is still using is listed but stays shut, and one made inside another layer
   has to be reviewed there. Needs Linux, Bubblewrap,
   Python 3 and Git.
+
+**Restarting and exiting**
+
 - `/reload` restarts into the cinnamon binary now on disk, in the same terminal
   and with the conversation, its model, and your prompt history intact. When
   working on cinnamon itself, run `!zig build --release=small`, then `/reload`.
@@ -648,14 +769,14 @@ shell. The same demo also accepts `enclosure` and `knob`.
   request misses the provider's prompt cache once. If the new build doesn't
   start, the running session stays as it was. The task panel isn't carried.
 - `/exit` or `/quit` closes cinnamon. Esc or Ctrl-C stops the current turn;
-  double Ctrl-C also exits.
+  two Ctrl-C presses less than two seconds apart also exit.
 
 ### Shortcuts
 
 Two shortcuts work without a slash:
 
-- `.` on its own continues the conversation. If the last prompt failed
-  before any reply, it sends that prompt again.
+- `.` retries a prompt that never reached the conversation. Otherwise it
+  resumes a paused or blocked goal, or sends `continue` in a nonempty chat.
 - `!command` runs in Bash without a model turn. Its output appears in the
   transcript and joins the conversation, so your next prompt can refer to
   it. There's no timeout; Esc or Ctrl-C cancels it. Each command starts in cinnamon's
@@ -664,10 +785,13 @@ Two shortcuts work without a slash:
 
 Typed during a turn, both wait until it finishes.
 
-All commands accept either `/` or `./` and run locally. A mistyped name
-such as `/comamnd` gets a local error instead of costing a model turn.
-Paths such as `/tmp/file` or `./README.md`, multiline prompts, and prompts
-passed on the command line or piped in are still sent to the model as written.
+Interactive commands accept `/` or `./`. Cinnamon recognizes the command
+locally, but some commands start model requests. A typo such as `/comamnd`
+gets a local error. So does a bare path like `./Makefile` that looks like a
+command. Write `Read ./Makefile` instead. Paths such as `/tmp/file` or
+`./README.md` are prompts. Only `/goal` and `/autoresearch` take multiline
+slash commands; other multiline drafts beginning with `/` or `./` are
+prompts. Slash commands in command-line or piped prompts aren't interpreted.
 
 ## Bar charts
 
@@ -718,30 +842,32 @@ opened there. Headless output keeps the Markdown.
 
 ## Keys and passwords in the composer
 
-Paste an API key into the composer and it shows as a lock with the kind of key,
+Paste a recognized key into the composer and it shows as a lock with the kind of key,
 such as `🔒 GitHub token`. The model gets a marker instead of the value:
 
     [Secret GitHub token, hidden; scripts can use $SECRET_7F3A2C]
 
 Scripts find the real value in that variable, so "put this key in `.env`" still
 works. If a value turns up in a script's output, it's swapped for the marker
-before the model sees it. Backspace removes a lock in one step. A key you type is
-hidden when you press Enter, and a `!` command runs with the real value.
+before the model sees it. Backspace removes a lock in one step. Typed keys
+are checked only on submission. A `!` command runs with the real value.
 
 cinnamon recognizes the key formats of common services, private key blocks, JSON
 web tokens, passwords in URLs, and values assigned to names like `API_KEY` or
-`password`. It can miss a secret that looks like an ordinary word, so check for the
-lock before you press Enter.
+`password`. It can miss a secret that looks like an ordinary word and keeps
+up to 64 distinct composer secrets. **Check for the lock before submitting a
+paste.** If you don't see one, remove the value and use a
+[key by location](#keys-that-already-live-somewhere) instead.
 
-Values stay in memory. They aren't in prompt history, saved conversations or
+Recognized values stay in memory. They aren't in prompt history, saved conversations or
 traces. `/reload` keeps them, but once cinnamon exits you need to paste the key
 again, even after `/resume`.
 
 This guards against accidents. It isn't a sandbox: scripts and subagents have the
 real value, and one that encodes it or sends it somewhere isn't stopped. It covers
-what you enter in the composer, not `-p`, piped input or prompts from other clients. Muse Code gets
-the variables but runs its own tools, so their output isn't checked. Antigravity
-may not get the variables at all.
+what you enter in the composer, not `-p`, piped input or prompts from other
+clients. Muse Code gets the variables; don't rely on Antigravity or Mistral
+Vibe receiving them. All three run their own tools, whose output isn't checked.
 
 Turn it off with **Hide secrets** in `/settings`, or
 `cmn settings set secrets off`.
@@ -753,7 +879,7 @@ it is, or just name it, and cinnamon fetches it for the one command that needs i
 
     m.secret run STRIPE_KEY -- bash -c 'curl -u "$STRIPE_KEY:" https://api.stripe.com/v1/balance'
 
-The model works with names and places, never values. It has four commands for this:
+The model can work with names and locations instead of values. It has four commands:
 
 - `m.secret search stripe` finds keys by any words in their name or place. It looks
   through the project's env files, your saved keys and the environment. Only when
@@ -788,9 +914,10 @@ the same sources:
 
 A project's `.env` can hold `op://` references too.
 
-Values from env files anywhere in the project, and from exported variables with
-names like `API_KEY`, are replaced in script output, so `cat .env` shows markers. So
-is any value `m.secret` has fetched. Base64, hex, URL-encoded and JSON-escaped copies
+Cinnamon looks for likely keys in project env files and exported variables
+with names like `API_KEY`. It replaces recognized values in script output
+with markers. It also hides values `m.secret` fetches, subject to the limits
+below. Base64, hex, URL-encoded and JSON-escaped copies
 are caught too, and so are long pieces of a key left by truncated or wrapped output.
 Each request is checked once more just before it's sent, which covers text that
 didn't come from a script, such as `AGENTS.md` or a background job's message.
@@ -813,4 +940,7 @@ Some things still get through:
   keys, such as `~/.aws/credentials`, aren't searched at all.
 - A key `m.secret` fetched from a password manager is forgotten when cinnamon exits. If
   a script saved it outside an env file, a later session can show it.
-- Muse Code and Antigravity run their own tools, so this doesn't cover them.
+- The automatic scan skips env files larger than 1 MiB. The store for
+  values found by location holds up to 1,024 distinct lines.
+- Muse Code, Antigravity and Mistral Vibe run their own tools, so this
+  doesn't cover them.

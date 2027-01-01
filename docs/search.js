@@ -64,7 +64,10 @@ function none(text) {
 async function show() {
   const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
   list.hidden = !words.length;
-  if (!words.length) return;
+  if (!words.length) {
+    list.replaceChildren();
+    return;
+  }
   const typed = input.value;
   try { await load(); } catch { none("Couldn't load the search index."); return; }
   if (typed !== input.value) return;
@@ -87,6 +90,7 @@ function close() { list.hidden = true; }
 input.addEventListener("focus", () => { load().catch(() => {}); show(); });
 input.addEventListener("input", show);
 input.addEventListener("keydown", event => {
+  if (list.hidden && event.key !== "Escape") return;
   if (event.key === "ArrowDown") pick(picked + 1);
   else if (event.key === "ArrowUp") pick(picked - 1);
   else if (event.key === "Enter") list.querySelector("a.on")?.click();

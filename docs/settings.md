@@ -15,8 +15,9 @@ Approval is saved in your user `settings.json` for that exact resolved
 path, not its subfolders. Run `cmn settings trust list` to see trusted
 folders. From a folder, run `cmn settings trust remove` to ask again
 next time, or `cmn settings trust add` to approve it in advance.
-Non-interactive runs (including `-p`, `--json` and pipes) do not check
-folder trust. Only run them in folders you trust.
+Non-interactive runs (including `-p`, `--json` and pipes) skip the
+trust dialog and can use the current folder's instructions even without
+saved approval. Only run them in folders you trust.
 
 Approving a folder says nothing about the ones above it. An `AGENTS.md`
 or `CLAUDE.md` between the repository root and the folder you're in is used only if its own
@@ -67,7 +68,7 @@ These can't be contained, so they're off and say so:
   included.
 - `m.browser`, and `m.inbox` to other agents.
 - `/undo`, `/diff` and `/review`, and language servers in the session.
-- Muse Code and Antigravity, which run their own commands.
+- Muse Code, Antigravity and Mistral Vibe, which run their own commands.
 - `/reload`, when the cinnamon binary is in the project. Otherwise it keeps
   the sandbox and network choices the session has.
 - With the network off: `m.agent`, `m.batch` and `m.web_search`.
@@ -141,21 +142,43 @@ What it doesn't protect:
 ## Settings
 
 At the chat prompt, `/model` opens straight on the picker for `default`,
-the model cinnamon starts on, and `/settings` covers everything else. The
-picker lists every signed-in provider and any custom endpoint together,
+the model cinnamon starts on, with categories for **LLM**, **Decision**, and
+**Roles** across the top (`Tab` cycles between them). The LLM picker lists
+every signed-in provider and any custom endpoint together,
 each under its own heading in All, so switching providers is picking a
 model rather than going back through login. `←→` moves between All and one
-provider whenever there's more than one, typing filters by words in any
-order, and Tab switches to the model roles and back without losing the
-catalog or the filter. The subtitle keeps the exact saved
+provider whenever there's more than one, and typing filters by words in any
+order. Use `Tab` to reach **Decision** (or run `/model decision`); choose
+`auto`, a listed OpenCode Go model, one of the presets (`laya`, `typesafe`,
+or `openrouter/typesafe/jev-1.16`), `Custom…` to enter a System One URL or
+model ID, or `off`, then press Enter. `auto` uses OpenCode Go's `jev-1.16`
+when signed in; without an available decision model, role judging falls back
+to the word list and `m.decide` has no model to call. **Roles** (`/model roles`)
+shows `default`, `decision`, and your subagent roles. Switching categories
+keeps the LLM catalog and filter intact.
+The subtitle keeps the exact saved
 `provider/model`, plus this session's exact model when a flag or an env
 var put it somewhere else. You never have to know or enter a model ID.
 The list opens at once and fills in as each provider answers; you can
-filter and choose while the rest are loading.
+filter and choose while the rest are loading. The last catalog is kept,
+and sessions refresh it in the background as they open: within ten
+minutes (and with no sign-in since) the kept list is the
+whole answer, an older one shows at once and refreshes behind itself,
+and a provider that doesn't answer keeps its kept models instead of
+dropping out of the list.
 
-`/settings` has thirteen rows: provider login, decision model, theme, isolation,
-token stats, notifications, Christmas mode, compaction, skills, hidden secrets, the sandbox and its network, and [Antigravity approvals](providers.md). Typing searches those settings by name, by the words kept for
-them, and by what they currently say, so `decider`, `api key`, `token` and
+`/settings` (also `./settings`) labels speed mode with the default model’s
+provider, such as **ChatGPT speed mode** or **Anthropic speed mode**.
+**Thinking** is a separate setting. Search for `speed` or `thinking` and press Enter to cycle
+through supported values. Each change saves for the next start. `none`
+leaves speed to the provider and `auto` leaves thinking to the model.
+For this session only, use `/mode` or Shift-Tab in the composer.
+
+The other settings are provider login, theme, isolation,
+token stats, notifications, Christmas mode, compaction, skills, hidden secrets,
+the sandbox and its network, [Antigravity approvals](providers.md), and the
+tool classifier. Typing searches those settings by name, by the words kept for
+them, and by what they currently say, so `api key`, `token`, `classify` and
 a theme's own name all land on the right row. Arrows and Tab move through
 the matches, Enter opens one, Esc clears a query before a second Esc
 closes, and the panel keeps its height while the list shrinks. Enter on a
@@ -263,9 +286,23 @@ each one came from:
     cmn settings unset model
     cmn settings set trace off
 
-The keys are `provider`, `model`, `base-url`, `protocol` (`chat`,
-`anthropic`, or `responses`, for a custom endpoint), `mode`, `thinking`, `trace` (`on`
-or `off`), `stats` (`on` or `off`), `notify` (`on` or `off`), `secrets` (`on` or `off`), `sandbox` and `sandbox-network` (`on` or `off`), `isolation`, `agy-approval` (`ask`, `auto`, or `full`), `skills` (`project`, `all`, or `off`), `compaction`, `limit-tokens` and `limit-cost` ([spending limits](#spending-limits)), `hedge`, `hedge-role` and `hedge-after` ([hedging a slow first token](#hedging-a-slow-first-token)), `classify`, `classify-provider` and `classify-model` ([tool classification](#tool-classification)), `theme`, and `christmas` (`auto`, `on`, or `off`). A catalog provider and a custom endpoint are one choice, and
+The keys are:
+
+- `provider`, `model`, `base-url`, `protocol` (`chat`, `anthropic`, or
+  `responses`, for a custom endpoint), `mode`, `thinking`, and
+  `decider` ([decision models](#decision-models)).
+- `trace`, `notify`, `secrets`, `sandbox`, `sandbox-network`, and `pet`
+  (`on` or `off`), `theme`, and `christmas` (`auto`, `on`, or `off`).
+- `stats`, `stats-input`, `stats-output`, `stats-rate`, `stats-headers`,
+  `stats-footer`, and `stats-context` (`on` or `off`).
+- `isolation` (`auto`, `worktree`, `vfs`, `snapshot`, or `shared`),
+  `agy-approval` (`ask`, `auto`, or `full`), `skills` (`project`, `all`, or
+  `off`), and `compaction` (`auto`, `shake`, `compact`, `handoff`, or `off`).
+- `limit-tokens` and `limit-cost` ([spending limits](#spending-limits)).
+- `hedge`, `hedge-role`, and `hedge-after` ([hedging a slow first token](#hedging-a-slow-first-token)).
+- `classify`, `classify-provider`, and `classify-model` ([tool classification](#tool-classification)).
+
+A catalog provider and a custom endpoint are one choice, and
 the model belongs to that choice: switching provider or endpoint
 clears a model saved for the old one instead of sending a Claude model
 to Groq. Signing in moves the saved selection the same way, and
@@ -301,7 +338,9 @@ cinnamon checks the total before each request. **A request already in flight
 can go past the limit**, and so can one from each subagent running at the
 time, because its size is only known when it ends. Nothing is killed: a script
 runs to its end, and an `m.agent` or `m.web_search` it starts after that point
-fails. The run then stops with exit status 3 and a message saying what it used.
+fails. If the limit blocks the next request, the headless run stops with
+exit status 3 and a message saying what it used. If the final answer itself
+went over the limit, you still get the answer and exit status 0.
 Changed files stay, but a headless conversation isn't saved, so going on means
 running it again with a higher limit.
 
@@ -332,7 +371,8 @@ request; use `--limit-tokens` there. A
 subagent on a model without a known price is refused too. Model-backed web
 searches count toward tokens but not dollars, and `m.decide` toward
 neither. Muse Code and Antigravity send their own requests, so they can't be
-used under a limit.
+used under a limit. Mistral Vibe also sends its own requests, but a token
+limit doesn't block it or count those tokens.
 
 ### Model roles
 
@@ -383,19 +423,22 @@ list does when there isn't one or it is unsure. Then it ranks every
 model your signed-in providers list by name: size words such as Haiku, Flash
 or Opus, parameter counts and version numbers. Light work gets a small model
 and the rest a large one, on your current provider when it has one that fits.
-No language model is asked, so picking costs no tokens. A name cinnamon doesn't
-know counts as medium-sized.
+Ranking the names is local; judging the role can use decision model tokens.
+A name cinnamon doesn't know counts as medium-sized.
 
 A ranking is kept for a day when a decision model judged it and an hour when
-the word list did, or until the role or your providers change. Every launch then takes
-the best one whose plan is under 80% used. Only Claude and ChatGPT
-subscriptions report that; other providers always count as having room.
+the word list did, or until the role or your providers change. An incomplete
+catalog cuts that to five minutes. With multiple candidates, cinnamon takes
+the first whose plan is under 80% used, or the least used if all are at or
+above 80%. It checks fresh plan data for Claude, ChatGPT, Antigravity and
+OpenCode Go. A provider without fresh data counts as having room.
 `cmn watch` shows how it was picked. If no listed model suits, the subagent
 runs on its parent's model, and its row says so.
 `--provider` limits the choice to that provider.
 
-`--prompt` adds your own instructions, up to 16 KB, to the system prompt of
-subagents in that role; for a longer one, pass `--prompt "$(cat review.md)"`.
+`--prompt` adds your own instructions to the system prompt of subagents in
+that role. The same 16 KiB limit applies when you read them from a file
+with `--prompt "$(cat review.md)"`.
 Setting a role again replaces all of it, prompt included. A subagent
 shows as `Subagent (Review)`, the role in its own colour, then the provider's
 logo where the terminal can draw one, and the model. The start of its task is
@@ -403,7 +446,7 @@ on the line below.
 
 The system prompt lists your roles with their descriptions, and the model
 picks one with `m.agent --role review`. Without `--role` a subagent keeps
-its parent's provider, model, mode and thinking. A role without `--provider` runs on
+its parent's provider, model, mode and thinking. A role with a fixed model but no `--provider` runs on
 its parent's endpoint, so its model has to exist there; one with a provider
 uses that provider's own sign-in. A role uses its own `--mode` and `--thinking` or neither, never
 its parent's. Subagents started by a role's subagent stay on that role's
@@ -472,9 +515,12 @@ What it doesn't cover:
 
 - Another protocol. The conversation is written for one of chat,
   Anthropic or Responses, and moving it between them is what `/model`
-  does between turns, as text. Cinnamon says so once and leaves the
-  request alone, and the same goes for Muse Code or Antigravity on
-  either side, since they run their own clients.
+  does between turns, as text. With Anthropic, both requests must also
+  use the same sign-in method (OAuth or API key). Cinnamon warns once
+  about an incompatible fallback. It skips a race against the same model
+  at the same endpoint.
+- Muse Code, Antigravity and Mistral Vibe on either side, since they run
+  their own clients.
 - Connection setup. The socket wait is where every later stall shows up,
   including a wait for headers, but a connect or TLS handshake that never
   completes still waits for the operating system.
@@ -512,23 +558,33 @@ at once. To label with a cheaper model or change the saved default:
     cmn settings set classify-model MODEL
     cmn settings set classify off
 
-A provider that can't run headless (Muse Code, Antigravity, Mistral Vibe) or
-a classifier that keeps failing turns off for that session with a one-line
-notice saying why; naming a working `classify-provider` (and its model) fixes
-it. `CINNAMON_CLASSIFY`, `CINNAMON_CLASSIFY_PROVIDER` and
+Muse Code, Antigravity and Mistral Vibe can't run the classifier. On those
+sessions, unless you've set `classify-provider`, cinnamon tries a signed-in
+chat provider instead, starting with OpenCode Go, then Groq. This can send
+script excerpts and the tail of command output to a different provider.
+Set `classify-provider` to choose one yourself, or turn classification off.
+If no compatible provider is available or the classifier fails repeatedly,
+it stops with a notice.
+
+`CINNAMON_CLASSIFY`, `CINNAMON_CLASSIFY_PROVIDER` and
 `CINNAMON_CLASSIFY_MODEL` override the saved values for a single run.
+Setting either provider or model in the environment also enables classification
+unless `CINNAMON_CLASSIFY` explicitly turns it off.
 
 ### Decision models
 
 Decision ("System One") models such as Jev and Laya answer a typed question
-with a pick and its probability instead of prose. By default (`auto`) cinnamon
+with a pick and its probability instead of prose. Choose one in `/model` under
+the **Decision** category (`/model decision`, or `/settings decider`). By
+default (`auto`) cinnamon
 uses OpenCode Go's `jev-1.16` when you're signed in to OpenCode Go, to judge
 model roles and to give scripts `m.decide`, so the model can sort or branch
 without spending a turn on it. Without one, roles fall back to the word list
 and `m.decide` isn't offered. A local `laya-serve` is no longer probed
 automatically; name one, or use `off`:
 
-    cmn settings set decider opencode                       # OpenCode Go jev-1.16, the default
+    cmn settings set decider auto                           # default: OpenCode Go when signed in
+    cmn settings set decider opencode                       # explicitly choose OpenCode Go jev-1.16
     cmn settings set decider opencode/jev-1.14              # another OpenCode Go decision model
     cmn settings set decider laya                           # a local Laya, when you name it
     cmn settings set decider typesafe                       # TYPESAFE_API_KEY

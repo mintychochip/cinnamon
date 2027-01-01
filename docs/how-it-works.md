@@ -4,18 +4,21 @@
 
 ## Two tools, and where the turns go
 
-The model sees `read`, `write`, `edit`, `patch`, `execute` and `search`.
-`read`, `write`, `edit` and `patch` are structured tools called directly.
+The two script tools are `execute` and `search`. In the default harness,
+the model also calls four file tools directly: `read`, `write`, `edit` and
+`patch`. These are structured calls, not Bash functions.
 `execute` runs one Bash script with the scheduling and workflow helpers
 (`m.parallel`, `m.verify`, `m.agent`, etc.) beside ordinary commands, so a
 batch of work doesn't cost a round trip per call.
-The prompt carries their signatures and nothing heavier, which is usually
-enough to write the script straight away. When it isn't, `search` ranks the
+The prompt lists the script helpers' signatures, which are usually enough
+to write the script straight away. When it isn't, `search` ranks the
 same catalog by name and by meaning — "fix a typo" finds `edit` — and
 returns the usage, an example and the argument schema that the prompt left
 out. It's a prompt that grows by a signature instead of a schema when a
 capability arrives, and a history that holds the output the script chose to
 print rather than every intermediate result.
+
+### File tools and stale reads
 
 For line-based changes, call `read` with `hash: true` (`path`, `offset`, `limit`)
 and copy its `LINE#hhhh` anchors into `patch`:
@@ -27,11 +30,14 @@ and copy its `LINE#hhhh` anchors into `patch`:
 A bare anchor replaces one line; list consecutive anchors separated by
 commas to replace a block. Prefix with `-` to delete (`@ -42#a3f1`), or
 use `@ +42#a3f1` to insert after a line (`@ +0` prepends). Copy every
-changed line's anchor. The patch validates all hunks before writing;
+changed line's anchor for replacements and deletions. To move a block
+without retyping it, use `@ move 42#a3f1-43#0e2b after 0` with no body.
+That checks the two endpoints and prepends the block; replace `0` with a
+line anchor to insert after it. The patch validates all hunks before writing;
 stale anchors fail with fresh context. These short fingerprints are an
 optimistic check, not a lock. Plain `read` and exact-text `edit` still work.
 
-Cinnamon also remembers those line reads, plain and `--hash` alike, along
+Cinnamon also remembers those line reads, plain and `hash: true` alike, along
 with whole files the model wrote. Before a request it was going to make
 anyway, it checks whether any of them moved, so an editor or another agent
 changing a file doesn't cost a turn of rereading. A small change arrives as
@@ -47,14 +53,14 @@ The tracking only covers what cinnamon can honestly claim to know. A `cat`,
 `grep` or `sed` inside a script doesn't count, and neither do `m.inspect`,
 `m.context` or the experimental symbol, outline and match reads; an edit a script makes
 outside the native tools can therefore show up as a change, because nothing
-told cinnamon who made it. Tracking follows the `read` call, so output a
-script captured without printing, or lost to the output limit, still counts
-as read. At most 48 files are followed, evicting the least recently used, with
-a 512 KiB baseline each, 8 MiB in all, and diffs capped at 4 KiB per file
+told cinnamon who made it. At most 48 files are followed, evicting the
+least recently used, with a 512 KiB baseline each, 8 MiB in all, and diffs capped at 4 KiB per file
 and 12 KiB per request; an unchanged session pays one stat per file.
 Baselines live in memory for one conversation and never reach disk, so
 compaction, resuming and switching models all drop them, which is also when
 the model stops holding the reads themselves.
+
+### Fast paths for Bash commands
 
 Familiar commands don't get new names. `execute` loads only the fast paths
 mentioned by the script. Simple navigation like `cd src && ls` and literal
@@ -125,6 +131,8 @@ stock commands. Use one call per shell for startup costs
 and the default batch for repeated commands. Times include Bash startup,
 not model calls or prelude generation. Check both before widening a fast path.
 
+### m.parallel and m.guide
+
 Scheduling sits in the script, because only the model knows which work is
 really independent. Jobs in an `m.parallel` block start together and their
 output comes back in the order written, however they finish. Statements
@@ -141,15 +149,17 @@ and hands that evidence back for a turn:
     JOBS
     out=$(zig build test 2>&1) || m.guide 'tests failed' <<<"$out"
 
+### m.agent and workspace isolation
+
 `m.agent` is the same idea taken one level up: it runs this binary again on
 a complete task, rather than maintaining a second agent loop in-process.
-The child uses the same provider and model, or those of a
-[role](settings.md#model-roles), and resolves its own credential,
-so the script never carries a key. It starts with the system prompt and
-`AGENTS.md` instead of the parent's conversation, can use every script
-function itself, and returns its final answer plus any retained workspace path. Several children in an
+The child can inherit the parent's provider and model, use a
+[role](settings.md#model-roles) or take explicit `--provider` and `--model`
+options. It resolves its own credential, so the script needs no key. It starts with the system prompt and
+`AGENTS.md` instead of the parent's conversation, can't ask the user
+questions, and returns its final answer plus any retained workspace path. Several children in an
 `m.parallel` block work at the same time, while simple reads and commands
-stay in the parent script. Delegation stops two levels deep, and a child
+stay in the parent script. Delegation stops two levels deep. A synchronous child
 shares the script's timeout and process group, so cancelling the parent
 doesn't leave its work running.
 
@@ -163,7 +173,7 @@ shared; Git projects fall back to a detached worktree when overlay support
 is not advertised.
 
 In Git, `auto` prefers a **live copy-on-write workspace** when Bubblewrap
-advertises `--overlay`. Each child sees the same absolute project path,
+advertises `--overlay-src`. Each child sees the same absolute project path,
 current directory, local edits, untracked files and ignored dependencies.
 Linux OverlayFS redirects writes and deletions into a private layer without
 copying the checkout. Parallel agents get independent layers. A nested agent
@@ -197,6 +207,8 @@ edits; this default mode is not a frozen snapshot.
   the copy's folders aren't ones you've trusted.
 - `m.agent --shared 'edit directly'` writes to the caller's files. This
   remains the default outside Git.
+
+### m.vfs layers, merges and checkpoints
 
 Empty agent layers are removed. After writes, even on failure, the result
 includes a workspace ID and its `/tmp/cinnamon-vfs.*` path. The registry reads
@@ -233,7 +245,9 @@ new change time.
 `merge` uses Python 3 and Git for a three-way merge from a snapshot into
 its original parent. Review `diff` first. Select exact root-relative paths
 of regular text files. Additions and deletions require the directory to
-exist in all three views. Divergent add/add and edit/delete pairs conflict.
+exist in all three views. By default, divergent add/add and edit/delete
+pairs conflict. `--conflict ours` favours the parent and `--conflict theirs`
+favours the layer. The same choices apply to `queue` and `m.batch`.
 Child mode changes, symlinks and `.git` paths are rejected. Without `--apply` it only reports what
 would merge. Conflicts during preflight leave the selection untouched.
 Replacement is atomic per file, not a transaction: avoid concurrent writers.
@@ -247,6 +261,7 @@ a check per layer. It copies the current parent into a scratch tree under
 trees too large to copy whole — then applies each layer to the scratch with
 the same three-way merge, over every file the layer changed outside `.git`,
 and runs the quoted `--verify` command at the project root after each one.
+Use `--final-only` to run the check once on the combined result instead.
 Only `--snapshot` and `--source` layers can queue, as with `merge`, and they
 have to come from one project and from the workspace you're in. Busy layers
 refuse before anything is copied, and a layer's read-only and deny policies
@@ -323,6 +338,8 @@ need Python 3 and guard against mistakes, not against a hostile command.
 This is project isolation, not a security sandbox. Paths outside the project
 (including symlink targets, external Git metadata and caches), host services
 and credentials remain shared. Interrupted runs can leave temporary layers.
+
+### m.todo and m.plan
 
 `m.todo` updates a read-only task panel shown between live tool rows and the
 composer during multi-step work (up to 12 short items). Pass one task per
@@ -418,6 +435,8 @@ answer, and `--json` carries a structured `plan` event before the tool call
 it gates. None of this is a sandbox: nothing forces the model to plan, and
 the gate covers the plan it's offered rather than what Bash can do.
 
+### m.ask and m.inbox
+
 `m.ask` pauses an interactive script for one decision only you can make, and
 the same script carries on with your answer, so a question doesn't cost a
 model turn. Give it a question and up to six short choices, or no choices for
@@ -485,9 +504,12 @@ their identity in the environment. They can't be handed anything mid-turn,
 which means their mail arrives once the turn ends, in a session or headless.
 Agents using `--no-tools`, `--serve` or `--system-file` don't have an inbox.
 
+### m.web_search providers and filters
+
 `m.web_search` searches the web using the first available configured
 provider (`PERPLEXITY_API_KEY`, `ANTHROPIC_SEARCH_API_KEY` or stored
-`claude`/`anthropic`, stored `chatgpt` Codex, stored `xai` or `XAI_API_KEY`,
+`claude`/`anthropic` or `ANTHROPIC_API_KEY`, stored `chatgpt` Codex,
+stored `xai` or `XAI_API_KEY`,
 `EXA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`, `SEARXNG_ENDPOINT`, or a
 credential-free DuckDuckGo HTML fallback). Pass `--provider P` (including
 keyless `exa` MCP when explicitly requested), `--limit N` (1–20), and
@@ -496,6 +518,8 @@ sets a default provider. Google-style directives (`site:`, `-site:`, `inurl:`,
 `intitle:`, `filetype:`, `after:`, `before:`) are mapped natively where
 supported and leniently post-filtered otherwise, relaxing any constraint that
 would empty the results.
+
+### Project instructions and permissions
 
 Every `AGENTS.md` from the repository root down to the working directory is
 read at startup, if its folder is [trusted](settings.md#folder-trust) or is the working
@@ -523,16 +547,17 @@ a sandbox, unless you turn on the [optional one](settings.md#sandbox).
 
 ## Usage
 
-    /usage                 # inside cinnamon, with plan limits
-    /context               # what fills the context window
-    cmn usage            # in the shell
-    cmn usage --json
+    /usage               # remaining plan limits
+    /context             # what fills the context window
+    cmn usage            # remaining plan limits in the shell
+    cmn usage --tokens   # recorded token history
+    cmn usage --json     # recorded token history as JSON
 
 cinnamon records the token counts a provider reports for each completed model
 response, including plain answers, tool turns and subagents. The report
 groups the last 24 hours, the last seven days and all recorded history, then
-breaks all of it down by provider, model and inference mode, with a separate
-row when the provider reported serving a different tier. Cache reads and writes sit inside
+breaks all of it down by provider, model, inference mode and thinking level,
+with a separate row when the provider reported serving a different tier. Cache reads and writes sit inside
 input, and reasoning sits inside output, so those subsets aren't counted
 twice. When a response doesn't report a count, the report marks the affected
 figure with `+` instead of treating the request as free; `--json` also gives
@@ -541,16 +566,18 @@ the number of requests behind every figure.
 The recorded counts are local history, not a provider's remaining quota or bill. It can't
 backfill work from before recording existed, failed or interrupted responses
 don't get invented counts, and a provider that reports nothing still shows
-up as an unreported request. Records live in private JSONL files under the
-state directory described below, in `cinnamon/usage/` rather than with tool
-traces, and carry only the time, provider, model, mode, any different tier served,
+up as an unreported request. If a [hedged request](settings.md#hedging-a-slow-first-token)
+loses the race but has already reported counts, those count too. Records
+live in private JSONL files under the state directory described below, in
+`cinnamon/usage/` rather than with tool traces. They include the time,
+provider, model, mode, explicit thinking level, any different tier served
 and token counts.
 
-Inside a session, `/usage` shows what providers say is left of your
+Both `/usage` and `cmn usage` show what providers say is left of your
 plans: Claude, ChatGPT, Copilot and Antigravity sign-ins, OpenCode Go's
 5-hour, weekly and monthly meters, and an OpenRouter key's limit and
-spending (run `cmn usage` for recorded token history, or `cmn usage --plans`
-for both). It asks them side by side, waits at most eleven
+spending. Add `--plans` to `cmn usage --tokens` or `cmn usage --json` to
+include limits alongside history. Cinnamon asks providers side by side, waits at most eleven
 seconds, and keeps the answers for five minutes in `cinnamon/picks/` under the
 state directory, shared by every session and by roles set to `auto`. When one
 fails, its last answer stays with its age, and it isn't asked again for a
@@ -562,24 +589,25 @@ user messages, replies, tool calls and tool results, with free space grey
 and a legend alongside or below. Providers count only whole requests, so the split is
 an estimate by size, scaled from the last reported input count or from four
 bytes per token before there is one. The limit comes from the provider's
-model list; if it doesn't give one, the grid shows only what's used. The
-shell form has no live conversation to show.
+model list; if it doesn't give one, the grid shows only what's used.
+Antigravity and Mistral Vibe clients report totals rather than a breakdown.
+There's no live conversation to show in the shell.
 
-The shell form reads no credentials and makes no network request. `/context`
-never calls the model, but fetches that model list once for each connection,
-waiting at most 1.5 seconds. `/usage`
-graphs fourteen rolling 24-hour periods and scales each model against
-the largest, split into uncached input, cache reads and output; the shell form keeps the wider table.
+Without `--plans`, `cmn usage --tokens` and `cmn usage --json` read no credentials
+and make no network request. `/context` never calls the model. For the grid,
+it can fetch the model list, waiting at most 1.5 seconds.
 `CINNAMON_TRACE=0`, or `trace` set to `off` in settings, turns usage
-recording off along with tool traces, and headless chat requests then
-don't ask the provider to include usage either, unless a
-[spending limit](settings.md#spending-limits) needs it. An interactive session
-still asks while token stats are on. Some strict chat endpoints reject
+recording off along with tool traces. Chat Completions can still ask for
+usage when a [spending limit](settings.md#spending-limits) needs it, when
+showing token stats, for interactive replies with `auto` thinking, or in
+`--no-tools --json` mode. Some strict chat endpoints reject
 that optional request field; when one returns 400 or 422, cinnamon retries
 the request once without it and remembers the rejection for that process
 and its subagents if the retry works.
 
 ## Task runtime
+
+### m.batch for independent patches
 
 For independent edits with disjoint file sets, run one scheduler call inside
 `execute` at the Git root. Each line is data, not shell syntax:
@@ -595,9 +623,10 @@ TASKS
 it fills a free slot as soon as a worker finishes. Each task gets its own
 `--source` snapshot. It accepts one to eight lines, up to 64 simple exact
 paths in all (letters, digits, dots, underscores, slashes, internal `+`/`-`;
-no spaces). It needs Git and Bubblewrap overlay support, and Python 3 for
-`--apply`. It cannot run inside VFS. It is not a sandbox. It checks declared paths for overlap
-before launching, requires a real patch per child and compares the resulting
+no spaces). It needs Git, Bubblewrap overlay support and Python 3, even for
+a preview. It cannot run inside VFS. It is not a sandbox. It rejects overlapping
+claims before launching unless you pass `--allow-overlap`, requires a real
+patch per child and compares the resulting
 `m.vfs diff` file list with the allowed paths. Generated artifacts can fail
 this check; keep build outputs outside the source tree. Tasks must be
 independent: later workers do not see earlier patches.
@@ -606,7 +635,9 @@ By default the batch previews merges and reports retained workspace IDs.
 Use `m.vfs diff ID -p` and selective `m.vfs merge ID --apply PATH...` after
 review. Alternatively, starting the batch with `--apply` preflights all
 results before applying in input order; a late write failure can leave
-earlier merges in place. Check the combined result with `m.verify` and
+earlier merges in place. With or without `--apply`, `--verify 'zig build test'`
+checks the combined patches once in a scratch source tree before any parent
+writes. A failed check stops the batch. Check the integrated result with `m.verify` and
 remove retained layers with `m.vfs destroy ID` when no longer needed.
 
 ### Best of several attempts
@@ -668,20 +699,43 @@ tracing is enabled. Both commands also work as `cmn inbox ...`.
 
 ### Prompt cache routing
 
-    CINNAMON_PROMPT_CACHE_KEY=1 cmn --provider chatgpt
+Cinnamon requests native prompt caching by default. What it sends depends on
+which provider handles the request, including when a fallback model races it:
+
+- ChatGPT Codex, OpenAI Chat Completions and Responses, Mistral, Fireworks,
+  Together and OpenRouter get a random `prompt_cache_key`. For OpenRouter
+  models named `anthropic/claude-*`, cinnamon also requests automatic
+  ephemeral caching with top-level `cache_control`.
+- xAI Chat Completions gets `x-grok-conv-id`. OpenCode Go keeps its required
+  `x-opencode-session` header.
+- Claude subscriptions and the Anthropic API mark the system prompt, last
+  tool (if present) and latest eligible message block for ephemeral caching.
+  Anthropic-compatible custom endpoints keep their existing message and
+  tool markers and plain system string for API keys.
+- Other providers use their own automatic caching where available. Cinnamon
+  doesn't create separately stored caches or request extended retention.
+
+Changing the [thinking level](providers.md#thinking) can change the request
+fields even when the conversation ID stays the same. Whether the provider
+reuses a cached prefix is up to the provider.
+
+The optional routing hints above are restricted to official endpoints.
+The identifier stays stable across turns and compatible model switches at
+one endpoint. New conversations, provider changes and restored sessions get
+fresh identifiers. They aren't saved in conversation history or request logs.
+If a primary request gets HTTP 400 or 422 naming a cache hint in the request
+body, cinnamon retries without the optional hints. After a successful retry,
+it warns once and omits them for that connection configuration.
+
+To disable optional routing keys, the xAI header and OpenRouter hints for a
+comparison, run:
+
+    CINNAMON_PROMPT_CACHE_KEY=0 cmn --provider chatgpt
     cmn trace analyze --last 5
 
-Off by default. When enabled, cinnamon adds a random `prompt_cache_key` to
-requests to the official ChatGPT Codex OAuth endpoint and the official OpenAI
-Chat Completions and Responses API endpoints only. Custom endpoints do not
-receive it. It stays stable across turns and compatible model switches at the
-same endpoint. New conversations, provider changes and restored sessions
-get fresh keys. The key is not saved in conversation history or request logs.
-
-If HTTP 400 or 422 names the field, cinnamon retries without it. After a
-successful fallback, it warns once and omits the key for that connection
-configuration. This can cost one extra HTTP attempt on an unsupported endpoint.
-Routing does not guarantee cache hits or change provider retention settings.
+This doesn't turn off Anthropic breakpoints, OpenCode Go's required header
+or automatic caching. Cache writes may cost more than ordinary input, and
+providers decide whether a prefix qualifies for reuse.
 
 With tracing enabled, `prompt_cache_routed` records only whether the attempt
 included the key. The analyzer separates routed and unrouted attempts for the
@@ -689,6 +743,8 @@ parent and its children. Route-level cache ratios and first-content times use
 successful attempts only. Older records without the flag stay out of both
 buckets. Compare similar workloads with routing off and on; a routed attempt
 alone is not evidence that the provider served cached tokens.
+
+### m.inspect and m.context
 
 Inside `execute`, `m.inspect SYMBOL PATH.zig...` looks up a Zig identifier
 in explicit files using the Zig parser, without building the project:
@@ -707,6 +763,8 @@ pre-edit bundle in one step: risk/test flags and line count, recent `git log`
 declarations and repo callers (or a file outline when `SYMBOL` is omitted), and
 related test files.
 
+### Analyzing task traces
+
     cmn trace analyze --last 5
     cmn trace analyze --last 20 --json
 
@@ -719,7 +777,7 @@ is an estimate from matching 512-byte blocks of consecutive request bodies
 (up to 1 MiB), not proof of provider caching. No body or hashes are logged.
 The report omits commands and output but may show sensitive file names.
 It separates root and delegated edit paths, and times the end of the first
-root script reporting a native write, not the precise instant of the edit.
+root tool call reporting a native write, not the precise instant of the edit.
 The shared-prefix counter counts zero cache reads among requests reporting
 both token counts and at least 8 KiB of identical serialized prefix. This is
 a diagnostic threshold, not a provider caching rule.
@@ -731,11 +789,13 @@ turn numbers are process-local. `CINNAMON_TRACE=0` disables this recording.
 For tool-enabled cinnamon prompts the startup hints include PATH availability
 of git/rg and selected project names, not a recursive index or file bodies.
 
-Inside execute, `m.verify unit zig build test` runs the given command and
+### m.verify and cached checks
+
+Inside `execute`, `m.verify unit zig build test` runs the given command and
 returns its status. Use a short non-sensitive label. Reports show observed
 exit codes, `write`/`edit`/`patch` paths and `m.todo done` where available.
-When a script changes code and no `m.verify` has passed since, its result
-carries one note saying so. Checking in the same script avoids the note. A
+When a tool changes code and no `m.verify` has passed since, the model can
+get a note saying so. Run `m.verify` in `execute` after direct file edits. A
 failed or trivial check, or one an edit overlapped, does not count. Files such
 as Markdown and images are skipped, and an active `/goal` keeps its own gate.
 The note rides on a result the model reads anyway, and never blocks an answer.
@@ -759,8 +819,10 @@ installed dependencies count by name rather than by contents, since hashing
 one would cost more than the check and the check rewrites it anyway. Files
 outside the tree, the clock and the network aren't inputs either, and a hit
 doesn't recreate anything a build would have written. `m.check` goes through
-`m.verify`, so it shares all of this. Put `CINNAMON_NO_CHECK_CACHE=1` before
-either one when a check depends on anything outside that list. The forced run
+`m.verify` in the experimental `CINNAMON_HARNESS=verify` harness only; the
+default harness provides `m.verify`, not `m.check`. Put
+`CINNAMON_NO_CHECK_CACHE=1` before the command when a check depends on
+anything outside that list. The forced run
 refreshes the entry, and a failure it finds drops the stale pass.
 
 `m.check --fast` is the lane for the middle of a fix loop, where the whole
@@ -784,7 +846,9 @@ files like `pyproject.toml` and `go.mod`, a changed file no test reaches, a
 clean tree, and anything it can't establish. A plain `m.check` hasn't changed
 at all.
 
-Two more notes work the same way, each at most once a turn and never both on
+### Edit warnings and diagnostics
+
+Two edit warnings appear at most once each per turn and never both on
 one result. When a turn changes or removes lines in an existing test file and
 also changes other code, the agent is asked to confirm that the request calls
 for the test change, and to mention it. New test files and added tests don't
@@ -825,6 +889,8 @@ errors. `typescript-language-server` waits about 350 ms before it checks, so
 its errors show when the script runs that long after its edit, as with a
 check. A server that keeps missing the wait is waited for less and less often.
 
+### m.agent background jobs
+
 `m.agent --async NAME --deliverable patch` launches a tmux job and reports
 completion and the output tail via inbox. Wait before ending a one-shot run.
 Async launch from inside VFS is unsupported. The default deliverable is
@@ -845,16 +911,17 @@ usage recording off:
 Each agent process that completes a tool call gets its own private
 (`0600`) JSONL file under `$XDG_STATE_HOME/cinnamon/traces/`, or under
 `~/.local/state/cinnamon/traces/` when `XDG_STATE_HOME` isn't an absolute
-path. One versioned object covers each model-visible `execute` or `search`
-call, including failed, malformed and interrupted calls. It carries the
-call's ID, run and parent IDs, depth, working directory, provider and model, start time and
-elapsed milliseconds, tool name, arguments, `ok`, and the output returned
-to the model — including the existing 50KB output bound and replacement of
-invalid UTF-8. The native functions inside a script don't get separate
-records; the script and what it returned are the record. cinnamon doesn't add
-prompts, reasoning or credentials, although a script or its output may
-contain sensitive text of its own — a spawning script, for instance,
-contains its subagent's task.
+path. One versioned object covers each tool call the agent handles,
+including direct `read`, `write`, `edit` and `patch` calls as well as
+`execute` and `search`. Failed, malformed and interrupted calls count too.
+Each record carries the call's ID, run and parent IDs, depth, working
+directory, provider and model, start time and
+elapsed milliseconds, tool name, arguments, `ok` and the result text, not
+image attachments. It can also include edited paths, checks and checklist
+completion. Helpers inside `execute` don't get separate records. Cinnamon
+doesn't add prompts, reasoning or credentials, but arguments and results
+can themselves contain sensitive text: a file's contents, for instance,
+or a subagent's task.
 
 Request timing lives beside it under `requests/`, one record per HTTP
 attempt rather than per logical model request. It records when connection
@@ -869,8 +936,7 @@ credentials.
 
 Subagents write separate files, so parallel work can't interleave lines.
 Their records share the root `run_id` and name the spawning call in
-`parent_id`. A future exporter can read the versioned JSONL directly;
-nothing is uploaded, and files stay until you delete them. If cinnamon can't
+`parent_id`. The logs stay local until you delete them. If cinnamon can't
 write a trace, it warns once on stderr and continues the run.
 
 ### Replaying a run
@@ -880,9 +946,10 @@ write a trace, it warns once on stderr and continues the run.
     cmn trace replay               # the latest run from this directory
     cmn trace replay 3f2a91 --json # one from the list
 
-`cmn trace replay` shows one run as a timeline of model turns, scripts and
-subagents, splits its wall time between model and scripts, and lists where
-time may have been lost. It reads the local logs and calls no model. RUN is the
+`cmn trace replay` shows one run as a timeline of model turns, tool calls and
+subagents, splits its wall time between model and tools, and lists where
+time may have been lost. The report counts direct file calls and `search`
+as scripts too. It reads the local logs and calls no model. RUN is the
 start of a task ID, as `cmn trace list` prints, or of a `run_id`, which covers
 everything that process did. Records from before cinnamon stored a directory
 appear only with `--all`; replay them by ID.
@@ -909,24 +976,34 @@ a loop, variable or unfamiliar command supports no claim, so the list is a floor
 rather than a full account. Subagent time is reported apart from the parent's.
 
 Default output names files, directories and familiar programs, but no arguments, search
-patterns, tasks or output. `--full` adds script bodies, their output and each
-subagent's steps, which can hold secrets. Damaged records are skipped and
-counted, as are lines over 4 MiB.
+patterns, tasks or output. `--full` adds tool arguments, output and each
+subagent's steps, which can hold secrets. Replay keeps at most 64 MiB of
+arguments and output. Damaged records are skipped and counted, as are lines
+over 4 MiB.
+
+To export a JSON fixture from a run ID or a JSONL file, use:
+
+    cmn trace capture 3f2a91 --out run.json
+
+Omit `--out` for stdout. Redaction is on by default; `--raw` disables it.
+Inspect the fixture before sharing it: pattern matching can't catch every
+secret or tell which source files are private. To inspect the original tool
+logs or remove them (not the separate request and usage logs):
 
     jq -s 'sort_by(.started_ms)[] | {started_ms, depth, name, ok, elapsed_ms, output}' "${XDG_STATE_HOME:-$HOME/.local/state}/cinnamon/traces/"*.jsonl
     rm -r "${XDG_STATE_HOME:-$HOME/.local/state}/cinnamon/traces"
 
 ## How it stays small
 
-The request body grows in a single buffer until `/new` rewinds it. The system
-prompt, tool schemas and every message are serialized into it once, and
-sending a turn appends the closing brackets and hands the buffer to the
-TLS writer — nothing is copied or re-serialized per turn, and the
-byte-stable prefix is what providers cache. cinnamon itself stays one blocking
-thread — parallel jobs are the script's child processes — tool output
-keeps only its last 50KB however long the command
-runs, and a scratch arena holding one reply and its tool results is reset
-each round trip.
+For direct HTTP providers, cinnamon keeps the serialized conversation in
+a growing buffer. On an ordinary turn it appends the new messages and
+finishes the request without serializing the whole history again. The stable
+prefix gives providers a chance to reuse cached input. Compaction and model
+switches can rebuild the history; `/new` starts over.
+
+Cinnamon itself is single-threaded. Parallel jobs run in child processes.
+By default `execute` keeps the last 50 KiB of command output. A scratch
+arena holding one reply and its tool results is reset each round trip.
 
 `/undo` needs to know the files before and after each turn. A child of cinnamon
 takes those snapshots with a private git index that starts as a copy of

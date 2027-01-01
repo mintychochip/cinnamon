@@ -11,12 +11,14 @@
     cmn models groq          # ask the endpoint what it offers
     cmn --provider chatgpt -m gpt-6.2-sol
 
-`cmn providers` lists all 40 providers, their sign-in methods and key
+`cmn providers` lists all 41 providers, their sign-in methods and key
 environment variables. `cmn login` accepts a provider number or ID and
 makes that provider the default, settings included.
 
 - **Account sign-in:** `claude`, `chatgpt`, `copilot`, `openrouter`.
-  OpenRouter also accepts an API key.
+  OpenRouter also accepts a key: `cmn login openrouter --api-key-env OPENROUTER_API_KEY`.
+- **Installed clients:** `muse-code`, `antigravity`, `mistral-vibe`.
+  These run their own tools and manage their own sign-ins.
 - **API key:** `opencode-go`, `anthropic`, `openai`, `google`, `xai`,
   `deepseek`, `mistral`, `groq`, `cerebras`, `together`, `fireworks`,
   `nvidia`, `huggingface`,
@@ -30,10 +32,14 @@ makes that provider the default, settings included.
   socket (`m.browser capture-key`) without showing the key to the model,
   when another provider is signed in and the extension is connected.
   Enter a key at the hidden prompt or
-  set the variable shown by `cmn providers`.
-- **Local:** `ollama`, `lmstudio`, `llamacpp`. `/model` lists the
-  models the server actually has. For a server that requires a bearer
-  token, use `cmn login <provider> --api-key-env VAR` or `--api-key -`.
+  set the variable shown by `cmn providers` and run `cmn --provider ID`.
+  A saved credential takes precedence over the environment variable.
+- **Local:** `ollama`, `lmstudio`, `llamacpp`. These have no default model.
+  Start the server, run `cmn models ollama` to find a model ID, then
+  `cmn login ollama --model NAME` (replace `ollama` with your provider).
+  If the server requires a bearer token, log in first with
+  `cmn login <provider> --api-key-env VAR` or `--api-key -` (stdin),
+  then list models and pass `--model NAME` when starting cinnamon.
 
 `muse-code` uses a Muse Code subscription through the installed `muse`
 command, because Meta only honors the plan inside its own client. That
@@ -86,21 +92,24 @@ and sharing an account. So agy runs its own loop, tools and prompt; cinnamon
 never reads its credentials and doesn't offer `--no-tools` or `--serve` with
 it. For Gemini models with cinnamon's own tools, use `google` with an API key.
 
-`muse` reaches the same models with cinnamon's own tools, through Meta's
+`muse` reaches Meta's Muse models with cinnamon's own tools, through Meta's
 pay-as-you-go Model API and a key from dev.meta.ai.
 
 `mistral-vibe` runs the installed `vibe-acp` command over the Agent Client
 Protocol (`MISTRAL_VIBE_ACP` overrides the executable), keeping its session warm
 across turns and reusing Vibe's own Mistral AI Studio login. `cmn login
 mistral-vibe` checks `vibe-acp` (or runs `vibe --setup`), and `cmn models
-mistral-vibe` lists the models and thinking levels reported by `vibe-acp`.
-`MISTRAL_VIBE_APPROVAL` accepts `allow` (default), `ask`, or `deny`. Like
+mistral-vibe` lists model IDs. Use `/model` to see thinking levels.
+`MISTRAL_VIBE_APPROVAL` defaults to `allow`, which automatically approves
+permission requests and prefers persistent approval over one-time approval.
+Set it to `ask` to choose interactively or `deny` to refuse requests. Like
 `antigravity` and `muse-code`, Vibe runs its own tools and doesn't offer
 `--no-tools` or `--serve`; for Mistral models with cinnamon's own tools, use
 `mistral` with `MISTRAL_API_KEY`.
 
 `stepfun` is StepFun's pay-as-you-go API and `stepfun-plan` its Step Plan
-subscription. They use the international site; an account from the China
+subscription. They use separate keys (`STEP_API_KEY` and `STEP_PLAN_API_KEY`,
+respectively) and default to the international site. An account from the China
 site needs its own endpoint, which the sign-in remembers:
 
     cmn login stepfun --base-url https://api.stepfun.com/v1
@@ -130,18 +139,27 @@ Every hosted provider has a default model. For example, after
 `cmn login nvidia`, run `cmn` to use `qwen/qwen4-35b-a3b`.
 `--model` overrides `CINNAMON_MODEL`, then the model in settings, then the
 model saved by `cmn login <provider> --model NAME`, then the provider
-default.
+default. Specifying `--provider` or `--base-url` (or `CINNAMON_PROVIDER`
+or `CINNAMON_BASE_URL`) skips the model, mode and thinking level in settings,
+even if you name the same provider. The model saved at login still applies
+when you select that provider.
 
-Underneath there are three wire protocols — Anthropic Messages, OpenAI
+Direct API connections use three wire protocols — Anthropic Messages, OpenAI
 Responses and chat completions — so Claude and ChatGPT run tools in
 their own protocol rather than through a compatibility shim. Gateways
 like OpenRouter and OpenCode document chat completions for everything
 they carry and translate behind it, so cinnamon takes them at their word.
-Credentials live in
-`~/.config/cinnamon/auth.json` at 0600, written atomically, and keys never
-travel in argv. A custom `--base-url` never receives a catalog
-credential, though `login <provider> --base-url` can point a saved key at
-your own gateway on purpose.
+
+cinnamon writes saved credentials atomically to `auth.json` (0600) in
+`CINNAMON_CONFIG_DIR`, otherwise `$XDG_CONFIG_HOME/cinnamon` or, by default,
+`~/.config/cinnamon`. Pass keys via stdin or an environment variable, not argv.
+
+For a custom endpoint, use `cmn --base-url URL --model NAME` **without**
+`--provider`. This uses only `CINNAMON_API_KEY` for authentication.
+Combining `--provider ID` with `--base-url URL` can send that provider's
+credential to the URL. Only use trusted endpoints, including when saving
+one with `cmn login ID --base-url URL` or listing models with
+`cmn models ID --base-url URL`.
 
 ### Inference modes
 
@@ -153,19 +171,25 @@ your own gateway on purpose.
 `flex` and `spot` trade speed or availability for price or higher limits.
 `priority`, `fast` and `ultrafast` usually cost more. `standard` asks for
 ordinary capacity where a provider has a name for it, `auto` lets the
-provider choose, and `none`, the default, sends nothing. cinnamon translates
+provider choose, and `none` sends nothing. Astra on ChatGPT and OpenAI
+defaults to `standard` (`service_tier: "default"`) so an account's speed
+setting doesn't silently select a premium tier. Use `--mode none` to leave
+it to the account. Other models default to `none`. cinnamon translates
 these to each provider's request: a `service_tier` value, Anthropic's
 `speed`, Vercel's gateway option, or a separate model ID on Fireworks,
 Together, Moonshot, Baseten, MiniMax, Nebius, Novita and Hugging Face.
 
-A mode the provider doesn't offer is an error before any request. Whether
-your model and plan include it is the provider's call, and cinnamon doesn't
-keep a list of models; a refusal names the mode and any swapped model ID.
+`standard` is always accepted: it sends nothing if the provider has no
+explicit standard tier. cinnamon rejects unsupported named modes before
+inference. Whether your model and plan include a supported mode is the
+provider's call; a refusal names the mode and any swapped model ID.
 Flex requests can queue for minutes, so give scripts with subagents a longer
 timeout. If the reply names a different tier, cinnamon says so
 once. Exhausted capacity is retried in the same mode and never moved to a
-dearer one. Subagents and `/reload` keep the mode; switching provider clears
-a saved one. A mode that changes the model ID starts a new prompt cache.
+dearer one. `/reload` and subagents using the parent's selection keep the
+mode. A role or explicit subagent model uses its own mode or the model's
+default. Switching provider clears a saved mode. A mode that changes the
+model ID starts a new prompt cache.
 Batch APIs aren't modes here, since an agent needs each reply to continue.
 
 ### Thinking
@@ -175,10 +199,10 @@ touching your draft, and the footer always shows where it landed:
 `claude/claude-sonnet-4-6 · high`. Alt-T does the same and Alt-Shift-T goes
 back, which matters while a completion menu is up, because then Shift-Tab
 still moves the choice. `/thinking` says what this model offers, and
-`/thinking xhigh` sets it by name.
+`/thinking high` sets it by name.
 
     cmn thinking                    # what each provider's default model takes
-    cmn --thinking xhigh -p "..."   # one run; CINNAMON_THINKING does the same
+    cmn --thinking high -p "..."    # one run; CINNAMON_THINKING does the same
     cmn settings set thinking high  # saved for the current model
     m.agent --thinking low '...'      # one subagent, whatever its role says
 
@@ -189,9 +213,8 @@ OVHcloud and LM Studio document no control at all. Where a catalog
 publishes a model's levels — Anthropic, ChatGPT, Copilot, DeepSeek,
 Mistral, OpenRouter, OpenCode, Hugging Face, Vercel and Venice do —
 the published set wins over cinnamon's table, in `/model` and in the
-session, so a model
-that gains a level overnight offers it that morning. A level a model
-doesn't have is an error before any request, and it lists the ones it does.
+session. Selecting a model saves the published levels with it. cinnamon
+rejects unsupported levels before inference and lists the available choices.
 
 `auto`, the default, sends nothing, and that isn't always a middle
 setting: Claude 4.6 and Mistral Small don't think at all without a field,
@@ -211,23 +234,42 @@ In `/model`, the highlighted model's levels sit under the list, Shift-Tab
 cycles them, and Enter saves the level beside the model. Each role has a
 Thinking row too, so `review` can think at `max` while `scout` stays low.
 A level chosen mid-turn waits for the next turn, because a tool loop's
-history is signed against the thinking that produced it. Subagents keep
-their parent's level unless a role or `--thinking` gives them their own,
-auto roles get theirs per run, and `/reload` carries it. Usage rows split
-by level, so `cmn usage` shows what `xhigh` actually costs you. ChatGPT's
+history is signed against the thinking that produced it. `/reload` and
+subagents using the parent's selection keep its level. A role or explicit
+subagent model starts with its own level or `auto`; `m.agent --thinking`
+overrides it for one run. Usage rows split
+by level, so `cmn usage --tokens` lets you compare token counts. ChatGPT's
 `ultra` isn't offered, since it's a delegation mode in OpenAI's own client
 rather than a depth; Muse Code's is real, so it's there.
+
+Every provider here can change level between turns, so a session keeps its
+conversation while the level moves. What a switch costs depends on where
+the level travels. On Claude and on OpenRouter's Claude models it costs the
+next turn its prompt cache: Anthropic keys the cache on the request as a
+whole, so a different `thinking` field or effort misses it, and `auto`
+misses it too, because it's the absence of the field rather than a value
+every provider accepts. Elsewhere the level rides beside the cached prefix —
+`reasoning.effort` in a body whose input tokens didn't move, `--effort` or
+`--reasoning-effort` in the client that owns the conversation and its own
+cache — so switching is free to make and free to undo. `auto` is where a
+session starts because it sends nothing at all, which is the cheapest thing
+to leave alone; what the provider does with that silence is its own default.
+Shift-Tab says so when a switch in hand costs a miss. See
+[prompt cache routing](how-it-works.md#prompt-cache-routing) for what each
+endpoint sends.
 
 ### Rate limits
 
 A request refused with HTTP 408, 429, 498, 503 or 529 is sent again, up to five times.
-cinnamon waits as long as `Retry-After` asks, or backs off from one second,
-doubling each time; a little jitter keeps parallel subagents from returning
+cinnamon honors numeric `Retry-After` (seconds) or `retry-after-ms`
+(milliseconds). Otherwise the wait starts at one second,
+doubling up to 64 seconds; a little jitter keeps parallel subagents from returning
 together. The composer footer counts down, headless runs say so on stderr, and
 Esc or Ctrl-C cancels the wait. It gives up at once when the total wait would pass two
-minutes or OpenAI reports an exhausted quota. A reply that has started
+minutes or the error contains `insufficient_quota`. A reply that has started
 streaming is never resent. A subagent's waits still count against its script's
-timeout. `CINNAMON_RETRIES` changes the limit, and `0` turns retries off.
+timeout. `CINNAMON_RETRIES` sets the retry count (0–255); `0` disables
+these HTTP retries.
 
 ### Output limits
 
@@ -236,14 +278,19 @@ without one: Groq's default is 1024 tokens and Fireworks' is 2048, too short
 for a large script. `src/provider/limits.zig` has a row for each provider with the
 field name it takes and whether cinnamon sends a cap from the start:
 
-- Claude models get their documented maximum. Other models on an Anthropic
-  endpoint get 16384.
+- On Anthropic Messages endpoints, recognized Claude models get their
+  documented maximum. Other model IDs get 16384.
 - Groq, Fireworks, NVIDIA, Baseten, Inception, Novita and SiliconFlow get
   32768, because their own default is short, varies or isn't dependable.
 - The rest keep the provider's default, so a cap doesn't narrow routing or
   use up a rate limit without need.
 
-If a reply is cut off below 65536 tokens, later requests ask for 65536. If
-the endpoint refuses a cap cinnamon chose, cinnamon steps it down or drops it and
-sends the request again. `--max-tokens N` turns all of this off and sends
-`N`. ChatGPT sign-ins accept no cap, so the flag only prints a warning there.
+If a truncated reply reports fewer than 65536 output tokens, cinnamon can
+request 65536 on later calls. It skips this for recognized Claude models
+on Anthropic Messages and for endpoints that accept no cap. If an endpoint
+rejects an automatic cap, cinnamon can retry with a smaller cap or, where
+optional, without one.
+
+`--max-tokens N` fixes the cap at `N` instead of adjusting it.
+For `chatgpt`, `muse-code`, `antigravity` and `mistral-vibe`, cinnamon
+warns and ignores the flag.

@@ -6,6 +6,7 @@ on:
       - README.md
       - docs/**
       - src/main.zig
+      - src/tools/modeling.zig
       - src/ui/interactive.zig
       - src/ui/typing.zig
       - .github/workflows/docs.yml
