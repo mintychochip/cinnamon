@@ -265,6 +265,39 @@ has "$(as ann read)" 'Shop'; has "$(as dan read)" 'Second page'
 same "$(tab "$(as ann open http://127.0.0.1:8931/aim.html)")" "$ann" 'a shared tab is not taken over'
 other "$(tab "$(as cy open http://127.0.0.1:8931/aim.html)")" "$theirs" 'nor by an agent without a tab'
 has "$(b tabs)" "$theirs: Two"
+# The user takes a tab over, signs in with trusted input, and hands it back.
+cat >"$d/www/login.html" <<'H'
+<title>Login</title><style>*{margin:0}input,select,button{position:absolute;left:0;width:400px;height:100px}</style>
+<input id=u aria-label=User style="top:0"><input id=p type=password aria-label=Password style="top:100px">
+<select id=s style="top:200px"><option>North<option>South</select>
+<button style="top:300px" onclick="out.textContent=[u.value,p.value.length,s.value,event.isTrusted].join()">Go</button><p id=out style="position:absolute;top:420px"></p>
+H
+as ann open http://127.0.0.1:8931/login.html >/dev/null
+link=$({ as ann handoff >/dev/null; } 3>&1 | cut -f4); has "$link" 'http://127.0.0.1:'
+cat >"$d/phone.py" <<'P'
+import base64, json, struct, subprocess, sys, urllib.request
+base, key = sys.argv[1].split('#')
+def ask(action, **body):
+    r = urllib.request.Request(base + action, json.dumps(body).encode(), {'authorization': 'Bearer ' + key})
+    got = json.load(urllib.request.urlopen(r, timeout=50))
+    assert got['ok'], (action, got)
+    return got
+got = ask('claim'); key = got['session']
+assert len(json.loads(got['spot'])) == 4, got
+refused = subprocess.run(sys.argv[2:] + ['read'], capture_output=True, text=True)
+assert refused.returncode and 'taken the browser over' in refused.stderr, refused
+got = ask('look'); assert got['site'] == '127.0.0.1:8931', got['site']
+wide, high = struct.unpack('>II', base64.b64decode(got['image'])[16:24])
+def tap(y): return json.loads(ask('tap', x=200 / wide, y=y / high)['text'])
+assert tap(50)['label'] == 'User'; ask('type', text='me')
+field = tap(150); assert field['type'] == 'password' and field['value'] == ""; ask('type', text='hunter2')
+field = tap(250); assert field['kind'] == 'select' and field['options'] == ['North', 'South'], field; ask('type', text='South')
+assert tap(350)['kind'] == 'click'
+ask('look'); ask('done')
+P
+python3 "$d/phone.py" "$link" "$sairen" --sairen-tool browser && echo 'ok the user signs in from the page'
+has "$(as ann read css=#out)" 'me,7,South,true'
+has "$(as ann eval 'JSON.stringify([u.value, p.value, document.querySelectorAll("[data-sairen-pick],[data-sairen-secret]").length])')" '["me","",0]'
 # An extension from before agents had names refuses the name, having done nothing.
 mkdir -p "$d/old/sairen/browser"
 python3 - "$d/old/sairen/browser/1.sock" "$d/old/asked" <<'P' &

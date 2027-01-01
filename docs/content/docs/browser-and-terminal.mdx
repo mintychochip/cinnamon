@@ -66,6 +66,28 @@ m.browser wait css=.toast
 
 For API-key providers and OpenRouter, `m.browser capture-key PROVIDER ELEMENT` reads a key from the page without printing it for the model. Sairen validates it against the provider's `/models` endpoint before saving it and selecting that provider as the default. Public endpoints cannot confirm a key.
 
+### Taking over to sign in
+
+When a page needs your password, a one-time code, or a CAPTCHA, the agent runs `m.browser handoff`. Your terminal (or editor) then shows a link, and the model never receives it. Open it and press **Take over the browser** to see the tab, tap in it, and type. At the computer itself, you can take over there and then use the browser window as usual.
+
+- While you have the tab, **no agent can use the browser at all**, including its other tabs. Press **Done** to hand it back; the agent is told and continues by itself.
+- Before any agent gets back in, Sairen empties the page's password fields. If it can't, it closes the tab. Fields inside frames from other sites aren't emptied, though page reads still leave out their password values.
+- A link opens once, within 10 minutes. After 5 minutes without activity, or 20 in total, Sairen takes the tab back.
+- What you type goes to the page and is not logged or saved. The site stays signed in afterwards, so the agent can act in your account.
+- Subagents and headless runs can't ask for a handoff.
+
+The link works only on this computer unless you provide an HTTPS address that leads to `127.0.0.1:18791`, such as a Tailscale or Cloudflare tunnel. Start Sairen with that address to use your phone:
+
+```bash
+export SAIREN_HANDOFF_URL=https://my-computer.example.ts.net
+```
+
+<Callout type="warn">
+Anyone who opens the link first controls that tab, so don't forward it. Handoffs keep agents out through `m.browser`; they are not a sandbox against other programs running as you.
+</Callout>
+
+After updating Sairen, restart your browser once so it picks up this ability.
+
 ### Browser limitations
 
 - **Other extension frames:** The browser blocks control of any page containing another extension's frame (some password managers inject one). The agent keeps the tab and reports why; it can open another address or go back, and resumes automatically once the frame disappears. Turn that extension off for the site to allow access.

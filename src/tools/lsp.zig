@@ -14,6 +14,7 @@ const linux = @import("platform").linux;
 const posix = @import("platform").posix;
 const tui = @import("tui");
 const change = @import("change.zig");
+const memguard = @import("memguard.zig");
 const rename = @import("lsp_rename.zig");
 const Diagnostics = @import("lsp_diagnostics.zig");
 const Trace = @import("../core/trace.zig");
@@ -105,6 +106,7 @@ fn nowMs() i64 {
 
 const Server = struct {
     child: std.process.Child,
+    mem: memguard.Guard = .{},
     /// Owns the legend and the names of open files.
     arena: std.heap.ArenaAllocator,
     in: std.ArrayList(u8) = .empty,
@@ -141,7 +143,9 @@ pub const Pool = struct {
 
     fn drop(p: *Pool, i: usize) void {
         const s = if (p.servers[i]) |*s| s else return;
+        s.mem.killCgroup(p.io);
         s.child.kill(p.io);
+        _ = s.mem.finish(p.io);
         s.in.deinit(p.gpa);
         s.files.deinit();
         s.arena.deinit();
@@ -482,8 +486,10 @@ pub const Pool = struct {
     fn start(p: *Pool, arena: Allocator, i: usize, comptime for_rename: bool, deadline: i64) !void {
         const argv = try arena.dupe([]const u8, defs[i].argv);
         argv[0] = try locate(arena, p.io, p.env, argv[0]) orelse return error.FileNotFound;
+        var mem = memguard.beginManaged(p.io, p.env, "lsp", memguard.defaultLspLimitBytes(p.io), true, 300);
+        errdefer _ = mem.finish(p.io);
         var child = try std.process.spawn(p.io, .{
-            .argv = argv,
+            .argv = try mem.wrapArgv(arena, argv),
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
@@ -494,10 +500,12 @@ pub const Pool = struct {
         const flags = linux.fcntl(child.stdin.?.handle, linux.F.GETFL, 0);
         const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
         if (posix.errno(flags) != .SUCCESS or posix.errno(linux.fcntl(child.stdin.?.handle, linux.F.SETFL, flags | nonblock)) != .SUCCESS) {
+            mem.killCgroup(p.io);
             child.kill(p.io);
+            _ = mem.finish(p.io);
             return error.NoPipe;
         }
-        p.servers[i] = .{ .child = child, .arena = .init(p.gpa), .files = .{ .gpa = p.gpa } };
+        p.servers[i] = .{ .child = child, .mem = mem, .arena = .init(p.gpa), .files = .{ .gpa = p.gpa } };
         const root = try fileUri(arena, try workingDir(arena, p.io));
         try p.send(arena, &p.servers[i].?, .{ .id = 1, .method = "initialize", .params = .{
             .processId = linux.getpid(),

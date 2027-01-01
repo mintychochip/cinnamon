@@ -112,7 +112,8 @@ docs-only change needs just the last one.
   Chromium or Brave under Bubblewrap, while `zig build test-browser` runs
   the trusted-input suite against local Chrome or Chromium and needs
   `websocket-client`. Selector work can often stop at
-  `node tests/browser_tree.js`. The comparison in `zig build test-browser-ab`
+  `node tests/browser_tree.js`. `handoff.py` covers lending a tab to the
+  user, with a stand-in for the browser, and needs pexpect. The comparison in `zig build test-browser-ab`
   stays opt-in, because it needs Playwright and an idle host to mean
   anything about latency.
 - Docs, a slash command or the CLI help: `npm --prefix docs run check`

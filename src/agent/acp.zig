@@ -695,6 +695,7 @@ pub const Server = struct {
             },
             .context => try s.showContext(arena),
             .usage => try s.showUsage(arena),
+            .workspace => try s.say("Open /workspace in a cin terminal to see live sessions."),
             .extensions => {
                 var listing: Writer.Allocating = .init(arena);
                 if (agent.plugins.path.len == 0) return s.say("Plugins are disabled for this session.");
@@ -767,7 +768,7 @@ pub const Server = struct {
         var buf: [160]u8 = undefined;
         const id = s.toolId(&buf, "shell");
         try s.toolStart(id, "execute", try std.json.Stringify.valueAlloc(arena, .{ .script = cmd }, .{}), cmd);
-        const result = try tools.asResult(arena, tools.shell(arena, s.io, "", cmd, std.math.maxInt(u31), true, .{ .compact = true }));
+        const result = try tools.asResult(arena, tools.shell(arena, s.io, "", cmd, std.math.maxInt(u31), true, .{ .compact = true, .memguard = true }));
         try s.agent.addContext(try std.fmt.allocPrint(arena, "I ran this command in the terminal:\n{s}\n\nOutput:\n{s}", .{ cmd, result.text }));
         try s.toolEnd(id, result.ok, result.text);
         if (interrupt.requested()) return error.Interrupted;
@@ -1230,6 +1231,12 @@ pub const Server = struct {
         const kind = fields.first();
         const pid = std.fmt.parseInt(u32, fields.next() orelse return, 10) catch return;
         if (eql(kind, "ask")) return s.question(fields.rest());
+        if (eql(kind, "handoff")) {
+            for (s.children.items) |child| if (child.pid == pid) return;
+            const handoff = @import("../browser/handoff.zig").Notice.parse(fields.rest()) orelse return;
+            var buf: [1024]u8 = undefined;
+            return s.chunk("agent_message_chunk", std.fmt.bufPrint(&buf, "\n\nYour turn on {s}: take the tab over at {s}\n\n{s}\n\n", .{ handoff.site, handoff.link, @TypeOf(handoff).how }) catch return);
+        }
         const a = s.children_arena.allocator();
         if (eql(kind, "start")) {
             for (s.children.items) |child| if (child.pid == pid) return;

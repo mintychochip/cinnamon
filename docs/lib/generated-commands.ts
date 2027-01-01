@@ -116,6 +116,11 @@ export const commands = [
     "href": "#usage"
   },
   {
+    "name": "workspace",
+    "description": "Show live sessions and which need attention",
+    "href": "#workspace"
+  },
+  {
     "name": "btw",
     "description": "Ask a side agent a quick question in a panel",
     "href": "#btw"

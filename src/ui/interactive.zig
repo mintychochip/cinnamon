@@ -48,7 +48,7 @@ const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = 
 const command_style: tui.Style = .{ .fg = tui.colors.command };
 const dim: tui.Style = .{ .dim = true };
 
-pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, modeling, model, mode, wpm, thinking, context, usage, btw, login, settings, theme, extensions, christmas, pet, reload, help, exit };
+pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, modeling, model, mode, wpm, thinking, context, usage, workspace, btw, login, settings, theme, extensions, christmas, pet, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .@"resume", .description = "Reopen a saved conversation" },
@@ -73,6 +73,7 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .thinking, .description = "Show or switch thinking level (Shift-Tab)" },
     .{ .action = .context, .description = "Show what fills the context window" },
     .{ .action = .usage, .description = "Show plan limits" },
+    .{ .action = .workspace, .description = "Show live sessions and which need attention" },
     .{ .action = .btw, .description = "Ask a side agent a quick question in a panel" },
     .{ .action = .login, .description = "Sign in to a provider" },
     .{ .action = .settings, .description = "Logins, theme and token stats" },
@@ -646,6 +647,10 @@ const InfoPanel = struct {
     page: usize = 1,
     loader: ?plans.Loader = null,
     io: ?std.Io = null,
+    registry: ?*const inbox.Inbox = null,
+    workspace: ?@import("workspace.zig").Snapshot = null,
+    show_ids: bool = false,
+    next_refresh: i64 = 0,
 
     fn init(gpa: Allocator) InfoPanel {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -665,6 +670,10 @@ const InfoPanel = struct {
 
     fn close(p: *InfoPanel) void {
         p.stopLoader();
+        p.registry = null;
+        p.workspace = null;
+        p.show_ids = false;
+        p.placement = .top;
         p.open = false;
         p.scroll = 0;
         p.spans = &.{};
@@ -673,7 +682,33 @@ const InfoPanel = struct {
     }
 
     fn polling(p: *const InfoPanel) bool {
-        return p.open and p.loader != null and !p.loader.?.done;
+        return p.open and (p.registry != null or (p.loader != null and !p.loader.?.done));
+    }
+
+    fn openWorkspace(p: *InfoPanel, box: ?*const inbox.Inbox) !void {
+        p.close();
+        p.title = "Workspace";
+        p.registry = box;
+        p.placement = .center;
+        p.open = true;
+        if (box == null) {
+            p.spans = &.{.{ .text = "Session inbox unavailable in this terminal.", .style = dim }};
+            return;
+        }
+        p.next_refresh = 0;
+        try p.poll();
+    }
+
+    fn refreshWorkspace(p: *InfoPanel, box: *const inbox.Inbox) !void {
+        p.spans = &.{.{ .text = "Could not read live sessions. Retrying…", .style = dim }};
+        p.title = "Workspace";
+        p.workspace = null;
+        _ = p.arena.reset(.retain_capacity);
+        const arena = p.arena.allocator();
+        const rows = box.sessions(arena) catch return;
+        const now = std.Io.Clock.real.now(box.io).toMilliseconds();
+        p.workspace = try .init(arena, rows, box.id, now);
+        p.title = try std.fmt.allocPrint(arena, "Workspace · {d} live", .{rows.len});
     }
 
     fn openUsage(p: *InfoPanel, connection: *Connection, agent: *Agent, warm: *PlanWarm) !void {
@@ -793,6 +828,12 @@ const InfoPanel = struct {
 
     fn poll(p: *InfoPanel) !void {
         if (!p.open) return;
+        if (p.registry) |box| {
+            const now = tui.session.milliseconds();
+            if (now < p.next_refresh) return;
+            p.next_refresh = now + 1000;
+            return p.refreshWorkspace(box);
+        }
         const loader = &(p.loader orelse return);
         if (try loader.poll(p.gpa, p.io.?)) {
             try p.renderPlans();
@@ -820,6 +861,9 @@ const InfoPanel = struct {
                     p.close()
                 else if (!key.ctrl and !key.alt) switch (key.char) {
                     'q' => p.close(),
+                    'i' => if (p.workspace != null) {
+                        p.show_ids = !p.show_ids;
+                    },
                     'k' => p.scroll -|= 1,
                     'j' => p.scroll = @min(p.scroll + 1, p.total_rows -| p.page),
                     else => {},
@@ -837,25 +881,41 @@ const InfoPanel = struct {
         if (size.rows < 5 or cols < 24) {
             p.page = 1;
             const frame = try canvas.begin(.{ .cols = cols, .rows = 1 });
-            _ = try tui.drawPreview(frame, if (p.polling()) "Usage · refreshing… (Esc close)" else p.title, .{ .bold = true });
+            _ = try tui.drawPreview(frame, if (p.loader != null and p.polling()) "Usage · refreshing… (Esc close)" else p.title, .{ .bold = true });
             return .{ .row = 0, .col = 0 };
         }
-        const width = cols - 6;
-        p.total_rows = @max(1, tui.measureSpans(width, p.spans, .{ .wrap = .words }));
-        const max_body = @max(1, @min(size.rows -| 4, @max(4, size.rows / 2)));
+        const panel_width = if (p.workspace != null) @min(cols, 104) else cols;
+        const width = panel_width - 6;
+        p.total_rows = @max(1, if (p.workspace) |ws| ws.lines.len else tui.measureSpans(width, p.spans, .{ .wrap = .words }));
+        const gap: usize = @intFromBool(p.workspace != null and size.rows >= 14 and size.rows >= p.total_rows + 6);
+        const max_body = if (p.workspace != null) size.rows - 4 - 2 * gap else @max(1, @min(size.rows -| 4, @max(4, size.rows / 2)));
         p.page = @min(p.total_rows, max_body);
         p.scroll = @min(p.scroll, p.total_rows -| p.page);
-        const frame = try canvas.begin(.{ .cols = cols, .rows = p.page + 4 });
-        const inner = try (tui.Panel{ .border = .rounded, .style = border_style }).draw(frame);
+        const frame = try canvas.begin(.{ .cols = cols, .rows = p.page + 4 + 2 * gap });
+        const panel = frame.sub((cols - panel_width) / 2, 0, panel_width, frame.rows);
+        const inner = try (tui.Panel{ .border = .rounded, .style = border_style }).draw(panel);
         const content = inner.sub(2, 0, width, inner.rows);
         const header = content.sub(0, 0, width, 1);
         const used = try header.text(0, 0, p.title, .{ .bold = true });
-        if (p.polling() and width > used + 14) {
+        if (p.loader != null and p.polling() and width > used + 14) {
             _ = try header.text(used, 0, " · refreshing…", dim_style);
         }
-        _ = try tui.drawSpansAt(content.sub(0, 1, width, p.page), p.spans, .{ .wrap = .words }, p.scroll);
+        const body = content.sub(0, 1 + gap, width, p.page);
         const footer = content.sub(0, inner.rows - 1, width, 1);
-        _ = try tui.drawPreview(footer, if (p.total_rows > p.page) "↑↓ scroll · Esc close" else "Esc close", dim_style);
+        if (p.workspace) |ws| {
+            try ws.draw(body, p.scroll, p.show_ids);
+            const hints = if (width < 34) "i IDs · Esc close" else if (p.show_ids) "i Hide IDs    Esc Close" else "i Show IDs    Esc Close";
+            _ = try tui.drawPreview(footer, hints, dim_style);
+            if (p.total_rows > p.page and width >= 34) {
+                var buf: [64]u8 = undefined;
+                const pos = try std.fmt.bufPrint(&buf, "↑↓ {d}–{d}/{d}", .{ p.scroll + 1, p.scroll + p.page, p.total_rows });
+                const x = width -| tui.textWidth(pos);
+                if (x > hints.len) _ = try footer.text(x, 0, pos, dim_style);
+            }
+        } else {
+            _ = try tui.drawSpansAt(body, p.spans, .{ .wrap = .words }, p.scroll);
+            _ = try tui.drawPreview(footer, if (p.total_rows > p.page) "↑↓ scroll · Esc close" else "Esc close", dim_style);
+        }
         return .{ .row = 0, .col = 0 };
     }
 };
@@ -942,10 +1002,14 @@ const ModalRouter = struct {
             );
             return true;
         }
-        // Only usage is always a panel. Other idle reports stay in the transcript.
-        if (self.ed.accept == null and input.known != .usage) return false;
+        // Usage and workspace always open panels. Other idle reports stay in the transcript.
+        if (self.ed.accept == null and input.known != .usage and input.known != .workspace) return false;
         if (std.mem.findAny(u8, trimmed, " \t") != null) return false;
         switch (input.known) {
+            .workspace => {
+                try self.info.openWorkspace(self.agent.inbox);
+                return true;
+            },
             .usage => {
                 try self.info.openUsage(self.connection, self.agent, self.plans);
                 return true;
@@ -1576,6 +1640,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     interrupt.editor = &ed;
     agent.out.composer = &ed;
     agent.out.focus.registry = agent.inbox;
+    if (carried == null) agent.out.focus.publish(.idle, &agent.out.tty.todo);
     agent.out.focus.tabs = !std.mem.eql(u8, connection.auth.env.get("SAIREN_TITLE") orelse "", "0");
     defer agent.out.focus.restore(w) catch {};
     // A step off the terminal's own background is too fine for 256 colours.
@@ -2062,6 +2127,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         "  Task panel hidden.";
                     try printer.commit(&.{.{ .text = note, .style = dim }}, .none);
                 },
+                .workspace => try info.openWorkspace(agent.inbox),
                 .context, .usage => {
                     // Captured, then wrapped as one canvas: the report
                     // shapes itself to the width, but its error lines and
@@ -2811,7 +2877,7 @@ fn runShell(gpa: Allocator, agent: *Agent, ed: *tui.Editor, history: *undo_mod.H
     defer ed.chrome.?.footer_right = footer;
     history.close();
     try agent.out.beginCommand(cmd);
-    const result = try tools.asResult(arena, tools.shell(arena, agent.io, "", try secrets.reveal(arena, cmd), std.math.maxInt(u31), true, .{ .output = agent.out, .compact = true }));
+    const result = try tools.asResult(arena, tools.shell(arena, agent.io, "", try secrets.reveal(arena, cmd), std.math.maxInt(u31), true, .{ .output = agent.out, .compact = true, .memguard = true }));
     try agent.addContext(try std.fmt.allocPrint(arena, "I ran this command in the terminal:\n{s}\n\nOutput:\n{s}", .{ cmd, result.text }));
     ed.chrome.?.footer_right = footer;
     try agent.out.endCommand(result.text);

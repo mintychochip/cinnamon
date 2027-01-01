@@ -67,7 +67,7 @@ pub const Focus = struct {
         var buf: [512]u8 = undefined;
         const label = if (f.len == 0) "New session" else f.buf[0..f.len];
         const subtitle = f.detail(state, list, null, &buf);
-        const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(@intFromEnum(state), label), subtitle);
+        const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(@backingInt(state), label), subtitle);
         if (f.published == hash) return;
         f.published = hash;
         box.setStatus(state, label, subtitle) catch {};
@@ -559,7 +559,7 @@ pub const Output = struct {
         if (o.mode == .agent) {
             // A subagent has no user: its own task list, questions and
             // STEP pins stop here instead of taking over the parent.
-            if (std.mem.startsWith(u8, line, "todo\t") or std.mem.startsWith(u8, line, "ask\t") or std.mem.startsWith(u8, line, "pin\t") or std.mem.startsWith(u8, line, "web\t")) return;
+            if (std.mem.startsWith(u8, line, "todo\t") or std.mem.startsWith(u8, line, "ask\t") or std.mem.startsWith(u8, line, "pin\t") or std.mem.startsWith(u8, line, "handoff\t") or std.mem.startsWith(u8, line, "web\t")) return;
             return forward("{s}\n", .{line});
         }
         var fields = std.mem.splitScalar(u8, line, '\t');
@@ -591,6 +591,17 @@ pub const Output = struct {
             try o.prepare();
             try o.showLive();
             try o.out.flush();
+            return;
+        }
+        if (std.mem.eql(u8, "handoff", kind)) {
+            // The link is for the user alone: it's shown here and is no
+            // part of what the model reads.
+            if (o.mode != .tty or o.composer == null or o.findActivity(.agent, id) != null) return;
+            const handoff = @import("../browser/handoff.zig").Notice.parse(fields.rest()) orelse return;
+            var buf: [1024]u8 = undefined;
+            try o.emit(.{ .notice = std.fmt.bufPrint(&buf, "Your turn on {s}: take the tab over here. {s}", .{ handoff.site, @TypeOf(handoff).how }) catch return });
+            try o.emit(.{ .notice = handoff.link });
+            if (o.notifier) |n| n.question() catch return error.WriteFailed;
             return;
         }
         if (std.mem.eql(u8, "ask", kind)) {
@@ -4057,19 +4068,22 @@ pub const Output = struct {
         o.endTextBlock();
         o.tty.phase = null;
         o.tty.activity_blank = false;
-        const accent: tui.Style = .{ .fg = .cyan, .bold = true };
         const bold: tui.Style = .{ .bold = true };
+        const violet: tui.Style = .{ .fg = tui.colors.accent, .bold = true };
+        const heading = if (revision > 1) "Revised plan" else "Plan";
         var steps: [32]u8 = undefined;
         try o.planRow(.{
-            .rule = true,
-            .marker = if (revision > 1) "📋 Revised plan" else "📋 Plan",
-            .marker_style = accent,
-            .text = std.fmt.bufPrint(&steps, "{d} steps", .{plan.count}) catch unreachable,
+            .node = violet,
+            .rail = .start,
+            .marker = heading,
+            .marker_style = violet,
+            .text = std.fmt.bufPrint(&steps, "· {d} steps", .{plan.count}) catch unreachable,
             .style = dim_style,
+            .indent = heading.len + 1,
             .top = @intFromBool(o.tty.last != .none),
         });
-        try o.planRow(.{ .text = plan.goal, .style = bold, .indent = 2 });
-        try o.planRow(.{ .text = plan.approach, .style = dim_style, .indent = 2 });
+        try o.planRow(.{ .rail = .middle, .text = plan.goal, .style = bold });
+        try o.planRow(.{ .rail = .middle, .text = plan.approach, .style = dim_style });
         for (plan.items(), 1..) |step, n| {
             var number: [20]u8 = undefined;
             var label_buf: [64]u8 = undefined;
@@ -4080,21 +4094,25 @@ pub const Output = struct {
                 step.title;
             defer if (label != null) o.allocator.free(title);
             try o.planRow(.{
+                .node = .{ .fg = .cyan },
+                .rail = .middle,
                 .marker = std.fmt.bufPrint(&number, "{d}.", .{n}) catch unreachable,
-                .marker_x = 2,
-                .marker_style = accent,
+                .marker_style = bold,
                 .text = title,
                 .style = bold,
-                .indent = if (plan.count >= 10) 6 else 5,
+                .indent = if (plan.count >= 10) 4 else 3,
                 .top = @intFromBool(n == 1),
-                .connect_next = n < plan.count and plan.steps[n].after & plan_mod.bit(n - 1) != 0,
                 .detail = step.detail,
             });
         }
-        try o.planRow(.{ .marker = "Verify", .marker_x = 2, .marker_style = .{ .fg = .green, .bold = true }, .text = plan.verify, .indent = 10, .top = 1 });
-        if (plan.risks.len > 0)
-            try o.planRow(.{ .marker = "Risks", .marker_x = 2, .marker_style = .{ .fg = .yellow, .bold = true }, .text = plan.risks, .indent = 10 });
-        try o.planRow(.{ .rule = true });
+        const risky = plan.risks.len > 0;
+        const green: tui.Style = .{ .fg = .green };
+        const yellow: tui.Style = .{ .fg = .yellow };
+        try o.planRow(.{ .node = green, .rail = if (risky) .middle else .end, .marker = "Verify", .marker_style = green, .text = plan.verify, .indent = 8, .top = 1 });
+        if (risky)
+            try o.planRow(.{ .node = yellow, .rail = .end, .marker = "Risks", .marker_style = yellow, .text = plan.risks, .indent = 8 });
+        // No closing rule, so the work that follows starts after a blank.
+        o.tty.activity_blank = true;
         o.tty.last = .activity;
         try o.renderActivities();
     }
@@ -4106,52 +4124,32 @@ pub const Output = struct {
     }
 
     fn drawPlanRow(o: *Output, cols: usize, row: PlanRow) Writer.Error!void {
-        if (row.rule) {
-            const view = try o.beginFrame(cols, row.top + 1);
-            for (0..cols) |x| _ = view.text(x, row.top, "─", dim_style) catch return error.WriteFailed;
-            // The title sits in the rule, and the count joins it only
-            // where both fit with some rule left between them.
-            const title = tui.textWidth(row.marker);
-            const count = tui.textWidth(row.text);
-            if (title > 0 and cols >= title + 5) {
-                _ = view.text(2, row.top, " ", .{}) catch return error.WriteFailed;
-                _ = view.text(3, row.top, row.marker, row.marker_style) catch return error.WriteFailed;
-                _ = view.text(3 + title, row.top, " ", .{}) catch return error.WriteFailed;
-            }
-            if (count > 0 and cols >= title + count + 12) {
-                const at = cols - count - 3;
-                _ = view.text(at - 1, row.top, " ", .{}) catch return error.WriteFailed;
-                _ = view.text(at, row.top, row.text, row.style) catch return error.WriteFailed;
-                _ = view.text(at + count, row.top, " ", .{}) catch return error.WriteFailed;
-            }
-            return;
-        }
+        const gutter = Gutter.marker(cols, 0);
+        const body = Gutter.body(cols, 0);
         // Too narrow for a column beside the marker: the marker takes a
         // row of its own and the text gets the whole width under it.
-        const narrow = cols < row.indent + 12;
-        const x = if (narrow) 0 else row.indent;
+        const narrow = row.indent > 0 and cols < body + row.indent + 12;
+        const x = if (narrow) body else body + row.indent;
         const stacked = @intFromBool(narrow and row.marker.len > 0);
-        const rows = @max(1, tui.measureSpans(cols - x, &.{.{ .text = row.text }}, .{}));
+        const fold_style: tui.Style = if (row.fold.hover) .{ .fg = .cyan, .bold = true } else dim_style;
+        const text = [_]tui.Span{
+            .{ .text = row.text, .style = row.style },
+            .{ .text = if (row.detail.len == 0) "" else if (row.fold.open) " ▾" else " ▸", .style = fold_style },
+        };
+        const rows = @max(1, tui.measureSpans(cols - x, &text, .{}));
         const detail_rows = if (row.fold.open) tui.measureSpans(cols - x, &.{.{ .text = row.detail }}, .{}) else 0;
         const end = row.top + stacked + rows + detail_rows;
-        const view = try o.beginFrame(cols, end + @intFromBool(row.connect_next));
-        if (row.connect_next) {
-            // Carry the rail through wrapped titles and open details. In the
-            // stacked layout only the spacer is free of text.
-            const start = if (narrow) end else row.top + 1;
-            const rail = if (narrow and row.detail.len == 0) 0 else @min(row.marker_x, cols -| 1);
-            for (start..end + 1) |y| _ = view.text(rail, y, "│", dim_style) catch return error.WriteFailed;
-        }
-        const has_detail = row.detail.len > 0;
-        if (row.marker.len > 0) {
-            const marker_x = if (!narrow) row.marker_x else if (has_detail) @min(2, cols -| 1) else 0;
-            _ = view.text(marker_x, row.top, row.marker, row.marker_style) catch return error.WriteFailed;
-        }
-        if (has_detail) {
-            const style: tui.Style = if (row.fold.hover) .{ .fg = .cyan, .bold = true } else dim_style;
-            _ = view.text(0, row.top, if (row.fold.open) "▾" else "▸", style) catch return error.WriteFailed;
-        }
-        _ = tui.drawText(view.sub(x, row.top + stacked, cols - x, rows), row.text, .{ .style = row.style }) catch return error.WriteFailed;
+        const view = try o.beginFrame(cols, end);
+        // The rail carries through gaps, wrapped text and open details.
+        if (cols > 2) for (0..end) |y| {
+            const node = if (y == row.top) row.node else null;
+            const railed = if (y <= row.top) row.rail == .middle or row.rail == .end else row.rail == .start or row.rail == .middle;
+            if (node) |style| {
+                _ = view.text(gutter, y, "●", style) catch return error.WriteFailed;
+            } else if (railed) _ = view.text(gutter, y, "│", dim_style) catch return error.WriteFailed;
+        };
+        if (row.marker.len > 0) _ = view.text(body, row.top, row.marker, row.marker_style) catch return error.WriteFailed;
+        _ = tui.drawSpans(view.sub(x, row.top + stacked, cols - x, rows), &text, .{}) catch return error.WriteFailed;
         if (detail_rows > 0)
             _ = tui.drawText(view.sub(x, row.top + stacked + rows, cols - x, detail_rows), row.detail, .{ .style = dim_style }) catch return error.WriteFailed;
     }
@@ -4983,15 +4981,14 @@ const Icon = struct { glyph: []const u8, style: tui.Style };
 /// One part of a plan: a marker, and text that wraps in its own column.
 const PlanRow = struct {
     marker: []const u8 = "",
-    marker_x: usize = 0,
     marker_style: tui.Style = .{},
     text: []const u8 = "",
     style: tui.Style = .{},
     indent: usize = 0,
     top: usize = 0,
-    /// Drawn as a line across the pane, with the marker and text set in it.
-    rule: bool = false,
-    connect_next: bool = false,
+    /// The bullet in the gutter, and where the row sits on its rail.
+    node: ?tui.Style = null,
+    rail: enum { none, start, middle, end } = .none,
     detail: []const u8 = "",
     fold: Fold = .{},
 };
@@ -7166,7 +7163,7 @@ test "folding a card in the scrolled view ends browsing when nothing is left to 
     o.tty.screen = screen;
     ed.term.region.anchorAt(14, 4);
     const cols = o.transcriptCols();
-    const row: PlanRow = .{ .marker = "1.", .marker_x = 2, .text = "Count", .indent = 5, .detail = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" };
+    const row: PlanRow = .{ .marker = "1.", .text = "Count", .indent = 3, .detail = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" };
     try o.planRow(row);
     for (0..3) |_| try o.record(.blank);
     const card = &o.tty.journal.entries.items[0];
@@ -7205,23 +7202,23 @@ test "plan step details unfold by click and stay folded after resize" {
     defer o.deinit();
     const screen: tui.Size = .{ .cols = 60, .rows = 24 };
     o.tty.screen = screen;
-    try o.planRow(.{ .marker = "1.", .marker_x = 2, .text = "Update the renderer", .indent = 5, .connect_next = true, .detail = "Keep the full description available on demand.\nThen check redraw." });
-    try o.planRow(.{ .marker = "Verify", .marker_x = 2, .text = "zig build test", .indent = 10 });
+    try o.planRow(.{ .node = .{}, .rail = .start, .marker = "1.", .text = "Update the renderer", .indent = 3, .detail = "Keep the full description available on demand.\nThen check redraw." });
+    try o.planRow(.{ .node = .{}, .rail = .end, .marker = "Verify", .text = "zig build test", .indent = 8 });
 
     const collapsed = try o.composePage(screen);
-    try testing.expectEqual(@as(usize, 3), collapsed.rows);
+    try testing.expectEqual(@as(usize, 2), collapsed.rows);
     try testing.expect(std.mem.indexOf(u8, collapsed.bytes, "full description") == null);
 
-    try o.pointer(screen, .{ .above = 3, .visible = 20, .click = true });
+    try o.pointer(screen, .{ .above = 2, .visible = 20, .click = true });
     const expanded = try o.composePage(screen);
-    try testing.expectEqual(@as(usize, 5), expanded.rows);
+    try testing.expectEqual(@as(usize, 4), expanded.rows);
     try expectPlain(expanded.bytes, "full description");
     var plain: [8192]u8 = undefined;
-    try expectPlain(plainText(expanded.bytes, &plain), "│  Then check redraw.\n  │\n");
+    try expectPlain(plainText(expanded.bytes, &plain), "  │    Then check redraw.\n");
 
     try o.pointer(screen, .{ .above = expanded.rows, .visible = 20, .click = true });
     const resized = try o.composePage(.{ .cols = 40, .rows = 24 });
-    try testing.expectEqual(@as(usize, 3), resized.rows);
+    try testing.expectEqual(@as(usize, 2), resized.rows);
     try testing.expect(std.mem.indexOf(u8, resized.bytes, "full description") == null);
     try expectPlain(resized.bytes, "zig build test");
 }
@@ -7305,16 +7302,15 @@ test "a plan shows in every mode and its steps become the tasks" {
     try o.emit(.{ .plan = .{ .plan = &plan, .revision = 1 } });
     const shown = plainText(out.buffered(), &plain_buf);
     for ([_][]const u8{
-        "── 📋 Plan ──",
-        "── 2 steps ──\n  refresh tokens without logging anyone out\n",
-        "\n  rotate on the provider path that owns credentials\n",
-        "\n▸ 1. Rotate in the provider\n  │\n▸ 2. Keep old sessions working\n",
-        "\n  Verify  zig build test\n",
-        "\n  Risks   a racing refresh could spend the token twice\n────",
+        "  ● Plan · 2 steps\n  │ refresh tokens without logging anyone out\n",
+        "\n  │ rotate on the provider path that owns credentials\n  │\n",
+        "\n  ● 1. Rotate in the provider ▸\n  ● 2. Keep old sessions working ▸\n  │\n",
+        "\n  ● Verify  zig build test\n",
+        "\n  ● Risks   a racing refresh could spend the token twice\n",
     }) |wanted| try expectPlain(shown, wanted);
     for ([_]usize{ 1, 2, 8, 9, 20, 50 }) |cols| {
-        try o.drawPlanRow(cols, .{ .marker = "Verify", .marker_x = 2, .text = plan.verify, .indent = 10, .top = 1 });
-        try o.drawPlanRow(cols, .{ .rule = true, .marker = "📋 Plan", .text = "2 steps" });
+        try o.drawPlanRow(cols, .{ .node = .{}, .rail = .end, .marker = "Verify", .text = plan.verify, .indent = 8, .top = 1 });
+        try o.drawPlanRow(cols, .{ .node = .{}, .rail = .start, .marker = "Plan", .text = "· 2 steps", .indent = 5 });
     }
     try testing.expect(std.mem.find(u8, shown, "checks expiry") == null);
     try expectPlain(shown, "Tasks 0/2");

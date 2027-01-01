@@ -20,6 +20,7 @@ const posix = platform.posix;
 const config = @import("config.zig");
 const wire = @import("wire.zig");
 const http = @import("http.zig");
+const memguard = @import("../memguard.zig");
 const tools = @import("../tools.zig");
 const term = @import("../term.zig");
 
@@ -588,6 +589,12 @@ fn guard(gpa: Allocator, io: Io, env: *const Env, owner: i32, server: *const con
     null_file.close(io);
     // Whatever a broker leaves behind lands here, where it can be found.
     _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
+    // Move out of an ephemeral `cmd-*` cgroup into a sibling `mcp-*` cgroup so
+    // the script's exit `cgroup.kill` does not interrupt clean MCP shutdown
+    // (such as HTTP DELETE) while keeping the broker memory-capped and reaped.
+    var cgroup_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const detached = memguard.detachFromCommandCgroup(io, "mcp", &cgroup_buf);
+    defer if (detached) |dir| memguard.cleanupDetachedCgroup(io, dir);
     const rc = linux.fork();
     if (posix.errno(rc) != .SUCCESS) return;
     if (rc == 0) {

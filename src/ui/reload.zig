@@ -113,6 +113,7 @@ pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Aut
     try argv.appendSlice(arena, try sandbox.flags(arena));
     // The next process takes every repository it finds as an old one.
     sandbox.report(io);
+    @import("../tools/memguard.zig").finishSession(io);
     return std.process.replace(io, .{ .argv = argv.items, .environ_map = env });
 }
 

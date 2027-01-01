@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Integration test for tiered memory safeguards (Tier 1 & Tier 2 cgroup v2)."""
+"""Integration test for tiered memory safeguards (Tier 1, Tier 2 cgroup v2,
+shared slice, wrapper classification, orphan/SIGKILL reaping, and m.term jobs)."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,40 +71,68 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def run_scripts(binary, root, scripts, extra_env=None, extra_args=None, cwd=None):
+def base_env(root, extra_env=None):
+    env = {
+        'HOME': root,
+        'SAIREN_CONFIG_DIR': root,
+        'XDG_STATE_HOME': root,
+        'XDG_RUNTIME_DIR': os.environ.get('XDG_RUNTIME_DIR', root),
+        'DBUS_SESSION_BUS_ADDRESS': os.environ.get('DBUS_SESSION_BUS_ADDRESS', ''),
+        'PATH': os.environ['PATH'],
+        'SAIREN_DECIDER': 'off',
+    }
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def run_scripts(binary, root, scripts, extra_env=None, extra_args=None, cwd=None, timeout=30):
     with ScriptServer(('127.0.0.1', 0)) as server:
         server.scripts = scripts
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
         try:
-            env = {
-                'HOME': root,
-                'SAIREN_CONFIG_DIR': root,
-                'XDG_STATE_HOME': root,
-                'XDG_RUNTIME_DIR': os.environ.get('XDG_RUNTIME_DIR', root),
-                'DBUS_SESSION_BUS_ADDRESS': os.environ.get('DBUS_SESSION_BUS_ADDRESS', ''),
-                'PATH': os.environ['PATH'],
-                'SAIREN_DECIDER': 'off',
-            }
-            if extra_env:
-                env.update(extra_env)
+            env = base_env(root, extra_env)
             args = [
                 binary, '-p', 'run',
                 '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
                 '--model', 'mock-1',
             ] + (extra_args or [])
             t0 = time.monotonic()
-            proc = subprocess.run(args, env=env, cwd=cwd or root, capture_output=True, text=True, timeout=30)
+            proc = subprocess.run(args, env=env, cwd=cwd or root, capture_output=True, text=True, timeout=timeout)
             elapsed_ms = (time.monotonic() - t0) * 1000
             return proc, list(server.tool_results), elapsed_ms
         finally:
             server.shutdown()
 
 
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def wait_dead(pid, deadline_s=5.0):
+    end = time.monotonic() + deadline_s
+    while time.monotonic() < end:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not pid_alive(pid)
+
+
+def has_cgroup_delegation():
+    return os.path.exists('/usr/bin/systemd-run') and bool(os.environ.get('XDG_RUNTIME_DIR'))
+
+
 def main():
     binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve())
     with tempfile.TemporaryDirectory() as root:
-        # 1. Fast Tier 1 command runs normally with a tight limit set.
+        # 1. Fast Tier 1 allowlisted command runs normally with a tight limit set.
         proc, results, fast_ms = run_scripts(
             binary, root,
             ['echo hello-memguard'],
@@ -134,18 +165,125 @@ def main():
         assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
         assert len(results) == 1 and 'survived' in results[0], results
 
-        # 4. Also verify a second Tier 2 command reuses the same session scope cleanly.
+        # 4. Reuse session scope, verify shared app-sairen.slice placement and no leaked cmd-* dirs.
         proc, results, _ = run_scripts(
             binary, root,
-            ["python3 -c \"print('ok-1')\"", "python3 -c \"print('ok-2')\"", alloc_script],
+            [
+                "python3 -c \"print(open('/proc/self/cgroup').read().strip())\"",
+                "python3 -c \"print('ok-2')\"",
+                alloc_script,
+            ],
             {'SAIREN_MEMORY_LIMIT': '32M'},
         )
         assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
         assert len(results) == 3, results
-        assert 'ok-1' in results[0] and 'ok-2' in results[1], results
+        assert 'ok-2' in results[1], results
         assert '[killed: memory limit 32 MiB exceeded' in results[2], results[2]
+        if has_cgroup_delegation():
+            assert 'app-sairen.slice' in results[0], f'expected shared slice in cgroup path: {results[0]!r}'
 
-        # 5. Also verify memory enforcement composes with --sandbox (bwrap).
+        # 5. Wrapper scripts (`./alloc.sh` and `bash ...`) are classified as Tier 2 and killed.
+        wrapper = Path(root) / 'alloc.sh'
+        wrapper.write_text(f"#!/usr/bin/env bash\n{alloc_script}\n")
+        wrapper.chmod(0o755)
+        proc, results, _ = run_scripts(
+            binary, root,
+            ['./alloc.sh', f'bash {wrapper}'],
+            {'SAIREN_MEMORY_LIMIT': '32M'},
+            cwd=root,
+        )
+        assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+        assert len(results) == 2, results
+        for idx, r in enumerate(results):
+            assert 'survived' not in r and '[killed: memory limit 32 MiB exceeded' in r, (idx, r)
+
+        # 6. Stray setsid/background child spawned by a Tier 2 script is reaped on script exit,
+        #    and no cmd-* directories linger in the scope.
+        if has_cgroup_delegation():
+            pid_file = Path(root) / 'stray.pid'
+            cg_file = Path(root) / 'scope.txt'
+            spawn_stray = (
+                f"python3 -c \""
+                f"import os, subprocess, pathlib; "
+                f"cg = open('/proc/self/cgroup').read().strip().split('::', 1)[1]; "
+                f"pathlib.Path({str(cg_file)!r}).write_text('/sys/fs/cgroup' + os.path.dirname(cg)); "
+                f"p = subprocess.Popen(['sleep', '60'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\""
+            )
+            proc, results, _ = run_scripts(
+                binary, root,
+                [spawn_stray, "python3 -c \"print('after-stray')\""],
+                {'SAIREN_MEMORY_LIMIT': '128M'},
+            )
+            assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+            stray_pid = int(pid_file.read_text().strip())
+            try:
+                assert wait_dead(stray_pid, 3.0), f'stray setsid child {stray_pid} survived script exit'
+            finally:
+                if pid_alive(stray_pid):
+                    os.kill(stray_pid, signal.SIGKILL)
+
+        # 7. Hard SIGKILL of cin wakes mem-anchor on stdin EOF and reaps running children.
+        if has_cgroup_delegation():
+            crash_pid_file = Path(root) / 'crash_child.pid'
+            with ScriptServer(('127.0.0.1', 0)) as server:
+                server.scripts = [
+                    f"python3 -c \"import os, pathlib, time; pathlib.Path({str(crash_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\""
+                ]
+                t = threading.Thread(target=server.serve_forever, daemon=True)
+                t.start()
+                cin_proc = subprocess.Popen(
+                    [
+                        binary, '-p', 'run',
+                        '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
+                        '--model', 'mock-1',
+                    ],
+                    env=base_env(root, {'SAIREN_MEMORY_LIMIT': '128M'}),
+                    cwd=root,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                child_pid = None
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline and not crash_pid_file.exists():
+                        time.sleep(0.05)
+                    assert crash_pid_file.exists(), 'child did not start before SIGKILL test'
+                    child_pid = int(crash_pid_file.read_text().strip())
+                    assert pid_alive(child_pid), 'child died before SIGKILL'
+                    os.kill(cin_proc.pid, signal.SIGKILL)
+                    cin_proc.wait(timeout=5)
+                    assert wait_dead(child_pid, 5.0), f'child {child_pid} survived SIGKILL of cin'
+                finally:
+                    if cin_proc.poll() is None:
+                        cin_proc.kill()
+                        cin_proc.wait(timeout=5)
+                    if child_pid and pid_alive(child_pid):
+                        os.kill(child_pid, signal.SIGKILL)
+                    server.shutdown()
+
+        # 8. m.term job enforces memory limit and reports OOM kill in job status.
+        if shutil.which('tmux'):
+            job_name = f'memguard_{os.getpid()}'
+            try:
+                proc, results, _ = run_scripts(
+                    binary, root,
+                    [
+                        f"m.term job {job_name} {json.dumps(alloc_script)}",
+                        f"m.term wait {job_name}",
+                        f"m.term list | grep '^{job_name}\t'",
+                    ],
+                    {'SAIREN_MEMORY_LIMIT': '32M', 'SAIREN_AGENT_ID': f'mg-{os.getpid()}'},
+                )
+                assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+                assert len(results) == 3, results
+                assert 'survived' not in results[1], results
+                assert '[killed: memory limit 32 MiB exceeded' in results[2], f'expected memguard outcome in job status: {results!r}'
+            finally:
+                subprocess.run(['tmux', '-L', 'sairen', 'kill-session', '-t', f'={job_name}:'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # 9. Also verify memory enforcement composes with --sandbox (bwrap).
         if os.path.exists('/usr/bin/bwrap'):
             home = os.path.join(root, 'home')
             proj = os.path.join(root, 'proj')

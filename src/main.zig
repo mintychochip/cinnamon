@@ -214,6 +214,9 @@ pub fn main(init: std.process.Init) !u8 {
     if (first) |word| if (eql(word, "--sairen-browser-host"))
         return browser.host(init.gpa, arena, io, args.next() orelse return 2);
 
+    if (first) |word| if (eql(word, "--sairen-browser-handoff"))
+        return @import("browser/handoff.zig").serve(init.gpa, arena, io);
+
     if (first) |word| if (eql(word, "browser"))
         return browser_install.run(arena, io, init.environ_map, out, err, args.next() orelse "");
     if (first) |word| if (eql(word, "modeling")) {
@@ -1355,6 +1358,7 @@ test {
     _ = @import("tools/lsp_diagnostics.zig");
     _ = mcp;
     _ = @import("browser/browser_install.zig");
+    _ = @import("browser/handoff.zig");
     _ = script;
     _ = provider_mod;
     _ = auth;

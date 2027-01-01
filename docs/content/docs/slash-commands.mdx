@@ -218,6 +218,10 @@ Goal metadata stores the objective, statuses, and file baseline hashes—not exp
 
 - **`/context`** shows what fills the current context window.
 
+<a id="workspace" className="command-anchor" />
+
+- **`/workspace`** opens a read-only panel of live sessions sharing your local inbox, including other folders and subagents. It refreshes every second while open, even during a turn. Sessions needing attention come first, followed by working, finished and idle sessions. **Finished** means the turn ended, not that tests passed. Older clients report only working or idle. Press `i` to swap elapsed times for session IDs. Use ↑/↓ or Page Up/Down to scroll and Esc to close. The panel requires the session inbox, which is disabled with `--no-tools`.
+
 <a id="usage" className="command-anchor" />
 
 - **`/usage`** opens a panel showing remaining limits for signed-in plans and when each resets. Press Esc to close it, or run `cin usage` in the shell for the same output. Sessions warm the shared plan cache in the background and label entries `cached`, `checked ... ago`, `checking…`, or `refreshing…`. Run `cin usage --tokens` for recorded token history.

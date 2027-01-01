@@ -8,15 +8,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const posix = std.posix;
 
 const platform = @import("platform");
 const linux = platform.linux;
+const posix = platform.posix;
 
 const inbox = @import("../agent/inbox.zig");
 const config = @import("../config/config.zig");
 const Budget = @import("../core/spending.zig").Budget;
 const spending = @import("../core/spending.zig").variable;
+const memguard = @import("memguard.zig");
 const term = @import("term.zig");
 const tools = @import("tools.zig");
 
@@ -115,9 +116,11 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     const pane = try std.fmt.allocPrint(arena, "={s}:", .{spec.name});
     // Ctrl-C is for the command. A handler, because exec resets one, while
     // the command would inherit an ignored signal.
-    const act: posix.Sigaction = .{ .handler = .{ .handler = leaveToCommand }, .mask = posix.sigemptyset(), .flags = linux.SA.RESTART };
-    posix.sigaction(.INT, &act, null);
-    posix.sigaction(.QUIT, &act, null);
+    const act: std.posix.Sigaction = .{ .handler = .{ .handler = leaveToCommand }, .mask = std.posix.sigemptyset(), .flags = linux.SA.RESTART };
+    std.posix.sigaction(.INT, &act, null);
+    std.posix.sigaction(.QUIT, &act, null);
+    memguard.setProcessEnv(&env);
+    defer memguard.finishSession(io);
     const ids = env.get(spending) orelse "";
     _ = try t.run(&.{ "set-option", "-t", pane, "@sairen_job", running, ";", "set-option", "-t", pane, term.limit_option, ids });
     // A reused terminal still has the previous job's output.
@@ -128,8 +131,8 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     try Io.Dir.cwd().deleteFile(io, args[0]);
 
     const started = Io.Clock.awake.now(io);
-    const outcome = if (execute(io, &env, spec)) |ended|
-        try describe(arena, ended, @intCast(@max(0, started.durationTo(Io.Clock.awake.now(io)).toMilliseconds())))
+    const outcome = if (execute(arena, io, &env, spec)) |ended|
+        try describe(arena, ended.term, ended.mem, @intCast(@max(0, started.durationTo(Io.Clock.awake.now(io)).toMilliseconds())))
     else |err|
         try std.fmt.allocPrint(arena, "couldn't start: {t}", .{err});
 
@@ -146,23 +149,66 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     const said = if (output.len > 0) try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ outcome, output }) else outcome;
     // An agent that's gone can't be told; the terminal still shows it.
     inbox.report(arena, io, spec.dir, spec.agent, .{ .job = spec.name, .text = said }) catch {};
+    // Tear down our session scope before exec replaces this process with the shell.
+    memguard.finishSession(io);
     return std.process.replace(io, .{ .argv = &.{env.get("SHELL") orelse platform.bash(io)}, .environ_map = &env });
 }
 
-fn leaveToCommand(_: posix.SIG) callconv(.c) void {}
+fn leaveToCommand(_: std.posix.SIG) callconv(.c) void {}
 
-fn execute(io: Io, env: *const std.process.Environ.Map, spec: Spec) !std.process.Child.Term {
+const RunOutcome = struct {
+    term: std.process.Child.Term,
+    mem: ?memguard.Outcome = null,
+};
+
+fn nowMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * std.time.ms_per_s + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
+}
+
+fn execute(arena: Allocator, io: Io, env: *const std.process.Environ.Map, spec: Spec) !RunOutcome {
     // As in a script, `build | tail` fails when the build does.
     const bash = platform.bash(io);
-    const argv: []const []const u8 = if (spec.watch_seconds) |seconds|
+    const base_argv: []const []const u8 = if (spec.watch_seconds) |seconds|
         &.{ bash, "-c", @embedFile("watch.bash"), "watch", seconds, spec.command }
     else
         &.{ bash, "-o", "pipefail", "-c", spec.command };
-    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env });
-    return child.wait(io);
+    var mem = memguard.begin(io, env, spec.command, nowMs(), .tier2);
+    defer _ = mem.finish(io);
+    var child = try std.process.spawn(io, .{
+        .argv = try mem.wrapArgv(arena, base_argv),
+        .environ_map = env,
+    });
+    const pid = child.id.?;
+    errdefer {
+        mem.killCgroup(io);
+        tools.killTree(arena, io, pid);
+        child.kill(io);
+    }
+    if (mem.needsPoll()) {
+        const rc = linux.pidfd_open(pid, 0);
+        if (posix.errno(rc) == .SUCCESS) {
+            const pidfd: posix.fd_t = @intCast(rc);
+            defer _ = linux.close(pidfd);
+            var fds = [_]posix.pollfd{.{ .fd = pidfd, .events = posix.POLL.IN, .revents = 0 }};
+            while (true) {
+                const now = nowMs();
+                if (mem.pollTick(io, pid, now)) {
+                    mem.killCgroup(io);
+                    tools.killTree(arena, io, pid);
+                }
+                const wait_ms: i32 = if (mem.watchdog_killed) -1 else mem.nextWaitMs(now);
+                _ = posix.poll(&fds, wait_ms) catch break;
+                if (fds[0].revents != 0) break;
+            }
+        }
+    }
+    const ended = try child.wait(io);
+    return .{ .term = ended, .mem = mem.finish(io) };
 }
 
-fn describe(arena: Allocator, ended: std.process.Child.Term, ms: u64) ![]const u8 {
+fn describe(arena: Allocator, ended: std.process.Child.Term, mem_outcome: ?memguard.Outcome, ms: u64) ![]const u8 {
     const s = ms / 1000;
     const took = if (s < 60)
         try std.fmt.allocPrint(arena, "{d}.{d}s", .{ s, ms % 1000 / 100 })
@@ -170,6 +216,9 @@ fn describe(arena: Allocator, ended: std.process.Child.Term, ms: u64) ![]const u
         try std.fmt.allocPrint(arena, "{d}m{d}s", .{ s / 60, s % 60 })
     else
         try std.fmt.allocPrint(arena, "{d}h{d}m", .{ s / 3600, s % 3600 / 60 });
+    if (mem_outcome) |outcome| if (outcome.killed) {
+        return std.fmt.allocPrint(arena, "was killed after {s}: {s}", .{ took, try memguard.formatFooter(arena, outcome) });
+    };
     return switch (ended) {
         .exited => |code| if (code == 0)
             std.fmt.allocPrint(arena, "finished after {s}", .{took})
@@ -214,9 +263,16 @@ test "a report says how a job ended and how long it took" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    try std.testing.expectEqualStrings("finished after 1.2s", try describe(a, .{ .exited = 0 }, 1250));
-    try std.testing.expectEqualStrings("failed with exit 2 after 3m12s", try describe(a, .{ .exited = 2 }, 192_000));
-    try std.testing.expectEqualStrings("was killed by TERM after 1h1m", try describe(a, .{ .signal = .TERM }, 3_660_000));
+    try std.testing.expectEqualStrings("finished after 1.2s", try describe(a, .{ .exited = 0 }, null, 1250));
+    try std.testing.expectEqualStrings("failed with exit 2 after 3m12s", try describe(a, .{ .exited = 2 }, null, 192_000));
+    try std.testing.expectEqualStrings("was killed by TERM after 1h1m", try describe(a, .{ .signal = .TERM }, null, 3_660_000));
+    const mem_msg = try describe(a, .{ .signal = .KILL }, .{
+        .killed = true,
+        .limit_bytes = 512 * 1024 * 1024,
+        .peak_bytes = 520 * 1024 * 1024,
+        .source = .cgroup,
+    }, 2100);
+    try std.testing.expect(std.mem.find(u8, mem_msg, "memory limit 512 MiB exceeded") != null);
 }
 
 test "a report keeps only the end of the output" {

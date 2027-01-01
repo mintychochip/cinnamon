@@ -22,6 +22,7 @@ const json = @import("../core/json.zig");
 const Output = @import("../ui/output.zig").Output;
 const image = @import("../ui/image.zig");
 const change = @import("../tools/change.zig");
+const memguard = @import("../tools/memguard.zig");
 const mcp_serve = @import("../tools/mcp/serve.zig");
 const stopTree = @import("../tools/tools.zig").killTree;
 const antigravity = @import("antigravity.zig");
@@ -228,6 +229,7 @@ pub fn parseModelOptions(arena: Allocator, session_result: Value, levels: bool) 
 /// Persistent `vibe-acp` connection owned by `Agent` (outlives individual turns).
 pub const Link = struct {
     child: ?std.process.Child = null,
+    mem: memguard.Guard = .{},
     line: std.ArrayList(u8) = .empty,
     next_id: i64 = 0,
     attached: ?[]u8 = null,
@@ -243,6 +245,7 @@ pub const Link = struct {
             _ = linux.kill(child.id.?, .TERM);
             l.child = null;
         }
+        _ = l.mem.finish(io);
         l.forget(gpa, io);
     }
 
@@ -258,11 +261,17 @@ pub const Link = struct {
 
     fn stop(l: *Link, gpa: Allocator, arena: Allocator, io: Io) ?std.process.Child.Term {
         l.forget(gpa, io);
-        var child = l.child orelse return null;
+        var child = l.child orelse {
+            _ = l.mem.finish(io);
+            return null;
+        };
         l.child = null;
         interrupt.clearChild();
+        l.mem.killCgroup(io);
         stopTree(arena, io, child.id.?);
-        return child.wait(io) catch null;
+        const term = child.wait(io) catch null;
+        _ = l.mem.finish(io);
+        return term;
     }
 
     fn set(gpa: Allocator, slot: *?[]u8, value: ?[]const u8) error{OutOfMemory}!void {
@@ -302,13 +311,16 @@ pub const Link = struct {
         if (l.child == null) {
             if (l.bridge == null) l.bridge = mcp_serve.Bridge.init(gpa, io) catch null;
             const exe = command(turn.env);
+            var mem = memguard.beginManaged(io, turn.env, "acp", null, false, null);
+            errdefer _ = mem.finish(io);
             l.child = try std.process.spawn(io, .{
-                .argv = &.{ "env", exe },
+                .argv = try mem.wrapArgv(arena, &.{ "env", exe }),
                 .stdin = .pipe,
                 .stdout = .pipe,
                 .stderr = .ignore,
                 .pgid = 0,
             });
+            l.mem = mem;
             _ = try t.call("initialize", initialize) orelse return;
         }
 

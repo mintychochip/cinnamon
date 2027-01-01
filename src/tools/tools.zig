@@ -337,7 +337,7 @@ const BashArgs = struct { command: []const u8, timeout: ?u31 = null };
 /// Finishes when the shell exits, not at end of output: a background process
 /// may hold the pipe open for as long as it likes.
 fn bash(arena: Allocator, io: Io, args: BashArgs) !Result {
-    return shell(arena, io, "", args.command, args.timeout, true, null);
+    return shell(arena, io, "", args.command, args.timeout, true, .{ .memguard = true });
 }
 
 /// Live lines from a script's fd 3. They reach the interface while the

@@ -14,9 +14,10 @@ const decide = @import("../tools/decide.zig");
 const Trace = @import("../core/trace.zig");
 const Browsing = @import("../ui/browsing.zig");
 const inbox = @import("../agent/inbox.zig");
+const handoff = @import("handoff.zig");
 
 pub const usage_full = "m.browser [-t TAB] open URL | read | click ELEMENT | type ELEMENT TEXT | key KEY | wait TEXT [SECONDS] | tabs | shot PATH | eval JS | back | close";
-pub const usage = "m.browser [-t TAB] open URL [--new | --reload] | read [GOAL ... | rN | css=SELECTOR | full] | changes | click ELEMENT [--in TEXT] | type ELEMENT TEXT [--in TEXT] | capture-key PROVIDER ELEMENT [--in TEXT] | key KEY | wait TEXT|css=SELECTOR [SECONDS] | tabs | shot PATH | eval JS | back | close";
+pub const usage = "m.browser [-t TAB] open URL [--new | --reload] | read [GOAL ... | rN | css=SELECTOR | full] | changes | click ELEMENT [--in TEXT] | type ELEMENT TEXT [--in TEXT] | capture-key PROVIDER ELEMENT [--in TEXT] | key KEY | wait TEXT|css=SELECTOR [SECONDS] | tabs | shot PATH | eval JS | back | close | handoff";
 const max_reply = 64 * 1024 * 1024;
 const auth = @import("../provider/auth.zig");
 const plans = @import("../provider/plans.zig");
@@ -44,7 +45,7 @@ fn readExact(fd: posix.fd_t, buf: []u8) !void {
 }
 
 /// Native messaging's framing, which the socket uses too.
-fn readFrame(gpa: Allocator, fd: posix.fd_t) ![]u8 {
+pub fn readFrame(gpa: Allocator, fd: posix.fd_t) ![]u8 {
     var head: [4]u8 = undefined;
     try readExact(fd, &head);
     const len = std.mem.readInt(u32, &head, .little);
@@ -55,7 +56,7 @@ fn readFrame(gpa: Allocator, fd: posix.fd_t) ![]u8 {
     return body;
 }
 
-fn writeFrame(fd: posix.fd_t, parts: []const []const u8) !void {
+pub fn writeFrame(fd: posix.fd_t, parts: []const []const u8) !void {
     var len: u32 = 0;
     for (parts) |part| len += @intCast(part.len);
     var head: [4]u8 = undefined;
@@ -67,7 +68,8 @@ fn writeFrame(fd: posix.fd_t, parts: []const []const u8) !void {
 // -- Host -----------------------------------------------------------------
 
 /// One request at a time: calls from parallel jobs queue on the socket. A
-/// caller that dies is dropped, and its late reply is recognised by id.
+/// caller that dies is dropped, and its late reply is recognised by id. While
+/// the user has a tab on loan, only what they do gets through.
 pub fn host(gpa: Allocator, arena: Allocator, io: Io, dir: []const u8) !u8 {
     const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.PIPE, &ignore, null);
@@ -81,8 +83,11 @@ pub fn host(gpa: Allocator, arena: Allocator, io: Io, dir: []const u8) !u8 {
     defer Io.Dir.cwd().deleteFile(io, path) catch {};
 
     var client: ?posix.fd_t = null;
-    var id: u32 = 0;
+    var desk: handoff.Desk = .{ .gpa = gpa, .io = io, .path = path };
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
     while (true) {
+        _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         var fds = [_]posix.pollfd{
             .{ .fd = 0, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = client orelse server.socket.handle, .events = posix.POLL.IN, .revents = 0 },
@@ -92,8 +97,9 @@ pub fn host(gpa: Allocator, arena: Allocator, io: Io, dir: []const u8) !u8 {
             // The browser closing its end is how a host is told to quit.
             const reply = readFrame(gpa, 0) catch return 0;
             defer gpa.free(reply);
+            desk.outstanding -|= 1;
             var buf: [32]u8 = undefined;
-            const mine = std.fmt.bufPrint(&buf, "{{\"id\":{d},", .{id}) catch unreachable;
+            const mine = std.fmt.bufPrint(&buf, "{{\"id\":{d},", .{desk.id}) catch unreachable;
             if (client) |fd| if (std.mem.startsWith(u8, reply, mine)) {
                 writeFrame(fd, &.{reply}) catch {};
                 _ = linux.close(fd);
@@ -116,10 +122,19 @@ pub fn host(gpa: Allocator, arena: Allocator, io: Io, dir: []const u8) !u8 {
             continue;
         };
         defer gpa.free(request);
-        id +%= 1;
+        const passed = switch (desk.screen(scratch.allocator(), request) catch return 0) {
+            .forward => |args| args,
+            .answer => |text| {
+                writeFrame(fd, &.{text}) catch {};
+                _ = linux.close(fd);
+                continue;
+            },
+        };
+        desk.id +%= 1;
+        desk.outstanding += 1;
         var buf: [48]u8 = undefined;
-        const head = std.fmt.bufPrint(&buf, "{{\"id\":{d},\"args\":", .{id}) catch unreachable;
-        writeFrame(1, &.{ head, request, "}" }) catch return 0;
+        const head = std.fmt.bufPrint(&buf, "{{\"id\":{d},\"args\":", .{desk.id}) catch unreachable;
+        writeFrame(1, &.{ head, passed, "}" }) catch return 0;
         client = fd;
     }
 }
@@ -331,7 +346,7 @@ fn opening(arena: Allocator, args: [][]const u8, named: bool) !union(enum) { ok:
 }
 
 /// Sends one command and waits for its reply, or null without a browser.
-fn ask(arena: Allocator, io: Io, dir: []const u8, args: []const []const u8) !?Reply {
+pub fn ask(arena: Allocator, io: Io, dir: []const u8, args: anytype) !?Reply {
     const fd = try connect(arena, io, dir) orelse return null;
     defer _ = linux.close(fd);
     try writeFrame(fd, &.{try std.json.Stringify.valueAlloc(arena, args, .{})});
@@ -345,6 +360,12 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
     if (given.len == 0) return tools.failure(arena, "usage: {s}", .{usage});
     var args = try arena.dupe([]const u8, given);
     const at: usize = if (args.len >= 3 and std.mem.eql(u8, args[0], "-t")) 2 else 0;
+    if (std.mem.eql(u8, args[at], "handoff")) {
+        if (args.len != at + 1) return tools.failure(arena, "usage: m.browser [-t TAB] handoff", .{});
+        args[at] = "tabs";
+        const who = env.get(inbox.id_variable) orelse "";
+        return handoff.start(arena, io, env, try Trace.statePath(arena, env, "browser"), try std.mem.concat(arena, []const u8, &.{ &.{ "as", who }, args }));
+    }
     var scoped = false;
     var capture_provider: ?[]const u8 = null;
     switch (try parseCapture(arena, args[at..])) {

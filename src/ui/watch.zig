@@ -206,7 +206,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
     io.random(&id);
     var s: Server = .{ .gpa = gpa, .io = io, .token = std.fmt.bytesToHex(id, .lower) };
     const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}/", .{ listener.socket.address.getPort(), s.token });
-    try out.print("Watching at {s}\nRun sairen in another terminal. Ctrl-C stops watching.\n", .{url});
+    try out.print("Watching at {s}\nRun cin in another terminal. Ctrl-C stops watching.\n", .{url});
     try out.flush();
     var opener = if (open) openBrowser(arena, io, url) else null;
 

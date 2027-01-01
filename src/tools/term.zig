@@ -13,6 +13,7 @@ const linux = platform.linux;
 
 const spending = @import("../core/spending.zig").variable;
 const job = @import("job.zig");
+const memguard = @import("memguard.zig");
 const tools = @import("tools.zig");
 
 const max_tmux_output = 4 * 1024 * 1024;
@@ -30,7 +31,14 @@ pub const Tmux = struct {
     env: *std.process.Environ.Map,
 
     pub fn run(t: Tmux, args: []const []const u8) !std.process.RunResult {
-        const argv = try std.mem.concat(t.arena, []const u8, &.{ &base, args });
+        const base_argv = try std.mem.concat(t.arena, []const u8, &.{ &base, args });
+        // Starting the tmux server inside its own scope under `app-sairen.slice`
+        // keeps it capped with the rest of sairen while preventing an ephemeral
+        // script's `cmd-*` `cgroup.kill` from tearing down the server on exit.
+        const argv = if (args.len > 0 and std.mem.eql(u8, args[0], "new-session"))
+            try memguard.wrapSliceArgv(t.arena, t.io, t.env, base_argv)
+        else
+            base_argv;
         return @import("../core/optional_tool.zig").run(t.arena, t.io, .{
             .argv = argv,
             .environ_map = t.env,

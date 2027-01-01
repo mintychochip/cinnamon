@@ -17,6 +17,7 @@ const json = @import("../core/json.zig");
 const Output = @import("../ui/output.zig").Output;
 const image = @import("../ui/image.zig");
 const change = @import("../tools/change.zig");
+const memguard = @import("../tools/memguard.zig");
 const mcp_serve = @import("../tools/mcp/serve.zig");
 const stopTree = @import("../tools/tools.zig").killTree;
 const antigravity = @import("antigravity.zig");
@@ -42,6 +43,7 @@ const poll_ms = 50;
 /// memory through the agent's allocator.
 pub const Link = struct {
     child: ?std.process.Child = null,
+    mem: memguard.Guard = .{},
     /// Bytes after the last whole line.
     line: std.ArrayList(u8) = .empty,
     next_id: i64 = 0,
@@ -64,6 +66,7 @@ pub const Link = struct {
             _ = linux.kill(child.id.?, .TERM);
             l.child = null;
         }
+        _ = l.mem.finish(io);
         l.forget(gpa, io);
     }
 
@@ -79,11 +82,17 @@ pub const Link = struct {
     /// Kills whatever is left and says how it ended.
     fn stop(l: *Link, gpa: Allocator, arena: Allocator, io: Io) ?std.process.Child.Term {
         l.forget(gpa, io);
-        var child = l.child orelse return null;
+        var child = l.child orelse {
+            _ = l.mem.finish(io);
+            return null;
+        };
         l.child = null;
         interrupt.clearChild();
+        l.mem.killCgroup(io);
         stopTree(arena, io, child.id.?);
-        return child.wait(io) catch null;
+        const term = child.wait(io) catch null;
+        _ = l.mem.finish(io);
+        return term;
     }
 
     fn set(gpa: Allocator, slot: *?[]u8, value: ?[]const u8) error{OutOfMemory}!void {
@@ -116,13 +125,17 @@ pub const Link = struct {
         t.reused_process = l.child != null;
         if (l.child == null) {
             if (l.bridge == null) l.bridge = mcp_serve.Bridge.init(gpa, io) catch null;
+            var mem = memguard.beginManaged(io, null, "acp", null, false, null);
+            errdefer _ = mem.finish(io);
+            const base_argv = try turn.command(arena, launch(turn.approval));
             l.child = try std.process.spawn(io, .{
-                .argv = try turn.command(arena, launch(turn.approval)),
+                .argv = try mem.wrapArgv(arena, base_argv),
                 .stdin = .pipe,
                 .stdout = .pipe,
                 .stderr = .ignore,
                 .pgid = 0,
             });
+            l.mem = mem;
             l.unasked = unasked;
             _ = try t.call("initialize", initialize) orelse return;
         }
