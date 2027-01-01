@@ -37,6 +37,14 @@ pub fn exePath(arena: Allocator) ![]const u8 {
     return std.fmt.allocPrint(arena, "/proc/{d}/exe", .{linux.getpid()});
 }
 
+/// This binary's path into a caller-provided buffer (no allocation).
+/// Uses /proc/<pid>/exe on Linux so callers like systemd-run don't resolve
+/// /proc/self/exe to themselves after exec.
+pub fn exePathBuf(buf: []u8) ![]const u8 {
+    if (is_macos) return std.fmt.bufPrint(buf, "{s}", .{darwin.ownExe()});
+    return std.fmt.bufPrint(buf, "/proc/{d}/exe", .{linux.getpid()});
+}
+
 /// The same for a child this process starts itself.
 pub fn ownExe() []const u8 {
     return if (is_macos) darwin.ownExe() else "/proc/self/exe";
@@ -232,6 +240,117 @@ pub const Handoff = struct {
         if (is_macos) Io.Dir.cwd().deleteFile(io, h.path) catch {};
     }
 };
+
+// -- Memory & cgroups ---------------------------------------------------------
+
+pub const MemInfo = struct {
+    total_bytes: u64 = 0,
+    available_bytes: u64 = 0,
+};
+
+/// System RAM totals from /proc/meminfo on Linux; null on macOS or if unreadable.
+pub fn memInfo(io: Io) ?MemInfo {
+    if (is_macos) return null;
+    const file = Io.Dir.openFileAbsolute(io, "/proc/meminfo", .{}) catch return null;
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    const text = reader.interface.peekGreedy(1) catch return null;
+    var info: MemInfo = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.cutPrefix(u8, line, "MemTotal:")) |rest| {
+            info.total_bytes = parseMeminfoKiB(rest) orelse 0;
+        } else if (std.mem.cutPrefix(u8, line, "MemAvailable:")) |rest| {
+            info.available_bytes = parseMeminfoKiB(rest) orelse 0;
+        }
+        if (info.total_bytes > 0 and info.available_bytes > 0) return info;
+    }
+    return if (info.total_bytes > 0) info else null;
+}
+
+fn parseMeminfoKiB(rest: []const u8) ?u64 {
+    var tokens = std.mem.tokenizeAny(u8, rest, " \t");
+    const num = tokens.next() orelse return null;
+    const kib = std.fmt.parseInt(u64, num, 10) catch return null;
+    return kib *| 1024;
+}
+
+/// Full cgroup v2 directory path of this process on Linux; null on macOS or v1.
+pub fn selfCgroupPath(arena: Allocator, io: Io) ?[]const u8 {
+    if (is_macos) return null;
+    const file = Io.Dir.openFileAbsolute(io, "/proc/self/cgroup", .{}) catch return null;
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    const text = reader.interface.allocRemaining(arena, .limited(16 * 1024)) catch return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const rel = std.mem.cutPrefix(u8, std.mem.trimEnd(u8, line, "\r"), "0::") orelse continue;
+        if (rel.len == 0) continue;
+        return std.fmt.allocPrint(arena, "/sys/fs/cgroup{s}", .{rel}) catch return null;
+    }
+    return null;
+}
+
+/// Sum of resident memory (bytes) for `root` and its descendants via /proc.
+/// Returns 0 on macOS or if /proc cannot be read.
+pub fn processTreeRss(arena: Allocator, io: Io, root: i32) u64 {
+    if (is_macos) return 0;
+    const dir = Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var procs: std.ArrayList(Process) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
+        const path = std.fmt.allocPrint(arena, "{s}/stat", .{entry.name}) catch break;
+        const file = dir.openFile(io, path, .{}) catch continue;
+        defer file.close(io);
+        var buf: [1024]u8 = undefined;
+        var reader = file.readerStreaming(io, &buf);
+        const stat = reader.interface.allocRemaining(arena, .limited(4096)) catch continue;
+        const close = std.mem.findScalarLast(u8, stat, ')') orelse continue;
+        var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
+        _ = fields.next(); // state
+        const parent = std.fmt.parseInt(i32, fields.next() orelse continue, 10) catch continue;
+        procs.append(arena, .{ .pid = pid, .parent = parent }) catch break;
+    }
+    var targets: std.ArrayList(i32) = .empty;
+    targets.append(arena, root) catch return 0;
+    var i: usize = 0;
+    while (i < targets.items.len) : (i += 1) {
+        for (procs.items) |proc| if (proc.parent == targets.items[i])
+            targets.append(arena, proc.pid) catch break;
+    }
+    const page_bytes: u64 = @intCast(std.heap.pageSize());
+    var total: u64 = 0;
+    for (targets.items) |pid| {
+        const path = std.fmt.allocPrint(arena, "{d}/statm", .{pid}) catch break;
+        const file = dir.openFile(io, path, .{}) catch continue;
+        defer file.close(io);
+        var buf: [128]u8 = undefined;
+        var reader = file.readerStreaming(io, &buf);
+        const line = reader.interface.peekGreedy(1) catch continue;
+        var fields = std.mem.tokenizeAny(u8, line, " \t\n");
+        _ = fields.next(); // total program size
+        const rss_pages_str = fields.next() orelse continue;
+        const rss_pages = std.fmt.parseInt(u64, rss_pages_str, 10) catch continue;
+        total +|= rss_pages *| page_bytes;
+    }
+    return total;
+}
+
+/// Set FD_CLOEXEC on a descriptor so child processes don't keep anchor pipes alive.
+pub fn setCloexec(fd: posix.fd_t) void {
+    if (is_macos) return;
+    const flags = linux.fcntl(fd, linux.F.GETFD, 0);
+    if (linux.errno(flags) != .SUCCESS) return;
+    _ = linux.fcntl(fd, linux.F.SETFD, flags | @as(usize, linux.FD_CLOEXEC));
+}
+
+pub fn selfPid() i32 {
+    return @intCast(linux.getpid());
+}
 
 // -- Tests --------------------------------------------------------------------
 

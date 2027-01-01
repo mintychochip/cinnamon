@@ -2139,6 +2139,7 @@ fn executeWith(context: Context, arena: Allocator, io: Io, exe: []const u8, scri
     var hooks = ui orelse tools.ShellUi{};
     hooks.evidence = context.evidence;
     hooks.spending = context.spending;
+    hooks.memguard = true;
     const native = accelerated and pipeline.candidate(script);
     return tools.shellWithWorker(arena, io, prelude, script, timeout, context.depth == 0, hooks, if (native) exe else null);
 }
@@ -2594,6 +2595,8 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     if (std.mem.eql(u8, args[0], "check-cache")) return @import("check_cache.zig").run(arena, io, env, out, args[1..]);
     if (std.mem.eql(u8, args[0], "check-fast")) return @import("check_fast.zig").run(arena, io, env, out, args[1..]);
     if (std.mem.eql(u8, args[0], "sandbox-run")) return sandbox.launch(io, err, args[1..]);
+    if (std.mem.eql(u8, args[0], "mem-anchor")) return @import("memguard.zig").runAnchor(arena, io, out, args[1..]);
+    if (std.mem.eql(u8, args[0], "mem-run")) return @import("memguard.zig").runExec(io, err, args[1..]);
     if (std.mem.eql(u8, args[0], "shell-native")) return pipeline.worker(arena, io, env, out, args[1..]);
     if (std.mem.startsWith(u8, args[0], "shell-")) return fast.run(arena, io, env, args[0][6..], args[1..]);
     if (std.mem.eql(u8, args[0], "rename")) return @import("lsp.zig").runRename(gpa, arena, io, env, out, err, args[1..]);

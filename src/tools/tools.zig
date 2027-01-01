@@ -5,6 +5,7 @@ const platform = @import("platform");
 const linux = platform.linux;
 const posix = platform.posix;
 const sandbox = @import("sandbox.zig");
+const memguard = @import("memguard.zig");
 const secrets = @import("../ui/secrets.zig");
 const interrupt = @import("../core/interrupt.zig");
 const change_mod = @import("change.zig");
@@ -352,6 +353,8 @@ pub const ShellUi = struct {
     compact: bool = false,
     /// Spending totals its subagents share, which a sandbox has to let in.
     spending: []const u8 = "",
+    /// Enable tiered memory safeguards (Tier 1 lazy watchdog / Tier 2 cgroup v2).
+    memguard: bool = false,
 };
 
 /// A root script leads its own process group, so Ctrl-C or a timeout can
@@ -383,8 +386,12 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
     const script = try std.mem.concat(arena, u8, &.{ if (sandbox.active != null) sandbox.redirect else "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", if (sandbox.network != null) sandbox.git_function else "", prelude, command });
     try secrets.learn(arena, command);
     try sandbox.settle(arena, io);
+    const guard_tier: ?memguard.Tier = if (worker != null) .tier1 else null;
+    var mem = if (hooks.memguard) memguard.begin(io, secrets.environment(), command, nowMs(), guard_tier) else memguard.Guard{};
+    defer _ = mem.finish(io);
+    const base_argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ platform.bash(io), "-c", script });
     var child = try std.process.spawn(io, .{
-        .argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ platform.bash(io), "-c", script }),
+        .argv = try mem.wrapArgv(arena, base_argv),
         .environ_map = secrets.environment(),
         .stdin = .ignore,
         .stdout = .pipe,
@@ -395,6 +402,7 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
     interrupt.setChild(pid);
     defer interrupt.clearChild();
     errdefer {
+        mem.killCgroup(io);
         stop(arena, io, pid, own_group);
         child.kill(io);
     }
@@ -431,12 +439,19 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
                 paused_at = null;
             }
         }
-        const left = if (paused_at != null) 1000 else deadline - nowMs();
-        if (paused_at == null and left <= 0 and !timed_out) {
-            timed_out = true;
+        const now = nowMs();
+        if (paused_at == null and mem.pollTick(arena, io, pid, now)) {
+            mem.killCgroup(io);
             stop(arena, io, pid, own_group);
         }
-        const wait_ms: i32 = if (timed_out) -1 else @intCast(@min(left, std.math.maxInt(i32)));
+        const left = if (paused_at != null) 1000 else deadline - now;
+        if (paused_at == null and left <= 0 and !timed_out) {
+            timed_out = true;
+            mem.killCgroup(io);
+            stop(arena, io, pid, own_group);
+        }
+        const mem_wait = if (paused_at == null and !timed_out) mem.nextWaitMs(now) else std.math.maxInt(i32);
+        const wait_ms: i32 = if (timed_out or mem.watchdog_killed) -1 else @intCast(@min(@min(left, mem_wait), std.math.maxInt(i32)));
         if (hooks.output) |out| {
             try out.poll(&fds, wait_ms);
         } else {
@@ -466,14 +481,17 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
     if (hooks.output) |out| out.questions.dropAll("the script ended before the question was answered");
     interrupt.clearChild();
     const term = try child.wait(io);
+    const mem_outcome = mem.finish(io);
     var out = if (hooks.compact) try compact_out.finish() else try tail.finish();
     if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
     try sandbox.settle(arena, io);
-    if (ran) |r| r.* = term.success() or lines.started or timed_out or interrupt.requested() or !std.mem.startsWith(u8, out.items, "bwrap: ");
+    if (ran) |r| r.* = term.success() or lines.started or timed_out or (mem_outcome != null and mem_outcome.?.killed) or interrupt.requested() or !std.mem.startsWith(u8, out.items, "bwrap: ");
     try out.appendSlice(arena, try sandbox.notice(arena, io));
     try secrets.learn(arena, command);
     if (interrupt.requested()) {
         try out.appendSlice(arena, "[interrupted by the user]");
+    } else if (mem_outcome) |outcome| {
+        try out.appendSlice(arena, try memguard.formatFooter(arena, outcome));
     } else if (timed_out) {
         try out.print(arena, "[timed out after {d}s and was killed]", .{seconds});
     } else if (!term.success()) {

@@ -494,7 +494,11 @@ pub fn main(init: std.process.Init) !u8 {
         try err.flush();
         return 1;
     };
-    defer sandbox.finish(io);
+    @import("tools/memguard.zig").setProcessEnv(init.environ_map);
+    defer {
+        @import("tools/memguard.zig").finishSession(io);
+        sandbox.finish(io);
+    }
 
     const stdin_tty = try Io.File.stdin().isTty(io);
     const interactive = !options.print and !options.json and !options.agent and !options.no_tools and !options.serve and !options.acp and stdin_tty and try Io.File.stdout().isTty(io);
@@ -1175,6 +1179,7 @@ test {
     _ = @import("tools/term.zig");
     _ = @import("tools/job.zig");
     _ = sandbox;
+    _ = @import("tools/memguard.zig");
     _ = lsp;
     _ = @import("tools/lsp_diagnostics.zig");
     _ = mcp;
