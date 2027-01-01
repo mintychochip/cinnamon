@@ -907,10 +907,14 @@ pub const Editor = struct {
     /// left a gap worth repainting. Repainted rows reach scrollback twice,
     /// so a menu or a few draft rows closing leaves things alone.
     fn gapped(e: *const Editor, screen: Size) bool {
+        return e.gappedFor(screen, e.reservedRows());
+    }
+
+    pub fn gappedFor(e: *const Editor, screen: Size, content: usize) bool {
         if (e.transcript == null or e.modalActive() or e.splashActive()) return false;
         const region_ = &e.term.region;
         const least = @max(8, screen.rows / 4);
-        return region_.displaced >= least and region_.padding(e.reservedRows()) >= least;
+        return region_.displaced >= least and region_.padding(content) >= least;
     }
 
     fn anchorStale(e: *const Editor, current: Size) bool {
@@ -1936,7 +1940,6 @@ pub const Editor = struct {
             try e.resized(screen);
         if (!full and (e.holdingView() or e.selection != null)) return;
         if (e.transcript_pending) try e.scrollTranscript(.live);
-        if (!full and e.gapped(screen)) try e.resized(screen);
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
         if (!full and !e.modalActive()) if (e.idle_panel) |panel| {
@@ -1948,7 +1951,15 @@ pub const Editor = struct {
             try e.updateFooterAnimation();
             try e.sendIcons();
         }
-        const cursor = try e.renderFrame(screen, full, !full);
+        var cursor = try e.renderFrame(screen, full, !full);
+        // Check after `renderFrame` updates `body_rows`, so shrinking a
+        // tall draft repaints on this frame instead of padding the freed
+        // rows until the next redraw.
+        if (!full and e.gapped(screen)) {
+            try e.resized(screen);
+            try e.sendIcons();
+            cursor = try e.renderFrame(screen, full, !full);
+        }
         // Padding above the composer, inside the region, holds its last
         // row at the bottom. Differential presentation retransmits only
         // rows that changed, so a draft growing into the gap costs the
@@ -1965,7 +1976,7 @@ pub const Editor = struct {
     /// the cursor, so they can go out between frames on the same
     /// writer; the frame that first carries the cells flushes them
     /// together.
-    fn sendIcons(e: *Editor) !void {
+    pub fn sendIcons(e: *Editor) !void {
         const c = e.chrome orelse return;
         try e.sendIcon(c.footer_icon, &e.icon_sent);
         try e.sendIcon(c.footer_detail_icon, &e.detail_icon_sent);
@@ -4162,4 +4173,59 @@ test "relative paths complete just the current component and descend on Tab" {
     try std.testing.expect(try e.completeChoice());
     try std.testing.expectEqualStrings("look ./src/../build.zig.zon here", e.text.items);
     try std.testing.expectEqual(0, e.menuCount());
+}
+
+test "shrinking a recalled tall prompt repaints the transcript on the same draw" {
+    const testing = std.testing;
+    const screen = terminal.size();
+    if (screen.rows < 14) return error.SkipZigTest;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+
+    const ProbeTranscript = struct {
+        ed: *Editor,
+        calls: usize = 0,
+        reserved: usize = 0,
+        fn forget(_: *anyopaque) void {}
+        fn prompt(_: *anyopaque, _: []const u8) !void {}
+        fn blank(_: *anyopaque) !void {}
+        fn compose(ctx: *anyopaque, _: Size) !Transcript.Page {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.reserved = self.ed.reservedRows();
+            return .{ .bytes = "restored-row\n", .rows = 1, .full = true };
+        }
+    };
+    var probe: ProbeTranscript = .{ .ed = &e };
+    e.transcript = .{
+        .ctx = &probe,
+        .forget = ProbeTranscript.forget,
+        .prompt = ProbeTranscript.prompt,
+        .blank = ProbeTranscript.blank,
+        .compose = ProbeTranscript.compose,
+    };
+
+    e.term.region.anchorAt(screen.rows, 2);
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(testing.allocator);
+    for (0..screen.rows + 5) |_| try big.appendSlice(testing.allocator, "line\n");
+    try e.remember(big.items);
+
+    // Up recalls the tall prompt, displacing the transcript off the screen.
+    try e.recall(0);
+    try e.draw(false);
+    try testing.expect(e.term.region.displaced >= @max(8, screen.rows / 4));
+    try testing.expectEqual(@as(usize, 0), probe.calls);
+
+    // Down returns to the empty draft; the very same draw must repaint
+    // using the shrunk `body_rows`, not the stale tall height.
+    out.writer.end = 0;
+    try e.recall(e.history.items.len);
+    try e.draw(false);
+    try testing.expectEqual(@as(usize, 1), probe.calls);
+    try testing.expectEqual(@as(usize, 1), probe.reserved);
+    try testing.expectEqual(@as(usize, 0), e.term.region.displaced);
+    try testing.expect(std.mem.find(u8, out.written(), "restored-row") != null);
 }

@@ -1468,7 +1468,13 @@ pub const Output = struct {
         } else if (web_rows > 0 and shown > 0 and left > 0) todo_gap = 1;
         const seated = todo_rows > 0 or pin_rows > 0 or web_rows > 0 or inspect_rows > 0;
         const above = shown + web_rows + todo_rows + pin_rows + inspect_rows;
-        const pad = if (draft) |d| region.padding(above + todo_gap + blank + d.rows) + todo_gap else todo_gap;
+        const content = above + todo_gap + blank + if (draft) |d| d.rows else 0;
+        if (draft != null and ed.?.gappedFor(o.tty.screen, content)) {
+            ed.?.resized(o.tty.screen) catch return error.WriteFailed;
+            ed.?.sendIcons() catch return error.WriteFailed;
+            o.tty.presented = null;
+        }
+        const pad = if (draft != null) region.padding(content) + todo_gap else todo_gap;
         // The browser, tasks and image pin sit on the composer, below the
         // padding. Without any of them, padding stays under the live rows.
         const lead = if (seated) pad else 0;
@@ -8615,4 +8621,50 @@ test "clicking a file link to a CAD model pins it instead of spawning openLink" 
     try testing.expect(try o.linkHit(entry, 60, frame.rows, 0, 0, .{ .above = frame.rows, .visible = 20, .click = true, .click_col = at_col.? }));
     try testing.expect(o.pin.path != null);
     try testing.expectEqualStrings(abs_path, o.pin.path.?);
+}
+
+test "showLive repaints the transcript when a tall recalled prompt shrinks" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator, .composer = &ed };
+    defer o.deinit();
+    ed.transcript = o.transcript();
+    const screen: tui.Size = .{ .cols = 50, .rows = 24 };
+    o.tty.screen_override = screen;
+    o.tty.screen = screen;
+    o.tty.composer_shown = true;
+    o.tty.started = 1;
+    ed.region().anchorAt(screen.rows, 5);
+    for (0..20) |i| {
+        var line_buf: [32]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "history-{d}", .{i});
+        try o.recordSpans(&.{.{ .text = line }}, .words);
+    }
+    var items: [max_todos]TodoItem = undefined;
+    for (0..4) |i| {
+        const text = "Implement in parallel";
+        items[i] = .{ .len = text.len };
+        @memcpy(items[i].buf[0..text.len], text);
+    }
+    o.tty.todo.load(items, 4);
+
+    // Expand the draft to fill the narrow screen (simulating Up to a huge prompt).
+    for (0..30) |_| try ed.text.appendSlice(testing.allocator, "line\n");
+    ed.cursor = ed.text.items.len;
+    try o.showLive();
+    try testing.expect(ed.region().displaced >= 8);
+
+    // Shrink back down (simulating Down to the empty draft): showLive must
+    // repaint the transcript instead of leaving a tall blank gap above Tasks.
+    out.writer.end = 0;
+    ed.text.clearRetainingCapacity();
+    ed.cursor = 0;
+    try o.showLive();
+    try testing.expectEqual(@as(usize, 0), ed.region().displaced);
+    try testing.expect(std.mem.find(u8, out.written(), "history-19") != null);
+    try testing.expect(ed.region().padding(9) <= 2);
 }
