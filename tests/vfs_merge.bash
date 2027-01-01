@@ -128,3 +128,13 @@ m.vfs merge "$id" --apply selected 'sub dir/file'
 [[ $(m.vfs run "$id" head -1 'sub dir/file') == one ]]
 out=$(m.vfs merge "$id" --apply selected 'sub dir/file')
 [[ $out == *unchanged* ]]
+
+# Only the first argument can be the option. After it, that's a file's name,
+# and the policy covers it like any other.
+cd ..
+m.vfs destroy "$id"
+id=$(m.vfs create --snapshot --read-only '--*')
+m.vfs run "$id" bash -c 'echo edited > ./--apply'
+reject --apply --apply
+grep -q "read-only by policy: '--apply'" "$suite/error"
+[[ ! -e ./--apply ]]

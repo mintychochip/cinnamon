@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Paired interactive /goal evidence replay with real local Laya."""
+"""Paired interactive /goal evidence replay with the real configured decision model."""
 import json
 import os
+import shutil
 import shlex
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -32,8 +33,15 @@ class Chat(BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers['Content-Length']))
         self.server.calls += 1
         if self.server.calls == 1:
-            delta = {'tool_calls': [{'index': 0, 'id': 'run', 'type': 'function',
-                       'function': {'name': 'execute', 'arguments': json.dumps({'script': self.server.script})}}]}
+            spec = self.server.script
+            if isinstance(spec, list):
+                calls = [{'index': i, 'id': f'run{i}', 'type': 'function',
+                          'function': {'name': name, 'arguments': json.dumps(args)}}
+                         for i, (name, args) in enumerate(spec)]
+            else:
+                calls = [{'index': 0, 'id': 'run', 'type': 'function',
+                          'function': {'name': 'execute', 'arguments': json.dumps({'script': spec})}}]
+            delta = {'tool_calls': calls}
             finish = 'tool_calls'
         else:
             delta = {'content': self.server.report + '\nGOAL: DONE'}
@@ -89,14 +97,25 @@ def coding_cases():
             yield name + ' ' + scenario, script, good, goal, report
 
 
-def replay(server, binary, name, script, arm, url, clauses, report, *, inspect=None):
+def use_saved_auth(root):
+    """Keep the user's decision-model sign-in, not their settings or state."""
+    config = Path(os.environ.get('CINNAMON_CONFIG_DIR', Path.home() / '.config/cinnamon'))
+    source = config / 'auth.json'
+    if source.exists():
+        target = Path(root) / 'auth.json'
+        shutil.copyfile(source, target)
+        target.chmod(0o600)
+
+
+def replay(server, binary, name, script, arm, decider, clauses, report, *, inspect=None):
     server.calls = 0
     server.script = script
     server.report = report
     with tempfile.TemporaryDirectory() as root:
         env = {k: v for k, v in os.environ.items() if not k.startswith('CINNAMON_') and 'API_KEY' not in k}
         env.update(CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   LAYA_API_BASE=url, TERM='xterm-256color')
+                   CINNAMON_DECIDER=decider, CINNAMON_CLASSIFY='off', TERM='xterm-256color')
+        use_saved_auth(root)
         if arm in ('A', 'B'):
             env['CINNAMON_GOAL_REVIEW'] = '1' if arm == 'A' else 'evidence'
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
@@ -120,13 +139,13 @@ def replay(server, binary, name, script, arm, url, clauses, report, *, inspect=N
         if server.calls != 2:
             raise RuntimeError(f'{name}/{arm}: expected two mocked chat calls, got {server.calls}')
         if verdict == 'Goal paused: completion review unavailable':
-            raise RuntimeError(f'{name}/{arm}: completion review unavailable; check LAYA_API_BASE and local Laya')
+            raise RuntimeError(f'{name}/{arm}: completion review unavailable; check CINNAMON_DECIDER and the OpenCode Go sign-in')
         return verdict, elapsed
 
 
 def main():
     binary = str(Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'zig-out/bin/cinnamon').resolve())
-    url = os.getenv('LAYA_API_BASE', 'http://127.0.0.1:8000')
+    decider = os.getenv('CINNAMON_DECIDER', 'opencode/jev-1.16')
     arms = ('B', 'C') if '--review' in sys.argv else ('A', 'B')
     rows = {arm: [] for arm in arms}
     with HTTPServer(('127.0.0.1', 0), Chat) as server:
@@ -141,7 +160,7 @@ def main():
                           'Verified addition and subtraction with passing Python assertions.') for item in cases())
         for i, (name, script, expected, clauses, report) in enumerate(scenarios):
             for arm in (arms if i % 2 == 0 else reversed(arms)):
-                verdict, ms = replay(server, binary, name, script, arm, url, clauses, report)
+                verdict, ms = replay(server, binary, name, script, arm, decider, clauses, report)
                 rows[arm].append((expected, verdict == "Goal done in", ms))
                 print(f'{arm} {name}: {verdict} ({ms:.1f} ms)')
         server.shutdown()

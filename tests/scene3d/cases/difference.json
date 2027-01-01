@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube", "id":"block", "size":3},
+    {"op":"cube", "id":"tool", "size":2},
+    {"op":"transform", "id":"tool", "location":[1,1.5,0]},
+    {"op":"boolean", "id":"block", "other":"tool", "mode":"difference"}
+  ],
+  "inspect": [
+    {"id":"block", "frame":1, "outputs":["volume"]}
+  ]
+}

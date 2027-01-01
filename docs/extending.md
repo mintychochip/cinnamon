@@ -16,7 +16,7 @@ when to use it:
     1. Create `migrations/NNNN_name.sql` ...
 
 cinnamon lists each folder name and description in the system prompt, and the model
-reads the file with `m.read` when the work fits. By default it lists the
+reads the file with `read` when the work fits. By default it lists the
 project's skills, from the current directory up to the repository root. As with
 `AGENTS.md`, folders above the current one count only if you've trusted them,
 and the nearest skill wins when two share a name.
@@ -103,9 +103,77 @@ current session’s plugins, tools, commands and loading errors without a model
 request. A plugin with a mistake, or with a name that's built in or
 already taken, is skipped whole and cinnamon says why. `/reload` picks up changes.
 
-Plugins run as you, without a sandbox, so install only ones you trust. cinnamon
+Plugins run as you, without a sandbox unless [yours is on](settings.md#sandbox), so install only ones you trust. cinnamon
 never loads them from the project directory, so opening a repository can't
 install one. `--no-tools`, `--serve` and `--system-file` leave them out.
+
+## MCP servers
+
+    cmn mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+    cmn mcp add github --header 'Authorization: Bearer ${GITHUB_TOKEN}' https://api.githubcopilot.com/mcp/
+    cmn mcp list            # servers, and the tools last seen
+    cmn mcp list files      # ask the server, and print each tool's arguments
+    cmn mcp remove files
+
+`add` saves the server, starts it once to check that it works, and remembers
+its tools. The definitions are in `~/.config/cinnamon/mcp.json` (or `mcp.json`
+under `$CINNAMON_CONFIG_DIR` or `$XDG_CONFIG_HOME/cinnamon`), in the
+`mcpServers` shape other clients use:
+
+    { "mcpServers": {
+      "files": { "command": "npx", "args": ["-y", "some-server"], "env": { "MODE": "ro" } },
+      "github": { "type": "http", "url": "https://…", "headers": { "Authorization": "Bearer ${GITHUB_TOKEN}" } }
+    } }
+
+`${NAME}` and `${NAME:-default}` are filled in from the environment when the
+server is used, so keep secrets there; `add` refuses to save one it recognises.
+`timeout` is how many seconds a call may take, starting the server included:
+100 unless you change it, and up to 3600. `"disabled": true` leaves a server
+out. `m.mcp list` shows how many arguments a command has but not what they are,
+and a URL without its password and query.
+
+A project can have an `.mcp.json` of the same shape. It runs commands, so it
+counts only if [its folder is trusted](settings.md#folder-trust), also with
+`-p` and in subagents, and folders above need trust of their own. If names
+clash, your own server wins, then the nearest folder's; a disabled or invalid
+one still keeps its name. If your `mcp.json` can't be read, no project's
+servers are used. A project's servers run in the folder of their file, yours in
+the one the script started in.
+
+In a script, the model calls tools like any other command:
+
+    m.mcp files read_file '{"path": "notes.md"}'
+    m.mcp github search_issues <<'JSON' | head -20
+    {"query": "is:open label:bug"}
+    JSON
+
+Tools aren't sent as schemas. The system prompt gets one line with the servers'
+names, and only if there are any. `search` finds tools and their arguments from
+the remembered list, without starting anything; `m.mcp list SERVER` and the
+first call to a server bring that list up to date.
+
+Calls in one script share a live server, in `m.parallel` too, so a server can
+keep state between them. It stops when the script ends, is cancelled or times
+out: its input closes, and a second later it and everything it started are
+told to stop, then killed. If a server crashes, the next call starts it again
+and says that its state is gone. Calls are never repeated on their own.
+
+Text is printed without control characters other than tabs and line breaks.
+Images, audio and other binary content go to `mcp-files` in cinnamon's state
+directory, which keeps them for 7 days, and the path is printed. A result over
+32 KB is cut, with the whole of it in such a file; `--full` prints everything,
+for piping into another program. A tool's error goes to stderr and fails the
+command. `--timeout S` sets one call's limit, listing the server's tools first
+included.
+
+Servers run as you, without a sandbox unless [yours is on](settings.md#sandbox), with the script's environment. What they
+return and how they describe their tools is marked as untrusted, but it still
+reaches the model, so add only servers you trust.
+
+OAuth sign-in isn't supported: use a server that takes a token in a header.
+Neither are the older HTTP+SSE transport, resuming a dropped stream, resources,
+prompts, sampling or elicitation. Muse Code and Antigravity models use their
+own tools, so `m.mcp` isn't offered to them.
 
 ## Language servers
 
@@ -128,7 +196,7 @@ from highlighting and works in headless scripts too. Only text edits to
 existing workspace files are supported; file create, move and delete
 operations are rejected. An apply is not a multi-file transaction.
 
-In a session, the lines an `m.edit` or `m.write` adds take their colours from a
+In a session, the lines an `edit` or `write` adds take their colours from a
 language server, which can tell a parameter from a local or a type from a value.
 cinnamon uses `zls`, `rust-analyzer`, `gopls`, `typescript-language-server`,
 `basedpyright` and `clangd`, from your `PATH` first and then from its own state
@@ -137,7 +205,8 @@ stops with the session. Automatic highlighting only runs in interactive
 sessions, not in `-p`, `--json`, `--serve` or subagents. Starting may hold
 a card up for 0.4s and an answer for 0.25s; after a miss, cards stop
 waiting for 3s. Without an answer, and for removed lines, the built-in
-highlighter's colours stand. `CINNAMON_LSP=0` turns automatic highlighting off.
+highlighter's colours stand. The same servers tell the model about
+[errors its edits cause](how-it-works.md). `CINNAMON_LSP=0` turns both off.
 
 Nothing is installed until you run `cmn lsp install`. It uses the toolchain
 each server belongs to: `zig`, `rustup`, `go`, `npm` and `uv`, skipping any you
@@ -172,7 +241,7 @@ ones you use in it:
 
 Slash commands appear in the client's menu, with those from plugins:
 `/goal`, `/autoresearch`, `/verify`, `/eval`, `/diff`, `/undo` (asks first),
-`/compact`, `/shake`, `/handoff`, `/new`, `/usage`, `/model`, `/thinking`,
+`/compact`, `/shake`, `/handoff`, `/new`, `/context`, `/usage`, `/model`, `/thinking`,
 `/mode`, `/todo`, `/extensions` and `/help`. `!command` and `.` work too. A
 goal's turns all belong to the prompt that started it, so cancelling pauses
 it. `/handoff`, `/new` and compacting leave the full conversation saved for
@@ -184,7 +253,7 @@ count toward the script's timeout. There's nowhere to type one, so open
 questions belong in the final answer.
 
 As everywhere in cinnamon, commands run without asking. The client's MCP servers
-aren't used. An
+aren't used; cinnamon's [own](#mcp-servers) are. An
 `AGENTS.md` still needs its folder trusted.
 
 ## Browser and terminal
@@ -202,7 +271,47 @@ asks for the password only when the extension changed.
 
 cinnamon can drive only tabs it opens, in a window of its own, and tabs you share
 by clicking its toolbar button. Click again, or press Cancel in the browser's
-debugging bar, to take one back. Both kinds use your logins. The model is told
+debugging bar, to take one back. A tab cinnamon has wears a coloured frame and
+a label saying what it's doing: the frame glows while it acts, a ring marks each
+click, and both stay, calmer, while it waits. They go when you take the tab back,
+within a few seconds after Cancel, and are left out of screenshots and of what
+the model reads.
+
+`open` goes on in the tab the agent last used of those it opened. A page that's
+already showing is left as it is, with whatever is filled in; `--reload` loads
+it again, and `--new` opens a second tab. Each agent has its own tab, and one you
+shared is navigated only when the agent names it with `-t`. Commands without `-t`
+stay in the agent's own last tab, or use a shared one if it has none, so agents
+working at once don't land on each other's pages. This needs the current extension:
+with an older one, `open` still makes a tab each time and says so. Run `cmn browser
+install` and restart the browser to update it.
+
+The browser lets nothing drive a page that holds another extension's frame, which
+some password managers add. The agent keeps the tab and is told why the page is out
+of reach; it can open another address there or go back, and carries on by itself if
+the frame goes away. To let it use such a page, turn that extension off for the site.
+
+On a large page, `read` takes a goal, such as `m.browser read 'invoice 42'`, and
+returns only the parts whose words match; without one it returns an outline, and
+`read full` returns everything. `changes` lists what's different since the last
+look. The matching runs inside the extension.
+
+An element can be named several ways, and one that matches more than once is an
+error that lists the candidates:
+
+    m.browser click 12                          # its number from read
+    m.browser click 'Add to cart'               # its name
+    m.browser click Delete --in 'Invoice 42'    # by its row, card or section
+    m.browser type Qty 2 --in 'Trail Tent'
+    m.browser click text='Show more'            # anything showing those words
+    m.browser click css='[data-testid=save]'    # a CSS selector
+    m.browser read css=.price                   # just those elements
+    m.browser wait css=.toast
+
+`--in` matches whole words, so `Invoice 4` isn't Invoice 42. After updating
+cinnamon, run `cmn browser install` again to get new abilities in the browser. The terminal
+[shows the page and each action](terminal.md#while-it-drives-a-browser) as it
+happens. Both kinds use your logins. The model is told
 to ask before it buys, sends, publishes or deletes, but nothing enforces that.
 Password values are left out of what it reads, though `eval` can still reach
 them. The extension talks to cinnamon through a private Unix socket, so no port is
@@ -227,5 +336,17 @@ its terminal stays open afterwards, so `cmn terminal build` shows the rest.
 Its name can be used again once it's done. Stopping a job sends no report, and
 neither does one whose agent has exited. A headless run doesn't wait for its
 jobs unless the model does, with `m.inbox wait`.
+
+For a sign-in command that waits for browser approval, use `m.term job` and
+let the process report its exit. If the process returns before verification,
+`m.term watch login 300 'test -f verified'` checks a readiness signal instead.
+Use a read-only Bash check for the intended session, not the sign-in action
+itself. Exit 0 means ready, 1 retries after two seconds, and any other status
+ends the watch as an error. The deadline in seconds covers even a stuck check
+and requires `timeout` or `gtimeout` from coreutils. Check output is discarded.
+
+Like a job, the watch sends one result and wakes an idle session. You don't
+need to type “done”. A timeout or error isn't verification, and a successful
+check doesn't approve a later action. `m.term stop login` cancels silently.
 
 The model hears about each only on machines that have it.

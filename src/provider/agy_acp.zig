@@ -9,7 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
-const linux = std.os.linux;
+const linux = @import("platform").linux;
 const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
@@ -19,15 +19,18 @@ const image = @import("../ui/image.zig");
 const change = @import("../tools/change.zig");
 const stopTree = @import("../tools/tools.zig").killTree;
 const antigravity = @import("antigravity.zig");
+const thinking = @import("thinking.zig");
 const muse = @import("muse.zig");
 const member = muse.member;
 const string = muse.string;
 const count = antigravity.count;
 
-/// No approval flag, ever: a request agy makes is the user's to answer.
-const args = [_][]const u8{"acp"};
+fn launch(approval: antigravity.Approval) []const []const u8 {
+    return if (approval == .full) &.{ "acp", antigravity.approve_all } else &.{"acp"};
+}
 
-const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"cinnamon\",\"title\":\"Cinnamon\",\"version\":\"1\"}}";
+/// Without `elicitation`, agy writes its questions out as chat.
+const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{\"elicitation\":{\"form\":{}}},\"clientInfo\":{\"name\":\"cinnamon\",\"title\":\"Cinnamon\",\"version\":\"1\"}}";
 
 /// How long agy gets to wind a cancelled turn down.
 const grace_ms = 4000;
@@ -45,6 +48,8 @@ pub const Link = struct {
     model: ?[]u8 = null,
     /// The model's own thinking level, to return to on `auto`.
     level: ?[]u8 = null,
+    /// Whether this process was started approving everything.
+    unasked: bool = false,
 
     /// Lets agy end by itself, which closing its input does. Nothing waits:
     /// this runs when cinnamon exits or moves to another provider.
@@ -97,15 +102,18 @@ pub const Link = struct {
             if (!settled) _ = l.stop(gpa, arena, io);
             interrupt.clearChild();
         }
-        if (l.hungUp()) _ = l.stop(gpa, arena, io);
+        // The conversation resumes in the new process.
+        const unasked = turn.approval == .full;
+        if (l.hungUp() or l.child != null and l.unasked != unasked) _ = l.stop(gpa, arena, io);
         if (l.child == null) {
             l.child = try std.process.spawn(io, .{
-                .argv = try turn.command(arena, &args),
+                .argv = try turn.command(arena, launch(turn.approval)),
                 .stdin = .pipe,
                 .stdout = .pipe,
                 .stderr = .ignore,
                 .pgid = 0,
             });
+            l.unasked = unasked;
             _ = try t.call("initialize", initialize) orelse return;
         }
 
@@ -173,12 +181,12 @@ const Exchange = struct {
     session: ?[]const u8 = null,
     code: i64 = 0,
     active: std.StringHashMapUnmanaged(void) = .empty,
-    /// Unanswered permission requests; the first is on screen.
+    /// Unanswered permission requests and questions; the first is on screen.
     requests: std.ArrayList(Request) = .empty,
     asked: bool = false,
     cancelled_at: ?i64 = null,
 
-    const Request = struct { id: Value, call: ?Value, options: []const Value };
+    const Request = struct { id: Value, call: ?Value = null, options: []const Value = &.{}, form: ?Form = null };
 
     /// The conversation to prompt, or null with a failure or `lost` set.
     fn open(t: *Exchange, wanted: ?[]const u8) !?[]const u8 {
@@ -218,6 +226,12 @@ const Exchange = struct {
     /// about an unknown one is the error to show.
     fn configure(t: *Exchange, session: []const u8, turn: antigravity.Turn) !bool {
         const l = t.link;
+        // A resumed conversation can come back in either mode, so say which.
+        switch (turn.approval) {
+            .ask => _ = try t.option(session, "mode", "default") orelse return false,
+            .auto => _ = try t.option(session, "mode", "auto") orelse return false,
+            .full => {},
+        }
         const model, const named = antigravity.splitLevel(turn.model);
         const reply = try t.option(session, "model", model) orelse return false;
         const now = currentLevel(reply);
@@ -226,8 +240,15 @@ const Exchange = struct {
             try Link.set(t.gpa, &l.level, now);
         }
         const wanted = if (turn.level != .auto) @tagName(turn.level) else if (named) |level| @tagName(level) else l.level orelse return true;
-        if (now) |level| if (eql(level, wanted)) return true;
-        return try t.option(session, "thought_level", wanted) != null;
+        const settled = if (now) |level| eql(level, wanted) else false;
+        if (!settled and try t.option(session, "thought_level", wanted) == null) return false;
+        // agy confirmed the level, auto's own default included, so the
+        // footer can name it before the prompt even goes out.
+        if (thinking.Level.parse(wanted)) |level| if (level != .auto) {
+            t.result.settled_thinking = level;
+            t.out.noteThinking(level, null);
+        };
+        return true;
     }
 
     fn option(t: *Exchange, session: []const u8, name: []const u8, value: []const u8) !?Value {
@@ -341,26 +362,40 @@ const Exchange = struct {
             if (t.cancelled_at != null) return t.answer(request, null);
             return t.requests.append(t.arena, request);
         }
-        // Nothing else was offered, so nothing else can be asked for.
+        if (eql(method, "elicitation/create")) if (try Form.parse(t.arena, params)) |form| {
+            const request: Request = .{ .id = id, .form = form };
+            if (t.cancelled_at != null) return t.answer(request, null);
+            return t.requests.append(t.arena, request);
+        };
+        // Nothing else was offered, so nothing else can be asked for. agy
+        // puts a question refused here in its reply instead.
+        try t.refuse(id);
+    }
+
+    fn refuse(t: *Exchange, id: Value) !void {
         try t.send(try std.fmt.allocPrint(t.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"not supported\"}}}}\n", .{
             try std.json.Stringify.valueAlloc(t.arena, id, .{}),
         }));
     }
 
-    /// Puts the next permission request to the user, and passes an answer
-    /// back. Only a choice the user made ever allows anything.
+    /// Puts the next request to the user, and passes an answer back. Only a choice the user made ever allows anything.
     fn askNext(t: *Exchange) !void {
         while (t.requests.items.len > 0) {
             const r = t.requests.items[0];
+            if (r.form != null) {
+                if (!try t.askForm(&t.requests.items[0])) return;
+                _ = t.requests.orderedRemove(0);
+                continue;
+            }
             if (!t.asked) {
                 const names = try t.arena.alloc([]const u8, r.options.len);
                 for (names, r.options) |*name, o| name.* = try oneLine(t.arena, string(o, "name") orelse string(o, "optionId") orelse "?", 80);
-                t.asked = names.len > 0 and try t.out.askUser(try t.question(r.call), names, denial(r.options) orelse 0);
+                t.asked = names.len > 0 and try t.out.askUser(try t.question(r.call), names, .{ .start = denial(r.options) orelse 0, .fixed = true });
             }
             const said = if (t.asked) t.out.questions.takeLocal() orelse return else .dismissed;
             const at: ?usize = switch (said) {
                 .chosen => |i| i,
-                .dismissed => denial(r.options),
+                .picked, .typed, .dismissed => denial(r.options),
             };
             try t.answer(r, if (at) |i| string(r.options[i], "optionId") else null);
             _ = t.requests.orderedRemove(0);
@@ -368,9 +403,51 @@ const Exchange = struct {
         }
     }
 
+    /// One question at a time, like an `m.ask` batch. False while one is
+    /// still up.
+    fn askForm(t: *Exchange, r: *Request) !bool {
+        const form = &r.form.?;
+        while (form.next < form.fields.len) {
+            const f = form.fields[form.next];
+            if (!t.asked) {
+                t.asked = try t.out.askUser(f.question, f.names, .{ .fixed = f.typed == null, .skip = form.fields.len > 1, .multi = f.multi });
+                if (!t.asked) {
+                    try t.refuse(r.id);
+                    return true;
+                }
+            }
+            const said = t.out.questions.takeLocal() orelse return false;
+            t.asked = false;
+            form.next += 1;
+            switch (said) {
+                .chosen => |i| try form.answers.append(t.arena, .{ .text = .{ f.key, f.values[i] } }),
+                .picked => |p| {
+                    if (p.indices.len > 0) {
+                        const vals = try t.arena.alloc([]const u8, p.indices.len);
+                        for (p.indices, vals) |i, *v| v.* = f.values[i];
+                        try form.answers.append(t.arena, .{ .list = .{ .key = f.key, .values = vals } });
+                    }
+                    if (p.other.len > 0) if (f.typed) |key|
+                        try form.answers.append(t.arena, .{ .text = .{ key, try t.arena.dupe(u8, p.other) } });
+                },
+                .typed => |text| if (f.typed) |key| try form.answers.append(t.arena, .{ .text = .{ key, try t.arena.dupe(u8, text) } }),
+                .dismissed => {},
+            }
+        }
+        try t.answer(r.*, null);
+        return true;
+    }
+
+    /// Without an option or answers, the user chose nothing.
     fn answer(t: *Exchange, r: Request, option_id: ?[]const u8) !void {
         var written: Io.Writer.Allocating = .init(t.arena);
         const w = &written.writer;
+        if (r.form) |form| {
+            try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":", .{try std.json.Stringify.valueAlloc(t.arena, r.id, .{})});
+            try form.write(w, t.cancelled_at != null);
+            try w.writeAll("}\n");
+            return t.send(written.written());
+        }
         try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"outcome\":{{\"outcome\":", .{try std.json.Stringify.valueAlloc(t.arena, r.id, .{})});
         if (option_id) |name| {
             try w.writeAll("\"selected\"");
@@ -432,6 +509,11 @@ const Exchange = struct {
                 .display = try antigravity.detail(t.arena, t.cwd, params) orelse string(u, "title") orelse name,
             } });
         }
+        if (eql(raw, "invoke_subagent") and !(done and !eql(status, "completed"))) {
+            const role = if (params) |p| string(p, "Role") orelse string(p, "role") orelse "" else "";
+            const task = if (params) |p| string(p, "Prompt") orelse string(p, "prompt") orelse string(u, "title") orelse "" else string(u, "title") orelse "";
+            try t.out.pinAgent(id, role, task);
+        }
         if (!done) return;
         _ = t.active.remove(id);
         var ok = eql(status, "completed");
@@ -442,7 +524,15 @@ const Exchange = struct {
                 if (ok) try t.changed(part);
             } else if (member(part, "content")) |c| output = string(c, "text") orelse output;
         };
-        if (eql(raw, "run_command")) output = try antigravity.shellOutput(t.arena, output, &ok);
+        const reported = member(u, "rawOutput");
+        if (reported) |r| if (output.len == 0 and !eql(raw, "edit_file") and !eql(raw, "write_file")) {
+            output = if (r == .string) r.string else string(r, "output") orelse "";
+        };
+        if (eql(raw, "run_command")) {
+            const code = if (reported) |r| member(r, "exit_code") else null;
+            output = try antigravity.shellOutput(t.arena, output, if (code) |c| (if (c == .integer) c.integer else null) else null, &ok);
+        }
+        if (!ok) t.out.unpinAgent(id);
         try t.out.emit(.{ .tool_end = .{ .id = id, .name = name, .ok = ok, .output = output } });
         if (t.active.count() == 0 and t.out.composer != null) try t.out.beginRequest();
     }
@@ -464,7 +554,117 @@ const Exchange = struct {
         k.input = count(u, "inputTokens") +| k.cache_read.? +| k.cache_write.?;
         k.output = count(u, "outputTokens");
         k.reasoning = count(u, "thoughtTokens");
+        if (member(u, "thoughtTokens") != null) t.result.reasoning_tokens = k.reasoning;
         k.total = k.input.? +| k.output.?;
+    }
+};
+
+/// What agy's `ask_question` sends: each question a choice (`q1`) or array of
+/// choices, beside an optional `q1_other` for an answer in the user's own words.
+const Form = struct {
+    fields: []const Field,
+    next: usize = 0,
+    answers: std.ArrayList(Answer) = .empty,
+
+    const Answer = union(enum) {
+        text: [2][]const u8,
+        list: struct { key: []const u8, values: []const []const u8 },
+    };
+
+    const Field = struct {
+        key: []const u8,
+        question: []const u8,
+        names: []const []const u8,
+        values: []const []const u8,
+        /// Where a typed answer goes, if one is taken.
+        typed: ?[]const u8,
+        multi: bool = false,
+    };
+
+    fn parseChoices(arena: Allocator, node: Value) error{OutOfMemory}!?struct { names: []const []const u8, values: []const []const u8 } {
+        const list = member(node, "oneOf") orelse member(node, "anyOf") orelse {
+            const plain = member(node, "enum") orelse return null;
+            if (plain != .array or plain.array.items.len == 0) return null;
+            const names = try arena.alloc([]const u8, plain.array.items.len);
+            const values = try arena.alloc([]const u8, names.len);
+            for (plain.array.items, names, values) |choice, *name, *value| {
+                if (choice != .string) return null;
+                value.* = choice.string;
+                name.* = try oneLine(arena, choice.string, 300);
+            }
+            return .{ .names = names, .values = values };
+        };
+        if (list != .array or list.array.items.len == 0) return null;
+        const names = try arena.alloc([]const u8, list.array.items.len);
+        const values = try arena.alloc([]const u8, names.len);
+        for (list.array.items, names, values) |choice, *name, *value| {
+            value.* = string(choice, "const") orelse return null;
+            name.* = try oneLine(arena, string(choice, "title") orelse value.*, 300);
+        }
+        return .{ .names = names, .values = values };
+    }
+
+    /// Null for a form the composer can't show whole.
+    fn parse(arena: Allocator, params: Value) error{OutOfMemory}!?Form {
+        if (!eql(string(params, "mode") orelse "", "form")) return null;
+        const properties = member(member(params, "requestedSchema") orelse return null, "properties") orelse return null;
+        if (properties != .object) return null;
+        const all = &properties.object;
+        var fields: std.ArrayList(Field) = .empty;
+        for (all.keys(), all.values()) |key, p| {
+            const kind = string(p, "type") orelse return null;
+            if (std.mem.cutSuffix(u8, key, "_other")) |base| if (all.contains(base)) continue;
+            const title = string(p, "title") orelse key;
+            const other = try std.fmt.allocPrint(arena, "{s}_other", .{key});
+            if (eql(kind, "array")) {
+                const items = member(p, "items") orelse return null;
+                const parsed = try parseChoices(arena, items) orelse return null;
+                try fields.append(arena, .{ .key = key, .question = title, .names = parsed.names, .values = parsed.values, .typed = if (all.contains(other)) other else null, .multi = true });
+                continue;
+            }
+            if (!eql(kind, "string")) return null;
+            const parsed = try parseChoices(arena, p) orelse {
+                if (member(p, "oneOf") != null or member(p, "anyOf") != null or member(p, "enum") != null) return null;
+                try fields.append(arena, .{ .key = key, .question = title, .names = &.{}, .values = &.{}, .typed = key });
+                continue;
+            };
+            try fields.append(arena, .{ .key = key, .question = title, .names = parsed.names, .values = parsed.values, .typed = if (all.contains(other)) other else null });
+        }
+        const total = fields.items.len;
+        if (total == 0) return null;
+        const about = string(params, "message") orelse "";
+        for (fields.items, 1..) |*f, n| {
+            // agy's own message only repeats the question or counts them.
+            const lead = if (n > 1 or eql(about, f.question) or std.mem.startsWith(u8, about, "The agent has ")) "" else about;
+            const text = try oneLine(arena, try std.mem.concat(arena, u8, &.{ lead, if (lead.len > 0) "  " else "", f.question }), 1200);
+            f.question = if (total > 1) try std.fmt.allocPrint(arena, "{d} of {d} — {s}", .{ n, total, text }) else text;
+        }
+        return .{ .fields = fields.items };
+    }
+
+    fn write(form: Form, w: *Io.Writer, cancelled: bool) !void {
+        if (cancelled or form.answers.items.len == 0) return w.writeAll("{\"action\":\"cancel\"}");
+        try w.writeAll("{\"action\":\"accept\",\"content\":{");
+        for (form.answers.items, 0..) |item, i| {
+            if (i > 0) try w.writeByte(',');
+            switch (item) {
+                .text => |pair| {
+                    try json.string(w, pair[0]);
+                    try w.writeByte(':');
+                    try json.string(w, pair[1]);
+                },
+                .list => |list| {
+                    try json.string(w, list.key);
+                    try w.writeAll(":[");
+                    for (list.values, 0..) |v, j| {
+                        if (j > 0) try w.writeByte(',');
+                        try json.string(w, v);
+                    }
+                    try w.writeByte(']');
+                },
+            }
+        }
+        try w.writeAll("}}");
     }
 };
 
@@ -512,14 +712,19 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-test "agy is never started with its approvals off" {
+test "only full approval starts agy with its prompts off" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const turn: antigravity.Turn = .{ .conversation = null, .model = "m", .prompt = "hi", .own_group = true };
-    const argv = try turn.command(arena_state.allocator(), &args);
-    try testing.expectEqualStrings("agy", argv[argv.len - 2]);
-    try testing.expectEqualStrings("acp", argv[argv.len - 1]);
+    const argv = try turn.command(arena_state.allocator(), launch(.full));
+    try testing.expectEqualStrings("agy", argv[argv.len - 3]);
+    try testing.expectEqualStrings("acp", argv[argv.len - 2]);
+    try testing.expectEqualStrings("--dangerously-skip-permissions", argv[argv.len - 1]);
+    for ([_]antigravity.Approval{ .ask, .auto }) |approval| {
+        try testing.expectEqual(1, launch(approval).len);
+        try testing.expectEqualStrings("acp", launch(approval)[0]);
+    }
     // No replacement prompt or tool bridge is claimed either.
     try testing.expect(std.mem.find(u8, initialize, "_meta") == null);
 }
@@ -535,6 +740,48 @@ test "an approval shows the whole command and hides nothing in it" {
     const options = try std.json.parseFromSliceLeaky(Value, arena, "[{\"optionId\":\"allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"kind\":\"reject_once\"}]", .{});
     try testing.expectEqual(1, denial(options.array.items).?);
     try testing.expect(denial(options.array.items[0..1]) == null);
+}
+
+test "agy's questions become choices with room for another answer" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // As agy 1.6.7 wrote it, shortened.
+    var form = (try Form.parse(arena, try std.json.parseFromSliceLeaky(Value, arena,
+        \\{"sessionId":"s","mode":"form","message":"The agent has 2 questions.","requestedSchema":{"type":"object","properties":{
+        \\"q1":{"type":"string","title":"Which color?","oneOf":[{"const":"1","title":"(Recommended) Blue"},{"const":"2","title":"Green"}]},
+        \\"q1_other":{"type":"string","title":"Other"},
+        \\"q2":{"type":"string","title":"Which size?","oneOf":[{"const":"1","title":"Small"},{"const":"2","title":"Large"}]}}}}
+    , .{}))).?;
+    try testing.expectEqual(2, form.fields.len);
+    try testing.expectEqualStrings("1 of 2 — Which color?", form.fields[0].question);
+    try testing.expectEqualStrings("(Recommended) Blue", form.fields[0].names[0]);
+    try testing.expectEqualStrings("q1_other", form.fields[0].typed.?);
+    try testing.expect(form.fields[1].typed == null);
+    var written: Io.Writer.Allocating = .init(arena);
+    try form.write(&written.writer, false);
+    try form.answers.append(arena, .{ .text = .{ "q1_other", "a \"b\"" } });
+    try form.write(&written.writer, false);
+    try form.write(&written.writer, true);
+    try testing.expectEqualStrings("{\"action\":\"cancel\"}{\"action\":\"accept\",\"content\":{\"q1_other\":\"a \\\"b\\\"\"}}{\"action\":\"cancel\"}", written.written());
+    // Multi-select forms write arrays of values alongside optional other text.
+    var multi = (try Form.parse(arena, try std.json.parseFromSliceLeaky(Value, arena,
+        \\{"mode":"form","message":"Sizes?","requestedSchema":{"type":"object","properties":{
+        \\"q1":{"type":"array","title":"Sizes?","items":{"anyOf":[{"const":"1","title":"S"},{"const":"2","title":"L"}]}},
+        \\"q1_other":{"type":"string","title":"Other"}}}}
+    , .{}))).?;
+    try testing.expect(multi.fields[0].multi);
+    try testing.expectEqualStrings("q1_other", multi.fields[0].typed.?);
+    try multi.answers.append(arena, .{ .list = .{ .key = "q1", .values = &.{ "1", "2" } } });
+    try multi.answers.append(arena, .{ .text = .{ "q1_other", "XL" } });
+    var multi_out: Io.Writer.Allocating = .init(arena);
+    try multi.write(&multi_out.writer, false);
+    try testing.expectEqualStrings("{\"action\":\"accept\",\"content\":{\"q1\":[\"1\",\"2\"],\"q1_other\":\"XL\"}}", multi_out.written());
+    // Unsupported types still fall back to chat.
+    try testing.expect(try Form.parse(arena, try std.json.parseFromSliceLeaky(Value, arena,
+        \\{"mode":"form","message":"Count?","requestedSchema":{"type":"object","properties":{"q1":{"type":"integer","title":"Count?"}}}}
+    , .{})) == null);
 }
 
 test "ACP updates become rows, diffs, an answer and usage" {
@@ -568,9 +815,45 @@ test "ACP updates become rows, diffs, an answer and usage" {
     try testing.expectEqual(1048576, result.window.?);
     try testing.expectEqual(40, result.tokens.input.?);
     try testing.expectEqual(44, result.tokens.total.?);
+    try testing.expectEqual(2, result.reasoning_tokens.?);
     const shown = written.written();
     for ([_][]const u8{ "hi\\n[exited with code 3]", "\"display\":\"n.txt\"" }) |wanted|
         try testing.expect(std.mem.find(u8, shown, wanted) != null);
     try testing.expect(std.mem.find(u8, shown, "a subagent") == null);
     try testing.expectEqual(1, std.mem.count(u8, shown, "\"id\":\"c1\",\"name\":\"bash\",\"arguments\""));
+}
+
+test "ACP invoke_subagent pins on late updates and unpins on nameless failure" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var written: Io.Writer.Allocating = .init(testing.allocator);
+    defer written.deinit();
+    var out: Output = .{ .mode = .tty, .out = &written.writer, .err = &written.writer, .allocator = testing.allocator };
+    defer out.deinit();
+    out.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    out.tty.started = 1;
+    var result: muse.Result = .{};
+    var link: Link = .{};
+    var t: Exchange = .{ .link = &link, .gpa = testing.allocator, .arena = arena, .io = testing.io, .out = &out, .result = &result, .cwd = "/w", .session = "s" };
+
+    // First event lacks rawInput; update supplies Role/Prompt; failure omits name.
+    const updates =
+        \\{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"sub1","name":"invoke_subagent","status":"pending"}}
+        \\{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"sub1","name":"invoke_subagent","status":"in_progress","rawInput":{"Role":"Core Researcher","Prompt":"Survey src/core"}}}
+        \\{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"sub2","name":"invoke_subagent","status":"completed","rawInput":{"Role":"Docs Researcher","Prompt":"Survey docs/"}}}
+    ;
+    var it = std.mem.splitScalar(u8, updates, '\n');
+    while (it.next()) |line| try t.update(try std.json.parseFromSliceLeaky(Value, arena, line, .{}));
+    try testing.expectEqual(@as(usize, 2), out.tty.pinned_agents.items.len);
+    try testing.expectEqualStrings("Core Researcher", out.tty.pinned_agents.items[0].role.items);
+    try testing.expectEqualStrings("Survey src/core", out.tty.pinned_agents.items[0].label.items);
+    try testing.expectEqualStrings("Docs Researcher", out.tty.pinned_agents.items[1].role.items);
+
+    try t.update(try std.json.parseFromSliceLeaky(Value, arena,
+        \\{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"sub1","status":"failed"}}
+    , .{}));
+    try testing.expectEqual(@as(usize, 1), out.tty.pinned_agents.items.len);
+    try testing.expectEqualStrings("sub2", out.tty.pinned_agents.items[0].id.items);
 }

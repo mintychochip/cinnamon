@@ -4,6 +4,7 @@
 //! headless modes and subagents have none to call.
 
 const std = @import("std");
+const platform = @import("platform");
 const Writer = std.Io.Writer;
 const Environ = std.process.Environ;
 const tui = @import("tui");
@@ -53,6 +54,7 @@ pub const Notifier = struct {
     until: i64 = 0,
     outcome: Outcome = .finished,
     kind: goal_mod.Kind = .goal,
+    io: ?std.Io = null,
 
     /// Off also stops asking the terminal for focus reports.
     pub fn set(n: *Notifier, on: bool) !void {
@@ -105,8 +107,25 @@ pub const Notifier = struct {
         if (n.ed.term.focused orelse true) return;
         try write(n.w, n.channel, std.fs.path.basename(n.cwd), text);
         try n.w.flush();
+        if (platform.is_macos and n.channel == .osc9_bell) if (n.io) |io| desktop(io, std.fs.path.basename(n.cwd), text);
     }
 };
+
+/// For macOS's own Terminal and others that show none themselves. The text
+/// travels as arguments, so no directory's name can become AppleScript.
+fn desktop(io: std.Io, project: []const u8, text: []const u8) void {
+    // Over SSH it would show up on the wrong Mac.
+    if (std.c.getenv("SSH_CONNECTION") != null) return;
+    var name_buf: [max_project * 4 + 3]u8 = undefined;
+    const name = clean(&name_buf, project);
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "/usr/bin/osascript", "-e", "on run {body, heading}", "-e", "display notification body with title heading", "-e", "end run", text, if (name.len > 0) name else "cinnamon" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return;
+    _ = child.wait(io) catch {};
+}
 
 fn finished(buf: []u8, outcome: Outcome, kind: goal_mod.Kind, elapsed_ms: i64) []const u8 {
     var w: Writer = .fixed(buf);

@@ -61,6 +61,10 @@ def tool_call(ident, name, arguments, index=0):
     ]
 
 
+def call_tool(ident, name, **kwargs):
+    return tool_call(ident, name, json.dumps(kwargs))
+
+
 def execute(ident, script, mmd=None):
     arguments = {"script": script}
     if mmd is not None:
@@ -85,6 +89,7 @@ class Mock:
 
     def __init__(self):
         self.steps, self.requests, self.gets, self.connections = [], [], [], 0
+        self.plan, self.go_plan = {}, {}
         self.models = [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]
         mock = self
 
@@ -120,6 +125,8 @@ class Mock:
             def do_GET(self):
                 mock.gets.append((self.path, dict(self.headers)))
                 body = json.dumps({"status": "ok", "loaded": ["english"]} if self.path == "/health"
+                                  else mock.plan if self.path == "/api/oauth/usage"
+                                  else mock.go_plan if self.path == "/v1/usage"
                                   else {"data": mock.models}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -171,7 +178,8 @@ env = {k: v for k, v in os.environ.items()
 env["GROQ_API_KEY"] = "must-not-leak"
 env["TERM"] = "xterm-256color"
 env["CINNAMON_CHRISTMAS"] = "0"  # Generic terminal snapshots must not depend on the test date.
-env["LAYA_API_BASE"] = "http://127.0.0.1:9"  # not a Laya the developer runs
+env["CINNAMON_DECIDER"] = "off"  # keep tests off the network
+env["CINNAMON_CLASSIFY"] = "off"  # no extra classifier child against the mock
 env["CINNAMON_CONFIG_DIR"] = str(tmp / "config")
 env["XDG_STATE_HOME"] = str(tmp / "state")  # traces are on by default
 env["XDG_RUNTIME_DIR"] = str(tmp / "runtime")  # apart from the agents you're running
@@ -196,34 +204,28 @@ def slow_stream(handler):
 (tmp / "f.txt").write_text("alpha\nbeta\n")
 (tmp / "g.txt").write_text("one\n")
 mock.reset([
-    [text("Looking. ")] + execute("c1", """m.parallel <<'JOBS'
-m.edit f.txt beta gamma
----
-m.edit g.txt one two
----
-printf 'status ok\\n'
-JOBS
-m.read f.txt
-"""),
+    [text("Looking. ")] + tool_call("c1", "edit", json.dumps({"path": "f.txt", "old": "beta", "new": "gamma"}))[:-1]
+    + tool_call("c2", "edit", json.dumps({"path": "g.txt", "old": "one", "new": "two"}), index=1)[:-1]
+    + tool_call("c3", "execute", json.dumps({"script": "printf 'status ok\\n'"}), index=2),
+    tool_call("c4", "read", json.dumps({"path": "f.txt"})),
     reply("Done."),
 ])
 r = run("-p", "change beta to gamma and one to two")
 check("tool loop exit", r.returncode == 0, r.stderr)
 check("one turn edited both files",
       (tmp / "f.txt").read_text() == "alpha\ngamma\n"
-      and (tmp / "g.txt").read_text() == "two\n" and len(mock.requests) == 2,
+      and (tmp / "g.txt").read_text() == "two\n" and len(mock.requests) == 3,
       mock.requests)
 check("answer on stdout, tools on stderr",
-      r.stdout == "Looking. \nDone.\n" and "[Execute]" in r.stderr, repr((r.stdout, r.stderr)))
-body = mock.requests[1][0]
+      r.stdout == "Looking. \nDone.\n" and "[Edit]" in r.stderr and "[Execute]" in r.stderr, repr((r.stdout, r.stderr)))
+body = mock.requests[2][0]
 messages = body["messages"]
-check("the model only sees execute and search",
-      [t["function"]["name"] for t in body["tools"]] == ["execute", "search"]
-      and "m.edit PATH OLD NEW" in messages[0]["content"]
-      and '"required":["path","old","new"]' not in messages[0]["content"], body)
+check("the model sees read, write, edit, patch, execute and search",
+      [t["function"]["name"] for t in body["tools"]] == ["execute", "search", "read", "write", "edit", "patch"]
+      and "m.edit PATH OLD NEW" not in messages[0]["content"], body)
 check("history pairs tool results",
-      [m["role"] for m in messages] == ["system", "user", "assistant", "tool"]
-      and messages[3]["content"].endswith("status ok\nalpha\ngamma\n"), messages)
+      [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "tool", "tool", "assistant", "tool"]
+      and messages[-1]["content"] == "alpha\ngamma\n", messages)
 check("connection reused", mock.connections == 1, mock.connections)
 check("custom URL gets no preset key",
       all("Authorization" not in h for _, h in mock.requests))
@@ -268,12 +270,12 @@ mock.reset([
     tool_call("c1", "search", json.dumps({"query": "fix a typo in a sentence"})),
     execute("c2", "out=$(echo 'check failed: teh is not a word'; exit 1) "
                   "|| m.guide 'check failed' <<<\"$out\"\ntouch downstream-ran\n"),
-    execute("c3", "m.edit h.txt teh the"),
+    call_tool("c3", "edit", path="h.txt", old="teh", new="the"),
     reply("Fixed."),
 ])
 r = run("-p", "fix the typo")
 check("search found the edit function and its schema",
-      "m.edit PATH OLD NEW" in mock.requests[1][0]["messages"][3]["content"]
+      "edit({path, old, new})" in mock.requests[1][0]["messages"][3]["content"]
       and '"required":["path","old","new"]' in mock.requests[1][0]["messages"][3]["content"],
       mock.requests[1][0]["messages"])
 check("guide stopped the script and the next turn fixed the file",
@@ -298,11 +300,11 @@ approach: change the owner first, then the callers that read it
 verify: read plan.txt back
 risks: a caller could keep the old shape
 PLAN
-m.edit plan.txt old new
+python3 -c 'from pathlib import Path; p=Path("plan.txt"); p.write_text(p.read_text().replace("old","new"))'
 m.todo done
 """
 mock.reset([
-    execute("c1", "m.read plan.txt"),
+    call_tool("c1", "read", path="plan.txt"),
     execute("c2", plan_script),
     reply("Planned and done."),
 ])
@@ -311,7 +313,7 @@ check("a suggested plan precedes execution without an extra turn",
       r.returncode == 0 and len(mock.requests) == 3
       and (tmp / "plan.txt").read_text() == "new\n"
       and r.stdout == "Planned and done.\n"
-      and "Planned verification: read plan.txt back" in mock.requests[2][0]["messages"][-1]["content"]
+      and "Planned verification: read plan.txt back" in mock.requests[2][0]["messages"][-2]["content"]
       and "Plan — move token handling behind one seam" in r.stderr
       and r.stderr.index("Plan —") < r.stderr.rindex("[Execute]"),
       (r.returncode, r.stdout, r.stderr, mock.requests))
@@ -327,7 +329,7 @@ check("the suggestion rides the prompt and leaves the call to the model",
 (tmp / "plan2.txt").write_text("old\n")
 mock.reset([
     execute("c1", "m.plan <<'PLAN'\ngoal: fix it\n1. Edit it\n2. Check it\n"
-                  "verify: read it back\nPLAN\nm.edit plan2.txt old bad\n"),
+                  "verify: read it back\nPLAN\necho bad > plan2.txt\n"),
     execute("c2", plan_script.replace("plan.txt", "plan2.txt")),
     reply("Fixed."),
 ])
@@ -342,7 +344,7 @@ check("a thin plan runs nothing, then the model's own plan carries the work",
       and (tmp / "plan2.txt").read_text() == "new\n"
       and len(plans) == 1 and plans[0]["revision"] == 1
       and plans[0]["steps"][0] == {"title": "Change the seam",
-                                    "detail": "plan2.txt holds the value"}
+                                    "detail": "plan2.txt holds the value", "after": []}
       and events.index(plans[0]) < max(i for i, e in enumerate(events)
                                         if e.get("type") == "tool_start"),
       (r.returncode, r.stdout, r.stderr, mock.requests))
@@ -449,7 +451,7 @@ check("parallel subagents overlap and keep a fresh full context",
       and {c["messages"][1]["content"].strip() for c in children} == {"review auth", "review tools"}
       and all("You are a subagent at depth 1 of 2" in c["messages"][0]["content"]
               and "Always frob" in c["messages"][0]["content"]
-              and [t["function"]["name"] for t in c["tools"]] == ["execute", "search"]
+              and [t["function"]["name"] for t in c["tools"]] == ["execute", "search", "read", "write", "edit", "patch"]
               and c["model"] == "mock-1" for c in children)
       and mock.requests[3][0]["messages"][3]["content"] == "child done.\nchild done.\n",
       (r.returncode, elapsed, r.stderr, mock.requests))
@@ -462,7 +464,8 @@ check("parallel subagents overlap and keep a fresh full context",
 mock.reset([
     execute("c1", "m.agent 'child task'"),
     [text("Looking. ")] + execute("c2", "m.agent <<'TASK'\ngrandchild task\nTASK\n"),
-    execute("c3", "m.edit s.txt old new\nm.agent 'too deep'\n"),
+    tool_call("c3", "edit", json.dumps({"path": "s.txt", "old": "old", "new": "new"}))[:-1]
+    + tool_call("c4", "execute", json.dumps({"script": "m.agent 'too deep'\n"}), index=1),
     reply("grandchild answer"),
     reply("child answer"),
     reply("Done."),
@@ -472,7 +475,7 @@ check("nested subagents work to depth two and return answers only",
       r.returncode == 0 and len(mock.requests) == 6
       and "You are a subagent at depth 2 of 2" in mock.requests[2][0]["messages"][0]["content"]
       and "edited s.txt" in mock.requests[3][0]["messages"][3]["content"]
-      and "subagents stop at depth 2" in mock.requests[3][0]["messages"][3]["content"]
+      and "subagents stop at depth 2" in mock.requests[3][0]["messages"][4]["content"]
       and mock.requests[5][0]["messages"][3]["content"] == "child answer\n"
       and (tmp / "s.txt").read_text() == "new\n",
       (r.returncode, r.stderr, mock.requests))
@@ -547,10 +550,10 @@ try:
     r = roles("settings", "role", "set", "task", "--prompt", "Small edits only.")
     assert r.returncode == 0, (r.stdout, r.stderr)
     elsewhere.models = [{"id": m} for m in ("embed-9", "wide-5-pro", "wide-4-pro", "wide-4-flash", "wide-5-flash")]
-    def picked(extra=(), laya=None):
+    def picked(extra=(), judge=None):
         mock.reset([execute("c1", "m.agent --role task 'look'\n"), *extra, reply("Done.")])
-        elsewhere.reset(([laya] if laya else []) + [reply("picked answer")])
-        return run("-p", "delegate", environ={**role_env, "LAYA_API_BASE": elsewhere.url} if laya else role_env)
+        elsewhere.reset(([judge] if judge else []) + [reply("picked answer")])
+        return run("-p", "delegate", environ={**role_env, "CINNAMON_DECIDER": elsewhere.url} if judge else role_env)
     r = picked()
     check("a role without a model gets one by its words, asking no model",
           r.returncode == 0 and len(mock.requests) == 2
@@ -562,15 +565,15 @@ try:
           r.returncode == 0 and len(elsewhere.requests) == 1
           and not mock.gets and not elsewhere.gets, (r.stderr, mock.requests, mock.gets))
     roles("settings", "role", "set", "task", "--prompt", "Small edits, says the word list.")
-    def laya(handler):
+    def judge(handler):
         data = json.dumps({"answers": {"need": {"probabilities": {"light": .2, "strong": .8}},
                                        "simple": {"noul": .1}}}).encode()
         handler.send_response(200)
         handler.send_header("Content-Length", str(len(data)))
         handler.end_headers()
         handler.wfile.write(data)
-    r = picked(laya=laya)
-    check("a running Laya judges the role instead of the word list",
+    r = picked(judge=judge)
+    check("the configured decision model judges the role instead of the word list",
           r.returncode == 0 and len(elsewhere.requests) == 2
           and elsewhere.requests[0][0]["state"] == "Kind of work: Small edits, says the word list."
           and elsewhere.requests[1][0]["model"] == "wide-5-pro"
@@ -661,8 +664,9 @@ def deciding_with(answer):
         handler.wfile.write(data)
     return step
 decide_paths = []
-decide_env = {**env, "CINNAMON_CONFIG_DIR": str(tmp / "decide-config"), "CINNAMON_API_KEY": "chat-key",
-              "CINNAMON_DECIDER_API_KEY": "decide-key"}
+decide_env = {k: v for k, v in env.items() if k != "CINNAMON_DECIDER"}
+decide_env.update(CINNAMON_CONFIG_DIR=str(tmp / "decide-config"), CINNAMON_API_KEY="chat-key",
+                  CINNAMON_DECIDER_API_KEY="decide-key")
 r = subprocess.run([CINNAMON, "settings", "set", "decider", mock.url + "#tiny"], env=decide_env,
                    capture_output=True, text=True, timeout=10)
 assert r.returncode == 0, r.stderr
@@ -697,7 +701,7 @@ check("malformed arguments go back to the model",
       r.stderr)
 first = mock.requests[0][0]["messages"]
 check("AGENTS.md sits beside the system prompt, piped stdin included",
-      "Work through execute" in first[0]["content"]
+      "Use the read, write, edit and patch tools directly" in first[0]["content"]
       and "Project instructions (AGENTS.md):\nAlways frob" in first[0]["content"]
       and first[1]["content"] == "summarize\n\npiped context\n", first)
 check("malformed arguments not echoed back",
@@ -775,7 +779,7 @@ records = [json.loads(line) for f in files for line in f.read_text().splitlines(
 roots = sorted((x for x in records if x["depth"] == 0),
                key=lambda x: int(x["id"].rsplit(":", 1)[1]))
 child = next(x for x in records if x["depth"] == 1)
-schema = {"version", "started_ms", "elapsed_ms", "depth", "id", "run_id", "task_id", "trigger", "turn",
+schema = {"version", "started_ms", "elapsed_ms", "depth", "id", "run_id", "task_id", "trigger", "turn", "cwd",
           "provider", "model", "call_id", "name", "arguments", "ok", "output"}
 check("default traces keep the exact schema and provider result in private files",
       "CINNAMON_TRACE" not in traced and r.returncode == 0
@@ -1052,7 +1056,7 @@ check("usage rejects arguments before work and appears in help",
       bad.returncode == bad_flag.returncode == 2
       and "unexpected argument extra" in bad.stderr
       and "unexpected argument --bogus" in bad_flag.stderr
-      and "cmn usage [--json]" in help_run.stdout and not mock.requests,
+      and "cmn usage [--plans] [--json]" in help_run.stdout and not mock.requests,
       (bad, bad_flag, help_run.stdout))
 
 # A strict endpoint needn't name the optional field it rejected. The same
@@ -1129,8 +1133,8 @@ check("SIGINT cancels a retry wait promptly",
 # the inherited environment, and the stats side channel counts both agents.
 (tmp / "timeout.txt").write_text(
     "fn initialize() {\n    timeout = 30;\n}\nfn reconnect() {\n    timeout = 30;\n}\n")
-ambiguous = "m.edit timeout.txt 'timeout = 30;' 'timeout = 5;'"
-mock.reset([execute("c1", ambiguous), reply("Seen.")])
+ambiguous = ("edit", {"path": "timeout.txt", "old": "timeout = 30;", "new": "timeout = 5;"})
+mock.reset([call_tool("c1", ambiguous[0], **ambiguous[1]), reply("Seen.")])
 r = run("-p", "change reconnect", environ={**env, "CINNAMON_HARNESS": "a",
                                              "CINNAMON_STATS_DIR": str(tmp / "stats-a")})
 stats_a = [json.loads(f.read_text()) for f in (tmp / "stats-a").glob("*.json")]
@@ -1139,11 +1143,11 @@ check("arm A keeps the current prompt and sparse edit error",
       and "next decision" not in mock.requests[0][0]["messages"][0]["content"]
       and "initialize" not in mock.requests[1][0]["messages"][3]["content"]
       and stats_a == [{"depth": 0, "model_requests": 2, "tool_calls": 1,
-                       "execute_calls": 1, "search_calls": 0, "tool_failures": 1}],
+                       "execute_calls": 0, "search_calls": 0, "tool_failures": 1}],
       (r.returncode, r.stderr, mock.requests, stats_a))
 
 mock.reset([execute("c1", "m.agent 'child task'"),
-            execute("c2", ambiguous), reply("child seen"), reply("Done.")])
+            call_tool("c2", ambiguous[0], **ambiguous[1]), reply("child seen"), reply("Done.")])
 r = run("-p", "change reconnect", environ={**env, "CINNAMON_HARNESS": "b",
                                              "CINNAMON_STATS_DIR": str(tmp / "stats-b")})
 stats_b = [json.loads(f.read_text()) for f in (tmp / "stats-b").glob("*.json")]
@@ -1620,7 +1624,7 @@ check("/help, ./model, bad usage and unknown commands stay local",
       len(mock.requests) == 6 and b"Tab roles" in model_panel
       and all(s in seen for s in (b"Start a fresh conversation", b"Clear screen",
                                   b"Pick a model and edit", b"Logins, theme and token",
-                                  b"Show context and tokens", b"for roles) and searches settings",
+                                  b"Show what fills the", b"for roles) and searches settings",
                                   b"List commands",
                                   b"Exit cinnamon (also /quit)")), seen)
 
@@ -1773,7 +1777,7 @@ def install_reload(data):
 good_build = Path(CINNAMON).read_bytes()
 install_reload(good_build)
 (tmp / "reload-note.txt").write_text("helper-still-works\n")
-mock.reset([reply("Before reload."), execute("r1", "m.read reload-note.txt"), reply("Helper ran."),
+mock.reset([reply("Before reload."), execute("r1", "m.inspect answer inspect.zig && cat reload-note.txt"), reply("Helper ran."),
             reply("After reload."), reply("Again reloaded.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
@@ -1794,7 +1798,7 @@ read_until("Not reloaded:")
 read_until("broken build")
 install_reload(good_build)
 send("/reload\rtyped ahead\r")        # the second prompt crosses the exec
-read_until("Reloaded. The conversation continues.")
+read_until("Updated · now on the build")
 read_until("After reload.")
 before, after = mock.requests[2][0], mock.requests[3][0]
 check("/reload refuses a broken build, then keeps the conversation and typeahead",
@@ -1802,7 +1806,7 @@ check("/reload refuses a broken build, then keeps the conversation and typeahead
       and after["messages"][-1] == {"role": "user", "content": "typed ahead"}
       and after["model"] == before["model"], after["messages"])
 send("/reload\r")
-read_until("Reloaded. The conversation continues.")
+read_until("Reloaded · same build")
 send("\x1b[A")
 read_until("typed ahead")
 send("\r")
@@ -1812,6 +1816,33 @@ check("/reload repeats and keeps prompt history",
 send("/quit\r")
 check("a reloaded session exits 0 with the terminal restored",
       proc.wait(timeout=5) == 0 and termios.tcgetattr(slave) == cooked)
+os.close(slave)
+
+# /new takes a rebuild along, and stays in the process without one.
+install_reload(good_build)
+mock.reset([reply("Old talk."), reply("Same build."), reply("New build.")])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
+buf = b""
+read_until("Ask cinnamon…")
+send("forget me\r")
+read_until("Old talk.")
+buf = b""
+send("/new\r")
+send("unchanged\r")
+read_until("Same build.")
+check("/new without a rebuild doesn't restart", "Updated · now on".encode() not in buf, buf[-2000:])
+install_reload(good_build)
+time.sleep(.5)                        # the last turn has to be over
+send("/new\r")
+read_until("Updated · now on the build installed just now. New conversation.")
+send("fresh\r")
+read_until("New build.")
+said = [m["content"] for m in mock.requests[-1][0]["messages"] if m["role"] == "user"]
+check("/new restarts into a rebuilt binary with an empty conversation", said == ["fresh"], said)
+send("/quit\r")
+check("the restarted session exits 0", proc.wait(timeout=5) == 0)
 os.close(slave)
 
 # Conversations outlive their terminal: --continue and /resume.
@@ -1893,7 +1924,7 @@ said = [m["content"] for m in mock.requests[3][0]["messages"][1:]]
 check("/resume swaps in the chosen conversation once it's free",
       said == ["alpha topic", "First answer.", "more alpha", "Second answer.", "still alpha"], said)
 send("/reload\r")
-read_until("Reloaded. The conversation continues.")
+read_until("Reloaded · same build")
 send("after reload\r")
 read_until("Fourth answer.")
 send("/quit\r")
@@ -2126,13 +2157,13 @@ read_until("Before the edit.")
 (nested / "AGENTS.md").write_text("Rule from the root.\n")
 (deep / "AGENTS.md").write_text("Rule for the UI, edited.")
 send("/reload\r")
-seen = read_until("Reloaded. The conversation continues.")
+seen = read_until("Reloaded · same build")
 send("second\r")
 read_until("After the edit.")
-send("/usage\r")
-report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("Local history, not remaining provider quota:"))
+send("/context\r")
+report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("Estimated at 4 bytes per token"))
 send("/quit\r")
-check("/reload reads every AGENTS.md again, and /usage counts them",
+check("/reload reads every AGENTS.md again, and /context counts them",
       proc.wait(timeout=5) == 0 and b"Left out" not in seen and b"AGENTS.md" in report
       and rules_in(1) == f"{deep}\n\nProject instructions, outermost first. Where they conflict, the deeper file wins."
       f"\n\n{nested}/AGENTS.md:\nRule from the root.\n\n\n{deep}/AGENTS.md:\nRule for the UI, edited.",
@@ -2380,7 +2411,7 @@ check("a question notifies at once and a short turn doesn't, with reports kept o
       len(away.alerts()) == 2 and "got yes" in mock.requests[-1][0]["messages"][-1]["content"],
       (away.alerts(), mock.requests[-1][0]["messages"][-1]))
 away.send("/reload\r")
-seen = away.until("Reloaded. The conversation continues.")
+seen = away.until("Reloaded · same build")
 check("/reload turns focus reports off before it hands over",
       0 <= seen.rfind(b"\x1b[?1004l") < seen.rfind(b"\x1b[?1004h"), seen[-600:])
 unsure.proc.send_signal(signal.SIGTERM)
@@ -2399,6 +2430,26 @@ buf = b""
 seen = read_until("Headless.")
 proc.wait(timeout=5)
 check("headless output on a terminal carries none of it", b"\x1b[?1004" not in seen + buf and b"\x1b]" not in seen + buf, seen)
+# A reply sits one step off the background the terminal reports, and stays
+# plain when it reports none.
+ask = b"\x1b]11;?\x1b\\"
+for answer, colorterm in ((b"\x1b]11;rgb:1010/1414/1515\x1b\\", "truecolor"), (b"", "truecolor"), (b"", "")):
+    mock.reset([reply("Soft reply.")])
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    proc = spawn_tty(slave, environ={**env, "COLORTERM": colorterm})
+    os.close(slave)
+    buf = b""
+    startup = read_until("Ask cinnamon…") + collect(.2)
+    os.write(master, b"shade " + answer + b"it\r")
+    seen = read_until("Soft reply.") + collect(.4)
+    shaded = b"48;2;23;29;30" in seen
+    check(f"a reply's shade follows the terminal: {colorterm or 'no truecolor'}, {'answered' if answer else 'silent'}",
+          startup.count(ask) == (1 if colorterm else 0) and shaded == bool(answer)
+          and mock.requests[-1][0]["messages"][-1]["content"] == "shade it", (startup[-300:], seen[-600:], mock.requests[-1][0]["messages"][-1]))
+    os.write(master, b"/quit\r")
+    proc.wait(timeout=5)
+    os.close(master)
 # /undo and /diff: what turns changed, by whatever means, without a request.
 undo_repo = tmp / "undo-repo"
 (undo_repo / "sub").mkdir(parents=True)
@@ -2460,7 +2511,7 @@ send("/diff\r")
 seen = undo_plain(read_until("now executable") + collect(.5))
 check("/diff shows every change since the session started without a request",
       len(mock.requests) == undo_asked and all(t in seen for t in
-      ("2 added, 3 changed, 2 deleted", "Edit edited", "Write new file", "deleted     loose", "+ fresh", "- two", "mine")), seen)
+      ("2 added, 3 changed, 2 deleted", "Edit     edited", "Write    new file", "deleted     loose", "+ fresh", "- two", "mine")), seen)
 # Somebody else gets to a file first.
 (undo_repo / "second").write_text("theirs\n")
 send("/undo\r")
@@ -2787,9 +2838,11 @@ os.close(slave)
 buf = b""
 read_until("Ask cinnamon…")
 send("/us")
-completion = read_until("Show context and tokens")
+completion = read_until("Show plan limits and token use")
 send(b"\x03")
 read_until("Ask cinnamon…")
+send("/context\r")
+empty_context = read_until("Estimated at 4 bytes per token")
 send("/usage\r")
 empty_usage = read_until("Local history, not remaining provider quota:")
 send("go\r")
@@ -2805,25 +2858,28 @@ chart_records = [
 (usage_tty_state / "cinnamon/usage").mkdir(parents=True, exist_ok=True)
 (usage_tty_state / "cinnamon/usage/seeded.jsonl").write_text(
     "".join(json.dumps(x) + "\n" for x in chart_records))
+send("/context\r")
+context_raw = read_until("Estimated by size from the last reported input count.")
+context_report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", context_raw)
 send("/usage\r")
 report = read_until("Local history, not remaining provider quota:")
-usage_raw = report
+usage_raw = context_raw + report
 report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", report)
 send("/usage --json\r")
 read_until("Usage: /usage")
 send("/exit\r")
-check("/usage completes, stays local and includes the current session",
+check("/context shows the window; /usage completes and includes the current session",
       proc.wait(timeout=5) == 0 and len(mock.requests) == 1
       and b"/usage" in completion
       and b"No usage recorded yet." in empty_usage
-      and b"Estimated at 4 bytes per token" in empty_usage
-      and b"User messages" not in empty_usage
-      and b"of 200k tokens" in report and b"Free space" in report
+      and b"No provider you're signed in to reports any." in empty_usage
+      and b"User messages" not in empty_context and b"Context window" not in report
+      and b"of 200k tokens" in context_report and b"Free space" in context_report
       and len(mock.gets) == 1 and mock.gets[0][0] == "/v1/models"
-      and all(x in report for x in (b"System prompt", b"Tool definitions", b"User messages", b"Replies"))
+      and all(x in context_report for x in (b"System prompt", b"Tool definitions", b"User messages", b"Replies"))
       and all(b"\x1b[38;5;%dm" % c in usage_raw for c in (141, 75, 78, 221, 240, 79, 215))
-      and all(x.encode() in report for x in ("▆▆ ▆▆ ▆▆", "▆▆ cache read", "▆▆ output"))
-      and b"Estimated by size from the last reported input count." in report
+      and "▆▆ ▆▆ ▆▆".encode() in context_report
+      and all(x.encode() in report for x in ("▆▆ cache read", "▆▆ output"))
       and "13,023 last 24h · 19,523+ last 7d · 19,523+ all time · 3 requests".encode() in report
       and b"13k" in report and "█".encode() in report and b"?" in report
       and b"-13d" in report and b"-7d" in report and b"now" in report
@@ -2834,6 +2890,57 @@ check("/usage completes, stays local and includes the current session",
       and "custom/mock-1 · 1 request · 13,023 tokens".encode() in report
       and "old/model · 2 requests · 6,500+ tokens".encode() in report,
       (completion, empty_usage, report, mock.requests))
+
+# /usage asks a signed-in provider about its plan, then leaves it alone.
+plan_config, plan_state = tmp / "plan-config", tmp / "plan-state"
+plan_config.mkdir()
+(plan_config / "auth.json").write_text(json.dumps({"default": "claude", "providers": {
+    "claude": {"type": "oauth", "access": "plan-token", "base_url": mock.url},
+    "opencode-go": {"type": "api_key", "key": "go-token", "base_url": mock.url}}}))
+plan_env = {**env, "CINNAMON_CONFIG_DIR": str(plan_config), "XDG_STATE_HOME": str(plan_state)}
+folder_trust("add", plan_env)
+plan_cache = plan_state / "cinnamon/picks/plan.usage.json"
+def plan_usage():
+    global buf
+    master_fd, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+    globals()["master"] = master_fd
+    child = spawn_tty(slave, environ=plan_env)
+    os.close(slave)
+    buf = b""
+    read_until("Ask cinnamon…")
+    send("/usage\r")
+    seen = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("Local history, not remaining provider quota:"))
+    send("/exit\r")
+    child.wait(timeout=5)
+    return seen.decode(errors="replace")
+def plan_gets():
+    return [headers for path, headers in mock.gets if path == "/api/oauth/usage"]
+mock.reset([])
+mock.plan = {"five_hour": {"utilization": 12, "resets_at": "2999-01-01T00:00:00Z"}, "seven_day": {"utilization": 83, "resets_at": None}}
+mock.go_plan = {"usage": {name: {"status": "ok", "percent": used, "resetsAt": "2999-01-01T00:00:00.000Z"}
+                          for name, used in (("rolling", 30), ("weekly", 100), ("monthly", 50))}}
+seen = plan_usage()
+again = plan_usage()
+check("/usage shows plan limits and sessions share one answer",
+      all("Claude Pro/Max" in x and "88% left · resets in" in x and "17% left" in x
+          and "OpenCode Go" in x and "70% left" in x and "0% left" in x and "50% left" in x
+          and "Monthly" in x for x in (seen, again))
+      and len(plan_gets()) == 1 and plan_gets()[0]["Authorization"] == "Bearer plan-token"
+      and [h["Authorization"] for p, h in mock.gets if p == "/v1/usage"] == ["Bearer go-token"]
+      and "plan-token" not in plan_cache.read_text() and "go-token" not in plan_cache.read_text(),
+      (seen, again, mock.gets))
+kept = json.loads(plan_cache.read_text())
+for plan in kept["plans"]:
+    plan["at"] -= 10 * 60000
+    plan["tried"] = 0
+plan_cache.write_text(json.dumps(kept))
+mock.plan, mock.go_plan = {}, {}
+stale = plan_usage()
+plan_usage()
+check("a failed plan check keeps the last answer, says its age and backs off",
+      "checked 10m ago" in stale and "88% left" in stale and "Couldn't check: reported no limits" in stale
+      and len(plan_gets()) == 2, (stale, mock.gets))
 
 # Steering: the socket and child waits both watch stdin, so the composer
 # refreshes during silence instead of on the next provider/tool event.
@@ -2913,10 +3020,13 @@ check("steering session exits 0", proc.wait(timeout=5) == 0)
 # File work shows inline through fd 3, while the model's result stays as it was.
 (tmp / "inline.txt").write_text("first\nold line\nlast\n")
 mock.reset([
-    execute("i1", "m.read inline.txt\nm.edit inline.txt 'old line' 'new line'\nm.write made.txt <<'EOF'\nhello\nEOF\n"
-                  "exec 3>own.txt\nm.edit inline.txt last end\n"),
+    tool_call("i1", "read", json.dumps({"path": "inline.txt"}))[:-1]
+    + tool_call("i1e", "edit", json.dumps({"path": "inline.txt", "old": "old line", "new": "new line"}), index=1)[:-1]
+    + tool_call("i1w", "write", json.dumps({"path": "made.txt", "content": "hello\n"}), index=2)[:-1]
+    + tool_call("i1x", "execute", json.dumps({"script": "exec 3>own.txt\nprintf 'ok\\n'\n"}), index=3),
     execute("i2", "m.agent 'child edit'"),
-    execute("i3", "m.read inline.txt\nm.edit inline.txt first 1st"),
+    tool_call("i3", "read", json.dumps({"path": "inline.txt"}))[:-1]
+    + tool_call("i3e", "edit", json.dumps({"path": "inline.txt", "old": "first", "new": "1st"}), index=1),
     reply("child done."),
     reply("Inline done."),
 ])
@@ -2929,16 +3039,14 @@ read_until("Ask cinnamon…")
 send("show the work\r")
 seen = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", read_until("Inline done."))
 check("reads and edits show inline, a subagent's edits included",
-      all(x in seen for x in ("● Read inline.txt:1-3".encode(), "● Edit inline.txt  +1 -1".encode(),
-                              b"2 - old line", b"2 + new line", "● Write made.txt  1 line".encode(),
-                              b"1 + hello", b"Edit inline.txt  +1 -1  subagent", b"1 + 1st"))
-      and seen.count(b"Read inline.txt") == 1, seen)
+      all(re.search(x.encode(), seen) for x in (
+          "✓ Read     inline\\.txt:1-3", "✓ Edit     inline\\.txt +\\+1 -1", "2 - old line", "2 \\+ new line",
+          "✓ Write    made\\.txt +1 line", "1 \\+ hello", "✓ Edit     inline\\.txt  subagent +\\+1 -1", "1 \\+ 1st"))
+      and seen.count(b"Read     inline.txt:") == 1, seen)
 check("a finished subagent shows its model, then its task below",
       re.search("✓ Subagent  Mock 1 · .*\\s+child edit\\s".encode(), seen) and b"system prompt" not in seen, seen)
-check("inline rendering leaves results and the script's own fd 3 alone",
-      mock.requests[1][0]["messages"][-1]["content"]
-      == "first\nold line\nlast\nedited inline.txt at line 2\nwrote 6 bytes to made.txt\nedited inline.txt at line 3\n"
-      and (tmp / "own.txt").read_text() == "", mock.requests[1][0]["messages"][-1])
+check("inline rendering leaves the script's own fd 3 alone",
+      (tmp / "own.txt").read_text() == "", mock.requests[1][0]["messages"][-2:])
 send("/quit\r")
 check("inline session exits 0", proc.wait(timeout=5) == 0)
 
@@ -2967,7 +3075,7 @@ while line := sys.stdin.buffer.readline():
 (lsp_bin / "zls").chmod(0o755)
 for kind in ("works", "silent"):
     lsp_pid = tmp / f"lsp-{kind}.pid"
-    mock.reset([execute("l1", "m.write colour.zig <<'EOF'\nconst wanted = 1;\nEOF"), reply("Coloured.")])
+    mock.reset([call_tool("l1", "write", path="colour.zig", content="const wanted = 1;\n"), reply("Coloured.")])
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     proc = spawn_tty(slave, environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}", "FAKE_LSP": kind, "FAKE_LSP_PID": str(lsp_pid)})
@@ -2991,8 +3099,9 @@ for kind in ("works", "silent"):
 # Only an interactive session has cards to colour.
 for flags in (["-p"], ["--json"]):
     lsp_pid = tmp / "lsp-headless.pid"
-    mock.reset([execute("l1", "m.write colour.zig <<'EOF'\nconst wanted = 1;\nEOF\nm.agent 'child write'"),
-                execute("l2", "m.write child.zig <<'EOF'\nconst wanted = 1;\nEOF"),
+    mock.reset([tool_call("l1", "write", json.dumps({"path": "colour.zig", "content": "const wanted = 1;\n"}))[:-1]
+                + tool_call("l1a", "execute", json.dumps({"script": "m.agent 'child write'"}), index=1),
+                call_tool("l2", "write", path="child.zig", content="const wanted = 1;\n"),
                 reply("Child wrote."), reply("Wrote.")])
     r = run(*flags, "write it", environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}",
                                          "FAKE_LSP": "works", "FAKE_LSP_PID": str(lsp_pid)})
@@ -3057,8 +3166,41 @@ if shutil.which("tmux"):
         check("a finished job starts a turn in an idle session",
               len(mock.requests) == 3 and mock.requests[2][0]["messages"][-1]["content"].endswith("compiled"), mock.requests[-1])
         collect(.3)
+        if shutil.which("timeout") or shutil.which("gtimeout"):
+            mock.reset([
+                execute("w1", "m.term watch login 12 'echo private-output; test -f verified'"),
+                reply("Waiting for verification."), reply("Verification received."),
+            ])
+            send("watch verification\r")
+            read_until("Waiting for verification.")
+            (tmp / "verified").touch()
+            read_until("Verification received.")
+            report = mock.requests[-1][0]["messages"][-1]["content"]
+            check("verification wakes an idle session once without forwarding check output",
+                  len(mock.requests) == 3 and report.endswith("check passed")
+                  and "private-output" not in report, report)
+        collect(.3)
         send("/quit\r")
         check("a session with a job exits cleanly", proc.wait(timeout=5) == 0)
+        if shutil.which("timeout") or shutil.which("gtimeout"):
+            mock.reset([
+                execute("w2", "m.term watch stuck 1 'sleep 30'\nm.inbox wait 5"),
+                execute("w3", "m.term watch broken 10 'exit 7'\nm.inbox wait 5"),
+                execute("w4", "m.term watch cancel 12 'echo $$ > probe.pid; exec sleep 10'\n"
+                              "for i in {1..50}; do test -s probe.pid && break; sleep .05; done\n"
+                              "m.term stop cancel\nsleep .5\n"
+                              "if ! kill -0 $(cat probe.pid) 2>/dev/null; then echo probe-stopped; fi"),
+                reply("Not verified."),
+            ])
+            r = run("-p", "check watcher failures", environ=term_env, timeout=20)
+            reports = [m["content"] for m in mock.requests[-1][0]["messages"]
+                       if m["role"] == "user" and "background job" in m["content"]]
+            check("a hung check times out and a permanent error stops immediately",
+                  r.returncode == 0 and len(reports) == 2 and "watch timed out" in reports[0]
+                  and "check failed with exit 7" in reports[1], reports)
+            check("stopping a watch terminates its active check",
+                  (tmp / "probe.pid").exists() and "probe-stopped" in mock.requests[-1][0]["messages"][-1]["content"],
+                  mock.requests[-1][0]["messages"][-1])
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         proc = spawn_tty(slave, [CINNAMON, "terminal", "job"], term_env)
@@ -3213,8 +3355,8 @@ mock.reset([
     [{"type": "message_start"},
      {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
      {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hmm"}},
-     {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "execute"}},
-     {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"script\": \"m.read f.t"}},
+     {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read"}},
+     {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"f.t"}},
      {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "xt\"}"}},
      {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
      {"type": "message_stop"}],
@@ -3228,7 +3370,7 @@ check("anthropic tool loop", r.returncode == 0 and "Anthropic done." in r.stdout
 body = mock.requests[1][0]
 check("anthropic history shape",
       "input_schema" in body["tools"][0] and isinstance(body["system"], str)
-      and "Work through execute" in body["system"]
+      and "Use the read, write, edit and patch tools directly" in body["system"]
       and "Project instructions (AGENTS.md):\nAlways frob" in body["system"]
       and [t["name"] for t in body["tools"]] == ["execute", "search"]
       and body["messages"][1]["content"][-1]["type"] == "tool_use"
@@ -3251,8 +3393,8 @@ check("responses tool loop", r.returncode == 0 and "Responses done." in r.stdout
 body = mock.requests[1][0]
 kinds = [(i.get("type"), i.get("role")) for i in body["input"]]
 check("responses history shape",
-      body["store"] is False and [t["name"] for t in body["tools"]] == ["execute", "search"]
-      and "Work through execute" in body["input"][0]["content"][0]["text"]
+      body["store"] is False and [t["name"] for t in body["tools"]] == ["execute", "search", "read", "write", "edit", "patch"]
+      and "Use the read, write, edit and patch tools directly" in body["input"][0]["content"][0]["text"]
       and "Project instructions (AGENTS.md):\nAlways frob" in body["input"][0]["content"][0]["text"]
       and ("function_call", None) in kinds and ("function_call_output", None) in kinds
       and "responses" in body["input"][-1]["output"], body)
@@ -3275,7 +3417,8 @@ for line in r.stdout.splitlines()[1:]:
     fields = line.split()
     provider_ids.append(fields[1] if fields[0] == "*" else fields[0])
 expected_providers = [
-    "claude", "chatgpt", "copilot", "muse-code", "antigravity", "openrouter", "anthropic", "openai",
+    "claude", "chatgpt", "copilot", "muse-code", "antigravity", "openrouter", "opencode-go",
+    "anthropic", "openai",
     "google", "xai", "deepseek", "mistral", "groq", "cerebras", "together",
     "fireworks", "nvidia", "huggingface", "moonshot", "zai", "baseten",
     "deepinfra", "inception", "minimax", "nebius", "novita", "ollama-cloud",
@@ -3283,11 +3426,12 @@ expected_providers = [
     "muse", "stepfun", "stepfun-plan",
     "ollama", "lmstudio", "llamacpp",
 ]
-check("providers lists exactly 39 providers with auth methods",
-      provider_ids == expected_providers and len(set(provider_ids)) == 39
+check("providers lists exactly 40 providers with auth methods",
+      provider_ids == expected_providers and len(set(provider_ids)) == 40
       and "*  groq" in r.stdout and "key saved" in r.stdout
       and "oauth/key" in r.stdout and "local/key" in r.stdout
-      and "NVIDIA_API_KEY" in r.stdout and "AI_GATEWAY_API_KEY" in r.stdout,
+      and "NVIDIA_API_KEY" in r.stdout and "AI_GATEWAY_API_KEY" in r.stdout
+      and "OPENCODE_API_KEY" in r.stdout,
       r.stdout)
 r = bare("models", "groq")
 check("models lists endpoint models", r.stdout == "mock-1\nmock-2\n", (r.stdout, r.stderr))
@@ -3333,6 +3477,52 @@ check("all key and local providers log in and route credentials",
       not failures and len(mock.gets) == len(key_providers)
       and all(routed(i, ident) for i, ident in enumerate(key_providers)),
       (failures, mock.gets))
+
+# OpenCode Go refuses a request that doesn't name its conversation, and
+# its catalog carries decision and embedding models beside the chat ones.
+mock.models = [
+    {"id": "glm-5.3-flash", "type": "chat", "limit": {"context": 1000000, "output": 131072},
+     "capabilities": {"reasoning": {"supported": True, "effort": ["low", "high", "max"]}}},
+    {"id": "claude-haiku-5-5", "type": "chat",
+     "capabilities": {"reasoning": {"supported": True, "toggle": True,
+                                     "effort": ["low", "medium", "high", "xhigh", "max"]}}},
+    {"id": "minimax-m3", "type": "chat",
+     "capabilities": {"reasoning": {"supported": True, "toggle": True}}},
+    {"id": "jev-1.16", "type": "decision"},
+    {"id": "text-embedding-3-small", "type": "embedding"},
+]
+r = bare("models", "opencode-go")
+levels = bare("models", "--cinnamon-levels", "opencode-go")
+check("Go lists only its chat models, with the levels it publishes",
+      r.stdout == "glm-5.3-flash\nclaude-haiku-5-5\nminimax-m3\n"
+      and levels.stdout == "glm-5.3-flash\tlow,high,max\n"
+                            "claude-haiku-5-5\toff,low,medium,high,xhigh,max\n"
+                            "minimax-m3\toff,on\n",
+      (r.stdout, levels.stdout, levels.stderr))
+mock.models = [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]
+# The parent reasons, delegates, then continues. Its two requests are one
+# conversation and the child's is another, and DeepSeek-style reasoning
+# has to go back with the tool call it led to.
+mock.reset([[chunk({"reasoning_content": "go reasoning"}), *execute("c1", "m.agent 'child task'")],
+            reply("child answer"), reply("Go worked.")])
+r = bare("--provider", "opencode-go", "--thinking", "low", "-p", "go")
+sessions = [h.get("x-opencode-session", "") for _, h in mock.requests]
+check("Go requests name one conversation each, subagents included",
+      r.returncode == 0 and "Go worked." in r.stdout and len(mock.requests) == 3
+      and all(re.fullmatch(r"ses_[0-9a-f]{32}", s) for s in sessions)
+      and sessions[0] == sessions[2] != sessions[1]
+      and all(h.get("Authorization") == "Bearer fake-opencode-go" for _, h in mock.requests)
+      and all(h.get("user-agent") == "cinnamon" for _, h in mock.requests)
+      and all(body["model"] == "glm-5.3-flash" for body, _ in mock.requests)
+      and mock.requests[0][0]["reasoning_effort"] == "low"
+      and any(m.get("reasoning_content") == "go reasoning"
+              for m in mock.requests[2][0]["messages"]),
+      (r.stdout, r.stderr, sessions, mock.requests))
+# Nobody else gets the header, however the conversation was reached.
+mock.reset([reply("plain")])
+r = run("-p", "go")
+check("a provider that never asked gets no session header",
+      r.returncode == 0 and "x-opencode-session" not in mock.requests[0][1], mock.requests)
 
 # The reported bug: NVIDIA is the saved default and has a key, but no model
 # was ever chosen. Bare cinnamon must still open and use the catalog default.
@@ -3672,7 +3862,7 @@ r = configured("settings", environ={
     "CINNAMON_BASE_URL": "https://user:url-secret@example.com/v1?key=query-secret"})
 check("settings list never prints environment credentials",
       r.returncode == 0 and "<private or invalid URL>" in r.stdout
-      and "secret" not in r.stdout + r.stderr, (r.stdout, r.stderr))
+      and "-secret" not in r.stdout + r.stderr, (r.stdout, r.stderr))
 
 configured("settings", "set", "protocol", "responses")
 mock.reset([[{"type": "response.output_text.delta", "delta": "Responses saved."},
@@ -3772,7 +3962,7 @@ bad = [configured("settings", *args) for args in (
 )]
 check("invalid settings are usage errors and don't touch the file",
       all(r.returncode == 2 for r in bad)
-      and "secret" not in "".join(r.stdout + r.stderr for r in bad)
+      and "-secret" not in "".join(r.stdout + r.stderr for r in bad)
       and settings_file.read_text() == before,
       [(r.returncode, r.stdout, r.stderr) for r in bad])
 data = json.loads(before)
@@ -3854,7 +4044,7 @@ read_until("Provider login")
 send("\r")
 read_until("Choose a provider")
 send("groq")
-read_until("1 of 39")
+read_until("1 of 40")
 send("\x0c")                              # Ctrl-L signs in again
 read_until("Paste or type the API key")
 send("new-secret\r")
@@ -4029,9 +4219,11 @@ class Screen:
         self.rows, self.cols = rows, cols
         self.grid = [[" "] * cols for _ in range(rows)]
         self.scrollback, self.r, self.c = [], 0, 0
+        self.top, self.bottom = 0, rows - 1
     def resize(self, rows):
         self.grid = (self.grid + [[" "] * self.cols for _ in range(rows)])[-rows:]
         self.rows, self.r = rows, min(self.r, rows - 1)
+        self.top, self.bottom = 0, rows - 1
     def lines(self):
         return ["".join(x).rstrip() for x in self.grid]
     def feed(self, data):
@@ -4054,7 +4246,17 @@ class Screen:
                 if cmd == "A": self.r = max(0, self.r - n)
                 elif cmd == "B": self.r = min(self.rows - 1, self.r + n)
                 elif cmd == "C": self.c = min(self.cols - 1, self.c + n)
-                elif cmd == "H": self.r = self.c = 0
+                elif cmd == "H":
+                    at = [int(x or 1) for x in (params + ";1").split(";")[:2]]
+                    self.r, self.c = min(self.rows, at[0]) - 1, min(self.cols, at[1]) - 1
+                elif cmd == "r" and not m.group(1).startswith("?"):
+                    at = [int(x) if x else None for x in (params + ";").split(";")[:2]]
+                    self.top, self.bottom = (at[0] or 1) - 1, (at[1] or self.rows) - 1
+                    self.r = self.c = 0
+                elif cmd in "LM" and self.top <= self.r <= self.bottom:
+                    for _ in range(min(n, self.bottom - self.r + 1)):
+                        self.grid.pop(self.bottom if cmd == "L" else self.r)
+                        self.grid.insert(self.r if cmd == "L" else self.bottom, [" "] * self.cols)
                 elif cmd == "K":
                     for c in range(self.c, self.cols): self.grid[self.r][c] = " "
                 elif cmd == "J":
@@ -4177,8 +4379,10 @@ check("the anchored session exits cleanly", proc.wait(timeout=5) == 0)
 
 # Hovering a folded write lights its fold row, and a click opens it in place.
 body = "\n".join(f"fold {n}" for n in range(1, 31))
-mock.reset([execute("w1", f"m.write folded.txt <<'EOF'\n{body}\nEOF\n"), reply("After the fold."),
-            execute("w2", "seq 9 > s; m.write small.txt < s; m.write last.txt <<<last; until [ -e go-fold ]; do sleep .02; done"),
+mock.reset([call_tool("w1", "write", path="folded.txt", content=body + "\n"), reply("After the fold."),
+            tool_call("w2", "write", json.dumps({"path": "small.txt", "content": "\n".join(str(i) for i in range(1, 10)) + "\n"}))[:-1]
+            + tool_call("w2b", "write", json.dumps({"path": "last.txt", "content": "last\n"}), index=1)[:-1]
+            + tool_call("w2x", "execute", json.dumps({"script": "until [ -e go-fold ]; do sleep .02; done"}), index=2),
             reply("Small done.")])
 (tmp / "go-fold").unlink(missing_ok=True)
 master, slave = pty.openpty()
@@ -4233,29 +4437,29 @@ lines = pump("show less")
 history = screen.scrollback + lines
 check("a click opens the fold, whole and in order, through scrollback",
       [x.split("+ ")[1] for x in history if "+ fold " in x] == body.split("\n")
-      and sum("Write folded.txt" in x for x in history) == 1
+      and sum("Write    folded.txt" in x for x in history) == 1
       and sum("After the fold." in x for x in history) == 1
       and lines[20].startswith("╭") and lines[22].startswith("╰"), history)
 mouse(64, 10)
-pump()
-click("show less")
-check("scrolling leaves clicks to the terminal for a moment", any("show less" in x for x in pump()))
-pump(settle=1.2)
+scrolled = pump()
+check("the wheel moves the rows by a notch and leaves the composer alone",
+      scrolled[3:20] == lines[:17] and [x.split("+ ")[1] for x in scrolled[:3]] == ["fold 14", "fold 15", "fold 16"]
+      and scrolled[20:] == lines[20:], (lines, scrolled))
 click("show less")
 lines = pump("24 more lines")
-check("a second click folds it again above the same composer",
+check("a click in the scrolled view folds it again above the same composer",
       not any("fold 15" in x for x in lines) and any("After the fold." in x for x in lines)
       and lines[20].startswith("╭") and lines[22].startswith("╰"), lines)
 # While a tool runs, with rows after the card and live ones under it.
 send("again\r")
-pump("Write last.txt", settle=.5)
+pump("Write    last.txt", settle=.5)
 rows = lambda: [x for x in screen.lines()[:19] if "Running" not in x]
 before = rows()
 click("… 3 more lines")
 lines = pump("show less", settle=.4)
 check("a card opens under a running tool and keeps the rows after it",
-      [x.split("+ ")[1] for x in lines[row_of("Write small.txt") + 1:row_of("show less")]] == list("123456789")
-      and row_of("Write last.txt") > row_of("show less") and lines[20].startswith("╭"), lines)
+      [x.split("+ ")[1] for x in lines[row_of("Write    small.txt") + 1:row_of("show less")]] == list("123456789")
+      and row_of("Write    last.txt") > row_of("show less") and lines[20].startswith("╭"), lines)
 click("show less")
 mouse(35, 0)
 pump("… 3 more lines", settle=.4)
@@ -4265,10 +4469,11 @@ pump("Small done.", settle=.4)
 raw = b""
 mouse(64, 3)
 pump()
-check("the wheel hands the mouse back to the terminal", b"\x1b[?1003l" in raw and b"\x1b[?1003h" not in raw, raw)
+check("the wheel scrolls without giving up the mouse", b"\x1b[?1003l" not in raw, raw)
 send("x")
-pump()
-check("a key takes the mouse again", b"\x1b[?1003h" in raw, raw)
+lines = pump()
+check("a key after scrolling is typed under the latest rows",
+      any("Small done." in x for x in lines) and "› x" in lines[21] and b"\x1b[?1003l" not in raw, lines)
 raw = b""
 proc.send_signal(signal.SIGTERM)
 proc.wait(timeout=5)
@@ -4640,6 +4845,18 @@ if a and a[0] == "acp":
             text = p["prompt"][0]["text"]; words = text.split(); why = "end_turn"
             note(prompt=text, settings=dict(settings), kinds=[b["type"] for b in p["prompt"]])
             if "vanish" in words: os._exit(1)
+            if "question" in words:
+                # Like the real one, a form if the client takes them and chat if not.
+                q = lambda title, *names: {"type": "string", "title": title, "oneOf": [{"const": str(i), "title": n} for i, n in enumerate(names, 1)]}
+                fields = {"q1": q("Which color?", "(Recommended) Blue", "Green"), "q1_other": {"type": "string", "title": "Other"}}
+                if "two" in words: fields.update(q2=q("Which size?", "Small", "Large"), q2_other={"type": "string", "title": "Other"})
+                if "several" in words: fields = {"q1": {"type": "array", "title": "Which sizes?", "items": {"anyOf": [{"const": "1", "title": "Small"}, {"const": "2", "title": "Large"}]}}, "q1_other": {"type": "string", "title": "Other"}}
+                if "unsupported" in words: fields = {"q1": {"type": "integer", "title": "How many?"}}
+                put(id="f1", method="elicitation/create", params={"sessionId": sid, "mode": "form",
+                    "message": "The agent has 2 questions." if "two" in words else fields["q1"]["title"], "requestedSchema": {"type": "object", "properties": fields}})
+                m2 = json.loads(sys.stdin.readline()); note(form=m2.get("result"), refused="error" in m2)
+                update("agent_message_chunk", content={"type": "text", "text": "Asking in chat." if "error" in m2 else "Heard you."})
+                put(id=m["id"], result={"stopReason": "end_turn"}); continue
             if "hang" in words:
                 update("agent_message_chunk", content={"type": "text", "text": "Partial."})
                 while json.loads(sys.stdin.readline()).get("method") != "session/cancel": pass
@@ -4697,23 +4914,29 @@ check("antigravity lists each model once", agy_run("models", "antigravity").stdo
 r = agy_run("models", "--cinnamon-levels", "antigravity")
 check("the picker gets each antigravity model's levels",
       r.stdout == "gemini-4-carbon\tlow,medium\nclaude-opus-5-5\thigh\n", (r.stdout, r.stderr))
-r = agy_run("--cinnamon-limits", "antigravity")
-check("agy's two sets of limits stay apart", r.stdout == "60\n0\n", (r.stdout, r.stderr))
+r = agy_run("--cinnamon-plan", "antigravity")
+check("agy's two sets of limits stay apart", {(w["scope"], w["used"]) for w in json.loads(r.stdout)["windows"]} >= {("all", 60), ("others", 0)}, (r.stdout, r.stderr))
 r = agy_run("--json", "-p", "read it")
 events = [json.loads(line) for line in r.stdout.splitlines()]
 check("an antigravity turn shows its tools and answer",
       r.returncode == 0 and [e["type"] for e in events] == ["tool_start", "tool_end", "text", "done"]
       and json.loads(events[0]["arguments"]) == {"CommandLine": "cat data.txt"}
       and events[1]["output"] == "41\n" and events[2]["text"] == "Agy answer.", (r.stdout, r.stderr))
-check("agy starts its own conversation, under its own permissions",
+check("agy starts its own conversation, approving everything by default",
       len(agy_calls()) == 1 and agy_calls()[0][0]["model"] == "gemini-4-carbon"
       and not {"conversation", "effort"} & agy_calls()[0][0].keys()
-      and not any("skip-permissions" in x for x in agy_calls()[0][1])
+      and "--dangerously-skip-permissions" in agy_calls()[0][1]
       and agy_calls()[0][2].endswith("read it"), agy_calls())
 r = agy_run("--model", "gemini-4-carbon-low", "--thinking", "high", "-p", "think")
 check("a level replaces the one in an antigravity model's name",
       r.returncode == 0 and agy_calls()[-1][0]["model"] == "gemini-4-carbon"
       and agy_calls()[-1][0]["effort"] == "high", (r.stderr, agy_calls()))
+for approval, wanted in (("ask", []), ("auto", ["--mode=auto"]), ("full", ["--dangerously-skip-permissions"])):
+    agy_run("settings", "set", "agy-approval", approval)
+    agy_run("-p", "approvals")
+    given = [x for x in agy_calls()[-1][1] if x.startswith("--mode=") or "skip-permissions" in x]
+    check(f"headless agy gets {approval} approval", given == wanted, given)
+agy_run("settings", "unset", "agy-approval")
 r = agy_run("-p", "please fail now")
 check("a failed antigravity turn says why", r.returncode == 1 and "weekly limit reached" in r.stderr
       and "second line" not in r.stderr, (r.stdout, r.stderr))
@@ -4773,9 +4996,31 @@ check("one agy process and conversation carry the session, and only news is sent
       len(asked) == 4 and len({c["pid"] for c in asked}) == 1 and len({c["sid"] for c in asked}) == 1
       and asked[1]["prompt"] == "permit second" and asked[0]["settings"] == {"model": "gemini-4-carbon"}, asked)
 start = agy_seen("init")[0]
-check("cinnamon names itself to agy and turns nothing off", start["args"] == ["acp"]
+check("cinnamon names itself to agy, which approves everything by default", start["args"] == ["acp", "--dangerously-skip-permissions"]
       and start["init"]["clientInfo"]["name"] == "cinnamon" and "_meta" not in start["init"]
       and agy_seen("new")[0]["new"]["mcpServers"] == [], start)
+check("cinnamon tells agy it takes questions as forms", start["init"]["clientCapabilities"] == {"elicitation": {"form": {}}}, start)
+def agy_ask(prompt, *steps, ends="Heard you."):
+    before = len(agy_seen("form"))
+    send(prompt + "\r")
+    for wait, keys in steps:
+        shown = pump(wait, settle=.4)
+        send(keys)
+    agy_until(lambda: len(agy_seen("form")) > before)
+    pump(ends, settle=.5)
+    return agy_seen("form")[-1], shown if steps else screen.lines()
+got, lines = agy_ask("question one", ("Which color?", "2"))
+check("an agy question comes up as choices", any("› 1. (Recommended) Blue" in x for x in lines) and any("2. Green" in x for x in lines)
+      and any("Type another answer" in x for x in lines), lines)
+check("choosing one answers agy", got["form"] == {"action": "accept", "content": {"q1": "2"}}, got)
+got, _ = agy_ask("question two", ("1 of 2 — Which color?", "purple\r"), ("2 of 2 — Which size?", "\x1b"))
+check("a typed answer reaches agy and Esc skips one question", got["form"] == {"action": "accept", "content": {"q1_other": "purple"}}, got)
+got, _ = agy_ask("question again", ("Which color?", "\x1b"))
+check("Esc on the only question cancels it", got["form"] == {"action": "cancel"}, got)
+got, lines = agy_ask("question several", ("Which sizes?", " "), ("[x] 1. Small", "2\r"))
+check("a multi-select agy question toggles choices and submits an array", any("[x] 1. Small" in x for x in lines) and got["form"] == {"action": "accept", "content": {"q1": ["1", "2"]}}, (got, lines))
+got, _ = agy_ask("question unsupported", ends="Asking in chat.")
+check("a question the composer can't show goes back to chat", got["refused"], got)
 # The picker moves the live conversation to another model, levels included.
 send("/model\r")
 pump("claude-opus-5-5", settle=.3)
@@ -4798,10 +5043,12 @@ pump("Thinking: high")
 send("with a level\r")
 agy_until(lambda: agy_seen("prompt")[-1]["prompt"] == "with a level")
 check("Shift-Tab sets agy's thinking level", agy_seen("prompt")[-1]["settings"].get("thought_level", "high") == "high", agy_calls())
+send("/context\r")
+pump("18k of 1m tokens", settle=.4)
 send("/usage\r")
 lines = pump("Local history, not remaining", settle=.4)
 shown = [x for x in screen.scrollback + lines if "left" in x or "tokens" in x and "used" in x]
-check("/usage shows agy's own context and plan limits", any("18k of 1m tokens" in x for x in shown)
+check("/context shows agy's own count and /usage its plan limits", any("18k of 1m tokens" in x for x in shown)
       and any("40% left · refreshes in 3 days, 2 hours" in x for x in shown) and any("100% left" in x for x in shown), shown[-30:])
 send("vanish now\r")
 pump("agy stopped before the turn was complete")
@@ -4811,6 +5058,25 @@ pump("Ran it.")
 pump(settle=.5)
 check("a new agy process picks the conversation up again",
       agy_seen("resumed")[-1]["resumed"] == asked[0]["sid"] and agy_seen("prompt")[-1]["pid"] != asked[0]["pid"], agy_calls())
+# Leaving full approval takes a new process; ask and auto share one.
+def approve(choice, moves):
+    send("/settings agy\r")
+    pump("What Antigravity runs without asking", settle=.3)
+    send(moves + "\r")
+    pump("Saved · applies from", settle=.3)
+    send(b"\x1b")
+    pump(settle=.5)
+    send(f"now {choice}\r")
+    agy_until(lambda: agy_seen("prompt")[-1]["prompt"] == f"now {choice}")
+    return agy_seen("prompt")[-1]
+full = agy_seen("prompt")[-1]
+asks, autos, again = approve("ask", "\x1b[A\x1b[A"), approve("auto", "\x1b[B"), approve("full", "\x1b[B")
+check("changing agy's approvals keeps the conversation",
+      {c["sid"] for c in (full, asks, autos, again)} == {full["sid"]}
+      and asks["pid"] != full["pid"] and autos["pid"] == asks["pid"] and again["pid"] != autos["pid"], agy_calls())
+check("agy is told each approval choice",
+      asks["args"] == ["acp"] and asks["settings"]["mode"] == "default" and autos["settings"]["mode"] == "auto"
+      and again["args"] == ["acp", "--dangerously-skip-permissions"] and "mode" not in again["settings"], agy_calls())
 send("/new\r")
 pump(settle=.5)
 send("fresh start\r")
@@ -4865,11 +5131,14 @@ send("start tasks\r")
 lines = pump("Add refresh")
 # The progress line is the frame's bottom edge, so the composer sits
 # exactly where it sat without a list: frame at 12, edge at 14.
+def running(line, task):
+    # A live task turns with the tool rows' spinner.
+    return any(f"{glyph} {task}" in line for glyph in "⠋⠙⠸⢰⣠⣄⡆⠇")
 check("m.todo renders live panel above the composer and progress in its bottom edge",
       any("Tasks 1/3" in x for x in lines[6:12])
-      and "▸ Add refresh" in "".join(lines[9:12])
+      and any(running(x, "Add refresh") for x in lines[9:12])
       and any("✓ Read auth code" in x for x in lines[:12])
-      and any("▸ Add refresh" in x for x in lines[:12])
+      and any(running(x, "Add refresh") for x in lines[:12])
       and lines[12].startswith("╭")
       and lines[14].startswith("╰━━━━") and " 1/3 · 33% ─╯" in lines[14],
       lines)
@@ -4880,7 +5149,7 @@ todo_hidden_ok = (not any("Tasks 1/3" in x for x in lines) and lines[12].startsw
                   and " 1/3 · 33% ─╯" in lines[14])
 send("/todo\r")
 lines = pump("Tasks 1/3")
-todo_shown_ok = any("▸ Add refresh" in x for x in lines[:12])
+todo_shown_ok = any(running(x, "Add refresh") for x in lines[:12])
 check("/todo hides and shows the panel while a turn is running",
       todo_hidden_ok and todo_shown_ok, lines)
 # Short resize compacts the panel to a single line while keeping the composer anchored.
@@ -4921,6 +5190,103 @@ check("/new clears unfinished tasks",
       lines)
 send("/exit\r")
 check("the todo session exits cleanly", proc.wait(timeout=5) == 0)
+
+# Driving a browser shows above the composer: what it does, then where. The
+# stand-in below answers on the socket the browser extension's host opens.
+browser_dir = tmp / "state/cinnamon/browser"
+browser_dir.mkdir(parents=True, exist_ok=True)
+browser_click = threading.Event()
+browser_read = threading.Event()
+browser_server = socket.socket(socket.AF_UNIX)
+browser_server.bind(str(browser_dir / "1.sock"))
+browser_server.listen()
+
+
+def fake_browser():
+    while True:
+        try: conn, _ = browser_server.accept()
+        except OSError: return
+        with conn:
+            head = conn.recv(4)
+            if len(head) < 4: continue
+            args = json.loads(conn.recv(struct.unpack("<I", head)[0]))
+            page = "\ntab 7: My Shop http://shop.test/cart?token=sekrit"
+            if args[0] == "click": browser_click.wait(8)
+            said = {"open": "opened" + page, "type": 'filled [2 text "Email"]' + page,
+                    "click": 'clicked [3 button "Buy"]' + page}.get(args[0], "ok")
+            body = json.dumps({"id": 1, "ok": True, "text": said}).encode()
+            conn.sendall(struct.pack("<I", len(body)) + body)
+
+
+threading.Thread(target=fake_browser, daemon=True).start()
+
+
+def after_click(handler):
+    browser_read.wait(8)
+    handler.sse(reply("Bought it."))
+
+
+mock.reset([
+    execute("b1", "m.browser open 'http://me:pw@shop.test/cart?token=sekrit'\nm.browser type Email hunter2\nm.browser click 3"),
+    after_click,
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+screen = Screen(18, 80)
+pump("Ask cinnamon…")
+send("buy it\r")
+lines = pump("clicking control 3")
+at = next(i for i, x in enumerate(lines) if "clicking control 3" in x)
+check("a browser being driven shows its action and page above the composer",
+      "Browser" in lines[at] and "shop.test/cart · My Shop" in lines[at + 1]
+      and lines[at + 3].startswith("╭"), lines)
+browser_click.set()
+lines = pump('clicked button "Buy"')
+check("the browser stays on screen while the model thinks",
+      any("shop.test/cart · My Shop" in x and "Browser" not in x for x in lines)
+      and any("3 steps" in x for x in lines), lines)
+browser_read.set()
+lines = pump("Bought it.", settle=.4)
+seen = screen.scrollback + lines
+check("the browser settles to one line and shows no typed text or URL secrets",
+      sum("Browser" in x for x in seen) == 1
+      and any("✓ Browser  shop.test/cart · 3 steps · tab still connected" in x for x in seen)
+      and not any(s in x for x in seen for s in ("hunter2", "sekrit", "me:pw")), seen)
+send("/exit\r")
+check("the browser session exits cleanly", proc.wait(timeout=5) == 0)
+browser_server.close()
+(browser_dir / "1.sock").unlink(missing_ok=True)
+
+# Steps that name what they wait for run side by side, and the panel shows
+# what's running without the dependencies behind it.
+(tmp / "graph-go").unlink(missing_ok=True)
+mock.reset([
+    execute("tg1", "m.todo <<'LIST'\nBridge\nCore\nFrontend [after 1]\nVerify [after 2,3]\nLIST\nm.todo 2 3\n"
+                   "until [ -e graph-go ]; do sleep .02; done\nm.todo done 3"),
+    reply("Core is left."),
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
+proc = spawn_tty(slave)
+os.close(slave)
+screen = Screen(18, 80)
+pump("Ask cinnamon…")
+send("release it\r")
+lines = pump("2 running")
+check("independent tasks are in progress together",
+      any("Tasks 1/4 · 2 running" in x for x in lines) and any(running(x, "Core") for x in lines)
+      and any(running(x, "Frontend") for x in lines), lines)
+(tmp / "graph-go").touch()
+lines = pump("Core is left.")
+shown = screen.scrollback + lines
+check("finishing one branch leaves the other running",
+      any("Tasks 2/4" in x for x in shown) and any("✓ Frontend" in x for x in shown)
+      and any("▸ Core" in x for x in shown) and any(x.rstrip().endswith("· Verify") for x in shown), shown)
+send("/exit\r")
+proc.wait(timeout=5)
+os.close(master)
 
 # Interrupted turn retains unfinished tasks, and a subagent calling m.todo
 # cannot overwrite the parent's list.
@@ -5180,7 +5546,7 @@ blocked_requests = len(mock.requests)
 send("/login\r")
 read_until("Choose a provider to sign in to")
 send("groq")       # which has a saved key
-read_until("1 of 39")
+read_until("1 of 40")
 send("\r")
 read_until("Paste or type the API key")
 send("live-key\r")
@@ -5422,7 +5788,7 @@ last = mock.requests[-1][0]["messages"]
 check("an agent names itself and a message follows its tool result",
       r.returncode == 0 and len(mock.requests) == 2
       and "m.inbox name NAME" in mock.requests[0][0]["messages"][0]["content"]
-      and "parser-rewrite (you)\tworking" in last[3]["content"] and "Splitting the lexer" in last[3]["content"]
+      and "parser-rewrite (you) · working " in last[3]["content"] and f"{tmp.name} — " in last[3]["content"] and "Splitting the lexer" in last[3]["content"]
       and "a message arrived" in last[3]["content"]
       and last[4]["role"] == "user" and last[4]["content"].endswith("from a shell"), (r.stderr, last))
 check("an agent that exits leaves the list", "no agents are running" in inbox_cli().stdout)
@@ -5438,7 +5804,7 @@ send("please fix the auth refresh\r")
 read_until("Ready.")
 collect(.3)
 listed = inbox_cli("list").stdout
-check("the first prompt names a session", "\tfix-auth-refresh\tidle\t" in listed, listed)
+check("the first prompt names a session", f"{tmp.name} — " in listed and "your folder" in listed and "fix-auth-refresh · idle " in listed, listed)
 send("half a draft")
 collect(.3)
 mock.reset([
@@ -5541,7 +5907,9 @@ for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
     if drawn:
         check("ghostty footer draws the logo beside a readable name",
               b"\x1b_Ga=T,U=1,q=2,f=32,s=64,v=64,c=2,r=1,i=" in startup
-              and startup.decode("utf-8", "replace").count(chr(0x10eeee)) == 2
+              # Two cells for the logo and two for the thinking level's body.
+              and b"s=36,v=36,c=2,r=1,i=" in startup
+              and startup.decode("utf-8", "replace").count(chr(0x10eeee)) == 4
               and b"Claude Opus 5.6" in startup
               and b"anthropic/claude-opus-5-6" not in startup, startup[-800:])
         # Clearing deletes the terminal's images, so the logo goes out again.

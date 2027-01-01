@@ -11,18 +11,17 @@
 //! using agy's credentials outside it, modifying or bypassing it, serving
 //! it as a raw model to an outside agent loop, or sharing an account. So
 //! nothing here may read agy's sign-in, turn its tools off, answer its
-//! tool calls from cinnamon's loop, replace its prompt, or approve something
-//! the user didn't.
+//! tool calls from cinnamon's loop, or replace its prompt.
 //!
-//! A session with a user in it goes through `agy_acp.zig`, where agy can
-//! ask for permission. Everything else runs headless, here, where agy
-//! refuses whatever its settings don't already allow.
+//! What agy may do without asking is the user's `agy-approval` setting,
+//! passed on through agy's own flag and modes. A session with a user in it
+//! goes through `agy_acp.zig`, where agy can ask. Everything else runs
+//! headless, here, where agy 1.6.7 runs ordinary commands whatever it's set to.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const posix = std.posix;
+const platform = @import("platform");
 const Output = @import("../ui/output.zig").Output;
 const inbox = @import("../agent/inbox.zig");
 const json = @import("../core/json.zig");
@@ -35,6 +34,13 @@ const string = muse.string;
 const Result = muse.Result;
 
 pub const id = "antigravity";
+
+/// What agy runs without asking: what its own settings allow, what its
+/// reviewer finds safe, or everything, as cinnamon's own tools do.
+pub const Approval = enum { ask, auto, full };
+
+/// agy's own switch for `full`. It only works at launch.
+pub const approve_all = "--dangerously-skip-permissions";
 
 pub const not_installed = "the agy command isn't installed; get the Antigravity CLI from https://antigravity.google, then run cmn login antigravity";
 
@@ -75,6 +81,8 @@ pub const Limit = struct {
     used: u8,
     /// "3 days, 2 hours", when agy says.
     refresh: []const u8 = "",
+    /// ISO-8601 UTC reset timestamp from agy, when present.
+    reset_time: []const u8 = "",
 };
 
 /// Whether a model spends the limits Gemini models don't.
@@ -111,19 +119,11 @@ fn parseLimits(arena: Allocator, text: []const u8) ![]const Limit {
                 .others = !std.mem.startsWith(u8, string(bucket, "id") orelse "", "gemini"),
                 .used = @intFromFloat(@ceil(std.math.clamp(1 - left, 0, 1) * 100)),
                 .refresh = if (std.mem.find(u8, about, mark)) |at| std.mem.trimEnd(u8, about[at + mark.len ..], ". ") else "",
+                .reset_time = string(bucket, "reset_time") orelse "",
             });
         }
     }
     return out.items;
-}
-
-/// The fullest limit a kind of model is under, or null without a report.
-pub fn fullest(all: []const Limit, others: bool) ?u8 {
-    var most: ?u8 = null;
-    for (all) |limit| if (limit.others == others) {
-        most = @max(most orelse 0, limit.used);
-    };
-    return most;
 }
 
 const depths = [_]Level{ .low, .medium, .high, .xhigh, .max };
@@ -171,6 +171,7 @@ pub const Turn = struct {
     /// Who this agent is to the inbox; empty without one.
     agent_id: []const u8 = "",
     level: Level = .auto,
+    approval: Approval = .full,
 
     /// cinnamon's own binary and this agent's name, for agy's shell to reach
     /// the inbox with, then `agy` itself.
@@ -178,7 +179,7 @@ pub const Turn = struct {
         return std.mem.concat(arena, []const u8, &.{ &.{
             "env",
             try std.fmt.allocPrint(arena, inbox.id_variable ++ "={s}", .{turn.agent_id}),
-            try std.fmt.allocPrint(arena, inbox.exe_variable ++ "=/proc/{d}/exe", .{linux.getpid()}),
+            try std.fmt.allocPrint(arena, inbox.exe_variable ++ "={s}", .{try platform.exePath(arena)}),
             "agy",
         }, args });
     }
@@ -187,13 +188,16 @@ pub const Turn = struct {
 pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) !void {
     // A prompt can be larger than argv allows, and a file can't fill up
     // the way a pipe can while agy is still starting.
-    const fd = try posix.memfd_create("cinnamon-agy", linux.MFD.CLOEXEC);
-    defer _ = linux.close(fd);
-    const path = try std.fmt.allocPrint(arena, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try message(arena, turn) });
+    const prompt: platform.Handoff = try .init(arena, io, "cinnamon-agy", try message(arena, turn));
+    defer prompt.deinit(io);
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, try turn.command(arena, &.{ "--input-format=stream-json", "--output-format=stream-json", "--disable-slash-commands" }));
+    switch (turn.approval) {
+        .ask => {},
+        .auto => try argv.append(arena, "--mode=auto"),
+        .full => try argv.append(arena, approve_all),
+    }
     // A model that names its level refuses a different `--effort`.
     const model = if (turn.level == .auto) turn.model else splitLevel(turn.model)[0];
     try argv.append(arena, try std.fmt.allocPrint(arena, "--model={s}", .{model}));
@@ -201,7 +205,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     if (turn.conversation) |name| try argv.append(arena, try std.fmt.allocPrint(arena, "--conversation={s}", .{name}));
 
     var stream: Stream = .{ .arena = arena, .out = out, .result = result };
-    const stdin: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    const stdin: Io.File = .{ .handle = prompt.fd, .flags = .{ .nonblocking = false } };
     const ended = try muse.drive(arena, io, argv.items, stdin, turn.own_group, out, &stream);
     if (result.completed) return;
     if (ended.missing()) {
@@ -263,12 +267,14 @@ const Stream = struct {
             r.session = string(root, "conversation_id") orelse r.session;
             s.cwd = string(body, "cwd") orelse "";
         } else if (eql(kind, "step_update")) {
-            if (member(body, "usage")) |u| s.usage(u);
             // A subagent's steps are numbered on their own, and its text
-            // isn't the answer.
-            if (r.session) |mine| if (string(body, "conversation_id")) |theirs| if (!eql(mine, theirs)) return;
+            // isn't the answer. Its usage still belongs on the bill, but
+            // not in the main model's reasoning count.
+            const mine = if (r.session) |session| if (string(body, "conversation_id")) |theirs| eql(session, theirs) else true else true;
+            if (member(body, "usage")) |u| s.usage(u, mine);
+            if (!mine) return;
             const step = string(body, "step_type") orelse return;
-            if (eql(step, "tool")) return s.tool(body);
+            if (eql(step, "tool") or eql(step, "subagent")) return s.tool(body);
             if (!eql(step, "agent_response")) return;
             const delta = string(body, "text_delta") orelse return;
             // Every reply ends in a newline of its own.
@@ -300,7 +306,7 @@ const Stream = struct {
         const raw = string(body, "tool_name") orelse string(info, "name") orelse "tool";
         const name = label(raw);
         const call = try std.fmt.allocPrint(s.arena, "step-{d}", .{index.integer});
-        const params = member(info, "parameters");
+        const params = member(info, "parameters") orelse firstSubagent(body);
         if (!(try s.active.getOrPut(s.arena, index.integer)).found_existing) {
             s.result.tool_calls += 1;
             s.result.text.clearRetainingCapacity();
@@ -312,19 +318,40 @@ const Stream = struct {
             } });
         }
         const state = string(body, "state") orelse "";
+        const is_subagent = eql(string(body, "step_type") orelse "", "subagent") or eql(raw, "invoke_subagent");
+        if (is_subagent and (eql(state, "ACTIVE") or eql(state, "DONE") or state.len == 0)) try s.pinSubagents(call, body, params);
         if (eql(state, "ACTIVE")) return;
         _ = s.active.remove(index.integer);
         var ok = eql(state, "DONE");
         var output = string(info, "output") orelse "";
         if (member(info, "error")) |e| output = string(e, "message") orelse output;
-        if (eql(raw, "run_command")) output = try shellOutput(s.arena, output, &ok);
+        if (eql(raw, "run_command")) output = try shellOutput(s.arena, output, null, &ok);
+        if (!ok) s.out.unpinAgent(call);
         try s.out.emit(.{ .tool_end = .{ .id = call, .name = name, .ok = ok, .output = output } });
         if (s.active.count() == 0 and s.out.composer != null) try s.out.beginRequest();
     }
 
+    fn pinSubagents(s: *Stream, call: []const u8, body: std.json.Value, params: ?std.json.Value) !void {
+        if (member(body, "subagent_info")) |sub_info| if (member(sub_info, "subagents")) |all| {
+            if (all == .array and all.array.items.len > 0) {
+                for (all.array.items, 0..) |sub, i| {
+                    const agent_id = try std.fmt.allocPrint(s.arena, "{s}:{d}", .{ call, i });
+                    const role = string(sub, "role") orelse string(sub, "Role") orelse "";
+                    const task = string(sub, "initial_prompt") orelse string(sub, "prompt") orelse string(sub, "Prompt") orelse "";
+                    try s.out.pinAgent(agent_id, role, task);
+                }
+                return;
+            }
+        };
+        const p = params orelse return;
+        const role = string(p, "Role") orelse string(p, "role") orelse "";
+        const task = string(p, "Prompt") orelse string(p, "prompt") orelse string(p, "initial_prompt") orelse "";
+        try s.out.pinAgent(call, role, task);
+    }
+
     /// Per request; the closing total covers the whole conversation once
     /// it's resumed. agy counts cached input apart from the rest.
-    fn usage(s: *Stream, u: std.json.Value) void {
+    fn usage(s: *Stream, u: std.json.Value, mine: bool) void {
         const t = &s.result.tokens;
         const cached = count(u, "cache_read_tokens");
         const input = count(u, "input_tokens") +| cached;
@@ -332,6 +359,8 @@ const Stream = struct {
         t.cache_read = (t.cache_read orelse 0) +| cached;
         t.output = (t.output orelse 0) +| count(u, "output_tokens");
         t.reasoning = (t.reasoning orelse 0) +| count(u, "thinking_tokens");
+        if (mine and member(u, "thinking_tokens") != null)
+            s.result.reasoning_tokens = (s.result.reasoning_tokens orelse 0) +| count(u, "thinking_tokens");
         t.total = t.input.? +| t.output.?;
         s.result.context = input;
     }
@@ -342,11 +371,32 @@ const Stream = struct {
 pub fn detail(arena: Allocator, cwd: []const u8, params: ?std.json.Value) !?[]const u8 {
     const p = params orelse return null;
     if (string(p, "CommandLine")) |command| return try script.summarizeShell(arena, command);
-    for ([_][]const u8{ "Query", "query", "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "Url", "url", "Description", "description", "Prompt", "prompt" }) |field| {
+    for ([_][]const u8{ "Query", "query", "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "Url", "url", "Description", "description", "Prompt", "prompt", "initial_prompt" }) |field| {
         const value = string(p, field) orelse continue;
-        if (try muse.cleanLabel(arena, within(cwd, value))) |text| return text;
+        const text = try muse.cleanLabel(arena, within(cwd, value)) orelse continue;
+        const first = count(p, "StartLine");
+        if (first == 0) return text;
+        const last = count(p, "EndLine");
+        return if (last > first) try std.fmt.allocPrint(arena, "{s}:{d}-{d}", .{ text, first, last }) else try std.fmt.allocPrint(arena, "{s}:{d}", .{ text, first });
     }
+    // `kill` and "<conversation>/task-8", where only the end is telling.
+    if (string(p, "Action")) |action| if (string(p, "TaskId")) |task|
+        return muse.cleanLabel(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ action, std.fs.path.basename(task) }));
+    if (member(p, "questions")) |asked| if (asked == .array and asked.array.items.len > 0)
+        if (string(asked.array.items[0], "question")) |text| return muse.cleanLabel(arena, text);
+    if (string(p, "toolSummary")) |summary| if (try muse.cleanLabel(arena, summary)) |text| return text;
+    // A tool this doesn't know says more with an argument than without.
+    if (p == .object) for (p.object.values()) |value| {
+        if (value == .string) if (try muse.cleanLabel(arena, within(cwd, value.string))) |text| return text;
+    };
     return null;
+}
+
+/// Headless agy reports a subagent as a step of its own kind, with what it
+/// was asked in place of parameters.
+fn firstSubagent(body: std.json.Value) ?std.json.Value {
+    const all = member(member(body, "subagent_info") orelse return null, "subagents") orelse return null;
+    return if (all == .array and all.array.items.len > 0) all.array.items[0] else null;
 }
 
 pub fn within(cwd: []const u8, path: []const u8) []const u8 {
@@ -374,20 +424,45 @@ pub fn label(tool: []const u8) []const u8 {
 
 /// A command's step is done even when the command failed, and only the
 /// text says so: "Command exited with code 3.\n\nCommand output:\nhi\r\n".
-pub fn shellOutput(arena: Allocator, text: []const u8, ok: *bool) error{OutOfMemory}![]const u8 {
-    const rest = std.mem.cutPrefix(u8, text, "Command exited with code ") orelse return text;
-    const dot = std.mem.findScalar(u8, rest, '.') orelse return text;
-    const code = std.fmt.parseInt(i32, rest[0..dot], 10) catch return text;
-    const mark = "Command output:\n";
-    var out: std.ArrayList(u8) = .empty;
-    if (std.mem.find(u8, rest, mark)) |at| for (rest[at + mark.len ..]) |c| {
-        if (c != '\r') try out.append(arena, c);
-    };
-    if (code != 0) {
-        ok.* = false;
-        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
-        try out.print(arena, "[exited with code {d}]", .{code});
+/// A slow command puts its duration ahead of that, and a long one a notice
+/// about the file with all of its output. `exit` is the code when agy also
+/// gives it as a number, for wording this doesn't know.
+pub fn shellOutput(arena: Allocator, text: []const u8, exit: ?i64, ok: *bool) error{OutOfMemory}![]const u8 {
+    var rest = text;
+    var full: ?[]const u8 = null;
+    if (std.mem.startsWith(u8, rest, "The tool's output was truncated")) {
+        const mark = "output truncated:\n";
+        if (std.mem.find(u8, rest, mark)) |at| {
+            const notice = rest[0..at];
+            const scheme = "file://";
+            if (std.mem.find(u8, notice, scheme)) |from| {
+                const path = notice[from + scheme.len ..];
+                full = std.mem.trimEnd(u8, path[0 .. std.mem.findAny(u8, path, " \r\n") orelse path.len], ".");
+            }
+            rest = rest[at + mark.len ..];
+        }
     }
+    if (std.mem.startsWith(u8, rest, "Duration: ")) if (std.mem.findScalar(u8, rest, '\n')) |end| {
+        rest = rest[end + 1 ..];
+    };
+    var code = exit;
+    var known = true;
+    if (std.mem.cutPrefix(u8, rest, "Command exited with code ")) |after| {
+        const dot = std.mem.findScalar(u8, after, '.') orelse after.len;
+        code = std.fmt.parseInt(i64, after[0..dot], 10) catch code;
+    } else if (std.mem.startsWith(u8, rest, "Command was terminated")) {
+        code = -1;
+    } else known = false;
+
+    const mark = "Command output:\n";
+    const body = if (!known) text else if (std.mem.find(u8, rest, mark)) |at| rest[at + mark.len ..] else "";
+    var out: std.ArrayList(u8) = .empty;
+    for (body) |c| if (c != '\r') try out.append(arena, c);
+    const failed = if (code) |c| c != 0 else false;
+    if (failed) ok.* = false;
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n' and (failed or known and full != null)) try out.append(arena, '\n');
+    if (known) if (full) |path| try out.print(arena, "[full output in {s}]{s}", .{ path, if (failed) "\n" else "" });
+    if (failed) if (code.? < 0) try out.appendSlice(arena, "[stopped]") else try out.print(arena, "[exited with code {d}]", .{code.?});
     return out.items;
 }
 
@@ -413,17 +488,17 @@ test "agy's plan limits keep Gemini and the rest apart" {
     // As `agy usage --json` wrote it, shortened.
     const all = try parseLimits(arena,
         \\{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[
-        \\{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit, it will fully refresh in 3 days, 2 hours.","remaining_fraction":0.9885},
+        \\{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit, it will fully refresh in 3 days, 2 hours.","remaining_fraction":0.9885,"reset_time":"2027-01-03T01:03:29Z"},
         \\{"id":"gemini-5h","name":"Five Hour Limit Remaining","remaining_fraction":1}]},
         \\{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","remaining_fraction":0.05}]}]}}}
     );
     try testing.expectEqual(3, all.len);
     try testing.expectEqualStrings("Weekly Limit", all[0].name);
     try testing.expectEqualStrings("3 days, 2 hours", all[0].refresh);
-    try testing.expectEqual(2, fullest(all, false).?);
-    try testing.expectEqual(95, fullest(all, true).?);
+    try testing.expectEqualStrings("2027-01-03T01:03:29Z", all[0].reset_time);
+    try testing.expect(!all[0].others and all[all.len - 1].others);
+    try testing.expectEqual(95, all[all.len - 1].used);
     try testing.expect(spendsOthers("claude-opus-5-5") and !spendsOthers("gemini-4-carbon"));
-    try testing.expect(fullest(&.{}, true) == null);
 }
 
 test "an agy turn becomes rows, an answer and usage" {
@@ -443,7 +518,7 @@ test "an agy turn becomes rows, an answer and usage" {
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/src/a.txt"},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi; exit 3"}}}}
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi; exit 3"},"output":"Command exited with code 3.\n\nCommand output:\nhi\r\n"}}}
-        \\{"event":"step_update","step_update":{"conversation_id":"c-2","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"a subagent talking"}}
+        \\{"event":"step_update","step_update":{"conversation_id":"c-2","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"a subagent talking","usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":7,"cache_read_tokens":0}}}
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"All done"}}
         \\{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":20,"output_tokens":3,"thinking_tokens":0,"cache_read_tokens":90,"total_tokens":23}}}
         \\{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"All done\n","num_turns":1}}
@@ -458,13 +533,73 @@ test "an agy turn becomes rows, an answer and usage" {
     try testing.expectEqual(210, result.tokens.input.?);
     try testing.expectEqual(90, result.tokens.cache_read.?);
     try testing.expectEqual(10, result.tokens.output.?);
-    try testing.expectEqual(5, result.tokens.reasoning.?);
+    // The subagent's thinking is on the bill, not in the main count.
+    try testing.expectEqual(12, result.tokens.reasoning.?);
+    try testing.expectEqual(5, result.reasoning_tokens.?);
     try testing.expectEqual(110, result.context.?);
     const shown = written.written();
     for ([_][]const u8{ "\"display\":\"src/a.txt\"", "file does not exist", "\"name\":\"bash\"", "hi\\n[exited with code 3]" }) |wanted|
         try testing.expect(std.mem.find(u8, shown, wanted) != null);
     try testing.expect(std.mem.find(u8, shown, "subagent talking") == null);
     try testing.expect(std.mem.find(u8, shown, "\"ok\":true") == null);
+}
+
+test "a failed agy command shows as failed, however agy words it" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const notice = "The tool's output was truncated due to being too long. You can find the full output in a file at file:///h/steps/6/output.txt.\n\nHere is a preview with the middle of the output truncated:\n";
+    // As agy 1.6.7 wrote them, shortened.
+    const cases = [_]struct { []const u8, ?i64, bool, []const u8 }{
+        .{ "Command exited with code 0.\n\nCommand output:\na\r\nb\r\n", 0, true, "a\nb\n" },
+        .{ "Command exited with code 0.\n\nNo output from the command.", null, true, "" },
+        .{ "Command exited with code 137.\n\nNo output from the command.", null, false, "[exited with code 137]" },
+        .{ "Duration: 3s\nCommand exited with code 0.\n\nCommand output:\ndone\r\n", null, true, "done\n" },
+        .{ "Duration: 1m3s\nCommand exited with code 2.\n\nCommand output:\nno\r\n", null, false, "no\n[exited with code 2]" },
+        .{ notice ++ "Command exited with code 1.\n\nCommand output:\n1\r\n<truncated 7 of 9 bytes from the middle of the output>\n9", null, false, "1\n<truncated 7 of 9 bytes from the middle of the output>\n9\n[full output in /h/steps/6/output.txt]\n[exited with code 1]" },
+        .{ notice ++ "Command exited with code 0.\n\nCommand output:\n1\r\n", null, true, "1\n[full output in /h/steps/6/output.txt]" },
+        .{ "Command was terminated by signal or canceled.\n\nNo output from the command.", null, false, "[stopped]" },
+        // Wording from some later agy keeps its text, and the number decides.
+        .{ "Finished: 4", 4, false, "Finished: 4\n[exited with code 4]" },
+        .{ "Finished", null, true, "Finished" },
+        // What a command prints can't pass for agy's own words.
+        .{ "Command exited with code 0.\n\nCommand output:\nCommand exited with code 9.\n", null, true, "Command exited with code 9.\n" },
+    };
+    for (cases) |case| {
+        var ok = true;
+        try testing.expectEqualStrings(case[3], try shellOutput(arena, case[0], case[1], &ok));
+        try testing.expectEqual(case[2], ok);
+    }
+}
+
+test "every agy tool says what it was pointed at" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "{\"Path\":\"/w/a.txt\"}", "a.txt" },
+        .{ "{\"EndLine\":3,\"Path\":\"/w/a.txt\",\"StartLine\":2}", "a.txt:2-3" },
+        .{ "{\"Action\":\"kill\",\"TaskId\":\"8e7d-c6/task-8\"}", "kill task-8" },
+        .{ "{\"Action\":\"list\"}", "list" },
+        .{ "{\"Role\":\"Reader\",\"Prompt\":\"Read it\"}", "Read it" },
+        .{ "{\"N\":1,\"Selector\":\"#go\",\"toolSummary\":\"Press Go\"}", "Press Go" },
+        .{ "{\"N\":1,\"Selector\":\"#go\"}", "#go" },
+        .{ "{\"questions\":[{\"question\":\"Which color?\"}]}", "Which color?" },
+    }) |case| try testing.expectEqualStrings(case[1], (try detail(arena, "/w", try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{}))).?);
+    try testing.expect(try detail(arena, "/w", try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"N\":1}", .{})) == null);
+
+    var written: Io.Writer.Allocating = .init(arena);
+    var out: Output = .{ .mode = .json, .out = &written.writer, .err = &written.writer, .allocator = arena };
+    var result: Result = .{};
+    var stream: Stream = .{ .arena = arena, .out = &out, .result = &result };
+    for ([_][]const u8{ "ACTIVE", "DONE" }) |state| try stream.feed(try std.fmt.allocPrint(arena,
+        \\{{"event":"step_update","step_update":{{"step_index":19,"state":"{s}","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{{"subagents":[{{"role":"Code Reader","initial_prompt":"Read a.py"}}]}}}}}}
+        \\
+    , .{state}));
+    try testing.expectEqual(1, result.tool_calls);
+    try testing.expect(std.mem.find(u8, written.written(), "\"display\":\"Read a.py\"") != null);
 }
 
 test "an agy failure keeps its first line, and a prompt survives quoting" {

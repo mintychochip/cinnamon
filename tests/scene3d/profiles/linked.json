@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"empty","id":"root"},
+    {"op":"empty","id":"pivot"},
+    {"op":"parent","id":"pivot","parent":"root"},
+    {"op":"transform","id":"pivot","location":[-1,3,2],"rotation":[0.2,0,-0.4]},
+    {"op":"mesh","id":"panel","vertices":[[1,0,0],[3,0,0],[3,1,0],[1,1,0]],"faces":[[0,1,2,3]]},
+    {"op":"transform","id":"panel","location":[0.5,-1,1],"scale":[1,0.75,2]},
+    {"op":"parent","id":"panel","parent":"root"},
+    {"op":"duplicate","id":"detached","source":"panel","linked":false},
+    {"op":"duplicate","id":"row","source":"panel","linked":true},
+    {"op":"array","id":"row","count":3,"offset":[4,0.25,0.5]},
+    {"op":"duplicate","id":"wings","source":"row","linked":true},
+    {"op":"parent","id":"wings","parent":"pivot"},
+    {"op":"mirror","id":"wings","axis":"x"},
+    {"op":"subdivide","id":"wings"},
+    {"op":"transform","id":"root","location":[3,-2,4],"rotation":[0,0,0.35],"scale":[-1.25,2,0.5]},
+    {"op":"transform","id":"row","location":[-2,1,3]}
+  ],
+  "inspect": [
+    {"id":"wings","frame":1,"outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"row","frame":1,"outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"panel","frame":1,"outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"detached","frame":1,"outputs":["mesh","counts","world_matrix","world_bounds"]}
+  ]
+}

@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("json.zig");
 const tui = @import("tui");
+const plans = @import("../provider/plans.zig");
 
 /// Transcript colours travel through the captured text as a shift-out byte
 /// and a palette letter. `spans` turns them into styles; the shell and JSON
@@ -25,7 +26,7 @@ const output_ink = "\x0ej";
 
 /// Fixed 256-colour entries: distinct hues whatever the theme does to the
 /// basic sixteen, and no need for truecolor.
-const part_colors = [_]u8{ 141, 212, 75, 78, 221, 209, 203 };
+const part_colors = [_]tui.Color{ tui.colors.accent, tui.colors.heading, tui.colors.path, tui.colors.chart_green, tui.colors.queued, tui.colors.chart_orange, tui.colors.chart_red };
 const free_ink = "\x0ek";
 
 fn partInk(i: usize) [2]u8 {
@@ -34,13 +35,13 @@ fn partInk(i: usize) [2]u8 {
 
 fn inkStyle(c: u8) tui.Style {
     return switch (c) {
-        'a'...'g' => .{ .fg = .{ .indexed = part_colors[c - 'a'] } },
-        'h' => .{ .fg = .{ .indexed = 75 } },
-        'i' => .{ .fg = .{ .indexed = 79 } },
-        'j' => .{ .fg = .{ .indexed = 215 } },
-        'k' => .{ .fg = .{ .indexed = 240 } },
+        'a'...'g' => .{ .fg = part_colors[c - 'a'] },
+        'h' => .{ .fg = tui.colors.input_tokens },
+        'i' => .{ .fg = tui.colors.cache_tokens },
+        'j' => .{ .fg = tui.colors.output_tokens },
+        'k' => .{ .fg = tui.colors.free_context },
         'w' => .{ .bold = true },
-        'x' => .{ .fg = .{ .indexed = 212 }, .bold = true },
+        'x' => .{ .fg = tui.colors.heading, .bold = true },
         'y' => .{ .dim = true },
         else => .{},
     };
@@ -85,6 +86,26 @@ pub const Tokens = struct {
         if (nested(o, &.{ "output_tokens_details", "completion_tokens_details" }, &.{"reasoning_tokens"}) orelse
             first(o, &.{"reasoning_tokens"})) |n| t.reasoning = n;
         if (first(o, &.{"total_tokens"})) |n| t.total = n;
+        // OpenCode also names the tokens it billed for, which is where
+        // a translated model's cache and reasoning counts turn up when
+        // the ordinary fields don't carry them. Its input excludes the
+        // cache, unlike chat completions, so the cache joins it here.
+        const billed = if (o.get("opencode")) |opencode|
+            if (opencode == .object) opencode.object.get("tokens") else null
+        else
+            null;
+        if (billed) |tokens| if (tokens == .object) {
+            const b = tokens.object;
+            if (t.cache_read == null) t.cache_read = first(b, &.{"cache_read"});
+            if (t.cache_write == null) if (first(b, &.{"cache_write_5m"}) != null or first(b, &.{"cache_write_1h"}) != null) {
+                t.cache_write = (first(b, &.{"cache_write_5m"}) orelse 0) +| (first(b, &.{"cache_write_1h"}) orelse 0);
+            };
+            if (t.input == null) if (first(b, &.{"input"})) |n| {
+                t.input = n +| (t.cache_read orelse 0) +| (t.cache_write orelse 0);
+            };
+            if (t.output == null) t.output = first(b, &.{"output"});
+            if (t.reasoning == null) t.reasoning = first(b, &.{"reasoning"});
+        };
     }
 
     /// Anthropic reports uncached input separately from its cache counts,
@@ -238,6 +259,15 @@ pub const Format = union(enum) { text, json, transcript: usize };
 /// Reads only the small usage log, never credentials or tool traces, so the
 /// command works offline and a broken auth file can't hide the report.
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, path: []const u8, format: Format) !u8 {
+    return runInner(gpa, arena, io, out, err, path, format, null);
+}
+
+/// Like `run` with `.json`, also embedding provider plan limits.
+pub fn runJsonWithPlans(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, path: []const u8, extra_plans: []const plans.Plan) !u8 {
+    return runInner(gpa, arena, io, out, err, path, .json, extra_plans);
+}
+
+fn runInner(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, path: []const u8, format: Format, extra_plans: ?[]const plans.Plan) !u8 {
     const indent = if (std.meta.activeTag(format) == .transcript) "  " else "";
     var report: Report = .{};
     const now = Io.Clock.real.now(io).toMilliseconds();
@@ -263,7 +293,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.W
     std.mem.sort(Model, report.models.items, {}, modelLess);
     switch (format) {
         .text => try writeText(arena, out, path, &report),
-        .json => try writeJson(out, now, &report),
+        .json => try writeJson(out, now, &report, extra_plans),
         .transcript => |width| try writeTranscript(arena, out, path, &report, width),
     }
     try out.flush();
@@ -469,9 +499,9 @@ fn squares(weights: [8]u64, cells: usize) [8]usize {
     return out;
 }
 
-/// `/usage` for a session agy runs: its own count of the context, since
-/// what fills it isn't ours to see, and what's left of the plan.
-pub fn writeAgy(arena: Allocator, w: *Io.Writer, used: u64, window: ?u64, limits: []const @import("../provider/antigravity.zig").Limit) !void {
+/// `/context` for a session agy runs: its own count, since what fills the
+/// window isn't ours to see.
+pub fn writeAgy(arena: Allocator, w: *Io.Writer, used: u64, window: ?u64) !void {
     try w.writeAll(title_ink ++ "  Context window" ++ plain_ink);
     if (used == 0)
         try w.writeAll("  reported after the next reply\n")
@@ -479,27 +509,141 @@ pub fn writeAgy(arena: Allocator, w: *Io.Writer, used: u64, window: ?u64, limits
         try w.print("  {s} of {s} tokens · {s} used\n", .{ try compact(arena, used), try compact(arena, whole), try percent(arena, used, @max(1, whole)) })
     else
         try w.print("  {s} tokens used\n", .{try compact(arena, used)});
-    try w.writeAll(dim_ink ++ "  Antigravity manages it and doesn't say what fills it.\n\n" ++ plain_ink);
-    try w.writeAll(title_ink ++ "  Antigravity plan" ++ plain_ink);
-    if (limits.len == 0) return w.writeAll("  agy didn't report its limits\n\n");
-    try w.writeByte('\n');
-    var group: []const u8 = "";
-    for (limits) |limit| {
-        if (!std.mem.eql(u8, group, limit.group)) {
-            group = limit.group;
-            try w.print("  {s}\n", .{try clean(arena, group)});
+    try w.writeAll(dim_ink ++ "  Antigravity manages it and doesn't say what fills it.\n" ++ plain_ink);
+}
+
+const meter_cells = 10;
+
+/// What providers say is left of their plans, for `/usage`.
+pub fn writePlans(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64) !void {
+    return writePlansInner(arena, w, list, now_ms, true, null);
+}
+
+/// Like `writePlans`, also marking providers whose refresh is still in flight.
+pub fn writePlansLive(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64, pending: ?[]const bool) !void {
+    return writePlansInner(arena, w, list, now_ms, true, pending);
+}
+
+/// Plain-text plan limits for `cmn usage --plans` (no transcript ink bytes).
+pub fn writePlansText(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64) !void {
+    return writePlansInner(arena, w, list, now_ms, false, null);
+}
+
+fn writePlansInner(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64, styled: bool, pending: ?[]const bool) !void {
+    const pad: []const u8 = if (styled) "  " else "";
+    const title_on = if (styled) title_ink else "";
+    const bold_on = if (styled) bold_ink else "";
+    const dim_on = if (styled) dim_ink else "";
+    const off = if (styled) plain_ink else "";
+    try w.print("{s}{s}Plan limits{s}\n", .{ title_on, pad, off });
+    if (list.len == 0)
+        try w.print("{s}{s}No provider you're signed in to reports any.{s}\n", .{ dim_on, pad, off });
+    for (list, 0..) |plan, i| {
+        const is_pending = if (pending) |flags| i < flags.len and flags[i] else false;
+        const def = @import("../provider/auth.zig").find(plan.provider);
+        try w.print("\n{s}{s}{s}{s}", .{ pad, bold_on, if (def) |d| d.name else try clean(arena, plan.provider), off });
+        if (plan.note.len > 0) try w.print(" · {s}", .{try clean(arena, plan.note)});
+        if (plan.at > 0 and now_ms - plan.at >= std.time.ms_per_min) {
+            try w.print("{s} · checked {s} ago{s}{s}", .{ dim_on, try duration(arena, @divFloor(now_ms - plan.at, 1000)), if (is_pending) " · refreshing…" else "", off });
+        } else if (plan.at > 0) {
+            try w.print("{s} · cached{s}{s}", .{ dim_on, if (is_pending) " · refreshing…" else "", off });
+        } else if (is_pending) {
+            try w.print("{s} · checking…{s}", .{ dim_on, off });
         }
-        try w.writeAll("    ");
-        try left(w, try clean(arena, limit.name), 18);
-        try right(w, try std.fmt.allocPrint(arena, "{d}%", .{100 - limit.used}), 5);
-        try w.writeAll(" left");
-        if (limit.refresh.len > 0) try w.print(dim_ink ++ " · refreshes in {s}" ++ plain_ink, .{try clean(arena, limit.refresh)});
         try w.writeByte('\n');
+        var group: []const u8 = "";
+        for (plan.windows) |window| {
+            if (!std.mem.eql(u8, group, window.group)) {
+                group = window.group;
+                try w.print("{s}  {s}\n", .{ pad, try clean(arena, group) });
+            }
+            const name = try clean(arena, window.name);
+            const remaining = 100 - @min(100, window.used);
+            const full = (@as(usize, remaining) * meter_cells + 50) / 100;
+            try w.print("{s}  {s}", .{ pad, name });
+            try w.splatByteAll(' ', 18 -| name.len);
+            if (styled) {
+                try w.writeAll(if (remaining <= 20) output_ink else cache_ink);
+                try w.splatBytesAll("▆", full);
+                try w.writeAll(free_ink);
+                try w.splatBytesAll("▆", meter_cells - full);
+                try w.writeAll(plain_ink);
+            } else {
+                try w.splatBytesAll("#", full);
+                try w.splatBytesAll("-", meter_cells - full);
+            }
+            try right(w, try std.fmt.allocPrint(arena, "{d}%", .{remaining}), 5);
+            try w.print(" left{s}", .{dim_on});
+            const until = window.resets_at - @divFloor(now_ms, 1000);
+            if (window.resets_at > 0 and until <= 0)
+                try w.writeAll(" · has reset since")
+            else if (window.resets_at > 0)
+                try w.print(" · resets in {s}", .{try duration(arena, until)})
+            else if (window.refresh.len > 0)
+                try w.print(" · refreshes in {s}", .{try clean(arena, window.refresh)});
+            try w.print("{s}\n", .{off});
+        }
+        if (!is_pending and plan.problem.len > 0)
+            try w.print("{s}{s}  Couldn't check: {s}{s}\n", .{ dim_on, pad, try clean(arena, plan.problem), off });
     }
     try w.writeByte('\n');
 }
 
-/// The live conversation, for `/usage`: the context window as one grid of
+/// "2d 3h", "3h 12m" or "5m", never less than a minute.
+fn duration(arena: Allocator, seconds: i64) ![]const u8 {
+    const minutes: u64 = @intCast(@max(1, @divFloor(seconds, 60)));
+    if (minutes < 60) return std.fmt.allocPrint(arena, "{d}m", .{minutes});
+    if (minutes < 24 * 60) return std.fmt.allocPrint(arena, "{d}h {d}m", .{ minutes / 60, minutes % 60 });
+    return std.fmt.allocPrint(arena, "{d}d {d}h", .{ minutes / (24 * 60), minutes / 60 % 24 });
+}
+
+test "plans show what's left, when it resets and what failed" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = 1_000_000_000;
+    var out: Io.Writer.Allocating = .init(arena);
+    try writePlans(arena, &out.writer, &.{
+        .{ .provider = "claude", .at = now - 7 * std.time.ms_per_min, .problem = "HTTP 429", .windows = &.{
+            .{ .name = "5-hour", .used = 12, .resets_at = 1_000_000 + 3 * 3600 + 720 },
+            .{ .name = "A name longer than its column", .used = 100, .resets_at = 5 },
+        } },
+        .{ .provider = "antigravity", .at = now, .windows = &.{.{ .group = "Gemini", .name = "Weekly", .used = 60, .refresh = "3 days" }} },
+    }, now);
+    var text: std.ArrayList(u8) = .empty;
+    for (try spans(arena, out.written())) |part| try text.appendSlice(arena, part.text);
+    for ([_][]const u8{
+        "Claude Pro/Max · checked 7m ago",
+        "88% left · resets in 3h 12m",
+        "0% left · has reset since",
+        "Couldn't check: HTTP 429",
+        "Antigravity (Google plan) · cached",
+        "    Gemini\n",
+        "40% left · refreshes in 3 days",
+    }) |wanted| try std.testing.expect(std.mem.find(u8, text.items, wanted) != null);
+}
+
+test "live plans show checking and refreshing status without premature errors" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = 1_000_000_000;
+    var out: Io.Writer.Allocating = .init(arena);
+    try writePlansLive(arena, &out.writer, &.{
+        .{ .provider = "claude", .at = now - 10 * std.time.ms_per_min, .problem = "HTTP 429", .windows = &.{
+            .{ .name = "5-hour", .used = 20 },
+        } },
+        .{ .provider = "opencode-go", .at = 0, .problem = "didn't answer in time" },
+    }, now, &.{ true, true });
+    var text: std.ArrayList(u8) = .empty;
+    for (try spans(arena, out.written())) |part| try text.appendSlice(arena, part.text);
+    try std.testing.expect(std.mem.find(u8, text.items, "Claude Pro/Max · checked 10m ago · refreshing…") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "80% left") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "OpenCode Go · checking…") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "Couldn't check:") == null);
+}
+
+/// The live conversation, for `/context`: the context window as one grid of
 /// equal squares beside its legend. Providers count the whole request,
 /// never its parts, so the split is marked as an estimate.
 pub fn writeContext(arena: Allocator, w: *Io.Writer, c: Context, width: usize) !void {
@@ -566,7 +710,7 @@ pub fn writeContext(arena: Allocator, w: *Io.Writer, c: Context, width: usize) !
         "  Estimated at 4 bytes per token until a count is reported.\n");
     if (c.window == null)
         try w.writeAll("  No limit found for this model, so the grid shows only what's used.\n");
-    try w.writeAll("\n" ++ plain_ink);
+    try w.writeAll(plain_ink);
 }
 
 /// The same split as a Markdown list, for clients without a terminal's
@@ -849,7 +993,7 @@ fn clean(arena: Allocator, text: []const u8) ![]const u8 {
     return copy;
 }
 
-fn writeJson(w: *Io.Writer, now: i64, report: *const Report) !void {
+fn writeJson(w: *Io.Writer, now: i64, report: *const Report, extra_plans: ?[]const plans.Plan) !void {
     try w.print("{{\"version\":1,\"generated_at_ms\":{d},\"periods\":{{", .{now});
     for ([_][]const u8{ "last_24_hours", "last_7_days", "all_time" }, [_]*const Aggregate{ &report.last_day, &report.last_week, &report.all }, 0..) |name, a, i| {
         if (i > 0) try w.writeByte(',');
@@ -870,7 +1014,12 @@ fn writeJson(w: *Io.Writer, now: i64, report: *const Report) !void {
         try aggregateJson(w, &m.all);
         try w.writeByte('}');
     }
-    try w.print("],\"skipped_records\":{d},\"unreadable_files\":{d}}}\n", .{ report.skipped, report.unreadable });
+    try w.print("],\"skipped_records\":{d},\"unreadable_files\":{d}", .{ report.skipped, report.unreadable });
+    if (extra_plans) |list| {
+        try w.writeAll(",\"plans\":");
+        try std.json.Stringify.value(list, .{}, w);
+    }
+    try w.writeAll("}\n");
 }
 
 fn aggregateJson(w: *Io.Writer, a: *const Aggregate) !void {
@@ -915,6 +1064,17 @@ test "cumulative chat and Responses counts replace, and subsets aren't added twi
     }, false);
     try std.testing.expectEqual(@as(?u64, 100), responses.total);
     try std.testing.expectEqual(@as(?u64, null), responses.cache_write);
+
+    // OpenCode's billed counts fill in what a translated model left
+    // out, and its input needs the cache put back.
+    const go = try testTokens(arena, &.{
+        \\{"prompt_tokens":9200,"completion_tokens":300,"cost":0,"opencode":{"billing_source":"go","list_cost":0.00412,"tokens":{"input":1200,"output":300,"reasoning":120,"cache_read":8000,"cache_write_5m":0,"cache_write_1h":0}}}
+    }, false);
+    try std.testing.expectEqual(Tokens{ .input = 9200, .cache_read = 8000, .cache_write = 0, .output = 300, .reasoning = 120, .total = 9500 }, go);
+    const bare = try testTokens(arena, &.{
+        \\{"opencode":{"tokens":{"input":1200,"output":300,"reasoning":120,"cache_read":8000,"cache_write_5m":10,"cache_write_1h":5}}}
+    }, false);
+    try std.testing.expectEqual(Tokens{ .input = 9215, .cache_read = 8000, .cache_write = 15, .output = 300, .reasoning = 120, .total = 9515 }, bare);
 }
 
 test "Anthropic start and delta merge, then cache joins input" {
@@ -983,4 +1143,32 @@ test "context grid is always full, fits the width and keeps small parts" {
     const counts = squares(.{ 1, 1, 1, 1, 1, 1, 1, 1_000_000 }, 100);
     try std.testing.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 93 }, counts);
     try std.testing.expectEqual([8]usize{ 1, 1, 0, 0, 0, 0, 0, 1 }, squares(.{ 1, 1, 1, 1, 1, 1, 1, 9 }, 3));
+}
+
+test "usage JSON embeds plans only when requested" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var report: Report = .{};
+    try report.add(arena, 1000, .{
+        .version = 1,
+        .timestamp_ms = 1000,
+        .provider = "custom",
+        .model = "mock-1",
+        .tokens = .{ .input = 10, .output = 5, .total = 15 },
+    });
+
+    var plain: Io.Writer.Allocating = .init(arena);
+    try writeJson(&plain.writer, 1000, &report, null);
+    const plain_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, plain.written(), .{});
+    try std.testing.expect(plain_val.object.get("periods") != null);
+    try std.testing.expect(plain_val.object.get("plans") == null);
+
+    var with_plans: Io.Writer.Allocating = .init(arena);
+    try writeJson(&with_plans.writer, 1000, &report, &.{
+        .{ .provider = "claude", .windows = &.{.{ .name = "5-hour", .used = 25 }} },
+    });
+    const plans_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, with_plans.written(), .{});
+    try std.testing.expect(plans_val.object.get("periods") != null);
+    try std.testing.expectEqual(@as(usize, 1), plans_val.object.get("plans").?.array.items.len);
 }

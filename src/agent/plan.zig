@@ -34,7 +34,56 @@ const max_scanned_prompt = 16 * 1024;
 pub const Step = struct {
     title: []const u8,
     detail: []const u8 = "",
+    /// The earlier steps this one waits for, bit 0 being step 1.
+    after: u16 = 0,
 };
+
+/// What a step waits for when it doesn't say: the one above it.
+pub fn chained(index: usize) u16 {
+    return if (index == 0) 0 else bit(index - 1);
+}
+
+pub fn bit(index: usize) u16 {
+    return @as(u16, 1) << @intCast(index);
+}
+
+pub const Waits = struct { text: []const u8, after: ?u16 = null, bad: bool = false };
+
+/// Splits `Release frontend [after 2,3]` into its text and the steps it
+/// waits for; `[after none]` waits for nothing. Only earlier steps count,
+/// so a list always reads top to bottom and can't wait in a circle.
+pub fn waits(raw: []const u8, index: usize) Waits {
+    const text = std.mem.trim(u8, raw, " \t");
+    if (!std.mem.endsWith(u8, text, "]")) return .{ .text = raw };
+    const open = std.mem.findScalarLast(u8, text, '[') orelse return .{ .text = raw };
+    const body = text[open + 1 .. text.len - 1];
+    if (!std.mem.startsWith(u8, body, "after ")) return .{ .text = raw };
+    const rest = std.mem.trimEnd(u8, text[0..open], " \t");
+    const names = std.mem.trim(u8, body["after ".len..], " \t");
+    if (std.mem.eql(u8, names, "none")) return .{ .text = rest, .after = 0 };
+    var after: u16 = 0;
+    var numbers = std.mem.tokenizeAny(u8, names, ", \t");
+    while (numbers.next()) |number| {
+        const n = std.fmt.parseInt(usize, number, 10) catch return .{ .text = rest, .bad = true };
+        if (n < 1 or n > index or n > max_steps) return .{ .text = rest, .bad = true };
+        after |= bit(n - 1);
+    }
+    return .{ .text = rest, .after = after, .bad = after == 0 };
+}
+
+/// `after 2, 3` for a step that doesn't simply follow the one above.
+pub fn waitsLabel(buf: *[64]u8, after: u16, index: usize) ?[]const u8 {
+    if (after == chained(index)) return null;
+    if (after == 0) return "after none";
+    var w = std.Io.Writer.fixed(buf);
+    w.writeAll("after ") catch unreachable;
+    var first = true;
+    for (0..max_steps) |i| if (after & bit(i) != 0) {
+        w.print("{s}{d}", .{ if (first) "" else ", ", i + 1 }) catch unreachable;
+        first = false;
+    };
+    return w.buffered();
+}
 
 /// Slices into `source`, which is the heredoc exactly as the model wrote
 /// it. Owning a plan therefore means owning that one copy.
@@ -198,7 +247,13 @@ pub fn parse(source: []const u8) Result {
     if (plan.goal.len == 0) return .{ .invalid = "the plan doesn't say what it's for, so nothing in this script ran." ++ shape };
     if (plan.approach.len == 0) return .{ .invalid = "the plan has no approach, so nothing in this script ran. Say how you'll do it and why that way, not only the steps." ++ shape };
     if (plan.count < 2) return .{ .invalid = "the plan needs at least two steps, so nothing in this script ran. Work with one step doesn't need a plan." ++ shape };
-    for (plan.items()) |step| {
+    for (plan.steps[0..plan.count], 0..) |*step, i| {
+        const title = waits(step.title, i);
+        const detail = waits(step.detail, i);
+        if (title.bad or detail.bad) return .{ .invalid = "[after …] on a plan step takes the numbers of earlier steps, as in [after 1,3], or [after none], so nothing in this script ran." };
+        step.title = title.text;
+        step.detail = detail.text;
+        step.after = title.after orelse detail.after orelse chained(i);
         if (step.title.len == 0) return .{ .invalid = "a plan step has no title, so nothing in this script ran." ++ shape };
     }
     if (plan.verify.len == 0) return .{ .invalid = "the plan doesn't say how you'll check the result, so nothing in this script ran." ++ shape };
@@ -285,6 +340,8 @@ pub fn render(arena: Allocator, plan: *const Plan, revision: usize) Allocator.Er
     });
     for (plan.items(), 1..) |step, n| {
         try out.print(arena, "{d}. {s}", .{ n, step.title });
+        var buf: [64]u8 = undefined;
+        if (waitsLabel(&buf, step.after, n - 1)) |label| try out.print(arena, " [{s}]", .{label});
         if (step.detail.len > 0) try out.print(arena, " — {s}", .{step.detail});
         try out.append(arena, '\n');
     }
@@ -538,6 +595,25 @@ test "a leading plan parses, keeps its continuation, and splits task titles" {
     try t.expect(std.mem.startsWith(u8, shown, "Revised plan — refresh tokens"));
     try t.expect(std.mem.find(u8, shown, "\n2. Keep old sessions working — ") != null);
     try t.expect(std.mem.find(u8, shown, "\nVerify: zig build test") != null);
+}
+
+test "plan steps follow the one above unless they name what they wait for" {
+    const t = std.testing;
+    const head = "goal: x\napproach: y\nverify: z\n";
+    const plan = parse(head ++ "1. Bridge\n2. Core — build it [after none]\n3. Frontend [after 1] — ship it\n4. Check [after 2, 3]\n5. Tell people").plan;
+    for ([_]u16{ 0, 0, 0b1, 0b110, 0b1000 }, plan.items()) |wanted, step| try t.expectEqual(wanted, step.after);
+    try t.expectEqualStrings("build it", plan.steps[1].detail);
+    try t.expectEqualStrings("Frontend", plan.steps[2].title);
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const shown = try render(arena.allocator(), &plan, 1);
+    try t.expect(std.mem.find(u8, shown, "4. Check [after 2, 3]\n5. Tell people\n") != null);
+    // Itself, a later step, step zero, words and nothing at all.
+    for ([_][]const u8{ "2", "3", "0", "review", "" }) |bad| {
+        var buf: [128]u8 = undefined;
+        const source = try std.fmt.bufPrint(&buf, "{s}1. One\n2. Two [after {s}]\n3. Three", .{ head, bad });
+        try t.expect(parse(source) == .invalid);
+    }
 }
 
 test "only the first statement can plan, and a thin plan runs nothing" {

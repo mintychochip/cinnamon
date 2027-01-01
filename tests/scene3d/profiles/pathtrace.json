@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"plane", "id":"floor", "size":10},
+    {"op":"material", "id":"floor", "color":[188,195,208], "surface":{"specular":0}},
+    {"op":"sphere", "id":"bronze", "radius":0.8, "segments":48, "rings":24},
+    {"op":"transform", "id":"bronze", "location":[-0.78,0,0.8]},
+    {"op":"material", "id":"bronze", "color":[245,170,95], "surface":{"metallic":0.85,"roughness":0.24}},
+    {"op":"cube", "id":"blue", "size":1.1},
+    {"op":"transform", "id":"blue", "location":[0.86,0.35,0.55]},
+    {"op":"material", "id":"blue", "color":[36,105,195], "surface":{"roughness":0.76}},
+    {"op":"sphere", "id":"glow", "radius":0.24, "segments":24, "rings":12},
+    {"op":"transform", "id":"glow", "location":[0.48,-0.8,0.24]},
+    {"op":"material", "id":"glow", "color":[255,135,54], "surface":{"emission":3}}
+  ],
+  "inspect": [],
+  "renders": [{
+    "file":"pathtrace.png",
+    "options":{"width":128,"height":128,"projection":"perspective","eye":[3,-6,3.3],"target":[0,0,0.65],"ambient":0.4},
+    "pathtrace":{"samples":8,"bounces":3,"seed":17}
+  }]
+}

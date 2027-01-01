@@ -231,8 +231,8 @@ test "plugins load in order, and a broken one is skipped whole" {
     const a = arena_state.allocator();
     const cases = [_][2][]const u8{
         .{ "zeta", "{\"instructions\":\"Be brief.\"}" },
-        .{ "alpha", "{\"commands\":[{\"name\":\"review\",\"description\":\"Review\",\"prompt\":\"Review $ARGUMENTS now\"},{\"name\":\"tidy\",\"description\":\"Tidy\",\"prompt\":\"Tidy up\"}]}" },
-        .{ "clash", "{\"commands\":[{\"name\":\"fine\",\"description\":\"x\",\"prompt\":\"x\"},{\"name\":\"review\",\"description\":\"x\",\"prompt\":\"x\"}]}" },
+        .{ "alpha", "{\"commands\":[{\"name\":\"audit\",\"description\":\"Review\",\"prompt\":\"Review $ARGUMENTS now\"},{\"name\":\"tidy\",\"description\":\"Tidy\",\"prompt\":\"Tidy up\"}]}" },
+        .{ "clash", "{\"commands\":[{\"name\":\"fine\",\"description\":\"x\",\"prompt\":\"x\"},{\"name\":\"audit\",\"description\":\"x\",\"prompt\":\"x\"}]}" },
         .{ "builtin", "{\"tools\":[{\"name\":\"read\",\"description\":\"x\",\"run\":\"x\"}]}" },
         .{ "slash", "{\"commands\":[{\"name\":\"quit\",\"description\":\"x\",\"prompt\":\"x\"}]}" },
         .{ "typo", "{\n\"tool\":[]}" },
@@ -250,11 +250,11 @@ test "plugins load in order, and a broken one is skipped whole" {
     try testing.expectEqualStrings("zeta", set.plugins[1].name);
     try testing.expectEqual(2, set.commands.len);
     const problems = try std.mem.join(a, "\n", set.problems);
-    for ([_][]const u8{ "/review is already defined", "m.read is built in", "/quit is built in", "typo skipped: plugin.json line 2: UnknownField", "can't open its run file", "invalid name" }) |want|
+    for ([_][]const u8{ "/audit is already defined", "m.read is built in", "/quit is built in", "typo skipped: plugin.json line 2: UnknownField", "can't open its run file", "invalid name" }) |want|
         try testing.expect(std.mem.find(u8, problems, want) != null);
     try testing.expect(std.mem.find(u8, try set.prompt(a), "zeta plugin:\nBe brief.") != null);
 
-    try testing.expectEqualStrings("Review src/a b now", (try set.expand(a, "/review  src/a b")).?);
+    try testing.expectEqualStrings("Review src/a b now", (try set.expand(a, "/audit  src/a b")).?);
     try testing.expectEqualStrings("Tidy up", (try set.expand(a, "./tidy")).?);
     try testing.expectEqualStrings("Tidy up\n\nsrc", (try set.expand(a, "/tidy src")).?);
     try testing.expectEqual(@as(?[]const u8, null), try set.expand(a, "/fine"));

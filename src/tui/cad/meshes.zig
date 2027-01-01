@@ -125,17 +125,43 @@ pub const Cutter = struct {
 
     const max_work = 1 << 28;
 
+    pub const Mapping = struct { id: u32, uv: []const [2]f64 };
+
+    // The same point can have different texture coordinates at each
+    // occurrence. Keep polygon corner indices until the last step.
+    pub const Face = struct {
+        v: []const u32,
+        color: ?Color,
+        mapping: ?Mapping = null,
+
+        fn emit(f: Face, m: *Mesh, a: usize, b: usize, d: usize) Error!void {
+            const index_before = m.triangles.items.len;
+            try m.triangle(.{ f.v[a], f.v[b], f.v[d] }, f.color);
+            if (f.mapping) |map| m.mapTexture(index_before, map.id, .{ map.uv[a], map.uv[b], map.uv[d] }) catch |err| switch (err) {
+                error.InvalidCad => {}, // Out-of-range UVs leave the diffuse colour.
+                else => return err,
+            };
+        }
+    };
+
     /// Adds the polygon with corners `v`, which may be concave.
     pub fn polygon(c: *Cutter, m: *Mesh, v: []const u32, color: ?Color) Error!void {
+        return c.cut(m, .{ .v = v, .color = color });
+    }
+
+    /// As polygon, with optional texture coordinates in polygon corner order.
+    pub fn cut(c: *Cutter, m: *Mesh, face: Face) Error!void {
+        const v = face.v;
+        if (face.mapping) |map| if (map.uv.len != v.len) return error.InvalidCad;
         for (v) |i| if (i >= m.points.items.len) return error.InvalidCad;
         if (v.len < 3) return;
-        if (v.len == 3) return m.triangle(v[0..3].*, color);
+        if (v.len == 3) return face.emit(m, 0, 1, 2);
         const eps = try c.flatten(m, v);
         if (c.convex(eps)) {
-            for (1..v.len - 1) |i| try m.triangle(.{ v[0], v[i], v[i + 1] }, color);
+            for (1..v.len - 1) |i| try face.emit(m, 0, i, i + 1);
             return;
         }
-        try c.clip(m, v, color, eps);
+        try c.clip(m, face, eps);
     }
 
     /// The corners seen along the polygon's normal and wound
@@ -187,8 +213,8 @@ pub const Cutter = struct {
         return swings <= 2;
     }
 
-    fn clip(c: *Cutter, m: *Mesh, v: []const u32, color: ?Color, eps: f64) Error!void {
-        const n = v.len;
+    fn clip(c: *Cutter, m: *Mesh, face: Face, eps: f64) Error!void {
+        const n = face.v.len;
         try c.next.resize(c.arena, n);
         try c.prev.resize(c.arena, n);
         try c.reflex.resize(c.arena, n);
@@ -213,7 +239,7 @@ pub const Cutter = struct {
             misses = 0;
             const p = prev[at];
             const q = next[at];
-            try m.triangle(.{ v[p], v[at], v[q] }, color);
+            try face.emit(m, p, at, q);
             next[p] = q;
             prev[q] = p;
             left -= 1;
@@ -221,7 +247,7 @@ pub const Cutter = struct {
             // Moving past the neighbour avoids a fan of slivers.
             at = next[q];
         }
-        try m.triangle(.{ v[prev[at]], v[at], v[next[at]] }, color);
+        try face.emit(m, prev[at], at, next[at]);
     }
 
     fn isEar(c: *Cutter, at: u32) Error!bool {
@@ -563,6 +589,160 @@ fn objRef(ref: []const u8, seen: usize) ?u32 {
     return if (i == 0 or back > seen) null else @intCast(seen - back);
 }
 
+const ObjMaterial = struct {
+    preview: mesh.Material = .{},
+    color: ?Color = null,
+    image: ?[]const u8 = null,
+    directory: ?[]const u8 = null,
+    texture: ?u32 = null,
+};
+
+fn unquote(name: []const u8) []const u8 {
+    if (name.len >= 2 and name[0] == '"' and name[name.len - 1] == '"') return name[1 .. name.len - 1];
+    return name;
+}
+
+/// Skip common map options without treating a filename with spaces as
+/// several arguments. Unsupported maps still leave the diffuse colour.
+fn diffuseMap(it: *Words) ?[]const u8 {
+    while (it.peek()) |opt| {
+        if (opt[0] != '-') return unquote(it.rest());
+        _ = it.next();
+        if (std.mem.eql(u8, opt, "-s") or std.mem.eql(u8, opt, "-o") or std.mem.eql(u8, opt, "-t")) {
+            for (0..3) |_| {
+                _ = number(it.peek() orelse return null) catch break;
+                _ = it.next();
+            }
+        } else {
+            _ = it.next() orelse return null;
+            if (std.mem.eql(u8, opt, "-mm")) _ = it.next() orelse return null;
+        }
+    }
+    return null;
+}
+
+const ObjMaterials = struct {
+    arena: Allocator,
+    entries: std.StringHashMapUnmanaged(ObjMaterial) = .empty,
+    images: std.StringHashMapUnmanaged(?u32) = .empty,
+    libraries: usize = 0,
+    remaining: usize = 8 << 20,
+
+    fn library(s: *ObjMaterials, m: *Mesh, path: []const u8) Error!bool {
+        if (path.len == 0 or path.len > 4096 or s.libraries >= 32 or s.remaining == 0) return false;
+        s.libraries += 1;
+        const bytes = try m.asset(path) orelse return false;
+        defer m.gpa.free(bytes);
+        if (bytes.len > s.remaining) {
+            s.remaining = 0;
+            return true;
+        }
+        s.remaining -= bytes.len;
+        try s.read(path, bytes);
+        return true;
+    }
+
+    fn read(s: *ObjMaterials, path: []const u8, bytes: []const u8) Error!void {
+        var lines: Lines = .init(std.mem.cutPrefix(u8, bytes, "\xef\xbb\xbf") orelse bytes);
+        var current: ?*ObjMaterial = null;
+        while (lines.next()) |line| {
+            var it = line;
+            const key = it.next().?;
+            if (std.mem.eql(u8, key, "newmtl")) {
+                current = null;
+                if (s.entries.count() >= 65536) break;
+                if (it.rest().len == 0) continue;
+                const entry = try s.entries.getOrPut(s.arena, try s.arena.dupe(u8, it.rest()));
+                entry.value_ptr.* = .{};
+                current = entry.value_ptr;
+                continue;
+            }
+            const material = current orelse continue;
+            material.preview.mtl(key, it.rest());
+            if (std.mem.eql(u8, key, "Kd")) {
+                var c: Vec = undefined;
+                const got = numbers(&it, &c) catch continue;
+                if (got.len == 1) c = @splat(c[0]);
+                if ((got.len == 1 or got.len == 3) and std.math.isFinite(c[0] + c[1] + c[2])) material.color = rgb(c, 1);
+            } else if (std.mem.eql(u8, key, "map_Kd")) {
+                const name = diffuseMap(&it) orelse continue;
+                if (name.len == 0 or name.len > 4096 or std.fs.path.isAbsolute(name)) continue;
+                // Keep the directory prefix borrowed from OBJ, not copied
+                // once for every material in a potentially large library.
+                material.image = try s.arena.dupe(u8, name);
+                material.directory = std.fs.path.dirname(path);
+            }
+        }
+    }
+
+    fn texture(s: *ObjMaterials, m: *Mesh, material: ObjMaterial) Error!?u32 {
+        const image = material.image orelse return null;
+        var buf: [4096]u8 = undefined;
+        const path = if (material.directory) |dir| std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, image }) catch return null else image;
+        if (s.images.get(path)) |id| return id;
+        if (s.images.count() >= 64) return null;
+        const entry = try s.images.getOrPut(s.arena, try s.arena.dupe(u8, path));
+        entry.value_ptr.* = null;
+        const bytes = try m.asset(path) orelse return null;
+        defer m.gpa.free(bytes);
+        entry.value_ptr.* = m.addTexture(bytes) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null, // Optional sidecar is malformed, too large or unsupported.
+        };
+        return entry.value_ptr.*;
+    }
+};
+
+const ObjGroups = struct {
+    arena: Allocator,
+    object: ?[]const u8 = null,
+    groups: std.StringHashMapUnmanaged([]const u8) = .empty,
+    count: usize = 0,
+    object_selected: bool = false,
+    group_selected: bool = false,
+
+    fn matches(m: *Mesh, id: []const u8, name: []const u8) bool {
+        const wanted = m.pose.select orelse return true;
+        return std.mem.eql(u8, wanted, id) or std.mem.eql(u8, wanted, name);
+    }
+
+    fn node(s: *ObjGroups, m: *Mesh, name: []const u8, group: bool) Error![]const u8 {
+        if (s.count >= 65536) return error.CadTooLarge;
+        s.count += 1;
+        const id = try std.fmt.allocPrint(s.arena, "{c}:{d}", .{ @as(u8, if (group) 'g' else 'o'), s.count });
+        try m.catalog.node(m.gpa, id, name, if (group) s.object else null);
+        return id;
+    }
+
+    fn beginObject(s: *ObjGroups, m: *Mesh, name: []const u8) Error!void {
+        s.groups = .empty;
+        s.group_selected = false;
+        s.object = if (name.len == 0) null else try s.node(m, name, false);
+        s.object_selected = if (s.object) |id| matches(m, id, name) else false;
+        m.catalog.use(s.object);
+    }
+
+    fn beginGroups(s: *ObjGroups, m: *Mesh, it: *Words) Error!void {
+        s.group_selected = false;
+        var first: ?[]const u8 = null;
+        while (it.next()) |name| {
+            const entry = try s.groups.getOrPut(s.arena, name);
+            if (!entry.found_existing) entry.value_ptr.* = try s.node(m, name, true);
+            const id = entry.value_ptr.*;
+            if (first == null) first = id;
+            if (matches(m, id, name)) s.group_selected = true;
+        }
+        // A face can belong to many groups, but a pick has one target.
+        m.catalog.use(first orelse s.object);
+    }
+};
+
+fn objUv(ref: []const u8, seen: usize, uv: []const ?[2]f64) ?[2]f64 {
+    const slash = std.mem.findScalar(u8, ref, '/') orelse return null;
+    const i = objRef(ref[slash + 1 ..], seen) orelse return null;
+    return if (i < uv.len) uv[i] else null;
+}
+
 fn parseObj(m: *Mesh, arena: Allocator, raw: []const u8) Error!void {
     const bytes = try arena.dupe(u8, if (std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw);
     var from: usize = 0;
@@ -577,11 +757,28 @@ fn parseObj(m: *Mesh, arena: Allocator, raw: []const u8) Error!void {
     var paint: std.ArrayList(Vec) = .empty;
     var full: f64 = 1;
     var free_form = false;
+    var materials: ObjMaterials = .{ .arena = arena };
+    var coords: std.ArrayList(?[2]f64) = .empty;
     var lines: Lines = .init(bytes);
     while (lines.next()) |line| {
         var it = line;
         const word = it.next().?;
         if (std.mem.eql(u8, word, "surf") or std.mem.eql(u8, word, "curv")) free_form = true;
+        if (std.mem.eql(u8, word, "mtllib")) {
+            // Try a single path with spaces before the multi-library form.
+            const path = unquote(it.rest());
+            if (!try materials.library(m, path) and std.mem.findAny(u8, path, blank) != null) {
+                while (it.next()) |part| _ = try materials.library(m, unquote(part));
+            }
+        } else if (std.mem.eql(u8, word, "vt")) {
+            if (coords.items.len >= mesh.max_points) return error.CadTooLarge;
+            // Bad coordinates leave an empty slot so later indices still work.
+            try coords.append(arena, null);
+            var uv: [2]f64 = @splat(0);
+            const got = numbers(&it, &uv) catch continue;
+            if (got.len > 0 and std.math.isFinite(uv[0]) and std.math.isFinite(uv[1]))
+                coords.items[coords.items.len - 1] = .{ uv[0], 1 - uv[1] };
+        }
         if (!std.mem.eql(u8, word, "v")) continue;
         var buf: [7]f64 = undefined;
         const got = try numbers(&it, &buf);
@@ -601,24 +798,52 @@ fn parseObj(m: *Mesh, arena: Allocator, raw: []const u8) Error!void {
     var refs: std.ArrayList(u32) = .empty;
     var colors: std.ArrayList(?Color) = .empty;
     var seen: usize = 0;
+    var seen_uv: usize = 0;
+    var uv: std.ArrayList([2]f64) = .empty;
+    var groups: ObjGroups = .{ .arena = arena };
+    var fallback: ObjMaterial = .{};
+    var material = &fallback;
     lines = .init(bytes);
     while (lines.next()) |line| {
         var it = line;
         const word = it.next().?;
         if (std.mem.eql(u8, word, "v")) seen += 1;
+        if (std.mem.eql(u8, word, "vt")) seen_uv += 1;
+        if (std.mem.eql(u8, word, "o")) try groups.beginObject(m, it.rest());
+        if (std.mem.eql(u8, word, "g")) try groups.beginGroups(m, &it);
+        if (std.mem.eql(u8, word, "usemtl")) material = materials.entries.getPtr(it.rest()) orelse &fallback;
+        if (m.pose.select != null and !groups.object_selected and !groups.group_selected) continue;
         const face = std.mem.eql(u8, word, "f") or std.mem.eql(u8, word, "fo");
         if (!face and !std.mem.eql(u8, word, "l")) continue;
+        if (face and material.image != null) {
+            material.texture = try materials.texture(m, material.*);
+            material.image = null; // Resolve each material at most once.
+        }
+        const texture = material.texture;
         refs.clearRetainingCapacity();
         colors.clearRetainingCapacity();
+        uv.clearRetainingCapacity();
         while (it.next()) |ref| {
+            if (refs.items.len >= mesh.max_points) return error.CadTooLarge;
+            if (face and texture != null) {
+                if (objUv(ref, seen_uv, coords.items)) |coord| try uv.append(arena, coord);
+            }
             const i = objRef(ref, seen) orelse return error.InvalidCad;
             if (i >= m.points.items.len) return error.InvalidCad;
             try refs.append(arena, i);
             if (painted) try colors.append(arena, rgb(paint.items[i], full));
         }
-        const color = blend(colors.items);
+        const color = material.color orelse blend(colors.items);
         if (face) {
-            try cutter.polygon(m, refs.items, color);
+            const start = m.triangles.items.len;
+            try cutter.cut(m, .{
+                .v = refs.items,
+                .color = color,
+                .mapping = if (texture != null and uv.items.len == refs.items.len) .{ .id = texture.?, .uv = uv.items } else null,
+            });
+            if (!std.meta.eql(material.preview, mesh.Material{})) {
+                for (start..m.triangles.items.len) |i| try m.mapMaterial(i, material.preview, null);
+            }
         } else for (1..@max(1, refs.items.len)) |i| {
             try m.line(refs.items[i - 1 ..][0..2].*, color);
         }
@@ -1204,6 +1429,101 @@ test "OBJ faces take every reference form, colours and line breaks" {
     try testFails(error.InvalidCad, "v 0 0 0\nv 1 0 0\nf 1 2 -3\n", .obj);
     try testFails(error.InvalidCad, "v 0 0 0\nv 1 0 0\nf 1 2 0\n", .obj);
     try testFails(error.InvalidCad, "v 0 0 0\nv 1 0 0\nf 1 2 3\n", .obj);
+}
+
+test "OBJ groups have stable owners, reset on object changes and filter lines and faces" {
+    const bytes =
+        \\v 0 0 0
+        \\v 0 1 0
+        \\v 1 0 0
+        \\o First part
+        \\g outer cap
+        \\f 1 2 3
+        \\g inner
+        \\l 1 2
+        \\g outer
+        \\f 3 2 1
+        \\o Second
+        \\f 1 2 3
+        \\g outer
+        \\l 1 2
+    ;
+    var m = try testParse(bytes, .obj);
+    defer m.deinit();
+    const nodes = m.catalog.nodes.items;
+    try testing.expectEqual(6, nodes.len);
+    try testing.expectEqualStrings(nodes[0].id, nodes[1].parent.?);
+    try testing.expectEqualStrings(nodes[4].id, nodes[5].parent.?);
+    try testing.expectEqual(1, m.triangles.items[0].owner.?);
+    try testing.expectEqual(1, m.triangles.items[1].owner.?);
+    try testing.expectEqual(4, m.triangles.items[2].owner.?);
+    for ([_][]const u8{ "First part", nodes[1].id, "cap", "Second" }, [_]usize{ 2, 2, 1, 1 }, [_]usize{ 1, 0, 0, 1 }) |name, faces, lines| {
+        var selected: Mesh = .init(testing.allocator);
+        defer selected.deinit();
+        selected.pose.select = name;
+        try parse(&selected, bytes, .obj);
+        try testing.expectEqual(faces, selected.triangles.items.len);
+        try testing.expectEqual(lines, selected.lines.items.len);
+        try testing.expectEqual(nodes.len, selected.catalog.nodes.items.len);
+    }
+}
+
+test "OBJ maps concave corners from an MTL-relative texture and falls back to diffuse colours" {
+    const Files = struct {
+        fn load(_: *anyopaque, a: Allocator, path: []const u8) ?[]u8 {
+            if (std.mem.eql(u8, path, "lib/colors.mtl")) return a.dupe(u8,
+                \\newmtl painted panel
+                \\Kd 1 0.5 0
+                \\map_Kd -s 1 1 1 tile art.png
+                \\newmtl broken
+                \\Kd 0 1 0
+                \\map_Kd broken.png
+            ) catch null;
+            if (std.mem.eql(u8, path, "lib/tile art.png")) return a.dupe(u8, "image") catch null;
+            if (std.mem.eql(u8, path, "lib/broken.png")) return a.dupe(u8, "bad") catch null;
+            return null;
+        }
+        fn decode(a: Allocator, bytes: []const u8) Error!mesh.Texture {
+            if (!std.mem.eql(u8, bytes, "image")) return error.InvalidCad;
+            return .{ .width = 1, .height = 1, .rgba = try a.dupe(u8, &.{ 0, 0, 255, 255 }) };
+        }
+    };
+    var m: Mesh = .init(testing.allocator);
+    defer m.deinit();
+    m.assets = .{ .ctx = &m, .load = Files.load };
+    m.decode_texture = Files.decode;
+    try parse(&m,
+        \\mtllib lib/colors.mtl
+        \\v 0 0 0
+        \\v 1 0 0
+        \\v 1 1 0
+        \\v 0.5 0.5 0
+        \\v 0 1 0
+        \\vt 1 0
+        \\vt 0 0
+        \\vt 1 1
+        \\vt 0.5 0.5
+        \\usemtl painted panel
+        \\f 1/2 2/-4 3/3 4/-1 5/5
+        \\vt 0 1
+        \\f 1/1 2//2 3/3
+        \\vt 1e30 0
+        \\f 1/6 2/2 3/3
+        \\usemtl broken
+        \\f 1/1 2/2 3/3
+    , .obj);
+    try testing.expectEqual(6, m.triangles.items.len);
+    try testing.expectEqual(1, m.textures.items.len);
+    try testing.expectEqual(3, m.mappings.count());
+    for (m.triangles.items[0..3], 0..) |tri, i| {
+        const mapping = m.mappings.get(@intCast(i)).?;
+        for (tri.v, mapping.uv) |idx, uv| {
+            const p = m.points.items[idx];
+            try testing.expectEqual([2]f64{ p[0], 1 - p[1] }, uv);
+        }
+    }
+    try testing.expectEqual(Color{ 255, 128, 0 }, m.triangles.items[3].color.?);
+    try testing.expectEqual(Color{ 0, 255, 0 }, m.triangles.items[5].color.?);
 }
 
 test "ordinary text isn't a mesh" {

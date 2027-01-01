@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube", "id":"steps", "size":1.5},
+    {"op":"array", "id":"steps", "count":3, "offset":[2,-1,0.5]},
+    {"op":"mesh", "id":"wings", "vertices":[[1,0,0],[3,0,0],[1,2,1]], "faces":[[0,1,2]]},
+    {"op":"mirror", "id":"wings", "axis":"x"},
+    {"op":"plane", "id":"slab", "size":3},
+    {"op":"solidify", "id":"slab", "thickness":0.25},
+    {"op":"cube", "id":"round"},
+    {"op":"subdivision", "id":"round", "levels":1}
+  ],
+  "inspect": [
+    {"id":"steps", "frame":1, "outputs":["mesh","counts","world_bounds","area","volume"]},
+    {"id":"wings", "frame":1, "outputs":["mesh","counts","world_bounds","area"]},
+    {"id":"slab", "frame":1, "outputs":["mesh","counts","world_bounds","area","volume"]},
+    {"id":"round", "frame":1, "outputs":["mesh","counts","world_bounds"]}
+  ]
+}

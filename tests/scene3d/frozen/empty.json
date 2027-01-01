@@ -1,0 +1,13 @@
+{
+  "manifest": {
+    "adapter_sha256": "155410963c6ba81786183ac74f361130b553edcf558ebe55fbe4e153c2b8770c",
+    "blender": "5.0.1",
+    "build": "a3db93c5b259",
+    "case_sha256": "61e1b34b9919544931d6f3765f4e22a7d01849512fb10881110500d6cd876d8f",
+    "platform": "Linux-7.1.10-200.fc44.x86_64-x86_64-with-glibc2.43"
+  },
+  "artifact": {
+    "results": [],
+    "version": 1
+  }
+}

@@ -67,20 +67,23 @@ const research_rules =
     \\Set up once:
     \\- If an autoresearch/* branch already has a log for this objective, continue from it.
     \\- Otherwise make a new autoresearch/NAME branch in its own git worktree, and work only there. Leave the user's checkout and uncommitted changes alone; if the objective depends on those changes, copy them into the worktree and commit them first. Without git, work in a copy of the directory and save each best version.
-    \\- Choose one metric, whether lower or higher is better, the exact command that measures it, and the checks that must keep passing. Use the user's choices where they gave them.
-    \\- Measure the unchanged code several times to get a baseline and its noise. Record all of this at the top of autoresearch.md in the worktree and commit it.
+    \\- Choose the metrics that matter: one if the objective is single-minded, more when it implies a tradeoff (such as speed vs memory or accuracy vs size). For each, note lower or higher is better, unit, exact command, and any hard limit or priority the user gave. List the checks that must keep passing.
+    \\- Measure the unchanged code several times to get each metric's baseline and noise. Record all of this at the top of autoresearch.md in the worktree and keep a structured metric log in autoresearch.metrics (lines of `metric NAME lower|higher [UNIT] [min=X] [max=X] [weight=W]`, then `baseline VAL[±NOISE]...`), then commit both.
     \\
     \\For each experiment:
-    \\1. Pick one idea the log hasn't tried, and make only that change.
-    \\2. Run the checks and the measurement in one script, with a timeout that fits.
-    \\3. Keep it only if the checks pass and the gain is larger than the noise; repeat close results. Otherwise restore the changed files.
-    \\4. Add a line to autoresearch.md with the idea, the result, kept or dropped, and why. Commit the log, along with the change if you kept it.
+    \\1. Pick one idea the log hasn't tried (starting from the current best or a frontier branch) and make only that change.
+    \\2. Run the checks and all measurements in one script, with a timeout that fits. Append the new row (`NAME VAL[±NOISE]... [ref=...] [note=...]`) to autoresearch.metrics and run `m.tradeoff --charts autoresearch.metrics` (add `--current REF` if the branch head moved) to get the deterministic keep/frontier/drop verdict, Pareto frontier, tradeoff choices and chart blocks.
+    \\3. Repeat close results, then act on the verdict:
+    \\   - Keep on autoresearch/NAME if checks pass and it wins cleanly or leads the user's weighted objective.
+    \\   - Frontier if checks pass and it wins on one metric while regressing another without being dominated: commit it on a side branch autoresearch/NAME-expN (or a saved copy) and switch back to autoresearch/NAME, updating its ref= in autoresearch.metrics.
+    \\   - Drop otherwise, and restore the changed files.
+    \\4. Add a line to autoresearch.md with the idea, each metric, status (kept, frontier + branch, or dropped), and the tradeoff in plain words; note any earlier frontier version it now dominates. Commit the logs, along with the change if you kept it.
     \\
-    \\Never change the measurement, its inputs or the checks to get a better number. Run experiments that share a machine's resources one at a time. Failed ideas are normal: when you run out, reread the log and the code, combine near misses, or try something bolder.
+    \\Never change the measurements, their inputs or the checks to get better numbers. Run experiments that share a machine's resources one at a time. Failed ideas are normal: when you run out, reread the log and the code, combine frontier ideas or near misses, or try something bolder.
     \\
-    \\After keeping a change, put a ```chart fence with the baseline and the results so far in the text before your next tool call, so it costs no extra turn. Set better: and use each result's noise and kept or dropped as its note. Include the final chart when you finish.
+    \\After keeping a change or saving a frontier version, paste the ```chart fences from `m.tradeoff --charts` (baseline first, one per metric) in the text before your next tool call, so it costs no extra turn. Include the final charts when you finish.
     \\
-    \\Keep going without stopping to report progress or to ask permission for the next experiment. When you do finish, give the baseline, the best result, what was kept, and the branch. End that reply with one of these alone on its last line:
+    \\Keep going without stopping to report progress or to ask permission for the next experiment. When you finish, run `m.tradeoff --charts autoresearch.metrics` and recommend one version like a pragmatic engineer: explain why it best fits the objective, give baselines and gains, and list the branch and kept commits. If tradeoffs produced other worthwhile frontier versions, lay them out as concrete choices ("if you prioritize X / can accept Y, use REF — you get ..., costing ...") and call out any knee or diminishing return. If the objective leaves the winner genuinely open, state which preference would flip your pick. End that reply with one of these alone on its last line:
     \\GOAL: DONE only when the objective's own target or limit is reached and checked. Without one, keep experimenting.
     \\GOAL: BLOCKED when only the user can unblock it; say what you need first.
 ;
@@ -115,6 +118,10 @@ pub const Goal = struct {
     // In ordinary chat, never schedule another turn on the user's behalf.
     natural: bool = false,
     following: bool = false,
+    /// The spending total in use is this goal's, not an earlier one's.
+    budgeted: bool = false,
+    /// The user asked to go on, which a reached spending limit allows once.
+    resumed: bool = false,
 
     pub fn deinit(g: *Goal) void {
         g.clear();
@@ -210,6 +217,12 @@ pub const Goal = struct {
         g.state = .active;
         g.leg = 0;
         g.stalled = 0;
+    }
+
+    /// The user's own `/goal resume` or `.`, not an answer it waited for.
+    pub fn @"resume"(g: *Goal) void {
+        g.activate();
+        g.resumed = true;
     }
 
     pub fn waiting(g: *const Goal) bool {
@@ -442,6 +455,10 @@ test "autoresearch shares the loop but not the wording" {
     const first = try g.message(arena.allocator());
     try t.expect(std.mem.find(u8, first, "Autoresearch mode is on.") != null);
     try t.expect(std.mem.find(u8, first, "make parsing faster") != null);
+    try t.expect(std.mem.find(u8, first, "m.tradeoff") != null);
+    try t.expect(std.mem.find(u8, first, "Frontier") != null);
+    try t.expect(std.mem.find(u8, first, "autoresearch/NAME-expN") != null);
+    try t.expect(std.mem.find(u8, first, "if you prioritize X") != null);
     g.sent = true;
     const next = try g.message(arena.allocator());
     try t.expect(std.mem.find(u8, next, "run the next experiment") != null);
@@ -455,7 +472,9 @@ test "autoresearch shares the loop but not the wording" {
     try t.expectEqualStrings("Autoresearch done in 1 turn.", g.settle("GOAL: DONE", true).?);
     // The next plain goal doesn't inherit the kind.
     try g.set(.goal, "ship it");
-    try t.expect(std.mem.find(u8, try g.message(arena.allocator()), "Goal mode is on.") != null);
+    const plain = try g.message(arena.allocator());
+    try t.expect(std.mem.find(u8, plain, "Goal mode is on.") != null);
+    try t.expect(std.mem.find(u8, plain, "Frontier") == null);
 }
 
 test "a disputed completion preserves the objective and cannot finish tasks" {

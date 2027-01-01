@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh","id":"x","vertices":[[-1,0,0],[0,0,0],[1,0,0],[-1,1,0],[0,1,0],[1,1,0]],"faces":[[0,1,4,3],[1,2,5,4]]},
+    {"op":"paint","id":"x","mode":"gradient","layer":"lift","start":[-1,0,0],"end":[1,0,0]},
+    {"op":"paint","id":"x","mode":"fill","layer":"rest","value":0.5},
+    {"op":"paint","id":"x","mode":"normalize","groups":["lift","rest"]},
+    {"op":"paint","id":"x","mode":"brush","channels":["red","green","blue"],"color":[1,0.5,0.25],"radius":0.75,"points":[[0,0,0],[0,1,0]]},
+    {"op":"paint","id":"x","mode":"blur","channels":["red","green","blue"]},
+    {"op":"deform","id":"x","mode":"displace","vertex_group":"lift","mid_level":0,"strength":1.5}
+  ],
+  "inspect":[{"id":"x","outputs":["attributes","mesh"]}]
+}

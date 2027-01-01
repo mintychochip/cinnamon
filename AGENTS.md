@@ -44,14 +44,85 @@ It supports regular text edits, adds and deletes within existing directories.
 For large Git working trees use `--source` instead of `--snapshot` to omit
 Git metadata and ignored caches. `m.batch` runs disjoint source-snapshot
 patch tasks and previews integration unless started with `--apply`.
-Check names first: `-p` can show ignored file contents. No mode is a security sandbox.
-See `src/tools/vfs.zig`, `src/tools/{workspace,vfs}.bash` and
+`m.vfs fork ID`, `checkpoint`, `checkpoints` and `rollback` share frozen upper
+directories instead of copying them; `create --read-only GLOB --deny GLOB`
+sets file policies, enforced by `run`, `diff` and `merge`.
+Check names first: `-p` can show ignored file contents. No mode is a security sandbox;
+`src/tools/sandbox.zig` is, and `python3 tests/sandbox.py` tries to escape it.
+See `src/tools/vfs.zig`, `src/tools/vfs_fork.zig`, `src/tools/{workspace,vfs}.bash` and
 `src/tools/script.zig`. After `zig build`, run `bash tests/vfs.bash`,
 `bash tests/vfs_registry.bash`, `bash tests/vfs_diff.bash` and
-`bash tests/vfs_merge.bash`, `bash tests/vfs_source.bash` and
-`python3 tests/batch.py` on a host with Bubblewrap overlay support.
+`bash tests/vfs_merge.bash`, `bash tests/vfs_source.bash`, `bash tests/vfs_fork.bash`,
+`bash tests/vfs_queue.bash` and
+`python3 tests/batch.py` and `python3 tests/attempts.py` on a host with Bubblewrap overlay support.
 
 Target local [OVNFS](https://github.com/stencil-hq/ovnfs) parity first.
-Next: forks, rollback and file policies.
 Keep OverlayFS as the first backend. Defer remote and cross-platform work
 until the local workflow is reliable.
+
+## Building and testing
+
+Local runs are the only gate for code, because CI never runs `zig build test`
+or anything in `tests/`. Its docs workflow checks and publishes the site
+when a push to `main` touches the README, `docs/`, or a source file the
+docs read (or on demand), and the weekly model-radar workflow tests only
+`scripts/model_radar.zig` before refreshing its percentiles.
+
+Start a Zig change with `zig build test`, which runs the unit tests for the
+program, the TUI library, the platform module and the model radar. That
+step doesn't install the binary, so run `zig build` before the integration
+tests, most of which default to `zig-out/bin/cinnamon`. Below, a bare `mcp.py`
+means `python3 tests/mcp.py`; pick the rows the change touches, since a
+docs-only change needs just the last one.
+
+- Platform code or an OS conditional: `zig build check-macos`. It audits
+  for Linux-only code outside the platform layer, then cross-compiles
+  the program and its tests for both kinds of Mac. It runs nothing.
+- The terminal UI: `e2e.py`, the broad suite that drives the real terminal
+  and CLI against a mock provider. Focused checks need pexpect, so run the
+  matching one among `skills.py`, `secrets.py`, `goal_chat.py`,
+  `goal_eval.py`, `goal_resume.py`, `goal_review.py`, `verify.py`,
+  `live_step.py` and `live_video.py`, where the last also needs FFmpeg.
+- Providers, sign-in or spending: `e2e.py` again, since there's no separate
+  provider suite and it mocks the chat, Anthropic and Responses protocols
+  plus provider modes, thinking levels and keyed providers' output caps. Add
+  `signin.py` for credential renewal, `spending.py` for limits,
+  `hedge.py` for first-token hedging, and `secret_sources.py` for keys
+  used by location.
+- Headless runs and the agent: `acp.py` for the editor protocol,
+  `headless_compact.py` for compaction, `trace_replay.py` for traces, and
+  `similar.py`, `stakes.py`, `unchecked.py` or `stale_files.py` for the
+  notes edits and external changes earn. `check_cache.py` covers the
+  caching in `m.verify` and `m.check`, while `check_fast.py` covers
+  `m.check --fast` selection, subset evidence and fallbacks, and needs
+  Go and pexpect for two of its halves.
+- MCP or language servers: `mcp.py` covers mock stdio and HTTP servers, and
+  it skips one broker check where user namespaces aren't available. The
+  language servers split into `lsp_rename.py` and `lsp_errors.py`, of which
+  the second needs pexpect.
+- Sandbox or isolation: `sandbox.py` needs pexpect and Linux Bubblewrap, and
+  it can print `SKIPPED` and exit 0, so read its output instead of trusting
+  the exit code. For VFS, run the seven `vfs*.bash` scripts plus `batch.py`
+  and `attempts.py` listed above on a host with Bubblewrap overlay support,
+  then add `delegate.py` and `review.py`; review also needs git and a
+  project on ext4, XFS or Btrfs, while delegate's overlay check runs only
+  when Bubblewrap offers `--overlay-src`.
+- The browser: `tests/browser.sh` installs the extension into a real Chrome,
+  Chromium or Brave under Bubblewrap, while `zig build test-browser` runs
+  the trusted-input suite against local Chrome or Chromium and needs
+  `websocket-client`. Selector work can often stop at
+  `node tests/browser_tree.js`. The comparison in `zig build test-browser-ab`
+  stays opt-in, because it needs Playwright and an idle host to mean
+  anything about latency.
+- Docs, a slash command or the CLI help: `zig run docs/build.zig -- --check`
+  from the repo root, which writes nothing and fails on broken links,
+  undocumented slash commands and sections missing from the sidebar.
+  `zig build docs` builds the site into `zig-out/docs` when you've got
+  something to look at.
+
+Two rules sit underneath all of it. Tests never call a model or a real
+network service, so mock the provider, the server or the log, and leave live
+models to the experiments in `bench/`. New documentation isn't finished
+when the Markdown lands either, since each page, usually a `##`
+section of a `docs/*.md` file, needs its heading added to `nav` in
+`docs/build.zig`, which is also where a renamed section has to be renamed.

@@ -4,13 +4,22 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const http = std.http;
-const auth = @import("auth.zig");
+
+const platform = @import("platform");
+const linux = platform.linux;
+const posix = platform.posix;
 const tui = @import("tui");
+
 const interrupt = @import("../core/interrupt.zig");
-const sse = @import("sse.zig");
+const reportedCost = @import("../core/spending.zig").reportedCost;
 const Tokens = @import("../core/usage.zig").Tokens;
 const Output = @import("../ui/output.zig").Output;
+const auth = @import("auth.zig");
 pub const Config = auth.Config;
+const overflow = @import("overflow.zig");
+const sse = @import("sse.zig");
+const thinking = @import("thinking.zig");
+
 const stream_poll_ms = 80;
 const max_error_body = 64 * 1024;
 const backoff_base_ms = 1000;
@@ -61,6 +70,9 @@ pub const Segment = struct {
 pub const Reply = struct {
     /// Collected without being shown, for requests the user didn't make.
     silent: bool = false,
+    /// A hedge may still replace this stream, so an effort it names before
+    /// its first token stays off the footer until the stream has won.
+    hold_effort: bool = false,
     text: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(Call) = .empty,
     segments: std.ArrayList(Segment) = .empty,
@@ -79,8 +91,51 @@ pub const Reply = struct {
     content: bool = false,
     failure: ?[]const u8 = null,
     tokens: Tokens = .{},
+    /// Bytes of assistant output streamed so far (text, reasoning, tool
+    /// arguments), for the live token estimate. The provider's reported
+    /// count replaces it once the reply completes.
+    generated: usize = 0,
+    /// What the provider says it charged, in billionths of a dollar.
+    cost: ?u64 = null,
     /// The service tier or speed the provider says it used.
     tier: ?[]const u8 = null,
+    /// The thinking level the provider says it used for this reply, when
+    /// the stream echoes one. Auto sends nothing, so this is often the
+    /// only place the settled level is ever named.
+    settled_thinking: ?thinking.Level = null,
+
+    /// Records an echoed effort on the reply and, for a reply the user
+    /// asked for, on the output at once: `response.created` names it
+    /// before any reasoning arrives, and the footer shouldn't wait for
+    /// the whole request. An echoed "default" or "adaptive" names no
+    /// level, so it leaves earlier evidence alone.
+    fn noteEffort(r: *Reply, out: *Output, value: ?[]const u8) void {
+        const level = thinking.Level.parse(value orelse return) orelse return;
+        if (level == .auto) return;
+        r.settled_thinking = level;
+        if (!r.silent and !r.hold_effort) out.noteThinking(level, null);
+    }
+
+    /// One cumulative usage object. `Tokens.update` knows the common
+    /// spellings; Anthropic counts thinking tokens under their own name.
+    fn updateTokens(r: *Reply, usage: ?std.json.Value) void {
+        r.tokens.update(usage);
+        const v = usage orelse return;
+        if (v != .object) return;
+        for ([_][]const u8{ "output_tokens_details", "completion_tokens_details" }) |parent| {
+            const details = v.object.get(parent) orelse continue;
+            if (jsonCount(details, "thinking_tokens")) |n| r.tokens.reasoning = n;
+        }
+        if (jsonCount(v, "thinking_tokens")) |n| r.tokens.reasoning = n;
+    }
+
+    /// Output tokens known so far: the provider's count when it has
+    /// reported one, otherwise an estimate from the streamed bytes.
+    /// Four bytes a token matches the estimate the rest of cinnamon uses.
+    pub fn liveTokens(r: *const Reply) ?u64 {
+        if (r.tokens.output) |n| if (n > 0) return n;
+        return if (r.generated > 0) @intCast((r.generated + 3) / 4) else null;
+    }
 
     fn served(r: *Reply, arena: Allocator, value: ?[]const u8) !void {
         const text = value orelse return;
@@ -100,14 +155,22 @@ pub const Reply = struct {
     fn addText(r: *Reply, arena: Allocator, t: []const u8, out: *Output) !void {
         if (t.len == 0) return;
         r.content = true;
+        r.generated +|= t.len;
         try r.text.appendSlice(arena, t);
-        if (!r.silent) try out.emit(.{ .text = t });
+        if (!r.silent) {
+            out.modelOutput(r.liveTokens());
+            try out.emit(.{ .text = t });
+        }
     }
 
     fn addReasoning(r: *Reply, t: []const u8, out: *Output) !void {
         if (t.len == 0) return;
         r.content = true;
-        if (!r.silent) try out.emit(.{ .reasoning = t });
+        r.generated +|= t.len;
+        if (!r.silent) {
+            out.modelOutput(r.liveTokens());
+            try out.emit(.{ .reasoning = t });
+        }
     }
 
     /// The segment a block index names, started if this is the first
@@ -152,9 +215,18 @@ pub const Reply = struct {
     }
 
     fn applyAnthropic(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), e: AnthropicEvent, out: *Output) !void {
+        // Where an Anthropic-shaped stream echoes `output_config` or an
+        // effort, on the message, the event or its delta.
+        if (e.delta) |d| r.noteEffort(out, effortIn(d.output_config) orelse d.effort);
+        if (e.message) |m| r.noteEffort(out, effortIn(m.output_config) orelse m.effort orelse m.reasoning_effort);
+        r.noteEffort(out, effortIn(e.output_config) orelse e.effort);
         if (std.mem.eql(u8, e.type, "message_start")) {
             if (e.message) |m| {
-                r.tokens.update(m.usage);
+                r.updateTokens(m.usage);
+                // The output count here is a placeholder; the real one
+                // arrives with message_delta, so the live rate uses the
+                // streamed estimate until then.
+                r.tokens.output = null;
                 try r.servedSpeed(arena, m.usage);
             }
         } else if (std.mem.eql(u8, e.type, "content_block_start")) {
@@ -164,13 +236,27 @@ pub const Reply = struct {
                     _ = try r.newCall(arena, blocks, block, b.id, b.name);
                 } else if (std.mem.eql(u8, b.type, "thinking")) {
                     const seg = try r.segment(arena, blocks, block, .thinking);
-                    if (b.thinking) |t| try seg.text.appendSlice(arena, t);
-                    if (b.signature) |t| try seg.signature.appendSlice(arena, t);
+                    // Newer Claude models may omit the text entirely.
+                    // The block itself settles Auto at the low end now;
+                    // its signature says how much further it went.
+                    if (!r.silent) out.noteReasoningBytes(600);
+                    if (b.thinking) |t| {
+                        try seg.text.appendSlice(arena, t);
+                        try r.addReasoning(t, out);
+                    }
+                    if (b.signature) |t| {
+                        try seg.signature.appendSlice(arena, t);
+                        if (!r.silent) out.noteReasoningBytes(t.len);
+                    }
                     r.content = true;
                 } else if (std.mem.eql(u8, b.type, "redacted_thinking")) {
                     // It arrives whole, and only the API can read it.
                     const seg = try r.segment(arena, blocks, block, .redacted);
-                    if (b.data) |t| try seg.text.appendSlice(arena, t);
+                    if (!r.silent) out.noteReasoningBytes(600);
+                    if (b.data) |t| {
+                        try seg.text.appendSlice(arena, t);
+                        if (!r.silent) out.noteReasoningBytes(t.len);
+                    }
                     r.content = true;
                 } else if (std.mem.eql(u8, b.type, "text")) {
                     const seg = try r.segment(arena, blocks, block, .text);
@@ -199,11 +285,15 @@ pub const Reply = struct {
             if (d.signature) |t| {
                 const seg = try r.segment(arena, blocks, block, .thinking);
                 try seg.signature.appendSlice(arena, t);
+                if (!r.silent) out.noteReasoningBytes(t.len);
                 r.content = true;
             }
-            if (d.partial_json) |t| if (r.callAt(blocks, block)) |c| try c.arguments.appendSlice(arena, t);
+            if (d.partial_json) |t| if (r.callAt(blocks, block)) |c| {
+                try c.arguments.appendSlice(arena, t);
+                r.generated +|= t.len;
+            };
         } else if (std.mem.eql(u8, e.type, "message_delta")) {
-            r.tokens.update(e.usage);
+            r.updateTokens(e.usage);
             try r.servedSpeed(arena, e.usage);
             if (e.delta) |d| {
                 if (d.stop_reason) |reason| r.truncated = std.mem.eql(u8, reason, "max_tokens") or
@@ -216,6 +306,10 @@ pub const Reply = struct {
 
     fn applyResponses(r: *Reply, arena: Allocator, blocks: *std.ArrayList(?usize), e: ResponsesEvent, out: *Output) !void {
         const block = e.output_index orelse 0;
+        // Every event that carries the response object — created,
+        // in_progress, completed — echoes the reasoning it resolved,
+        // auto included. The first one settles the footer.
+        if (e.response) |resp| r.noteEffort(out, effortIn(resp.reasoning) orelse resp.reasoning_effort orelse effortIn(resp.output_config));
         if (std.mem.eql(u8, e.type, "response.output_text.delta")) {
             const t = e.delta orelse "";
             if (t.len > 0) {
@@ -231,7 +325,10 @@ pub const Reply = struct {
             const done = std.mem.endsWith(u8, e.type, "done");
             if (std.mem.eql(u8, kind, "function_call")) {
                 const c = try r.newCall(arena, blocks, block, jsonText(item, "call_id") orelse jsonText(item, "id"), jsonText(item, "name"));
-                if (jsonText(item, "arguments")) |args| if (c.arguments.items.len == 0) try c.arguments.appendSlice(arena, args);
+                if (jsonText(item, "arguments")) |args| if (c.arguments.items.len == 0) {
+                    try c.arguments.appendSlice(arena, args);
+                    r.generated +|= args.len;
+                };
             } else if (std.mem.eql(u8, kind, "reasoning")) {
                 const seg = try r.segment(arena, blocks, block, .reasoning);
                 seg.kind = .reasoning;
@@ -249,10 +346,13 @@ pub const Reply = struct {
                 _ = try r.segment(arena, blocks, block, .text);
             }
         } else if (std.mem.eql(u8, e.type, "response.function_call_arguments.delta")) {
-            if (e.delta) |t| if (r.callAt(blocks, block)) |c| try c.arguments.appendSlice(arena, t);
+            if (e.delta) |t| if (r.callAt(blocks, block)) |c| {
+                try c.arguments.appendSlice(arena, t);
+                r.generated +|= t.len;
+            };
         } else if (std.mem.eql(u8, e.type, "response.completed") or std.mem.eql(u8, e.type, "response.incomplete")) {
             if (e.response) |resp| {
-                r.tokens.update(resp.usage);
+                r.updateTokens(resp.usage);
                 try r.served(arena, resp.service_tier);
             }
             r.finished = true;
@@ -264,8 +364,10 @@ pub const Reply = struct {
     }
 
     fn applyChunk(r: *Reply, arena: Allocator, chunk: Chunk, out: *Output) !void {
+        r.noteEffort(out, chunk.reasoning_effort orelse effortIn(chunk.reasoning) orelse effortIn(chunk.output_config));
         // The final usage chunk often has no choices.
-        r.tokens.update(chunk.usage orelse if (chunk.x_groq) |g| g.usage else null);
+        r.updateTokens(chunk.usage orelse if (chunk.x_groq) |g| g.usage else null);
+        if (reportedCost(chunk.usage)) |cost| r.cost = cost;
         try r.served(arena, chunk.service_tier);
         for (chunk.choices) |choice| try r.apply(arena, choice, out);
     }
@@ -304,8 +406,16 @@ pub const Reply = struct {
         if (jsonText(item, "signature")) |t| if (t.len > 0) {
             detail.signature = try arena.dupe(u8, t);
         };
-        if (jsonText(item, "text")) |t| try detail.text.appendSlice(arena, t);
-        if (jsonText(item, "summary")) |t| try detail.summary.appendSlice(arena, t);
+        // Text and summary are model output; `data` is often encrypted
+        // reasoning and would overstate the tokens.
+        if (jsonText(item, "text")) |t| {
+            try detail.text.appendSlice(arena, t);
+            r.generated +|= t.len;
+        }
+        if (jsonText(item, "summary")) |t| {
+            try detail.summary.appendSlice(arena, t);
+            r.generated +|= t.len;
+        }
         if (jsonText(item, "data")) |t| try detail.data.appendSlice(arena, t);
         r.content = true;
     }
@@ -346,8 +456,15 @@ pub const Reply = struct {
                 call.extra = try std.json.Stringify.valueAlloc(arena, extra, .{});
             };
             const f = delta.function orelse continue;
-            if (f.name) |name| try mergeDeltaText(arena, &call.name, name);
-            if (f.arguments) |a| try call.arguments.appendSlice(arena, a);
+            if (f.name) |name| {
+                const before = call.name.items.len;
+                try mergeDeltaText(arena, &call.name, name);
+                r.generated +|= call.name.items.len - before;
+            }
+            if (f.arguments) |a| {
+                try call.arguments.appendSlice(arena, a);
+                r.generated +|= a.len;
+            }
         }
         if (choice.finish_reason) |reason| {
             r.finished = true;
@@ -373,6 +490,11 @@ const Chunk = struct {
     choices: []const Choice = &.{},
     usage: ?std.json.Value = null,
     service_tier: ?[]const u8 = null,
+    /// Echoed effort, where a gateway sends it back. `reasoning` stays
+    /// a whole value: only an object's `effort` means anything here.
+    reasoning_effort: ?[]const u8 = null,
+    reasoning: ?std.json.Value = null,
+    output_config: ?std.json.Value = null,
     x_groq: ?struct { usage: ?std.json.Value = null } = null,
     @"error": ?std.json.Value = null,
 };
@@ -399,10 +521,31 @@ fn jsonText(v: std.json.Value, name: []const u8) ?[]const u8 {
     return if (found == .string) found.string else null;
 }
 
+/// The `effort` of a `reasoning` or `output_config` object, if it has one.
+fn effortIn(v: ?std.json.Value) ?[]const u8 {
+    return jsonText(v orelse return null, "effort");
+}
+
+fn jsonCount(v: std.json.Value, name: []const u8) ?u64 {
+    if (v != .object) return null;
+    return switch (v.object.get(name) orelse return null) {
+        .integer => |n| if (n >= 0) @intCast(n) else null,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+        else => null,
+    };
+}
+
 const AnthropicEvent = struct {
     type: []const u8,
-    message: ?struct { usage: ?std.json.Value = null } = null,
+    message: ?struct {
+        usage: ?std.json.Value = null,
+        output_config: ?std.json.Value = null,
+        effort: ?[]const u8 = null,
+        reasoning_effort: ?[]const u8 = null,
+    } = null,
     usage: ?std.json.Value = null,
+    output_config: ?std.json.Value = null,
+    effort: ?[]const u8 = null,
     index: ?usize = null,
     content_block: ?struct {
         type: []const u8,
@@ -420,6 +563,8 @@ const AnthropicEvent = struct {
         signature: ?[]const u8 = null,
         partial_json: ?[]const u8 = null,
         stop_reason: ?[]const u8 = null,
+        output_config: ?std.json.Value = null,
+        effort: ?[]const u8 = null,
     } = null,
     @"error": ?std.json.Value = null,
 };
@@ -435,18 +580,88 @@ const ResponsesEvent = struct {
         @"error": ?struct { message: ?[]const u8 = null } = null,
         usage: ?std.json.Value = null,
         service_tier: ?[]const u8 = null,
+        reasoning: ?std.json.Value = null,
+        reasoning_effort: ?[]const u8 = null,
+        output_config: ?std.json.Value = null,
     } = null,
 };
 
 const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
+/// The connect, TLS handshake and upload come before there's a reader to
+/// interpose on, and std blocks in all three, which leaves the composer
+/// dead for as long as the network stalls. This is the client's Io with
+/// only the socket operations swapped for ones that wait in the composer's
+/// poll. Every other call keeps the original userdata, so the state is
+/// global, which is safe because Cinnamon is single-threaded.
+///
+/// The name lookup and TCP connect aren't operations and still block.
+const InteractiveIo = struct {
+    var base: std.Io = undefined;
+    var out: *Output = undefined;
+    var vtable: std.Io.VTable = undefined;
+
+    /// Small enough that a writable socket takes it without blocking.
+    const write_piece = 4096;
+
+    fn wrap(io: std.Io, output: *Output) std.Io {
+        base = io;
+        out = output;
+        vtable = io.vtable.*;
+        vtable.operate = operate;
+        return .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+
+    fn operate(ctx: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        switch (op) {
+            .net_read => |read| try wait(read.socket_handle, std.posix.POLL.IN),
+            .net_write => |write| {
+                try wait(write.socket_handle, std.posix.POLL.OUT);
+                var piece = write.header;
+                for (write.data, 0..) |bytes, i| {
+                    if (piece.len > 0) break;
+                    if (i + 1 < write.data.len or write.splat > 0) piece = bytes;
+                }
+                // A short write is allowed, and the writer comes back for the rest.
+                return base.vtable.operate(ctx, .{ .net_write = .{
+                    .socket_handle = write.socket_handle,
+                    .header = piece[0..@min(piece.len, write_piece)],
+                    .data = &.{""},
+                    .splat = 0,
+                    .control = write.control,
+                } });
+            },
+            else => {},
+        }
+        return base.vtable.operate(ctx, op);
+    }
+
+    fn wait(fd: std.posix.fd_t, events: i16) std.Io.Cancelable!void {
+        // Headless runs have no composer to keep alive.
+        if (out.composer == null) return;
+        while (true) {
+            if (interrupt.requested()) return error.Canceled;
+            var fds = [_]std.posix.pollfd{ .{ .fd = fd, .events = events, .revents = 0 }, undefined };
+            out.poll(&fds, stream_poll_ms) catch return error.Canceled;
+            if (fds[0].revents != 0) return;
+        }
+    }
+};
+
 /// Interpose only on the socket reader, below HTTP and TLS buffering.
 /// Polling at the SSE layer would stall on buffered records and miss
 /// waits for headers, partial events and chunk boundaries.
+///
+/// This wait is also where a hedge lives, because it's the only place
+/// that sees every stall: before the headers, inside a partial event,
+/// and after bookkeeping that isn't a first token. Cinnamon is built
+/// single-threaded, so the fallback runs in a forked child and its pipe
+/// joins this poll beside the socket and the composer.
 const InteractiveRead = struct {
     io: std.Io,
     out: *Output,
     calls: ?CallHook = null,
+    race: ?*Race = null,
 
     const vtable = blk: {
         var v = std.Io.failing.vtable.*;
@@ -456,16 +671,35 @@ const InteractiveRead = struct {
 
     fn operate(ctx: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
         const self: *InteractiveRead = @ptrCast(@alignCast(ctx.?));
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = op.net_read.socket_handle, .events = std.posix.POLL.IN, .revents = 0 },
-            undefined,
-        };
-        while (fds[0].revents == 0) {
+        while (true) {
+            if (interrupt.requested()) {
+                if (self.race) |r| r.lose();
+                return error.Canceled;
+            }
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = op.net_read.socket_handle, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = if (self.race) |r| r.fd else -1, .events = std.posix.POLL.IN, .revents = 0 },
+                undefined,
+            };
+            // Wake at the threshold, but never before looking at the
+            // socket: an answer already sitting in it has won, however
+            // late this process got scheduled.
+            const left: ?i32 = if (self.race) |r| r.left() else null;
             if (self.out.composer != null) {
-                self.out.poll(&fds, -1) catch return error.Canceled;
-            } else _ = std.posix.poll(fds[0..1], stream_poll_ms) catch return error.Canceled;
+                self.out.poll(&fds, left orelse -1) catch return error.Canceled;
+            } else _ = std.posix.poll(fds[0..2], if (left) |ms| @min(ms, stream_poll_ms) else stream_poll_ms) catch return error.Canceled;
             // A pause in the stream still earns the coalesced preview.
             if (self.calls) |hook| hook.flush(hook.context, false) catch return error.Canceled;
+            if (fds[0].revents != 0) break;
+            // The primary gets first look above, so a near tie goes to
+            // it and the fallback is only read once it's really ahead.
+            if (self.race) |r| {
+                if (fds[1].revents != 0) {
+                    r.drain();
+                    if (r.won) return error.Canceled;
+                }
+                if (r.due()) r.start(op.net_read.socket_handle);
+            }
         }
         return self.io.operate(op);
     }
@@ -490,6 +724,12 @@ pub const RequestTiming = struct {
     stable_prefix_bytes: ?usize = null,
     retry_delay_ms: ?u64 = null,
     tokens: Tokens = .{},
+    /// A fallback was asked as well, this long into the attempt, and
+    /// whether the reply came from it. The offsets stay on the original
+    /// clock, because that's the wait the user sat through.
+    hedged: bool = false,
+    hedge_ms: ?i64 = null,
+    fallback: bool = false,
 };
 
 pub const TimingSink = struct {
@@ -506,6 +746,27 @@ pub const CallHook = struct {
     /// Shows coalesced updates; socket waits call it unforced, and the
     /// end of the stream forces whatever arrived last.
     flush: *const fn (*anyopaque, bool) anyerror!void,
+};
+
+/// A second request to a fallback model when this one hasn't produced
+/// a first token in time. The provider owns the race; the caller decides
+/// whether a fallback exists and pays for whichever request loses.
+///
+/// `prepare` runs only once the threshold has passed, so a request that
+/// answers promptly pays nothing for the feature beyond a clock check in
+/// a socket wait it was already making. Returning null declines, which
+/// is how a spent budget or an unusable fallback leaves the primary alone.
+pub const Hedge = struct {
+    after_ms: u64,
+    context: *anyopaque,
+    prepare: *const fn (*anyopaque, Allocator) anyerror!?Prepared,
+    /// A request that really went out and lost, with what it reported.
+    /// `fallback` says which one it was. Refusals never arrive here.
+    lost: *const fn (*anyopaque, bool, *const Reply, []const u8) void,
+    races: usize = 0,
+    fallback_won: bool = false,
+
+    pub const Prepared = struct { config: Config, body: []const u8 };
 };
 
 /// Retain only fingerprints for the first MiB. A mismatch rounds down
@@ -580,11 +841,413 @@ const TimingState = struct {
     }
 };
 
+/// One attempt's race against a fallback model.
+///
+/// The fallback runs in a forked child, the way the ACP reader does,
+/// because this program is single-threaded and std's HTTP and TLS
+/// readers block. The child sends the request on a connection of its
+/// own — the primary keeps its pooled one, so a prompt request loses
+/// no handshake to the feature — and forwards each event over a pipe
+/// as it arrives, marked with whether that event carried a first
+/// token. Nothing is shown from the pipe until it has won, and then
+/// the buffered events and the rest of the pipe go through the same
+/// `readStream` a socket would, so the winner streams live and the
+/// loser reaches no transcript, history or tool call.
+const Race = struct {
+    provider: *Provider,
+    hedge: *Hedge,
+    arena: Allocator,
+    started: std.Io.Timestamp,
+    state: enum { waiting, running, done } = .waiting,
+    prepared: ?Hedge.Prepared = null,
+    pid: i32 = 0,
+    fd: i32 = -1,
+    incoming: std.ArrayList(u8) = .empty,
+    buffered: std.ArrayList(u8) = .empty,
+    read: usize = 0,
+    sent: bool = false,
+    status: ?u16 = null,
+    won: bool = false,
+    clean: bool = false,
+    accounted: bool = false,
+    failure: ?[]const u8 = null,
+    hedge_ms: ?i64 = null,
+    head_ms: ?i64 = null,
+    first_data_ms: ?i64 = null,
+
+    fn elapsed(r: *const Race) i64 {
+        return r.started.durationTo(std.Io.Clock.awake.now(r.provider.client.io)).toMilliseconds();
+    }
+
+    fn left(r: *const Race) ?i32 {
+        if (r.state != .waiting) return null;
+        return @intCast(@max(0, @as(i64, @intCast(r.hedge.after_ms)) - r.elapsed()));
+    }
+
+    fn due(r: *const Race) bool {
+        return r.state == .waiting and r.elapsed() >= @as(i64, @intCast(r.hedge.after_ms));
+    }
+
+    fn deinit(r: *Race) void {
+        r.stop();
+        r.incoming.deinit(r.provider.gpa);
+        r.buffered.deinit(r.provider.gpa);
+    }
+
+    /// Asks the fallback too. Anything that goes wrong here leaves the
+    /// primary request exactly as it was, since a hedge that could
+    /// break the request it was meant to save wouldn't be worth having.
+    fn start(r: *Race, primary: i32) void {
+        r.state = .done;
+        r.prepared = r.hedge.prepare(r.hedge.context, r.arena) catch null orelse return;
+        var fds: [2]i32 = undefined;
+        if (posix.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return;
+        const parent = linux.getpid();
+        const rc = linux.fork();
+        if (posix.errno(rc) != .SUCCESS) {
+            _ = linux.close(fds[0]);
+            _ = linux.close(fds[1]);
+            return;
+        }
+        if (rc == 0) {
+            _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(posix.SIG.KILL), 0, 0, 0);
+            _ = linux.close(fds[0]);
+            // Holding the primary's socket would keep its connection
+            // open after the parent closes it, so the server would
+            // never see the cancellation this child exists to cause.
+            _ = linux.close(primary);
+            if (linux.getppid() == parent)
+                hedgeChild(r.provider.client.io, r.prepared.?.config, r.prepared.?.body, fds[1]);
+            linux.exit_group(0);
+        }
+        _ = linux.close(fds[1]);
+        r.pid = @intCast(rc);
+        r.fd = fds[0];
+        r.state = .running;
+        r.hedge_ms = r.elapsed();
+        r.hedge.races += 1;
+    }
+
+    /// The fallback lost, or nobody wants it any more. Killing the child
+    /// closes its socket, which is the cancellation its server sees;
+    /// whatever it had already written still counts toward spending, so
+    /// the pipe is drained after the child is gone and before it's priced.
+    fn lose(r: *Race) void {
+        // Waiting counts too: a first token settles the race before the
+        // threshold as surely as after it.
+        if (r.state == .waiting) {
+            r.state = .done;
+            return;
+        }
+        if (r.state != .running) return;
+        r.stop();
+        r.account();
+    }
+
+    fn stop(r: *Race) void {
+        if (r.state != .running) return;
+        r.state = .done;
+        if (r.pid > 0) _ = linux.kill(r.pid, .KILL);
+        if (r.fd >= 0) {
+            // The child is dead or dying, so this ends at its EOF.
+            while (true) {
+                var buf: [16384]u8 = undefined;
+                const n = std.posix.read(r.fd, &buf) catch break;
+                if (n == 0) break;
+                r.incoming.appendSlice(r.provider.gpa, buf[0..n]) catch break;
+                r.frames();
+            }
+            _ = linux.close(r.fd);
+            r.fd = -1;
+        }
+        if (r.pid > 0) {
+            var status: i32 = 0;
+            while (posix.errno(linux.waitpid(r.pid, &status, 0)) == .INTR) {}
+            r.pid = 0;
+        }
+    }
+
+    fn account(r: *Race) void {
+        if (r.accounted or !r.sent) return;
+        // A refusal isn't charged for, here or anywhere else.
+        if (r.status != null and r.status.? != 200) return;
+        r.accounted = true;
+        const reply = r.reported();
+        r.hedge.lost(r.hedge.context, true, &reply, r.prepared.?.body);
+    }
+
+    /// What the fallback reported before it was stopped, read back out
+    /// of its own buffered events and shown to nobody.
+    fn reported(r: *Race) Reply {
+        var reply: Reply = .{ .silent = true };
+        var sink_buf: [64]u8 = undefined;
+        var sink: std.Io.Writer.Discarding = .init(&sink_buf);
+        var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = r.arena };
+        var parser: sse.Parser = .{ .gpa = r.provider.gpa };
+        defer parser.deinit();
+        var reader = std.Io.Reader.fixed(r.buffered.items);
+        var blocks: std.ArrayList(?usize) = .empty;
+        while (parser.next(&reader) catch null) |data| {
+            if (data.len == 0 or std.mem.eql(u8, data, "[DONE]")) continue;
+            r.provider.applyEvent(r.arena, r.arena, &blocks, data, &reply, &out) catch return reply;
+        }
+        return reply;
+    }
+
+    fn drain(r: *Race) void {
+        if (r.state != .running) return;
+        var buf: [16384]u8 = undefined;
+        const n = std.posix.read(r.fd, &buf) catch 0;
+        if (n == 0) {
+            if (r.failure == null and !r.clean) r.failure = "the fallback request ended unexpectedly";
+            r.stop();
+            if (!r.won) r.account();
+            return;
+        }
+        r.incoming.appendSlice(r.provider.gpa, buf[0..n]) catch return;
+        r.frames();
+    }
+
+    fn frames(r: *Race) void {
+        while (r.incoming.items.len >= 5) {
+            const len: usize = std.mem.readInt(u32, r.incoming.items[1..5], .little);
+            if (r.incoming.items.len < 5 + len) return;
+            const kind = r.incoming.items[0];
+            const payload = r.incoming.items[5 .. 5 + len];
+            switch (kind) {
+                'H' => {
+                    r.sent = true;
+                    r.status = std.mem.readInt(u16, payload[0..2], .little);
+                    r.head_ms = r.elapsed();
+                },
+                'D' => {
+                    if (r.first_data_ms == null) r.first_data_ms = r.elapsed();
+                    r.buffered.appendSlice(r.provider.gpa, payload[1..]) catch return;
+                    if (payload[0] != 0) r.won = true;
+                },
+                'E' => {
+                    r.sent = payload[2] != 0;
+                    const status = std.mem.readInt(u16, payload[0..2], .little);
+                    if (status != 0) r.status = status;
+                    r.failure = r.arena.dupe(u8, payload[3..]) catch "the fallback request failed";
+                },
+                'F' => {
+                    r.clean = true;
+                    if (!r.won and r.failure == null)
+                        r.failure = "the fallback stream ended before the reply was complete";
+                },
+                else => {},
+            }
+            const rest = r.incoming.items.len - 5 - len;
+            std.mem.copyForwards(u8, r.incoming.items[0..rest], r.incoming.items[5 + len ..]);
+            r.incoming.shrinkRetainingCapacity(rest);
+            if (kind == 'E' or kind == 'F') {
+                const was_running = r.state == .running;
+                if (was_running) r.stop();
+                if (!r.won) r.account();
+                return;
+            }
+        }
+    }
+
+    /// Waits for the pipe, keeping the composer alive the way a socket
+    /// wait does. Short slices keep Ctrl-C prompt, since std's poll
+    /// resumes after the signal.
+    fn waitReadable(r: *Race, out: *Output, calls: ?CallHook) void {
+        while (r.state == .running and !interrupt.requested()) {
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = r.fd, .events = std.posix.POLL.IN, .revents = 0 },
+                undefined,
+            };
+            if (out.composer != null) {
+                out.poll(&fds, -1) catch return;
+            } else _ = std.posix.poll(fds[0..1], stream_poll_ms) catch return;
+            if (calls) |hook| hook.flush(hook.context, false) catch return;
+            if (fds[0].revents != 0) return;
+        }
+    }
+
+    /// The primary failed before a first token while the fallback was
+    /// still working, so the fallback gets to finish the job.
+    fn wait(r: *Race, out: *Output, calls: ?CallHook) void {
+        while (r.state == .running and !r.won and !interrupt.requested()) {
+            r.waitReadable(out, calls);
+            if (r.state == .running) r.drain();
+        }
+        if (interrupt.requested()) r.lose();
+    }
+
+    fn noteTiming(r: *const Race, timing: ?*TimingState, fallback: bool) void {
+        const s = timing orelse return;
+        s.timing.hedged = r.hedge_ms != null;
+        s.timing.hedge_ms = r.hedge_ms;
+        s.timing.fallback = fallback;
+        if (fallback) {
+            s.timing.head_ms = r.head_ms;
+            s.timing.first_event_ms = r.first_data_ms;
+            s.timing.connection_reused = false;
+            s.timing.request_bytes = r.prepared.?.body.len;
+        }
+    }
+
+    const Reader = struct {
+        race: *Race,
+        out: *Output,
+        calls: ?CallHook,
+        interface: std.Io.Reader,
+
+        fn init(race: *Race, out: *Output, calls: ?CallHook, buffer: []u8) Reader {
+            return .{
+                .race = race,
+                .out = out,
+                .calls = calls,
+                .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 },
+            };
+        }
+
+        fn stream(io_r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *Reader = @alignCast(@fieldParentPtr("interface", io_r));
+            const r = self.race;
+            while (r.read == r.buffered.items.len) {
+                if (interrupt.requested()) {
+                    r.stop();
+                    return error.ReadFailed;
+                }
+                if (r.state != .running)
+                    return if (r.clean and r.failure == null) error.EndOfStream else error.ReadFailed;
+                r.waitReadable(self.out, self.calls);
+                if (r.state == .running and !interrupt.requested()) r.drain();
+            }
+            const n = try w.write(limit.sliceConst(r.buffered.items[r.read..]));
+            r.read += n;
+            // A long reply shouldn't be held twice, here and in the reply.
+            if (r.read > 65536) {
+                const rest = r.buffered.items.len - r.read;
+                std.mem.copyForwards(u8, r.buffered.items[0..rest], r.buffered.items[r.read..]);
+                r.buffered.shrinkRetainingCapacity(rest);
+                r.read = 0;
+            }
+            return n;
+        }
+    };
+};
+
+fn writeFrame(fd: i32, kind: u8, payload: []const u8) bool {
+    var head: [5]u8 = undefined;
+    head[0] = kind;
+    std.mem.writeInt(u32, head[1..5], @intCast(payload.len), .little);
+    for ([_][]const u8{ &head, payload }) |part| {
+        var rest = part;
+        while (rest.len > 0) {
+            const rc = linux.write(fd, rest.ptr, rest.len);
+            switch (posix.errno(rc)) {
+                .SUCCESS => rest = rest[@intCast(rc)..],
+                .INTR => {},
+                else => return false,
+            }
+        }
+    }
+    return true;
+}
+
+/// The forked fallback: one request, forwarded event by event. It parses
+/// a silent copy as it goes, because only the real parsers know a first
+/// token from `message_start` or a ping, and the parent shouldn't grow a
+/// second, worse opinion about that.
+fn hedgeChild(io: std.Io, config: Config, body: []const u8, fd: i32) void {
+    // The parent decides when this ends, and a Ctrl-C meant for the turn
+    // reaches the whole process group. Nothing here may touch the
+    // terminal either, a panic included.
+    const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
+    for ([_]posix.SIG{ .INT, .TERM, .HUP, .USR1, .PIPE }) |sig| posix.sigaction(sig, &ignore, null);
+    const none = linux.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (posix.errno(none) == .SUCCESS) {
+        for (0..3) |to| _ = linux.dup2(@intCast(none), @intCast(to));
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var p = Provider.init(std.heap.page_allocator, arena, io, config) catch {
+        _ = hedgeError(fd, null, false, "the fallback endpoint isn't a usable URL");
+        return;
+    };
+    var req = p.open() catch |err| {
+        _ = hedgeError(fd, null, false, std.fmt.allocPrint(arena, "the fallback request failed: {t}", .{err}) catch "the fallback request failed");
+        return;
+    };
+    var response = Provider.exchange(&req, body, &p.sent) catch |err| {
+        _ = hedgeError(fd, null, p.sent, std.fmt.allocPrint(arena, "the fallback request failed: {t}", .{err}) catch "the fallback request failed");
+        return;
+    };
+    const status = response.head.status;
+    p.status = @backingInt(status);
+    var transfer_buf: [8192]u8 = undefined;
+    const reader = response.reader(&transfer_buf);
+    if (status != .ok) {
+        const text = reader.allocRemaining(arena, .limited(max_error_body)) catch "";
+        _ = p.refused(errorMessage(arena, text), null) catch {};
+        _ = hedgeError(fd, p.status, true, p.message);
+        return;
+    }
+    var head: [2]u8 = undefined;
+    std.mem.writeInt(u16, &head, p.status.?, .little);
+    if (!writeFrame(fd, 'H', &head)) return;
+    var reply: Reply = .{ .silent = true };
+    var sink_buf: [64]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = arena };
+    var event_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer event_arena.deinit();
+    var blocks: std.ArrayList(?usize) = .empty;
+    while (true) {
+        const data = p.parser.next(reader) catch |err| {
+            _ = hedgeError(fd, p.status, true, std.fmt.allocPrint(arena, "the fallback request failed: {t}", .{err}) catch "the fallback request failed");
+            return;
+        } orelse break;
+        // The parser's slice dies at the next read, and the frame below
+        // is built from it.
+        const event = arena.dupe(u8, data) catch return;
+        if (event.len > 0 and !std.mem.eql(u8, event, "[DONE]")) {
+            _ = event_arena.reset(.retain_capacity);
+            p.applyEvent(arena, event_arena.allocator(), &blocks, event, &reply, &out) catch |err| {
+                _ = hedgeError(fd, p.status, true, if (err == error.Provider) p.message else "the fallback stream couldn't be read");
+                return;
+            };
+        }
+        var frame: std.ArrayList(u8) = .empty;
+        frame.append(arena, @intFromBool(reply.content or reply.finished)) catch return;
+        frame.appendSlice(arena, "data: ") catch return;
+        frame.appendSlice(arena, event) catch return;
+        frame.appendSlice(arena, "\n\n") catch return;
+        if (!writeFrame(fd, 'D', frame.items)) return;
+    }
+    _ = writeFrame(fd, 'F', "");
+}
+
+fn hedgeError(fd: i32, status: ?u16, sent: bool, message: []const u8) bool {
+    var head: [3]u8 = undefined;
+    std.mem.writeInt(u16, head[0..2], status orelse 0, .little);
+    head[2] = @intFromBool(sent);
+    var frame: [3 + 1024]u8 = undefined;
+    const text = message[0..@min(message.len, 1024)];
+    @memcpy(frame[0..3], &head);
+    @memcpy(frame[3..][0..text.len], text);
+    return writeFrame(fd, 'E', frame[0 .. 3 + text.len]);
+}
+
 pub const Provider = struct {
     gpa: Allocator,
     client: http.Client,
     uri: std.Uri,
     headers: []const http.Header,
+    /// The credentials beside the session header, rebuilt for each
+    /// request and kept so a tool loop doesn't keep allocating it.
+    sent_headers: std.ArrayList(http.Header) = .empty,
+    /// Which header names the conversation, and the conversation the
+    /// agent is having now. Configured providers start without one, so
+    /// switching provider can't carry an old conversation across.
+    session_header: ?[]const u8 = null,
+    session: ?[36]u8 = null,
     user_agent: []const u8,
     protocol: auth.Protocol,
     parser: sse.Parser,
@@ -598,9 +1261,14 @@ pub const Provider = struct {
     message: []const u8 = "",
     /// HTTP status from the latest response, when one arrived.
     status: ?u16 = null,
+    /// The latest request went out whole, so it may be charged for even if
+    /// no response came back.
+    sent: bool = false,
     /// How often one request may be resent after a rate limit or overload.
     retries: u8 = default_retries,
     cache_key_refused: bool = false,
+    /// The last request didn't fit the model's context, and nothing came back.
+    too_long: bool = false,
     retryable: bool = false,
     retry_after_ms: ?u64 = null,
 
@@ -616,6 +1284,8 @@ pub const Provider = struct {
             .client = .{ .allocator = gpa, .io = io },
             .uri = try std.Uri.parse(config.endpoint),
             .headers = config.headers,
+            .session_header = config.session_header,
+            .session = sessionValue(config.session),
             .user_agent = config.user_agent,
             .protocol = config.protocol,
             .mode = config.mode,
@@ -629,11 +1299,44 @@ pub const Provider = struct {
     pub fn configure(p: *Provider, config: Config) !void {
         p.uri = try std.Uri.parse(config.endpoint);
         p.headers = config.headers;
+        p.session_header = config.session_header;
+        p.session = sessionValue(config.session);
         p.user_agent = config.user_agent;
         p.protocol = config.protocol;
         p.mode = config.mode;
         p.thinking = config.thinking;
         p.variant = variantOf(config);
+    }
+
+    /// Names the conversation later requests belong to. The agent owns
+    /// its identity, because only it knows when one conversation ends
+    /// and another begins inside a session that outlives both.
+    pub fn setSession(p: *Provider, id: ?[32]u8) void {
+        p.session = sessionValue(id);
+    }
+
+    fn sessionValue(id: ?[32]u8) ?[36]u8 {
+        var value: [36]u8 = undefined;
+        @memcpy(value[0..4], "ses_");
+        value[4..].* = id orelse return null;
+        return value;
+    }
+
+    /// What a request goes out with. A provider that requires a session
+    /// gets one even from a path that never set it, since a request
+    /// without the header is refused rather than merely uncached; that
+    /// stand-in then stays put until the provider is configured again.
+    fn requestHeaders(p: *Provider) ![]const http.Header {
+        const name = p.session_header orelse return p.headers;
+        if (p.session == null) {
+            var bytes: [16]u8 = undefined;
+            p.client.io.random(&bytes);
+            p.session = sessionValue(std.fmt.bytesToHex(bytes, .lower));
+        }
+        p.sent_headers.clearRetainingCapacity();
+        try p.sent_headers.appendSlice(p.gpa, p.headers);
+        try p.sent_headers.append(p.gpa, .{ .name = name, .value = &p.session.? });
+        return p.sent_headers.items;
     }
 
     fn variantOf(config: Config) ?[]const u8 {
@@ -658,18 +1361,26 @@ pub const Provider = struct {
     }
 
     pub fn deinit(p: *Provider) void {
+        p.sent_headers.deinit(p.gpa);
         p.parser.deinit();
         p.client.deinit();
     }
 
     /// Sends `body` and fills `reply`, which keeps partial text on failure.
-    pub fn stream(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, sink: ?TimingSink, calls: ?CallHook) !void {
+    /// With a hedge, an attempt that hasn't produced a first token in time
+    /// races a fallback, and `reply` ends up holding whichever stream won
+    /// and nothing of the other. Connection setup isn't covered: the
+    /// socket reader is interposed only once a connection exists, so a
+    /// connect that never completes still waits for the operating system.
+    pub fn stream(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, sink: ?TimingSink, calls: ?CallHook, hedge: ?*Hedge) !void {
         var attempt: u8 = 0;
         var waited: u64 = 0;
         while (true) : (attempt += 1) {
             p.status = null;
+            p.sent = false;
             p.retryable = false;
             p.cache_key_refused = false;
+            p.too_long = false;
             p.retry_after_ms = null;
             if (out.composer != null) try out.beginRequest();
             var state: ?TimingState = null;
@@ -677,12 +1388,35 @@ pub const Provider = struct {
                 state = TimingState.init(p.client.io, body.len, p.prefix.observe(body));
             } else p.prefix.previous_len = null;
             const timing: ?*TimingState = if (state) |*s| s else null;
-            p.streamInner(arena, body, reply, out, timing, calls) catch |err| {
+            var race: ?Race = if (hedge) |h| if (!reply.content) .{
+                .provider = p,
+                .hedge = h,
+                .arena = arena,
+                .started = std.Io.Clock.awake.now(p.client.io),
+            } else null else null;
+            defer if (race) |*r| r.deinit();
+            if (race != null) reply.hold_effort = true;
+            var use_hedge = false;
+            p.streamInner(arena, body, reply, out, timing, calls, if (race) |*r| r else null) catch |err| {
                 if (interrupt.requested()) {
+                    if (race) |*r| {
+                        r.lose();
+                        r.noteTiming(timing, false);
+                    }
                     p.recordTiming(sink, timing, reply, false);
                     return error.Interrupted;
                 }
-                switch (err) {
+                if (race) |*r| {
+                    if (!r.won and r.state == .running and !reply.content and err != error.OutOfMemory and err != error.WriteFailed)
+                        r.wait(out, calls);
+                    if (interrupt.requested()) {
+                        r.noteTiming(timing, false);
+                        p.recordTiming(sink, timing, reply, false);
+                        return error.Interrupted;
+                    }
+                    if (r.won) use_hedge = true else r.noteTiming(timing, false);
+                }
+                if (!use_hedge) switch (err) {
                     error.Provider => {
                         // Only a refused request is retryable. Once a 200
                         // starts streaming, a resend could repeat output.
@@ -709,8 +1443,41 @@ pub const Provider = struct {
                         p.recordTiming(sink, timing, reply, false);
                         return p.fail("request failed: {t}", .{err});
                     },
-                }
+                };
             };
+            if (use_hedge) {
+                const r = &race.?;
+                // The primary is closed already; what it reported before
+                // losing still counts, and then nothing of it remains.
+                if (p.sent and (p.status == 200 or p.status == null))
+                    hedge.?.lost(hedge.?.context, false, reply, body);
+                const silent = reply.silent;
+                reply.* = .{ .silent = silent };
+                p.status = r.status;
+                p.sent = true;
+                p.retryable = false;
+                p.cache_key_refused = false;
+                p.too_long = false;
+                hedge.?.fallback_won = true;
+                r.noteTiming(timing, true);
+                var buffer: [8192]u8 = undefined;
+                var reader: Race.Reader = .init(r, out, calls, &buffer);
+                p.readStream(arena, &reader.interface, reply, out, timing, calls, null) catch |err| {
+                    r.stop();
+                    if (interrupt.requested()) {
+                        p.recordTiming(sink, timing, reply, false);
+                        return error.Interrupted;
+                    }
+                    p.recordTiming(sink, timing, reply, false);
+                    if (err == error.Provider or err == error.OutOfMemory) return err;
+                    if (r.failure) |why| return p.fail("{s}", .{why});
+                    return p.fail("the fallback request failed: {t}", .{err});
+                };
+                r.stop();
+            } else if (race) |*r| {
+                r.lose();
+                r.noteTiming(timing, false);
+            }
             // A shut-down socket can also look like a clean end of stream.
             const interrupted = interrupt.requested();
             p.recordTiming(sink, timing, reply, !interrupted);
@@ -748,33 +1515,36 @@ pub const Provider = struct {
         if (interrupt.requested()) return error.Interrupted;
     }
 
-    fn streamInner(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, timing: ?*TimingState, calls: ?CallHook) !void {
+    fn streamInner(p: *Provider, arena: Allocator, body: []const u8, reply: *Reply, out: *Output, timing: ?*TimingState, calls: ?CallHook, race: ?*Race) !void {
         var req: http.Client.Request = undefined;
         var response: http.Client.Response = undefined;
-        var input: InteractiveRead = .{ .io = p.client.io, .out = out, .calls = calls };
+        var input: InteractiveRead = .{ .io = p.client.io, .out = out, .calls = calls, .race = race };
         while (true) {
             const reused = p.client.connection_pool.free.first != null;
             if (timing) |s| s.timing.connection_reused = reused;
-            req = try p.client.request(.POST, p.uri, .{
-                .redirect_behavior = .not_allowed,
-                .headers = .{
-                    .authorization = .omit,
-                    .content_type = .{ .override = "application/json" },
-                    .accept_encoding = .{ .override = "identity" },
-                    .user_agent = .{ .override = p.user_agent },
-                },
-                .extra_headers = p.headers,
-            });
+            const plain_io = p.client.io;
+            const waiting_io = if (out.composer != null) InteractiveIo.wrap(plain_io, out) else plain_io;
+            req = open: {
+                p.client.io = waiting_io;
+                defer p.client.io = plain_io;
+                break :open try p.open();
+            };
+            // A pooled connection still carries the plain one.
+            req.connection.?.stream_writer.io = waiting_io;
+            req.connection.?.stream_reader.io = waiting_io;
             const socket_reader = &req.connection.?.stream_reader;
             interrupt.setSocket(socket_reader.stream.socket.handle);
-            if (out.composer != null or calls != null) socket_reader.io = .{ .userdata = &input, .vtable = &InteractiveRead.vtable };
-            response = exchange(&req, body) catch |err| {
+            if (out.composer != null or calls != null or race != null) socket_reader.io = .{ .userdata = &input, .vtable = &InteractiveRead.vtable };
+            response = exchange(&req, body, &p.sent) catch |err| {
                 socket_reader.io = input.io;
+                req.connection.?.stream_writer.io = input.io;
                 interrupt.clearSocket();
                 req.connection.?.closing = true;
                 req.deinit();
                 // The server may have dropped an idle pooled connection.
-                if (reused and !interrupt.requested()) {
+                // A winning fallback looks the same from here, and resending
+                // the primary would undo the race it just won.
+                if (reused and !interrupt.requested() and !(if (race) |r| r.won else false)) {
                     if (timing) |s| s.timing.stale_connection_retry = true;
                     continue;
                 }
@@ -782,10 +1552,18 @@ pub const Provider = struct {
             };
             break;
         }
-        defer req.deinit();
+        defer {
+            // Deinit drains an unfinished body before pooling the
+            // connection, which would wait out the very stall the
+            // fallback just beat. Closing it is also the cancellation
+            // the server sees.
+            if (if (race) |r| r.won else false) req.connection.?.closing = true;
+            req.deinit();
+        }
         defer interrupt.clearSocket();
         // A pooled connection outlives this request's input adapter.
         defer req.connection.?.stream_reader.io = input.io;
+        defer req.connection.?.stream_writer.io = input.io;
 
         if (timing) |s| s.timing.head_ms = s.elapsed();
         const status = response.head.status;
@@ -797,6 +1575,7 @@ pub const Provider = struct {
         if (status != .ok) {
             const text = reader.allocRemaining(arena, .limited(max_error_body)) catch "";
             p.cache_key_refused = cacheKeyRefused(p.status.?, text);
+            p.too_long = overflow.refused(arena, p.status.?, text);
             // An exhausted balance is also a 429, but waiting won't refill it.
             p.retryable = switch (p.status.?) {
                 // 498 is Groq out of flex capacity; 408 is OpenAI timing
@@ -809,6 +1588,26 @@ pub const Provider = struct {
             return p.refused(errorMessage(arena, text), null);
         }
 
+        return p.readStream(arena, reader, reply, out, timing, calls, race);
+    }
+
+    fn open(p: *Provider) !http.Client.Request {
+        return p.client.request(.POST, p.uri, .{
+            .redirect_behavior = .not_allowed,
+            .headers = .{
+                .authorization = .omit,
+                .content_type = .{ .override = "application/json" },
+                .accept_encoding = .{ .override = "identity" },
+                .user_agent = .{ .override = p.user_agent },
+            },
+            .extra_headers = try p.requestHeaders(),
+        });
+    }
+
+    /// One event stream into a reply, showing it as it lands. The reader
+    /// is a socket for the primary and a pipe for a winning fallback,
+    /// which is why winning changes nothing the user or the history sees.
+    fn readStream(p: *Provider, arena: Allocator, reader: *std.Io.Reader, reply: *Reply, out: *Output, timing: ?*TimingState, calls: ?CallHook, race: ?*Race) !void {
         var event_arena: std.heap.ArenaAllocator = .init(p.gpa);
         defer event_arena.deinit();
         p.parser.partial.clearRetainingCapacity();
@@ -822,33 +1621,22 @@ pub const Provider = struct {
             if (data.len == 0 or std.mem.eql(u8, data, "[DONE]")) continue;
             _ = event_arena.reset(.retain_capacity);
             const scratch = event_arena.allocator();
-            switch (p.protocol) {
-                .chat => {
-                    const chunk = std.json.parseFromSliceLeaky(Chunk, scratch, data, parse_options) catch |err|
-                        return p.fail("unreadable stream event ({t}): {s}", .{ err, data[0..@min(data.len, 200)] });
-                    if (chunk.@"error" != null) return p.fail("{s}", .{errorMessage(scratch, data)});
-                    try reply.applyChunk(arena, chunk, out);
-                },
-                .anthropic => {
-                    const event = std.json.parseFromSliceLeaky(AnthropicEvent, scratch, data, parse_options) catch |err|
-                        return p.fail("unreadable stream event ({t}): {s}", .{ err, data[0..@min(data.len, 200)] });
-                    if (event.@"error" != null) return p.fail("{s}", .{errorMessage(scratch, data)});
-                    try reply.applyAnthropic(arena, &blocks, event, out);
-                },
-                .responses => {
-                    const event = std.json.parseFromSliceLeaky(ResponsesEvent, scratch, data, parse_options) catch |err|
-                        return p.fail("unreadable stream event ({t}): {s}", .{ err, data[0..@min(data.len, 200)] });
-                    try reply.applyResponses(arena, &blocks, event, out);
-                    if (reply.failure) |message| return p.fail("{s}", .{message});
-                },
-            }
+            try p.applyEvent(arena, scratch, &blocks, data, reply, out);
             if (timing) |s| {
                 if (reply.content and s.timing.first_content_ms == null)
                     s.timing.first_content_ms = s.elapsed();
                 if (reply.finished and s.timing.finished_ms == null)
                     s.timing.finished_ms = s.elapsed();
             }
-            if (out.composer != null or calls != null) {
+            // Content settles the race. Until then nothing this stream
+            // said may reach the footer either, because it may lose.
+            if (race) |r| if (reply.content or reply.finished) r.lose();
+            if (reply.content and reply.hold_effort) {
+                reply.hold_effort = false;
+                if (!reply.silent) out.noteThinking(reply.settled_thinking, null);
+            }
+            const held = if (race) |r| r.state != .done and !reply.content else false;
+            if (!held and (out.composer != null or calls != null)) {
                 var preparing = false;
                 while (call_bytes.items.len < reply.calls.items.len) try call_bytes.append(arena, std.math.maxInt(usize));
                 for (reply.calls.items, 0..) |*call, i| {
@@ -858,16 +1646,45 @@ pub const Provider = struct {
                     preparing = true;
                     if (calls) |hook| try hook.update(hook.context, i, call);
                 }
-                if (out.composer != null) try out.modelProgress(preparing, reply.tokens.output);
+                if (out.composer != null) try out.modelProgress(preparing, reply.liveTokens());
             }
         }
         if (calls) |hook| try hook.flush(hook.context, true);
         if (!reply.finished) return p.fail("the stream ended before the reply was complete", .{});
         reply.tokens.finish(p.protocol == .anthropic);
-        if (out.composer != null) out.modelDone(reply.tokens.input);
+        if (out.composer != null) out.modelDone(reply.tokens.input, reply.tokens.output);
     }
 
-    fn exchange(req: *http.Client.Request, body: []const u8) !http.Client.Response {
+    fn applyEvent(p: *Provider, arena: Allocator, scratch: Allocator, blocks: *std.ArrayList(?usize), data: []const u8, reply: *Reply, out: *Output) !void {
+        switch (p.protocol) {
+            .chat => {
+                const chunk = std.json.parseFromSliceLeaky(Chunk, scratch, data, parse_options) catch |err|
+                    return p.fail("unreadable stream event ({t}): {s}", .{ err, data[0..@min(data.len, 200)] });
+                if (chunk.@"error" != null) return p.failedInStream(scratch, data, reply, errorMessage(scratch, data));
+                try reply.applyChunk(arena, chunk, out);
+            },
+            .anthropic => {
+                const event = std.json.parseFromSliceLeaky(AnthropicEvent, scratch, data, parse_options) catch |err|
+                    return p.fail("unreadable stream event ({t}): {s}", .{ err, data[0..@min(data.len, 200)] });
+                if (event.@"error" != null) return p.failedInStream(scratch, data, reply, errorMessage(scratch, data));
+                try reply.applyAnthropic(arena, blocks, event, out);
+            },
+            .responses => {
+                const event = std.json.parseFromSliceLeaky(ResponsesEvent, scratch, data, parse_options) catch |err|
+                    return p.fail("unreadable stream event ({t}): {s}", .{ err, data[0..@min(data.len, 200)] });
+                try reply.applyResponses(arena, blocks, event, out);
+                if (reply.failure) |message| return p.failedInStream(scratch, data, reply, message);
+            },
+        }
+    }
+
+    /// Some providers refuse a request in the stream, after a 200.
+    fn failedInStream(p: *Provider, arena: Allocator, data: []const u8, reply: *const Reply, message: []const u8) error{Provider} {
+        p.too_long = !reply.content and overflow.refused(arena, 200, data);
+        return p.fail("{s}", .{message});
+    }
+
+    fn exchange(req: *http.Client.Request, body: []const u8, sent: *bool) !http.Client.Response {
         // Not sendBodyComplete: it uses `body` as the writer's buffer, and a
         // partial drain shifts the unsent tail over its start. The agent
         // keeps this buffer as the conversation history, so a request too
@@ -877,6 +1694,7 @@ pub const Provider = struct {
         try bw.writer.writeAll(body);
         try bw.end();
         try req.connection.?.flush();
+        sent.* = true;
         return req.receiveHead(&.{});
     }
 
@@ -919,6 +1737,48 @@ fn retryDelay(attempt: u8, retry_after_ms: ?u64, random: u16) u64 {
     const wait = if (asked > 0) asked else backoff;
     const spread: u64 = @min(wait / 4, max_jitter_ms);
     return wait +| spread * random / std.math.maxInt(u16);
+}
+
+test "a session header names one conversation and never another provider's" {
+    const t = std.testing;
+    const base: Config = .{
+        .id = "opencode-go",
+        .protocol = .chat,
+        .base_url = "http://127.0.0.1:9/v1",
+        .endpoint = "http://127.0.0.1:9/v1/chat/completions",
+        .models_url = "http://127.0.0.1:9/v1/models",
+        .model = "m",
+        .headers = &.{.{ .name = "Authorization", .value = "Bearer token" }},
+        .session_header = "x-opencode-session",
+    };
+    var p = try Provider.init(t.allocator, t.allocator, t.io, base);
+    defer p.deinit();
+    // Nobody has named a conversation yet, and a request still can't
+    // go out without one. The stand-in stays put rather than changing
+    // under every request.
+    const first = (try p.requestHeaders())[1].value;
+    try t.expect(std.mem.startsWith(u8, first, "ses_") and first.len == 36);
+    try t.expectEqualStrings("Bearer token", (try p.requestHeaders())[0].value);
+    try t.expectEqualStrings(first, (try p.requestHeaders())[1].value);
+    // The agent's own conversation replaces it wholesale.
+    p.setSession(@splat('a'));
+    try t.expectEqualStrings("ses_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", (try p.requestHeaders())[1].value);
+    // A hedge arrives already knowing the conversation.
+    var hedged = base;
+    hedged.session = @splat('b');
+    var other = try Provider.init(t.allocator, t.allocator, t.io, hedged);
+    defer other.deinit();
+    try t.expectEqualStrings("ses_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", (try other.requestHeaders())[1].value);
+    // Switching providers drops the conversation with the credentials,
+    // and a provider that never asked gets no header at all.
+    var plain = base;
+    plain.id = "groq";
+    plain.session_header = null;
+    try p.configure(plain);
+    try t.expect(p.session == null);
+    try t.expectEqual(@as(usize, 1), (try p.requestHeaders()).len);
+    try p.configure(base);
+    try t.expect(!std.mem.eql(u8, "ses_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", (try p.requestHeaders())[1].value));
 }
 
 test "retry waits honor the server and otherwise back off" {
@@ -1044,4 +1904,138 @@ test "thinking keeps its shape: Mistral chunks, signed details, a signed call" {
     try std.testing.expectEqualStrings("why not", gateway.reasoning_details.items[0].text.items);
     try std.testing.expectEqualStrings("sig", gateway.reasoning_details.items[0].signature.?);
     try std.testing.expect(std.mem.find(u8, gateway.calls.items[0].extra, "thought_signature") != null);
+}
+
+test "streamed output estimates tokens until the provider reports a count" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const estimate = try testReply(arena, &.{
+        \\{"choices":[{"delta":{"content":"abcdefgh"}}]}
+    });
+    try testing.expectEqual(@as(usize, 8), estimate.generated);
+    try testing.expectEqual(@as(?u64, 2), estimate.liveTokens());
+
+    // Tool names and arguments are output too.
+    const called = try testReply(arena, &.{
+        \\{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}}]}
+    });
+    try testing.expectEqual(@as(usize, "read".len + "{\"path\":\"a\"}".len), called.generated);
+    try testing.expect(called.liveTokens().? > 0);
+
+    // A reported count wins over the estimate.
+    const reported = try testReply(arena, &.{
+        \\{"choices":[{"delta":{"content":"abcdefgh"}}]}
+        ,
+        \\{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":7}}
+    });
+    try testing.expectEqual(@as(?u64, 7), reported.liveTokens());
+
+    // Anthropic's message_start output count is a placeholder; the
+    // streamed text estimates it until message_delta reports the total.
+    var sink_buf: [64]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = arena };
+    var anthropic: Reply = .{};
+    var blocks: std.ArrayList(?usize) = .empty;
+    for ([_][]const u8{
+        \\{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}
+        ,
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"abcdefgh"}}
+        ,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30}}
+    }, 0..) |event, i| {
+        try anthropic.applyAnthropic(arena, &blocks, try std.json.parseFromSliceLeaky(AnthropicEvent, arena, event, parse_options), &out);
+        if (i == 0) try testing.expectEqual(@as(?u64, null), anthropic.liveTokens());
+        if (i == 1) try testing.expectEqual(@as(?u64, 2), anthropic.liveTokens());
+        if (i == 2) try testing.expectEqual(@as(?u64, 30), anthropic.liveTokens());
+    }
+}
+
+test "echoed effort settles each protocol, and cumulative usage counts once" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sink_buf: [64]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = arena };
+
+    // Responses names the resolved effort on `response.created`, before
+    // any reasoning, and the output hears it then rather than at the end.
+    var blocks: std.ArrayList(?usize) = .empty;
+    var responses: Reply = .{};
+    try responses.applyResponses(arena, &blocks, try std.json.parseFromSliceLeaky(ResponsesEvent, arena,
+        \\{"type":"response.created","response":{"reasoning":{"effort":"xhigh","summary":"auto"}}}
+    , parse_options), &out);
+    try testing.expectEqual(thinking.Level.xhigh, out.settled_thinking.?);
+    for ([_][]const u8{
+        \\{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"abc"}
+        ,
+        \\{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"de"}
+        ,
+        \\{"type":"response.completed","response":{"reasoning":{"effort":"xhigh"},"usage":{"input_tokens":10,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":12}}}}
+    }) |event| try responses.applyResponses(arena, &blocks, try std.json.parseFromSliceLeaky(ResponsesEvent, arena, event, parse_options), &out);
+    try testing.expectEqual(thinking.Level.xhigh, responses.settled_thinking.?);
+    try testing.expectEqual(5, out.reasoning_bytes);
+    try testing.expectEqual(12, responses.tokens.reasoning.?);
+
+    // Chat echoes it flat or nested, and repeated cumulative usage
+    // replaces rather than adds, so the agent can add the reply once.
+    const chat = try testReply(arena, &.{
+        \\{"reasoning":{"effort":"high"},"choices":[{"delta":{"reasoning_content":"why"}}],"usage":{"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":5}}}
+        ,
+        \\{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":14,"completion_tokens_details":{"reasoning_tokens":9}}}
+    });
+    try testing.expectEqual(thinking.Level.high, chat.settled_thinking.?);
+    try testing.expectEqual(9, chat.tokens.reasoning.?);
+    const flat = try testReply(arena, &.{
+        \\{"reasoning_effort":"none","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
+    });
+    try testing.expectEqual(thinking.Level.off, flat.settled_thinking.?);
+
+    // Anthropic-shaped streams echo `output_config`, and count thinking
+    // tokens under their own name.
+    var anthropic: Reply = .{};
+    var anthropic_blocks: std.ArrayList(?usize) = .empty;
+    for ([_][]const u8{
+        \\{"type":"message_start","message":{"output_config":{"effort":"max"},"usage":{"input_tokens":10,"output_tokens":1}}}
+        ,
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"deep"}}
+        ,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30,"output_tokens_details":{"thinking_tokens":25}}}
+    }) |event| try anthropic.applyAnthropic(arena, &anthropic_blocks, try std.json.parseFromSliceLeaky(AnthropicEvent, arena, event, parse_options), &out);
+    try testing.expectEqual(thinking.Level.max, anthropic.settled_thinking.?);
+    try testing.expectEqual(25, anthropic.tokens.reasoning.?);
+
+    // Claude may omit thinking text entirely, leaving an empty block
+    // and its encrypted signature as the only evidence it thought.
+    out.beginThinking();
+    var omitted: Reply = .{};
+    var omitted_blocks: std.ArrayList(?usize) = .empty;
+    for ([_][]const u8{
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+        ,
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc123"}}
+        ,
+    }) |event| try omitted.applyAnthropic(arena, &omitted_blocks, try std.json.parseFromSliceLeaky(AnthropicEvent, arena, event, parse_options), &out);
+    try testing.expect(out.reasoning_bytes >= 600);
+    // A silent reply keeps what it learned to itself, and an echoed
+    // "adaptive" names no level at all.
+    out.beginThinking();
+    var silent: Reply = .{ .silent = true };
+    var silent_blocks: std.ArrayList(?usize) = .empty;
+    try silent.applyResponses(arena, &silent_blocks, try std.json.parseFromSliceLeaky(ResponsesEvent, arena,
+        \\{"type":"response.created","response":{"reasoning":{"effort":"low"}}}
+    , parse_options), &out);
+    try silent.applyResponses(arena, &silent_blocks, try std.json.parseFromSliceLeaky(ResponsesEvent, arena,
+        \\{"type":"response.reasoning_text.delta","output_index":0,"delta":"hidden"}
+    , parse_options), &out);
+    try testing.expectEqual(thinking.Level.low, silent.settled_thinking.?);
+    try testing.expect(out.settled_thinking == null and out.reasoning_bytes == 0);
+    var vague: Reply = .{};
+    vague.noteEffort(&out, "adaptive");
+    vague.noteEffort(&out, "turbo");
+    try testing.expect(vague.settled_thinking == null and out.settled_thinking == null);
 }

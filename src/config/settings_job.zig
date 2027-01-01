@@ -21,7 +21,7 @@ pub const Job = struct {
         for ([_][]const u8{ "CINNAMON_PROVIDER", "CINNAMON_BASE_URL", "CINNAMON_MODEL", "CINNAMON_MODE" }) |name|
             _ = child_env.swapRemove(name);
         var argv: [16][]const u8 = undefined;
-        argv[0] = "/proc/self/exe";
+        argv[0] = @import("platform").ownExe();
         @memcpy(argv[1..][0..args.len], args);
         return .{ .child = try std.process.spawn(io, .{
             .argv = argv[0 .. args.len + 1],
@@ -40,6 +40,15 @@ pub const Job = struct {
 
     pub fn deinit(j: *Job, gpa: Allocator, io: Io) void {
         j.child.kill(io);
+        j.output.deinit(gpa);
+        j.errors.deinit(gpa);
+    }
+
+    /// Lets the command finish unwatched, for work that mustn't stop halfway.
+    pub fn abandon(j: *Job, gpa: Allocator, io: Io) void {
+        j.closeInput(io);
+        if (j.child.stdout) |f| f.close(io);
+        if (j.child.stderr) |f| f.close(io);
         j.output.deinit(gpa);
         j.errors.deinit(gpa);
     }

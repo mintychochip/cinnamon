@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh","id":"arm","vertices":[[0,0,0],[1,0,0],[2,0,0],[2,0.2,0],[1,0.2,0],[0,0.2,0]],"faces":[[0,1,4,5],[1,2,3,4]]},
+    {"op":"armature","id":"arm","mode":"dual_quaternion","bones":[
+      {"name":"base","weights":[{"vertex":0},{"vertex":1},{"vertex":4},{"vertex":5}]},
+      {"name":"elbow","parent":"base","rest":{"location":[1,0,0]},
+       "keys":[{"frame":1,"rotation":[0,0,0]},{"frame":11,"rotation":[0,0,1.5707963267948966]}],
+       "weights":[{"vertex":2},{"vertex":3},{"vertex":4}]}
+    ]}
+  ],
+  "inspect": [
+    {"id":"arm","frame":1,"outputs":["mesh"]},
+    {"id":"arm","frame":6,"outputs":["mesh"]},
+    {"id":"arm","frame":11,"outputs":["mesh"]}
+  ]
+}

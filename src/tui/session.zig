@@ -1,6 +1,7 @@
 //! Single-threaded Linux terminal session. stdin and the writer (stdout) must
 //! refer to the same tty. The caller owns the writer and the event loop.
 const std = @import("std");
+const linux = @import("platform").linux;
 const posix = std.posix;
 const terminal = @import("terminal.zig");
 const events = @import("events.zig");
@@ -20,6 +21,8 @@ pub const Options = struct {
     hover: bool = false,
     /// Focus reports; `trackFocus` can change it later.
     focus: bool = false,
+    /// Ask once for the terminal's own background colour.
+    background: bool = false,
 };
 
 pub const Session = struct {
@@ -38,6 +41,9 @@ pub const Session = struct {
     /// What the terminal last reported, kept by whoever handles the events.
     /// Null until it says something, and plenty of terminals never do.
     focused: ?bool = null,
+    /// The terminal's background, kept the same way.
+    background: ?[3]u8 = null,
+    background_asked: bool = false,
     decoder: events.Decoder = .{},
     bytes: [4096]u8 = undefined,
     head: usize = 0,
@@ -74,11 +80,11 @@ pub const Session = struct {
     /// Focus reports would do the same each time it's clicked, and
     /// bracketed paste would wrap whatever is pasted next.
     pub fn restore(s: *const Session) void {
-        if (frames.interrupted()) _ = std.os.linux.write(1, frames.end_mark, frames.end_mark.len);
-        if (s.link_pointer) _ = std.os.linux.write(1, text_pointer, text_pointer.len);
-        if (s.mouse_on) _ = std.os.linux.write(1, mouse_off, mouse_off.len);
-        if (s.focus_on) _ = std.os.linux.write(1, focus_off, focus_off.len);
-        if (s.paste_on) _ = std.os.linux.write(1, paste_off, paste_off.len);
+        if (frames.interrupted()) _ = linux.write(1, frames.end_mark, frames.end_mark.len);
+        if (s.link_pointer) _ = linux.write(1, text_pointer, text_pointer.len);
+        if (s.mouse_on) _ = linux.write(1, mouse_off, mouse_off.len);
+        if (s.focus_on) _ = linux.write(1, focus_off, focus_off.len);
+        if (s.paste_on) _ = linux.write(1, paste_off, paste_off.len);
         posix.tcsetattr(0, .NOW, s.original) catch {};
     }
 
@@ -107,6 +113,7 @@ pub const Session = struct {
         try s.enablePaste();
         try s.enableMouse();
         try s.enableFocus();
+        try s.askBackground();
     }
 
     const focus_off = "\x1b[?1004l";
@@ -132,6 +139,16 @@ pub const Session = struct {
         s.w.writeAll(focus_off) catch {};
         s.w.flush() catch {};
         s.focus_on = false;
+    }
+
+    /// The answer, if one comes, is a `background` event. Input has to be
+    /// raw by then, or the terminal would echo it.
+    fn askBackground(s: *Session) !void {
+        if (!s.options.background or s.background_asked) return;
+        s.background_asked = true;
+        s.decoder.awaiting_color = true;
+        try s.w.writeAll("\x1b]11;?\x1b\\");
+        try s.w.flush();
     }
 
     const text_pointer = "\x1b]22;text\x1b\\";
@@ -213,6 +230,7 @@ pub const Session = struct {
         try s.enablePaste();
         try s.enableMouse();
         try s.enableFocus();
+        try s.askBackground();
         try s.w.flush();
     }
 
@@ -324,7 +342,7 @@ pub const Session = struct {
 };
 
 pub fn milliseconds() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    if (std.os.linux.clock_gettime(.MONOTONIC, &ts) != 0) unreachable;
+    var ts: linux.timespec = undefined;
+    if (linux.clock_gettime(.MONOTONIC, &ts) != 0) unreachable;
     return ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000);
 }

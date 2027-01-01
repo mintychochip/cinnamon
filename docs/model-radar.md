@@ -23,5 +23,5 @@ Allow the workflow to push to the default branch. **Refresh model radar** runs M
 or manually under Actions. It commits `src/ui/model_radar.tsv` only on changes.
 Rebuild to pick up a new snapshot.
 
-Locally, run `python3 scripts/model_radar.py` (optionally with `AA_API_KEY` set).
-`python3 tests/model_radar.py` tests the refresh without credentials.
+Locally, run `zig run scripts/model_radar.zig` (optionally with `AA_API_KEY` set).
+`zig test scripts/model_radar.zig` tests the refresh without credentials.

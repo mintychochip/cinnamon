@@ -42,10 +42,12 @@ pub fn parse(m: *mesh.Mesh, bytes: []const u8) Error!void {
     if (!sniff(bytes)) return error.InvalidCad;
     var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
     defer arena_state.deinit();
-    var model: Model = .{ .arena = arena_state.allocator(), .bytes = bytes };
+    var model: Model = .{ .arena = arena_state.allocator(), .bytes = bytes, .out = m };
+    defer m.catalog.use(null);
     try model.index();
     try model.link();
     try model.walk();
+    try model.select();
     try model.draw(m);
 }
 
@@ -252,13 +254,38 @@ const Scanner = struct {
 /// radians.
 const Units = struct { length: f64 = 1, angle: f64 = 1 };
 
-const Placement = struct { item: u64, class: Class, units: Units, at: Affine, color: ?Color };
+const Placement = struct { owner: u32, item: u64, class: Class, units: Units, at: Affine, color: ?Color };
 
 /// What an item can be drawn from, best last. Only the best class a
 /// model has is drawn: the others repeat it or are construction.
 const Class = enum { none, wire, facets, exact };
 
-const Child = struct { rep: u64, at: Affine, color: ?Color };
+const Child = struct { relation: u64, rep: u64, at: Affine, color: ?Color };
+
+const Str = []const u8;
+
+fn label(v: Value) ?Str {
+    if (v != .string or v.string.len > 8192) return null;
+    const text = std.mem.trim(u8, v.string, " \t\r\n");
+    return if (text.len > 0 and std.unicode.utf8ValidateSlice(text)) text else null;
+}
+
+/// An occurrence, not a definition. Only publish branches that lead to
+/// geometry: files also contain empty presentation and reference frames.
+const Branch = struct {
+    parent: ?*Branch,
+    entity: u64,
+    name: ?Str,
+    index: ?u32 = null,
+
+    fn publish(b: *Branch, m: *Model) Error!u32 {
+        if (b.index) |i| return i;
+        const parent = if (b.parent) |p| try p.publish(m) else null;
+        const index = try m.node(parent, b.entity, b.name);
+        b.index = index;
+        return index;
+    }
+};
 
 const Model = struct {
     arena: Allocator,
@@ -274,7 +301,8 @@ const Model = struct {
     contained: std.AutoHashMapUnmanaged(u64, void) = .empty,
     walking: std.AutoHashMapUnmanaged(u64, void) = .empty,
     placements: std.ArrayList(Placement) = .empty,
-    placed: std.AutoHashMapUnmanaged(struct { u64, [13]u64 }, void) = .empty,
+    out: *mesh.Mesh,
+    names: std.AutoHashMapUnmanaged(u64, Str) = .empty,
     steps: usize = 0,
     work: u64 = 0,
 
@@ -387,6 +415,13 @@ const Model = struct {
             const pair = related(e) orelse continue;
             if (try m.isShape(pair[0]) and try m.isShape(pair[1])) try m.unite(pair[0], pair[1]);
         }
+        // Use the final equivalence classes: a product often points to
+        // an empty representation linked to a separate BREP representation.
+        for (m.lists.get(.definition).items) |id| {
+            const product, const rep = m.definition(id) catch |err| if (soft(err)) continue else return err;
+            const name = m.productName(product) catch |err| if (soft(err)) continue else return err;
+            if (name) |n| try m.names.put(m.arena, m.root(rep), n);
+        }
         for (m.lists.get(.dependent).items) |id| m.nest(id, &defined) catch |err| if (!soft(err)) return err;
         for (m.lists.get(.relation).items) |id| {
             if (placing.contains(id)) continue;
@@ -419,6 +454,14 @@ const Model = struct {
         const rep = e.arg(1);
         if (product != .ref or rep != .ref) return error.InvalidCad;
         return .{ product.ref, rep.ref };
+    }
+
+    fn productName(m: *Model, id: u64) Error!?Str {
+        const def = try m.entity(id);
+        const formation = try m.follow(def.get("PRODUCT_DEFINITION", 0, 2));
+        const product = try m.follow(formation.get("PRODUCT_DEFINITION_FORMATION", 0, 2));
+        if (!product.is("PRODUCT")) return null;
+        return label(product.get("PRODUCT", 0, 1)) orelse label(product.get("PRODUCT", 0, 0));
     }
 
     fn isShape(m: *Model, id: u64) Error!bool {
@@ -471,7 +514,7 @@ const Model = struct {
             } else at = try m.pose(args[args.len - 1], (try m.units(parent)).length);
         } else if (!e.is("SHAPE_REPRESENTATION_RELATIONSHIP") and !e.is("REPRESENTATION_RELATIONSHIP")) return;
         const got = try m.children.getOrPutValue(m.arena, m.root(parent), .empty);
-        try got.value_ptr.append(m.arena, .{ .rep = child, .at = at, .color = m.colors.get(id) });
+        try got.value_ptr.append(m.arena, .{ .relation = id, .rep = child, .at = at, .color = m.colors.get(id) });
         try m.contained.put(m.arena, m.root(child), {});
     }
 
@@ -602,22 +645,22 @@ const Model = struct {
     fn walk(m: *Model) Error!void {
         for (m.lists.get(.rep).items) |id| {
             if (m.root(id) != id or m.contained.contains(id)) continue;
-            try m.visit(id, .{}, null, 0);
+            try m.visit(id, .{}, null, 0, null, id);
         }
         // Without usable product structure, whatever geometry there is
         // still shows, in place.
         if (m.placements.items.len == 0) {
             for (m.lists.get(.rep).items) |id| {
-                if (m.root(id) == id) try m.visit(id, .{}, null, 0);
+                if (m.root(id) == id) try m.visit(id, .{}, null, 0, null, id);
             }
         }
         if (m.placements.items.len == 0) for ([_]List{ .exact, .facets, .wire }) |list| {
-            for (m.lists.get(list).items) |id| try m.item(.{ .ref = id }, .{}, .{}, null, 0);
+            for (m.lists.get(list).items) |id| try m.item(.{ .ref = id }, .{}, .{}, null, 0, null);
         };
         if (m.placements.items.len == 0) return error.InvalidCad;
     }
 
-    fn visit(m: *Model, rep: u64, at: Affine, inherited: ?Color, depth: usize) Error!void {
+    fn visit(m: *Model, rep: u64, at: Affine, inherited: ?Color, depth: usize, parent: ?*Branch, entity_id: u64) Error!void {
         const group = m.root(rep);
         if (depth > max_nesting or m.walking.contains(group)) return;
         try m.walking.put(m.arena, group, {});
@@ -625,15 +668,17 @@ const Model = struct {
         try m.step();
         const alone = [1]u64{rep};
         const reps: []const u64 = if (m.members.get(group)) |l| l.items else &alone;
+        var branch: Branch = .{ .parent = parent, .entity = entity_id, .name = m.names.get(group) };
         for (reps) |id| {
             const e = m.entity(id) catch |err| if (soft(err)) continue else return err;
+            if (branch.name == null) branch.name = label(e.get("REPRESENTATION", 0, 0));
             const items = e.get("REPRESENTATION", 0, 1);
             if (items != .list) continue;
             const u = try m.units(id);
             const color = m.colors.get(id) orelse inherited;
-            for (items.list) |v| try m.item(v, u, at, color, depth);
+            for (items.list) |v| try m.item(v, u, at, color, depth, &branch);
         }
-        if (m.children.get(group)) |l| for (l.items) |c| try m.visit(c.rep, at.after(c.at), c.color orelse inherited, depth + 1);
+        if (m.children.get(group)) |l| for (l.items) |c| try m.visit(c.rep, at.after(c.at), c.color orelse inherited, depth + 1, &branch, c.relation);
     }
 
     fn step(m: *Model) Error!void {
@@ -647,7 +692,7 @@ const Model = struct {
         if (m.steps > 2_000_000 + m.bytes.len) return error.CadTooLarge;
     }
 
-    fn item(m: *Model, v: Value, u: Units, at: Affine, inherited: ?Color, depth: usize) Error!void {
+    fn item(m: *Model, v: Value, u: Units, at: Affine, inherited: ?Color, depth: usize, branch: ?*Branch) Error!void {
         try m.step();
         if (v != .ref) return;
         const e = m.entity(v.ref) catch |err| return if (soft(err)) {} else err;
@@ -655,15 +700,72 @@ const Model = struct {
         if (e.is("MAPPED_ITEM")) {
             const rep = m.mappedRep(e) catch |err| return if (soft(err)) {} else err;
             const local = m.mapping(e, rep, u) catch |err| if (soft(err)) Affine{} else return err;
-            return m.visit(rep, at.after(local), color, depth + 1);
+            return m.visit(rep, at.after(local), color, depth + 1, branch, v.ref);
         }
         const class = try m.classOf(e, 0);
         if (class == .none) return;
         if (m.placements.items.len >= max_placements) return error.CadTooLarge;
-        // The same item can be listed by more than one representation.
-        const bits: [13]u64 = @bitCast([_]f64{u.length} ++ at.x ++ at.y ++ at.z ++ at.o);
-        if ((try m.placed.getOrPut(m.arena, .{ v.ref, bits })).found_existing) return;
-        try m.placements.append(m.arena, .{ .item = v.ref, .class = class, .units = u, .at = at, .color = color });
+        const name = label(e.get("REPRESENTATION_ITEM", 0, 0));
+        const owner = if (branch) |b| try b.publish(m) else try m.node(null, v.ref, name);
+        try m.placements.append(m.arena, .{ .owner = owner, .item = v.ref, .class = class, .units = u, .at = at, .color = color });
+    }
+
+    /// Root representation (or loose item), then each relationship or
+    /// mapped item on the path. Reusing a subassembly reuses its internal
+    /// entity numbers, but not the path leading to them.
+    fn node(m: *Model, parent: ?u32, entity_id: u64, name: ?Str) Error!u32 {
+        const c = &m.out.catalog;
+        const up = if (parent) |i| c.nodes.items[i].id else null;
+        const id = if (up) |path| try std.fmt.allocPrint(m.arena, "{s}/{d}", .{ path, entity_id }) else try std.fmt.allocPrint(m.arena, "step:{d}", .{entity_id});
+        const raw = name orelse id;
+        const text = if (std.mem.indexOf(u8, raw, "''") != null) try std.mem.replaceOwned(u8, m.arena, raw, "''", "'") else raw;
+        try c.node(m.out.gpa, id, text, up);
+        return c.current.?;
+    }
+
+    fn select(m: *Model) Error!void {
+        const c = &m.out.catalog;
+        // A multi-body representation also exposes its individual items.
+        const first = try m.arena.alloc(?u64, c.nodes.items.len);
+        @memset(first, null);
+        const multiple = try m.arena.alloc(bool, first.len);
+        @memset(multiple, false);
+        for (m.placements.items) |p| {
+            if (first[p.owner]) |id| multiple[p.owner] = multiple[p.owner] or id != p.item;
+            first[p.owner] = p.item;
+        }
+        for (m.placements.items) |*p| {
+            const n = c.nodes.items[p.owner];
+            if (!multiple[p.owner] and !std.mem.eql(u8, n.name, n.id)) continue;
+            const name = label((try m.entity(p.item)).get("REPRESENTATION_ITEM", 0, 0));
+            // Keep a named solid under an anonymous representation. Do not
+            // give the parent its first solid’s name: that would select siblings.
+            if (multiple[p.owner] or name != null) p.owner = try m.node(p.owner, p.item, name);
+        }
+
+        const selected = try m.arena.alloc(bool, c.nodes.items.len);
+        if (m.out.pose.select) |wanted| {
+            const exact = c.ids.get(wanted);
+            for (c.nodes.items, 0..) |n, i| {
+                const inherited = if (n.parent) |up| selected[c.ids.get(up).?] else false;
+                selected[i] = inherited or (if (exact) |idx| i == idx else std.mem.eql(u8, n.name, wanted));
+            }
+        } else @memset(selected, true);
+
+        // Keep the original coincident-item suppression, but only after
+        // selection so even a coincident instance can be isolated.
+        var placed: std.AutoHashMapUnmanaged(struct { u64, [13]u64 }, void) = .empty;
+        var kept: usize = 0;
+        for (m.placements.items) |p| {
+            if (!selected[p.owner]) continue;
+            const at = p.at;
+            const bits: [13]u64 = @bitCast([_]f64{p.units.length} ++ at.x ++ at.y ++ at.z ++ at.o);
+            if ((try placed.getOrPut(m.arena, .{ p.item, bits })).found_existing) continue;
+            m.placements.items[kept] = p;
+            kept += 1;
+        }
+        m.placements.items.len = kept;
+        if (kept == 0) return error.InvalidCad;
     }
 
     fn mapping(m: *Model, e: Entity, rep: u64, u: Units) Error!Affine {
@@ -761,10 +863,12 @@ const Model = struct {
             if (p.class != best) continue;
             // Edges keep the renderer's own colour unless they're all
             // there is.
+            out.catalog.current = p.owner;
             const lines = if (best == .wire) p.color else null;
             if (try shapes.getPtr(p.item).?.b.emit(out, p.at.after(.scaling(p.units.length)), p.color, lines)) drawn = true;
         }
         if (!drawn) return error.InvalidCad;
+        out.skipped_faces = failed;
     }
 
     // Geometry
@@ -1577,4 +1681,87 @@ test "broken files are errors, not crashes" {
     try std.testing.expectError(error.InvalidCad, parse(&m, test_head ++ test_axes ++ test_tail));
     const deep: [1000]u8 = @splat('(');
     try std.testing.expectError(error.InvalidCad, parse(&m, test_head ++ "#1=(A" ++ deep ++ test_tail));
+}
+
+test "STEP product occurrences have independent owners under repeated assemblies" {
+    const file = test_head ++ test_ball ++ test_mm ++
+        \\#40=SHAPE_REPRESENTATION('Pair',(#50,#51),#30);
+        \\#41=AXIS2_PLACEMENT_3D('',#42,$,$);#42=CARTESIAN_POINT('',(10.,0.,0.));
+        \\#50=MAPPED_ITEM('',#52,#4);#51=MAPPED_ITEM('',#52,#41);#52=REPRESENTATION_MAP(#4,#60);
+        \\#60=SHAPE_REPRESENTATION('Socket',(#4),#30);
+        \\#61=(REPRESENTATION_RELATIONSHIP('','',#20,#60)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#62)SHAPE_REPRESENTATION_RELATIONSHIP());
+        \\#62=ITEM_DEFINED_TRANSFORMATION('','',#4,#41);
+        \\#70=PRODUCT('A','Ball''s head','',());#71=PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#70,.MADE.);
+        \\#72=PRODUCT_DEFINITION('design','',#71,$);#73=PRODUCT_DEFINITION_SHAPE('','',#72);
+        \\#74=SHAPE_DEFINITION_REPRESENTATION(#73,#20);
+        \\#75=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#76,#72,$);#77=PRODUCT_DEFINITION_SHAPE('','',#75);
+        \\#78=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#61,#77);
+    ++ test_tail;
+    const t = std.testing;
+    for ([_]?[]const u8{ null, "Ball's head", "step:40/51", "step:40/51/61", "missing" }, 0..) |sel, i| {
+        var m: mesh.Mesh = .init(t.allocator);
+        defer m.deinit();
+        m.pose.select = sel;
+        if (i == 4) {
+            try t.expectError(error.InvalidCad, parse(&m, file));
+            continue;
+        }
+        try parse(&m, file);
+        const nodes = m.catalog.nodes.items;
+        try t.expectEqual(5, nodes.len);
+        try t.expectEqualStrings("Pair", nodes[0].name);
+        try t.expectEqualStrings("Socket", nodes[3].name);
+        try t.expectEqualStrings("step:40/51", nodes[4].parent.?);
+        try t.expectEqualStrings("Ball's head", nodes[4].name);
+        var first = false;
+        var second = false;
+        for (m.triangles.items) |tri| {
+            const x = m.points.items[tri.v[0]][0];
+            first = first or x < 15;
+            second = second or x > 15;
+            try t.expectEqualStrings(if (x < 15) "step:40/50/61" else "step:40/51/61", nodes[tri.owner.?].id);
+        }
+        try t.expect(first == (i < 2) and second);
+    }
+}
+
+test "STEP loose solids and individual bodies of an anonymous representation" {
+    const solids = test_head ++ test_axes ++
+        \\#10=SPHERICAL_SURFACE('',#4,2.);#11=ADVANCED_FACE('',(),#10,.T.);#12=CLOSED_SHELL('',(#11));
+        \\#13=MANIFOLD_SOLID_BREP('First',#12);#14=MANIFOLD_SOLID_BREP('Second',#12);
+    ;
+    const t = std.testing;
+    inline for (.{ true, false }) |loose| {
+        var m: mesh.Mesh = .init(t.allocator);
+        defer m.deinit();
+        m.pose.select = "First";
+        try parse(&m, solids ++ (if (loose) "" else "#20=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#4,#13,#14),$);") ++ test_tail);
+        try t.expectEqual(if (loose) 2 else 3, m.catalog.nodes.items.len);
+        try t.expect(m.triangles.items.len != 0);
+        for (m.triangles.items) |tri| try t.expectEqualStrings(if (loose) "step:13" else "step:20/13", m.catalog.nodes.items[tri.owner.?].id);
+    }
+}
+
+test "STEP coincident mapped items remain selectable even when their geometry is deduplicated" {
+    const file = test_head ++ test_ball ++ test_mm ++
+        \\#40=SHAPE_REPRESENTATION('Pair',(#50,#51),#30);
+        \\#50=MAPPED_ITEM('',#52,#4);#51=MAPPED_ITEM('',#52,#4);#52=REPRESENTATION_MAP(#4,#20);
+        \\#70=PRODUCT('Ball',' ','',());#71=PRODUCT_DEFINITION_FORMATION('','',#70);
+        \\#72=PRODUCT_DEFINITION('design','',#71,$);#73=PRODUCT_DEFINITION_SHAPE('','',#72);
+        \\#74=SHAPE_DEFINITION_REPRESENTATION(#73,#80);#80=SHAPE_REPRESENTATION('',(#4),#30);
+        \\#81=SHAPE_REPRESENTATION_RELATIONSHIP('','',#80,#20);
+    ++ test_tail;
+    const t = std.testing;
+    var count: usize = 0;
+    for ([_]?Str{ null, "step:40/51" }) |sel| {
+        var m: mesh.Mesh = .init(t.allocator);
+        defer m.deinit();
+        m.pose.select = sel;
+        try parse(&m, file);
+        try t.expectEqual(3, m.catalog.nodes.items.len);
+        try t.expectEqualStrings("Ball", m.catalog.nodes.items[2].name);
+        if (sel == null) count = m.triangles.items.len;
+        try t.expectEqual(count, m.triangles.items.len);
+        for (m.triangles.items) |tri| try t.expectEqualStrings(sel orelse "step:40/50", m.catalog.nodes.items[tri.owner.?].id);
+    }
 }

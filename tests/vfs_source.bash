@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux integration test; requires git, Python 3 and Bubblewrap with overlay.
+# Linux integration test; requires git and Bubblewrap with overlay.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 __cinnamon_exe=$(realpath -e -- "${1:-zig-out/bin/cinnamon}")

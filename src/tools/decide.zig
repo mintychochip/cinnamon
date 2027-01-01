@@ -1,10 +1,9 @@
 //! `m.decide`: one typed question about some text, answered by a decision
-//! ("System One") model such as Laya or Jev. These models return a pick with
+//! ("System One") model such as Jev or Laya. These models return a pick with
 //! probabilities instead of prose, in one pass, so a script can branch on
 //! the answer without spending a model turn.
 
 const std = @import("std");
-const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const auth = @import("../provider/auth.zig");
@@ -17,15 +16,18 @@ pub const usage = "m.decide [--min P] QUESTION [OPTION[=MEANING] ... | --score L
 const max_state = 1024 * 1024;
 const max_review_bytes = 4096;
 const max_kind_bytes = 64 * 1024;
-const ready_wait_ms = 300;
+const opencode_model = "jev-1.16";
+/// OpenCode Go's System One gateway, where decision models bill to the Go
+/// plan rather than the API balance.
+const opencode_base = "https://opencode.ai/inference/go/systemone/v1";
 
 pub const Target = struct {
-    host: enum { auto, off, laya, typesafe, openrouter, url },
+    host: enum { auto, off, opencode, laya, typesafe, openrouter, url },
     /// Empty lets a server that has a default choose.
     model: []const u8 = "",
     url: []const u8 = "",
 
-    /// auto, off, laya[/MODEL], typesafe[/MODEL], openrouter/MODEL or URL[#MODEL].
+    /// auto, off, opencode[/MODEL], laya[/MODEL], typesafe[/MODEL], openrouter/MODEL or URL[#MODEL].
     pub fn parse(text: []const u8) ?Target {
         if (!settings.displayable(text) or std.mem.findScalar(u8, text, ' ') != null) return null;
         if (std.mem.startsWith(u8, text, "http://") or std.mem.startsWith(u8, text, "https://")) {
@@ -39,6 +41,8 @@ pub const Target = struct {
         const model = if (slash < text.len) text[slash + 1 ..] else "";
         if (slash < text.len and model.len == 0) return null;
         const name = text[0..slash];
+        if (eql(name, "opencode") or eql(name, "opencode-go"))
+            return .{ .host = .opencode, .model = if (model.len > 0) model else opencode_model };
         if (eql(name, "laya")) return .{ .host = .laya, .model = model };
         if (eql(name, "typesafe")) return .{ .host = .typesafe, .model = if (model.len > 0) model else "jev-latest" };
         if (eql(name, "openrouter") and model.len > 0) return .{ .host = .openrouter, .model = model };
@@ -47,12 +51,16 @@ pub const Target = struct {
 };
 
 /// The decision model to use now, or null when there is none. Unless the
-/// user named one, that's a local Laya server if it's up.
+/// user named one, that's OpenCode Go's jev-1.16 when signed in. A local
+/// Laya server is only used when the user names it.
 pub fn resolve(saved: *const settings.Settings) ?Target {
-    const target = Target.parse(saved.decider orelse "auto") orelse return null;
+    const target = Target.parse(saved.deciderValue()) orelse return null;
     return switch (target.host) {
         .off => null,
-        .auto => if (layaRunning(saved.env)) .{ .host = .laya } else null,
+        .auto => if (auth.signedIn(saved.io, saved.env, "opencode-go"))
+            .{ .host = .opencode, .model = opencode_model }
+        else
+            null,
         else => target,
     };
 }
@@ -60,47 +68,6 @@ pub fn resolve(saved: *const settings.Settings) ?Target {
 fn layaBase(env: *const std.process.Environ.Map) []const u8 {
     const base = std.mem.trimEnd(u8, env.get("LAYA_API_BASE") orelse "http://localhost:8000", "/");
     return std.mem.cutSuffix(u8, base, "/v1") orelse base;
-}
-
-/// Port 8000 is popular, so something listening there isn't enough: it has
-/// to answer /health the way laya-serve does before it's sent any text.
-/// Bounded, because this runs at startup. A server elsewhere was named by
-/// the user and is taken at their word.
-fn layaRunning(env: *const std.process.Environ.Map) bool {
-    const uri = std.Uri.parse(layaBase(env)) catch return false;
-    var host_buf: [256]u8 = undefined;
-    const host = (uri.host orelse return false).toRaw(&host_buf) catch return false;
-    if (!eql(host, "localhost") and !eql(host, "127.0.0.1")) return true;
-    if (!eql(uri.scheme, "http")) return true;
-    var path_buf: [256]u8 = undefined;
-    const path = uri.path.toRaw(&path_buf) catch return false;
-
-    const created = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
-    if (linux.errno(created) != .SUCCESS) return false;
-    const fd: i32 = @intCast(created);
-    defer _ = linux.close(fd);
-    const address: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, uri.port orelse 80), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-    switch (linux.errno(linux.connect(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in)))) {
-        .SUCCESS, .INPROGRESS => {},
-        else => return false,
-    }
-    var buf: [2048]u8 = undefined;
-    const request = std.fmt.bufPrint(&buf, "GET {s}/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{path}) catch return false;
-    if (!ready(fd, std.posix.POLL.OUT)) return false;
-    if (linux.errno(linux.sendto(fd, request.ptr, request.len, linux.MSG.NOSIGNAL, null, 0)) != .SUCCESS) return false;
-    var len: usize = 0;
-    while (len < buf.len and ready(fd, std.posix.POLL.IN)) {
-        const n = linux.read(fd, buf[len..].ptr, buf.len - len);
-        if (linux.errno(n) != .SUCCESS or n == 0) break;
-        len += n;
-        if (std.mem.find(u8, buf[0..len], "\"loaded\"") != null) return std.mem.startsWith(u8, buf[0..len], "HTTP/1.1 200");
-    }
-    return false;
-}
-
-fn ready(fd: i32, events: i16) bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-    return (std.posix.poll(&fds, ready_wait_ms) catch return false) > 0;
 }
 
 const Option = struct { key: []const u8, meaning: []const u8 };
@@ -219,6 +186,16 @@ fn endpoint(arena: Allocator, base: []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, &.{ url, if (std.mem.endsWith(u8, url, "/v1")) "/systemone" else "/v1/systemone" });
 }
 
+/// OpenCode Go serves System One from its own gateway; a custom base that
+/// mirrors the Go endpoints gets the same sibling path.
+fn opencodeBase(arena: Allocator, base: []const u8) ![]const u8 {
+    const suffix = "/openai/v1";
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    if (std.mem.endsWith(u8, trimmed, suffix))
+        return std.fmt.allocPrint(arena, "{s}/systemone/v1", .{trimmed[0 .. trimmed.len - suffix.len]});
+    return opencode_base;
+}
+
 /// Posts one request. Each key goes only to the service it belongs to.
 fn send(a: *auth.Auth, target: Target, request: []const u8) !std.json.Value {
     const arena = a.arena;
@@ -227,6 +204,12 @@ fn send(a: *auth.Auth, target: Target, request: []const u8) !std.json.Value {
     var key: ?[]const u8 = null;
     switch (target.host) {
         .auto, .off => unreachable, // resolve() settles these
+        .opencode => {
+            const model = if (target.model.len > 0) target.model else opencode_model;
+            const cfg = try a.resolveDefinition(auth.find("opencode-go").?, model, null);
+            url = try std.fmt.allocPrint(arena, "{s}/systemone", .{try opencodeBase(arena, cfg.base_url)});
+            headers = cfg.headers;
+        },
         .laya => {
             url = try endpoint(arena, layaBase(a.env));
             key = a.env.get("LAYA_API_KEY");
@@ -251,19 +234,9 @@ fn send(a: *auth.Auth, target: Target, request: []const u8) !std.json.Value {
 
 const GoalChecks = @import("../core/goal_checks.zig");
 
-// Unlike the report-only arm, command arguments must never be routed to
-// an external decision service. Accept only loopback HTTP Laya endpoints.
-fn localReview(env: *const std.process.Environ.Map) bool {
-    const uri = std.Uri.parse(layaBase(env)) catch return false;
-    var buf: [256]u8 = undefined;
-    const host = (uri.host orelse return false).toRaw(&buf) catch return false;
-    return eql(uri.scheme, "http") and (eql(host, "127.0.0.1") or eql(host, "localhost"));
-}
-
 const CheckReview = union(enum) { complete, partial, feedback: GoalChecks.Feedback };
 
 fn reviewChecks(a: *auth.Auth, target: Target, state: []const u8) !?CheckReview {
-    if (target.host != .laya or !localReview(a.env)) return null;
     // Existing evidence mode sends a bare array and never shares the report.
     const semantic = std.mem.startsWith(u8, state, "{");
     const entries = if (semantic)
@@ -314,8 +287,8 @@ fn reviewChecks(a: *auth.Auth, target: Target, state: []const u8) !?CheckReview 
 
 fn reviewAnswers(reply: std.json.Value) ?std.json.Value {
     const info = child(reply, "usage") orelse return null;
-    const cut = child(info, "truncated") orelse return null;
-    if (cut != .bool or cut.bool) return null;
+    // OpenCode Go omits `truncated` when nothing was cut.
+    if (child(info, "truncated")) |cut| if (cut != .bool or cut.bool) return null;
     if (child(info, "truncated_questions")) |qs| if (qs != .array or qs.array.items.len != 0) return null;
     return child(reply, "answers");
 }
@@ -388,8 +361,8 @@ pub fn printGoalReview(a: *auth.Auth, saved: *const settings.Settings, out: *Io.
 }
 
 fn goalCovered(reply: std.json.Value) ?bool {
-    const cut = child(child(reply, "usage") orelse return null, "truncated") orelse return null;
-    if (cut != .bool or cut.bool) return null;
+    const info = child(reply, "usage") orelse return null;
+    if (child(info, "truncated")) |cut| if (cut != .bool or cut.bool) return null;
     const answers = child(reply, "answers") orelse return null;
     const gap = number(child(child(answers, "gap") orelse return null, "noul")) orelse return null;
     const coverage = number(child(child(answers, "coverage") orelse return null, "noul")) orelse return null;
@@ -421,7 +394,7 @@ test "goal review requires both answers and full input" {
 
 /// `--cinnamon-kind`: whether the work described on stdin is light or strong,
 /// then who said so. Two wordings of one question, averaged, held up better
-/// on Laya than either alone.
+/// than either alone.
 pub fn printKind(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer) !u8 {
     const target = resolve(saved) orelse return 1;
     var buf: [4096]u8 = undefined;
@@ -436,7 +409,7 @@ pub fn printKind(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer
         \\,"questions":{"need":{"type":"choice","instructions":"What does this work need most?","criteria":{"light":"simple, routine work where speed and low cost matter","strong":"hard work that needs careful reasoning or judgment"}},"simple":{"type":"noul","instructions":"Is this simple, routine work?"}}}
     );
     const strong = strength(send(a, target, request.written()) catch return 1) orelse return 1;
-    // Near the middle Laya is guessing: it put "small, well-specified edits"
+    // Near the middle the model is guessing: it put "small, well-specified edits"
     // at 0.55. The caller's word list decides those.
     const said = if (@abs(strong - 0.5) < 0.1) "unsure" else if (strong > 0.5) "strong" else "light";
     try out.print("{s} {t} {d:.3}\n", .{ said, target.host, strong });
@@ -458,17 +431,15 @@ fn child(value: std.json.Value, name: []const u8) ?std.json.Value {
 pub const Choice = struct { key: []const u8, meaning: []const u8 };
 
 /// One choice question for a caller inside cinnamon, rather than a script.
-/// Local deciders only: the caller here is the browser, and a page the
-/// user is logged into shouldn't leave the machine because a harness
-/// experiment wanted a shortlist ranked. Null covers every way this can
-/// not answer — none running, a remote one named, a failed request, an
-/// answer under `min` — because the caller's fallback is the same.
+/// The configured decider receives the redacted candidate text, with the
+/// browser's form values already removed. Null covers every way this can
+/// not answer — none configured, a failed request, an answer under
+/// `min` — because the caller's fallback is the same.
 pub fn choose(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, state: []const u8, text: []const u8, choices: []const Choice, min: f64) !?[]const u8 {
     if (choices.len < 2) return null;
     var saved = settings.Settings.init(arena, io, env) catch return null;
     saved.load() catch return null;
     const target = resolve(&saved) orelse return null;
-    if (target.host != .laya) return null;
     const options = try arena.alloc(Option, choices.len);
     for (options, choices) |*option, choice| option.* = .{ .key = choice.key, .meaning = choice.meaning };
     const q: Question = .{ .kind = .choice, .text = text, .options = options, .min = min };
@@ -497,16 +468,24 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     var saved = try settings.Settings.init(arena, io, env);
     saved.load() catch return .{ .ok = false, .text = saved.message };
     const target = resolve(&saved) orelse
-        return .{ .ok = false, .text = "no decision model is running; decide this yourself. The user can start laya-serve, or name another with cmn settings set decider" };
+        return .{ .ok = false, .text = "no decision model is available; decide this yourself. The user can sign in to OpenCode Go for jev-1.16, or name one with cmn settings set decider" };
 
     const stdin = Io.File.stdin();
     if (try stdin.isTty(io)) return .{ .ok = false, .text = "pipe in the text to decide about" };
     var buf: [4096]u8 = undefined;
     var reader = stdin.readerStreaming(io, &buf);
-    const state = reader.interface.allocRemaining(arena, .limited(max_state)) catch |e| switch (e) {
+    const piped = reader.interface.allocRemaining(arena, .limited(max_state)) catch |e| switch (e) {
         error.StreamTooLong => return .{ .ok = false, .text = "that's over 1 MB; pass only the part that matters" },
         else => return tools.failure(arena, "reading the text: {t}", .{e}),
     };
+    // The decision model may be remote, and this process is its last gate.
+    const secrets = @import("../ui/secrets.zig");
+    var store: secrets.Store = .{ .gpa = gpa, .io = io, .base = env, .setting = &saved.secrets };
+    defer store.deinit();
+    secrets.active = &store;
+    try store.adopt();
+    try secrets.learn(arena, "");
+    const state = try secrets.scrub(arena, piped);
     if (std.mem.trim(u8, state, " \t\r\n").len == 0) return .{ .ok = false, .text = "pipe in the text to decide about" };
 
     var a = auth.Auth.init(gpa, arena, io, env) catch |e| return tools.failure(arena, "credentials: {t}", .{e});
@@ -560,6 +539,9 @@ test "deciders parse, and only answers the question allows count" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    try testing.expectEqualStrings("jev-1.16", Target.parse("opencode").?.model);
+    try testing.expectEqualStrings("jev-1.14", Target.parse("opencode/jev-1.14").?.model);
+    try testing.expectEqualStrings("opencode", @tagName(Target.parse("opencode-go").?.host));
     try testing.expectEqualStrings("", Target.parse("laya").?.model);
     try testing.expectEqualStrings("jev-latest", Target.parse("typesafe").?.model);
     try testing.expectEqualStrings("typesafe/jev-1.16", Target.parse("openrouter/typesafe/jev-1.16").?.model);
@@ -567,11 +549,13 @@ test "deciders parse, and only answers the question allows count" {
     try testing.expectEqualStrings("m", custom.model);
     try testing.expectEqualStrings("http://localhost:9000/v1/systemone", try endpoint(arena, custom.url));
     try testing.expectEqualStrings("http://h/v1/systemone", try endpoint(arena, "http://h/"));
+    try testing.expectEqualStrings("https://opencode.ai/inference/go/systemone/v1", try opencodeBase(arena, "https://opencode.ai/inference/go/openai/v1"));
+    try testing.expectEqualStrings("https://opencode.ai/inference/go/systemone/v1", try opencodeBase(arena, "https://example.test/v1"));
     try testing.expect(Target.parse("auto").?.host == .auto and Target.parse("off").?.host == .off);
     const judged = "{\"answers\":{\"need\":{\"probabilities\":{\"light\":0.4,\"strong\":0.6}},\"simple\":{\"noul\":0.2}}}";
     try testing.expectApproxEqAbs(0.7, strength(try std.json.parseFromSliceLeaky(std.json.Value, arena, judged, .{})).?, 0.001);
     try testing.expect(strength(.null) == null);
-    for ([_][]const u8{ "", "laya/", "openrouter", "claude/opus", "http://u:p@h/v1", "a b" }) |text|
+    for ([_][]const u8{ "", "laya/", "opencode/", "openrouter", "claude/opus", "http://u:p@h/v1", "a b" }) |text|
         try testing.expect(Target.parse(text) == null);
 
     const pick = (try parseArgs(arena, &.{ "--min", "0.7", "Which?", "bug=it's broken", "other" })).ok;

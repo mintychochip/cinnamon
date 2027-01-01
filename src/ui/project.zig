@@ -21,39 +21,45 @@ pub const Project = struct {
     /// repository. It reads HEAD directly, so asking before every prompt
     /// costs no process. The result lasts until the next call.
     pub fn branch(p: *Project) []const u8 {
-        var dir = p.cwd;
-        while (true) {
-            var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-            var head_buf: [512]u8 = undefined;
-            if (p.readHead(dir, &path_buf, &head_buf)) |head| {
-                const name = headName(head);
-                const len = @min(name.len, p.branch_buf.len);
-                @memcpy(p.branch_buf[0..len], name[0..len]);
-                return p.branch_buf[0..len];
-            }
-            dir = std.fs.path.dirname(dir) orelse return "";
-        }
-    }
-
-    fn readHead(p: *Project, dir: []const u8, path_buf: []u8, head_buf: []u8) ?[]const u8 {
-        const root = Io.Dir.cwd();
-        const direct = std.fmt.bufPrint(path_buf, "{s}/.git/HEAD", .{dir}) catch return null;
-        if (root.readFile(p.io, direct, head_buf)) |head| return head else |_| {}
-        // In a linked worktree or submodule `.git` is a file naming the
-        // real directory, possibly relative to this one.
-        var link_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        const link = std.fmt.bufPrint(path_buf, "{s}/.git", .{dir}) catch return null;
-        const text = root.readFile(p.io, link, &link_buf) catch return null;
-        const prefix = "gitdir: ";
-        if (!std.mem.startsWith(u8, text, prefix)) return null;
-        const target = std.mem.trimEnd(u8, text[prefix.len..], "\r\n");
-        const head_path = (if (std.fs.path.isAbsolute(target))
-            std.fmt.bufPrint(path_buf, "{s}/HEAD", .{target})
-        else
-            std.fmt.bufPrint(path_buf, "{s}/{s}/HEAD", .{ dir, target })) catch return null;
-        return root.readFile(p.io, head_path, head_buf) catch null;
+        return branchAt(p.io, p.cwd, &p.branch_buf);
     }
 };
+
+/// `Project.branch` for a directory that isn't this session's, which is
+/// how the inbox labels another agent's folder. The result lives in `buf`.
+pub fn branchAt(io: Io, cwd: []const u8, buf: []u8) []const u8 {
+    var dir = cwd;
+    while (true) {
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        var head_buf: [512]u8 = undefined;
+        if (readHead(io, dir, &path_buf, &head_buf)) |head| {
+            const name = headName(head);
+            const len = @min(name.len, buf.len);
+            @memcpy(buf[0..len], name[0..len]);
+            return buf[0..len];
+        }
+        dir = std.fs.path.dirname(dir) orelse return "";
+    }
+}
+
+fn readHead(io: Io, dir: []const u8, path_buf: []u8, head_buf: []u8) ?[]const u8 {
+    const root = Io.Dir.cwd();
+    const direct = std.fmt.bufPrint(path_buf, "{s}/.git/HEAD", .{dir}) catch return null;
+    if (root.readFile(io, direct, head_buf)) |head| return head else |_| {}
+    // In a linked worktree or submodule `.git` is a file naming the
+    // real directory, possibly relative to this one.
+    var link_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const link = std.fmt.bufPrint(path_buf, "{s}/.git", .{dir}) catch return null;
+    const text = root.readFile(io, link, &link_buf) catch return null;
+    const prefix = "gitdir: ";
+    if (!std.mem.startsWith(u8, text, prefix)) return null;
+    const target = std.mem.trimEnd(u8, text[prefix.len..], "\r\n");
+    const head_path = (if (std.fs.path.isAbsolute(target))
+        std.fmt.bufPrint(path_buf, "{s}/HEAD", .{target})
+    else
+        std.fmt.bufPrint(path_buf, "{s}/{s}/HEAD", .{ dir, target })) catch return null;
+    return root.readFile(io, head_path, head_buf) catch null;
+}
 
 fn shorten(arena: Allocator, cwd: []const u8, home_dir: []const u8) ![]const u8 {
     const home = std.mem.trimEnd(u8, home_dir, "/");

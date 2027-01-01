@@ -6,11 +6,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const platform = @import("platform");
+const linux = platform.linux;
 const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
 const Tokens = @import("../core/usage.zig").Tokens;
+const thinking = @import("thinking.zig");
 const Output = @import("../ui/output.zig").Output;
 const stopTree = @import("../tools/tools.zig").killTree;
 const inbox = @import("../agent/inbox.zig");
@@ -100,14 +102,19 @@ pub const Result = struct {
     /// How much the model can hold, where the client says.
     window: ?u64 = null,
     failure: ?[]const u8 = null,
+    /// The level the client settled on, where it names one (agy over
+    /// ACP does; Muse doesn't).
+    settled_thinking: ?thinking.Level = null,
+    /// The main model's reasoning tokens for this turn alone. `tokens`
+    /// is the bill and can include other models and subagents, which
+    /// the footer shouldn't credit to the model the user chose.
+    reasoning_tokens: ?u64 = null,
 };
 
 pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) !void {
     // A prompt can be larger than argv allows, and `muse` wants a real file.
-    const fd = try posix.memfd_create("cinnamon-muse", linux.MFD.CLOEXEC);
-    defer _ = linux.close(fd);
-    const path = try std.fmt.allocPrint(arena, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = turn.prompt });
+    const file: platform.Handoff = try .init(arena, io, "cinnamon-muse", turn.prompt);
+    defer file.deinit(io);
 
     var argv: std.ArrayList([]const u8) = .empty;
     // Its shell reaches the inbox through these two. The id is written even
@@ -115,11 +122,11 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     // comes through /proc so a rebuild mid-session can't swap it out.
     try argv.appendSlice(arena, &.{ "env", "-u", "META_API_KEY" });
     try argv.append(arena, try std.fmt.allocPrint(arena, inbox.id_variable ++ "={s}", .{turn.agent_id}));
-    try argv.append(arena, try std.fmt.allocPrint(arena, inbox.exe_variable ++ "=/proc/{d}/exe", .{linux.getpid()}));
+    try argv.append(arena, try std.fmt.allocPrint(arena, inbox.exe_variable ++ "={s}", .{try platform.exePath(arena)}));
     try argv.append(arena, "muse");
-    try argv.appendSlice(arena, &.{ "exec", "--json", "--session-id", turn.session, "--model", turn.model, "--prompt-file", path });
+    try argv.appendSlice(arena, &.{ "exec", "--json", "--session-id", turn.session, "--model", turn.model, "--prompt-file", file.path });
     if (turn.effort) |effort| try argv.appendSlice(arena, &.{ "--reasoning-effort", effort });
-    for (turn.images) |file| try argv.appendSlice(arena, &.{ "--image", file });
+    for (turn.images) |picture| try argv.appendSlice(arena, &.{ "--image", picture });
     var stream: Stream = .{ .arena = arena, .model = turn.model, .out = out, .result = result, .io = io, .turn = turn };
     const ended = try drive(arena, io, argv.items, null, turn.own_group, out, &stream);
     if (result.completed) return;
@@ -153,6 +160,7 @@ pub const Ended = struct {
 pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File, own_group: bool, out: *Output, stream: anytype) !Ended {
     var child = try std.process.spawn(io, .{
         .argv = argv,
+        .environ_map = @import("../ui/secrets.zig").environment(),
         .stdin = if (stdin) |file| .{ .file = file } else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -289,6 +297,7 @@ const Stream = struct {
                 .name = name,
                 .ok = ok,
                 .output = if (shell) |v| string(v, "output") orelse body else body,
+                .shell = if (ran) |command_text| try script.summarizeShell(s.arena, command_text) else null,
             } });
             s.active -|= 1;
             if (s.active == 0 and s.out.composer != null) try s.out.beginRequest();
@@ -328,11 +337,15 @@ const Stream = struct {
         if (models != .array) return;
         const t = &s.result.tokens;
         for (models.array.items) |m| {
-            if (eql(string(m, "model") orelse "", s.model)) s.result.model_used = true;
+            const mine = eql(string(m, "model") orelse "", s.model);
+            if (mine) s.result.model_used = true;
             add(&t.input, m, "input_tokens");
             add(&t.cache_read, m, "cached_tokens");
             add(&t.output, m, "output_tokens");
             add(&t.reasoning, m, "reasoning_tokens");
+            // A lone entry is the main model whatever alias Muse
+            // reports it under; beside others, only the chosen one is.
+            if (mine or models.array.items.len == 1) add(&s.result.reasoning_tokens, m, "reasoning_tokens");
         }
         t.finish(false);
     }
@@ -435,7 +448,7 @@ test "a recorded turn yields its tools, answer and usage at every split point" {
         \\not json
         \\{"payload_type":"run.output.delta","payload":{"text":"4"}}
         \\{"payload_type":"run.output.delta","payload":{"text":"1"}}
-        \\{"payload_type":"run.usage","payload":{"models":[{"model":"m","input_tokens":10,"cached_tokens":4,"output_tokens":3,"reasoning_tokens":1},{"model":"n","input_tokens":5,"output_tokens":2}]}}
+        \\{"payload_type":"run.usage","payload":{"models":[{"model":"m","input_tokens":10,"cached_tokens":4,"output_tokens":3,"reasoning_tokens":1},{"model":"n","input_tokens":5,"output_tokens":2,"reasoning_tokens":6}]}}
         \\{"payload_type":"run.terminal.completed","payload":{"terminal":"completed","text":"41","reason":null}}
         \\
     ;
@@ -455,6 +468,9 @@ test "a recorded turn yields its tools, answer and usage at every split point" {
         try testing.expectEqual(15, result.tokens.input.?);
         try testing.expectEqual(4, result.tokens.cache_read.?);
         try testing.expectEqual(20, result.tokens.total.?);
+        // The bill carries the other model's reasoning; the footer doesn't.
+        try testing.expectEqual(7, result.tokens.reasoning.?);
+        try testing.expectEqual(1, result.reasoning_tokens.?);
         try testing.expect(std.mem.find(u8, written.written(), "\"name\":\"bash\",\"ok\":false,\"output\":\"nope\\n\"") != null);
     }
 }
@@ -561,7 +577,8 @@ test "a Bash row wears the label Muse sent, and keeps the command in its argumen
         "\"display\":\"Inspect metrics closely\"",
     }) |wanted| try testing.expect(std.mem.find(u8, written.written(), wanted) != null);
 
-    // The transcript itself gets the label, not the shell behind it.
+    // The transcript gets the label, the actions and the output, not the
+    // shell behind them.
     var screen: Io.Writer.Allocating = .init(arena);
     var tty: Output = .{ .mode = .tty, .out = &screen.writer, .err = &screen.writer, .allocator = arena };
     defer tty.deinit();
@@ -570,9 +587,7 @@ test "a Bash row wears the label Muse sent, and keeps the command in its argumen
         \\{"payload_type":"tool.result","payload":{"call_id":"c9","text":"{\"command\":\"sed -n '2002,2145p' src/tui.zig; echo ===STATS; grep -rn metrics src | head -n 60\",\"description\":\"Inspect footer metrics\",\"exit_code\":0,\"output\":\"ok\"}","correlation_facts":{"tool_name":"bash","outcome":"success"}}}
         \\
     );
-    // The verb carries command colouring, so the words aren't adjacent
-    // in the bytes even though they are on the screen.
-    for ([_][]const u8{ "Inspect", "footer metrics" }) |shown|
+    for ([_][]const u8{ "Inspect footer metrics", "tui.zig", "└" }) |shown|
         try testing.expect(std.mem.find(u8, screen.written(), shown) != null);
     try testing.expect(std.mem.find(u8, screen.written(), "sed -n") == null);
     try testing.expect(std.mem.find(u8, screen.written(), "===STATS") == null);

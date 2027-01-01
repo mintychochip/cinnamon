@@ -1,17 +1,21 @@
 //! Line-oriented Markdown for both complete documents and live streams.
 const std = @import("std");
-const canvas = @import("canvas.zig");
-const widgets = @import("widgets.zig");
-const terminal = @import("terminal.zig");
-const highlight = @import("highlight.zig");
-const Svg = @import("svg.zig").Svg;
-const mermaid = @import("mermaid.zig");
-const plot = @import("plot.zig");
-const table = @import("table.zig");
-const picture = @import("picture.zig");
-const language_icons = @import("language_icons.zig");
-const dim_style: canvas.Style = .{ .dim = true };
 
+const canvas = @import("canvas.zig");
+const webUrl = canvas.webUrl;
+const colors = @import("colors.zig");
+const reply_accent: canvas.Color = colors.accent;
+const highlight = @import("highlight.zig");
+const language_icons = @import("language_icons.zig");
+const mermaid = @import("mermaid.zig");
+const picture = @import("picture.zig");
+const plot = @import("plot.zig");
+const Svg = @import("svg.zig").Svg;
+const table = @import("table.zig");
+const terminal = @import("terminal.zig");
+const widgets = @import("widgets.zig");
+
+const dim_style: canvas.Style = .{ .dim = true };
 /// Reusable parser and layout buffers. A block borrows its input and the
 /// renderer until the next call. Draw it before advancing the stream.
 pub const Markdown = struct {
@@ -28,6 +32,12 @@ pub const Markdown = struct {
     /// A table still taking rows, held in `source` until a line ends it.
     held: ?Held = null,
     grid: table.Grid = .{},
+    /// How a comparison table shows the notes after its marks. Only a caller
+    /// that can open them again should fold them.
+    notes: Notes = .in_place,
+    note_hover: bool = false,
+    /// Notes in the grid's comparison columns.
+    note_count: usize = 0,
     /// Cell text with its escaped pipes undone, which the grid's spans borrow.
     cell_text: std.ArrayList(u8) = .empty,
     /// Whether `<br>` breaks the line, as it does in a table cell.
@@ -151,7 +161,8 @@ pub const Markdown = struct {
         var parsed = try o.parseLine(cols, raw, provisional);
         if (parsed.plan) |*p| {
             p.spans = o.spans.items;
-            p.blank_before = o.blank_pending;
+            p.section = parsed.heading and !o.first and !o.after_heading and o.fence == null;
+            p.blank_before = o.blank_pending or p.section;
             if (p.timeline == .node) {
                 if (!o.timeline) p.timeline = .start;
             } else if (o.timeline and !parsed.heading and !p.rule) p.timeline = .body;
@@ -233,14 +244,17 @@ pub const Markdown = struct {
         return block;
     }
 
-    /// A table laid out from its source at this width. Rows without a
-    /// separator under the first, or a pane too narrow, show the source.
+    /// Ambiguous rows or a pane too narrow show the original source.
     pub fn tableBlock(o: *Markdown, cols: usize, source: []const u8, x: usize, bars: [2]?Bar) !?Block {
         if (cols == 0) return null;
         var block: Block = .{ .x = @min(x, cols - 1), .bars = bars, .wrap = .cells };
         if (try o.fillGrid(source)) if (o.grid.layout(o.spans.items, cols - block.x)) |rows| {
             block.rows = rows;
             block.table = &o.grid;
+            if (o.notes != .in_place and o.note_count > 0) {
+                block.rows += 1;
+                block.notes = .{ .count = o.note_count, .open = o.notes == .open, .hover = o.note_hover };
+            }
             return block;
         };
         o.spans.clearRetainingCapacity();
@@ -254,12 +268,24 @@ pub const Markdown = struct {
     fn fillGrid(o: *Markdown, source: []const u8) !bool {
         var lines = std.mem.tokenizeScalar(u8, source, '\n');
         const header = lines.next() orelse return false;
-        const separator = lines.next() orelse return false;
-        if (tableSeparator(header) or !tableSeparator(separator)) return false;
-        var count: usize = 0;
-        var cells = table.Cells.init(header, table.max_columns + 1);
-        while (cells.next() != null) count += 1;
+        if (tableSeparator(header)) return false;
+        const count = columnCount(header);
         if (count > table.max_columns) return false;
+        const second = lines.peek() orelse return false;
+        const separator = if (tableSeparator(second)) lines.next().? else inferred: {
+            // Without a rule, require a bordered header and at least two
+            // matching data rows. Leave the first data row in the iterator.
+            if (count < 2 or !bordered(header)) return false;
+            var check = lines;
+            var rows: usize = 0;
+            while (check.next()) |line| {
+                if (!bordered(line) or tableSeparator(line) or columnCount(line) != count) return false;
+                rows += 1;
+            }
+            if (rows < 2) return false;
+            break :inferred "";
+        };
+        var cells: table.Cells = undefined;
 
         o.spans.clearRetainingCapacity();
         o.scratch.clearRetainingCapacity();
@@ -271,32 +297,53 @@ pub const Markdown = struct {
         defer o.breaks = false;
         o.grid.reset(count);
         var numeric: [table.max_columns]?bool = @splat(null);
-        try o.addRow(header, true);
+        var marked: [table.max_columns]?bool = @splat(null);
+        var noted: [table.max_columns]usize = @splat(0);
+        const body = lines;
         while (lines.next()) |line| {
-            try o.addRow(line, false);
             cells = .init(line, count);
-            for (numeric[0..count]) |*all| {
+            for (numeric[0..count], marked[0..count], noted[0..count]) |*number, *mark, *notes| {
                 const cell = cells.next() orelse break;
-                if (!table.isBlank(cell)) all.* = (all.* orelse true) and table.isNumber(cell);
+                if (table.isBlank(cell)) continue;
+                number.* = (number.* orelse true) and table.isNumber(cell);
+                const badge = table.badge(cell);
+                mark.* = (mark.* orelse true) and badge != null;
+                if (badge) |b| notes.* += @intFromBool(std.mem.trim(u8, b.rest, " \t").len > 0);
             }
         }
+        // Two columns of marks beside the field make a comparison. A lone
+        // status column keeps its notes, which are often the whole point.
+        marked[0] = null;
+        var compared: usize = 0;
+        for (marked[0..count]) |mark| compared += @intFromBool(mark orelse false);
+        o.note_count = 0;
+        if (compared >= 2) for (marked[0..count], noted[0..count]) |mark, notes| {
+            if (mark orelse false) o.note_count += notes;
+        };
+        const folded = o.notes == .folded and o.note_count > 0;
+
+        try o.addRow(header, true, null);
+        lines = body;
+        while (lines.next()) |line| try o.addRow(line, false, if (folded) &marked else null);
         cells = .init(separator, count);
-        for (o.grid.columns[0..count], numeric[0..count]) |*column, all| {
+        for (o.grid.columns[0..count], numeric[0..count], marked[0..count]) |*column, number, mark| {
             const asked = table.alignmentOf(cells.next() orelse "");
-            column.alignment = asked orelse if (all orelse false) .end else .start;
+            column.alignment = asked orelse if (number orelse false) .end else if (mark orelse false) .center else .start;
         }
         return true;
     }
 
-    fn addRow(o: *Markdown, line: []const u8, header: bool) !void {
+    /// Columns set in `folded` show their marks without the notes.
+    fn addRow(o: *Markdown, line: []const u8, header: bool, folded: ?*const [table.max_columns]?bool) !void {
         var cells = table.Cells.init(line, o.grid.count);
-        for (0..o.grid.count) |_| {
+        for (0..o.grid.count) |c_index| {
             const start = o.spans.items.len;
             var cell = cells.next() orelse "";
             var style: InlineStyle = .{ .style = .{ .bold = header } };
             if (!header) if (table.badge(cell)) |badge| {
                 try o.addSpan(badge.text, badge.style);
-                cell = badge.rest;
+                const hide = if (folded) |columns| columns[c_index] orelse false else false;
+                cell = if (hide) "" else badge.rest;
                 style = .{};
             };
             // `\|` is the table's own escape, undone before inline parsing
@@ -316,7 +363,11 @@ pub const Markdown = struct {
     fn fileBlock(o: *Markdown, cols: usize, link: Link) !?Block {
         const loaded = (try o.pictures.?.file(link.url)) orelse return null;
         switch (loaded) {
-            .picture => |shown| return pictureBlock(cols, shown, o.image_rows, link.text),
+            .picture => |shown| {
+                var block = pictureBlock(cols, shown, o.image_rows, link.text);
+                if (shown.is_cad) block.model_path = link.url;
+                return block;
+            },
             .svg => |source| {
                 defer o.pictures.?.gpa.free(source);
                 const rows = o.image.render(source, .{ .cols = cols, .rows = o.image_rows }) catch |err| switch (err) {
@@ -588,7 +639,7 @@ pub const Markdown = struct {
             const level = @min(ind.cols / 2, 4);
             const bullets = [_][]const u8{ "•", "◦", "▪", "◦", "▪" };
             const marker = if (it.checkbox) |done| (if (done) "✓" else "○") else if (it.ordered) it.marker else bullets[level];
-            const marker_style: canvas.Style = if (it.checkbox orelse false) .{ .fg = .green } else dim_style;
+            const marker_style: canvas.Style = if (it.checkbox orelse false) .{ .fg = .green } else if (level == 0 and !ctx.quoted) .{ .fg = reply_accent } else dim_style;
             try o.addSpan(marker, marker_style);
             if (it.content.len > 0) {
                 try o.addSpan(" ", base);
@@ -624,8 +675,25 @@ pub const Markdown = struct {
             parsed.list_cont = x;
             return;
         };
-        try o.parseInline(std.mem.trimEnd(u8, rest, " \t"), .{ .style = base }, provisional, 0);
+        var prose = std.mem.trimEnd(u8, rest, " \t");
+        if (!ctx.quoted and (o.first or o.blank_pending)) {
+            const n = labelLength(prose);
+            if (n > 0) {
+                try o.addSpan(prose[0..n], .{ .bold = true, .fg = reply_accent });
+                prose = prose[n..];
+            }
+        }
+        try o.parseInline(prose, .{ .style = base }, provisional, 0);
         parsed.plan = o.finishPlan(cols, .{ .x = ctx.base_x, .bars = ctx.bars });
+    }
+
+    // Plain paragraph leads like “Worth knowing:”. Leave markup, URLs,
+    // paths and sentence-length introductions to the inline parser.
+    fn labelLength(text: []const u8) usize {
+        const end = std.mem.findScalar(u8, text[0..@min(text.len, 32)], ':') orelse return 0;
+        if (end < 2 or (end + 1 < text.len and text[end + 1] != ' ')) return 0;
+        for (text[0..end]) |c| if (!std.ascii.isAlphabetic(c) and c != ' ') return 0;
+        return end + 1;
     }
 
     // -- Inline Markdown ------------------------------------------------
@@ -660,6 +728,7 @@ pub const Markdown = struct {
             var styled = st;
             if (token.style.fg != .default) styled.style.fg = token.style.fg;
             if (token.style.dim) styled.style.dim = true;
+            if (styled.style.link_url.len == 0) styled.style.link_url = token.path;
             if (!std.meta.eql(styled, run)) {
                 const at = tokens.i - token.text.len;
                 try o.addStyled(text[start..at], run);
@@ -728,7 +797,21 @@ pub const Markdown = struct {
                     var code = st;
                     code.style.fg = .cyan;
                     code.style.dim = false;
-                    if (highlight.isPath(content, .code)) code.style.fg = highlight.path_style.fg;
+                    if (highlight.pathLength(content, .code)) |len| {
+                        // The name alone gets the colour, not its folder or
+                        // line numbers. Both parts link to the whole path.
+                        code.style.fg = .default;
+                        code.style.dim = true;
+                        var folder = code;
+                        if (folder.style.link_url.len == 0) folder.style.link_url = content[0..len];
+                        var name = folder;
+                        name.style.fg = highlight.path_style.fg;
+                        name.style.dim = false;
+                        const split = highlight.nameStart(content[0..len]);
+                        try o.addTokens(content[0..split], .plain, folder);
+                        try o.addTokens(content[split..len], .plain, name);
+                        content = content[len..];
+                    }
                     try o.addTokens(content, if (highlight.isCommand(content)) .shell else .plain, code);
                     i = if (close) |cl| cl + n else s.len;
                     plain = i;
@@ -746,9 +829,9 @@ pub const Markdown = struct {
                     try o.addTokens(s[plain..i], .prose, st);
                     var link_style = st;
                     link_style.style.fg = .cyan;
-                    link_style.style.underline = true;
                     link_style.style.dim = false;
-                    link_style.style.link_url = if (highlight.isPath(link.url, .code)) link.url else webUrl(link.url);
+                    link_style.style.link_url = linkTarget(link.url);
+                    link_style.style.underline = link_style.style.link_url.len > 0;
                     if (link.text.len > 0) {
                         try o.parseInline(link.text, link_style, link.open, depth + 1);
                     } else try o.addStyled(link.url, link_style);
@@ -782,7 +865,7 @@ pub const Markdown = struct {
                         var link_style = st;
                         link_style.style.link_url = webUrl(inside);
                         link_style.style.fg = .cyan;
-                        link_style.style.underline = true;
+                        link_style.style.underline = link_style.style.link_url.len > 0;
                         link_style.style.dim = false;
                         try o.addStyled(if (std.mem.startsWith(u8, inside, "mailto:")) inside[7..] else inside, link_style);
                         i = close + 1;
@@ -851,9 +934,9 @@ pub const Markdown = struct {
                     try o.addTokens(s[plain..i], .prose, st);
                     var link_style = st;
                     link_style.style.fg = .cyan;
-                    link_style.style.underline = true;
                     link_style.style.dim = false;
                     link_style.style.link_url = webUrl(url);
+                    link_style.style.underline = link_style.style.link_url.len > 0;
                     try o.addStyled(url, link_style);
                     i += url.len;
                     plain = i;
@@ -866,6 +949,24 @@ pub const Markdown = struct {
 };
 
 const Bar = struct { x: usize, style: canvas.Style };
+pub const Notes = enum { in_place, folded, open };
+/// The row under a comparison table that opens and folds its notes.
+const NoteRow = struct {
+    count: usize,
+    open: bool,
+    hover: bool,
+
+    fn draw(n: NoteRow, view: canvas.View) !void {
+        var buf: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{s} {d} note{s}{s}", .{
+            if (n.open) "▾" else "▸",
+            n.count,
+            if (n.count == 1) "" else "s",
+            if (!n.hover) "" else if (n.open) " · click to hide" else " · click to show",
+        }) catch unreachable;
+        _ = try view.text(0, 0, text, if (n.hover) .{ .fg = .cyan, .underline = true } else dim_style);
+    }
+};
 /// Where a table being collected will sit, and what its rows look like.
 const Held = struct {
     x: usize,
@@ -913,6 +1014,9 @@ pub const Block = struct {
     bars: [2]?Bar = .{ null, null },
     rule: bool = false,
     blank_before: bool = false,
+    /// A heading that opens a new part of the reply. The blank row above
+    /// it belongs to neither part.
+    section: bool = false,
     /// Optional transcript gutter decoration; never consumes content columns.
     timeline: enum { none, start, node, body } = .none,
     spans: []const widgets.Span = &.{},
@@ -920,6 +1024,9 @@ pub const Block = struct {
     /// A decoded picture, kept by the `Pictures` store rather than by
     /// this parser, so a block can outlive the stream that made it.
     picture: ?*picture.Picture = null,
+    /// Source path of an inline CAD/3D model picture, so clicking it
+    /// opens the interactive pinned viewport.
+    model_path: []const u8 = "",
     /// A two-cell language icon over the blank start of `spans`.
     icon: ?*picture.Picture = null,
     /// One dim row under a picture; empty means no caption row.
@@ -929,7 +1036,11 @@ pub const Block = struct {
     max_rows: usize = 0,
     chart: ?*const mermaid.Chart = null,
     bar_chart: ?*const plot.BarChart = null,
-    table: ?*const table.Grid = null,
+    /// Borrowed from the parser, so the caller can resolve the links
+    /// in its cells before drawing it.
+    table: ?*table.Grid = null,
+    /// Set when a table's notes fold; its last row is the control.
+    notes: ?NoteRow = null,
 
     pub fn draw(b: Block, view: canvas.View) !void {
         if (view.cols == 0 or view.rows == 0) return;
@@ -947,7 +1058,9 @@ pub const Block = struct {
             for (0..rows) |r| _ = try view.text(@min(bar.x, view.cols - 1), r, "│", bar.style);
         };
         if (b.table) |grid| {
-            try grid.draw(view.sub(b.x, 0, view.cols, rows));
+            const control: usize = @intFromBool(b.notes != null);
+            try grid.draw(view.sub(b.x, 0, view.cols, @min(rows, b.rows - control)));
+            if (b.notes) |notes| if (rows == b.rows) try notes.draw(view.sub(b.x, rows - 1, view.cols, 1));
         } else if (b.rule) {
             for (@min(b.x, view.cols)..view.cols) |x| _ = try view.text(x, 0, "─", dim_style);
         } else {
@@ -1085,6 +1198,18 @@ fn parseList(line: []const u8) ?ListItem {
         content = std.mem.trim(u8, content[3..], " \t");
     }
     return .{ .ordered = ordered, .marker = rest[0..marker_len], .content = content, .checkbox = checkbox };
+}
+
+fn columnCount(line: []const u8) usize {
+    var cells = table.Cells.init(line, table.max_columns + 1);
+    var count: usize = 0;
+    while (cells.next() != null) count += 1;
+    return count;
+}
+
+fn bordered(line: []const u8) bool {
+    const s = std.mem.trim(u8, line, " \t\r");
+    return s.len >= 3 and s[0] == '|' and s[s.len - 1] == '|' and s[s.len - 2] != '\\';
 }
 
 fn tableSeparator(s: []const u8) bool {
@@ -1235,7 +1360,15 @@ fn parseEntity(s: []const u8) ?struct { text: []const u8, len: usize } {
     return null;
 }
 
-const webUrl = canvas.webUrl;
+/// What a link the model wrote on purpose may point at. A local target
+/// stays raw here, because only the transcript knows what's on disk;
+/// the canvas won't emit it until that check has turned it into a
+/// file URI. Other schemes never become targets at all.
+fn linkTarget(url: []const u8) []const u8 {
+    const web = webUrl(url);
+    if (web.len > 0) return web;
+    return if (highlight.localTarget(url) != null) url else "";
+}
 
 fn bareUrl(s: []const u8, at: usize) ?[]const u8 {
     if (at > 0 and (isAlnum(s[at - 1]) or s[at - 1] == '/')) return null;
@@ -1328,11 +1461,37 @@ test "Markdown documents measure, wrap, and keep code literal" {
     try std.testing.expect(std.mem.findScalar(u8, result.bytes, 0x07) == null);
 }
 
+test "reply labels and bullets accent only the lead, directories keep their links" {
+    var md = Markdown.init(std.testing.allocator);
+    defer md.deinit();
+    _ = try md.push(52, "The main idea: less waiting", false);
+    try std.testing.expectEqualStrings("The main idea:", md.spans.items[0].text);
+    try std.testing.expect(md.spans.items[0].style.bold);
+    try std.testing.expect(md.spans.items[1].style.fg == .default);
+    _ = try md.push(52, "- src/agent/: planning", false);
+    try std.testing.expectEqual(reply_accent, md.spans.items[0].style.fg);
+    // The dim folder and the bright name are apart, but open the same place.
+    for ([_][]const u8{ "src/", "agent/" }, md.spans.items[2..4]) |text, span| {
+        try std.testing.expectEqualStrings(text, span.text);
+        try std.testing.expectEqualStrings("src/agent/", span.style.link_url);
+    }
+    try std.testing.expectEqualStrings(": planning", md.spans.items[4].text);
+    _ = try md.push(52, "in `src/ui/a.zig:12`", false);
+    var linked: usize = 0;
+    for (md.spans.items) |span| {
+        if (span.style.link_url.len == 0) continue;
+        try std.testing.expectEqualStrings("src/ui/a.zig", span.style.link_url);
+        linked += 1;
+    }
+    try std.testing.expectEqual(2, linked);
+    try std.testing.expectEqual(0, Markdown.labelLength("https://example.org"));
+}
+
 test "replies highlight fences, inline commands and file names" {
     const allocator = std.testing.allocator;
     const result = try renderedMarkdown(allocator, 60, 12, "See src/a.zig and `b.zig`, run `git log -3`.\n```bash\nzig build --release\n```\n```zig\nconst x = 1;\n```");
     defer allocator.free(result.bytes);
-    for ([_][]const u8{ "\x1b[38;5;75msrc/a.zig", "\x1b[38;5;75mb.zig", "\x1b[32mgit", "\x1b[35m-3", "\x1b[32mzig", "\x1b[35m--release", "\x1b[35mconst" }) |wanted| {
+    for ([_][]const u8{ "\x1b[38;5;75ma.zig", "\x1b[38;5;75mb.zig", "\x1b[32mgit", "\x1b[35m-3", "\x1b[32mzig", "\x1b[35m--release", "\x1b[35mconst" }) |wanted| {
         try std.testing.expect(std.mem.find(u8, result.bytes, wanted) != null);
     }
 }
@@ -1513,6 +1672,46 @@ test "tables line up, with status marks one cell wide" {
     );
 }
 
+const comparison =
+    \\| Field | A | B |
+    \\|---|---|---|
+    \\| Works today | ✓ | ✗ needs work |
+    \\| Portable | ✓ | ◐ source only |
+;
+
+test "comparison tables centre their marks and fold the notes" {
+    const t = std.testing;
+    try expectMarkdown(60, comparison,
+        \\Field        A        B
+        \\━━━━━━━━━━━  ━  ━━━━━━━━━━━━━
+        \\Works today  ✓  ✗ needs work
+        \\Portable     ✓  ◐ source only
+    );
+    var md = Markdown.init(t.allocator);
+    defer md.deinit();
+    var surface = canvas.Canvas.init(t.allocator);
+    defer surface.deinit();
+    for ([_]Notes{ .folded, .open }) |notes| for ([_]usize{ 60, 18 }) |cols| {
+        md.notes = notes;
+        const block = (try md.tableBlock(cols, comparison, 0, .{ null, null })).?;
+        try t.expectEqual(@as(usize, 2), block.notes.?.count);
+        try block.draw(try surface.begin(.{ .cols = cols, .rows = block.rows }));
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        try surface.write(&out.writer);
+        try t.expect(std.mem.find(u8, out.written(), if (notes == .open) "▾ 2 notes" else "▸ 2 notes") != null);
+        try t.expectEqual(notes == .open, std.mem.find(u8, out.written(), "source") != null);
+        try t.expect(std.mem.find(u8, out.written(), "◐") != null);
+    };
+    // One status column, or a column with other values, hides nothing.
+    md.notes = .folded;
+    for ([_][]const u8{
+        "| Check | Result |\n|---|---|\n| unit | ✓ 42 passed |",
+        "| Field | A | B |\n|---|---|---|\n| Limit | 512 MiB | none |\n| Git | ✓ yes | ✗ no |",
+        "| Field | A | B |\n|---|---|---|\n| Git | ✓ | ✗ |",
+    }) |source| try t.expect((try md.tableBlock(60, source, 0, .{ null, null })).?.notes == null);
+}
+
 test "narrow tables wrap their widest column, then become cards" {
     try expectMarkdown(24, "| Name | What it does |\n|---|---|\n| scan | reads every file it can find |",
         \\Name  What it does
@@ -1530,6 +1729,16 @@ test "narrow tables wrap their widest column, then become cards" {
         \\Language  c
         \\Owner     me
     );
+}
+
+test "consistent pipe rows can omit the separator without losing the first data row" {
+    const rows = "| GPU transcode | measured, unused |\n| Cast / AirPlay | absent |";
+    const header = "| Missing | State |\n";
+    const expected = try plainMarkdown(50, header ++ "|---|---|\n" ++ rows);
+    defer std.testing.allocator.free(expected);
+    try expectMarkdown(50, header ++ rows, std.mem.trimEnd(u8, expected, "\n"));
+    const uneven = header ++ rows ++ "\n| extra | cell | here |";
+    try expectMarkdown(50, uneven, uneven);
 }
 
 test "pipes without a separator, in quotes and in code stay as written" {

@@ -8,10 +8,12 @@ const decide = @import("../tools/decide.zig");
 const auth = @import("../provider/auth.zig");
 const config_file = @import("config.zig");
 const modes = @import("../provider/modes.zig");
+const AgyApproval = @import("../provider/antigravity.zig").Approval;
 const thinking = @import("../provider/thinking.zig");
 const rules = @import("../agent/rules.zig");
 const themes = @import("../ui/theme.zig");
 const season = @import("season.zig");
+const spending = @import("../core/spending.zig");
 const max_file_bytes = 1024 * 1024;
 pub const max_role_name = 32;
 pub const max_role_description = 200;
@@ -40,6 +42,8 @@ pub const StatsDisplay = struct {
 pub const Key = enum {
     compaction,
     isolation,
+    /// What Antigravity's own client may do without asking.
+    agy_approval,
     skills,
     provider,
     model,
@@ -50,6 +54,9 @@ pub const Key = enum {
     /// How hard the saved model reasons, in the levels it offers.
     thinking,
     trace,
+    /// Whether commands can write outside the project, and use the network.
+    sandbox,
+    sandbox_network,
     /// Master switch for interactive usage displays.
     stats,
     stats_input,
@@ -60,6 +67,8 @@ pub const Key = enum {
     stats_context,
     /// Desktop notifications when the user is away. Interactive only.
     notify,
+    /// Swap keys in the composer for markers. Interactive only.
+    secrets,
     /// The decision model behind `m.decide`.
     decider,
     /// A predefined colour scheme for the chat. Interactive only.
@@ -68,9 +77,32 @@ pub const Key = enum {
     christmas,
     /// The pixel person above the composer. Interactive only.
     pet,
+    /// Caps for -p, --json and goals; see core/spending.zig.
+    limit_tokens,
+    limit_cost,
+    /// A second request when the first hasn't produced a token in time.
+    hedge,
+    /// The role whose model that second request goes to.
+    hedge_role,
+    /// How long the first request gets alone.
+    hedge_after,
+    /// Separate headless `--serve` loop that classifies `execute` calls.
+    classify,
+    /// Optional provider override for tool classification.
+    classify_provider,
+    /// Optional model override for tool classification.
+    classify_model,
 
     pub fn parse(text: []const u8) ?Key {
         if (std.mem.eql(u8, text, "base-url")) return .base_url;
+        if (std.mem.eql(u8, text, "sandbox-network")) return .sandbox_network;
+        if (std.mem.eql(u8, text, "agy-approval")) return .agy_approval;
+        if (std.mem.eql(u8, text, "limit-tokens")) return .limit_tokens;
+        if (std.mem.eql(u8, text, "limit-cost")) return .limit_cost;
+        if (std.mem.eql(u8, text, "hedge-role")) return .hedge_role;
+        if (std.mem.eql(u8, text, "hedge-after")) return .hedge_after;
+        if (std.mem.eql(u8, text, "classify-provider")) return .classify_provider;
+        if (std.mem.eql(u8, text, "classify-model")) return .classify_model;
         inline for (stats_option_keys) |key| {
             if (std.mem.eql(u8, text, key.name())) return key;
         }
@@ -80,6 +112,14 @@ pub const Key = enum {
     pub fn name(key: Key) []const u8 {
         return switch (key) {
             .base_url => "base-url",
+            .sandbox_network => "sandbox-network",
+            .agy_approval => "agy-approval",
+            .limit_tokens => "limit-tokens",
+            .limit_cost => "limit-cost",
+            .hedge_role => "hedge-role",
+            .hedge_after => "hedge-after",
+            .classify_provider => "classify-provider",
+            .classify_model => "classify-model",
             .stats_input => "stats-input",
             .stats_output => "stats-output",
             .stats_rate => "stats-rate",
@@ -104,7 +144,7 @@ pub const Key = enum {
 };
 
 const stats_option_keys = [_]Key{ .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context };
-pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .isolation, .skills, .compaction, .decider, .theme, .christmas, .pet };
+pub const keys = [_]Key{ .provider, .model, .base_url, .protocol, .mode, .thinking, .trace, .stats } ++ stats_option_keys ++ [_]Key{ .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .skills, .compaction, .decider, .theme, .christmas, .pet, .limit_tokens, .limit_cost, .hedge, .hedge_role, .hedge_after, .classify, .classify_provider, .classify_model };
 
 const Value = union(enum) {
     text: []const u8,
@@ -112,13 +152,18 @@ const Value = union(enum) {
     mode: modes.Mode,
     thinking: thinking.Level,
     trace: bool,
+    sandbox: bool,
     stats: bool,
     compaction: Compaction,
     isolation: Isolation,
+    agy_approval: AgyApproval,
     skills: Skills,
     notify: bool,
+    secrets: bool,
     christmas: Christmas,
     pet: bool,
+    hedge: bool,
+    classify: bool,
 
     fn display(value: Value) []const u8 {
         return switch (value) {
@@ -127,10 +172,11 @@ const Value = union(enum) {
             .mode => |mode| mode.name(),
             .compaction => |mode| @tagName(mode),
             .isolation => |mode| @tagName(mode),
+            .agy_approval => |choice| @tagName(choice),
             .skills => |choice| @tagName(choice),
             .thinking => |level| @tagName(level),
             .christmas => |choice| @tagName(choice),
-            .trace, .stats, .notify, .pet => |on| if (on) "on" else "off",
+            .trace, .sandbox, .stats, .notify, .secrets, .pet, .hedge, .classify => |on| if (on) "on" else "off",
         };
     }
 };
@@ -220,16 +266,29 @@ pub const Settings = struct {
     /// model, kept so a level newer than the table still launches.
     thinking_levels: ?[]const thinking.Level = null,
     trace: ?bool = null,
+    sandbox: ?bool = null,
+    sandbox_network: ?bool = null,
     stats: ?bool = null,
     stats_options: std.EnumArray(StatsDisplay.Option, ?bool) = .initFill(null),
     compaction: ?Compaction = null,
     isolation: ?Isolation = null,
+    agy_approval: ?AgyApproval = null,
     skills: ?Skills = null,
     notify: ?bool = null,
+    secrets: ?bool = null,
     decider: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     christmas: Christmas = .auto,
     pet: ?bool = null,
+    /// As typed, once they've been checked.
+    limit_tokens: ?[]const u8 = null,
+    limit_cost: ?[]const u8 = null,
+    hedge: ?bool = null,
+    hedge_role: ?[]const u8 = null,
+    hedge_after: ?[]const u8 = null,
+    classify: ?bool = null,
+    classify_provider: ?[]const u8 = null,
+    classify_model: ?[]const u8 = null,
     /// Keys this version doesn't know, kept intact across writes so a
     /// newer cinnamon's settings survive an older binary editing one value.
     extra: std.json.ObjectMap = .empty,
@@ -272,16 +331,28 @@ pub const Settings = struct {
         s.thinking = null;
         s.thinking_levels = null;
         s.trace = null;
+        s.sandbox = null;
+        s.sandbox_network = null;
         s.stats = null;
         s.stats_options = .initFill(null);
         s.compaction = null;
         s.isolation = null;
+        s.agy_approval = null;
         s.skills = null;
         s.notify = null;
+        s.secrets = null;
         s.decider = null;
         s.theme = null;
         s.christmas = .auto;
         s.pet = null;
+        s.limit_tokens = null;
+        s.limit_cost = null;
+        s.hedge = null;
+        s.hedge_role = null;
+        s.hedge_after = null;
+        s.classify = null;
+        s.classify_provider = null;
+        s.classify_model = null;
         s.extra = .empty;
         s.roles = .empty;
 
@@ -310,7 +381,7 @@ pub const Settings = struct {
             seen[@backingInt(key)] = true;
             const value = entry.value_ptr.*;
             if (value == .null) continue;
-            if (key == .trace or key == .stats or key == .notify or key == .pet or key.statsOption() != null) {
+            if (key == .trace or key == .sandbox or key == .sandbox_network or key == .stats or key == .notify or key == .secrets or key == .pet or key == .hedge or key == .classify or key.statsOption() != null) {
                 if (value != .bool) return s.invalid("{s} must be true or false", .{key.name()});
                 s.assign(key, switchValue(key, value.bool));
                 continue;
@@ -543,18 +614,30 @@ pub const Settings = struct {
         if (s.thinking) |value| try object.put(s.arena, "thinking", .{ .string = @tagName(value) });
         if (s.thinking_levels) |levels| try object.put(s.arena, "thinking_levels", .{ .string = try thinking.encode(s.arena, levels) });
         if (s.trace) |value| try object.put(s.arena, "trace", .{ .bool = value });
+        if (s.sandbox) |value| try object.put(s.arena, "sandbox", .{ .bool = value });
+        if (s.sandbox_network) |value| try object.put(s.arena, "sandbox_network", .{ .bool = value });
         if (s.compaction) |value| try object.put(s.arena, "compaction", .{ .string = @tagName(value) });
         if (s.isolation) |value| try object.put(s.arena, "isolation", .{ .string = @tagName(value) });
+        if (s.agy_approval) |value| try object.put(s.arena, "agy_approval", .{ .string = @tagName(value) });
         if (s.skills) |value| try object.put(s.arena, "skills", .{ .string = @tagName(value) });
         if (s.stats) |value| try object.put(s.arena, "stats", .{ .bool = value });
         for (stats_option_keys) |key| {
             if (s.stats_options.get(key.statsOption().?)) |value| try object.put(s.arena, @tagName(key), .{ .bool = value });
         }
         if (s.notify) |value| try object.put(s.arena, "notify", .{ .bool = value });
+        if (s.secrets) |value| try object.put(s.arena, "secrets", .{ .bool = value });
         if (s.decider) |value| try object.put(s.arena, "decider", .{ .string = value });
         if (s.theme) |value| try object.put(s.arena, "theme", .{ .string = value });
         if (s.christmas != .auto) try object.put(s.arena, "christmas", .{ .string = @tagName(s.christmas) });
         if (s.pet) |value| try object.put(s.arena, "pet", .{ .bool = value });
+        if (s.limit_tokens) |value| try object.put(s.arena, "limit_tokens", .{ .string = value });
+        if (s.limit_cost) |value| try object.put(s.arena, "limit_cost", .{ .string = value });
+        if (s.hedge) |value| try object.put(s.arena, "hedge", .{ .bool = value });
+        if (s.hedge_role) |value| try object.put(s.arena, "hedge_role", .{ .string = value });
+        if (s.hedge_after) |value| try object.put(s.arena, "hedge_after", .{ .string = value });
+        if (s.classify) |value| try object.put(s.arena, "classify", .{ .bool = value });
+        if (s.classify_provider) |value| try object.put(s.arena, "classify_provider", .{ .string = value });
+        if (s.classify_model) |value| try object.put(s.arena, "classify_model", .{ .string = value });
         var it = s.extra.iterator();
         while (it.next()) |entry| try object.put(s.arena, entry.key_ptr.*, entry.value_ptr.*);
 
@@ -574,16 +657,28 @@ pub const Settings = struct {
             .mode => s.mode = value.mode,
             .thinking => s.thinking = value.thinking,
             .trace => s.trace = value.trace,
+            .sandbox => s.sandbox = value.sandbox,
+            .sandbox_network => s.sandbox_network = value.sandbox,
             .stats => s.stats = value.stats,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.set(key.statsOption().?, value.stats),
             .compaction => s.compaction = value.compaction,
             .isolation => s.isolation = value.isolation,
+            .agy_approval => s.agy_approval = value.agy_approval,
             .skills => s.skills = value.skills,
             .notify => s.notify = value.notify,
+            .secrets => s.secrets = value.secrets,
             .decider => s.decider = value.text,
             .theme => s.theme = value.text,
             .christmas => s.christmas = value.christmas,
             .pet => s.pet = value.pet,
+            .limit_tokens => s.limit_tokens = value.text,
+            .limit_cost => s.limit_cost = value.text,
+            .hedge => s.hedge = value.hedge,
+            .hedge_role => s.hedge_role = value.text,
+            .hedge_after => s.hedge_after = value.text,
+            .classify => s.classify = value.classify,
+            .classify_provider => s.classify_provider = value.text,
+            .classify_model => s.classify_model = value.text,
         }
     }
 
@@ -596,16 +691,28 @@ pub const Settings = struct {
             .mode => s.mode != null,
             .thinking => s.thinking != null,
             .trace => s.trace != null,
+            .sandbox => s.sandbox != null,
+            .sandbox_network => s.sandbox_network != null,
             .stats => s.stats != null,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.get(key.statsOption().?) != null,
             .compaction => s.compaction != null,
             .isolation => s.isolation != null,
+            .agy_approval => s.agy_approval != null,
             .skills => s.skills != null,
             .notify => s.notify != null,
+            .secrets => s.secrets != null,
             .decider => s.decider != null,
             .theme => s.theme != null,
             .christmas => s.christmas != .auto,
             .pet => s.pet != null,
+            .limit_tokens => s.limit_tokens != null,
+            .limit_cost => s.limit_cost != null,
+            .hedge => s.hedge != null,
+            .hedge_role => s.hedge_role != null,
+            .hedge_after => s.hedge_after != null,
+            .classify => s.classify != null,
+            .classify_provider => s.classify_provider != null,
+            .classify_model => s.classify_model != null,
         };
         switch (key) {
             .provider => s.provider = null,
@@ -615,16 +722,28 @@ pub const Settings = struct {
             .mode => s.mode = null,
             .thinking => s.thinking = null,
             .trace => s.trace = null,
+            .sandbox => s.sandbox = null,
+            .sandbox_network => s.sandbox_network = null,
             .stats => s.stats = null,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => s.stats_options.set(key.statsOption().?, null),
             .compaction => s.compaction = null,
             .isolation => s.isolation = null,
+            .agy_approval => s.agy_approval = null,
             .skills => s.skills = null,
             .notify => s.notify = null,
+            .secrets => s.secrets = null,
             .decider => s.decider = null,
             .theme => s.theme = null,
             .christmas => s.christmas = .auto,
             .pet => s.pet = null,
+            .limit_tokens => s.limit_tokens = null,
+            .limit_cost => s.limit_cost = null,
+            .hedge => s.hedge = null,
+            .hedge_role => s.hedge_role = null,
+            .hedge_after => s.hedge_after = null,
+            .classify => s.classify = null,
+            .classify_provider => s.classify_provider = null,
+            .classify_model => s.classify_model = null,
         }
         return existed;
     }
@@ -632,9 +751,13 @@ pub const Settings = struct {
     fn switchValue(key: Key, on: bool) Value {
         return switch (key) {
             .trace => .{ .trace = on },
+            .sandbox, .sandbox_network => .{ .sandbox = on },
             .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => .{ .stats = on },
             .notify => .{ .notify = on },
+            .secrets => .{ .secrets = on },
             .pet => .{ .pet = on },
+            .hedge => .{ .hedge = on },
+            .classify => .{ .classify = on },
             else => unreachable,
         };
     }
@@ -664,12 +787,38 @@ pub const Settings = struct {
                 return s.fail("thinking must be " ++ thinking.names, .{}) },
             .decider => {
                 if (decide.Target.parse(text) == null)
-                    return s.fail("decider must be auto, off, laya, typesafe, openrouter/MODEL, or an http(s) URL with an optional #MODEL", .{});
+                    return s.fail("decider must be auto, off, opencode[/MODEL], laya, typesafe, openrouter/MODEL, or an http(s) URL with an optional #MODEL", .{});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .theme => {
                 if (!themes.known(text))
                     return s.fail("theme must be " ++ themes.ids, .{});
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
+            .limit_tokens => {
+                if (spending.parseTokens(text) == null) return s.fail("limit-tokens must be a number of tokens such as 500000, 500k or 2m, or none", .{});
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
+            .limit_cost => {
+                if (spending.parseCost(text) == null) return s.fail("limit-cost must be an amount in US dollars such as 2.50, or none", .{});
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
+            .hedge_role => {
+                try s.checkRoleName(text);
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
+            .hedge_after => {
+                if (hedgeAfterMs(text) == null) return s.fail("hedge-after must be a wait such as 500ms, 8s or 1m, from 100ms to 5m", .{});
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
+            .classify_provider => {
+                if (auth.find(text) == null)
+                    return s.fail("unknown provider \"{s}\"; run cmn providers", .{shown(text)});
+                return .{ .text = try s.arena.dupe(u8, text) };
+            },
+            .classify_model => {
+                if (text.len == 0 or !std.mem.eql(u8, text, std.mem.trim(u8, text, " \t\r\n")) or !displayable(text))
+                    return s.fail("classify-model can't be empty, padded with whitespace, or contain control characters", .{});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .christmas => return .{ .christmas = std.meta.stringToEnum(Christmas, text) orelse
@@ -678,9 +827,11 @@ pub const Settings = struct {
                 return s.fail("compaction must be auto, shake, compact, handoff, or off", .{}) },
             .isolation => return .{ .isolation = std.meta.stringToEnum(Isolation, text) orelse
                 return s.fail("isolation must be auto, worktree, vfs, snapshot, or shared", .{}) },
+            .agy_approval => return .{ .agy_approval = std.meta.stringToEnum(AgyApproval, text) orelse
+                return s.fail("agy-approval must be ask, auto, or full", .{}) },
             .skills => return .{ .skills = std.meta.stringToEnum(Skills, text) orelse
                 return s.fail("skills must be project, all, or off", .{}) },
-            .trace, .stats, .notify, .pet, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
+            .trace, .sandbox, .sandbox_network, .stats, .notify, .secrets, .pet, .hedge, .classify, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => {
                 const on = parseSwitch(text) orelse return s.fail("{s} must be on or off", .{key.name()});
                 return switchValue(key, on);
             },
@@ -717,17 +868,45 @@ pub const Settings = struct {
             .mode => if (s.mode) |value| value.name() else null,
             .thinking => if (s.thinking) |value| @tagName(value) else null,
             .trace => if (s.trace) |on| if (on) "on" else "off" else null,
+            .sandbox => if (s.sandbox) |on| if (on) "on" else "off" else null,
+            .sandbox_network => if (s.sandbox_network) |on| if (on) "on" else "off" else null,
             .compaction => if (s.compaction) |mode| @tagName(mode) else null,
             .isolation => if (s.isolation) |mode| @tagName(mode) else null,
+            .agy_approval => if (s.agy_approval) |choice| @tagName(choice) else null,
             .skills => if (s.skills) |choice| @tagName(choice) else null,
             .stats => if (s.stats) |on| if (on) "on" else "off" else null,
             .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context => if (s.stats_options.get(key.statsOption().?)) |on| if (on) "on" else "off" else null,
             .notify => if (s.notify) |on| if (on) "on" else "off" else null,
+            .secrets => if (s.secrets) |on| if (on) "on" else "off" else null,
             .decider => s.decider,
             .theme => s.theme,
             .christmas => if (s.christmas == .auto) null else @tagName(s.christmas),
             .pet => if (s.pet) |on| if (on) "on" else "off" else null,
+            .limit_tokens => s.limit_tokens,
+            .limit_cost => s.limit_cost,
+            .hedge => if (s.hedge) |on| if (on) "on" else "off" else null,
+            .hedge_role => s.hedge_role,
+            .hedge_after => s.hedge_after,
+            .classify => if (s.classify) |on| if (on) "on" else "off" else null,
+            .classify_provider => s.classify_provider,
+            .classify_model => s.classify_model,
         };
+    }
+
+    pub fn spendingCap(s: *const Settings) spending.Cap {
+        return .{
+            .tokens = if (s.limit_tokens) |text| spending.parseTokens(text) else null,
+            .cost = if (s.limit_cost) |text| spending.parseCost(text) else null,
+        };
+    }
+
+    /// How long a request may go without a first token before the
+    /// fallback is asked too, or null while hedging isn't set up. The
+    /// role itself is checked where it's used, since a role can be
+    /// removed after it was named here.
+    pub fn hedgeAfter(s: *const Settings) ?u64 {
+        if (!(s.hedge orelse false) or s.hedge_role == null) return null;
+        return if (s.hedge_after) |text| hedgeAfterMs(text) orelse default_hedge_ms else default_hedge_ms;
     }
 
     /// Only the interactive session asks; headless modes draw nothing.
@@ -755,8 +934,31 @@ pub const Settings = struct {
         return s.skillsOverride() orelse s.skills orelse .project;
     }
 
+    pub fn secretsHidden(s: *const Settings) bool {
+        return s.secrets orelse true;
+    }
+
     pub fn petEnabled(s: *const Settings) bool {
         return s.pet orelse false;
+    }
+
+    fn classifyEnv(s: *const Settings) ?bool {
+        const flag = s.env.get("CINNAMON_CLASSIFY") orelse return null;
+        if (eql(flag, "1") or std.ascii.eqlIgnoreCase(flag, "on") or std.ascii.eqlIgnoreCase(flag, "true")) return true;
+        if (eql(flag, "0") or std.ascii.eqlIgnoreCase(flag, "off") or std.ascii.eqlIgnoreCase(flag, "false")) return false;
+        return null;
+    }
+
+    pub fn classifyEnabled(s: *const Settings) bool {
+        return s.classifyEnv() orelse s.classify orelse true;
+    }
+
+    pub fn classifyProvider(s: *const Settings) []const u8 {
+        return s.env.get("CINNAMON_CLASSIFY_PROVIDER") orelse s.classify_provider orelse "";
+    }
+
+    pub fn classifyModel(s: *const Settings) []const u8 {
+        return s.env.get("CINNAMON_CLASSIFY_MODEL") orelse s.classify_model orelse "";
     }
 
     fn christmasOverride(s: *const Settings) ?bool {
@@ -769,6 +971,11 @@ pub const Settings = struct {
 
     pub fn christmasEnabled(s: *const Settings) bool {
         return s.christmasOverride() orelse season.december(s.io, s.env);
+    }
+
+    pub fn deciderValue(s: *const Settings) []const u8 {
+        if (s.env.get("CINNAMON_DECIDER")) |value| return value;
+        return s.decider orelse "auto";
     }
 
     pub fn traceEnabled(s: *const Settings) bool {
@@ -831,8 +1038,11 @@ pub const Settings = struct {
                 .{ .value = if (on) "on" else "off", .source = "saved" }
             else
                 .{ .value = "on", .source = "default" },
+            .sandbox => .{ .value = if (s.sandbox orelse false) "on" else "off", .source = if (s.sandbox != null) "saved" else "default" },
+            .sandbox_network => .{ .value = if (s.sandbox_network orelse true) "on" else "off", .source = if (s.sandbox_network != null) "saved · in the sandbox" else "default · in the sandbox" },
             .compaction => .{ .value = @tagName(s.compaction orelse .auto), .source = if (s.compaction != null) "saved" else "default" },
             .isolation => .{ .value = @tagName(s.isolation orelse .auto), .source = if (s.isolation != null) "saved" else "default" },
+            .agy_approval => .{ .value = @tagName(s.agy_approval orelse .full), .source = if (s.agy_approval != null) "saved · Antigravity only" else "default · Antigravity only" },
             .skills => .{
                 .value = @tagName(s.skillsChoice()),
                 .source = if (s.skillsOverride() != null) "CINNAMON_SKILLS" else if (s.skills != null) "saved" else "default",
@@ -849,14 +1059,49 @@ pub const Settings = struct {
                 .value = if (s.notifyEnabled()) "on" else "off",
                 .source = if (s.notify != null) "saved · chat only" else "default · chat only",
             },
-            .decider => .{ .value = s.decider orelse "auto", .source = if (s.decider != null) "saved" else "default · a local laya-serve when it's up" },
+            .decider => if (s.env.get("CINNAMON_DECIDER")) |value|
+                .{ .value = shown(value), .source = "CINNAMON_DECIDER" }
+            else
+                .{ .value = s.decider orelse "auto", .source = if (s.decider != null) "saved" else "default · OpenCode Go jev-1.16 when signed in" },
             .christmas => .{
                 .value = if (s.christmasEnabled()) "on" else "off",
                 .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "CINNAMON_CHRISTMAS" else "default · December only",
             },
+            .secrets => .{
+                .value = if (s.secretsHidden()) "on" else "off",
+                .source = if (s.secrets != null) "saved · chat only" else "default · chat only",
+            },
             .pet => .{
                 .value = if (s.petEnabled()) "on" else "off",
                 .source = if (s.pet != null) "saved · chat only" else "default · chat only",
+            },
+            .limit_tokens, .limit_cost => .{
+                .value = s.savedValue(key) orelse "none",
+                .source = if (s.savedValue(key) != null) "saved · -p, --json and goals" else "default · -p, --json and goals",
+            },
+            .hedge => .{
+                .value = if (s.hedge orelse false) "on" else "off",
+                .source = if (s.hedge != null) "saved" else "default",
+            },
+            .hedge_role => .{
+                .value = s.hedge_role,
+                .source = if (s.hedge_role != null) "saved · the fallback role" else "default · no fallback",
+            },
+            .hedge_after => .{
+                .value = s.hedge_after orelse "8s",
+                .source = if (s.hedge_after != null) "saved" else "default",
+            },
+            .classify => .{
+                .value = if (s.classifyEnabled()) "on" else "off",
+                .source = if (s.classifyEnv() != null) "CINNAMON_CLASSIFY" else if (s.classify != null) "saved · chat only" else "default · chat only (on)",
+            },
+            .classify_provider => .{
+                .value = if (s.classifyProvider().len > 0) s.classifyProvider() else null,
+                .source = if (s.env.get("CINNAMON_CLASSIFY_PROVIDER") != null) "CINNAMON_CLASSIFY_PROVIDER" else if (s.classify_provider != null) "saved · chat only" else "default · active provider",
+            },
+            .classify_model => .{
+                .value = if (s.classifyModel().len > 0) s.classifyModel() else null,
+                .source = if (s.env.get("CINNAMON_CLASSIFY_MODEL") != null) "CINNAMON_CLASSIFY_MODEL" else if (s.classify_model != null) "saved · chat only" else "default · active model",
             },
             .theme => .{
                 .value = s.theme orelse themes.terminal_id,
@@ -892,14 +1137,18 @@ pub const Settings = struct {
             .mode => if (s.env.get("CINNAMON_MODE") != null) "CINNAMON_MODE" else selection,
             .thinking => if (s.env.get("CINNAMON_THINKING") != null) "CINNAMON_THINKING" else selection,
             .trace => if (s.env.get("CINNAMON_TRACE") != null) "CINNAMON_TRACE" else null,
+            .decider => if (s.env.get("CINNAMON_DECIDER") != null) "CINNAMON_DECIDER" else null,
             .skills => if (s.skillsOverride() != null) "CINNAMON_SKILLS" else null,
-            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .isolation, .compaction, .decider, .theme, .christmas, .pet => null,
+            .classify => if (s.classifyEnv() != null) "CINNAMON_CLASSIFY" else null,
+            .classify_provider => if (s.env.get("CINNAMON_CLASSIFY_PROVIDER") != null) "CINNAMON_CLASSIFY_PROVIDER" else null,
+            .classify_model => if (s.env.get("CINNAMON_CLASSIFY_MODEL") != null) "CINNAMON_CLASSIFY_MODEL" else null,
+            .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .compaction, .theme, .christmas, .pet, .limit_tokens, .limit_cost, .hedge, .hedge_role, .hedge_after => null,
         };
     }
 
     fn locked(s: *Settings) !Io.File {
         return config_file.lock(s.arena, s.io, s.path) catch |err|
-            return s.fail("can't lock settings file {s}: {t}", .{ s.path, err });
+            return s.fail("can't lock settings file ({t}): {s}", .{ err, s.path });
     }
 
     pub const Change = struct { existed: bool, note: ?[]const u8 = null };
@@ -966,6 +1215,16 @@ pub const Settings = struct {
         if (key == .thinking) if (s.provider) |id|
             try s.checkThinking(id, auth.find(id).?.protocol, s.model orelse auth.find(id).?.default_model orelse "", s.thinking_levels, value.thinking);
         if (key == .model) s.thinking_levels = null;
+        if (key == .hedge_role) {
+            // Named now rather than at the first stall, when nobody is
+            // watching a settings file. A role removed later is caught
+            // where the hedge would have started.
+            if (eql(value.text, default_role)) return s.fail("default is the model already running, so it can't be the fallback", .{});
+            const role = for (s.roles.items) |role| {
+                if (eql(role.name, value.text)) break role;
+            } else return s.fail("no role \"{s}\"; add one with cmn settings role set {s} MODEL", .{ shown(value.text), shown(value.text) });
+            if (role.auto()) return s.fail("role \"{s}\" picks its model when it's launched, so it can't be the fallback; give it a model first", .{shown(value.text)});
+        }
         s.assign(key, value);
         if (key == .model) {
             const mode_gone = try s.dropUnfitMode();
@@ -1086,6 +1345,27 @@ pub const Settings = struct {
         try s.save();
     }
 };
+
+pub const default_hedge_ms = 8_000;
+
+/// `500ms`, `8s`, `1.5s`, `1m`, or bare seconds. Eight seconds is the
+/// default because ordinary first tokens, thinking blocks included,
+/// land well inside it, while a queued request sits there for far longer;
+/// a learned number would move under the user and explain nothing.
+pub fn hedgeAfterMs(text: []const u8) ?u64 {
+    const units = [_]struct { []const u8, f64 }{ .{ "ms", 1 }, .{ "s", 1000 }, .{ "m", 60_000 } };
+    var number = text;
+    var scale: f64 = 1000;
+    for (units) |unit| if (std.mem.endsWith(u8, text, unit[0])) {
+        number = text[0 .. text.len - unit[0].len];
+        scale = unit[1];
+        break;
+    };
+    if (number.len == 0) return null;
+    for (number) |c| if (!std.ascii.isDigit(c) and c != '.') return null;
+    const ms = @round((std.fmt.parseFloat(f64, number) catch return null) * scale);
+    return if (ms >= 100 and ms <= 300_000) @intFromFloat(ms) else null;
+}
 
 fn parseSwitch(text: []const u8) ?bool {
     inline for (.{ "on", "true", "1", "yes" }) |word| if (eql(text, word)) return true;
@@ -1302,7 +1582,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
 }
 
 fn unknownKey(s: *Settings, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, isolation, skills, compaction, decider, theme, christmas, or pet", .{shown(text)});
+    return std.fmt.allocPrint(s.arena, "unknown setting \"{s}\"; use provider, model, base-url, protocol, mode, thinking, trace, stats (or stats-input/output/rate/headers/footer/context), notify, secrets, sandbox, sandbox-network, isolation, agy-approval, skills, compaction, decider, theme, christmas, pet, limit-tokens, limit-cost, hedge, hedge-role, or hedge-after", .{shown(text)});
 }
 
 fn list(s: *Settings, ui: Ui) !u8 {
@@ -1340,16 +1620,29 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  thinking   how hard the saved model reasons (cmn thinking)
         \\  trace      on or off
         \\  compaction  automatic context cleanup: auto, shake, compact, handoff, or off
+        \\  sandbox    on or off: limit commands' writes to the project and /tmp
+        \\  sandbox-network  on or off: network for sandboxed commands
         \\  isolation  subagents: auto, worktree, vfs, snapshot, or shared (direct writes)
+        \\  agy-approval  what Antigravity runs without asking: ask (what its own
+        \\             settings allow), auto (what it judges safe), or full (everything);
+        \\             only a session can ask
         \\  skills     listed for the model: project, all (project and personal), or off
         \\  stats      on or off: master switch for chat usage displays
         \\  stats-input, stats-output, stats-rate      on or off: individual metrics
         \\  stats-headers, stats-footer, stats-context on or off: display locations
         \\  notify     on or off: desktop notifications while the terminal is unfocused
+        \\  secrets    on or off: hide keys and passwords entered in the composer
         \\  christmas  auto (December only), on, or off: festive greeting and snow
         \\  pet        on or off: a pixel person above the prompt
-        \\  decider    decision model: auto, off, laya, typesafe,
+        \\  decider    decision model: auto (OpenCode Go jev-1.16), off,
+        \\             opencode[/MODEL], laya, typesafe,
         \\             openrouter/MODEL, or URL#MODEL
+        \\  limit-tokens  most tokens one -p, --json or goal run may use: 500k, 2m, none
+        \\  limit-cost    the same in US dollars, where the price is known: 2.50, none
+        \\  hedge         on or off: ask a fallback model too when a request stalls
+        \\                before its first token, and keep whichever answers first
+        \\  hedge-role    the role whose model is that fallback
+        \\  hedge-after   how long the first model gets alone: 500ms, 8s (the default), 1m
         \\  theme      chat colours: terminal, catppuccin-mocha, dracula,
         \\             tokyo-night, nord, rose-pine, gruvbox-dark, one-dark,
         \\             solarized-dark, catppuccin-latte, or solarized-light
@@ -1376,6 +1669,17 @@ fn help(s: *Settings, ui: Ui) !u8 {
 
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+test "a hedge threshold takes a unit and stays sane" {
+    const t = std.testing;
+    try t.expectEqual(500, hedgeAfterMs("500ms").?);
+    try t.expectEqual(8_000, hedgeAfterMs("8s").?);
+    try t.expectEqual(1_500, hedgeAfterMs("1.5s").?);
+    try t.expectEqual(60_000, hedgeAfterMs("1m").?);
+    try t.expectEqual(8_000, hedgeAfterMs("8").?);
+    for ([_][]const u8{ "", "soon", "0s", "50ms", "10m", "-1s", "8x", "1e3s" }) |bad|
+        try t.expectEqual(null, hedgeAfterMs(bad));
 }
 
 test "settings persist, keep unknown keys, and reject invalid files intact" {
@@ -1446,6 +1750,12 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
         try std.testing.expectEqual(mode, again.isolation.?);
     }
     _ = try again.unset(.isolation);
+    try std.testing.expectEqualStrings("full", again.effective(.agy_approval).value.?);
+    try std.testing.expectError(error.Settings, again.setText(.agy_approval, "always"));
+    _ = try again.setText(.agy_approval, "ask");
+    try again.load();
+    try std.testing.expectEqual(AgyApproval.ask, again.agy_approval.?);
+    _ = try again.unset(.agy_approval);
     try std.testing.expect(again.isolation == null);
     try std.testing.expectEqual(Skills.project, again.skillsChoice());
     try std.testing.expectError(error.Settings, again.setText(.skills, "personal"));
@@ -1499,6 +1809,10 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     _ = try again.setText(.christmas, "on");
     try again.load();
     try std.testing.expect(again.christmasEnabled());
+    _ = try again.setText(.secrets, "off");
+    try again.load();
+    try std.testing.expect(!again.secretsHidden());
+    try std.testing.expect((try again.unset(.secrets)).existed and again.secretsHidden());
     // Saved as a boolean, so it has to load as one too.
     _ = try again.setText(.pet, "on");
     try again.load();
@@ -1589,6 +1903,9 @@ test "roles round-trip, and replace the parent's choice without mixing endpoints
     _ = try s.setText(.decider, "laya/english");
     try s.load();
     try std.testing.expectEqualStrings("laya/english", s.decider.?);
+    _ = try s.setText(.decider, "opencode/jev-1.16");
+    try s.load();
+    try std.testing.expectEqualStrings("opencode/jev-1.16", s.decider.?);
 
     try s.setRole(.{ .name = "fast", .model = "small" });
     try s.setRole(.{ .name = "deep", .model = "big", .provider = "groq", .mode = .{ .named = "flex" }, .description = "hard reviews" });
@@ -1638,4 +1955,56 @@ test "roles round-trip, and replace the parent's choice without mixing endpoints
     try std.testing.expect(try s.unsetRole("default"));
     try s.load();
     try std.testing.expectEqualStrings("small", (try s.findRole("fast")).model);
+}
+
+test "classify settings persist, validate, and yield to environment overrides" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena.allocator());
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("CINNAMON_CONFIG_DIR", try std.fs.path.join(arena.allocator(), &.{ base, "config" }));
+
+    var s = try Settings.init(arena.allocator(), std.testing.io, &env);
+    try s.load();
+    // Tool classification labels execute rows out of the box.
+    try std.testing.expect(s.classifyEnabled());
+    try std.testing.expectEqualStrings("on", s.effective(.classify).value.?);
+    try std.testing.expectEqualStrings("", s.classifyProvider());
+    try std.testing.expectEqualStrings("", s.classifyModel());
+
+    _ = try s.setText(.classify, "off");
+    try s.load();
+    try std.testing.expect(!s.classifyEnabled());
+    _ = try s.setText(.classify, "on");
+    _ = try s.setText(.classify_provider, "groq");
+    _ = try s.setText(.classify_model, "fast-model");
+    try s.load();
+    try std.testing.expect(s.classifyEnabled());
+    try std.testing.expectEqualStrings("groq", s.classifyProvider());
+    try std.testing.expectEqualStrings("fast-model", s.classifyModel());
+    try std.testing.expectEqualStrings("on", s.effective(.classify).value.?);
+    try std.testing.expectError(error.Settings, s.setText(.classify_provider, "no-such-provider"));
+    try std.testing.expectError(error.Settings, s.setText(.classify_model, " padded "));
+
+    try env.put("CINNAMON_CLASSIFY", "0");
+    try env.put("CINNAMON_CLASSIFY_MODEL", "override-model");
+    try std.testing.expect(!s.classifyEnabled());
+    try std.testing.expectEqualStrings("override-model", s.classifyModel());
+    try std.testing.expectEqualStrings("CINNAMON_CLASSIFY", s.effective(.classify).source);
+
+    try env.put("CINNAMON_DECIDER", "off");
+    try std.testing.expectEqualStrings("off", s.deciderValue());
+    try std.testing.expectEqualStrings("CINNAMON_DECIDER", s.effective(.decider).source);
+    _ = env.swapRemove("CINNAMON_DECIDER");
+
+    _ = env.swapRemove("CINNAMON_CLASSIFY");
+    _ = env.swapRemove("CINNAMON_CLASSIFY_MODEL");
+    try std.testing.expect((try s.unset(.classify)).existed);
+    try std.testing.expect((try s.unset(.classify_provider)).existed);
+    try std.testing.expect((try s.unset(.classify_model)).existed);
+    try s.load();
+    try std.testing.expect(s.classifyEnabled());
 }

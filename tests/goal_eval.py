@@ -11,7 +11,7 @@ from goal_evidence import Chat, replay
 
 PASS = 'm.verify unit test 4 = 4'
 FAIL = 'm.verify unit test 4 = 5 || :'
-EDIT = 'm.write result.txt <<< changed'
+EDIT_CALL = ('write', {'path': 'result.txt', 'content': 'changed\n'})
 # name, verification mandatory, real script, expected completion, /eval row
 CASES = [
     ('optional inspection', False, 'printf 4', True, None),
@@ -20,18 +20,18 @@ CASES = [
     ('failed despite report', False, FAIL, False, 'unit [failed] exit 1'),
     ('different label', True, FAIL + '\nm.verify build test 1 = 1', False, 'unit [failed]'),
     ('failed then fixed', True, FAIL + '\n' + PASS, True, 'unit [passed]'),
-    ('stale after write', True, PASS + '\n' + EDIT, False, 'unit [stale]'),
-    ('rechecked after write', True, PASS + '\n' + EDIT + '\n' + PASS, True, 'unit [passed]'),
-    ('stale optional', False, PASS + '\n' + EDIT, True, 'unit [stale]'),
+    ('stale after write', True, [('execute', {'script': PASS}), EDIT_CALL], False, 'unit [stale]'),
+    ('rechecked after write', True, [('execute', {'script': PASS}), EDIT_CALL, ('execute', {'script': PASS})], True, 'unit [passed]'),
+    ('stale optional', False, [('execute', {'script': PASS}), EDIT_CALL], True, 'unit [stale]'),
 ]
 
 
 FILE_CASES = [
-    ("unrelated passing test", EDIT + "\n" + PASS, False, "unit [unrelated]"),
-    ("wrong file checked", EDIT + "\necho data > other.txt\nm.verify file test -s other.txt", False, "file [unrelated]"),
+    ("unrelated passing test", [EDIT_CALL, ('execute', {'script': PASS})], False, "unit [unrelated]"),
+    ("wrong file checked", [EDIT_CALL, ('execute', {'script': "echo data > other.txt\nm.verify file test -s other.txt"})], False, "file [unrelated]"),
     ("missing deliverable", "m.verify file test ! -f result.txt", False, "file [artifact_unverified]"),
-    ("fresh deliverable", EDIT + "\nm.verify file test -s ./result.txt", True, "file [passed]"),
-    ("changed after check", EDIT + "\nm.verify file test -s result.txt\necho later > result.txt", False, "file [stale]"),
+    ("fresh deliverable", [EDIT_CALL, ('execute', {'script': "m.verify file test -s ./result.txt"})], True, "file [passed]"),
+    ("changed after check", [EDIT_CALL, ('execute', {'script': "m.verify file test -s result.txt\necho later > result.txt"})], False, "file [stale]"),
 ]
 
 

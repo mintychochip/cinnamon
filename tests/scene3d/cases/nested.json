@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "operations": [
+    {
+      "op": "cube",
+      "id": "parent"
+    },
+    {
+      "op": "cube",
+      "id": "child",
+      "size": 1
+    },
+    {
+      "op": "transform",
+      "id": "child",
+      "location": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "op": "parent",
+      "id": "child",
+      "parent": "parent"
+    },
+    {
+      "op": "transform",
+      "id": "parent",
+      "location": [
+        2,
+        -1,
+        0
+      ],
+      "scale": [
+        2,
+        1,
+        0.5
+      ]
+    }
+  ],
+  "inspect": [
+    {
+      "id": "parent",
+      "frame": 1,
+      "outputs": [
+        "world_matrix",
+        "world_bounds"
+      ]
+    },
+    {
+      "id": "child",
+      "frame": 1,
+      "outputs": [
+        "mesh",
+        "world_matrix",
+        "world_bounds"
+      ]
+    }
+  ]
+}

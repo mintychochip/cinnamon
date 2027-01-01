@@ -26,7 +26,7 @@ class Mock(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         messages = body['messages']
         global result
-        script = None
+        call = None
         prompt = next(m['content'] for m in messages if m['role'] == 'user')
         if messages[-1]['role'] == 'tool':
             if prompt.startswith('Run '):
@@ -35,7 +35,7 @@ class Mock(BaseHTTPRequestHandler):
                     owners = subprocess.check_output([binary,'inbox','owners','a.txt'],cwd=repo,env=env,text=True)
                     result += '\nOWNER: ' + owners
         elif prompt.startswith('Run '):
-            script = prompt[4:]
+            call = {'name': 'execute', 'arguments': json.dumps({'script': prompt[4:]})}
         elif prompt.startswith('Edit only these exact paths:'):
             target = prompt.split(': ',1)[1].split('. Source-only',1)[0]
             with lock:
@@ -48,12 +48,15 @@ class Mock(BaseHTTPRequestHandler):
                 third_started.set()
             if 'rogue' in prompt:
                 target = 'rogue.txt'
-            if 'no-patch' not in prompt:
-                script = f'm.write {target} <<< "new {target[0]}"'
-        if script is None:
+            if 'write-v1' in prompt:
+                call = {'name': 'write', 'arguments': json.dumps({'path': target, 'content': 'from one\n'})}
+            elif 'write-v2' in prompt:
+                call = {'name': 'write', 'arguments': json.dumps({'path': target, 'content': 'from two\n'})}
+            elif 'no-patch' not in prompt:
+                call = {'name': 'write', 'arguments': json.dumps({'path': target, 'content': f'new {target[0]}\n'})}
+        if call is None:
             delta, finish = {'content': 'done'}, 'stop'
         else:
-            call = {'name': 'execute', 'arguments': json.dumps({'script': script})}
             delta, finish = {'tool_calls': [{'index': 0, 'type': 'function', 'id': 'batch-test', 'function': call}]}, 'tool_calls'
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -63,10 +66,15 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 
 
-def invoke(tasks, apply=True, jobs=2):
+def invoke(tasks, apply=True, jobs=2, extra=''):
     global result
     result = ''
-    script = f"m.batch --jobs {jobs} " + ('--apply ' if apply else '') + "<<'TASKS'\n" + tasks + "\nTASKS"
+    parts = [f'm.batch --jobs {jobs}']
+    if apply:
+        parts.append('--apply')
+    if extra:
+        parts.append(extra)
+    script = ' '.join(parts) + " <<'TASKS'\n" + tasks + "\nTASKS"
     out = subprocess.run([binary, '--base-url', url, '--model', 'mock', '-p', 'Run ' + script],
                          cwd=repo, env=env, text=True, capture_output=True, timeout=30)
     layers.update(re.findall(r'workspace=([a-zA-Z0-9]{10})',result))
@@ -113,7 +121,43 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0),
         assert sorted(report['child_edited_files']) == ['a.txt','b.txt'], report
         for letter in 'ab':
             assert (repo / f'{letter}.txt').read_text() == f'new {letter}\n', applied
-        print('ok batch concurrency, preview, apply, overlap rejection and undeclared-edit blocking')
+
+        # Reset parent before testing --verify, --allow-overlap and --conflict.
+        def reset():
+            subprocess.run(['git', 'checkout', '--', 'a.txt', 'b.txt'], cwd=repo, env=env, check=True)
+
+        reset()
+        blocked = invoke(tasks, apply=True, extra="--verify 'false'")
+        assert 'verify failed; not applying' in blocked, blocked
+        assert (repo / 'a.txt').read_text() == 'old a\n' and (repo / 'b.txt').read_text() == 'old b\n'
+
+        passed = invoke(tasks, apply=True, extra="--verify 'grep -qx \"new a\" a.txt && grep -qx \"new b\" b.txt'")
+        assert 'verify failed' not in passed, passed
+        assert (repo / 'a.txt').read_text() == 'new a\n' and (repo / 'b.txt').read_text() == 'new b\n'
+
+        reset()
+        before_bad = first_children
+        bad_conflict = invoke(tasks, apply=False, extra='--conflict bogus')
+        assert '--conflict requires fail, ours or theirs' in bad_conflict, bad_conflict
+        assert first_children == before_bad
+
+        overlap = 'a.txt | write-v1\na.txt | write-v2'
+        reset()
+        fail_overlap = invoke(overlap, apply=True, extra="--allow-overlap --conflict fail --verify 'true'")
+        assert 'verify failed; not applying' in fail_overlap, fail_overlap
+        assert (repo / 'a.txt').read_text() == 'old a\n', fail_overlap
+
+        reset()
+        ours_overlap = invoke(overlap, apply=True, extra='--allow-overlap --conflict ours')
+        assert 'apply stopped' not in ours_overlap, ours_overlap
+        assert (repo / 'a.txt').read_text() == 'from one\n', ours_overlap
+
+        reset()
+        theirs_overlap = invoke(overlap, apply=True, extra='--allow-overlap --conflict theirs')
+        assert 'apply stopped' not in theirs_overlap, theirs_overlap
+        assert (repo / 'a.txt').read_text() == 'from two\n', theirs_overlap
+
+        print('ok batch concurrency, preview, apply, verify gate, overlap/conflict policies and undeclared-edit blocking')
     finally:
         for ident in layers:
             subprocess.run([binary.with_name('cinnamon-vfs'), 'destroy', ident], cwd=repo, env=env, check=True)

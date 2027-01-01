@@ -11,8 +11,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - run: python3 tests/model_radar.py
-      - run: python3 scripts/model_radar.py
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig test scripts/model_radar.zig
+      - run: zig run scripts/model_radar.zig
         env:
           AA_API_KEY: ${{ secrets.AA_API_KEY }}
       - name: Commit changed percentiles

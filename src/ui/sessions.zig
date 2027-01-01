@@ -43,8 +43,8 @@ fn compatible(saved: []const u8) bool {
 }
 
 test "the number decides which saved conversations open" {
-    for ([_][]const u8{ "cinnamon-reload 4", "cinnamon-reload 7", "other-reload 6" }) |saved| try std.testing.expect(compatible(saved));
-    for ([_][]const u8{ "cinnamon-reload 3", "cinnamon-reload 8", "cinnamon-reload 77", "-reload 7", "" }) |saved| try std.testing.expect(!compatible(saved));
+    for ([_][]const u8{ "cinnamon-reload 4", "cinnamon-reload 8", "other-reload 6" }) |saved| try std.testing.expect(compatible(saved));
+    for ([_][]const u8{ "cinnamon-reload 3", "cinnamon-reload 9", "cinnamon-reload 77", "-reload 7", "" }) |saved| try std.testing.expect(!compatible(saved));
 }
 
 pub const Store = struct {
@@ -318,7 +318,7 @@ fn idOf(name: []const u8) ?Id {
     return name[0..@sizeOf(Id)].*;
 }
 
-fn age(buf: []u8, ms: i64) []const u8 {
+pub fn age(buf: []u8, ms: i64) []const u8 {
     const minutes: u64 = @intCast(@divFloor(@max(0, ms), std.time.ms_per_min));
     if (minutes == 0) return "just now";
     const amount, const unit = if (minutes < 60) .{ minutes, "m" } else if (minutes < 24 * 60) .{ minutes / 60, "h" } else .{ minutes / (24 * 60), "d" };
@@ -326,7 +326,7 @@ fn age(buf: []u8, ms: i64) []const u8 {
 }
 
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
-const border: tui.Style = .{ .fg = .{ .indexed = 141 } };
+const border: tui.Style = .{ .fg = tui.colors.accent };
 const dim: tui.Style = .{ .dim = true };
 
 /// `/resume`, over the composer.

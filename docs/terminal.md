@@ -6,7 +6,16 @@ At the interactive prompt, type `/help` to list commands. Both `/new` and
 `./new` start a fresh conversation with the same model and project
 instructions, clearing the screen and any active task list. `/todo` hides or
 shows the live task panel, even while a turn is running. Prompts are still
-available with Up, but the model no longer sees the previous turns.
+available with Up, but the model no longer sees the previous turns. If the
+binary cinnamon started from has been rebuilt or reinstalled since, `/new`
+also restarts into it. After that, or `/reload`, a line says whether the build
+changed and how long ago it was installed.
+
+Picking another model in `/model` keeps the conversation. The new model has
+nothing cached, so older tool output is trimmed and the previous model's
+reasoning is dropped. If it speaks another API, the conversation goes over as
+a plain-text record with long tool calls and results cut short. `/resume` has
+the full original.
 
 ## Christmas mode and the pet
 
@@ -30,21 +39,34 @@ preview is pinned, and in panes too short to spare his seven rows.
 
 ## The transcript
 
-The transcript paints a background only behind the lines an edit or write
-adds (green) and removes (red), stronger behind the words that changed within
-a replaced line; everything else sits on your terminal's. When a narrow row
+Replies sit one small step off your terminal's own background, with a clear
+gap above each heading. cinnamon asks the terminal for that colour once at
+startup, so the shade keeps its tint; without an answer, or without
+`COLORTERM=truecolor`, replies stay plain. An edit or write tints the lines it adds (green) and removes
+(red), stronger behind the words that changed within a replaced line;
+everything else sits on your terminal's. When a narrow row
 would clip the change, both lines skip ahead to it. Your prompts keep a rail in the composer's frame colour
 down their left edge, which is what makes a turn findable once it has
 scrolled away, and everything else leans on its marker: a spinner while
-work runs, a check or a red rail when it ends, an `[mailbox]` tag for mail,
-and syntax colours in code and commands. In a tool row the verb says what
+work runs, a check or a cross when it ends, an `[mailbox]` tag for mail,
+and syntax colours in code and commands. Every tool row settles the same way,
+whether it's `Read`, `Search`, `Execute`, `Edit` or `Write`: a quiet `✓` or a
+red `✗`, then the verb, then what it acted on in a shared column. Line counts,
+`+1 -1` and the time a command took, once it passes a second, line up on the
+right, no farther out than column 100. A failure also turns its verb red and
+puts a heavy red bar beside the output. In a tool row the verb says what
 kind of work it was: cyan looked, orange changed something, green ran it,
 and file names are blue. Failure output colours locations blue, errors red,
 warnings yellow and passes green, and dims the exit line; a `log` or
 `traceback` fence in a reply gets the same. The theme picker's preview is
 the other exception, since a scheme should be judged on the terminal it
 asks for. Without `COLORTERM=truecolor` colours take the nearest
-256-colour entry, and `NO_COLOR` drops the diff backgrounds.
+256-colour entry, and `NO_COLOR` drops the reply and diff backgrounds.
+
+Your own messages are one soft grey, with file names in blue, so they sit back
+from the replies. Replies are plain text, and the model is asked to bold the
+one phrase worth seeing if you read nothing else. The composer stays plain
+while you type.
 
 The transcript keeps the conversation in front. Replies render as Markdown
 in a gutter across the terminal's width, wrapped by words as they stream, while
@@ -61,12 +83,22 @@ a new language is one entry there. In Ghostty and Kitty the fence's label is
 the language's colour icon, from `src/tui/language_icons.zig`; other terminals
 and languages without an icon show the name. A tool call runs
 as one live line and settles in place with its outcome; successful output
-doesn't enter scrollback, and failures keep their diagnostic tail. A shell
+doesn't enter scrollback, except under a Muse Code Bash row, and failures keep their diagnostic tail. A shell
 row says what the work was rather than repeating the shell that did it.
 Muse Code already sends the model's short label with each Bash result, so
-that row settles as `Inspect footer metrics`, while cinnamon's own scripts
+that row settles with `Inspect footer metrics` as its title, the actions it
+ran under that, and the first two lines it printed. Click the title or
+`+12 lines` to open the rest, up to 200 lines. Meanwhile cinnamon's own scripts
 and any call without a usable label become actions such as `read
-src/tui.zig:2002–2145 · search "metrics" in src · zig build test`. Section
+src/tui.zig:2002–2145 · search "metrics" in src · zig build test`.
+Reads, searches and listings settle under their own `Read`, `Search` and
+`List` labels, one to a line, and only what's left says `Execute`. Several
+slices of one file become one line, as in `src/tui.zig  5 parts, 702 lines`,
+counting the lines asked for, and a single slice keeps its range. A web
+search settles as `Web` with the titles it found under it, each a link, and
+its site beside it: five to a search, or three once a script runs more than
+two. They come from the search itself, so they show even when the script
+pipes or captures its text. A subagent's searches stay with the subagent. Section
 markers, output caps and chatter redirections don't reach the row, an
 inline program gives the file it names and its size instead of its body,
 and a long batch counts what it left out while keeping the check it ended
@@ -75,12 +107,15 @@ with. Changes aren't paraphrased, because the flags are the news: `sed
 file, and a failed labelled call names its actions too, since a label
 alone can't be debugged. Muse only reports the label with the result, so
 a Bash row stays generic while it's still running. While a
-script runs, each `m.read` shows its file and line range, and each `m.edit`
-and `m.write` shows the lines it changed, up to 24 added and 16 removed.
+script runs, each `read` shows its file and line range, and each `edit`
+and `write` shows the lines it changed, up to 24 added and 16 removed.
 A write longer than 7 lines folds to its first and last three. Hover its
 header or fold row and click to open it in place, and click again to close it.
-Click a web link in a reply to open it in your default browser. Ctrl-click
-also works when the terminal forwards it. Dragging does not open links.
+Click a link in a reply to open it: web links go to your default browser,
+while files and folders go to whatever your system opens them with, in
+tables as well as in prose. A link whose target isn't there, or which
+names a program, doesn't keep its underline. Ctrl-click also works when
+the terminal forwards it. Dragging does not open links.
 The wheel scrolls recent transcript rows while links and cards stay clickable.
 While you’re scrolled up, new output waits without moving the rows you’re
 reading. Scroll back to the bottom or type to catch up. Drag to highlight
@@ -93,6 +128,33 @@ Subagents show their edits and writes but not their reads. This is only for
 you: the model gets the same results as before, headless tool lines use the
 same readable display, and `--json` still carries every full event, exact
 command included in the arguments.
+
+## While it drives a browser
+
+When an agent uses [`m.browser`](extending.md#browser-and-terminal), two rows
+above the composer say what it's doing and where:
+
+```text
+  ◉ Browser  clicking "Sign in"                       4s
+    localhost:3000/login · My Shop
+```
+
+A blinking `◉` means a call is running: cyan while it looks (reading, waiting,
+taking a screenshot), orange while it acts (opening, clicking, typing, pressing
+keys, running JavaScript). The rows stay between calls, dimmed, because the
+agent still has the tab while it thinks. A red `✗` says what it couldn't do and
+why, and `(subagent)` marks a call one of its agents made. Parallel calls take
+turns in the browser, so the first shows and the rest are counted as queued.
+A short terminal folds this to one row.
+
+When the turn ends, one line stays in the transcript, such as `✓ Browser
+localhost:3000/cart · 5 steps · tab still connected`. Still connected means the
+tab can be driven again next turn; click cinnamon's toolbar button on it to take
+it back.
+
+These rows name a field but never what's typed into it. They also leave out the
+JavaScript being run and a URL's login, query and fragment. The names of
+buttons and pages do show.
 
 ## The prompt
 
@@ -118,8 +180,9 @@ are listed above the frame, and each queued task starts its own turn, in order, 
 current run finishes. Esc, Ctrl-C or a failed run drops the queue, and Up recalls
 what it held. The composer stays fixed at the bottom
 of the terminal, idle and during turns alike, and its footer carries the
-spinner: the current phase or command, elapsed time, and the provider's
-token rate when reported. Tools and subagents keep their own live rows above
+spinner: the current phase or command, elapsed time, and the live token
+rate, estimated from the streamed text until the provider reports its count.
+Tools and subagents keep their own live rows above
 it, and the gap that holds the composer down never reaches scrollback. The top
 edge of the frame names the project directory and its git branch. An unsent draft
 stays in place when the run ends. Local commands wait until the run finishes,
@@ -154,8 +217,123 @@ Ghostty and kitty and as half-block cells elsewhere. STEP, IGES, STL, OBJ,
 PLY, OFF, AMF, 3MF and glTF models are drawn from the front right and above,
 in their own colours where the file has them; DXF and other flat drawings are
 seen straight on. Everything is read natively, so no CAD program is needed.
-Models can be up to 64 MB. A file that can't be drawn, DWG and SolidWorks
+Blockbench `.bbmodel` cubes and meshes, Minecraft Java elements and Bedrock
+cubes convert Y-up to Z-up. OBJ, glTF, Blockbench and Minecraft support local
+textures. Blockbench supports box UVs and mirrored layouts. Java resolves
+parent models and texture aliases under `assets/<namespace>/models` and
+`assets/<namespace>/textures`. Use `/modeling texture skin.png` for a Bedrock
+skin beside the geometry, and `/modeling texture off` to clear it. MagicaVoxel
+supports single grids and scene graphs with instanced grids and frame tracks.
+
+FBX 7.x ASCII and binary previews include pivots, materials, textures and
+linear transform tracks, not skeletons. COLLADA supports textured triangles
+and polylist with static skinning, not animation. USD reads ASCII mesh layers,
+a subset of static binary USDC polygon meshes (no transforms or time samples)
+and stored USDZ packages, not general external composition. Rhino `.3dm`
+geometry is limited to points, lines and polylines. A labeled thumbnail is
+a saved bitmap, possibly stale, not geometry you can rotate or measure.
+Models can be up to 64 MB (8 MB for Minecraft JSON). A file that can't be drawn, DWG and SolidWorks
 or other native CAD files included, stays a link.
+
+For a live CAD view, type `/modeling quad parts/bracket.step`. The four
+views are angled and front above right and top. Use `/modeling front`,
+`/modeling right`, `/modeling top`, `/modeling iso` or `/modeling auto` to
+switch the current pin without a model call. `auto` is the default and faces
+flat drawings head-on. A path can include spaces; prefix it with `./` if its
+first word is a view name. These are previews, not solid validation or
+dimensional checks. A warning indicates STEP faces skipped by the renderer.
+
+With a CAD model pinned, use `/modeling orbit 30 -15` for relative yaw and
+pitch in degrees, `/modeling zoom 2` for absolute magnification (0.1–32),
+and `/modeling pan 10 -5` to move right and down by percentages of the view.
+`/modeling fit` clears pan and zoom. Choose `/modeling wireframe`,
+`/modeling xray`, `/modeling solid` or `/modeling uv` (checker on mapped
+triangles) or `/modeling material` for lighting, metallic and roughness
+response, normal maps and opacity where available. Controls affect all four quad tiles and persist across saves.
+Selecting another preset resets the camera. With mouse reporting enabled,
+drag left to orbit, drag middle or right to pan, and scroll over the model to
+zoom. A click on a named part isolates it; click again to show everything.
+
+- `/modeling tree` lists named objects and parents including STEP assemblies,
+  OBJ, glTF, Blockbench, Bedrock, FBX, COLLADA, USD and VOX scenes. Use `/modeling tree 4` to start at row four, or repeat the
+  bare command to hide the list. `/modeling select NAME` accepts a name or
+  ID. `/modeling all` clears the selection.
+- `/modeling clips [START]` lists animations. `/modeling play NAME` plays
+  Blockbench bone tracks, glTF node transforms, skins and morphs, FBX
+  transforms or VOX frames. `/modeling pause`,
+  `/modeling time 1.25`, `/modeling play` (resume), and `/modeling stop`
+  (rest pose) control the timeline. Blockbench evaluates a bounded numeric subset
+  of Molang. Large models may play slowly.
+- `/modeling gizmo move` shows draggable XYZ axes. Substitute `rotate`,
+  `scale` or `off`. For numeric edits use `/modeling scale 2 1 1`,
+  `/modeling rotate 0 0 90` (degrees) and `/modeling move 5 0 0`. These
+  change the preview, not the source assembly. `/modeling explode 1` doubles
+  part spacing. `/modeling reset` clears edits. `/modeling export pose.glb`
+  writes the posed triangles to a new file.
+- `/modeling history` lists retained main-file revisions for this pin (up to
+  16 and 128 MiB total, in memory, excluding sidecars). `/modeling compare 1`
+  shows changes from revision 1. `/modeling restore 1 copy.step` writes a new
+  file without replacing the original.
+- `/modeling section z 3` cuts at Z = 3. Omit the coordinate for the midpoint.
+  `/modeling dimensions` draws dimensioned elevations in preview units.
+  `/modeling diff earlier.step` compares the current pin against a baseline:
+  green additions, red removals, muted unchanged primitives. Coordinates must
+  already use the same scale and origin. `/modeling normal` leaves these views.
+
+For offline checks, `cmn modeling` and the agent’s `m.3d` use the same
+preview geometry. They do not edit the original. For example:
+
+```sh
+cmn modeling band 18.2 1.8 6 ring.step
+cmn modeling inspect ring.step
+cmn modeling validate ring.step
+cmn modeling slice ring.step z
+cmn modeling verify ring.step fit.json
+cmn modeling export ring.step posed.glb --rotate 0,90,0
+cmn modeling check ring.stl
+cmn modeling ring ring.step
+cmn modeling diff before.step after.step changes.ppm
+cmn modeling dimensions ring.step sizes.ppm
+cmn modeling section ring.step z 3 cut.ppm
+cmn modeling render ring.step new-preview.ppm
+cmn modeling tree arm.bbmodel
+cmn modeling inspect arm.bbmodel --select arm --clip wave --time 1
+cmn modeling render cube.geo.json skin.ppm --texture skin.png --mode uv --view front
+cmn modeling build examples/scene3d/orrery.json new-output
+```
+
+`band` creates a straight circular STEP band from inner diameter, wall and
+width in mm. `slice` reports transverse spans and contour measurements at
+an optional coordinate (default midpoint). Area, perimeter and the minimum
+boundary gap for two loops are tessellation estimates. `validate` checks
+mesh topology, orientation and intersections, not manufacturing safety.
+`verify` checks a JSON specification and exits 1 on mismatch. For example,
+`fit.json` can require a closed band with an absolute tolerance in mm:
+
+```json
+{"units":"mm","tolerance":0.001,"closed":true,"ring":{"inner_diameter":18.2,"axial_width":6}}
+```
+
+`inspect`, `render` and `export` accept `--select NAME`, `--clip NAME --time 1`,
+`--texture skin.png`, `--scale X,Y,Z`, `--rotate X,Y,Z`, `--move X,Y,Z` and
+`--explode FACTOR`. Export writes triangles only to OBJ, STL, glTF, GLB or
+USDA. It drops materials, UVs, rigging, lines and hierarchy.
+
+`inspect` reports bounds, surface area, edge counts and a geometry fingerprint
+in JSON. Unknown units are `null`; STL and OBJ do not imply millimetres.
+`check` prints the same report but exits nonzero without a nonzero volume
+estimate. It checks edge counts and winding using exactly coincident vertices,
+not intersections or manufacturability. `ring` estimates diameters, axial
+width and radial thickness for a straight circular band around Z, not a general
+jewelry design. `diff` compares preview coordinates without relying on vertex
+order. Materials, winding and animation are not part of the fingerprint;
+retessellation can change it. `render` writes a new quad PPM and refuses to
+overwrite an existing file. Its `--view` and `--mode` accept the same presets
+and display modes as the pin. `tree` returns all nodes and clip durations.
+`build` evaluates a native scene3d job and writes its requested exports,
+frames and `result.json` to a new directory. For example, from the repo root
+run the last command above, then `/modeling quad new-output/orrery.gltf`.
+A preview is not a lossless editor for any of the imported formats.
 
 For an export that changes while the agent works, use `/pin path/to/part.step`
 (or have the agent call `m.pin path/to/part.step` in an interactive script).
@@ -163,7 +341,10 @@ One fixed image area above the composer follows saves at that path, even
 between turns. Only the image changes: updates add no captions, revision
 labels or transcript entries. Ghostty and kitty draw real pixels; other
 terminals use half-block cells. Pin before exporting if you like. Missing or
-incomplete saves leave the last good image in place.
+incomplete STEP saves leave the last good image in place. After two seconds
+without a usable replacement the panel marks that preview stale. For other
+CAD formats, save by atomic replacement so partial files never appear. For
+models with external textures, materials or buffers, save the main file last.
 `/unpin` or `m.pin --clear` removes it. A pin follows files visible to this
 terminal, not unmerged edits in an isolated subagent workspace. Use ordinary
 image Markdown for a snapshot you want in the transcript.
@@ -179,7 +360,7 @@ The final frame stays visible.
 Pin again to replay or reconnect, or `/unpin` to stop.
 
 To try it, pin `/pin /tmp/bracket.step` and run
-`python3 examples/live-step/revisions.py bracket /tmp/bracket.step` from another
+`zig run examples/live-step/revisions.zig -- bracket /tmp/bracket.step` from another
 shell. The same demo also accepts `enclosure` and `knob`.
 
 ## Slash commands
@@ -221,7 +402,8 @@ shell. The same demo also accepts `enclosure` and `knob`.
   `/goal pause` waits for the current turn. `/goal resume` or `.` continues,
   `/goal` shows the goal, and `/goal clear` drops it. If the model is blocked
   on you, your next prompt continues the goal. It also pauses after a
-  provider error, two turns without a tool call, or 50 turns. The model
+  provider error, two turns without a tool call, 50 turns, or a
+  [spending limit](settings.md#spending-limits). The model
   normally judges completion itself, but an unresolved failed `m.verify`
   pauses a completion claim. Rerun the same label to resolve it.
 - `/goal --verify TEXT` also requires at least one fresh passing `m.verify`
@@ -242,9 +424,11 @@ shell. The same demo also accepts `enclosure` and `knob`.
   Separate up to eight requirements with semicolons or newlines. Cinnamon requires
   a fresh `m.verify goalN` per requirement and settles direct file checks
   locally as in evidence mode below. Missing, failed, stale and trivial checks
-  pause before model review. For other checks, one loopback Laya request asks
+  pause before model review. For other checks, one request to the configured
+  decision model asks
   whether each command exercises the requested behavior and whether the report
   accounts for it. Both scores must reach 0.7; this threshold is experimental.
+  The configured model may be remote; keep secrets out of commands and reports.
   `/eval` shows the first weak check or report gap; `/goal resume` continues.
   The reviewer receives the criteria, shell-expanded commands and final report,
   not stdout, source code or chat history. Keep secrets out of those fields.
@@ -280,17 +464,18 @@ shell. The same demo also accepts `enclosure` and `knob`.
   `/goal Verify registry creation; verify merge conflict detection`.
   The agent gets stable labels `goal1`, `goal2`, etc. `/goal` shows the
   latest check status for each. `m.verify goal1 COMMAND ...` must exit zero;
-  later observed edits (`m.edit`, `m.write`) or failed tool calls invalidate
+  later observed edits (`edit`, `write`, `patch`) or failed tool calls invalidate
   prior passes. Missing checks pause completion without a model call.
   For a direct file instruction such as `Update README.md` or `Delete old.txt`,
   cinnamon compares the original file, its state at check exit, and its current
   contents. Only simple relative regular files up to 16 MiB are supported;
   symlinks are not followed. A matching `test -s`, `test -f`, `test -e` or
   negated deletion check can be settled locally. Other checks use one batched
-  Laya request to judge relevance, not to establish that the command ran.
-  This sends criteria and shell-expanded check arguments, not stdout or the
-  final report. Keep secrets out of arguments. Requires a loopback HTTP Laya
-  endpoint; unavailable or truncated reviews pause. Checks survive pause and
+  request to the configured decision model to judge relevance, not to
+  establish that the command ran. This sends criteria and shell-expanded
+  check arguments, not stdout or the final report. Keep secrets out of
+  arguments. The configured model may be remote; unavailable or truncated
+  reviews pause. Checks survive pause and
   context compaction. An unfinished evidence goal follows its conversation
   through `/reload`, `/resume` and `cmn --continue`, even if the new shell
   lacks the flag. It reopens paused, with old passes marked stale. Run `/goal`
@@ -301,14 +486,23 @@ shell. The same demo also accepts `enclosure` and `knob`.
   raw shell writes may go unnoticed and a passing command may test too little.
 - `/autoresearch TEXT` improves something you can measure, such as
   `/autoresearch make the parser benchmark faster without breaking the tests`.
-  The model picks a metric and measures a baseline, then tries one idea at a
-  time, keeping only changes that beat the noise and pass the checks. It's told
-  to work on an `autoresearch/` branch in its own git worktree, and to log
-  every result, failures included, in `autoresearch.md` there. It runs on the
-  `/goal` loop, so steering, `pause`, `resume`, `clear`, Esc and the
-  50-turn pause work the same, and only one of the two can be active. Without a target
-  or limit in TEXT it keeps experimenting until it pauses. These rules are
-  instructions to the model, not a sandbox, and every turn uses tokens.
+  The model tracks one metric or several when there's a tradeoff (such as speed
+  vs memory), measures baselines with noise, then tries one idea at a time. It
+  logs structured results in `autoresearch.metrics` and runs `m.tradeoff` to
+  compute the Pareto frontier, keep/frontier/drop verdicts, and tradeoff
+  recommendations deterministically (deduplicating correlated metrics with at
+  least 4 eligible candidates, and capping `--charts` blocks at 40 rows while
+  retaining baseline, recommended, and frontier entries). It keeps clear wins
+  on an `autoresearch/`
+  branch in its own git worktree, saves non-dominated tradeoff versions on side
+  branches (`autoresearch/NAME-expN`), and logs every result, failures included,
+  in `autoresearch.md` there. When it finishes, it recommends one version and
+  lays out worthwhile alternatives as concrete parameter-to-outcome choices. It
+  runs on the `/goal` loop, so steering, `pause`, `resume`, `clear`, Esc and
+  the 50-turn pause work the same, and only one of the two can be active.
+  Without a target or limit in TEXT it keeps experimenting until it pauses.
+  These rules are instructions to the model, not a sandbox, and every turn uses
+  tokens.
 - `/wpm` shows the reply speed. Set it for this session with `/wpm 180`
   (30–600 words per minute), or use `/wpm 0` for instant output. Set
   `CINNAMON_WPM` to change the startup default of 180. Interactive replies
@@ -319,8 +513,12 @@ shell. The same demo also accepts `enclosure` and `knob`.
   Tab reaches the model roles. The highlighted model's thinking levels sit
   under the list, and Shift-Tab cycles them. `/model roles` starts at that list, and
   `/model review` starts at that role's picker.
-- `/usage` shows what fills the current context, then recorded token use,
-  including responses from the current session.
+- `/context` shows what fills the current context window.
+- `/usage` shows what's left of the plans you're signed in to and when each
+  limit resets, then recorded token use. Sessions warm the shared plan cache
+  in the background and label entries as `cached`, `checked ... ago`,
+  `checking…`, or `refreshing…`. Run `cmn usage` for recorded token history
+  alone (`--plans` adds plan limits).
 - `/login` picks a provider to sign in to, and `/login claude` goes straight
   to that provider's sign-in. Type to search the list; Ctrl-L there signs in
   again. Both use the same panel as `/settings`. If a saved
@@ -393,6 +591,56 @@ shell. The same demo also accepts `enclosure` and `knob`.
   your `.git`, and deletes them when the session ends. If it was killed, the
   next session in a repository does. `/reload` starts over, so earlier turns
   can't be undone after it, and `/diff` begins from there.
+- `/review` lists the layers subagents left for this project, with their age,
+  owner and changed files. Enter opens one as a diff. `y` accepts the hunk under
+  the cursor and `n` rejects it, each moving on to the next; `Y` and `N` decide
+  a whole file, Space or a click on `[ ]` toggles, Tab jumps to the next change
+  and ←/→ scroll long lines. Enter then lists what will be applied and asks
+  once more. No model request is made; the next prompt tells the model what you
+  applied and rejected. Paired `-`/`+` diff lines highlight changed words.
+  Press `c` from either the layer list or a diff to inspect lineage, frozen
+  layers, file policies and checkpoints, where `s` saves a checkpoint and `r`
+  rolls back to the selected checkpoint after confirmation.
+
+  Accepted hunks go through the same three-way merge as `m.vfs merge`. A hunk
+  that conflicts with a later edit in the project says so and can't be taken. If
+  a file changes after it was shown, or another program has it open for writing,
+  applying leaves that one alone and asks you to look again. An edit that lands
+  in the middle of applying is put back, or kept beside the file as
+  `NAME.cinnamon-kept-…`. Your filesystem has to support atomic swaps and leases.
+  Permissions are kept, and new files get theirs from the layer. Additions,
+  deletions, binary files and permission changes are taken whole. Symlinks, hard
+  links, files over 64 MB and anything covered by a layer's file policy have to
+  be copied by hand. Ignored files are only counted, since they're often caches
+  or keys; `cinnamon-vfs diff ID` lists them. Each submodule is asked about its
+  own. Where Git can't say, as in a submodule that isn't checked out, changes are
+  named but can't be opened or taken.
+
+  If a review is killed halfway through a file, the next look at that layer
+  finishes the job, and so does destroying it by any means. An edit of yours that
+  was being swapped just then gets a `.cinnamon-kept-…` name, which is shown until
+  you remove it. After a restart the layer is gone from `/tmp`, so look for a
+  `.cinnamon-merge-…` file yourself.
+
+  **Live layers** (from `--vfs`, the usual kind in Git) kept no copy of the files
+  they started from, only each one's inode and change time. A file that still
+  has both, in the same folder, is its own baseline and can be reviewed by hunk.
+  Any other is view only and says why, including the rest of a file you applied
+  part of, even after `/undo`. So is the whole layer if an older cinnamon made
+  it, the clock was changed or the computer restarted since, or the project
+  isn't on ext4, XFS or Btrfs. On tmpfs, a program that has a file mapped into
+  memory can change it without changing its times. In a very large project that
+  also goes for files there was no time to note. Snapshot layers (`--source`,
+  `--snapshot`) don't have these limits.
+
+  Applying is undone with `/undo` like a turn, in a Git repository, except for
+  what `/undo` keeps no copy of, such as untracked files over 10 MB. The question
+  and the result say when that's so. Rejecting
+  changes nothing: the layer stays as it is, and `/review` offers the same hunks
+  again. `d` in the list destroys a layer for good, after asking. One a subagent
+  is still using is listed but stays shut, and one made inside another layer
+  has to be reviewed there. Needs Linux, Bubblewrap,
+  Python 3 and Git.
 - `/reload` restarts into the cinnamon binary now on disk, in the same terminal
   and with the conversation, its model, and your prompt history intact. When
   working on cinnamon itself, run `!zig build --release=small`, then `/reload`.
@@ -425,7 +673,8 @@ passed on the command line or piped in are still sent to the model as written.
 
 A `chart` fence in a reply draws as horizontal bars. The model is told to use
 one when you ask for metric results or it compares measurements, and
-`/autoresearch` asks for one with the results so far after each kept change:
+`/autoresearch` asks for one per metric with the results so far after each kept
+change or saved frontier version:
 
 ````
 ```chart
@@ -446,3 +695,122 @@ start at zero, a chart holds up to 40, and all share one unit. Narrow
 terminals drop the notes, then the changes. A chart that still
 doesn't fit, or doesn't parse, stays as source. Headless output keeps the
 source too.
+
+## Comparison tables
+
+A Markdown table with a field column and two or more columns of marks draws as
+a comparison. The model is told to use one when it compares options:
+
+```md
+| Field | A | B |
+|---|---|---|
+| Works today | ✓ | ✗ needs work |
+| Readable elsewhere | ✓ | ◐ source only |
+```
+
+`✓` is green, `◐` yellow for partial and `✗` red, centred unless the table sets
+an alignment. Notes after the marks fold into a `▸ 2 notes` row under the
+table. Click it to show them in their cells, and again to hide them. With
+`CINNAMON_MOUSE=0` the notes always show. Tables with a single status column,
+or with other values among the marks, keep their text in view. As with write
+cards, a table that has moved into the terminal's own scrollback can't be
+opened there. Headless output keeps the Markdown.
+
+## Keys and passwords in the composer
+
+Paste an API key into the composer and it shows as a lock with the kind of key,
+such as `🔒 GitHub token`. The model gets a marker instead of the value:
+
+    [Secret GitHub token, hidden; scripts can use $SECRET_7F3A2C]
+
+Scripts find the real value in that variable, so "put this key in `.env`" still
+works. If a value turns up in a script's output, it's swapped for the marker
+before the model sees it. Backspace removes a lock in one step. A key you type is
+hidden when you press Enter, and a `!` command runs with the real value.
+
+cinnamon recognizes the key formats of common services, private key blocks, JSON
+web tokens, passwords in URLs, and values assigned to names like `API_KEY` or
+`password`. It can miss a secret that looks like an ordinary word, so check for the
+lock before you press Enter.
+
+Values stay in memory. They aren't in prompt history, saved conversations or
+traces. `/reload` keeps them, but once cinnamon exits you need to paste the key
+again, even after `/resume`.
+
+This guards against accidents. It isn't a sandbox: scripts and subagents have the
+real value, and one that encodes it or sends it somewhere isn't stopped. It covers
+what you enter in the composer, not `-p`, piped input or prompts from other clients. Muse Code gets
+the variables but runs its own tools, so their output isn't checked. Antigravity
+may not get the variables at all.
+
+Turn it off with **Hide secrets** in `/settings`, or
+`cmn settings set secrets off`.
+
+## Keys that already live somewhere
+
+You don't have to paste a key that's in `.env` or a password manager. Say where
+it is, or just name it, and cinnamon fetches it for the one command that needs it:
+
+    m.secret run STRIPE_KEY -- bash -c 'curl -u "$STRIPE_KEY:" https://api.stripe.com/v1/balance'
+
+The model works with names and places, never values. It has four commands for this:
+
+- `m.secret search stripe` finds keys by any words in their name or place. It looks
+  through the project's env files, your saved keys and the environment. Only when
+  nothing there matches does it look in `pass` and 1Password, which may ask you to
+  unlock it.
+- `m.secret save NAME=SOURCE` keeps a key for every project. Paste a key and say "save
+  this as `GITHUB_TOKEN`". It goes into your desktop keyring, through `secret-tool`,
+  or as plain text into a file only you can read when there's no keyring. The
+  answer says which. `--to .env` puts it in a project's env file instead, with a
+  warning if Git doesn't ignore that file. An existing key stays unless `--replace`
+  is given.
+- `m.secret run NAME -- COMMAND` gives one command the key.
+- `m.secret list` shows every name and place nearby.
+
+A bare name is looked up in the current folder's `.env.local`, `.env`, `.dev.vars` and
+`.envrc`, then in the folder cinnamon started in, then among your saved keys, then in
+the environment. A key can also name its source:
+
+- `NAME=apps/api/.env`, or `NAME=apps/api/.env#OTHER_NAME`
+- `NAME=op://Vault/item/field` for 1Password, through `op`
+- `NAME=pass:entry` for the first line of a `pass` entry
+- `NAME=keyring:service=github,user=me` for the desktop keyring, through `secret-tool`
+- `NAME=file:PATH` and `NAME=env:OTHER_NAME`
+- `NAME=-`, for `save` only, reads the value from a pipe, as in
+  `openssl rand -hex 32 | m.secret save SESSION_SECRET=- --to .env`
+
+Saved keys are listed in `~/.config/cinnamon/secrets.env`, which you can edit. It takes
+the same sources:
+
+    GITHUB_TOKEN=op://Private/GitHub/token
+    NPM_TOKEN=keyring:service=npm
+
+A project's `.env` can hold `op://` references too.
+
+Values from env files anywhere in the project, and from exported variables with
+names like `API_KEY`, are replaced in script output, so `cat .env` shows markers. So
+is any value `m.secret` has fetched. Base64, hex, URL-encoded and JSON-escaped copies
+are caught too, and so are long pieces of a key left by truncated or wrapped output.
+Each request is checked once more just before it's sent, which covers text that
+didn't come from a script, such as `AGENTS.md` or a background job's message.
+`write`, `edit` and `patch` refuse text that would put a marker in place of a
+key. This works in the composer, with `-p`, for subagents and over ACP. Turning
+**Hide secrets** off stops the automatic part; `m.secret` still hides what it fetches.
+
+Some things still get through:
+
+- Values under 8 characters or as simple as `postgres` aren't hidden, because that
+  would garble ordinary output. `m.secret` says so when it fetches one.
+- A key in an env file is recognized by a name like `..._KEY` or `..._TOKEN`, or by a
+  known format. One under a name like `STRIPE=` can show until `m.secret` fetches it.
+- Pieces shorter than 8 to 16 characters, depending on the key's length, stay visible.
+- A script can defeat this on purpose, by reversing or encrypting a key, or by sending
+  it somewhere itself.
+- Env files outside the project are hidden only when their path is in the script, or
+  after `m.secret` has used them. Within it, dependency and hidden folders aren't
+  searched, nor anything past 20,000 entries or six levels down. Other files that hold
+  keys, such as `~/.aws/credentials`, aren't searched at all.
+- A key `m.secret` fetched from a password manager is forgotten when cinnamon exits. If
+  a script saved it outside an env file, a later session can show it.
+- Muse Code and Antigravity run their own tools, so this doesn't cover them.

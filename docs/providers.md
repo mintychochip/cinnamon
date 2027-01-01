@@ -11,17 +11,25 @@
     cmn models groq          # ask the endpoint what it offers
     cmn --provider chatgpt -m gpt-6.2-sol
 
-`cmn providers` lists all 38 providers, their sign-in methods and key
+`cmn providers` lists all 40 providers, their sign-in methods and key
 environment variables. `cmn login` accepts a provider number or ID and
 makes that provider the default, settings included.
 
 - **Account sign-in:** `claude`, `chatgpt`, `copilot`, `openrouter`.
   OpenRouter also accepts an API key.
-- **API key:** `anthropic`, `openai`, `google`, `xai`, `deepseek`, `mistral`,
-  `groq`, `cerebras`, `together`, `fireworks`, `nvidia`, `huggingface`,
+- **API key:** `opencode-go`, `anthropic`, `openai`, `google`, `xai`,
+  `deepseek`, `mistral`, `groq`, `cerebras`, `together`, `fireworks`,
+  `nvidia`, `huggingface`,
   `moonshot`, `zai`, `baseten`, `deepinfra`, `inception`, `minimax`,
   `nebius`, `novita`, `ollama-cloud`, `ovhcloud`, `sambanova`, `scaleway`,
-  `siliconflow`, `venice`, `vercel`, `muse`, `stepfun`, `stepfun-plan`. Enter a key at the hidden prompt or
+  `siliconflow`, `venice`, `vercel`, `muse`, `stepfun`, `stepfun-plan`.
+  Choosing one interactively prints its official API-key page and opens it
+  in your browser (`--manual` prints it without opening). In `/login` or
+  `/settings`, `Ctrl-O` reopens the page and `Ctrl-A` asks cinnamon to
+  create and capture a key through the browser extension over its private
+  socket (`m.browser capture-key`) without showing the key to the model,
+  when another provider is signed in and the extension is connected.
+  Enter a key at the hidden prompt or
   set the variable shown by `cmn providers`.
 - **Local:** `ollama`, `lmstudio`, `llamacpp`. `/model` lists the
   models the server actually has. For a server that requires a bearer
@@ -36,16 +44,37 @@ mid-turn waits for the turn to end. `cmn login muse-code` uses the sign-in
 
 `antigravity` works the same way for a Google Antigravity plan, through the
 installed and unmodified `agy` command. A session keeps one `agy acp` process
-open and talks to it over the Agent Client Protocol. When agy wants to run or
-change something its own settings don't already allow, cinnamon shows the request
-with Deny selected, so Enter alone never approves. `-p`, `--json` and
-subagents use agy's headless mode instead, where agy refuses whatever would
-need approval; add rules under `permissions.allow` in agy's settings for
-those. `cmn login antigravity` uses the sign-in `agy` already has, or
-starts one, and `cmn models antigravity` lists each model once, since
+open and talks to it over the Agent Client Protocol; `-p`, `--json` and
+subagents use agy's headless mode instead.
+
+What agy does without asking is the `agy-approval` setting, or the Antigravity
+row in `/settings`:
+
+- `full` (default) runs every command and edit, through agy's own
+  `--dangerously-skip-permissions`. agy may skip its `PreToolUse` hooks here.
+- `auto` is agy's Auto mode, which runs edits and commands it judges safe
+  and asks about the rest.
+- `ask` leaves it to the permission rules in agy's own settings.
+
+In a session, cinnamon shows each request with Deny selected, so Enter alone
+never approves. A change applies from agy's next turn and keeps the
+conversation.
+
+When agy has a question for you, it comes up in the composer like one of
+cinnamon's own: pick a choice, toggle multiple choices with Space when
+allowed, or type another answer, and Esc skips it. Unsupported form
+schemas stay in agy's reply, for you to answer in your next message.
+
+Don't count on `ask` or `auto` outside a session. With `-p`, `--json` and
+subagents there is nobody to ask, and agy 1.6.7 ran ordinary shell commands
+under both.
+
+    cmn settings set agy-approval auto
+
+`cmn login antigravity` uses the sign-in `agy` already has, or starts one, and `cmn models antigravity` lists each model once, since
 `--thinking` picks the level. `/model` offers the same list with each
-model's levels, and moving between them keeps the conversation. `/usage`
-shows agy's own count of the context and what's left of the plan; Gemini
+model's levels, and moving between them keeps the conversation. `/context`
+shows agy's own count of the context and `/usage` what's left of the plan; Gemini
 models and the others have separate limits, and a role set to `auto` treats
 them that way.
 
@@ -54,12 +83,21 @@ permit wrapping the unmodified harness in another interface over ACP, headless
 mode, and calling it as a subagent. They forbid using Antigravity credentials
 outside agy, bypassing agy, using it as a raw model behind another agent loop,
 and sharing an account. So agy runs its own loop, tools and prompt; cinnamon
-never reads its credentials, never passes `--dangerously-skip-permissions`,
-and doesn't offer `--no-tools` or `--serve` with it. For Gemini models with
-cinnamon's own tools, use `google` with an API key.
+never reads its credentials and doesn't offer `--no-tools` or `--serve` with
+it. For Gemini models with cinnamon's own tools, use `google` with an API key.
 
 `muse` reaches the same models with cinnamon's own tools, through Meta's
 pay-as-you-go Model API and a key from dev.meta.ai.
+
+`mistral-vibe` runs the installed `vibe-acp` command over the Agent Client
+Protocol (`MISTRAL_VIBE_ACP` overrides the executable), keeping its session warm
+across turns and reusing Vibe's own Mistral AI Studio login. `cmn login
+mistral-vibe` checks `vibe-acp` (or runs `vibe --setup`), and `cmn models
+mistral-vibe` lists the models and thinking levels reported by `vibe-acp`.
+`MISTRAL_VIBE_APPROVAL` accepts `allow` (default), `ask`, or `deny`. Like
+`antigravity` and `muse-code`, Vibe runs its own tools and doesn't offer
+`--no-tools` or `--serve`; for Mistral models with cinnamon's own tools, use
+`mistral` with `MISTRAL_API_KEY`.
 
 `stepfun` is StepFun's pay-as-you-go API and `stepfun-plan` its Step Plan
 subscription. They use the international site; an account from the China
@@ -68,6 +106,26 @@ site needs its own endpoint, which the sign-in remembers:
     cmn login stepfun --base-url https://api.stepfun.com/v1
     cmn login stepfun-plan --base-url https://api.stepfun.com/step_plan/v1
 
+`opencode-go` spends an OpenCode Go subscription. Go has no sign-in of its
+own here, so create a personal API key in a Console workspace that's
+subscribed to Go, then run `cmn login opencode-go` or set
+`OPENCODE_API_KEY`. OpenCode's gateway serves every Go text model over chat
+completions and translates the rest, so its GLM, Kimi and DeepSeek models
+sit in `/model` beside the Claude, GPT and Gemini ones; the decision and
+embedding models stay out, since neither can hold a conversation. The
+catalog also names each model's context window and thinking levels, and
+those published levels win over cinnamon's table.
+
+Go requires every request to name its conversation in `x-opencode-session`,
+and it routes and reuses its prompt cache by that name. A tool loop,
+compaction and a hedge fallback therefore keep the conversation they serve,
+while a subagent and a new conversation in the same session get their own.
+`/usage` shows the 5-hour, weekly and monthly meters, and a role set to
+`auto` treats a nearly spent allowance as it would Claude's. Some models
+still need a workspace privacy setting before they'll answer — DeepSeek and
+LongCat want **Global** regions, and Beam Contributor trains on requests —
+so a refusal there is OpenCode's to explain.
+
 Every hosted provider has a default model. For example, after
 `cmn login nvidia`, run `cmn` to use `qwen/qwen4-35b-a3b`.
 `--model` overrides `CINNAMON_MODEL`, then the model in settings, then the
@@ -75,8 +133,11 @@ model saved by `cmn login <provider> --model NAME`, then the provider
 default.
 
 Underneath there are three wire protocols — Anthropic Messages, OpenAI
-Responses and chat completions — so subscriptions run tools properly
-rather than through a compatibility shim. Credentials live in
+Responses and chat completions — so Claude and ChatGPT run tools in
+their own protocol rather than through a compatibility shim. Gateways
+like OpenRouter and OpenCode document chat completions for everything
+they carry and translate behind it, so cinnamon takes them at their word.
+Credentials live in
 `~/.config/cinnamon/auth.json` at 0600, written atomically, and keys never
 travel in argv. A custom `--base-url` never receives a catalog
 credential, though `login <provider> --base-url` can point a saved key at
@@ -126,8 +187,9 @@ has `max` and no `xhigh`, GLM-5.3 and Kimi K3 can't turn thinking off,
 Mercury starts at `instant`, Novita only switches it on or off, and
 OVHcloud and LM Studio document no control at all. Where a catalog
 publishes a model's levels — Anthropic, ChatGPT, Copilot, DeepSeek,
-Mistral, OpenRouter, Hugging Face, Vercel and Venice do — the published
-set wins over cinnamon's table, in `/model` and in the session, so a model
+Mistral, OpenRouter, OpenCode, Hugging Face, Vercel and Venice do —
+the published set wins over cinnamon's table, in `/model` and in the
+session, so a model
 that gains a level overnight offers it that morning. A level a model
 doesn't have is an error before any request, and it lists the ones it does.
 

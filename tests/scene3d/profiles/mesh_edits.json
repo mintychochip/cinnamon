@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh","id":"diagonal","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0]],"faces":[[0,1,2,3]]},
+    {"op":"topology","id":"diagonal","mode":"triangulate"},
+    {"op":"mesh","id":"reverse","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0]],"faces":[[0,1,2],[0,2,3]]},
+    {"op":"topology","id":"reverse","mode":"flip_normals","faces":[1]},
+    {"op":"mesh","id":"fan","vertices":[[0,0,1],[3,0,1],[3,2,1],[1,3,1],[0,1,1]],"faces":[[0,1,2,3,4]]},
+    {"op":"topology","id":"fan","mode":"poke"},
+    {"op":"mesh","id":"detach","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0],[4,1,1]],"faces":[[0,1,2],[0,2,3],[2,1,4]]},
+    {"op":"topology","id":"detach","mode":"split","faces":[0,1]},
+    {"op":"mesh","id":"copy","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0],[4,1,1]],"faces":[[0,1,2],[0,2,3],[2,1,4]]},
+    {"op":"topology","id":"copy","mode":"duplicate","faces":[0,1]},
+    {"op":"mesh","id":"outward","vertices":[[0,0,0],[2,0,0],[0,3,0],[0,0,1]],"faces":[[0,3,1],[1,2,3],[2,3,0],[0,1,2]]},
+    {"op":"topology","id":"outward","mode":"recalc_normals"},
+    {"op":"mesh","id":"seam","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0],[0,0,0],[3,2,0]],"faces":[[0,1,2],[4,5,3]]},
+    {"op":"topology","id":"seam","mode":"weld","distance":0.0001},
+    {"op":"mesh","id":"join","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0]],"faces":[[0,1,2],[0,2,3]]},
+    {"op":"topology","id":"join","mode":"dissolve","edges":[[0,2]]},
+    {"op":"mesh","id":"cap","vertices":[[0,0,0],[2,0,0],[0,3,0],[0,0,1]],"faces":[[0,1,3],[1,2,3],[2,0,3]]},
+    {"op":"topology","id":"cap","mode":"fill_holes"}
+  ],
+  "inspect": [
+    {"id":"diagonal","frame":1,"outputs":["mesh","counts"]},
+    {"id":"reverse","frame":1,"outputs":["mesh","counts"]},
+    {"id":"fan","frame":1,"outputs":["mesh","counts"]},
+    {"id":"detach","frame":1,"outputs":["mesh","counts"]},
+    {"id":"copy","frame":1,"outputs":["mesh","counts"]},
+    {"id":"outward","frame":1,"outputs":["mesh","counts"]},
+    {"id":"seam","frame":1,"outputs":["mesh","counts"]},
+    {"id":"join","frame":1,"outputs":["mesh","counts"]},
+    {"id":"cap","frame":1,"outputs":["mesh","counts"]}
+  ]
+}

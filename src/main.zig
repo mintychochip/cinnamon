@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("platform");
 const tui = @import("tui");
 const Io = std.Io;
 const auth = @import("provider/auth.zig");
@@ -10,6 +11,9 @@ const plugins_mod = @import("config/plugins.zig");
 const Trace = @import("core/trace.zig");
 const usage_mod = @import("core/usage.zig");
 const analyze = @import("core/analyze.zig");
+const replay = @import("core/replay.zig");
+const spending = @import("core/spending.zig");
+const secrets = @import("ui/secrets.zig");
 const settings_mod = @import("config/settings.zig");
 const Settings = settings_mod.Settings;
 const Agent = @import("agent/agent.zig").Agent;
@@ -24,11 +28,13 @@ const pick = @import("config/pick.zig");
 const decide = @import("tools/decide.zig");
 const browser = @import("browser/browser.zig");
 const lsp = @import("tools/lsp.zig");
+const mcp = @import("tools/mcp/root.zig");
 const browser_install = @import("browser/browser_install.zig");
 const term = @import("tools/term.zig");
 const inbox_mod = @import("agent/inbox.zig");
 const watch = @import("ui/watch.zig");
 const snapshot = @import("core/snapshot.zig");
+const sandbox = @import("tools/sandbox.zig");
 const acp = @import("agent/acp.zig");
 const max_window_query = 64 * 1024;
 const max_system_file = 1024 * 1024;
@@ -40,11 +46,14 @@ pub const panic = std.debug.FullPanic(interrupt.panic);
 
 const usage =
     \\usage: cmn [options] [prompt...]
-    \\       cmn login [provider] [--manual] [--model NAME]
+    \\       cmn login [provider] [--manual] [--model NAME]  (--manual prints URL without opening browser)
     \\       cmn login <provider> --api-key - | --api-key-env VAR
     \\       cmn logout <provider> | providers | models [provider]
-    \\       cmn usage [--json]
+    \\       cmn usage [--plans] [--json]
     \\       cmn trace analyze [--last N] [--json]
+    \\       cmn trace list [--all] [--last N] [--json]
+    \\       cmn trace replay [RUN] [--full] [--json]
+    \\       cmn trace capture [--redact] [--raw] [--out PATH] <RUN|PATH>
     \\       cmn modes [provider] | thinking [provider]
     \\       cmn extensions | plugins
     \\       cmn acp [--provider ID] [--model NAME] [--thinking LEVEL]
@@ -52,6 +61,9 @@ const usage =
     \\       cmn browser install | uninstall
     \\       cmn lsp [install [language...]]
     \\       cmn lsp rename [--apply] PATH LINE COLUMN NEW_NAME
+    \\       cmn mcp [list [SERVER]] | remove NAME
+    \\       cmn mcp add NAME [options] URL | -- COMMAND [ARG...]
+++ "\n       " ++ @import("tools/modeling.zig").usage ++ "\n" ++
     \\       cmn terminal [name]
     \\       cmn inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]
     \\       cmn settings [list] | get <key> | set <key> <value> | unset <key>
@@ -66,8 +78,17 @@ const usage =
     \\      --json             one JSON event per line on stdout
     \\      --no-tools         disable all tools and AGENTS.md context (single turn)
     \\      --system-file PATH replace the system prompt from PATH (implies --no-tools)
+    \\      --sandbox          commands can write only in the project and a private /tmp,
+    \\                         and Git repositories are read-only: commit outside it;
+    \\                         new files and repositories they leave in the project
+    \\                         can still run something outside it later
+    \\      --no-sandbox       ignore a saved sandbox setting for this run
+    \\      --sandbox-network on|off
+    \\                         network for sandboxed commands (on by default)
     \\      --json-object      request JSON object output where supported
     \\      --max-tokens N     cap output tokens (e.g. 4096)
+    \\      --limit-tokens N   stop a -p, --json or goal run after N tokens (500k, 2m)
+    \\      --limit-cost USD   the same in dollars, where the model's price is known
     \\      --no-thinking      the same as --thinking off
     \\      --serve            persistent headless JSONL mode on stdin/stdout (implies --no-tools --json)
     \\      --provider ID      claude, chatgpt, copilot, groq, … (cmn providers)
@@ -87,14 +108,20 @@ const usage =
     \\Signing in makes a provider the default. cmn settings saves provider,
     \\model, endpoint, protocol, isolation and tracing defaults; flags and
     \\environment variables win for one run, and credentials aren't settings.
-    \\cmn usage reports provider-reported token counts recorded locally; it
-    \\doesn't show a provider's remaining quota. CINNAMON_TRACE=0 or trace off
-    \\in settings turns recording off. Trace analysis shows the 20 most recently
-    \\active tasks by default; use --last N to select up to 1000.
+    \\cmn usage reports provider-reported token counts recorded locally; add
+    \\--plans to include remaining provider quotas, like /usage in a session.
+    \\CINNAMON_TRACE=0 or trace off in settings turns recording off. Trace analysis shows the 20 most recently
+    \\active tasks by default; use --last N to select up to 1000. Trace replay
+    \\shows a timeline of the latest run in this directory, or of RUN from cmn
+    \\trace list, and where it lost time. --full adds scripts and their output,
+    \\which can hold secrets. Trace capture exports a run or JSONL trace file
+    \\as a redacted JSON fixture (pass --raw to skip redaction, --out PATH to
+    \\write atomically).
     \\
-    \\Commands the model runs are not sandboxed and are not confirmed.
+    \\Commands the model runs are not confirmed, and not sandboxed without
+    \\--sandbox or cmn settings set sandbox on.
     \\
-    \\exit status: 0 done, 1 failed, 2 usage, 130 interrupted
+    \\exit status: 0 done, 1 failed, 2 usage, 3 spending limit, 130 interrupted
     \\
 ;
 
@@ -114,7 +141,10 @@ const Options = struct {
     agent_thinking: ?thinking.Level = null,
     no_tools: bool = false,
     json_object: bool = false,
+    sandbox: ?bool = null,
+    sandbox_network: ?sandbox.Network = null,
     max_tokens: ?u32 = null,
+    limit: spending.Cap = .{},
     serve: bool = false,
     /// Driven by another program over the Agent Client Protocol.
     acp: bool = false,
@@ -131,6 +161,8 @@ const Options = struct {
 
 const commands = [_][]const u8{ "login", "logout", "providers", "models" };
 
+const renewal_ms = 60_000;
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -145,7 +177,7 @@ pub fn main(init: std.process.Init) !u8 {
     // child agents can't drift into the other arm halfway through a run.
     const harness_name = init.environ_map.get("CINNAMON_HARNESS") orelse "a";
     const harness = std.meta.stringToEnum(script.Harness, harness_name) orelse
-        return usageError(err, "CINNAMON_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_native, sread_tool, sread_slim, quant, web_vector, web_decide), not {s}", .{harness_name});
+        return usageError(err, "CINNAMON_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_native, sread_tool, sread_slim, quant, web_full, web_vector, web_decide), not {s}", .{harness_name});
 
     if (init.environ_map.get("CINNAMON_SKILLS")) |name| if (std.meta.stringToEnum(settings_mod.Skills, name) == null)
         return usageError(err, "CINNAMON_SKILLS must be project, all, or off, not {s}", .{name});
@@ -176,12 +208,22 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (first) |word| if (eql(word, "browser"))
         return browser_install.run(arena, io, init.environ_map, out, err, args.next() orelse "");
+    if (first) |word| if (eql(word, "modeling")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |arg| try rest.append(arena, arg);
+        return @import("tools/modeling.zig").run(init.gpa, io, out, err, rest.items);
+    };
     if (first) |word| if (eql(word, "lsp")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
         if (rest.items.len > 0 and eql(rest.items[0], "rename"))
             return lsp.runRename(init.gpa, arena, io, init.environ_map, out, err, rest.items[1..]);
         return lsp.run(arena, io, init.environ_map, out, err, rest.items);
+    };
+    if (first) |word| if (eql(word, "mcp")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |arg| try rest.append(arena, arg);
+        return mcp.cli(init.gpa, arena, io, init.environ_map, out, err, rest.items);
     };
     if (first) |word| if (eql(word, "terminal")) return term.attach(arena, io, init.environ_map, args.next() orelse "shared") catch |e| {
         const why = switch (e) {
@@ -203,7 +245,14 @@ pub fn main(init: std.process.Init) !u8 {
 
     // Local reports do not load credentials or read stdin.
     if (first) |word| if (eql(word, "trace")) {
-        if (!eql(args.next() orelse "", "analyze")) return usageError(err, "expected trace analyze [--last N] [--json]", .{});
+        const report = args.next() orelse "";
+        if (eql(report, "replay") or eql(report, "list") or eql(report, "capture")) {
+            var rest: std.ArrayList([]const u8) = .empty;
+            try rest.append(arena, report);
+            while (args.next()) |arg| try rest.append(arena, arg);
+            return replay.run(init.gpa, arena, io, init.environ_map, out, err, rest.items);
+        }
+        if (!eql(report, "analyze")) return usageError(err, "expected trace replay, trace list, trace capture or trace analyze", .{});
         var last: usize = 20;
         var as_json = false;
         while (args.next()) |arg| {
@@ -218,8 +267,9 @@ pub fn main(init: std.process.Init) !u8 {
     };
     if (first) |word| if (eql(word, "usage")) {
         var as_json = false;
+        var with_plans = false;
         while (args.next()) |arg| {
-            if (eql(arg, "--json")) as_json = true else return usageError(err, "unexpected argument {s}", .{arg});
+            if (eql(arg, "--json")) as_json = true else if (eql(arg, "--plans")) with_plans = true else return usageError(err, "unexpected argument {s}", .{arg});
         }
         const path = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
             error.NoStateDirectory => {
@@ -229,6 +279,19 @@ pub fn main(init: std.process.Init) !u8 {
             },
             else => return e,
         };
+        if (with_plans) {
+            const plans_mod = @import("provider/plans.zig");
+            var plan_auth = try auth.Auth.init(init.gpa, arena, io, init.environ_map);
+            defer plan_auth.deinit();
+            var saved_settings = try Settings.init(arena, io, init.environ_map);
+            saved_settings.load() catch {};
+            const current = saved_settings.provider orelse "";
+            const ids = try plans_mod.signedIn(arena, &plan_auth.store, init.environ_map, current);
+            const list = try plans_mod.load(init.gpa, arena, io, init.environ_map, ids);
+            if (as_json) return usage_mod.runJsonWithPlans(init.gpa, arena, io, out, err, path, list);
+            try usage_mod.writePlansText(arena, out, list, plans_mod.clock(io));
+            try out.flush();
+        }
         return usage_mod.run(init.gpa, arena, io, out, err, path, if (as_json) .json else .text);
     };
 
@@ -282,12 +345,13 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer a.deinit();
 
-    // `/usage` asks for the model's context limit in a child it can abandon.
+    // `/context` asks for the model's context limit in a child it can abandon.
     if (first) |word| if (eql(word, "--cinnamon-window")) {
         var in_buf: [4096]u8 = undefined;
         var in = Io.File.stdin().readerStreaming(io, &in_buf);
         const text = try in.interface.allocRemaining(arena, .limited(max_window_query));
         const query = try std.json.parseFromSliceLeaky(auth.WindowQuery, arena, text, .{});
+        if (query.timeout_ms > 0) @import("agent/window.zig").confine(query.parent, query.timeout_ms);
         const models = a.fetchJson(query.url, .{ .headers = query.headers, .user_agent = query.user_agent }) catch return 1;
         const window = auth.contextWindow(models, query.model) orelse auth.contextWindow(models, query.base_model);
         if (window) |n| try out.print("{d}\n", .{n});
@@ -302,6 +366,14 @@ pub fn main(init: std.process.Init) !u8 {
         }
         try out.flush();
         return 0;
+    };
+
+    if (first) |word| if (eql(word, "--cinnamon-price")) {
+        var in_buf: [4096]u8 = undefined;
+        var in = Io.File.stdin().readerStreaming(io, &in_buf);
+        const query = try std.json.parseFromSliceLeaky(auth.WindowQuery, arena, try in.interface.allocRemaining(arena, .limited(max_window_query)), .{});
+        const models = a.fetchJson(query.url, .{ .headers = query.headers, .user_agent = query.user_agent }) catch return 1;
+        return spending.printPrice(out, models, query.model);
     };
 
     if (first) |word| if (eql(word, "--cinnamon-catalog")) {
@@ -319,8 +391,25 @@ pub fn main(init: std.process.Init) !u8 {
         return decide.printKind(&a, &saved, out);
     };
 
+    // A session that opened with an expired sign-in renews it here, so the
+    // composer never waits on the network. The limit is there because a
+    // silent server would otherwise hold the credential lock for good.
+    if (first) |word| if (eql(word, "--cinnamon-renew")) {
+        @import("agent/window.zig").limitTime(renewal_ms);
+        const def = auth.find(args.next() orelse return 2) orelse return 2;
+        _ = a.resolveDefinition(def, "placeholder", null) catch |e| switch (e) {
+            error.Auth => {
+                try err.writeAll(a.message);
+                try err.flush();
+                return 1;
+            },
+            else => return e,
+        };
+        return 0;
+    };
+
     // A subscription's use, asked for by a picker that can stop waiting.
-    if (first) |word| if (eql(word, "--cinnamon-limits")) return pick.printLimit(&a, args.next() orelse return 2, out);
+    if (first) |word| if (eql(word, "--cinnamon-plan")) return @import("provider/plans.zig").print(&a, args.next() orelse return 2, out);
 
     if (first) |word| for (commands) |command| if (eql(word, command)) {
         var ui: login.Ui = .{ .out = out, .err = err, .io = io, .arena = arena };
@@ -356,6 +445,12 @@ pub fn main(init: std.process.Init) !u8 {
         try out.flush();
         return 0;
     }
+    // A subagent's parent has already checked.
+    if (!options.no_tools and !options.agent and options.reload == null) if (try platform.bashProblem(arena, io)) |problem| {
+        try err.print("{s}\n", .{problem});
+        try err.flush();
+        return 1;
+    };
     if (!try loadSettings(&saved, err)) return 1;
     // The flags carry the parent's selection; the role goes over it.
     var moved = false;
@@ -411,6 +506,20 @@ pub fn main(init: std.process.Init) !u8 {
         }
         const fd = std.fmt.parseInt(i32, arg, 10) catch return usageError(err, "--cinnamon-reload is internal; use /reload", .{});
         carried = reload.load(arena, io, fd) catch return usageError(err, "--cinnamon-reload is internal; use /reload", .{});
+    }
+
+    // Before any prompt is read, so a sandbox that can't start costs nothing.
+    // An editor's `!` commands run even without tools.
+    if (!options.no_tools or options.acp) if (try startSandbox(arena, io, init.environ_map, &options, &saved)) |why| {
+        sandbox.finish(io);
+        try err.print("cinnamon: no commands can run, because the sandbox can't start: {s}\n", .{why});
+        try err.flush();
+        return 1;
+    };
+    @import("tools/memguard.zig").setProcessEnv(init.environ_map);
+    defer {
+        @import("tools/memguard.zig").finishSession(io);
+        sandbox.finish(io);
     }
 
     const stdin_tty = try Io.File.stdin().isTty(io);
@@ -502,6 +611,7 @@ pub fn main(init: std.process.Init) !u8 {
     // An expired sign-in is something /login fixes, so an interactive
     // session opens anyway and connects once there's a working provider.
     var problem: ?[]const u8 = null;
+    a.defer_renewal = interactive;
     const config = a.resolve(if (carried != null and carried.?.pinned != null) carried.?.pinned.? else saved.choose(options.choice)) catch |e| switch (e) {
         error.Auth => if (interactive and !a.mode_rejected and !a.thinking_rejected and (carried != null or fixableInside(options.choice, init.environ_map))) signed_out: {
             problem = a.message;
@@ -517,6 +627,7 @@ pub fn main(init: std.process.Init) !u8 {
         },
         else => return e,
     };
+    a.defer_renewal = false;
     var provider = provider_mod.Provider.init(init.gpa, arena, io, config) catch
         return usageError(err, "invalid endpoint: {s}", .{config.endpoint});
     defer provider.deinit();
@@ -531,7 +642,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer output.deinit();
     var servers: lsp.Pool = .{ .gpa = init.gpa, .io = io, .env = init.environ_map };
     defer servers.stop();
-    if (interactive and !eql(init.environ_map.get("CINNAMON_LSP") orelse "", "0")) output.servers = &servers;
+    // Language servers run the project's build code, and outside the sandbox.
+    if (interactive and sandbox.active == null and !eql(init.environ_map.get("CINNAMON_LSP") orelse "", "0")) output.servers = &servers;
     output.shading = shading;
     if (init.environ_map.get("CINNAMON_RETRIES")) |text|
         provider.retries = std.fmt.parseInt(u8, text, 10) catch
@@ -542,10 +654,17 @@ pub fn main(init: std.process.Init) !u8 {
         0;
     var trace = if (saved.traceEnabled()) Trace.init(io, init.environ_map, options.agent) else null;
     defer if (trace) |*t| t.deinit(io);
+    // A run inside another keeps that one's limits and can only add to them.
+    const nested = options.agent or spending.Budget.inherited(init.environ_map).len > 0;
+    const session_like = interactive or options.acp;
+    if (session_like) spending.launch = options.limit;
+    var budget = spending.Budget.init(init.gpa, io, init.environ_map, if (nested) options.limit else options.limit.over(saved.spendingCap()), session_like);
+    defer if (budget) |*b| b.deinit();
     const no_tools = options.no_tools or options.serve or system_prompt != null;
     const plugins: plugins_mod.Set = if (no_tools) .{} else try plugins_mod.load(arena, io, init.environ_map);
     // A session shows these itself, and a subagent's parent already has.
     if (!interactive and !options.agent) try plugins_mod.warn(plugins, err);
+    if (!no_tools) mcp.active = .{ .env = init.environ_map, .trust = saved.trust() };
     // Messages are an extra: without a state directory the agent still works.
     var inbox: ?inbox_mod.Inbox = if (no_tools) null else inbox_mod.Inbox.open(init.gpa, arena, io, init.environ_map, options.agent, options.reload != null) catch null;
     defer if (inbox) |*box| box.deinit();
@@ -566,7 +685,10 @@ pub fn main(init: std.process.Init) !u8 {
         .isolation = saved.isolation orelse .auto,
         .roles = try saved.rolesPrompt(),
         .plugins = plugins,
-        .drivers = try script.driversPrompt(arena, harness, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), decide.resolve(&saved) != null, inbox != null),
+        .drivers = if (sandbox.network) |net|
+            try std.mem.concat(arena, u8, &.{ try script.driversPrompt(arena, harness, false, false, net == .on and decide.resolve(&saved) != null, false), sandbox.prompt(net) })
+        else
+            try script.driversPrompt(arena, harness, term.available(io, init.environ_map), browser_install.installed(arena, io, init.environ_map), decide.resolve(&saved) != null, inbox != null),
         .inbox = if (inbox) |*box| box else null,
         .trust = saved.trust(),
         .skills = saved.skillsChoice(),
@@ -593,10 +715,21 @@ pub fn main(init: std.process.Init) !u8 {
         else => return e,
     };
     defer agent.deinit();
+    if (budget) |*b| agent.budget = b;
+    var hedge_resolver: HedgeResolver = .{ .gpa = init.gpa, .io = io, .auth = &a, .saved = &saved };
+    defer hedge_resolver.deinit();
+    agent.hedge = .{ .context = &hedge_resolver, .after_ms = HedgeResolver.afterMs, .resolve = HedgeResolver.resolve };
     if (!interactive and !options.agent) if (agent.takeRulesNote()) |note| {
         try err.print("cinnamon: {s}\n", .{note});
         try err.flush();
     };
+
+    agent.agy_approval = &saved.agy_approval;
+    var inherited: secrets.Store = .{ .gpa = init.gpa, .io = io, .base = init.environ_map, .setting = &saved.secrets };
+    defer inherited.deinit();
+    // The interactive session puts its own store in place of this one.
+    secrets.active = &inherited;
+    if (options.agent) try inherited.adopt();
 
     interrupt.install();
     if (interactive) {
@@ -604,6 +737,7 @@ pub fn main(init: std.process.Init) !u8 {
             .auth = &a,
             .choice = options.choice,
             .problem = problem,
+            .stale = problem == null and a.stale,
             .label = if (problem != null) "not signed in" else try session.label(arena, &config),
         };
         const usage_path: ?[]const u8 = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
@@ -646,6 +780,11 @@ pub fn main(init: std.process.Init) !u8 {
     if (options.serve) {
         return serveLoop(init.gpa, io, &agent, &provider, &output, system_prompt);
     }
+    var window: @import("agent/window.zig").Lookup = .{ .agent = &agent, .env = init.environ_map };
+    defer window.deinit();
+    output.window = window.source();
+    agent.headless = true;
+    agent.compact_setting = &saved.compaction;
     agent.run(prompt) catch |e| switch (e) {
         error.Interrupted => {
             try output.emit(.{ .@"error" = "interrupted" });
@@ -654,11 +793,117 @@ pub fn main(init: std.process.Init) !u8 {
         error.Provider => {
             output.provider_status = provider.status;
             try output.emit(.{ .@"error" = provider.message });
-            return 1;
+            return if (limitReached(&agent)) spending.exit_status else 1;
         },
         else => return e,
     };
     return 0;
+}
+
+/// The fallback role, resolved against whatever model is running when a
+/// request stalls. Resolving it then rather than at startup means a role
+/// without a provider follows /model to the new endpoint, and a prompt
+/// request pays nothing at all for the feature.
+///
+/// Resolving may not touch the network, though: this runs inside a
+/// request that has already stalled, and renewing an expired OAuth
+/// token waits on the credential lock and then a token server, neither
+/// with a timeout. Deferred renewal covers only the session's own
+/// provider at startup, so the fallback needs its own check here. A
+/// stale fallback isn't raced at all; the same --cinnamon-renew child
+/// an interactive session uses renews it in the background, and a
+/// later request reloads the credentials and finds it good.
+const HedgeResolver = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    auth: *auth.Auth,
+    saved: *Settings,
+    /// The renewal child, while one runs. Never killed, here or at exit:
+    /// the old refresh token may already be spent, and the child is what
+    /// saves the one that replaces it.
+    renewal: ?@import("config/settings_job.zig").Job = null,
+
+    fn deinit(self: *HedgeResolver) void {
+        if (self.renewal) |*job| job.abandon(self.gpa, self.io);
+        self.renewal = null;
+    }
+
+    fn reapRenewal(self: *HedgeResolver) void {
+        if (self.renewal) |*job| {
+            if ((job.poll(self.gpa, self.io) catch false) == null) return;
+            job.abandon(self.gpa, self.io);
+            self.renewal = null;
+        }
+    }
+
+    fn afterMs(context: *anyopaque) ?u64 {
+        const self: *HedgeResolver = @ptrCast(@alignCast(context));
+        return self.saved.hedgeAfter();
+    }
+
+    fn resolve(context: *anyopaque, primary: *const auth.Config, reason: *?[]const u8) ?auth.Config {
+        const self: *HedgeResolver = @ptrCast(@alignCast(context));
+        const name = self.saved.hedge_role orelse return null;
+        const role = self.saved.findRole(name) catch {
+            reason.* = self.saved.message;
+            return null;
+        };
+        if (role.auto()) {
+            reason.* = "the fallback role picks its model when it's launched, so it can't be raced; give it a model first";
+            return null;
+        }
+        // A conversation the session hasn't connected yet has no endpoint
+        // for a role without a provider to inherit.
+        if (primary.id.len == 0) return null;
+        self.reapRenewal();
+        // One local file, read again so a token the renewal child or
+        // another session refreshed is the one that gets raced.
+        self.auth.store.load(self.auth.arena, self.io) catch {
+            reason.* = "the credential file couldn't be read";
+            return null;
+        };
+        const deferred = self.auth.defer_renewal;
+        const was_stale = self.auth.stale;
+        self.auth.defer_renewal = true;
+        const config = self.auth.resolve(settings_mod.roleChoice(role, reload.pin(primary))) catch {
+            self.auth.defer_renewal = deferred;
+            self.auth.stale = was_stale;
+            reason.* = self.auth.message;
+            return null;
+        };
+        const stale = self.auth.stale;
+        self.auth.defer_renewal = deferred;
+        self.auth.stale = was_stale;
+        if (!stale) return config;
+        const renewable = if (self.auth.store.get(config.id)) |c| c.refresh != null else false;
+        if (!renewable) {
+            reason.* = std.fmt.allocPrint(self.auth.arena, "the fallback's {s} sign-in has expired; run cmn login {s}", .{ config.id, config.id }) catch "the fallback sign-in has expired";
+            return null;
+        }
+        if (self.renewal == null) {
+            self.renewal = @import("config/settings_job.zig").Job.start(self.gpa, self.io, self.auth.env, &.{ "--cinnamon-renew", config.id }) catch null;
+            if (self.renewal) |*job| job.closeInput(self.io);
+        }
+        reason.* = "the fallback sign-in has expired, so cinnamon is renewing it in a child and won't race it until that's done";
+        return null;
+    }
+};
+
+fn limitReached(agent: *const Agent) bool {
+    return if (agent.budget) |b| b.stopped else false;
+}
+
+/// Why the sandbox that was asked for can't start, or null.
+fn startSandbox(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, options: *const Options, saved: *const Settings) !?[]const u8 {
+    sandbox.asked = .{ .on = options.sandbox, .network = options.sandbox_network };
+    // A subagent or a cinnamon in a script has its parent's, whatever it asks for.
+    if (sandbox.inside(io)) |net| {
+        sandbox.network = net;
+        return if (net == .on and options.sandbox_network == .off) "this already runs in a sandbox with the network on, which can't be narrowed from inside" else null;
+    }
+    if (!(options.sandbox orelse saved.sandbox orelse false))
+        return if (options.sandbox_network == .off) "--sandbox-network off needs --sandbox" else null;
+    return sandbox.start(arena, io, env, options.sandbox_network orelse if (saved.sandbox_network orelse true) .on else .off);
 }
 
 /// Signing in can't repair a launch that names an unknown provider or a
@@ -731,6 +976,7 @@ fn serveLoop(gpa: std.mem.Allocator, io: Io, agent: *Agent, provider: *provider_
                 output.provider_status = provider.status;
                 try output.emit(.{ .@"error" = provider.message });
                 output.provider_status = null;
+                if (limitReached(agent)) return spending.exit_status;
                 continue;
             },
             else => return e,
@@ -770,12 +1016,34 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
             options.json = true;
         } else if (eql(arg, "--no-tools")) {
             options.no_tools = true;
+        } else if (eql(arg, "--sandbox")) {
+            options.sandbox = true;
+        } else if (eql(arg, "--no-sandbox")) {
+            options.sandbox = false;
+        } else if (eql(arg, "--sandbox-network")) {
+            const value = it.next() orelse return missing(err, arg);
+            options.sandbox_network = std.meta.stringToEnum(sandbox.Network, value) orelse {
+                _ = try usageError(err, "--sandbox-network takes on or off, not {s}", .{value});
+                return error.Usage;
+            };
         } else if (eql(arg, "--json-object")) {
             options.json_object = true;
         } else if (eql(arg, "--max-tokens")) {
             const raw = it.next() orelse return missing(err, arg);
             options.max_tokens = std.fmt.parseInt(u32, raw, 10) catch {
                 _ = try usageError(err, "invalid --max-tokens value {s}", .{raw});
+                return error.Usage;
+            };
+        } else if (eql(arg, "--limit-tokens")) {
+            const raw = it.next() orelse return missing(err, arg);
+            options.limit.tokens = spending.parseTokens(raw) orelse {
+                _ = try usageError(err, "invalid --limit-tokens value {s}; use a number such as 500000, 500k or 2m, or none", .{raw});
+                return error.Usage;
+            };
+        } else if (eql(arg, "--limit-cost")) {
+            const raw = it.next() orelse return missing(err, arg);
+            options.limit.cost = spending.parseCost(raw) orelse {
+                _ = try usageError(err, "invalid --limit-cost value {s}; use US dollars such as 2.50, or none", .{raw});
                 return error.Usage;
             };
         } else if (eql(arg, "--no-thinking")) {
@@ -907,13 +1175,21 @@ test {
     _ = @import("agent/skills.zig");
     _ = @import("agent/plan.zig");
     _ = @import("agent/compact.zig");
+    _ = @import("agent/window.zig");
+    _ = @import("provider/overflow.zig");
+    _ = @import("provider/vibe_acp.zig");
     _ = inbox_mod;
     _ = @import("ui/project.zig");
+    _ = secrets;
     _ = @import("ui/output.zig");
+    _ = @import("ui/browsing.zig");
+    _ = @import("ui/pulse.zig");
     _ = @import("provider/limits.zig");
+    _ = @import("provider/plans.zig");
     _ = @import("provider/muse.zig");
     _ = @import("provider/antigravity.zig");
     _ = @import("provider/agy_acp.zig");
+    _ = @import("tools/secret.zig");
     _ = @import("provider/muse_diff.zig");
     _ = @import("ui/image.zig");
     _ = @import("ui/logos.zig");
@@ -922,9 +1198,21 @@ test {
     _ = @import("provider/sse.zig");
     _ = @import("tools/tools.zig");
     _ = @import("tools/change.zig");
+    _ = @import("core/similar.zig");
     _ = @import("tools/term.zig");
     _ = @import("tools/job.zig");
+    _ = @import("tools/modeling.zig");
+    _ = @import("tools/modeling_build.zig");
+    _ = @import("tools/modeling_export.zig");
+    _ = @import("tools/modeling_requirements.zig");
+    _ = @import("tools/modeling_ring.zig");
+    _ = @import("core/model_revisions.zig");
+    _ = @import("ui/model_view.zig");
+    _ = sandbox;
+    _ = @import("tools/memguard.zig");
     _ = lsp;
+    _ = @import("tools/lsp_diagnostics.zig");
+    _ = mcp;
     _ = @import("browser/browser_install.zig");
     _ = script;
     _ = provider_mod;
@@ -940,8 +1228,11 @@ test {
     _ = snapshot;
     _ = acp;
     _ = @import("ui/undo.zig");
+    _ = @import("ui/review.zig");
     _ = usage_mod;
     _ = analyze;
+    _ = replay;
+    _ = spending;
     _ = settings_mod;
     _ = @import("ui/settings_overlay.zig");
     _ = @import("tools/web_search.zig");

@@ -18,6 +18,7 @@ const files = [_]struct { name: []const u8, data: []const u8 }{
     .{ .name = "background.js", .data = @embedFile("extension/background.js") },
     .{ .name = "page.js", .data = @embedFile("extension/page.js") },
     .{ .name = "tree.js", .data = @embedFile("extension/tree.js") },
+    .{ .name = "mark.js", .data = @embedFile("extension/mark.js") },
 };
 
 const Browser = struct { name: []const u8, binaries: []const []const u8, system: []const u8, profile: []const u8 };
@@ -209,6 +210,7 @@ pub fn installed(arena: Allocator, io: Io, env: *const std.process.Environ.Map) 
 
 pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, verb: []const u8) !u8 {
     const s: Install = .{ .arena = arena, .io = io, .env = env, .out = out, .err = err, .dir = try Trace.statePath(arena, env, "browser") };
+    if (@import("platform").is_macos) return s.problem("driving a browser needs Linux for now; cmn browser is unavailable on macOS", .{});
     if (std.mem.eql(u8, verb, "install")) return s.install();
     if (std.mem.eql(u8, verb, "uninstall")) return s.uninstall();
     return s.problem("usage: cmn browser install | uninstall", .{});

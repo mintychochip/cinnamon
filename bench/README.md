@@ -39,13 +39,15 @@ of child readings is not the unique physical memory cost.
 
 ## Goal completion replay
 
-With a local `laya-serve` running and Python `pexpect` installed:
+With Python `pexpect` installed and the user's OpenCode Go sign-in (or `CINNAMON_DECIDER` set):
 
     zig build
     python3 bench/goal_ab.py
     python3 bench/goal_ab.py zig-out/bin/cinnamon goal_holdout.json
 
-`LAYA_API_BASE` overrides the default http://127.0.0.1:8000. Each pair runs
+`CINNAMON_DECIDER` overrides the default `opencode/jev-1.16`; the harness copies
+the user's credential file into its temporary config without their settings or
+state. Each pair runs
 fresh interactive sessions in alternating order, with identical scripted chat
 replies ending in `GOAL: DONE`. A trusts that marker; B uses the real decision
 model too. A false done accepts an insufficient report. A false pause rejects
@@ -66,8 +68,8 @@ report must not replace a paused goal’s evidence or trigger another goal turn.
 
 Run `python3 -B tests/goal_review.py` to check semantic review routing,
 rejection reasons and request counts with a scripted local reviewer. This tests
-how Cinnamon handles judgments, not model accuracy. To compare with a real local
-Laya model, add `--review` to `bench/goal_evidence.py` (also works with
+how Cinnamon handles judgments, not model accuracy. To compare with the real
+decision model, add `--review` to `bench/goal_evidence.py` (also works with
 `--coding` or `--holdout`). This compares B (command relevance) with C
 (`/goal --review`, test relevance and report coverage in one request).
 
@@ -105,8 +107,9 @@ partial solution doesn't win.
 | `b` | The earlier bundle: operation contracts, decision-oriented prompt, and richer edit failures |
 | `explore` | A deterministic project snapshot of at most 6 KiB in the first request, with bounded listings, README checks, and source excerpts |
 | `edit` | `m.replace`, which takes exact multiline old and new text in one heredoc |
-| `verify` | `m.check`, which runs the conventional Zig, Rust, Go, or Python unittest suite from the original directory |
+| `verify` | `m.check`, which runs the conventional Zig, Rust, Go, or Python unittest suite from the original directory, plus `m.check --fast` for the likely Python and Go tests as a labelled subset |
 | `skills` | A catalog of `.agents/skills` in the system prompt: names and descriptions up to 300 bytes, 12 KiB of descriptions in all. Bodies are read with `m.read` |
+| `binary` | A second build given with `--candidate-cinnamon`, with both arms on the default harness |
 
 The named candidates don't combine. Exploration runs no project commands and
 labels the snapshot as untrusted data; links, binaries, hidden paths, and
@@ -307,6 +310,75 @@ good. Small samples still describe only these runs.
 python3 bench/ab_test.py --self-test  # stub agent; no model call
 ```
 
+The self-test also grades a reference and a flawed solution for each quality
+task and exercises the diff metrics, blind review and two-build comparison.
+
+## Code quality
+
+Passing checks doesn't show whether a change was a good one. Three additions
+measure that without touching the correctness or timing gates.
+
+**Diff metrics.** Every run records `diff` in `results.json` and saves its
+unified diff as `changes.patch`. The report gives paired candidate-minus-A
+medians, with lower and higher counts, for files changed, lines added and
+removed, lines added to tests, files outside the task's `expected` globs, and
+existing tests altered. They are under `summary.quality` and cover correct
+pairs only, including retried ones, since a restart doesn't change the graded
+diff. An altered test is an existing test, helper, class header or assignment
+in a test file whose code changed or disappeared; new tests, comments and
+formatting don't count. A changed test file that isn't Python counts once.
+Smaller isn't always better: extra lines may be good tests, and a rename has to
+alter tests. Tasks without `expected` leave unexpected files unknown. Archived
+runs have no metrics, and their reports say so.
+
+**Quality tasks.** `--tasks quality` runs four opt-in tasks, also available by
+name:
+
+- `quality-rename`: one caller builds the function's name, so searching for
+  the old name misses it
+- `quality-edge`: the obvious fix passes the visible tests and breaks bookings
+  nested inside others
+- `quality-reuse`: the project already has a helper for the hard part, and its
+  README requires the shared format
+- `quality-scope`: a small hotfix next to messy code; needless tidying passes
+  every check and shows up only in the diff metrics
+
+**Blind review.** Export the correct pairs of a completed schedule, have people
+or a model you run yourself fill in `scores.json`, then read it back:
+
+```sh
+python3 bench/ab_test.py --review-export bench/results/RUN/results.json /tmp/review
+python3 bench/ab_test.py --review-report /tmp/review-key.json /tmp/review/scores.json
+```
+
+Each numbered folder has the prompt, the original project, and the two diffs
+as X and Y in random order. The mapping goes in `DIR-key.json` beside the
+folder, so hand over only the folder. Pairs with identical diffs aren't
+exported and count as ties. Pass several score files to average reviewers
+within each pair before comparing. The report gives the median difference,
+better, worse and tied counts, and how often X beat Y as a check for position
+bias. It exits nonzero while pairs are unscored. Neither command calls a model.
+
+## Comparing two builds
+
+An edit to a shared prompt or tool description changes arm A too, so one
+binary can't measure it. Keep a copy of each build and compare them:
+
+```sh
+cp zig-out/bin/cinnamon /tmp/cinnamon-before   # before the change
+zig build --release=small
+cp zig-out/bin/cinnamon /tmp/cinnamon-after
+python3 bench/ab_test.py --cinnamon /tmp/cinnamon-before \
+  --candidate-cinnamon /tmp/cinnamon-after --tasks quality --dry-run
+```
+
+Drop `--dry-run` to run the models. Copies matter because a rebuild during the
+schedule would replace the binary being measured. Build both the same way. The
+results record both paths and hashes. This can't be combined with another
+`--candidate`, which would mix two changes. Both builds must write the stats
+and usage files the runner reads; if an older one doesn't, its pairs are
+blocked or its timings stay unknown.
+
 ## Browser actions
 
 `zig build test-browser` runs three local workflows in parallel with direct
@@ -321,8 +393,9 @@ for dependencies, the trained selector policy and synthetic controls.
 
 `browser_ab.py` compares three ways of reading a page on the same tasks,
 because the coding runner above has no browser to drive. The control,
-`a`, is today's whole-page read with today's prompt, and the extension's
-node operations stay unreachable from it. `web_vector` turns the page
+`web_full`, is the earlier whole-page read with its prompt (`a` in results
+from before goal reads became the default), and the extension's node
+operations stay unreachable from it. `web_vector`, now the default, turns the page
 into nodes inside the extension and ranks them against the goal the
 model passes to `read`, while `web_decide` hands that shortlist to a
 local decision model and keeps the part it picks. Both candidates also
@@ -336,9 +409,8 @@ way `tests/browser.sh` does it. Pages render from what the site
 recorded, so a model that reloads to check its work sees the work. A
 task passes when the site recorded the right actions and no wrong ones,
 and `eval` or `curl` in a trace fails it however the events look. The
-decider only exists for its own arm; the others point `LAYA_API_BASE`
-at a dead port, because a running decider would otherwise put
-`m.decide` in their prompts too.
+decider only exists for its own arm; the others set `CINNAMON_DECIDER=off`,
+because an available decider would otherwise put `m.decide` in their prompts too.
 
 ```sh
 python3 bench/browser_ab.py --probe      # drive the arms; call no model
@@ -357,3 +429,39 @@ because its own latency and prompt cost more than the extra narrowing
 saves when the shortlist is already short. That says nothing about
 pages where lexical search can't separate the candidates, which is the
 case worth building a task for next.
+
+## Inbox recipients
+
+`inbox_eval.py` measures whether an agent can pick the right agent to message,
+and whether it bothers at all during a coding task. The runner plants fake
+agents as real Unix datagram sockets with published JSON beside them, then
+gives a real headless cinnamon one task and grades the datagrams that land. A
+confident final answer doesn't count, and a fake peer answers coding-task
+messages once, since a peer that never replies turns good coordination into a
+long wait and an unfinished edit.
+
+```sh
+python3 bench/inbox_eval.py --old /tmp/cinnamon-before --dry-run
+python3 bench/inbox_eval.py --old /tmp/cinnamon-before \
+  --new zig-out/bin/cinnamon --thinking medium \
+  --output bench/results/inbox-1
+```
+
+The 30 cases aren't a sample of real messaging. Controls cover what a flat
+listing already showed, context cases need a branch, recent edits, timing or
+a VFS layer, traps point that extra context at the wrong agent while the
+detail is right, and proactive cases never mention the inbox. Read the groups
+separately rather than quoting the pooled rate.
+
+On 2026-12-31, three models at medium thinking ran every case on a clean HEAD
+build and one with only the folder-grouped listing added, 180 runs in all. The
+grouped list went 88/90 against 61/90, with 28 paired wins, one loss and 61
+ties. Controls, traps and send-nothing cases didn't move at all, which is the
+useful part of that number: the extra fields didn't mislead anyone there.
+Context cases went from 9/33 to 33/33, mostly because the old arm usually
+declined to guess rather than messaging the wrong agent (17 misses against 7
+wrong recipients). Coding tasks moved less, 13/18 to 16/18, and both arms
+already listed agents on their own when the user asked them to coordinate.
+Median requests on correct sends stayed at three, while the listing grew by
+about a quarter. That growth happens once per lookup, so it doesn't buy a turn
+back by itself; what it buys is a decision the agent couldn't make before.

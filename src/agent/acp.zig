@@ -8,8 +8,8 @@
 //! nor hit a later turn.
 
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
+const linux = @import("platform").linux;
+const posix = @import("platform").posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Writer = Io.Writer;
@@ -19,11 +19,13 @@ const thinking = @import("../provider/thinking.zig");
 const compaction = @import("compact.zig");
 const goal_mod = @import("goal.zig");
 const interactive = @import("../ui/interactive.zig");
+const sandbox = @import("../tools/sandbox.zig");
 const modes = @import("../provider/modes.zig");
 const tools = @import("../tools/tools.zig");
 const tui = @import("tui");
 const undo = @import("../ui/undo.zig");
 const usage_mod = @import("../core/usage.zig");
+const plans = @import("../provider/plans.zig");
 const ask = @import("../ui/ask.zig");
 const change = @import("../tools/change.zig");
 const config_file = @import("../config/config.zig");
@@ -185,6 +187,8 @@ pub const Server = struct {
     arena: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
+    /// Why the sandbox couldn't move to a session's directory.
+    refused: []const u8 = "",
     auth: *auth.Auth,
     agent: *Agent,
     w: *Writer,
@@ -323,6 +327,10 @@ pub const Server = struct {
     fn enter(s: *Server, dir: []const u8) !void {
         if (!std.fs.path.isAbsolute(dir)) return error.NotAbsolute;
         try std.process.setCurrentPath(s.io, dir);
+        if (try sandbox.relocate(s.arena, s.io, s.env)) |why| {
+            s.refused = why;
+            return error.NoSandbox;
+        }
         const cwd = try std.process.currentPathAlloc(s.io, s.arena);
         if (eql(cwd, s.store.cwd)) return;
         s.store.cwd = cwd;
@@ -339,7 +347,10 @@ pub const Server = struct {
         };
         s.enter(dir) catch |err| {
             if (err == error.OutOfMemory) return err;
-            try s.fail(id, code.params, try std.fmt.allocPrint(arena, "can't work in {s} ({t})", .{ dir, err }));
+            try s.fail(id, code.params, if (err == error.NoSandbox)
+                try std.fmt.allocPrint(arena, "can't work in {s}, because the sandbox can't start there: {s}", .{ dir, s.refused })
+            else
+                try std.fmt.allocPrint(arena, "can't work in {s} ({t})", .{ dir, err }));
             return false;
         };
         return true;
@@ -494,7 +505,7 @@ pub const Server = struct {
         var sent = text;
         if (interactive.continues(text)) {
             if (s.goal.waiting()) {
-                s.goal.activate();
+                s.goal.@"resume"();
                 return s.pursue();
             }
             if (s.agent.empty()) return s.say("Nothing to continue yet.");
@@ -557,8 +568,10 @@ pub const Server = struct {
         } else {
             if (s.goal.state == .active) if (s.goal.checks) |*checks| checks.capture(s.io);
             agent.current_goal = if (s.goal.state != .none) &s.goal else null;
+            if (agent.budget) |b| b.enterGoal(&s.goal);
         }
         defer {
+            if (agent.budget) |b| b.leaveGoal();
             agent.current_goal = null;
             agent.verification = null;
         }
@@ -673,6 +686,7 @@ pub const Server = struct {
                 }) catch |err| return err;
                 try s.sayf(arena, "Mode: {s}", .{agent.config.mode.name()});
             },
+            .context => try s.showContext(arena),
             .usage => try s.showUsage(arena),
             .extensions => {
                 var listing: Writer.Allocating = .init(arena);
@@ -691,11 +705,12 @@ pub const Server = struct {
                 try text.appendSlice(arena, "- `!command` Run a command yourself and share its output with the model\n- `.` Continue\n");
                 try s.say(text.items);
             },
+            .review => try s.say("Review subagent layers from a terminal: run cinnamon in this directory and use /review."),
             .@"resume" => try s.say("Each saved conversation is its own agent here. To reopen one from the terminal, run cinnamon in this directory and use /resume."),
             .login => try s.say("Sign in from a terminal on this machine with `cmn login`. New agents use it right away."),
             .settings => try s.say("Change settings from a terminal on this machine: `cmn settings`, or /settings inside cinnamon. New agents pick them up."),
             .reload => try s.say("Reload the agent from your client to restart it on the installed cinnamon."),
-            .clear, .pin, .unpin, .wpm, .christmas, .pet => try s.sayf(arena, "/{t} changes the terminal's screen, so it does nothing here.", .{c}),
+            .clear, .pin, .unpin, .modeling, .wpm, .christmas, .pet => try s.sayf(arena, "/{t} changes the terminal's screen, so it does nothing here.", .{c}),
             .exit => try s.say("Archive or stop the agent from your client."),
         }
     }
@@ -719,7 +734,7 @@ pub const Server = struct {
                 .none => try s.sayf(arena, "Nothing running. /{t} followed by what you want starts it.", .{kind}),
                 else => {
                     const checks = if (goal.checks) |*list| try list.summary(arena) else "";
-                    try s.sayf(arena, "{s} {t}: {s}{s}", .{ title, goal.state, goal.objective, checks });
+                    try s.sayf(arena, "{s} {t}: {s}{s}{s}", .{ title, goal.state, goal.objective, checks, if (s.agent.budget) |b| b.goalStatus(goal) else "" });
                 },
             },
             .pause => {
@@ -728,7 +743,7 @@ pub const Server = struct {
                 goal.following = false;
                 try s.sayf(arena, "{s} paused. /{t} resume continues it.", .{ title, goal.kind });
             },
-            .@"resume" => if (goal.waiting()) goal.activate() else try s.say("Nothing to resume."),
+            .@"resume" => if (goal.waiting()) goal.@"resume"() else try s.say("Nothing to resume."),
             .clear => {
                 const had = goal.state != .none;
                 goal.clear();
@@ -751,23 +766,33 @@ pub const Server = struct {
         if (interrupt.requested()) return error.Interrupted;
     }
 
-    fn showUsage(s: *Server, arena: Allocator) !void {
+    fn showContext(s: *Server, arena: Allocator) !void {
         var out: Writer.Allocating = .init(arena);
         if (s.agent.usesAgy()) {
-            const agy = @import("../provider/antigravity.zig");
-            var plan: Writer.Allocating = .init(arena);
-            try usage_mod.writeAgy(arena, &plan.writer, s.agent.agy_context, s.agent.agy_window, agy.limits(arena, s.io, 5));
-            const text = try plainSpans(arena, try usage_mod.spans(arena, plan.written()));
-            try out.writer.print("````text\n{s}\n````\n\n", .{std.mem.trim(u8, text, "\n")});
-        } else {
-            var context = try s.agent.contextUse(arena);
-            context.window = windowNow(s);
-            try usage_mod.writeContextList(arena, &out.writer, context);
+            try usage_mod.writeAgy(arena, &out.writer, s.agent.agy_context, s.agent.agy_window);
+            return s.sayReport(arena, out.written(), "");
         }
+        var context = try s.agent.contextUse(arena);
+        context.window = windowNow(s);
+        try usage_mod.writeContextList(arena, &out.writer, context);
+        try s.say(if (out.written().len > 0) out.written() else "Nothing in the context yet.");
+    }
+
+    fn showUsage(s: *Server, arena: Allocator) !void {
+        const ids = try plans.signedIn(arena, &s.auth.store, s.env, s.agent.config.id);
+        var limits: Writer.Allocating = .init(arena);
+        try usage_mod.writePlans(arena, &limits.writer, try plans.load(s.gpa, arena, s.io, s.env, ids), plans.clock(s.io));
+        var totals: Writer.Allocating = .init(arena);
         if (Trace.statePath(arena, s.env, "usage")) |path| {
-            try usage_mod.writeTotals(s.gpa, arena, s.io, &out.writer, path);
+            try usage_mod.writeTotals(s.gpa, arena, s.io, &totals.writer, path);
         } else |_| {}
-        try s.say(if (out.written().len > 0) out.written() else "Nothing used yet.");
+        try s.sayReport(arena, limits.written(), totals.written());
+    }
+
+    /// A terminal report as preformatted text, then any Markdown.
+    fn sayReport(s: *Server, arena: Allocator, report: []const u8, after: []const u8) !void {
+        const text = try plainSpans(arena, try usage_mod.spans(arena, report));
+        try s.sayf(arena, "````text\n{s}\n````\n\n{s}", .{ std.mem.trim(u8, text, "\n"), after });
     }
 
     fn showRows(s: *Server, arena: Allocator, rows: []const undo.Row) !void {
@@ -961,7 +986,7 @@ pub const Server = struct {
             choice.thinking = level;
             config = try s.auth.resolve(choice);
         }
-        if (!try s.agent.switchModel(config)) return false;
+        _ = try s.agent.switchModel(config);
         s.forgetWindow();
         return true;
     }
@@ -1370,7 +1395,11 @@ pub const Server = struct {
             try s.w.writeAll("{\"content\":");
             try json.string(s.w, item.buf[0..item.len]);
             try json.field(s.w, "priority", "medium");
-            try json.field(s.w, "status", if (list.done or i < list.current) "completed" else if (i == list.current) "in_progress" else "pending");
+            try json.field(s.w, "status", switch (list.state(i)) {
+                .done => "completed",
+                .active => "in_progress",
+                .ready, .waiting => "pending",
+            });
             try s.w.writeByte('}');
         }
         try s.w.writeByte(']');
@@ -1475,7 +1504,7 @@ const Offer = struct { command: interactive.Command, about: []const u8, hint: []
 /// What clients list. Commands about the terminal itself are left out.
 const offered = [_]Offer{
     .{ .command = .goal, .about = "Keep working until it's done", .hint = "[--verify] what you want | pause | resume | clear" },
-    .{ .command = .autoresearch, .about = "Improve a metric by experiments", .hint = "what to improve | pause | resume | clear" },
+    .{ .command = .autoresearch, .about = "Improve metrics by experiments", .hint = "what to improve | pause | resume | clear" },
     .{ .command = .verify, .about = "Check the last task without fixing it", .hint = "[what to check]" },
     .{ .command = .eval, .about = "Show the goal's checks" },
     .{ .command = .diff, .about = "Show files changed this session" },
@@ -1484,7 +1513,8 @@ const offered = [_]Offer{
     .{ .command = .shake, .about = "Trim old tool output without a model request" },
     .{ .command = .handoff, .about = "Continue from a short summary", .hint = "[next task]" },
     .{ .command = .new, .about = "Start fresh in this agent, keeping a saved copy" },
-    .{ .command = .usage, .about = "Show context and tokens" },
+    .{ .command = .context, .about = "Show what fills the context window" },
+    .{ .command = .usage, .about = "Show plan limits and token use" },
     .{ .command = .model, .about = "Show or switch the model", .hint = "[provider/name]" },
     .{ .command = .thinking, .about = "Show or switch the thinking level", .hint = "[level]" },
     .{ .command = .mode, .about = "Show or switch the inference mode", .hint = "[name | none]" },

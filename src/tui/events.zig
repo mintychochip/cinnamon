@@ -108,6 +108,8 @@ pub const Event = union(enum) {
     /// True when the terminal gained focus.
     focus: bool,
     resize: terminal.Size,
+    /// The terminal's own background, in answer to `Session.askBackground`.
+    background: [3]u8,
     timeout,
     eof,
     /// A complete sequence, or a byte, that doesn't mean anything here.
@@ -119,6 +121,9 @@ pub const Event = union(enum) {
 pub const Decoder = struct {
     state: State = .ground,
     pasted: std.ArrayList(u8) = .empty,
+    /// Set while a colour question is out. Only then can Esc ] open a
+    /// reply; the rest of the time it's the Alt-] key and nothing waits.
+    awaiting_color: bool = false,
 
     /// Feed one input byte. Null means the byte is part of something longer
     /// (or a key release). Only paste allocates, and `gpa` must be the same
@@ -145,6 +150,14 @@ pub const Decoder = struct {
                 '\r', '\n' => {
                     d.state = .ground;
                     return keyEvent(.{ .code = .enter, .alt = true });
+                },
+                ']' => {
+                    if (!d.awaiting_color) {
+                        d.state = .ground;
+                        return d.ground(byte, true);
+                    }
+                    d.state = .{ .color = .{} };
+                    return null;
                 },
                 // Everything else is an Alt key, including Alt-[ companions
                 // such as Alt-] and Alt-(: string replies aren't swallowed,
@@ -192,6 +205,24 @@ pub const Decoder = struct {
                 .done => |e| return e,
                 .reprocess => continue,
             },
+            .color => |reply| {
+                var next = reply;
+                if (byte == 0x07 or (reply.escaped and byte == '\\')) {
+                    d.state = .ground;
+                    d.awaiting_color = false;
+                    return if (reply.background()) |rgb| .{ .background = rgb } else .unknown;
+                }
+                if (reply.escaped) {
+                    d.state = .escape;
+                    continue;
+                }
+                if (byte == 0x1b) next.escaped = true else {
+                    if (next.len < next.buf.len) next.buf[next.len] = byte;
+                    next.len +|= 1;
+                }
+                d.state = .{ .color = next };
+                return null;
+            },
             .linux_fkey => {
                 d.state = .ground;
                 // The Linux console sends F1-F5 as Esc [ [ A-E.
@@ -231,7 +262,7 @@ pub const Decoder = struct {
     /// paste must not be cut off by the escape timeout.
     pub fn pendingEscape(d: *const Decoder) bool {
         return switch (d.state) {
-            .escape, .csi, .ss3, .linux_fkey, .x10 => true,
+            .escape, .csi, .ss3, .linux_fkey, .x10, .color => true,
             .ground, .utf8, .paste => false,
         };
     }
@@ -244,6 +275,11 @@ pub const Decoder = struct {
             .escape => {
                 d.state = .ground;
                 return keyEvent(.{ .code = .escape });
+            },
+            // Nothing followed, so it was typed.
+            .color => |reply| {
+                d.state = .ground;
+                if (reply.len == 0 and !reply.escaped) return keyEvent(asciiKey(']', true));
             },
             .csi, .ss3, .linux_fkey, .x10 => d.state = .ground,
             .ground, .utf8, .paste => {},
@@ -440,7 +476,34 @@ const State = union(enum) {
     ss3: Sequence,
     linux_fkey,
     x10: X10,
+    color: ColorReply,
     paste,
+};
+
+/// `11;rgb:1010/1414/1515`, up to the BEL or Esc \ that ends it.
+const ColorReply = struct {
+    buf: [40]u8 = undefined,
+    len: usize = 0,
+    escaped: bool = false,
+
+    fn background(r: *const ColorReply) ?[3]u8 {
+        if (r.len > r.buf.len) return null;
+        const text = r.buf[0..r.len];
+        const at = std.mem.findScalar(u8, text, ':') orelse return null;
+        if (!std.mem.eql(u8, text[0..at], "11;rgb") and !std.mem.eql(u8, text[0..at], "11;rgba")) return null;
+        var parts = std.mem.splitScalar(u8, text[at + 1 ..], '/');
+        var rgb: [3]u8 = undefined;
+        for (&rgb) |*channel| {
+            const part = parts.next() orelse return null;
+            if (part.len == 0 or part.len > 4) return null;
+            var value: u32 = 0;
+            for (part) |c| value = value * 16 + (std.fmt.charToDigit(c, 16) catch return null);
+            // One to four digits, each scaled to its own full range.
+            const full = (@as(u32, 1) << @intCast(4 * part.len)) - 1;
+            channel.* = @intCast((value * 255 + full / 2) / full);
+        }
+        return rgb;
+    }
 };
 
 const Utf8 = struct {
@@ -1000,6 +1063,34 @@ test "bracketed paste survives split reads and comes back sanitized" {
 test "paste keeps its text without blank lines or terminal controls" {
     var bytes = "a\r\nb\rc\x1b[31m\t\x7f\xff\xc2\x85界\x00end".*;
     try testing.expectEqualStrings("a\nb\nc[31m\t界end", sanitizePaste(&bytes));
+}
+
+test "a colour reply is read only when asked for, and never eats Alt-]" {
+    var d: Decoder = .{};
+    defer d.deinit(testing.allocator);
+    const alt: Key = .{ .code = .character, .char = ']', .alt = true };
+    try expectKey(&d, "\x1b]", alt);
+
+    for ([_][]const u8{ "\x1b]11;rgb:1010/1414/1515\x1b\\", "\x1b]11;rgb:10/14/15\x07", "\x1b]11;rgba:1010/1414/1515/ffff\x07" }) |reply| {
+        d.awaiting_color = true;
+        try testing.expectEqual(Event{ .background = .{ 16, 20, 21 } }, try one(&d, reply));
+        try testing.expect(!d.awaiting_color);
+        try expectKey(&d, "\x1b]", alt);
+    }
+    // Typed while the answer is still out.
+    d.awaiting_color = true;
+    try none(&d, "\x1b]");
+    try testing.expect(d.pendingEscape());
+    try testing.expectEqual(@as(?Event, keyEvent(alt)), d.expire());
+    try testing.expect(d.awaiting_color);
+    // Half an answer, or one that isn't a colour, changes nothing.
+    try none(&d, "\x1b]11;rgb:10");
+    try testing.expectEqual(@as(?Event, null), d.expire());
+    try expectKey(&d, "a", .{ .code = .character, .char = 'a' });
+    for ([_][]const u8{ "\x1b]11;?\x07", "\x1b]10;rgb:1/2/3\x07", "\x1b]11;rgb:zz/1/1\x07", "\x1b]11;rgb:1/2\x07", "\x1b]" ++ "11;rgb:0000000000000000000000000000000000000000000000\x07" }) |bad| {
+        d.awaiting_color = true;
+        try testing.expectEqual(Event.unknown, try one(&d, bad));
+    }
 }
 
 test "mouse, focus and size reports" {

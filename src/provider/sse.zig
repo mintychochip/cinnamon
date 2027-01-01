@@ -24,7 +24,8 @@ pub const Parser = struct {
         return null;
     }
 
-    fn line(p: *Parser, r: *Reader) !?[]const u8 {
+    /// One line as it came, for a caller that joins an event's data itself.
+    pub fn line(p: *Parser, r: *Reader) !?[]const u8 {
         if (p.partial_done) {
             p.partial.clearRetainingCapacity();
             p.partial_done = false;

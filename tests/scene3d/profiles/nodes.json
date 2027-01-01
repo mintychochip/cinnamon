@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"grid", "id":"wave", "size":4, "x_segments":8, "y_segments":8},
+    {
+      "op":"nodes", "id":"wave", "fps":24, "output":"tiles",
+      "nodes":[
+        {"id":"grid", "op":"input"},
+        {"id":"p", "op":"position"},
+        {"id":"radius", "op":"length", "inputs":["p"]},
+        {"id":"frequency", "op":"scalar", "value":4},
+        {"id":"phase", "op":"multiply", "inputs":["radius","frequency"]},
+        {"id":"t", "op":"time"},
+        {"id":"angle", "op":"subtract", "inputs":["phase","t"]},
+        {"id":"height", "op":"sin", "inputs":["angle"]},
+        {"id":"saved", "op":"store_attribute", "name":"height", "inputs":["grid","height"]},
+        {"id":"h", "op":"attribute", "name":"height"},
+        {"id":"up", "op":"vector", "vector":[0,0,0.45]},
+        {"id":"dz", "op":"multiply", "inputs":["up","h"]},
+        {"id":"surface", "op":"offset", "inputs":["saved","dz"]},
+        {"id":"tile", "op":"primitive", "primitive":{"op":"cube", "id":"unit", "size":0.24}},
+        {"id":"base", "op":"scalar", "value":0.75},
+        {"id":"variation", "op":"random", "seed":42},
+        {"id":"scale", "op":"add", "inputs":["base","variation"]},
+        {"id":"tiles", "op":"instance_on_points", "inputs":["surface","tile","scale"]}
+      ]
+    }
+  ],
+  "inspect": [
+    {"id":"wave", "frame":0, "outputs":["mesh","world_bounds"]},
+    {"id":"wave", "frame":24, "outputs":["mesh","world_bounds"]}
+  ]
+}

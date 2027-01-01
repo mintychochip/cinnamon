@@ -4,19 +4,23 @@
 //! Tokens borrow the input and cover all of it.
 const std = @import("std");
 const canvas = @import("canvas.zig");
+const colors = @import("colors.zig");
 const languages = @import("languages.zig");
 const Language = languages.Language;
 const Style = canvas.Style;
 
-pub const path_style: Style = .{ .fg = .{ .indexed = 75 } };
+pub const path_style: Style = .{ .fg = colors.path };
 pub const command_style: Style = .{ .fg = .green };
 pub const keyword_style: Style = .{ .fg = .magenta };
 pub const string_style: Style = .{ .fg = .yellow };
 pub const comment_style: Style = .{ .dim = true };
 pub const type_style: Style = .{ .fg = .cyan };
+/// The user's own words, a step back from the reply. No background is known
+/// here, so this grey has to read on dark and light terminals alike.
+pub const prompt_style: Style = .{ .fg = colors.prompt };
 /// What an activity row did: looked, changed something, or ran it.
 pub const look_style: Style = .{ .fg = .cyan, .bold = true };
-pub const change_style: Style = .{ .fg = .{ .indexed = 215 }, .bold = true };
+pub const change_style: Style = .{ .fg = colors.running, .bold = true };
 pub const run_style: Style = .{ .fg = .green, .bold = true };
 /// How bad a line of program output says it is.
 pub const error_style: Style = .{ .fg = .red, .bold = true };
@@ -76,7 +80,13 @@ pub const State = struct {
     embed: ?*const Language = null,
 };
 
-pub const Token = struct { text: []const u8, style: Style = .{} };
+pub const Token = struct {
+    text: []const u8,
+    style: Style = .{},
+    /// The whole path this is a part of, so a link on the name alone
+    /// still knows its folder.
+    path: []const u8 = "",
+};
 
 pub const Tokens = struct {
     text: []const u8,
@@ -86,10 +96,21 @@ pub const Tokens = struct {
     command: bool = true,
     /// Carry it into the next line of a fence.
     state: State = .{},
+    /// The last path found, whose folder, name and line numbers are
+    /// tokens of their own.
+    found: struct { from: usize = 0, to: usize = 0, suffix: usize = 0 } = .{},
 
     pub fn next(t: *Tokens) ?Token {
         if (t.i >= t.text.len) return null;
         const start = t.i;
+        if (t.found.to > start) {
+            t.i = t.found.to;
+            return .{ .text = t.text[start..t.i], .style = path_style, .path = t.text[t.found.from..t.i] };
+        }
+        if (t.found.suffix > start) {
+            t.i = t.found.suffix;
+            return .{ .text = t.text[start..t.i], .style = comment_style };
+        }
         const style = switch (t.lang) {
             .plain => t.all(.{}),
             .prose => t.prose(),
@@ -108,7 +129,23 @@ pub const Tokens = struct {
             .markup => t.markup(),
             .code => |language| t.code(language),
         };
-        return .{ .text = t.text[start..t.i], .style = style };
+        const whole = if (t.found.to > start) t.text[t.found.from..t.found.to] else "";
+        return .{ .text = t.text[start..t.i], .style = style, .path = whole };
+    }
+
+    /// Colours the word from `start` if it names a file. Only the name gets
+    /// the colour: its folder, and a colon or line numbers after it, are dim.
+    fn file(t: *Tokens, start: usize, context: Context) ?Style {
+        return t.fileIn(start, start, t.i, context);
+    }
+
+    /// The same for a path between quotes, which are as quiet as the folder.
+    fn fileIn(t: *Tokens, start: usize, from: usize, end: usize, context: Context) ?Style {
+        const n = pathLength(t.text[from..end], context) orelse return null;
+        t.found = .{ .from = from, .to = from + n, .suffix = t.i };
+        const name = from + nameStart(t.text[from..][0..n]);
+        t.i = if (name > start) name else from + n;
+        return if (name > start) comment_style else path_style;
     }
 
     fn all(t: *Tokens, style: Style) Style {
@@ -148,7 +185,7 @@ pub const Tokens = struct {
         var end = std.mem.findAnyPos(u8, t.text, start, breaks) orelse t.text.len;
         while (end > start + 1 and std.mem.findScalar(u8, ".:!?", t.text[end - 1]) != null) end -= 1;
         t.i = end;
-        return if (isPath(t.text[start..end], .prose)) path_style else .{};
+        return t.file(start, .prose) orelse .{};
     }
 
     fn shell(t: *Tokens) Style {
@@ -216,7 +253,7 @@ pub const Tokens = struct {
             if (isWord(c) and c < 0x80 or c == '.' or c == '/' or c == '~') return if (t.lang == .action) run_style else command_style;
             return .{};
         }
-        return if (isPath(word, .shell)) path_style else .{};
+        return t.file(start, .shell) orelse .{};
     }
 
     /// Colours what a person looks for in a failure: where it happened
@@ -245,7 +282,7 @@ pub const Tokens = struct {
         // The apostrophe in `can't` opens nothing.
         const quote = c == '"' or c == '`' or (c == '\'' and (start == 0 or !isWord(s[start - 1])));
         if (quote and std.mem.findScalar(u8, s[start..], 0x1b) == null and t.string())
-            return if (isPath(s[start + 1 .. t.i - 1], .code)) path_style else string_style;
+            return t.fileIn(start, start + 1, t.i - 1, .code) orelse string_style;
         t.i = start + 1;
         if (std.mem.findScalar(u8, breaks, c) != null) return .{};
         t.i = std.mem.findAnyPos(u8, s, start, breaks) orelse s.len;
@@ -253,7 +290,7 @@ pub const Tokens = struct {
         const word = s[start..t.i];
         // The underline beneath a compiler's source line.
         if (std.mem.findScalar(u8, word, '^') != null and std.mem.trim(u8, word, "^~").len == 0) return error_style;
-        if (isPath(word, .code)) return path_style;
+        if (t.file(start, .code)) |style| return style;
         const labels = t.i < s.len and s[t.i] == ':';
         // `0 failed` is good news.
         const none = std.mem.eql(u8, before, "0") or std.ascii.eqlIgnoreCase(before, "no") or
@@ -456,17 +493,53 @@ pub fn isCommand(s: []const u8) bool {
 /// How much the surroundings vouch for a word being a file name.
 pub const Context = enum { prose, code, shell };
 
-pub fn isPath(raw: []const u8, context: Context) bool {
+/// file.zig:12:5 names a file too, and so does file.zig:12–20. Any
+/// other colon is a scheme or a label, and neither names a local path.
+fn withoutLine(raw: []const u8) ?[]const u8 {
     var s = raw;
-    // file.zig:12:5 names a file too, and so does file.zig:12–20.
     for (0..2) |_| {
         const colon = std.mem.findScalarLast(u8, s, ':') orelse break;
-        if (colon + 1 == s.len) break;
+        if (colon + 1 == s.len) return null;
         for (s[colon + 1 ..]) |c| {
-            if ((c < '0' or c > '9') and c != '-' and std.mem.findScalar(u8, "–", c) == null) return false;
+            if ((c < '0' or c > '9') and c != '-' and std.mem.findScalar(u8, "–", c) == null) return null;
         }
         s = s[0..colon];
     }
+    return s;
+}
+
+/// The path an explicit link names, or null where it isn't local. The
+/// link itself is the evidence here, so this doesn't ask a folder for a
+/// trailing slash or a file for a familiar extension the way `isPath`
+/// asks a word in prose; whether anything is actually there is the
+/// resolver's question. A fragment or query aims inside the file, so it
+/// isn't part of the name.
+pub fn localTarget(raw: []const u8) ?[]const u8 {
+    var s = raw;
+    if (std.mem.findAny(u8, s, "#?")) |at| s = s[0..at];
+    s = withoutLine(s) orelse return null;
+    if (s.len == 0) return null;
+    for (s) |c| if (c < ' ' or c == 0x7f or c == ':') return null;
+    return s;
+}
+
+/// How much of a word is the file it names, before any `:12:5` or the
+/// colon that introduces a match. Null where it names none.
+pub fn pathLength(raw: []const u8, context: Context) ?usize {
+    const word = if (std.mem.endsWith(u8, raw, ":")) raw[0 .. raw.len - 1] else raw;
+    if (!isPath(word, context)) return null;
+    return withoutLine(word).?.len;
+}
+
+/// Where a path's own name starts, after its folder. A folder's name keeps
+/// its trailing slash.
+pub fn nameStart(path: []const u8) usize {
+    const bare = std.mem.trimEnd(u8, path, "/");
+    return if (std.mem.findScalarLast(u8, bare, '/')) |at| at + 1 else 0;
+}
+
+pub fn isPath(raw: []const u8, context: Context) bool {
+    const s = withoutLine(raw) orelse return false;
     if (s.len < 2) return false;
     for (s) |c| if (c <= ' ' or std.mem.findScalar(u8, "()<>\"'`|;=,:", c) != null) return false;
     const slash = std.mem.findScalarLast(u8, s, '/');
@@ -479,7 +552,7 @@ pub fn isPath(raw: []const u8, context: Context) bool {
         return !product;
     };
     const first = slash orelse return false;
-    if (context == .prose) return false;
+    if (context == .prose) return first + 1 == s.len and s[first - 1] != '/';
     for ([_][]const u8{ "./", "../", "~/" }) |p| if (std.mem.startsWith(u8, s, p)) return true;
     if (context == .shell) return std.mem.find(u8, s, "://") == null;
     // `/help` is a slash command, and `a/b` could be anything.
@@ -553,7 +626,8 @@ test "shell lines tell commands, flags, strings and files apart" {
     try expect(command_style, try styleOf(.shell, line, "git"));
     try expect(Style{}, try styleOf(.shell, line, "diff"));
     try expect(keyword_style, try styleOf(.shell, line, "--stat"));
-    try expect(path_style, try styleOf(.shell, line, "src/a.zig"));
+    try expect(comment_style, try styleOf(.shell, line, "src/"));
+    try expect(path_style, try styleOf(.shell, line, "a.zig"));
     try expect(command_style, try styleOf(.shell, line, "grep"));
     try expect(string_style, try styleOf(.shell, line, "'x y'"));
     try expect(command_style, try styleOf(.shell, line, "zig"));
@@ -565,7 +639,8 @@ test "shell lines tell commands, flags, strings and files apart" {
 test "activity rows tell looking, changing and running apart" {
     const line = "read src/a.zig:20–45, b.zig · edit c.zig · zig build test · sed -i s/a/b/ d.zig";
     const expect = std.testing.expectEqual;
-    for ([_][]const u8{ "src/a.zig:20–45", "b.zig", "c.zig", "d.zig" }) |path| try expect(path_style, try styleOf(.action, line, path));
+    for ([_][]const u8{ "a.zig", "b.zig", "c.zig", "d.zig" }) |path| try expect(path_style, try styleOf(.action, line, path));
+    try expect(comment_style, try styleOf(.action, line, ":20–45"));
     try expect(look_style, try styleOf(.action, line, "read"));
     try expect(change_style, try styleOf(.action, line, "edit"));
     try expect(change_style, try styleOf(.action, line, "sed"));
@@ -573,18 +648,45 @@ test "activity rows tell looking, changing and running apart" {
     try expect(Style{}, try styleOf(.action, line, "test"));
 }
 
+test "a path's parts all know the whole path" {
+    for ([_]struct { Lang, []const u8 }{ .{ .prose, "see src/ui/a.zig:12 now" }, .{ .shell, "cat src/ui/a.zig" }, .{ .trace, "in \"src/ui/a.zig\", line 3" } }) |case| {
+        var tokens: Tokens = .{ .text = case[1], .lang = case[0] };
+        var parts: usize = 0;
+        while (tokens.next()) |token| {
+            if (token.path.len == 0) continue;
+            parts += 1;
+            try std.testing.expectEqualStrings("src/ui/a.zig", token.path);
+        }
+        try std.testing.expectEqual(@as(usize, 2), parts);
+    }
+    const expect = std.testing.expectEqual;
+    try expect(@as(usize, 4), nameStart("src/tui/"));
+    try expect(@as(usize, 1), nameStart("/tmp"));
+    try expect(@as(usize, 0), nameStart("a.zig"));
+}
+
+test "a file name is coloured without the colon after it" {
+    const expect = std.testing.expectEqual;
+    for ([_]Lang{ .prose, .shell, .action, .trace }) |lang| {
+        const line = "echo antigravity.zig: 12";
+        try expect(path_style, try styleOf(lang, line, "antigravity.zig"));
+        try std.testing.expect(!std.meta.eql(path_style, try styleOf(lang, line, ":")));
+    }
+}
+
 test "traces show where it failed and how badly" {
     const Case = struct { []const u8, []const u8, Style };
     for ([_]Case{
-        .{ "src/a.zig:12:5: error: no field 'x'", "src/a.zig:12:5", path_style },
+        .{ "src/a.zig:12:5: error: no field 'x'", "a.zig", path_style },
+        .{ "src/a.zig:12:5: error: no field 'x'", ":12:5", comment_style },
         .{ "src/a.zig:12:5: error: no field 'x'", "error", error_style },
         .{ "src/a.zig:12:5: error: no field 'x'", "'x'", string_style },
         .{ "error[E0425]: cannot find value", "error", error_style },
         .{ "    ~~~^~~~", "~~~^~~~", error_style },
-        .{ "  File \"app/main.py\", line 3, in go", "\"app/main.py\"", path_style },
+        .{ "  File \"app/main.py\", line 3, in go", "main.py", path_style },
         .{ "TypeError: can't read 'id'", "TypeError", error_style },
         .{ "TypeError: can't read 'id'", "'id'", string_style },
-        .{ "    at go (/srv/app/x.js:3:9)", "/srv/app/x.js:3:9", path_style },
+        .{ "    at go (/srv/app/x.js:3:9)", "x.js", path_style },
         .{ "java.lang.NullPointerException: x", "java.lang.NullPointerException", error_style },
         .{ "warning: unused", "warning", warning_style },
         .{ "note: called here", "note", note_style },

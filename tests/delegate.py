@@ -25,6 +25,11 @@ class Mock(BaseHTTPRequestHandler):
         step = steps.pop(0)
         if isinstance(step, str):
             delta, finish = {'content': step}, 'stop'
+        elif isinstance(step, list) and step and isinstance(step[0], tuple):
+            calls = [{'index': i, 'type': 'function', 'id': f'task{i}',
+                      'function': {'name': name, 'arguments': json.dumps(args)}}
+                     for i, (name, args) in enumerate(step)]
+            delta, finish = {'tool_calls': calls}, 'tool_calls'
         else:
             fn = {'name': 'execute', 'arguments': json.dumps({'script': step[0]})}
             delta = {'tool_calls': [{'index': 0, 'type': 'function', 'id': 'task', 'function': fn}]}
@@ -71,7 +76,7 @@ Don't run $(touch injected)
 Fix the file.
 TASK
 echo parent-continued
-m.inbox wait 12''', ['m.write file <<< new\nm.verify child test -s file'], 'child answer')
+m.inbox wait 12''', [('write', {'path': 'file', 'content': 'new\n'}), ('execute', {'script': 'm.verify child test -s file'})], 'child answer')
         assert 'parent-continued' in out and 'child answer' in out and 'finished after' in out, out
         assert 'PATH: rg=' in requests[0]['messages'][0]['content']
         def latest():
@@ -83,7 +88,13 @@ m.inbox wait 12''', ['m.write file <<< new\nm.verify child test -s file'], 'chil
         assert 'depth 1 of 2' in requests[1]['messages'][0]['content']
         assert "Don't run $(touch injected)\nFix the file." in requests[1]['messages'][-1]['content']
         assert not (repo / 'injected').exists() and not (repo / 'file').exists()
-        run('m.write local <<< data\nm.verify test false || :\nm.verify lint true\nm.todo done')
+        run_steps = [[('write', {'path': 'local', 'content': 'data\n'}),
+                      ('execute', {'script': 'm.verify test false || :\nm.verify lint true\nm.todo done'})], 'parent done']
+        requests.clear()
+        steps[:] = run_steps
+        result = subprocess.run([binary, '--base-url', url, '--model', 'mock', '-p', 'test delegation'],
+                                cwd=repo, env=env, text=True, capture_output=True, timeout=25)
+        assert result.returncode == 0 and not steps, (result, steps)
         current = latest()
         assert current['task_id'] != task['task_id'] and current['plan_done'], current
         assert current['checks'] == ['test:exit=1', 'lint:exit=0'] and current['edited_files'] == ['local'], current

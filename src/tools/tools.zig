@@ -1,9 +1,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const posix = std.posix;
+const platform = @import("platform");
+const linux = platform.linux;
+const posix = platform.posix;
+const sandbox = @import("sandbox.zig");
+const memguard = @import("memguard.zig");
+const secrets = @import("../ui/secrets.zig");
 const interrupt = @import("../core/interrupt.zig");
+const picture = @import("../ui/image.zig");
 const change_mod = @import("change.zig");
 
 pub const Definition = struct {
@@ -20,27 +25,27 @@ pub const natives = [_]struct {
     concepts: []const u8,
 }{
     .{
-        .usage = "m.read [--hash] PATH [OFFSET [LIMIT]]",
-        .contract = "text from 1-based OFFSET; up to 2000 lines/50KB; --hash adds LINE#hhhh anchors for m.patch",
-        .example = "m.read README.md 1 20",
+        .usage = "read({path, offset?, limit?, hash?})",
+        .contract = "text from 1-based offset; up to 2000 lines/50KB; hash:true adds LINE#hhhh anchors for patch; cinnamon remembers the lines, so a later change to them arrives as a diff",
+        .example = "read({\"path\":\"README.md\",\"offset\":1,\"limit\":20})",
         .concepts = "inspect view show display open peek preview contents examine fetch load cat head tail lines page",
-        .tool = .{ .name = "read", .description = "Read a text file. Returns at most 2000 lines or 50KB; continue with offset.", .parameters =
-        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"First line, 1-based"},"limit":{"type":"integer","description":"Maximum lines"}},"required":["path"]}
+        .tool = .{ .name = "read", .description = "Read a text file. Returns at most 2000 lines or 50KB; continue with offset. Set hash: true to include LINE#hhhh anchors for patch. Cinnamon remembers lines read here and reports later changes as a diff.", .parameters =
+        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"First line, 1-based"},"limit":{"type":"integer","description":"Maximum lines"},"hash":{"type":"boolean","description":"Include LINE#hhhh anchors for patch"}},"required":["path"]}
         },
     },
     .{
-        .usage = "m.write PATH <<'EOF' … EOF",
-        .contract = "create parents and overwrite PATH with stdin; reports bytes",
-        .example = "m.write notes.txt <<'EOF'\nhello\nEOF",
+        .usage = "write({path, content})",
+        .contract = "create parents and overwrite path with content; reports bytes",
+        .example = "write({\"path\":\"notes.txt\",\"content\":\"hello\\n\"})",
         .concepts = "save store persist generate new make output dump create overwrite directory folders",
         .tool = .{ .name = "write", .description = "Create or overwrite a file, creating parent directories.", .parameters =
         \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}
         },
     },
     .{
-        .usage = "m.edit PATH OLD NEW",
-        .contract = "replace one exact, nonempty OLD; missing/ambiguous leaves PATH unchanged, shows context when available",
-        .example = "m.edit notes.txt 'old text' 'new text'",
+        .usage = "edit({path, old, new})",
+        .contract = "replace one exact, nonempty old; missing/ambiguous leaves path unchanged, shows context when available",
+        .example = "edit({\"path\":\"notes.txt\",\"old\":\"old text\",\"new\":\"new text\"})",
         .concepts = "change modify update patch fix correct swap substitute rename tweak adjust alter replace revise typo word wording string snippet",
         .tool = .{ .name = "edit", .description = "Replace old with new in a file. old must match exactly, whitespace included, and occur exactly once.", .parameters =
         \\{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}
@@ -83,13 +88,15 @@ pub const max_bytes = 50 * 1024;
 const max_lines = 2000;
 const max_edit_file = 16 * 1024 * 1024;
 pub const max_proc_stat = 4096;
-const default_timeout_s = 120;
+pub const default_timeout_s = 120;
 
 pub const Result = struct {
     ok: bool,
     text: []const u8,
     /// What a file operation did, for the terminal; the model never sees it.
     change: ?change_mod.Change = null,
+    /// A picture the model should see beside the text: the file's own bytes.
+    image: ?[]const u8 = null,
 };
 
 /// A native tool called from inside a script, with shell arguments and, for
@@ -116,8 +123,10 @@ pub fn runNative(arena: Allocator, io: Io, name: []const u8, args: []const []con
     }
     if (std.mem.eql(u8, name, "write")) {
         if (args.len != 1) return failure(arena, "usage: {s}", .{natives[1].usage});
+        var change: change_mod.Change = .{ .kind = .write, .path = args[0], .new = content };
+        change.recall(arena, io);
         var result = try asResult(arena, write(arena, io, .{ .path = args[0], .content = content }));
-        if (result.ok) result.change = .{ .kind = .write, .path = args[0], .new = content };
+        if (result.ok) result.change = change;
         return result;
     }
     if (std.mem.eql(u8, name, "edit")) {
@@ -156,6 +165,10 @@ fn read(arena: Allocator, io: Io, args: ReadArgs) !Result {
     var buf: [16 * 1024]u8 = undefined;
     var file_reader = file.readerStreaming(io, &buf);
     const r = &file_reader.interface;
+    // Lines of a picture are noise. Only the direct read tool can show one.
+    if (r.peekGreedy(12)) |head| if (picture.sniff(head)) |kind|
+        return success(arena, "{s} is a {t} image, not text. Call the read tool directly on it to see it.", .{ args.path, kind })
+    else {} else |_| {}
 
     const first = @max(args.offset orelse 1, 1);
     const wanted = @min(args.limit orelse max_lines, max_lines);
@@ -274,13 +287,8 @@ fn escapedMatch(text: []const u8, old: []const u8) ?usize {
 }
 
 fn missingEdit(arena: Allocator, text: []const u8, args: EditArgs) !Result {
-    // m.edit receives literal Bash strings, so a model that joins exact
-    // source lines with \n inside single quotes misses every time and
-    // the generic message sends it back to reread text it already had
-    // right. Name that case whenever the decoded anchor would match,
-    // with or without the evidence experiment.
     if (escapedMatch(text, args.old)) |at| {
-        return failure(arena, "old was not found in {s}, but it matches at line {d} once literal \\n escapes become real newlines: m.edit takes literal Bash strings, so use a real multiline quoted string or heredoc variables, not \\n inside single quotes. The file is unchanged", .{ args.path, 1 + std.mem.countScalar(u8, text[0..at], '\n') });
+        return failure(arena, "old was not found in {s}, but it matches at line {d} once literal \\n escapes become real newlines. The file is unchanged", .{ args.path, 1 + std.mem.countScalar(u8, text[0..at], '\n') });
     }
     const message = try failure(arena, "old was not found in {s}; read the file and copy the text exactly", .{args.path});
     if (!args.evidence) return message;
@@ -345,6 +353,10 @@ pub const ShellUi = struct {
     output: ?*@import("../ui/output.zig").Output = null,
     client: ?@import("../ui/output.zig").Output.Acp = null,
     compact: bool = false,
+    /// Spending totals its subagents share, which a sandbox has to let in.
+    spending: []const u8 = "",
+    /// Enable tiered memory safeguards (Tier 1 lazy watchdog / Tier 2 cgroup v2).
+    memguard: bool = false,
 };
 
 /// A root script leads its own process group, so Ctrl-C or a timeout can
@@ -355,15 +367,152 @@ pub fn shell(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
 }
 
 pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: []const u8, timeout: ?u31, own_group: bool, ui: ?ShellUi, worker: ?[]const u8) !Result {
+    if (sandbox.active == null) return shellOnce(arena, io, prelude, command, timeout, own_group, ui, worker, null);
+    var tries: usize = 1;
+    while (true) : (tries += 1) {
+        var ran = true;
+        const result = try shellOnce(arena, io, prelude, command, timeout, own_group, ui, worker, &ran);
+        // A socket or file to hide can vanish while the sandbox is set up.
+        if (ran or tries == sandbox.max_tries) return result;
+    }
+}
+
+/// Run an internal file tool worker (`read`, `write`, `edit`, `patch`) inside
+/// the active Bubblewrap sandbox, passing arguments directly without shell
+/// interpolation and streaming `stdin_data` over a non-blocking pipe.
+pub fn runSandboxedTool(arena: Allocator, io: Io, tool_name: []const u8, tool_args: []const []const u8, stdin_data: []const u8, ui: ?ShellUi) !Result {
+    const sandbox_exec = "exec 3>&250 2>&1 250>&-\nprintf '%s\\n' \"$1\" >&3\nshift\nexec \"$@\"\n";
+    var raw_argv: std.ArrayList([]const u8) = .empty;
+    try raw_argv.appendSlice(arena, &.{ platform.bash(io), "-c", sandbox_exec, "_", sandbox.started, sandbox.exe_path, "--cinnamon-tool", tool_name });
+    try raw_argv.appendSlice(arena, tool_args);
+    const hooks = ui orelse ShellUi{};
+    var tries: usize = 1;
+    while (true) : (tries += 1) {
+        try sandbox.settle(arena, io);
+        var child = try std.process.spawn(io, .{
+            .argv = try sandbox.wrap(arena, io, hooks.spending, raw_argv.items),
+            .environ_map = secrets.environment(),
+            .stdin = if (stdin_data.len > 0) .pipe else .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+        const pid = child.id.?;
+        interrupt.setChild(pid);
+        defer interrupt.clearChild();
+        errdefer {
+            stop(arena, io, pid, false);
+            child.kill(io);
+        }
+        const rc = linux.pidfd_open(pid, 0);
+        if (posix.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
+        const pidfd: posix.fd_t = @intCast(rc);
+        defer _ = linux.close(pidfd);
+
+        const pipe = child.stdout.?.handle;
+        const progress_pipe = child.stderr.?.handle;
+        var stdin_fd: posix.fd_t = -1;
+        var sent: usize = 0;
+        if (child.stdin) |f| {
+            stdin_fd = f.handle;
+            const flags = linux.fcntl(stdin_fd, linux.F.GETFL, 0);
+            const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+            if (posix.errno(flags) == .SUCCESS) {
+                _ = linux.fcntl(stdin_fd, linux.F.SETFL, flags | nonblock);
+            }
+        }
+        var fds = [_]posix.pollfd{
+            .{ .fd = pidfd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = pipe, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = progress_pipe, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = stdin_fd, .events = posix.POLL.OUT, .revents = 0 },
+        };
+        var tail: Tail = .{ .arena = arena };
+        var lines: Lines = .{ .arena = arena, .progress = hooks.progress, .evidence = hooks.evidence };
+        const deadline = nowMs() + @as(i64, default_timeout_s) * std.time.ms_per_s;
+        var timed_out = false;
+        while (true) {
+            const left = deadline - nowMs();
+            if (left <= 0 and !timed_out) {
+                timed_out = true;
+                stop(arena, io, pid, false);
+            }
+            const wait_ms: i32 = if (timed_out) -1 else @intCast(@min(left, std.math.maxInt(i32)));
+            _ = try posix.poll(&fds, wait_ms);
+            if (fds[3].fd >= 0 and fds[3].revents != 0) {
+                if (fds[3].revents & (posix.POLL.ERR | posix.POLL.HUP) != 0) {
+                    child.stdin.?.close(io);
+                    child.stdin = null;
+                    fds[3].fd = -1;
+                } else if (sent < stdin_data.len) {
+                    const rc_w = linux.write(stdin_fd, stdin_data[sent..].ptr, stdin_data.len - sent);
+                    switch (posix.errno(rc_w)) {
+                        .SUCCESS => sent += rc_w,
+                        .AGAIN => {},
+                        else => sent = stdin_data.len,
+                    }
+                }
+                if (sent >= stdin_data.len and child.stdin != null) {
+                    child.stdin.?.close(io);
+                    child.stdin = null;
+                    fds[3].fd = -1;
+                }
+            }
+            if (fds[2].revents != 0 and !try lines.readFrom(progress_pipe)) fds[2].fd = -1;
+            if (fds[1].revents != 0 and !try tail.readFrom(pipe)) fds[1].fd = -1;
+            if (fds[0].revents != 0) break;
+        }
+        if (child.stdin) |f| {
+            f.close(io);
+            child.stdin = null;
+        }
+        fds[0].fd = -1;
+        fds[3].fd = -1;
+        var rounds: usize = 0;
+        while ((fds[1].fd >= 0 or fds[2].fd >= 0) and rounds < 256) : (rounds += 1) {
+            if (try posix.poll(fds[0..3], 0) == 0) break;
+            if (fds[2].revents != 0 and !try lines.readFrom(progress_pipe)) fds[2].fd = -1;
+            if (fds[1].revents != 0 and !try tail.readFrom(pipe)) fds[1].fd = -1;
+        }
+        interrupt.clearChild();
+        const term = try child.wait(io);
+        var out = try tail.finish();
+        try sandbox.settle(arena, io);
+        const ran = term.success() or lines.started or timed_out or interrupt.requested() or !std.mem.startsWith(u8, out.items, "bwrap: ");
+        if (!ran and tries < sandbox.max_tries) continue;
+        try out.appendSlice(arena, try sandbox.notice(arena, io));
+        if (interrupt.requested()) {
+            try out.appendSlice(arena, "\n[interrupted by the user]");
+            return .{ .ok = false, .text = try secrets.scrub(arena, out.items) };
+        }
+        if (timed_out) {
+            try out.print(arena, "\n[timed out after {d}s and was killed]", .{default_timeout_s});
+            return .{ .ok = false, .text = try secrets.scrub(arena, out.items) };
+        }
+        return .{
+            .ok = term.success(),
+            .text = try secrets.scrub(arena, if (std.mem.eql(u8, tool_name, "read") and term.success()) out.items else std.mem.trimEnd(u8, out.items, "\n")),
+        };
+    }
+}
+
+/// `ran` becomes false when the sandbox failed before the script began.
+fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8, timeout: ?u31, own_group: bool, ui: ?ShellUi, worker: ?[]const u8, ran: ?*bool) !Result {
     if (std.mem.findScalar(u8, command, 0) != null) return failure(arena, "Bash scripts cannot contain NUL bytes", .{});
     const hooks = ui orelse ShellUi{};
     // Fd 3 keeps the stderr pipe for progress before stderr joins the result.
     // On its own line so that a syntax error in the command is captured too.
     // A composer means a user is there, which is the whole licence `m.ask`
     // needs; headless and subagent scripts never get the flag.
-    const script = try std.mem.concat(arena, u8, &.{ "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", prelude, command });
+    const script = try std.mem.concat(arena, u8, &.{ if (sandbox.active != null) sandbox.redirect else "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", if (sandbox.network != null) sandbox.git_function else "", prelude, command });
+    try secrets.learn(arena, command);
+    try sandbox.settle(arena, io);
+    const guard_tier: ?memguard.Tier = if (worker != null) .tier1 else null;
+    var mem = if (hooks.memguard) memguard.begin(io, secrets.environment(), command, nowMs(), guard_tier) else memguard.Guard{};
+    defer _ = mem.finish(io);
+    const base_argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ platform.bash(io), "-c", script });
     var child = try std.process.spawn(io, .{
-        .argv = if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ "bash", "-c", script },
+        .argv = try mem.wrapArgv(arena, base_argv),
+        .environ_map = secrets.environment(),
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -373,6 +522,7 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     interrupt.setChild(pid);
     defer interrupt.clearChild();
     errdefer {
+        mem.killCgroup(io);
         stop(arena, io, pid, own_group);
         child.kill(io);
     }
@@ -409,12 +559,19 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
                 paused_at = null;
             }
         }
-        const left = if (paused_at != null) 1000 else deadline - nowMs();
-        if (paused_at == null and left <= 0 and !timed_out) {
-            timed_out = true;
+        const now = nowMs();
+        if (paused_at == null and mem.pollTick(io, pid, now)) {
+            mem.killCgroup(io);
             stop(arena, io, pid, own_group);
         }
-        const wait_ms: i32 = if (timed_out) -1 else @intCast(@min(left, std.math.maxInt(i32)));
+        const left = if (paused_at != null) 1000 else deadline - now;
+        if (paused_at == null and left <= 0 and !timed_out) {
+            timed_out = true;
+            mem.killCgroup(io);
+            stop(arena, io, pid, own_group);
+        }
+        const mem_wait = if (paused_at == null and !timed_out) mem.nextWaitMs(now) else std.math.maxInt(i32);
+        const wait_ms: i32 = if (timed_out or mem.watchdog_killed) -1 else @intCast(@min(@min(left, mem_wait), std.math.maxInt(i32)));
         if (hooks.output) |out| {
             try out.poll(&fds, wait_ms);
         } else {
@@ -444,18 +601,25 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
     if (hooks.output) |out| out.questions.dropAll("the script ended before the question was answered");
     interrupt.clearChild();
     const term = try child.wait(io);
+    const mem_outcome = mem.finish(io);
     var out = if (hooks.compact) try compact_out.finish() else try tail.finish();
     if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
+    try sandbox.settle(arena, io);
+    if (ran) |r| r.* = term.success() or lines.started or timed_out or (mem_outcome != null and mem_outcome.?.killed) or interrupt.requested() or !std.mem.startsWith(u8, out.items, "bwrap: ");
+    try out.appendSlice(arena, try sandbox.notice(arena, io));
+    try secrets.learn(arena, command);
     if (interrupt.requested()) {
         try out.appendSlice(arena, "[interrupted by the user]");
+    } else if (mem_outcome) |outcome| {
+        try out.appendSlice(arena, try memguard.formatFooter(arena, outcome));
     } else if (timed_out) {
         try out.print(arena, "[timed out after {d}s and was killed]", .{seconds});
     } else if (!term.success()) {
         try out.print(arena, "[{f}]", .{term});
     } else {
-        return .{ .ok = true, .text = if (out.items.len == 0) "[no output]" else out.items };
+        return .{ .ok = true, .text = if (out.items.len == 0) "[no output]" else try secrets.scrub(arena, out.items) };
     }
-    return .{ .ok = false, .text = out.items };
+    return .{ .ok = false, .text = try secrets.scrub(arena, out.items) };
 }
 
 /// Complete progress lines, with an overlong one dropped rather than
@@ -467,6 +631,8 @@ const Lines = struct {
     progress: ?Progress,
     list: std.ArrayList(u8) = .empty,
     dropping: bool = false,
+    /// The sandbox was set up and the script began.
+    started: bool = false,
 
     fn readFrom(l: *Lines, fd: posix.fd_t) !bool {
         var buf: [4096]u8 = undefined;
@@ -485,8 +651,28 @@ const Lines = struct {
                 break;
             };
             try l.append(rest[0..at]);
+            if (!l.started and std.mem.eql(u8, l.list.items, sandbox.started)) {
+                l.started = true;
+                l.list.clearRetainingCapacity();
+                rest = rest[at + 1 ..];
+                continue;
+            }
+            if (!l.dropping and try secrets.observe(l.arena, l.list.items)) {
+                std.crypto.secureZero(u8, l.list.items);
+                l.list.shrinkRetainingCapacity(0);
+                rest = rest[at + 1 ..];
+                continue;
+            }
+            // `m.verify` sends its arguments expanded, and a reviewer reads them.
+            if (!l.dropping) {
+                const clean = try secrets.scrub(l.arena, l.list.items);
+                if (clean.ptr != l.list.items.ptr) {
+                    l.list.clearRetainingCapacity();
+                    try l.list.appendSlice(l.arena, clean);
+                }
+            }
             if (!l.dropping) if (l.evidence) |e| e.observe(l.list.items);
-            if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "merged\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
+            if (!l.dropping and !std.mem.startsWith(u8, l.list.items, "verify\t") and !std.mem.startsWith(u8, l.list.items, "verifying\t") and !std.mem.startsWith(u8, l.list.items, "merged\t") and !std.mem.startsWith(u8, l.list.items, "touched\t") and !std.mem.startsWith(u8, l.list.items, "defined\t") and !std.mem.startsWith(u8, l.list.items, "seen\t")) if (l.progress) |p| try p.line(p.ctx, l.list.items);
             l.list.shrinkRetainingCapacity(0);
             l.dropping = false;
             rest = rest[at + 1 ..];
@@ -514,9 +700,10 @@ fn stop(arena: Allocator, io: Io, pid: i32, own_group: bool) void {
 /// list grows outward from the root, so it is killed backward. Only a
 /// subagent needs this, since killing its group would kill the parent too.
 pub fn killTree(arena: Allocator, io: Io, root: i32) void {
-    const Proc = struct { pid: i32, parent: i32 };
-    var procs: std.ArrayList(Proc) = .empty;
-    if (Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true })) |dir| {
+    var procs: std.ArrayList(platform.Process) = .empty;
+    if (platform.is_macos) {
+        procs = platform.processes(arena) catch .empty;
+    } else if (Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true })) |dir| {
         defer dir.close(io);
         var it = dir.iterate();
         while (it.next(io) catch null) |entry| {
@@ -807,7 +994,7 @@ test "edit names literal escapes instead of sending the model back to read" {
     const missed = try edit(a, testing.io, .{ .path = path, .old = "    /// HTTP status when known.\\n    provider_status: ?u16 = null,\\n", .new = "x" });
     try testing.expect(!missed.ok);
     try testing.expect(std.mem.find(u8, missed.text, "matches at line 1") != null);
-    try testing.expect(std.mem.find(u8, missed.text, "real multiline") != null);
+    try testing.expect(std.mem.find(u8, missed.text, "real newlines") != null);
     try testing.expectEqualStrings(content, (try read(a, testing.io, .{ .path = path })).text);
     // An unrelated miss keeps the generic message.
     const other = try edit(a, testing.io, .{ .path = path, .old = "nope\\nmore", .new = "x" });

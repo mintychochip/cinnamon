@@ -1,6 +1,7 @@
 //! Interactive cinnamon session: local commands and agent turns.
 
 const std = @import("std");
+const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const tui = @import("tui");
 const marker_margin = @import("output.zig").marker_margin;
@@ -8,8 +9,10 @@ const Writer = std.Io.Writer;
 const interrupt = @import("../core/interrupt.zig");
 const tools = @import("../tools/tools.zig");
 const reload = @import("reload.zig");
+const sandbox = @import("../tools/sandbox.zig");
 const sessions = @import("sessions.zig");
 const undo_mod = @import("undo.zig");
+const Review = @import("review.zig").Review;
 const Project = @import("project.zig").Project;
 const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
@@ -22,26 +25,32 @@ const Settings = @import("../config/settings.zig").Settings;
 const SettingsOverlay = @import("settings_overlay.zig").Overlay;
 const theme = @import("theme.zig");
 const usage = @import("../core/usage.zig");
+const plans = @import("../provider/plans.zig");
 const notify = @import("notify.zig");
+const secrets = @import("secrets.zig");
 const image = @import("image.zig");
 const logos = @import("logos.zig");
+const celestial = @import("celestial.zig");
 const model_name = @import("model_name.zig");
 const Job = @import("../config/settings_job.zig").Job;
+const classifier_mod = @import("classifier.zig");
 const window_job_ms = 10_000;
 const window_wait_ms = 1500; // how long a command holds up for the answer
 const window_poll_ms = 10;
+const renewal_poll_ms = 100;
 
 const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = true } };
-const command_style: tui.Style = .{ .fg = .{ .indexed = 79 } };
+const command_style: tui.Style = .{ .fg = tui.colors.command };
 const dim: tui.Style = .{ .dim = true };
 
 const Typing = @import("typing.zig");
-pub const Command = enum { new, @"resume", undo, diff, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, model, mode, wpm, thinking, usage, login, settings, extensions, christmas, pet, reload, help, exit };
+pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, modeling, model, mode, wpm, thinking, context, usage, login, settings, extensions, christmas, pet, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .@"resume", .description = "Reopen a saved conversation" },
     .{ .action = .undo, .description = "Undo the last turn's file changes" },
     .{ .action = .diff, .description = "Show files changed this session" },
+    .{ .action = .review, .description = "Read and apply what subagents left in layers" },
     .{ .action = .shake, .description = "Trim old tool output without a model request" },
     .{ .action = .handoff, .description = "Continue in a fresh conversation: /handoff [next task]" },
     .{ .action = .compact, .description = "Summarize older context or choose a method: /compact auto" },
@@ -49,15 +58,17 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .goal, .description = "Work until done; --verify checks or --review coverage" },
     .{ .action = .eval, .description = "Show current or last goal checks" },
     .{ .action = .verify, .description = "Check the last task or /verify TEXT without fixing it" },
-    .{ .action = .autoresearch, .description = "Improve a metric by experiments" },
+    .{ .action = .autoresearch, .description = "Improve metrics by experiments" },
     .{ .action = .todo, .description = "Hide or show the task panel" },
-    .{ .action = .pin, .description = "Pin STEP, image or video: /pin PATH or stream URL" },
+    .{ .action = .pin, .description = "Pin CAD, image or video: /pin PATH or stream URL" },
+    .{ .action = .modeling, .description = "Live CAD: [view] PATH · tree, select, clips, play, section, diff" },
     .{ .action = .unpin, .description = "Remove the live preview and stop playback" },
     .{ .action = .model, .description = "Pick a model and edit model roles" },
     .{ .action = .wpm, .description = "Reply speed: " ++ Typing.range },
     .{ .action = .mode, .description = "Show or switch inference mode" },
     .{ .action = .thinking, .description = "Show or switch thinking level (Shift-Tab)" },
-    .{ .action = .usage, .description = "Show context and tokens" },
+    .{ .action = .context, .description = "Show what fills the context window" },
+    .{ .action = .usage, .description = "Show plan limits and token use" },
     .{ .action = .login, .description = "Sign in to a provider" },
     .{ .action = .settings, .description = "Logins, theme and token stats" },
     .{ .action = .extensions, .description = "List loaded plugins, tools, commands and errors" },
@@ -148,10 +159,87 @@ pub fn command(text: []const u8) ?CommandInput {
 
 fn localPin(out: *@import("output.zig").Output, ed: *tui.Editor, text: []const u8) !bool {
     const input = command(text) orelse return false;
-    if (input != .known or (input.known != .pin and input.known != .unpin)) return false;
+    if (input != .known or (input.known != .pin and input.known != .unpin and input.known != .modeling)) return false;
     const end = std.mem.findAny(u8, text, " \t") orelse text.len;
     const path = std.mem.trim(u8, text[end..], " \t");
-    if (input.known == .unpin and path.len == 0) {
+    if (input.known == .modeling) {
+        const split = std.mem.findAny(u8, path, " \t") orelse path.len;
+        const name = path[0..split];
+        if (std.mem.eql(u8, name, "export")) {
+            ed.notice_bad = true;
+            ed.notice = "Usage: /modeling export NEW.obj|NEW.stl|NEW.glb|NEW.gltf|NEW.usda";
+            const dest = std.mem.trimStart(u8, path[split..], " \t");
+            const io = out.pin_io orelse return true;
+            if (!out.pin.cad_active or !@import("pin.zig").Pin.validPath(dest) or std.mem.find(u8, dest, "://") != null) return true;
+            out.pin.exportPose(out.allocator, io, dest) catch |err| {
+                ed.notice = switch (err) {
+                    error.PathAlreadyExists => "Destination exists · export needs a new file",
+                    error.UnsupportedFormat => "Choose an OBJ, STL, GLB, glTF or USDA destination",
+                    error.FileChanged, error.PartialPreview => "Preview incomplete or changed · wait for a good refresh",
+                    else => "Could not export preview geometry",
+                };
+                return true;
+            };
+            ed.notice = "Exported posed triangles only · original unchanged";
+            ed.notice_bad = false;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "restore")) {
+            ed.notice_bad = true;
+            ed.notice = "Usage: /modeling restore REVISION NEW_PATH";
+            const args = std.mem.trimStart(u8, path[split..], " \t");
+            const sep = std.mem.findAny(u8, args, " \t") orelse return true;
+            const id = std.fmt.parseInt(usize, args[0..sep], 10) catch return true;
+            const dest = std.mem.trimStart(u8, args[sep..], " \t");
+            const io = out.pin_io orelse return true;
+            if (dest.len == 0 or !@import("pin.zig").Pin.validPath(dest) or std.mem.find(u8, dest, "://") != null) return true;
+            out.pin.model.history.restore(io, id, dest) catch |err| {
+                ed.notice = switch (err) {
+                    error.RevisionNotFound => "Revision not retained · /modeling history lists available numbers",
+                    error.PathAlreadyExists => "Destination exists · restore needs a new file",
+                    else => "Could not write revision to new file",
+                };
+                return true;
+            };
+            ed.notice = "Revision saved to a new file · original unchanged";
+            ed.notice_bad = false;
+            return true;
+        }
+        if (std.meta.stringToEnum(@import("model_view.zig").Command, name)) |cmd| {
+            if (!out.pin.cad_active) {
+                ed.notice = "Open a model first: /modeling PATH";
+                ed.notice_bad = true;
+            } else if (try out.pin.model.command(out.allocator, cmd, std.mem.trim(u8, path[split..], " \t"))) |problem| {
+                ed.notice = problem;
+                ed.notice_bad = true;
+            } else out.pin.invalidate();
+            return true;
+        }
+        if (std.meta.stringToEnum(@import("pin.zig").Pin.Control, name)) |control| {
+            if (!out.pin.adjust(control, path[split..])) {
+                ed.notice = if (out.pin.path == null or out.pin.player.source != .image)
+                    "Open a model first: /modeling PATH"
+                else switch (control) {
+                    .orbit => "Usage: /modeling orbit YAW PITCH (degrees, -360 to 360)",
+                    .zoom => "Usage: /modeling zoom FACTOR (0.1 to 32)",
+                    .pan => "Usage: /modeling pan X Y (% right and up, ±1600 total)",
+                    else => "Usage: /modeling fit|solid|wireframe|xray|uv|material",
+                };
+                ed.notice_bad = true;
+            }
+            return true;
+        }
+        const view = std.meta.stringToEnum(tui.cad.View, name);
+        const file = if (view != null) std.mem.trimStart(u8, path[split..], " \t") else path;
+        if (file.len > 0 and @import("video.zig").Player.init(file).source == .image and try out.pinFile(file)) {
+            out.pin.selectView(view orelse .auto);
+        } else if (file.len == 0 and view != null and out.pin.path != null and out.pin.player.source == .image) {
+            out.pin.selectView(view.?);
+        } else {
+            ed.notice = "Usage: /modeling [auto|iso|front|right|top|quad] PATH";
+            ed.notice_bad = path.len != 0;
+        }
+    } else if (input.known == .unpin and path.len == 0) {
         try out.unpin();
     } else if (input.known != .pin or !try out.pinFile(path)) {
         ed.notice = if (input.known == .pin) "Usage: /pin PATH or /pin https://… (video stream)" else "Usage: /unpin";
@@ -180,55 +268,501 @@ pub fn shellCommand(text: []const u8) ?[]const u8 {
 /// prompt doesn't re-parse or re-rasterize anything.
 const Footer = struct {
     icon: ?logos.Icon,
+    body: ?celestial.Icon,
     known: ?[]const u8 = null,
     text: []const u8 = "",
     shown: ?tui.Icon = null,
+    detail: []const u8 = "",
+    detail_icon: ?tui.Icon = null,
+    agent: ?*Agent = null,
+    level: ?thinking.Level = null,
+    settled: ?thinking.Level = null,
+    mode: []const u8 = "",
+    detail_buf: [64]u8 = undefined,
+    phase_ms: f64 = 0,
+    last_ms: ?i64 = null,
+    last_icon_ms: ?i64 = null,
+    shown_level: ?thinking.Level = null,
 
     fn init(gpa: Allocator, env: *const std.process.Environ.Map) Footer {
-        return .{ .icon = if (logos.graphics(env)) logos.Icon.init(gpa) else null };
+        const graphics = logos.graphics(env);
+        return .{
+            .icon = if (graphics) logos.Icon.init(gpa) else null,
+            .body = if (graphics) celestial.Icon.init(gpa) else null,
+        };
     }
 
     fn deinit(f: *Footer) void {
         if (f.icon) |*icon| icon.deinit();
+        if (f.body) |*body| body.deinit();
     }
 
     fn apply(f: *Footer, ed: *tui.Editor, connection: *Connection, agent: *Agent) !void {
         const chrome = if (ed.chrome) |*c| c else return;
+        f.agent = agent;
+        ed.footer_animation = .{ .ctx = f, .interval_ms = if (f.body != null) 160 else 0, .update = animate };
         if (connection.problem != null) {
-            chrome.footer_left = connection.label;
+            chrome.footer_left = try sandbox.footer(connection.auth.arena, connection.label);
             chrome.footer_icon = null;
+            chrome.footer_detail = "";
+            chrome.footer_detail_icon = null;
             f.known = null;
             return;
         }
         if (f.known == null or f.known.?.ptr != connection.label.ptr) {
             f.known = connection.label;
-            f.text = connection.label;
             f.shown = null;
+            f.detail = "";
+            f.detail_icon = null;
+            f.level = null;
+            f.settled = null;
+            f.mode = "";
+            const arena = connection.auth.arena;
+            // A logo earns the model's display name; a custom endpoint
+            // keeps its exact ID and still gets the celestial body.
+            var name: ?[]const u8 = null;
+            if (agent.out.classifier) |c| {
+                c.setActiveModel(agent.config.id, agent.config.model);
+                c.setActiveEndpoint(agent.config.base_url, @tagName(agent.config.protocol));
+            }
             if (f.icon) |*icon| if (try icon.show(agent.config.id)) |shown| {
                 f.shown = shown;
-                const arena = connection.auth.arena;
-                const name = try model_name.display(arena, agent.config.model);
-                f.text = try suffix(arena, name, &agent.config, agent.thinkingLevel());
+                name = try model_name.display(arena, agent.config.model);
             };
+            const base = name orelse try std.fmt.allocPrint(arena, "{s}/{s}", .{ agent.config.id, agent.config.model });
+            const level = agent.thinkingLevel();
+            if (agent.config.thinkingLevels().len == 0) {
+                f.text = try sandbox.footer(arena, try suffix(arena, base, &agent.config, level));
+            } else {
+                // The level travels separately so its body can sit
+                // beside the word and the pair can outlive clipping.
+                f.text = try sandbox.footer(arena, base);
+                f.level = level;
+                f.mode = if (agent.config.mode == .none) "" else @tagName(agent.config.mode);
+                f.writeDetail(level);
+                if (f.body) |*body| f.detail_icon = try body.show(level, f.frame());
+            }
         }
         chrome.footer_left = f.text;
         chrome.footer_icon = f.shown;
+        chrome.footer_detail = f.detail;
+        chrome.footer_detail_icon = f.detail_icon;
+    }
+
+    fn frame(f: *const Footer) i64 {
+        return @intFromFloat(@floor(f.phase_ms / 160));
+    }
+
+    fn writeDetail(f: *Footer, shown: thinking.Level) void {
+        _ = f.level orelse return;
+        // Once Auto settles, the word itself becomes that level.
+        f.detail = if (f.mode.len > 0)
+            std.fmt.bufPrint(&f.detail_buf, "{t} · {s}", .{ shown, f.mode }) catch @tagName(shown)
+        else
+            @tagName(shown);
+    }
+
+    fn animate(ctx: *anyopaque, chrome: *tui.Chrome, now: i64) anyerror!void {
+        const f: *Footer = @ptrCast(@alignCast(ctx));
+        const agent = f.agent orelse return;
+        const chosen = f.level orelse return;
+        if (f.last_ms) |last| {
+            const dt: f64 = @floatFromInt(@min(500, @max(0, now - last)));
+            // The prototype's clock was tuned for a closeup; at two
+            // cells it needs to run well over twice as fast before the
+            // motion reads at all. A turn hurries the same clock.
+            f.phase_ms += dt * if (agent.in_turn) @as(f64, 6.5) else 2.6;
+        }
+        f.last_ms = now;
+        var shown = chosen;
+        if (chosen == .auto) {
+            if (agent.in_turn and agent.out.reasoning_bytes == 0 and agent.out.reasoning_tokens == 0 and agent.out.settled_thinking == null)
+                f.settled = null;
+            if (settledLevel(agent.config.thinkingLevels(), agent.out.settled_thinking, agent.out.reasoning_bytes, agent.out.reasoning_tokens)) |level|
+                f.settled = level;
+            if (f.settled) |level| shown = level;
+        }
+        f.writeDetail(shown);
+        chrome.footer_detail = f.detail;
+        // The turn clock runs faster, but the wire doesn't: one image
+        // per 160ms of real time however often output redraws. A level
+        // settling is worth showing at once.
+        if (f.body) |*body| if (f.shown_level != shown or f.last_icon_ms == null or now - f.last_icon_ms.? >= 160) {
+            f.shown_level = shown;
+            f.last_icon_ms = now;
+            f.detail_icon = try body.show(shown, f.frame());
+            chrome.footer_detail_icon = f.detail_icon;
+        };
     }
 };
+
+/// What provider Auto settled into. An effort the provider echoes
+/// wins outright; otherwise the reasoning it actually streamed maps
+/// to the nearest level this model offers, and no evidence leaves
+/// the nebula alone rather than guessing.
+fn settledLevel(offered: []const thinking.Level, explicit: ?thinking.Level, bytes: usize, tokens: u64) ?thinking.Level {
+    if (explicit) |level| return level;
+    const volume = @max(tokens, bytes / 4);
+    if (volume == 0) return null;
+    const wanted: thinking.Level = if (volume < 150)
+        .minimal
+    else if (volume < 600)
+        .low
+    else if (volume < 2000)
+        .medium
+    else if (volume < 6000)
+        .high
+    else if (volume < 14000)
+        .xhigh
+    else
+        .max;
+    var best: ?thinking.Level = null;
+    for (offered) |level| {
+        if (level == .off or level == .auto) continue;
+        if (best == null or @abs(@as(i16, @backingInt(level)) - @backingInt(wanted)) <
+            @abs(@as(i16, @backingInt(best.?)) - @backingInt(wanted))) best = level;
+    }
+    return best;
+}
+
+test "provider Auto settles from echoed effort first, then streamed reasoning" {
+    const levels = [_]thinking.Level{ .off, .low, .medium, .high, .xhigh, .max };
+    try std.testing.expectEqual(@as(?thinking.Level, null), settledLevel(&levels, null, 0, 0));
+    try std.testing.expectEqual(@as(?thinking.Level, .low), settledLevel(&levels, null, 400, 0));
+    try std.testing.expectEqual(@as(?thinking.Level, .high), settledLevel(&levels, null, 0, 3000));
+    try std.testing.expectEqual(@as(?thinking.Level, .medium), settledLevel(&levels, .medium, 999999, 999999));
+    try std.testing.expectEqual(@as(?thinking.Level, .on), settledLevel(&.{ .off, .on }, null, 100000, 0));
+}
+
+/// Warms the shared plan-limit cache in the background when a session opens
+/// so `/usage` usually reads fresh data instantly without waiting on providers.
+const PlanWarm = struct {
+    gpa: Allocator,
+    io: std.Io,
+    loader: ?plans.Loader = null,
+
+    fn start(self: *PlanWarm, connection: *Connection, agent: *Agent) void {
+        if (self.loader != null or connection.problem != null) return;
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const ids = plans.signedIn(scratch.allocator(), &connection.auth.store, connection.auth.env, agent.config.id) catch return;
+        if (ids.len == 0) return;
+        var loader = plans.Loader.start(self.gpa, self.io, connection.auth.env, ids) catch return;
+        if (loader.done) {
+            loader.deinit(self.gpa, self.io);
+            return;
+        }
+        self.loader = loader;
+    }
+
+    fn tick(self: *PlanWarm) void {
+        const loader = &(self.loader orelse return);
+        _ = loader.poll(self.gpa, self.io) catch {
+            loader.deinit(self.gpa, self.io);
+            self.loader = null;
+            return;
+        };
+        if (loader.done) {
+            loader.deinit(self.gpa, self.io);
+            self.loader = null;
+        }
+    }
+
+    fn takeMatching(self: *PlanWarm, ids: []const []const u8) ?plans.Loader {
+        const loader = self.loader orelse return null;
+        if (!sameIds(loader.ids, ids)) return null;
+        self.loader = null;
+        return loader;
+    }
+
+    fn deinit(self: *PlanWarm) void {
+        if (self.loader) |*loader| {
+            loader.deinit(self.gpa, self.io);
+            self.loader = null;
+        }
+    }
+};
+
+fn sameIds(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+const BackgroundTasks = struct {
+    history: *undo_mod.History,
+    plans: *PlanWarm,
+
+    fn tick(ctx: *anyopaque) void {
+        const self: *BackgroundTasks = @ptrCast(@alignCast(ctx));
+        undo_mod.History.tick(self.history);
+        self.plans.tick();
+    }
+};
+
+/// Non-interrupting read-only panel shown over the composer while a turn
+/// runs (for `/usage`, `./usage`, `/context`, `./context`), so checking limits
+/// or context never blocks queued prompts, pauses `/goal`, or interrupts work.
+const InfoPanel = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    open: bool = false,
+    title: []const u8 = "",
+    text: []const u8 = "",
+    spans: []const tui.Span = &.{},
+    scroll: usize = 0,
+    total_rows: usize = 0,
+    page: usize = 1,
+    loader: ?plans.Loader = null,
+    io: ?std.Io = null,
+    history: []u8 = &.{},
+
+    fn init(gpa: Allocator) InfoPanel {
+        return .{ .gpa = gpa, .arena = .init(gpa) };
+    }
+
+    fn deinit(p: *InfoPanel) void {
+        p.stopLoader();
+        p.arena.deinit();
+    }
+
+    fn stopLoader(p: *InfoPanel) void {
+        if (p.loader) |*loader| {
+            loader.deinit(p.gpa, p.io.?);
+            p.loader = null;
+        }
+    }
+
+    fn close(p: *InfoPanel) void {
+        p.stopLoader();
+        if (p.history.len > 0) {
+            p.gpa.free(p.history);
+            p.history = &.{};
+        }
+        p.open = false;
+        p.scroll = 0;
+        p.spans = &.{};
+        p.text = "";
+        _ = p.arena.reset(.free_all);
+    }
+
+    fn polling(p: *const InfoPanel) bool {
+        return p.open and p.loader != null and !p.loader.?.done;
+    }
+
+    fn openUsage(p: *InfoPanel, connection: *Connection, agent: *Agent, usage_path: ?[]const u8, width: usize, warm: *PlanWarm) !void {
+        p.close();
+        p.title = "Usage";
+        p.io = agent.io;
+        var scratch: std.heap.ArenaAllocator = .init(p.gpa);
+        defer scratch.deinit();
+        var hist: Writer.Allocating = .init(p.gpa);
+        errdefer hist.deinit();
+        if (usage_path) |path| {
+            _ = try usage.run(p.gpa, scratch.allocator(), agent.io, &hist.writer, &hist.writer, path, .{ .transcript = width });
+        } else try hist.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
+        p.history = try hist.toOwnedSlice();
+        const arena = p.arena.allocator();
+        const ids = try plans.signedIn(arena, &connection.auth.store, connection.auth.env, agent.config.id);
+        var loader = warm.takeMatching(ids) orelse try plans.Loader.start(p.gpa, agent.io, connection.auth.env, ids);
+        _ = loader.poll(p.gpa, agent.io) catch {};
+        p.loader = loader;
+        try p.renderPlans();
+        if (p.loader.?.done) p.stopLoader();
+        p.open = true;
+    }
+
+    fn renderPlans(p: *InfoPanel) !void {
+        const loader = &(p.loader orelse return);
+        var scratch: std.heap.ArenaAllocator = .init(p.gpa);
+        defer scratch.deinit();
+        var captured: Writer.Allocating = .init(p.gpa);
+        defer captured.deinit();
+        const pending = try loader.pendingFlags(scratch.allocator());
+        try usage.writePlansLive(scratch.allocator(), &captured.writer, loader.plans, plans.clock(p.io.?), pending);
+        if (p.history.len > 0) try captured.writer.writeAll(p.history);
+        _ = p.arena.reset(.retain_capacity);
+        p.text = try p.arena.allocator().dupe(u8, std.mem.trim(u8, captured.written(), "\n"));
+        p.spans = try usage.spans(p.arena.allocator(), p.text);
+    }
+
+    fn openContext(p: *InfoPanel, connection: *Connection, agent: *Agent, width: usize) !void {
+        p.close();
+        p.title = "Context";
+        var scratch: std.heap.ArenaAllocator = .init(p.gpa);
+        defer scratch.deinit();
+        var captured: Writer.Allocating = .init(p.gpa);
+        defer captured.deinit();
+        if (agent.usesAgy() or agent.usesVibe()) {
+            try usage.writeAgy(scratch.allocator(), &captured.writer, agent.agy_context, agent.agy_window);
+        } else {
+            var context = try agent.contextUse(scratch.allocator());
+            context.window = connection.pollWindow(p.gpa, agent);
+            try usage.writeContext(scratch.allocator(), &captured.writer, context, width);
+        }
+        p.text = try p.arena.allocator().dupe(u8, std.mem.trim(u8, captured.written(), "\n"));
+        p.spans = try usage.spans(p.arena.allocator(), p.text);
+        p.open = true;
+    }
+
+    fn openEval(p: *InfoPanel, goal: *Goal, agent: *Agent) !void {
+        p.close();
+        p.title = "Eval";
+        const arena = p.arena.allocator();
+        if ((goal.state == .none and goal.evaluation.count == 0) or goal.kind != .goal) {
+            p.spans = try arena.dupe(tui.Span, &.{.{ .text = "  No current goal. Start one with /goal TEXT.", .style = dim }});
+        } else {
+            goal.evaluation.validate(agent.io);
+            const details = try goal.evaluationSummary(p.gpa);
+            defer p.gpa.free(details);
+            const owned = try arena.dupe(u8, std.mem.trimEnd(u8, details, "\n"));
+            p.spans = try arena.dupe(tui.Span, &.{
+                .{ .text = if (goal.state == .none) "  Last goal checks" else "  Goal checks", .style = command_style },
+                .{ .text = owned },
+            });
+        }
+        p.open = true;
+    }
+
+    fn openExtensions(p: *InfoPanel, agent: *Agent) !void {
+        p.close();
+        p.title = "Extensions";
+        const arena = p.arena.allocator();
+        const set = agent.plugins;
+        if (set.path.len == 0) {
+            p.spans = try arena.dupe(tui.Span, &.{.{ .text = "  Plugins are disabled for this session.", .style = dim }});
+        } else {
+            var listing: Writer.Allocating = .init(p.gpa);
+            defer listing.deinit();
+            _ = try @import("../config/plugins.zig").report(set, &listing.writer, &listing.writer);
+            var out: std.ArrayList(tui.Span) = .empty;
+            if (set.plugins.len > 0 or set.problems.len > 0) {
+                try out.append(arena, .{ .text = "  " });
+                try out.append(arena, .{ .text = set.path, .style = dim });
+                try out.append(arena, .{ .text = "\n" });
+            }
+            try out.append(arena, .{ .text = try arena.dupe(u8, std.mem.trimEnd(u8, listing.written(), "\n")) });
+            try out.append(arena, .{ .text = "\n  Use /reload to pick up changes.", .style = dim });
+            p.spans = out.items;
+        }
+        p.open = true;
+    }
+
+    fn openHelp(p: *InfoPanel, agent: *Agent) !void {
+        p.close();
+        p.title = "Help";
+        const arena = p.arena.allocator();
+        var out: std.ArrayList(tui.Span) = .empty;
+        for (choices[0..commands.len], 0..) |item, i| {
+            try out.append(arena, .{
+                .text = try std.fmt.allocPrint(arena, "{s}  {s:<10} ", .{ if (i > 0) "\n" else "", item.text }),
+                .style = command_style,
+            });
+            try out.append(arena, .{ .text = item.description });
+        }
+        try out.append(arena, .{ .text = help_notes, .style = dim });
+        if (agent.plugins.commands.len > 0) {
+            try out.append(arena, .{ .text = "\n\n  From plugins", .style = .{ .fg = tui.colors.heading, .bold = true } });
+            for (agent.plugins.commands) |cmd| {
+                try out.append(arena, .{ .text = "\n  /", .style = command_style });
+                try out.append(arena, .{ .text = cmd.name, .style = command_style });
+                try out.append(arena, .{ .text = "  " });
+                try out.append(arena, .{ .text = cmd.description });
+            }
+        }
+        p.spans = out.items;
+        p.open = true;
+    }
+
+    fn poll(p: *InfoPanel) !void {
+        if (!p.open) return;
+        const loader = &(p.loader orelse return);
+        if (try loader.poll(p.gpa, p.io.?)) {
+            try p.renderPlans();
+            if (loader.done) p.stopLoader();
+        }
+    }
+
+    fn handle(p: *InfoPanel, ev: tui.Event) void {
+        switch (ev) {
+            .timeout => p.poll() catch {},
+            .mouse => |m| if (m.action == .press) switch (m.button) {
+                .wheel_up => p.scroll -|= 3,
+                .wheel_down => p.scroll = @min(p.scroll + 3, p.total_rows -| p.page),
+                else => {},
+            },
+            .key => |key| switch (key.code) {
+                .escape, .enter => p.close(),
+                .up => p.scroll -|= 1,
+                .down => p.scroll = @min(p.scroll + 1, p.total_rows -| p.page),
+                .page_up => p.scroll -|= @max(1, p.page),
+                .page_down => p.scroll = @min(p.scroll + @max(1, p.page), p.total_rows -| p.page),
+                .home => p.scroll = 0,
+                .end => p.scroll = p.total_rows -| p.page,
+                .character => if (key.ctrl and key.char == 'c')
+                    p.close()
+                else if (!key.ctrl and !key.alt) switch (key.char) {
+                    'q' => p.close(),
+                    'k' => p.scroll -|= 1,
+                    'j' => p.scroll = @min(p.scroll + 1, p.total_rows -| p.page),
+                    else => {},
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn draw(p: *InfoPanel, canvas: *tui.Canvas, size: tui.Size) !tui.Position {
+        const cols = @max(1, size.cols);
+        const dim_style: tui.Style = .{ .dim = true };
+        const border_style: tui.Style = .{ .fg = tui.colors.accent };
+        if (size.rows < 5 or cols < 24) {
+            p.page = 1;
+            const frame = try canvas.begin(.{ .cols = cols, .rows = 1 });
+            _ = try tui.drawPreview(frame, if (p.polling()) "Usage · refreshing… (Esc close)" else p.title, .{ .bold = true });
+            return .{ .row = 0, .col = 0 };
+        }
+        const width = cols - 6;
+        p.total_rows = @max(1, tui.measureSpans(width, p.spans, .{ .wrap = .words }));
+        const max_body = @max(1, @min(size.rows -| 4, @max(4, size.rows / 2)));
+        p.page = @min(p.total_rows, max_body);
+        p.scroll = @min(p.scroll, p.total_rows -| p.page);
+        const frame = try canvas.begin(.{ .cols = cols, .rows = p.page + 4 });
+        const inner = try (tui.Panel{ .border = .rounded, .style = border_style }).draw(frame);
+        const content = inner.sub(2, 0, width, inner.rows);
+        const header = content.sub(0, 0, width, 1);
+        const used = try header.text(0, 0, p.title, .{ .bold = true });
+        if (p.polling() and width > used + 14) {
+            _ = try header.text(used, 0, " · refreshing…", dim_style);
+        }
+        _ = try tui.drawSpansAt(content.sub(0, 1, width, p.page), p.spans, .{ .wrap = .words }, p.scroll);
+        const footer = content.sub(0, inner.rows - 1, width, 1);
+        _ = try tui.drawPreview(footer, if (p.total_rows > p.page) "↑↓ scroll · Esc close" else "Esc close", dim_style);
+        return .{ .row = 0, .col = 0 };
+    }
+};
+
+const help_notes = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping wins and saving tradeoff versions.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while cinnamon works.\n  /model, /login and /settings open over the composer, even while cinnamon works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While cinnamon works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.";
 
 const ModalRouter = struct {
     settings: tui.Modal,
     overlay: *SettingsOverlay,
     connection: *Connection,
     agent: *Agent,
+    goal: *Goal,
     ed: *tui.Editor,
     out: *@import("output.zig").Output,
     footer: *Footer,
     picker: *sessions.Picker,
     undo: *undo_mod.Confirm,
+    review: *Review,
+    info: *InfoPanel,
+    usage_path: ?[]const u8 = null,
+    plans: *PlanWarm,
 
     fn modal(self: *ModalRouter) tui.Modal {
-        return .{ .ctx = self, .submit = submit, .active = active, .polling = polling, .event = event, .render = render };
+        return .{ .ctx = self, .submit = submit, .queue_submit = queueSubmit, .active = active, .polling = polling, .event = event, .render = render };
     }
 
     fn cast(ctx: *anyopaque) *ModalRouter {
@@ -237,12 +771,52 @@ const ModalRouter = struct {
 
     fn active(ctx: *anyopaque) bool {
         const self = cast(ctx);
-        return self.settings.active(self.settings.ctx) or self.picker.open or self.undo.open or self.out.questions.active();
+        return self.settings.active(self.settings.ctx) or self.picker.open or self.undo.open or self.review.open or self.info.open or self.out.questions.active();
     }
 
     fn polling(ctx: *anyopaque) bool {
-        const s = cast(ctx).settings;
-        return s.polling(s.ctx);
+        const self = cast(ctx);
+        const s = self.settings;
+        return s.polling(s.ctx) or self.review.polling() or self.info.polling();
+    }
+
+    fn claimInfo(self: *ModalRouter, trimmed: []const u8) !bool {
+        const input = command(trimmed) orelse return false;
+        if (input != .known) return false;
+        if (std.mem.findAny(u8, trimmed, " \t") != null) return false;
+        switch (input.known) {
+            .usage => {
+                const cols = tui.size().usable();
+                try self.info.openUsage(self.connection, self.agent, self.usage_path, cols -| 6, self.plans);
+                return true;
+            },
+            .context => {
+                const cols = tui.size().usable();
+                try self.info.openContext(self.connection, self.agent, cols -| 6);
+                return true;
+            },
+            .eval => {
+                try self.info.openEval(self.goal, self.agent);
+                return true;
+            },
+            .extensions => {
+                try self.info.openExtensions(self.agent);
+                return true;
+            },
+            .help => {
+                try self.info.openHelp(self.agent);
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn queueSubmit(ctx: *anyopaque, text: []const u8) anyerror!bool {
+        // Side overlays and toggles (`/settings`, `/model`, `/login`, `/todo`,
+        // `/pin`, `/usage`, `/context`, `/help`, `/eval`, `/extensions`, ...)
+        // run immediately without interrupting the active prompt or blocking
+        // queued tasks; mutating commands like `/new` still return false here.
+        return submit(ctx, text);
     }
 
     fn submit(ctx: *anyopaque, text: []const u8) anyerror!bool {
@@ -266,6 +840,7 @@ const ModalRouter = struct {
                 _ = self.out.toggleTodo();
                 return true;
             }
+            if (try self.claimInfo(trimmed)) return true;
         }
         self.overlay.active_label = self.connection.label;
         const before = theme.current();
@@ -317,12 +892,18 @@ const ModalRouter = struct {
             if (!self.overlay.broken) {
                 self.out.setStats(self.overlay.saved.statsDisplay());
                 if (self.out.notifier) |n| try n.set(self.overlay.saved.notifyEnabled());
+                if (self.agent.out.classifier) |c| c.applySettings(
+                    self.connection.auth.env,
+                    self.overlay.saved.classifyEnabled(),
+                    self.overlay.saved.classifyProvider(),
+                    self.overlay.saved.classifyModel(),
+                );
             }
             try self.themeMoved(before);
             try self.settingsChanged();
             // Reconnecting reads AGENTS.md again, and what it has to say
             // about that belongs in the transcript behind the panel.
-            if (!s.active(s.ctx) and self.agent.rulesNoteWaiting()) self.ed.term.woken = true;
+            if (!s.active(s.ctx) and (self.agent.rulesNoteWaiting() or self.overlay.pending_prompt != null)) self.ed.term.woken = true;
             return;
         }
         if (self.picker.open) {
@@ -334,6 +915,15 @@ const ModalRouter = struct {
         if (self.undo.open) {
             self.undo.handle(ev);
             if (self.undo.chosen) self.ed.term.woken = true;
+            return;
+        }
+        if (self.review.open) {
+            try self.review.handle(ev);
+            if (self.review.chosen) self.ed.term.woken = true;
+            return;
+        }
+        if (self.info.open) {
+            self.info.handle(ev);
             return;
         }
         return self.out.questions.handle(ev);
@@ -349,12 +939,14 @@ const ModalRouter = struct {
         if (o.picked) {
             o.picked = false;
             self.connection.pending = true;
-            self.connection.told = false;
             if (!interrupt.idle.load(.seq_cst)) return o.note(" · from the next prompt");
             switch (try self.connection.switchPicked(self.agent, o.saved)) {
                 .none => {},
-                .switched => try o.note(" · in use now"),
-                .waits => try o.note(" · starts with /new (this chat uses another API)"),
+                .switched => {
+                    try o.note(" · in use now");
+                    var buf: [160]u8 = undefined;
+                    try o.note(switchNote(&buf, self.connection.moved));
+                },
                 .failed => {
                     try o.note(" · this session couldn't switch to it");
                     if (self.connection.problem) |why| if (!o.open) try o.reopen(why);
@@ -376,6 +968,8 @@ const ModalRouter = struct {
         if (s.active(s.ctx)) return s.render(s.ctx, canvas, size);
         if (self.picker.open) return self.picker.draw(canvas, size);
         if (self.undo.open) return self.undo.draw(canvas, size);
+        if (self.review.open) return self.review.draw(canvas, size);
+        if (self.info.open) return self.info.draw(canvas, size);
         return self.out.questions.draw(canvas, size);
     }
 };
@@ -403,12 +997,100 @@ pub const Connection = struct {
     carried: ?reload.State = null,
     /// A model picked in `/model` that the session hasn't moved to yet.
     pending: bool = false,
-    /// Whether the transcript already says why it's still waiting.
-    told: bool = false,
+    /// What the last switch did to the conversation.
+    moved: Agent.Switch = .{},
+    /// The access token has expired. The session opened anyway, and a child
+    /// renews it while nothing has been sent yet.
+    stale: bool = false,
+    renewal: ?Job = null,
+    /// How that child ended, until `ready` acts on it.
+    renewed: ?bool = null,
+    /// The provider a conversation was on when its renewal failed.
+    kept: ?Auth.Choice = null,
+
+    fn startRenewal(c: *Connection, gpa: Allocator, agent: *Agent) void {
+        c.renewal = Job.start(gpa, agent.io, c.auth.env, &.{ "--cinnamon-renew", agent.config.id }) catch return;
+        c.renewal.?.closeInput(agent.io);
+    }
+
+    /// Not killed: the old refresh token may be spent already, and the
+    /// child is what saves the one that replaces it.
+    fn dropRenewal(c: *Connection, agent: *Agent) void {
+        if (c.renewal) |*job| job.abandon(agent.gpa, agent.io);
+        c.renewal = null;
+        c.renewed = null;
+    }
+
+    /// Null while the renewal still runs.
+    fn pollRenewal(c: *Connection, agent: *Agent) ?bool {
+        if (c.renewed == null) if (c.renewal) |*job| {
+            c.renewed = job.poll(agent.gpa, agent.io) catch false;
+        };
+        return c.renewed;
+    }
+
+    /// Puts the renewed token in place. The conversation doesn't move.
+    fn takeRenewed(c: *Connection, agent: *Agent) !bool {
+        c.dropRenewal(agent);
+        c.auth.store.load(c.auth.arena, c.auth.io) catch return c.renewalFailed(agent, "the credential file couldn't be read; fix or remove it");
+        const config = c.auth.resolve(reload.pin(&agent.config)) catch |err| switch (err) {
+            error.Auth => return c.renewalFailed(agent, c.auth.message),
+            else => |e| return e,
+        };
+        _ = try agent.setThinking(config);
+        c.stale = false;
+        return true;
+    }
+
+    fn renewalFailed(c: *Connection, agent: *Agent, why: []const u8) bool {
+        c.stale = false;
+        c.problem = why;
+        c.label = "not signed in";
+        c.kept = if (agent.empty()) null else reload.pin(&agent.config);
+        return false;
+    }
+
+    /// Everything that sends a request asks here first. False means don't
+    /// send, and `explain` says why.
+    fn ready(c: *Connection, agent: *Agent, saved: *Settings, ed: *tui.Editor) !bool {
+        if (c.problem != null) return c.connect(agent, saved);
+        if (!c.stale) return true;
+        if (c.renewal == null) c.startRenewal(agent.gpa, agent);
+        if (c.renewal == null) return c.renewalFailed(agent, "the sign-in expired and couldn't be renewed");
+        if (c.pollRenewal(agent) == null) {
+            interrupt.reset();
+            interrupt.idle.store(false, .seq_cst);
+            defer interrupt.idle.store(true, .seq_cst);
+            try ed.beginOutput();
+            ed.interrupt = interrupt.cancel;
+            defer ed.interrupt = null;
+            defer agent.out.finishTurn() catch {};
+            try agent.out.beginRenewal();
+            while (c.pollRenewal(agent) == null) {
+                if (interrupt.requested()) return false;
+                // The renewal prints nothing to stdout, so the pipe wakes this
+                // when it ends. The second slot is the composer's.
+                var fds: [2]std.posix.pollfd = @splat(.{ .fd = c.renewal.?.child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 });
+                try agent.out.poll(&fds, renewal_poll_ms);
+            }
+        }
+        if (c.renewed.?) return c.takeRenewed(agent);
+        const said = std.mem.trim(u8, c.renewal.?.errors.items, " \r\n");
+        const why = if (said.len > 0) try c.auth.arena.dupe(u8, said) else "the sign-in couldn't be renewed in time; send the prompt again to retry";
+        c.dropRenewal(agent);
+        return c.renewalFailed(agent, why);
+    }
+
+    /// For lookups that can do without: true until the token is good.
+    fn renewing(c: *Connection, agent: *Agent) bool {
+        if (!c.stale) return false;
+        if (agent.in_turn or !(c.pollRenewal(agent) orelse false)) return true;
+        return !(c.takeRenewed(agent) catch false);
+    }
 
     /// Moves to the saved selection. It was picked here, so it outranks
     /// the flags and variables the session was launched with.
-    fn switchPicked(c: *Connection, agent: *Agent, saved: *Settings) !enum { none, switched, waits, failed } {
+    fn switchPicked(c: *Connection, agent: *Agent, saved: *Settings) !enum { none, switched, failed } {
         if (!c.pending) return .none;
         saved.load() catch return .failed;
         c.auth.store.load(c.auth.arena, c.auth.io) catch return .failed;
@@ -423,9 +1105,13 @@ pub const Connection = struct {
         };
         if (c.problem != null) {
             c.pending = false;
+            c.kept = null;
             c.choice = choice;
             return if (try c.connect(agent, saved)) .switched else .failed;
         }
+        // Another model can be picked while the renewal is still running.
+        c.auth.defer_renewal = c.stale;
+        defer c.auth.defer_renewal = false;
         const config = c.auth.resolve(choice) catch |err| switch (err) {
             error.Auth => {
                 c.pending = false;
@@ -433,14 +1119,15 @@ pub const Connection = struct {
             },
             else => |e| return e,
         };
-        const moved = agent.switchModel(config) catch |err| switch (err) {
+        c.moved = agent.switchModel(config) catch |err| switch (err) {
             error.UnexpectedCharacter, error.InvalidFormat, error.InvalidPort => {
                 c.pending = false;
                 return .failed;
             },
             else => |e| return e,
         };
-        if (!moved) return .waits;
+        c.stale = c.auth.stale;
+        if (!c.stale) c.dropRenewal(agent);
         c.pending = false;
         c.choice = choice;
         c.label = try label(c.auth.arena, &config);
@@ -451,19 +1138,19 @@ pub const Connection = struct {
         return .switched;
     }
 
-    /// Asks the provider's model list the first time `/usage` needs it. A
+    /// Asks the provider's model list the first time `/context` needs it. A
     /// child does the request, so a silent endpoint costs a bounded wait
     /// rather than the session; a failed lookup is tried again next time.
     fn contextWindow(c: *Connection, gpa: Allocator, agent: *Agent) ?u64 {
-        if (agent.usesAgy()) return agent.agy_window;
-        if (c.window_known or c.problem != null) return c.window;
+        if (agent.usesAgy() or agent.usesVibe()) return agent.agy_window;
+        if (c.window_known or c.problem != null or c.renewing(agent)) return c.window;
         c.lookUpWindow(gpa, agent) catch {};
         return c.window;
     }
 
     fn pollWindow(c: *Connection, gpa: Allocator, agent: *Agent) ?u64 {
-        if (agent.usesAgy()) return agent.agy_window;
-        if (c.window_known or c.problem != null) return c.window;
+        if (agent.usesAgy() or agent.usesVibe()) return agent.agy_window;
+        if (c.window_known or c.problem != null or c.renewing(agent)) return c.window;
         if (!c.window_tried) {
             c.window_tried = true;
             c.window_deadline = tui.session.milliseconds() + window_job_ms;
@@ -511,7 +1198,7 @@ pub const Connection = struct {
 
     fn lookUpWindow(c: *Connection, gpa: Allocator, agent: *Agent) !void {
         // The composer's meter may already have this running. Waiting on
-        // that child keeps `/usage` to the one request it always made,
+        // that child keeps `/context` to the one request it always made,
         // rather than asking the same endpoint twice at once.
         if (c.window_job == null) {
             c.window_tried = true;
@@ -541,14 +1228,18 @@ pub const Connection = struct {
             c.problem = "the credential file couldn't be read; fix or remove it";
             return false;
         };
-        const config = c.auth.resolve(if (c.carried) |s| s.pinned.? else saved.choose(c.choice)) catch |err| switch (err) {
+        const config = c.auth.resolve(if (c.carried) |s| s.pinned.? else c.kept orelse saved.choose(c.choice)) catch |err| switch (err) {
             error.Auth => {
                 c.problem = c.auth.message;
                 return false;
             },
             else => |e| return e,
         };
-        agent.connect(config) catch |err| switch (err) {
+        // A conversation whose sign-in died partway is still here.
+        c.moved = (if (c.carried != null) fresh: {
+            agent.connect(config) catch |err| break :fresh err;
+            break :fresh Agent.Switch{};
+        } else agent.switchModel(config)) catch |err| switch (err) {
             error.UnexpectedCharacter, error.InvalidFormat, error.InvalidPort => {
                 c.problem = "the provider's endpoint isn't a valid URL";
                 return false;
@@ -557,6 +1248,9 @@ pub const Connection = struct {
         };
         if (c.carried) |s| try restoreConversation(agent, s);
         c.carried = null;
+        c.kept = null;
+        c.stale = false;
+        c.dropRenewal(agent);
         c.label = try label(c.auth.arena, &config);
         c.problem = null;
         c.window = null;
@@ -567,6 +1261,11 @@ pub const Connection = struct {
     }
 
     fn explain(c: *const Connection, printer: *Printer) !void {
+        if (c.problem == null) {
+            try printer.commit(&.{.{ .text = "  Not sent: the sign-in is still being renewed. Send . to try again.", .style = dim }}, .words);
+            try printer.ed.blankLine();
+            return printer.w.flush();
+        }
         try printer.commit(&.{
             .{ .text = marker_margin },
             .{ .text = "✗ ", .style = .{ .fg = .red } },
@@ -615,7 +1314,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     ed.showPet(saved.petEnabled());
     // The overlay lives in the editor, so it opens from the same input
     // poll that runs during a turn. Work behind it never waits.
-    var settings: SettingsOverlay = .{ .gpa = gpa, .saved = saved, .signed_out = connection.problem != null, .active_label = connection.label };
+    var settings: SettingsOverlay = .{ .gpa = gpa, .saved = saved, .signed_out = connection.problem != null, .active_label = connection.label, .graphics = logos.graphics(connection.auth.env) };
     defer settings.deinit();
     var footer = Footer.init(gpa, connection.auth.env);
     defer footer.deinit();
@@ -631,17 +1330,41 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer picker.deinit();
     var history: undo_mod.History = .init(gpa, agent.io, connection.auth.env, agent.out);
     defer history.deinit();
+    var classifier = classifier_mod.Classifier.init(gpa, agent.io, connection.auth.env, classifier_mod.Config.fromSettings(
+        saved.classifyEnabled(),
+        saved.classifyProvider(),
+        saved.classifyModel(),
+        connection.auth.env,
+    ));
+    defer classifier.deinit();
+    classifier.setActiveModel(agent.config.id, agent.config.model);
+    classifier.setActiveEndpoint(agent.config.base_url, @tagName(agent.config.protocol));
+    agent.out.classifier = &classifier;
+    defer agent.out.classifier = null;
     agent.before_tools = .{ .ctx = &history, .run = undo_mod.History.wait };
     defer agent.before_tools = null;
-    agent.out.background = .{ .ctx = &history, .run = undo_mod.History.tick };
+    var plan_warm: PlanWarm = .{ .gpa = gpa, .io = agent.io };
+    defer plan_warm.deinit();
+    var background: BackgroundTasks = .{ .history = &history, .plans = &plan_warm };
+    agent.out.background = .{ .ctx = &background, .run = BackgroundTasks.tick };
     defer agent.out.background = null;
     history.begin();
-    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm };
+    plan_warm.start(connection, agent);
+    var layers: Review = .init(gpa, agent.io, connection.auth.env);
+    defer layers.deinit();
+    if (agent.inbox) |box| layers.me = box.id;
+    var info: InfoPanel = .init(gpa);
+    defer info.deinit();
+    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .goal = &goal, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers, .info = &info, .usage_path = usage_path, .plans = &plan_warm };
     ed.modal = router.modal();
     var thinking_cycle: ThinkingCycle = .{ .connection = connection, .agent = agent, .ed = &ed, .footer = &footer };
     ed.cycle = .{ .ctx = &thinking_cycle, .run = ThinkingCycle.run };
     var clipboard: image.Clipboard = .{ .gpa = gpa, .io = agent.io, .env = connection.auth.env, .dir = agent.images_dir };
     ed.images = clipboard.source();
+    var hidden: secrets.Store = .{ .gpa = gpa, .io = agent.io, .base = connection.auth.env, .setting = &saved.secrets };
+    defer hidden.deinit();
+    secrets.active = &hidden;
+    ed.secrets = hidden.filter();
     // Pictures for the transcript, in real pixels where the footer
     // logo already earns them and half-blocks everywhere else. The
     // store outlives every turn, because the journal's blocks point
@@ -667,14 +1390,20 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         .placeholder = "Ask cinnamon…",
         .project = project.path,
         .branch = project.branch(),
-        .border_style = .{ .fg = .{ .indexed = 141 } },
+        .border_style = .{ .fg = tui.colors.accent },
         .footer_left = connection.label,
-        .shell_style = .{ .fg = .{ .indexed = 212 } },
-        .queue_style = .{ .fg = .{ .indexed = 221 }, .bold = true },
+        .shell_style = .{ .fg = tui.colors.heading },
+        .queue_style = .{ .fg = tui.colors.queued, .bold = true },
     };
     try footer.apply(&ed, connection, agent);
+    if (connection.stale) connection.startRenewal(gpa, agent);
     interrupt.editor = &ed;
     agent.out.composer = &ed;
+    // A step off the terminal's own background is too fine for 256 colours.
+    if (theme.shading() == .rgb) {
+        ed.term.options.background = true;
+        agent.out.background_color = &ed.term.background;
+    }
     agent.out.tty.typing.wpm = Typing.parse(connection.auth.env.get("CINNAMON_WPM") orelse "") orelse Typing.default_wpm;
     ed.transcript = agent.out.transcript();
     ed.splash = agent.out.splash();
@@ -692,7 +1421,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     agent.out.window = .{ .ctx = &window_poll, .get = WindowPoll.get };
     agent.out.context = .{ .ctx = &window_poll, .get = WindowPoll.context };
     agent.out.setStats(saved.statsDisplay());
-    var notifier: notify.Notifier = .{ .ed = &ed, .w = w, .channel = .detect(connection.auth.env), .cwd = project.cwd };
+    var notifier: notify.Notifier = .{ .ed = &ed, .w = w, .channel = .detect(connection.auth.env), .cwd = project.cwd, .io = agent.io };
     try notifier.set(saved.notifyEnabled());
     agent.out.notifier = &notifier;
     interrupt.idle.store(true, .seq_cst);
@@ -700,6 +1429,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         agent.out.unpin() catch {};
         agent.out.pin_io = null;
         agent.out.composer = null;
+        agent.out.background_color = null;
         agent.out.notifier = null;
         agent.out.forgetUploads();
         agent.out.pictures = null;
@@ -707,6 +1437,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         agent.out.window = null;
         agent.out.context = null;
         connection.dropWindowJob(gpa, agent);
+        connection.dropRenewal(agent);
         ed.deinit();
         interrupt.editor = null;
         interrupt.idle.store(false, .seq_cst);
@@ -718,6 +1449,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     // Read now: once a rebuild replaces the file, Linux only has a guess.
     const exe = try reload.installedPath(exe_arena.allocator(), agent.io);
     agent.out.file_links = .init(agent.io, connection.auth.env.get("HOME"), exe);
+    const started_as = buildStamp(agent.io, exe);
     defer agent.out.file_links = null;
     try ed.beginOutput();
     if (carried != null and !continued) {
@@ -740,14 +1472,30 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     var unsent: ?[]const u8 = null;
     agent.review_env = connection.auth.env;
     if (carried) |state| {
+        // Not from a saved session: those hold none, and one that did could
+        // set any variable it liked.
+        if (!continued) for (state.secrets) |secret| {
+            _ = try hidden.add(secret);
+        };
+        if (!continued) for (state.located) |item| try hidden.hide(item.spec, item.value);
         for (state.inputs) |line| try ed.remember(line);
         try ed.deferred.appendSlice(gpa, state.typed);
         unsent = state.unsent;
         try goal.restore(state.evidence_goal);
         var note_buf: [256]u8 = undefined;
-        var note: []const u8 = if (continued) resumedNote(&note_buf, store) else "  Reloaded. The conversation continues.";
+        var note: []const u8 = if (continued) resumedNote(&note_buf, store) else reloadedNote(
+            &note_buf,
+            connection.auth.env.get(reload.from_build),
+            if (started_as) |stamp| stamp[1] else null,
+            std.Io.Timestamp.now(agent.io, .real).nanoseconds,
+            state.history.len == 0,
+        );
         if (connection.problem != null) {
             if (state.pinned != null) connection.carried = state;
+            if (connection.carried) |*kept| {
+                kept.secrets = &.{};
+                kept.located = &.{};
+            }
         } else restoreConversation(agent, state) catch |err| switch (err) {
             error.HistoryMismatch => {
                 // What's saved stays as it was; this is another conversation.
@@ -768,6 +1516,11 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             unsent = first;
         }
         try connection.explain(&printer);
+    } else if (first.len > 0 and !try connection.ready(agent, saved, &ed)) {
+        try ed.remember(first);
+        unsent = first;
+        try footer.apply(&ed, connection, agent);
+        try connection.explain(&printer);
     } else if (first.len > 0) {
         if (agent.empty()) store.entitle(first);
         if (!try turn(agent, &ed, &goal, &history, first)) unsent = first;
@@ -776,6 +1529,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         if (connection.carried == null) _ = pending_resume.reset(.free_all);
         try keep(store, agent, connection, &ed, &printer, &goal);
         if (history.confirm.chosen) try undoNow(gpa, &history, agent, &goal, &printer);
+        if (layers.chosen) try reviewNow(gpa, &layers, &history, agent, &goal, &printer);
         if (history.notice()) |why| {
             try printer.commit(&.{ .{ .text = "  /undo may miss changes: ", .style = dim }, .{ .text = why, .style = dim } }, .words);
             try ed.blankLine();
@@ -790,17 +1544,18 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         }
         // A pick made during the last turn lands here, and says so if it
         // couldn't.
-        const unmoved: ?[]const u8 = switch (try connection.switchPicked(agent, saved)) {
+        var switch_buf: [192]u8 = undefined;
+        const switched_note: ?[]const u8 = switch (try connection.switchPicked(agent, saved)) {
             .none => null,
             .switched => switched: {
                 try footer.apply(&ed, connection, agent);
-                break :switched null;
+                if (!connection.moved.cold) break :switched null;
+                var buf: [160]u8 = undefined;
+                break :switched std.fmt.bufPrint(&switch_buf, "  Model switched{s}", .{switchNote(&buf, connection.moved)}) catch unreachable;
             },
-            .waits => if (connection.told) null else "  The model you picked uses another API; /new starts it.",
             .failed => "  Couldn't switch to the model you picked; /model tries again.",
         };
-        if (unmoved) |text| {
-            connection.told = true;
+        if (switched_note) |text| {
             try printer.commit(&.{.{ .text = text, .style = dim }}, .words);
             try ed.blankLine();
             try w.flush();
@@ -829,9 +1584,10 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             try ed.pollInput();
             if (interrupt.requested()) continue;
             if (ed.queued == null and ed.later.items.len == 0) {
-                if (connection.problem != null and !try connection.connect(agent, saved)) {
+                if (!try connection.ready(agent, saved, &ed)) {
                     goal.state = .paused;
                     try ed.region().erase(w);
+                    try footer.apply(&ed, connection, agent);
                     try connection.explain(&printer);
                     continue;
                 }
@@ -861,6 +1617,12 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                 if (messages.len > 0) {
                     const mail = try mailPrompt(plugin_arena.allocator(), messages, agent.inboxCommand());
                     const text = try agent.recent_edits.mail(plugin_arena.allocator(), mail);
+                    if (!try connection.ready(agent, saved, &ed)) {
+                        unsent = text;
+                        try footer.apply(&ed, connection, agent);
+                        try connection.explain(&printer);
+                        continue;
+                    }
                     unsent = if (try turnTyped(agent, &ed, &goal, &history, text, "", .{ .mail = messages })) null else text;
                     agent.mail_rounds += 1;
                     if (agent.mail_rounds == inbox.max_rounds) {
@@ -878,6 +1640,17 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         agent.isolation = saved.isolation orelse .auto;
         _ = try agent.setSkills(saved.skillsChoice());
         if (settings.roles_changed and try agent.setRoles(try saved.rolesPrompt())) settings.roles_changed = false;
+        if (settings.takePendingPrompt()) |setup_prompt| {
+            defer gpa.free(setup_prompt);
+            if (!try connection.ready(agent, saved, &ed)) {
+                try footer.apply(&ed, connection, agent);
+                try connection.explain(&printer);
+                continue;
+            }
+            if (agent.empty()) store.entitle(setup_prompt);
+            if (!try turnTyped(agent, &ed, &goal, &history, setup_prompt, setup_prompt, .user)) try ed.remember(setup_prompt);
+            continue;
+        }
         const text = std.mem.trim(u8, line, " \t\n");
         if (text.len == 0) continue;
         const local = command(text);
@@ -924,6 +1697,12 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (input.known == .shake or input.known == .compact or input.known == .handoff) {
                 const start = std.mem.findAny(u8, text, " \t") orelse text.len;
                 const focus = std.mem.trim(u8, text[start..], " \t");
+                // Trimming is local; the other two ask the model.
+                if (input.known != .shake and connection.problem == null and !agent.empty() and !try connection.ready(agent, saved, &ed)) {
+                    try footer.apply(&ed, connection, agent);
+                    try connection.explain(&printer);
+                    continue;
+                }
                 const ready = try compactNow(agent, &ed, connection, &printer, input.known, focus, store, &goal);
                 if (ready and input.known == .handoff) {
                     try ed.remember(if (focus.len == 0) "continue" else focus);
@@ -978,7 +1757,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         break :note std.fmt.bufPrint(&note_buf, "  {s} paused. /{s} resume continues it.", .{ title, name }) catch unreachable;
                     },
                     .@"resume" => note: {
-                        if (waiting) goal.activate();
+                        if (waiting) goal.@"resume"();
                         break :note if (goal.state == .none) "  Nothing to resume." else "";
                     },
                     .clear => note: {
@@ -992,12 +1771,12 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     var arena: std.heap.ArenaAllocator = .init(gpa);
                     defer arena.deinit();
                     const details = if (show and goal.checks != null) try goal.checks.?.summary(arena.allocator()) else "";
-                    try printer.commit(&.{ .{ .text = note, .style = dim }, .{ .text = if (show) goal.objective else "" }, .{ .text = details } }, .words);
+                    try printer.commit(&.{ .{ .text = note, .style = dim }, .{ .text = if (show) goal.objective else "" }, .{ .text = details }, .{ .text = if (show) if (agent.budget) |b| b.goalStatus(&goal) else "" else "", .style = dim } }, .words);
                 }
             } else if (std.mem.findAny(u8, text, " \t") != null) {
                 try printer.commit(&.{ .{ .text = "  Usage: /" }, .{ .text = @tagName(input.known) } }, .none);
             } else switch (input.known) {
-                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .verify, .autoresearch, .pin, .unpin => unreachable,
+                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .verify, .autoresearch, .pin, .unpin, .modeling => unreachable,
                 .@"resume" => if (picker.show(store)) |any| {
                     if (!any) try printer.commit(&.{.{ .text = "  No other saved conversations from this directory.", .style = dim }}, .words);
                 } else |err| {
@@ -1012,6 +1791,14 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     try showRows(&printer, rows);
                     cleared = rows.len == 0;
                 },
+                .review => {
+                    var arena: std.heap.ArenaAllocator = .init(gpa);
+                    defer arena.deinit();
+                    layers.undoable = history.hopeful();
+                    const rows = try layers.show(arena.allocator());
+                    try showRows(&printer, rows);
+                    cleared = rows.len == 0;
+                },
                 .new => {
                     store.reset();
                     agent.newConversation();
@@ -1022,8 +1809,19 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     agent.out.clearTodo();
                     agent.out.clearStats();
                     try ed.clearScreen();
-                    try agent.out.banner();
-                    cleared = true;
+                    // A rebuild since this process started takes over here.
+                    const built = buildStamp(agent.io, exe);
+                    if (built != null and !std.meta.eql(built, started_as)) {
+                        var arena: std.heap.ArenaAllocator = .init(gpa);
+                        defer arena.deinit();
+                        const why = try restart(arena.allocator(), agent, &ed, connection, &goal, &history, exe, started_as, null, "");
+                        try agent.out.banner();
+                        try printer.commit(&.{ .{ .text = marker_margin }, .{ .text = "✗", .style = .{ .fg = .red } }, .{ .text = " Still on the old build: " }, .{ .text = why } }, .words);
+                        cleared = false;
+                    } else {
+                        try agent.out.banner();
+                        cleared = true;
+                    }
                 },
                 .clear => {
                     try ed.clearScreen();
@@ -1048,7 +1846,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         "  Task panel hidden.";
                     try printer.commit(&.{.{ .text = note, .style = dim }}, .none);
                 },
-                .usage => {
+                .context, .usage => {
                     // Captured, then wrapped as one canvas: the report
                     // shapes itself to the width, but its error lines and
                     // paths don't, and the anchor needs the row count.
@@ -1058,17 +1856,23 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     var captured: Writer.Allocating = .init(gpa);
                     defer captured.deinit();
                     const width = size.usable();
-                    if (agent.usesAgy()) {
-                        const agy = @import("../provider/antigravity.zig");
-                        try usage.writeAgy(arena.allocator(), &captured.writer, agent.agy_context, agent.agy_window, agy.limits(arena.allocator(), agent.io, 5));
+                    if (input.known == .usage) {
+                        const ids = try plans.signedIn(arena.allocator(), &connection.auth.store, connection.auth.env, agent.config.id);
+                        var loader = plan_warm.takeMatching(ids) orelse try plans.Loader.start(gpa, agent.io, connection.auth.env, ids);
+                        defer loader.deinit(gpa, agent.io);
+                        try loader.wait(gpa, agent.io);
+                        const pending = try loader.pendingFlags(arena.allocator());
+                        try usage.writePlansLive(arena.allocator(), &captured.writer, loader.plans, plans.clock(agent.io), pending);
+                        if (usage_path) |path| {
+                            _ = try usage.run(gpa, arena.allocator(), agent.io, &captured.writer, &captured.writer, path, .{ .transcript = width });
+                        } else try captured.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
+                    } else if (agent.usesAgy() or agent.usesVibe()) {
+                        try usage.writeAgy(arena.allocator(), &captured.writer, agent.agy_context, agent.agy_window);
                     } else {
                         var context = try agent.contextUse(arena.allocator());
                         context.window = connection.contextWindow(gpa, agent);
                         try usage.writeContext(arena.allocator(), &captured.writer, context, width);
                     }
-                    if (usage_path) |path| {
-                        _ = try usage.run(gpa, arena.allocator(), agent.io, &captured.writer, &captured.writer, path, .{ .transcript = width });
-                    } else try captured.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
                     try printer.commit(try usage.spans(arena.allocator(), captured.written()), .words);
                 },
                 .eval => {
@@ -1083,7 +1887,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                 },
                 .extensions => {
                     const set = agent.plugins;
-                    try printer.commit(&.{.{ .text = "  Extensions", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
+                    try printer.commit(&.{.{ .text = "  Extensions", .style = .{ .fg = tui.colors.heading, .bold = true } }}, .words);
                     if (set.path.len == 0) {
                         try printer.commit(&.{.{ .text = "  Plugins are disabled for this session.", .style = dim }}, .words);
                     } else {
@@ -1100,24 +1904,24 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     var names: [commands.len][20]u8 = undefined;
                     var spans: [2 + commands.len * 2 + 1]tui.Span = undefined;
                     spans[0] = .{ .text = "\n" };
-                    spans[1] = .{ .text = "  Commands\n", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } };
+                    spans[1] = .{ .text = "  Commands\n", .style = .{ .fg = tui.colors.heading, .bold = true } };
                     for (choices[0..commands.len], 0..) |item, i| {
                         // One long name runs past the column rather than
                         // widening it, which would wrap narrow terminals.
                         spans[2 + i * 2] = .{ .text = std.fmt.bufPrint(&names[i], "{s}  {s:<10} ", .{ if (i > 0) "\n" else "", item.text }) catch unreachable, .style = command_style };
                         spans[3 + i * 2] = .{ .text = item.description };
                     }
-                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while cinnamon works.\n  /model, /login and /settings open over the composer, even while cinnamon works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While cinnamon works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.", .style = dim };
+                    spans[spans.len - 1] = .{ .text = help_notes, .style = dim };
                     try printer.commit(&spans, .words);
                     if (agent.plugins.commands.len > 0) {
-                        try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = .{ .indexed = 212 }, .bold = true } }}, .words);
+                        try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = tui.colors.heading, .bold = true } }}, .words);
                         for (agent.plugins.commands) |cmd| try printer.commit(&.{ .{ .text = "  /", .style = command_style }, .{ .text = cmd.name, .style = command_style }, .{ .text = "  " }, .{ .text = cmd.description } }, .words);
                     }
                 },
                 .reload => {
                     var arena: std.heap.ArenaAllocator = .init(gpa);
                     defer arena.deinit();
-                    const why = try restart(arena.allocator(), agent, &ed, connection, &goal, &history, exe, unsent, if (store.id) |*id| id else "");
+                    const why = try restart(arena.allocator(), agent, &ed, connection, &goal, &history, exe, started_as, unsent, if (store.id) |*id| id else "");
                     try printer.commit(&.{ .{ .text = marker_margin }, .{ .text = "✗", .style = .{ .fg = .red } }, .{ .text = " Not reloaded: " }, .{ .text = why } }, .words);
                 },
                 .exit => return,
@@ -1140,7 +1944,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         }
         const sent = if (continues(text)) unsent orelse resume_text: {
             if (goal.waiting()) {
-                goal.activate();
+                goal.@"resume"();
                 try ed.blankLine();
                 continue;
             }
@@ -1158,7 +1962,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         if (!verifying) unsent = sent;
         agent.mail_rounds = 0;
         try ed.blankLine();
-        if (connection.problem != null and !try connection.connect(agent, saved)) {
+        if (!try connection.ready(agent, saved, &ed)) {
+            try footer.apply(&ed, connection, agent);
             try connection.explain(&printer);
             continue;
         }
@@ -1295,6 +2100,42 @@ fn undoNow(gpa: Allocator, history: *undo_mod.History, agent: *Agent, goal: *Goa
     try printer.w.flush();
 }
 
+/// Enter in `/review`. It's recorded the way a turn is, so `/undo` covers it,
+/// and the note waits for the next prompt.
+fn reviewNow(gpa: Allocator, review: *Review, history: *undo_mod.History, agent: *Agent, goal: *Goal, printer: *Printer) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    interrupt.reset();
+    interrupt.idle.store(false, .seq_cst);
+    defer interrupt.idle.store(true, .seq_cst);
+    const a = arena.allocator();
+    var note: []const u8 = "";
+    var changed: std.ArrayList([]const u8) = .empty;
+    // The one before has to be recorded first, to tell the two apart.
+    history.close();
+    const earlier = history.recorded;
+    {
+        history.turnBegin();
+        defer history.turnEnd();
+        undo_mod.History.wait(history);
+        try showRows(printer, try review.apply(a, &note, &changed));
+    }
+    // Said only once it's known to be true.
+    if (changed.items.len > 0) {
+        const missing = try history.uncovered(a, earlier, changed.items);
+        const text = if (missing.len == 0) "/undo takes this back." else if (missing.len == changed.items.len) "/undo can't take this back." else text: {
+            var list: std.ArrayList(u8) = .empty;
+            for (missing[0..@min(missing.len, 20)], 0..) |path, i| try list.print(a, "{s}{s}", .{ if (i > 0) ", " else "", try @import("../core/snapshot.zig").shown(a, path) });
+            break :text try std.fmt.allocPrint(a, "/undo takes this back, except {d}: {s}", .{ missing.len, list.items });
+        };
+        try showRows(printer, try @import("review.zig").message(a, text));
+    }
+    if (note.len > 0) goal.invalidateChecks();
+    if (note.len > 0 and !agent.empty()) try agent.addContext(note);
+    try printer.ed.blankLine();
+    try printer.w.flush();
+}
+
 /// Compaction can happen in the middle of a turn, so the agent asks.
 const Archiver = struct {
     store: *sessions.Store,
@@ -1392,7 +2233,6 @@ fn reopen(pending: *std.heap.ArenaAllocator, store: *sessions.Store, id: session
     try agent.out.banner();
     for (state.inputs) |line| try ed.remember(line);
     connection.pending = false;
-    connection.told = false;
     connection.carried = state;
     try goal.restore(state.evidence_goal);
     var buf: [256]u8 = undefined;
@@ -1418,34 +2258,85 @@ fn reopen(pending: *std.heap.ArenaAllocator, store: *sessions.Store, id: session
     return .{ .unsent = state.unsent };
 }
 
+const BuildStamp = struct { std.Io.File.INode, i96, u64 };
+
+/// What to say after a reload: whether the build changed, and how old the
+/// one now running is. A sender that didn't name its build predates this.
+fn reloadedNote(buf: []u8, from: ?[]const u8, built: ?i96, now: i96, empty: bool) []const u8 {
+    const same = if (from) |text| if (built) |at| (std.fmt.parseInt(i96, text, 10) catch null) == at else false else false;
+    var age_buf: [48]u8 = undefined;
+    const age = if (built) |at| age: {
+        const minutes: u64 = @intCast(@max(0, @divFloor(now - at, std.time.ns_per_min)));
+        break :age if (minutes == 0)
+            " installed just now"
+        else if (minutes < 120)
+            std.fmt.bufPrint(&age_buf, " installed {d} min ago", .{minutes}) catch unreachable
+        else if (minutes < 48 * 60)
+            std.fmt.bufPrint(&age_buf, " installed {d} h ago", .{minutes / 60}) catch unreachable
+        else
+            std.fmt.bufPrint(&age_buf, " installed {d} days ago", .{minutes / (24 * 60)}) catch unreachable;
+    } else "";
+    const rest = if (empty) "New conversation." else "The conversation continues.";
+    return std.fmt.bufPrint(buf, "  {s}{s}. {s}", .{ if (same) "Reloaded · same build," else "Updated · now on the build", age, rest }) catch unreachable;
+}
+
+test "a reload says whether the build changed" {
+    var buf: [256]u8 = undefined;
+    const minute = std.time.ns_per_min;
+    try std.testing.expectEqualStrings("  Updated · now on the build installed 3 min ago. New conversation.", reloadedNote(&buf, "1", 2, 2 + 3 * minute, true));
+    try std.testing.expectEqualStrings("  Reloaded · same build, installed just now. The conversation continues.", reloadedNote(&buf, "2", 2, 3, false));
+    try std.testing.expectEqualStrings("  Updated · now on the build installed 2 h ago. The conversation continues.", reloadedNote(&buf, null, 0, 125 * minute, false));
+}
+
+/// Which build is on disk. Null when it can't be read, such as halfway
+/// through an install.
+fn buildStamp(io: std.Io, exe: []const u8) ?BuildStamp {
+    const stat = std.Io.Dir.cwd().statFile(io, exe, .{}) catch return null;
+    return .{ stat.inode, stat.mtime.nanoseconds, stat.size };
+}
+
+/// What a switch did to the conversation, to follow "switched".
+fn switchNote(buf: []u8, moved: Agent.Switch) []const u8 {
+    if (!moved.cold) return "";
+    const how = if (moved.as_text) " · conversation carried over as text" else "";
+    if (moved.freed < 500) return std.fmt.bufPrint(buf, " · prompt cache starts over{s}", .{how}) catch unreachable;
+    return std.fmt.bufPrint(buf, " · prompt cache starts over{s} · ~{d}k fewer tokens", .{ how, (moved.freed + 500) / 1000 }) catch unreachable;
+}
+
 /// Hands the session to the binary on disk. Returning at all means it
 /// didn't happen, with the reason; the session carries on as it was.
-fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connection, goal: *const Goal, history: *undo_mod.History, exe: []const u8, unsent: ?[]const u8, session: []const u8) ![]const u8 {
+fn restart(arena: Allocator, agent: *Agent, ed: *tui.Editor, connection: *Connection, goal: *const Goal, history: *undo_mod.History, exe: []const u8, started_as: ?BuildStamp, unsent: ?[]const u8, session: []const u8) ![]const u8 {
     // Ctrl-C at an idle prompt exits; here it would take the session along.
     interrupt.idle.store(false, .seq_cst);
     defer interrupt.idle.store(true, .seq_cst);
     if (try reload.refusal(arena, agent.io, exe)) |why| return why;
     var state: reload.State = connection.carried orelse .{
-        .pinned = if (connection.problem == null) reload.pin(&agent.config) else null,
+        .pinned = if (connection.problem == null) reload.pin(&agent.config) else connection.kept,
         .history = agent.history(),
         .next_id = agent.next_id,
         .recent_edits = agent.recent_edits,
     };
     if (state.pinned) |*pinned| pinned.thinking = agent.thinkingLevel();
+    if (secrets.active) |hidden| {
+        state.secrets = hidden.items.items;
+        state.located = hidden.located.items;
+    }
     state.inputs = ed.history.items;
     state.unsent = unsent;
     state.session = session;
     state.evidence_goal = goal.snapshot();
     state.typed = try std.mem.concat(arena, u8, &.{ ed.term.bytes[ed.term.head..ed.term.tail], ed.deferred.items[ed.deferred_at..] });
     const fd = try reload.store(arena, agent.io, state);
-    defer _ = std.os.linux.close(fd);
+    defer _ = linux.close(fd);
     connection.dropWindowJob(agent.gpa, agent);
     if (agent.out.servers) |servers| servers.stop();
     history.stop();
     // The next process captures these settings as the ones to restore.
     ed.term.stop();
     ed.restore();
-    reload.exec(arena, agent.io, exe, fd, connection.choice) catch |err| {
+    var env = try connection.auth.env.clone(arena);
+    if (started_as) |stamp| try env.put(reload.from_build, try std.fmt.allocPrint(arena, "{d}", .{stamp[1]})) else _ = env.swapRemove(reload.from_build);
+    reload.exec(arena, agent.io, exe, fd, connection.choice, &env) catch |err| {
         try ed.beginOutput();
         return std.fmt.allocPrint(arena, "{s} doesn't start ({t})", .{ exe, err });
     };
@@ -1584,7 +2475,7 @@ fn runShell(gpa: Allocator, agent: *Agent, ed: *tui.Editor, history: *undo_mod.H
     defer ed.chrome.?.footer_right = footer;
     history.close();
     try agent.out.beginCommand(cmd);
-    const result = try tools.asResult(arena, tools.shell(arena, agent.io, "", cmd, std.math.maxInt(u31), true, .{ .output = agent.out, .compact = true }));
+    const result = try tools.asResult(arena, tools.shell(arena, agent.io, "", try secrets.reveal(arena, cmd), std.math.maxInt(u31), true, .{ .output = agent.out, .compact = true }));
     try agent.addContext(try std.fmt.allocPrint(arena, "I ran this command in the terminal:\n{s}\n\nOutput:\n{s}", .{ cmd, result.text }));
     ed.chrome.?.footer_right = footer;
     try agent.out.endCommand(result.text);
@@ -1651,8 +2542,10 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.His
     } else {
         if (goal.state == .active) if (goal.checks) |*checks| checks.capture(agent.io);
         agent.current_goal = if (goal.state != .none) goal else null;
+        if (agent.budget) |b| b.enterGoal(goal);
     }
     defer {
+        if (agent.budget) |b| b.leaveGoal();
         agent.current_goal = null;
         agent.verification = null;
     }
@@ -1696,7 +2589,7 @@ test "a lone dot continues and a bang runs Bash, neither steers" {
     try testing.expectEqualStrings("echo a\necho b", shellCommand("!echo a\necho b").?);
     try testing.expectEqualStrings("", shellCommand("!").?);
     try testing.expectEqual(@as(?[]const u8, null), shellCommand("wow!"));
-    for ([_][]const u8{ ".", "!ls", "/new", "/compact", "/shake", "/handoff next task", "/undo", "/diff", "/goal pause", "/goal fix it\nand test" }) |text| try testing.expect(!steerable(text));
+    for ([_][]const u8{ ".", "!ls", "/new", "/compact", "/shake", "/handoff next task", "/undo", "/diff", "/review", "/goal pause", "/goal fix it\nand test" }) |text| try testing.expect(!steerable(text));
     try testing.expect(steerable("use .gitignore!"));
 }
 
@@ -1712,6 +2605,7 @@ test "slash commands reserve command-shaped single-line names" {
     try testing.expectEqual(Command.todo, command("./todo").?.known);
     try testing.expectEqual(Command.model, command("./model").?.known);
     try testing.expectEqual(Command.mode, command("/mode flex").?.known);
+    try testing.expectEqual(Command.context, command("./context").?.known);
     try testing.expectEqual(Command.usage, command("/usage").?.known);
     try testing.expectEqual(Command.usage, command("./usage --json").?.known);
     try testing.expectEqual(Command.login, command("/login").?.known);
@@ -1736,5 +2630,50 @@ test "slash commands reserve command-shaped single-line names" {
         "/ new", "explain /new", "/new\nplease", "./new\nplease", "/wat\nplease",
     }) |text| {
         try testing.expectEqual(@as(?CommandInput, null), command(text));
+    }
+}
+
+test "InfoPanel scrolls, handles tiny frames, and closes on Esc/Enter/q/Ctrl-C" {
+    const testing = std.testing;
+    var panel: InfoPanel = .init(testing.allocator);
+    defer panel.deinit();
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const long = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10";
+    panel.title = "Usage";
+    panel.text = try panel.arena.allocator().dupe(u8, long);
+    panel.spans = try usage.spans(panel.arena.allocator(), panel.text);
+    panel.open = true;
+
+    _ = try panel.draw(&canvas, .{ .cols = 40, .rows = 10 });
+    try testing.expectEqual(@as(usize, 10), panel.total_rows);
+    try testing.expectEqual(@as(usize, 5), panel.page);
+    panel.handle(.{ .key = .{ .code = .down } });
+    try testing.expectEqual(@as(usize, 1), panel.scroll);
+    panel.handle(.{ .key = .{ .code = .page_down } });
+    try testing.expectEqual(@as(usize, 5), panel.scroll);
+    panel.handle(.{ .key = .{ .code = .down } });
+    try testing.expectEqual(@as(usize, 5), panel.scroll);
+    panel.handle(.{ .mouse = .{ .action = .press, .button = .wheel_up, .col = 2, .row = 2 } });
+    try testing.expectEqual(@as(usize, 2), panel.scroll);
+    panel.handle(.{ .key = .{ .code = .home } });
+    try testing.expectEqual(@as(usize, 0), panel.scroll);
+
+    // Tiny terminal doesn't underflow or crash.
+    _ = try panel.draw(&canvas, .{ .cols = 10, .rows = 2 });
+    try testing.expect(panel.open);
+
+    panel.handle(.{ .key = .{ .code = .escape } });
+    try testing.expect(!panel.open);
+
+    inline for (.{
+        tui.Event{ .key = .{ .code = .enter } },
+        tui.Event{ .key = .{ .code = .character, .char = 'q' } },
+        tui.Event{ .key = .{ .code = .character, .char = 'c', .ctrl = true } },
+    }) |ev| {
+        panel.open = true;
+        panel.handle(ev);
+        try testing.expect(!panel.open);
     }
 }

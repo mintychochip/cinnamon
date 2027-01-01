@@ -8,10 +8,10 @@
 //! foreground and background, because cinnamon lives in scrollback rather
 //! than on a screen of its own; a light theme therefore wants a light
 //! terminal, and the picker says which is which. The transcript paints
-//! backgrounds only behind a diff's added and removed lines. Icons,
-//! rails and syntax already say what every other row is, and shading
-//! those too turned the whole session into slabs, worse when the
-//! terminal's background wasn't the theme's base.
+//! backgrounds only behind a diff's added and removed lines and, one step
+//! off the terminal's own, behind replies. Icons, rails and syntax already
+//! say what every other row is, and shading those too turned the whole
+//! session into slabs.
 //!
 //! No theme is the default, and it isn't a scheme with the colours
 //! filled in: the terminal keeps deciding, exactly as it did before
@@ -61,7 +61,7 @@ pub const Theme = struct {
 };
 
 pub const terminal_id = "terminal";
-pub const terminal_about = "Your terminal decides · cinnamon paints no backgrounds";
+pub const terminal_about = "Your terminal decides the colours";
 
 /// The schemes people already have in their editors, with their own
 /// published colours. A few run short of hues — Nord has no pink,
@@ -145,21 +145,40 @@ fn palette(t: *const Theme) tui.Palette {
         .white = ink(t.text),
     };
     const entries = .{
-        .{ 75, t.blue }, // file paths, input tokens
-        .{ 78, t.green }, // a usage chart part
-        .{ 79, t.teal }, // commands, constants, cache
-        .{ 110, t.lavender }, // properties
-        .{ 141, t.lavender }, // frames, prompt rail, reply bullet
-        .{ 180, t.orange }, // parameters
-        .{ 203, t.red }, // a usage chart part
-        .{ 209, t.orange }, // a usage chart part
-        .{ 212, t.pink }, // headings, shell frame
-        .{ 215, t.orange }, // running subagents, output tokens
-        .{ 221, t.yellow }, // queued tasks, a usage chart part
-        .{ 240, t.muted }, // free context
+        .{ tui.colors.path, t.blue }, // file paths, input tokens
+        .{ tui.colors.chart_green, t.green }, // a usage chart part
+        .{ tui.colors.command, t.teal }, // commands, constants, cache
+        .{ tui.colors.property, t.lavender }, // properties
+        .{ tui.colors.accent, t.lavender }, // frames, prompt rail, reply bullet
+        .{ tui.colors.parameter, t.orange }, // parameters
+        .{ tui.colors.chart_red, t.red }, // a usage chart part
+        .{ tui.colors.chart_orange, t.orange }, // a usage chart part
+        .{ tui.colors.heading, t.pink }, // headings, shell frame
+        .{ tui.colors.running, t.orange }, // running subagents, output tokens
+        .{ tui.colors.queued, t.yellow }, // queued tasks, a usage chart part
+        .{ tui.colors.free_context, t.muted }, // free context
+        .{ tui.colors.prompt, between(t.text, t.muted) }, // the user's messages
+        .{ tui.colors.festive_green, t.green }, // the banner's name
+        .{ tui.colors.festive_red, t.red }, // the banner's greeting
+        .{ tui.colors.fir_light, t.green }, // the banner's trees
+        .{ tui.colors.fir_dark, t.teal },
     };
-    inline for (entries) |entry| p.indexed[entry[0]] = ink(entry[1]);
+    inline for (entries) |entry| p.indexed[entry[0].indexed] = ink(entry[1]);
     return p;
+}
+
+/// Search scores from worst to best, which the transcript blends between.
+pub fn scoreStops() [5][3]u8 {
+    const t = active orelse return .{ .{ 239, 82, 92 }, .{ 255, 130, 99 }, .{ 245, 206, 88 }, .{ 143, 211, 103 }, .{ 48, 205, 139 } };
+    return .{ channels(t.red), channels(t.orange), channels(t.yellow), channels(between(t.yellow, t.green)), channels(t.green) };
+}
+
+/// Halfway between two colours. Muted alone is too faint for a whole
+/// message in the low-contrast schemes.
+fn between(a: u24, b: u24) u24 {
+    var mixed: u24 = 0;
+    for (channels(a), channels(b)) |x, y| mixed = mixed << 8 | @as(u24, @intCast((@as(u16, x) + y) / 2));
+    return mixed;
 }
 
 /// A theme colour at the depth this terminal claimed.
@@ -179,6 +198,45 @@ pub fn page(t: ?*const Theme) ?tui.Shade {
     if (depth == .none) return null;
     const theme = t orelse return null;
     return .{ .bg = colorAt(channels(theme.base), depth), .fg = colorAt(channels(theme.text), depth) };
+}
+
+/// The quiet surface behind a reply: the terminal's own background and one
+/// small step toward its text, so it keeps the terminal's tint. It follows
+/// what the terminal shows, not the theme's base, which may differ.
+pub fn replyShade(background: [3]u8) ?tui.Shade {
+    if (depth != .rgb) return null;
+    const light = @as(u16, background[0]) + background[1] + background[2] > 384;
+    var bg: [3]u8 = undefined;
+    for (&bg, background) |*out, c| {
+        const away: u16 = if (light) 255 - c else c;
+        const step: u8 = @intCast(std.math.clamp(3 + away * 3 / 10, 7, 10));
+        out.* = if (light) c -| step else c +| step;
+    }
+    return .{ .bg = .{ .rgb = bg }, .fg = .default };
+}
+
+test "every interface colour follows the theme" {
+    const p = palette(&themes[0]);
+    inline for (comptime std.meta.declarations(tui.colors)) |name| {
+        if (p.indexed[@field(tui.colors, name).indexed] == null) {
+            std.debug.print("{s} has no theme colour\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "a reply's surface stays one step off the terminal's own background" {
+    const testing = std.testing;
+    defer setShading(.indexed);
+    setShading(.rgb);
+    try testing.expectEqual([3]u8{ 23, 29, 30 }, replyShade(.{ 16, 20, 21 }).?.bg.rgb);
+    try testing.expectEqual([3]u8{ 7, 7, 7 }, replyShade(.{ 0, 0, 0 }).?.bg.rgb);
+    try testing.expectEqual([3]u8{ 248, 248, 248 }, replyShade(.{ 255, 255, 255 }).?.bg.rgb);
+    try testing.expect(replyShade(.{ 16, 20, 21 }).?.fg == .default);
+    for ([_]Shading{ .indexed, .none }) |plain| {
+        setShading(plain);
+        try testing.expect(replyShade(.{ 16, 20, 21 }) == null);
+    }
 }
 
 /// The highlight behind an added or removed line, and the text colour
@@ -309,7 +367,7 @@ test "themes are findable, readable in the preview, and leave the terminal alone
         for ([_]tui.Shade{ added, removed, wordShade(.added).?, wordShade(.removed).? }) |shade| {
             const ratio = luminance(shade.fg.rgb, shade.bg.rgb);
             if (ratio < 3) {
-                std.debug.print("{s}: diff contrast {d:.2}\n", .{ t.id, ratio });
+                std.debug.print("{s}: shade contrast {d:.2}\n", .{ t.id, ratio });
                 return error.TestUnexpectedResult;
             }
         }

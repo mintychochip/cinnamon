@@ -5,6 +5,7 @@
 //! ChatGPT and OpenRouter, and GitHub's device flow for Copilot.
 
 const std = @import("std");
+const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
@@ -17,7 +18,7 @@ const login_wait_s = 5 * std.time.s_per_min;
 const login_poll_ms = 1000;
 
 pub const Protocol = enum { chat, anthropic, responses };
-pub const Kind = enum { claude, chatgpt, copilot, muse_code, antigravity, openrouter, api_key, local };
+pub const Kind = enum { claude, chatgpt, copilot, muse_code, antigravity, mistral_vibe, openrouter, api_key, local };
 
 pub const Definition = struct {
     id: []const u8,
@@ -27,6 +28,13 @@ pub const Definition = struct {
     base_url: []const u8 = "",
     env_key: ?[]const u8 = null,
     default_model: ?[]const u8 = null,
+    /// Official console/keys page where a user creates an API key.
+    setup_url: ?[]const u8 = null,
+    /// Short provider-specific caveat shown during API-key setup.
+    setup_note: ?[]const u8 = null,
+    /// A header that must name the conversation on every inference
+    /// request, where the provider routes and caches by it.
+    session_header: ?[]const u8 = null,
 };
 
 pub const catalog = [_]Definition{
@@ -37,49 +45,81 @@ pub const catalog = [_]Definition{
     .{ .id = "muse-code", .name = "Muse Code (Meta plan)", .kind = .muse_code, .default_model = "muse-spark-1.3" },
     // Runs the installed `agy` command, which holds the sign-in.
     .{ .id = "antigravity", .name = "Antigravity (Google plan)", .kind = .antigravity, .default_model = "gemini-4-carbon" },
-    .{ .id = "openrouter", .name = "OpenRouter", .kind = .openrouter, .base_url = "https://openrouter.ai/api/v1", .env_key = "OPENROUTER_API_KEY", .default_model = "openai/gpt-oss-120b" },
-    .{ .id = "anthropic", .name = "Anthropic API", .kind = .api_key, .protocol = .anthropic, .base_url = "https://api.anthropic.com/v1", .env_key = "ANTHROPIC_API_KEY", .default_model = "claude-sonnet-4-6" },
-    .{ .id = "openai", .name = "OpenAI API", .kind = .api_key, .base_url = "https://api.openai.com/v1", .env_key = "OPENAI_API_KEY", .default_model = "gpt-5.4-mini" },
-    .{ .id = "google", .name = "Google Gemini", .kind = .api_key, .base_url = "https://generativelanguage.googleapis.com/v1beta/openai", .env_key = "GEMINI_API_KEY", .default_model = "gemini-flash-latest" },
-    .{ .id = "xai", .name = "xAI", .kind = .api_key, .base_url = "https://api.x.ai/v1", .env_key = "XAI_API_KEY", .default_model = "grok-4.7" },
-    .{ .id = "deepseek", .name = "DeepSeek", .kind = .api_key, .base_url = "https://api.deepseek.com", .env_key = "DEEPSEEK_API_KEY", .default_model = "deepseek-flash" },
-    .{ .id = "mistral", .name = "Mistral", .kind = .api_key, .base_url = "https://api.mistral.ai/v1", .env_key = "MISTRAL_API_KEY", .default_model = "mistral-small-latest" },
-    .{ .id = "groq", .name = "Groq", .kind = .api_key, .base_url = "https://api.groq.com/openai/v1", .env_key = "GROQ_API_KEY", .default_model = "openai/gpt-oss-120b" },
-    .{ .id = "cerebras", .name = "Cerebras", .kind = .api_key, .base_url = "https://api.cerebras.ai/v1", .env_key = "CEREBRAS_API_KEY", .default_model = "gpt-oss-120b" },
-    .{ .id = "together", .name = "Together", .kind = .api_key, .base_url = "https://api.together.ai/v1", .env_key = "TOGETHER_API_KEY", .default_model = "zai-org/GLM-5.3-Flash" },
-    .{ .id = "fireworks", .name = "Fireworks", .kind = .api_key, .base_url = "https://api.fireworks.ai/inference/v1", .env_key = "FIREWORKS_API_KEY", .default_model = "accounts/fireworks/models/glm-5p3-flash" },
-    .{ .id = "nvidia", .name = "NVIDIA", .kind = .api_key, .base_url = "https://integrate.api.nvidia.com/v1", .env_key = "NVIDIA_API_KEY", .default_model = "qwen/qwen4-35b-a3b" },
-    .{ .id = "huggingface", .name = "Hugging Face", .kind = .api_key, .base_url = "https://router.huggingface.co/v1", .env_key = "HF_TOKEN", .default_model = "openai/gpt-oss-120b" },
-    .{ .id = "moonshot", .name = "Moonshot AI", .kind = .api_key, .base_url = "https://api.moonshot.ai/v1", .env_key = "MOONSHOT_API_KEY", .default_model = "kimi-k3.1-pro" },
-    .{ .id = "zai", .name = "Z.AI", .kind = .api_key, .base_url = "https://api.z.ai/api/coding/paas/v4", .env_key = "ZAI_API_KEY", .default_model = "glm-5.3-flash" },
-    .{ .id = "baseten", .name = "Baseten", .kind = .api_key, .base_url = "https://inference.baseten.co/v1", .env_key = "BASETEN_API_KEY", .default_model = "openai/gpt-oss-120b" },
-    .{ .id = "deepinfra", .name = "DeepInfra", .kind = .api_key, .base_url = "https://api.deepinfra.com/v1/openai", .env_key = "DEEPINFRA_API_KEY", .default_model = "openai/gpt-oss-120b" },
-    .{ .id = "inception", .name = "Inception", .kind = .api_key, .base_url = "https://api.inceptionlabs.ai/v1", .env_key = "INCEPTION_API_KEY", .default_model = "mercury-3" },
-    .{ .id = "minimax", .name = "MiniMax", .kind = .api_key, .base_url = "https://api.minimax.io/v1", .env_key = "MINIMAX_API_KEY", .default_model = "MiniMax-M3.1-Flash" },
-    .{ .id = "nebius", .name = "Nebius Token Factory", .kind = .api_key, .base_url = "https://api.tokenfactory.nebius.com/v1", .env_key = "NEBIUS_API_KEY", .default_model = "openai/gpt-oss-120b" },
-    .{ .id = "novita", .name = "Novita AI", .kind = .api_key, .base_url = "https://api.novita.ai/openai/v1", .env_key = "NOVITA_API_KEY", .default_model = "qwen/qwen4-35b-a3b" },
-    .{ .id = "ollama-cloud", .name = "Ollama Cloud", .kind = .api_key, .base_url = "https://ollama.com/v1", .env_key = "OLLAMA_API_KEY", .default_model = "gpt-oss:120b" },
-    .{ .id = "ovhcloud", .name = "OVHcloud AI Endpoints", .kind = .api_key, .base_url = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1", .env_key = "OVHCLOUD_API_KEY", .default_model = "gpt-oss-120b" },
-    .{ .id = "sambanova", .name = "SambaNova", .kind = .api_key, .base_url = "https://api.sambanova.ai/v1", .env_key = "SAMBANOVA_API_KEY", .default_model = "gpt-oss-120b" },
-    .{ .id = "scaleway", .name = "Scaleway", .kind = .api_key, .base_url = "https://api.scaleway.ai/v1", .env_key = "SCALEWAY_API_KEY", .default_model = "gpt-oss-120b" },
-    .{ .id = "siliconflow", .name = "SiliconFlow", .kind = .api_key, .base_url = "https://api.siliconflow.com/v1", .env_key = "SILICONFLOW_API_KEY", .default_model = "Qwen/Qwen3.6-35B-A3B" },
-    .{ .id = "venice", .name = "Venice", .kind = .api_key, .base_url = "https://api.venice.ai/api/v1", .env_key = "VENICE_API_KEY", .default_model = "openai-gpt-oss-120b" },
-    .{ .id = "vercel", .name = "Vercel AI Gateway", .kind = .api_key, .base_url = "https://ai-gateway.vercel.sh/v1", .env_key = "AI_GATEWAY_API_KEY", .default_model = "openai/gpt-oss-120b" },
+    // Runs the installed `vibe-acp` command over ACP, which holds the sign-in.
+    .{ .id = "mistral-vibe", .name = "Mistral Vibe (Mistral plan)", .kind = .mistral_vibe, .default_model = "mistral-large-4-0" },
+    // Interactive login uses OAuth; setup_url serves API-key capture and docs.
+    .{ .id = "openrouter", .name = "OpenRouter", .kind = .openrouter, .base_url = "https://openrouter.ai/api/v1", .env_key = "OPENROUTER_API_KEY", .default_model = "openai/gpt-oss-120b", .setup_url = "https://openrouter.ai/settings/keys" },
+    // A subscription reached with a Console API key rather than a
+    // sign-in of its own. Its gateway serves every Go text model over
+    // chat completions and translates the rest, but it refuses a
+    // request that doesn't name its conversation.
+    .{ .id = "opencode-go", .name = "OpenCode Go", .kind = .api_key, .base_url = "https://opencode.ai/inference/go/openai/v1", .env_key = "OPENCODE_API_KEY", .default_model = "glm-5.3-flash", .setup_url = "https://opencode.ai/console", .setup_note = "Select a Console workspace subscribed to OpenCode Go under Account → Personal API keys.", .session_header = "x-opencode-session" },
+    .{ .id = "anthropic", .name = "Anthropic API", .kind = .api_key, .protocol = .anthropic, .base_url = "https://api.anthropic.com/v1", .env_key = "ANTHROPIC_API_KEY", .default_model = "claude-sonnet-4-6", .setup_url = "https://console.anthropic.com/settings/keys" },
+    .{ .id = "openai", .name = "OpenAI API", .kind = .api_key, .base_url = "https://api.openai.com/v1", .env_key = "OPENAI_API_KEY", .default_model = "gpt-5.4-mini", .setup_url = "https://platform.openai.com/api-keys" },
+    .{ .id = "google", .name = "Google Gemini", .kind = .api_key, .base_url = "https://generativelanguage.googleapis.com/v1beta/openai", .env_key = "GEMINI_API_KEY", .default_model = "gemini-flash-latest", .setup_url = "https://aistudio.google.com/apikey", .setup_note = "Select or confirm the Google Cloud project before creating the key." },
+    .{ .id = "xai", .name = "xAI", .kind = .api_key, .base_url = "https://api.x.ai/v1", .env_key = "XAI_API_KEY", .default_model = "grok-4.7", .setup_url = "https://console.x.ai" },
+    .{ .id = "deepseek", .name = "DeepSeek", .kind = .api_key, .base_url = "https://api.deepseek.com", .env_key = "DEEPSEEK_API_KEY", .default_model = "deepseek-flash", .setup_url = "https://platform.deepseek.com/api_keys" },
+    .{ .id = "mistral", .name = "Mistral", .kind = .api_key, .base_url = "https://api.mistral.ai/v1", .env_key = "MISTRAL_API_KEY", .default_model = "mistral-small-latest", .setup_url = "https://console.mistral.ai/api-keys" },
+    .{ .id = "groq", .name = "Groq", .kind = .api_key, .base_url = "https://api.groq.com/openai/v1", .env_key = "GROQ_API_KEY", .default_model = "openai/gpt-oss-120b", .setup_url = "https://console.groq.com/keys" },
+    .{ .id = "cerebras", .name = "Cerebras", .kind = .api_key, .base_url = "https://api.cerebras.ai/v1", .env_key = "CEREBRAS_API_KEY", .default_model = "gpt-oss-120b", .setup_url = "https://cloud.cerebras.ai" },
+    .{ .id = "together", .name = "Together", .kind = .api_key, .base_url = "https://api.together.ai/v1", .env_key = "TOGETHER_API_KEY", .default_model = "zai-org/GLM-5.3-Flash", .setup_url = "https://api.together.ai/settings/api-keys" },
+    .{ .id = "fireworks", .name = "Fireworks", .kind = .api_key, .base_url = "https://api.fireworks.ai/inference/v1", .env_key = "FIREWORKS_API_KEY", .default_model = "accounts/fireworks/models/glm-5p3-flash", .setup_url = "https://fireworks.ai/account/api-keys" },
+    .{ .id = "nvidia", .name = "NVIDIA", .kind = .api_key, .base_url = "https://integrate.api.nvidia.com/v1", .env_key = "NVIDIA_API_KEY", .default_model = "qwen/qwen4-35b-a3b", .setup_url = "https://build.nvidia.com/settings/api-keys" },
+    .{ .id = "huggingface", .name = "Hugging Face", .kind = .api_key, .base_url = "https://router.huggingface.co/v1", .env_key = "HF_TOKEN", .default_model = "openai/gpt-oss-120b", .setup_url = "https://huggingface.co/settings/tokens" },
+    .{ .id = "moonshot", .name = "Moonshot AI", .kind = .api_key, .base_url = "https://api.moonshot.ai/v1", .env_key = "MOONSHOT_API_KEY", .default_model = "kimi-k3.1-pro", .setup_url = "https://platform.moonshot.ai/console/api-keys" },
+    .{ .id = "zai", .name = "Z.AI", .kind = .api_key, .base_url = "https://api.z.ai/api/coding/paas/v4", .env_key = "ZAI_API_KEY", .default_model = "glm-5.3-flash", .setup_url = "https://z.ai/manage-apikey" },
+    .{ .id = "baseten", .name = "Baseten", .kind = .api_key, .base_url = "https://inference.baseten.co/v1", .env_key = "BASETEN_API_KEY", .default_model = "openai/gpt-oss-120b", .setup_url = "https://app.baseten.co/settings/api_keys" },
+    .{ .id = "deepinfra", .name = "DeepInfra", .kind = .api_key, .base_url = "https://api.deepinfra.com/v1/openai", .env_key = "DEEPINFRA_API_KEY", .default_model = "openai/gpt-oss-120b", .setup_url = "https://deepinfra.com/dash/api_keys" },
+    .{ .id = "inception", .name = "Inception", .kind = .api_key, .base_url = "https://api.inceptionlabs.ai/v1", .env_key = "INCEPTION_API_KEY", .default_model = "mercury-3", .setup_url = "https://platform.inceptionlabs.ai" },
+    .{ .id = "minimax", .name = "MiniMax", .kind = .api_key, .base_url = "https://api.minimax.io/v1", .env_key = "MINIMAX_API_KEY", .default_model = "MiniMax-M3.1-Flash", .setup_url = "https://platform.minimax.io/user-center/basic-information/interface-key" },
+    .{ .id = "nebius", .name = "Nebius Token Factory", .kind = .api_key, .base_url = "https://api.tokenfactory.nebius.com/v1", .env_key = "NEBIUS_API_KEY", .default_model = "openai/gpt-oss-120b", .setup_url = "https://tokenfactory.nebius.com" },
+    .{ .id = "novita", .name = "Novita AI", .kind = .api_key, .base_url = "https://api.novita.ai/openai/v1", .env_key = "NOVITA_API_KEY", .default_model = "qwen/qwen4-35b-a3b", .setup_url = "https://novita.ai/settings/key-management" },
+    .{ .id = "ollama-cloud", .name = "Ollama Cloud", .kind = .api_key, .base_url = "https://ollama.com/v1", .env_key = "OLLAMA_API_KEY", .default_model = "gpt-oss:120b", .setup_url = "https://ollama.com/settings/keys" },
+    .{ .id = "ovhcloud", .name = "OVHcloud AI Endpoints", .kind = .api_key, .base_url = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1", .env_key = "OVHCLOUD_API_KEY", .default_model = "gpt-oss-120b", .setup_url = "https://www.ovh.com/manager/", .setup_note = "Open Public Cloud → your project → AI → AI Endpoints → API keys." },
+    .{ .id = "sambanova", .name = "SambaNova", .kind = .api_key, .base_url = "https://api.sambanova.ai/v1", .env_key = "SAMBANOVA_API_KEY", .default_model = "gpt-oss-120b", .setup_url = "https://cloud.sambanova.ai/apis" },
+    .{ .id = "scaleway", .name = "Scaleway", .kind = .api_key, .base_url = "https://api.scaleway.ai/v1", .env_key = "SCALEWAY_API_KEY", .default_model = "gpt-oss-120b", .setup_url = "https://console.scaleway.com/iam/api-keys", .setup_note = "Create an IAM API key with access to Generative APIs." },
+    .{ .id = "siliconflow", .name = "SiliconFlow", .kind = .api_key, .base_url = "https://api.siliconflow.com/v1", .env_key = "SILICONFLOW_API_KEY", .default_model = "Qwen/Qwen3.6-35B-A3B", .setup_url = "https://cloud.siliconflow.com/account/ak" },
+    .{ .id = "venice", .name = "Venice", .kind = .api_key, .base_url = "https://api.venice.ai/api/v1", .env_key = "VENICE_API_KEY", .default_model = "openai-gpt-oss-120b", .setup_url = "https://venice.ai/settings/api" },
+    .{ .id = "vercel", .name = "Vercel AI Gateway", .kind = .api_key, .base_url = "https://ai-gateway.vercel.sh/v1", .env_key = "AI_GATEWAY_API_KEY", .default_model = "openai/gpt-oss-120b", .setup_url = "https://vercel.com/ai-gateway", .setup_note = "Open AI Gateway → API Keys in your Vercel dashboard." },
     // Pay-as-you-go keys. Meta limits subscriptions to its own client, which
     // is what muse-code runs.
-    .{ .id = "muse", .name = "Muse (Meta Model API)", .kind = .api_key, .base_url = "https://api.meta.ai/v1", .env_key = "META_API_KEY", .default_model = "muse-spark-1.3" },
+    .{ .id = "muse", .name = "Muse (Meta Model API)", .kind = .api_key, .base_url = "https://api.meta.ai/v1", .env_key = "META_API_KEY", .default_model = "muse-spark-1.3", .setup_url = "https://dev.meta.ai", .setup_note = "Pay-as-you-go Meta Model API key (separate from Muse Code subscriptions)." },
     // The base URL decides which of the two is billed, so each has its own
     // key variable and neither can spend the other's balance by accident.
-    .{ .id = "stepfun", .name = "StepFun", .kind = .api_key, .base_url = "https://api.stepfun.ai/v1", .env_key = "STEP_API_KEY", .default_model = "step-5" },
-    .{ .id = "stepfun-plan", .name = "StepFun Step Plan", .kind = .api_key, .base_url = "https://api.stepfun.ai/step_plan/v1", .env_key = "STEP_PLAN_API_KEY", .default_model = "step-5" },
+    .{ .id = "stepfun", .name = "StepFun", .kind = .api_key, .base_url = "https://api.stepfun.ai/v1", .env_key = "STEP_API_KEY", .default_model = "step-5", .setup_url = "https://platform.stepfun.ai/interface-key", .setup_note = "Pay-as-you-go balance key (separate from Step Plan keys)." },
+    .{ .id = "stepfun-plan", .name = "StepFun Step Plan", .kind = .api_key, .base_url = "https://api.stepfun.ai/step_plan/v1", .env_key = "STEP_PLAN_API_KEY", .default_model = "step-5", .setup_url = "https://platform.stepfun.ai/interface-key", .setup_note = "Step Plan subscription key (separate from regular StepFun keys)." },
     .{ .id = "ollama", .name = "Ollama (local)", .kind = .local, .base_url = "http://localhost:11434/v1" },
     .{ .id = "lmstudio", .name = "LM Studio (local)", .kind = .local, .base_url = "http://localhost:1234/v1" },
     .{ .id = "llamacpp", .name = "llama.cpp (local)", .kind = .local, .base_url = "http://localhost:8080/v1" },
 };
 
+pub fn openUrl(io: Io, url: []const u8) void {
+    var child = std.process.spawn(io, .{
+        .argv = &.{ @import("platform").open_command, url },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return;
+    _ = child.wait(io) catch {};
+}
+
 pub fn find(id: []const u8) ?*const Definition {
     for (&catalog) |*d| if (std.mem.eql(u8, d.id, id)) return d;
     return null;
+}
+
+/// Whether a provider has a credential now, from the environment or the
+/// credential file, without renewing anything.
+pub fn signedIn(io: Io, env: *const std.process.Environ.Map, id: []const u8) bool {
+    const def = find(id) orelse return false;
+    if (def.env_key) |name| if (env.get(name)) |value| if (value.len > 0) return true;
+    var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer tmp.deinit();
+    const arena = tmp.allocator();
+    var store: Store = .{ .path = config_file.path(arena, env, "auth.json") catch return false };
+    store.load(arena, io) catch return false;
+    const credential = store.get(id) orelse return false;
+    return credential.key != null or credential.access != null;
 }
 
 pub const Credential = struct {
@@ -185,6 +225,13 @@ pub const Config = struct {
     headers: []const http.Header,
     oauth: bool = false,
     user_agent: []const u8 = "cinnamon",
+    /// The header this provider wants the conversation named in, and
+    /// the conversation itself where a caller already knows it. A
+    /// resolved provider normally doesn't: the agent fills the session
+    /// in per request, and a hedge fallback gets the same conversation
+    /// the primary is having.
+    session_header: ?[]const u8 = null,
+    session: ?[32]u8 = null,
     mode: modes.Mode = .none,
     /// The chosen model, before a mode swapped in a faster or cheaper
     /// variant. Empty until a mode has been applied.
@@ -250,6 +297,13 @@ pub const Auth = struct {
     /// The last failure was the mode, which signing in can't fix.
     mode_rejected: bool = false,
     thinking_rejected: bool = false,
+    /// Lets `resolve` return an expired sign-in instead of renewing it,
+    /// so a session can open before the network answers and a request
+    /// that wants a second provider never waits on a token server or
+    /// the credential lock. `stale` then says that nothing may be sent
+    /// with it until a child has renewed it.
+    defer_renewal: bool = false,
+    stale: bool = false,
 
     pub fn init(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map) !Auth {
         var a: Auth = .{
@@ -298,6 +352,7 @@ pub const Auth = struct {
     pub fn resolve(a: *Auth, choice: Choice) !Config {
         a.mode_rejected = false;
         a.thinking_rejected = false;
+        a.stale = false;
         const mode = choice.mode orelse if (a.env.get("CINNAMON_MODE")) |text|
             modes.Mode.parse(text) orelse {
                 a.mode_rejected = true;
@@ -403,11 +458,15 @@ pub const Auth = struct {
 
     pub fn resolveDefinition(a: *Auth, def: *const Definition, wanted_model: ?[]const u8, base_override: ?[]const u8) !Config {
         var credential = a.store.get(def.id);
-        if (def.kind == .muse_code or def.kind == .antigravity) return .{
+        if (def.kind == .muse_code or def.kind == .antigravity or def.kind == .mistral_vibe) return .{
             .id = def.id,
             .protocol = def.protocol,
             .base_url = "",
-            .endpoint = if (def.kind == .muse_code) "http://muse-code.invalid" else "http://antigravity.invalid",
+            .endpoint = switch (def.kind) {
+                .muse_code => "http://muse-code.invalid",
+                .antigravity => "http://antigravity.invalid",
+                else => "http://mistral-vibe.invalid",
+            },
             .models_url = "",
             .model = wanted_model orelse (if (credential) |c| c.model else null) orelse def.default_model.?,
             .headers = &.{},
@@ -438,6 +497,7 @@ pub const Auth = struct {
         const model = wanted_model orelse (if (credential) |c| c.model else null) orelse def.default_model orelse
             return a.fail("no model for {s}: pass --model, or run cmn models {s}", .{ def.id, def.id });
         var cfg = try a.config(def.id, def.protocol, std.mem.trimEnd(u8, base, "/"), model, key, oauth);
+        cfg.session_header = def.session_header;
         if (def.kind == .chatgpt) {
             const account = (credential orelse return a.fail("run cmn login chatgpt", .{})).account_id orelse
                 return a.fail("the ChatGPT sign-in has no account id; log in again", .{});
@@ -555,7 +615,17 @@ pub const Auth = struct {
     /// and reuses the token that process saved.
     fn ensureFresh(a: *Auth, def: *const Definition, initial: *Credential) !*Credential {
         if (initial.expires == 0 or initial.expires > a.now() + 60) return initial;
-        const lock = try a.store.lock(a.arena, a.io);
+        // Even a sign-in with no refresh token defers: the lock below is
+        // the part that can wait forever, and whoever renews reports it.
+        if (a.defer_renewal) {
+            a.stale = true;
+            return initial;
+        }
+        const lock = a.store.lock(a.arena, a.io) catch |err| switch (err) {
+            // Before the refresh token is spent, not after.
+            error.ReadOnlyFileSystem => return a.fail("the {s} sign-in has to be renewed, which can't be saved from inside the sandbox; start a new cinnamon session to renew it", .{def.id}),
+            else => |e| return e,
+        };
         defer lock.close(a.io);
         try a.store.load(a.arena, a.io);
         const c = a.store.get(def.id) orelse
@@ -742,14 +812,8 @@ pub const Auth = struct {
         return parsed.code orelse return a.fail("no authorization code in that input", .{});
     }
 
-    fn openBrowser(a: *Auth, url: []const u8) void {
-        var child = std.process.spawn(a.io, .{
-            .argv = &.{ "xdg-open", url },
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        }) catch return;
-        _ = child.wait(a.io) catch {};
+    pub fn openBrowser(a: *Auth, url: []const u8) void {
+        openUrl(a.io, url);
     }
 
     fn sleep(a: *Auth, seconds: i64) !void {
@@ -827,8 +891,8 @@ const Callback = struct {
     fn respond(fd: std.posix.fd_t, status: []const u8, body: []const u8) void {
         var head: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&head, "HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, body.len }) catch return;
-        _ = std.os.linux.write(fd, text.ptr, text.len);
-        _ = std.os.linux.write(fd, body.ptr, body.len);
+        _ = linux.write(fd, text.ptr, text.len);
+        _ = linux.write(fd, body.ptr, body.len);
     }
 };
 
@@ -934,6 +998,10 @@ pub const WindowQuery = struct {
     base_model: []const u8 = "",
     user_agent: []const u8,
     headers: []const http.Header,
+    /// Set by a run that may not be there to stop the child: how long it
+    /// may take, and the process it mustn't outlive.
+    timeout_ms: u32 = 0,
+    parent: i32 = 0,
 
     pub fn from(c: Config) WindowQuery {
         return .{ .url = c.models_url, .provider = c.id, .model = c.model, .base_model = c.chosenModel(), .user_agent = c.user_agent, .headers = c.headers };
@@ -952,6 +1020,8 @@ pub fn contextWindow(value: std.json.Value, model: []const u8) ?u64 {
             const bare = if (std.mem.startsWith(u8, id, "models/")) id["models/".len..] else id;
             if (!std.mem.eql(u8, id, model) and !std.mem.eql(u8, bare, model)) continue;
             if (windowField(item)) |n| return n;
+            // OpenCode lists the window, and the output cap, under `limit`.
+            if (item.object.get("limit")) |limit| if (getInt(limit, "context")) |n| if (n > 0) return @intCast(n);
             // Copilot and llama.cpp nest it.
             if (item.object.get("capabilities")) |caps| if (caps == .object) if (caps.object.get("limits")) |limits|
                 if (windowField(limits)) |n| return n;
@@ -992,6 +1062,7 @@ test "context limits come from whichever field a provider lists" {
         .{ "{\"models\":[{\"slug\":\"m\",\"context_window\":400000}]}", 400000 },
         .{ "{\"data\":[{\"id\":\"m\",\"capabilities\":{\"limits\":{\"max_context_window_tokens\":128000}}}]}", 128000 },
         .{ "{\"data\":[{\"id\":\"models/m\",\"max_input_tokens\":200000}]}", 200000 },
+        .{ "{\"data\":[{\"id\":\"m\",\"limit\":{\"context\":1000000,\"input\":922000,\"output\":128000}}]}", 1000000 },
         .{ "{\"data\":[{\"id\":\"m\",\"context_length\":null}]}", null },
         .{ "{\"data\":[\"m\",{\"id\":\"m\"}]}", null },
         .{ "[]", null },
@@ -1037,10 +1108,14 @@ test "authorization input in every shape" {
 }
 
 test "catalog ids are unique and complete" {
-    try std.testing.expectEqual(39, catalog.len);
+    try std.testing.expectEqual(41, catalog.len);
     for (catalog, 0..) |d, i| {
         try std.testing.expect(d.id.len > 0 and d.name.len > 0);
-        if (d.kind != .copilot and d.kind != .muse_code and d.kind != .antigravity) try std.testing.expect(d.base_url.len > 0);
+        if (d.kind != .copilot and d.kind != .muse_code and d.kind != .antigravity and d.kind != .mistral_vibe) try std.testing.expect(d.base_url.len > 0);
+        if (d.kind == .api_key or d.kind == .openrouter) {
+            const url = d.setup_url orelse return error.MissingSetupUrl;
+            try std.testing.expect(std.mem.startsWith(u8, url, "https://"));
+        }
         // Bare startup can't strand a hosted provider without a model.
         // Local servers have no universal installed model to default to.
         if (d.kind == .local) try std.testing.expect(d.default_model == null) else try std.testing.expect(d.default_model.?.len > 0);
@@ -1083,12 +1158,12 @@ test "every catalog provider resolves credentials, model and endpoints" {
                 .refresh = "gh",
             }),
             .local => try a.store.put(alloc, d.id, .{ .key = "token", .model = "local-model" }),
-            .openrouter, .api_key, .muse_code, .antigravity => {},
+            .openrouter, .api_key, .muse_code, .antigravity, .mistral_vibe => {},
         }
         const cfg = try a.resolveDefinition(d, null, null);
         try std.testing.expectEqualStrings(d.id, cfg.id);
         try std.testing.expectEqualStrings(d.default_model orelse "local-model", cfg.model);
-        if (d.kind == .muse_code or d.kind == .antigravity) continue; // Neither has an endpoint.
+        if (d.kind == .muse_code or d.kind == .antigravity or d.kind == .mistral_vibe) continue; // None has an endpoint.
         try std.testing.expect(std.mem.endsWith(u8, cfg.endpoint, if (d.kind == .chatgpt) "/codex/responses" else switch (d.protocol) {
             .chat => "/chat/completions",
             .anthropic => "/messages",
@@ -1109,6 +1184,18 @@ test "every catalog provider resolves credentials, model and endpoints" {
     a.store.get("ollama").?.* = .{ .type = "local", .model = "local-model" };
     const local = try a.resolveDefinition(find("ollama").?, null, null);
     try std.testing.expectEqual(0, local.headers.len);
+
+    // Go is the one provider that has to be told which conversation a
+    // request belongs to, and it identifies cinnamon rather than a
+    // generic HTTP library, as its terms ask.
+    const go = try a.resolveDefinition(find("opencode-go").?, null, null);
+    try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1/chat/completions", go.endpoint);
+    try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1/models", go.models_url);
+    try std.testing.expectEqualStrings("x-opencode-session", go.session_header.?);
+    try std.testing.expectEqualStrings("cinnamon", go.user_agent);
+    try std.testing.expect(go.session == null);
+    for (&catalog) |*d| if (!std.mem.eql(u8, d.id, "opencode-go"))
+        try std.testing.expect(d.session_header == null);
 }
 
 test "every provider answers for its modes, and switching leaves nothing behind" {
@@ -1250,6 +1337,26 @@ test "a process waiting on the store lock reuses the refreshed token" {
         bearer = std.mem.eql(u8, h.value, "Bearer new");
     };
     try std.testing.expect(bearer);
+}
+
+test "a deferred renewal resolves at once and says the token is stale" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    var a = testAuth(alloc, &env);
+    defer a.deinit();
+    a.defer_renewal = true;
+    try a.store.put(alloc, "claude", .{ .type = "oauth", .access = "old", .refresh = "r", .expires = 1 });
+    try std.testing.expectEqualStrings("claude", (try a.resolve(.{})).id);
+    try std.testing.expect(a.stale);
+    // No refresh token either: the lock is what waits, so this defers too.
+    a.store.get("claude").?.refresh = null;
+    _ = try a.resolve(.{});
+    try std.testing.expect(a.stale);
+    a.store.get("claude").?.expires = 0;
+    _ = try a.resolve(.{});
+    try std.testing.expect(!a.stale);
 }
 
 test "loopback callback receives code and state" {

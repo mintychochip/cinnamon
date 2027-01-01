@@ -4,27 +4,24 @@
 
 ## Two tools, and where the turns go
 
-The model sees `execute` and `search`. `execute` runs one Bash script with
-the native file tools inlined as `m.read`, `m.write` and `m.edit`, beside
-ordinary commands, so a batch of work doesn't cost a round trip per call.
+The model sees `read`, `write`, `edit`, `patch`, `execute` and `search`.
+`read`, `write`, `edit` and `patch` are structured tools called directly.
+`execute` runs one Bash script with the scheduling and workflow helpers
+(`m.parallel`, `m.verify`, `m.agent`, etc.) beside ordinary commands, so a
+batch of work doesn't cost a round trip per call.
 The prompt carries their signatures and nothing heavier, which is usually
 enough to write the script straight away. When it isn't, `search` ranks the
 same catalog by name and by meaning — "fix a typo" finds `edit` — and
 returns the usage, an example and the argument schema that the prompt left
-out. At four native tools that isn't a smaller prompt yet. It's a prompt
-that grows by a signature instead of a schema when a capability arrives,
-and a history that holds the output the script chose to print rather than
-every intermediate result.
+out. It's a prompt that grows by a signature instead of a schema when a
+capability arrives, and a history that holds the output the script chose to
+print rather than every intermediate result.
 
-For line-based changes, run `m.read --hash PATH [OFFSET [LIMIT]]` and copy
-its `LINE#hhhh` anchors into `m.patch`. For example, using illustrative hashes:
+For line-based changes, call `read` with `hash: true` (`path`, `offset`, `limit`)
+and copy its `LINE#hhhh` anchors into `patch`:
 
-```bash
-m.read --hash src/config.zig 42 2
-m.patch src/config.zig <<'PATCH'
-@ 42#a3f1,43#0e2b
-const timeout = 60;
-PATCH
+```json
+{"path": "src/config.zig", "patch": "@ 42#a3f1,43#0e2b\nconst timeout = 60;\n"}
 ```
 
 A bare anchor replaces one line; list consecutive anchors separated by
@@ -32,7 +29,32 @@ commas to replace a block. Prefix with `-` to delete (`@ -42#a3f1`), or
 use `@ +42#a3f1` to insert after a line (`@ +0` prepends). Copy every
 changed line's anchor. The patch validates all hunks before writing;
 stale anchors fail with fresh context. These short fingerprints are an
-optimistic check, not a lock. Plain `m.read` and exact-text `m.edit` still work.
+optimistic check, not a lock. Plain `read` and exact-text `edit` still work.
+
+Cinnamon also remembers those line reads, plain and `--hash` alike, along
+with whole files the model wrote. Before a request it was going to make
+anyway, it checks whether any of them moved, so an editor or another agent
+changing a file doesn't cost a turn of rereading. A small change arrives as
+a unified diff of the lines the model read, with a little context; a change
+elsewhere in the file is named without its text, since line numbers may
+have moved even though nothing the model saw did. A deletion gets its own
+note. A large change, a binary or unreadable file, and an env file or one
+holding a hidden value get a plain instruction to reread instead of bytes.
+The model's own `edit`, `patch` and rename edits move the baseline, so
+they don't come back as somebody else's work.
+
+The tracking only covers what cinnamon can honestly claim to know. A `cat`,
+`grep` or `sed` inside a script doesn't count, and neither do `m.inspect`,
+`m.context` or the experimental symbol, outline and match reads; an edit a script makes
+outside the native tools can therefore show up as a change, because nothing
+told cinnamon who made it. Tracking follows the `read` call, so output a
+script captured without printing, or lost to the output limit, still counts
+as read. At most 48 files are followed, evicting the least recently used, with
+a 512 KiB baseline each, 8 MiB in all, and diffs capped at 4 KiB per file
+and 12 KiB per request; an unchanged session pays one stat per file.
+Baselines live in memory for one conversation and never reach disk, so
+compaction, resuming and switching models all drop them, which is also when
+the model stops holding the reads themselves.
 
 Familiar commands don't get new names. `execute` loads only the fast paths
 mentioned by the script. Simple navigation like `cd src && ls` and literal
@@ -56,8 +78,15 @@ redirections and stateful commands stay with Bash from the start.
 - `ls` handles one directory with `-1`, `-a` or `-A` and bytewise sorting
   (C, POSIX or C.UTF-8). Long listings and other locales use system `ls`.
 - Zig workers handle literal `grep`, `cat`, `head`, `tail`, `wc`, numeric
-  `sed -n` print ranges, bytewise `sort`, `uniq` and single-field `cut` on
-  small regular files (128 KiB total). `grep` lives in `src/tools/fast/grep`.
+  `sed -n` print ranges, bytewise `sort`, `uniq` and `cut` (one field, or
+  `-b` and `-c` lists) on small regular files (128 KiB total; `grep` reads up to 1 MiB). `cut -c`
+  declines non-ASCII input. `grep` lives in `src/tools/fast/grep`.
+- `grep` patterns with `.`, and `grep -E`, cover a small linear-time subset of extended expressions, and
+  `grep -r` searches one directory in GNU's order with bounded files and
+  output. Anything uncertain goes to system `grep`.
+- `find` handles one starting directory with `-name`, `-path`, `-type`,
+  `-maxdepth`, `-mindepth` and `-print`. Other predicates and actions use
+  system `find`.
 - For larger files, `head`, `tail` and finite numeric `sed -n` ranges read
   just the requested edge. Line reads start at 4 KiB and grow up to 128 KiB.
   If the window cannot prove the answer, the original command takes over.
@@ -106,9 +135,9 @@ a command's output has to decide what happens next, `m.guide` stops there
 and hands that evidence back for a turn:
 
     m.parallel <<'JOBS'
-    m.edit src/a.zig 'old a' 'new a'
+    grep -n foo src/a.zig || true
     ---
-    m.edit src/b.zig 'old b' 'new b'
+    grep -n bar src/b.zig || true
     JOBS
     out=$(zig build test 2>&1) || m.guide 'tests failed' <<<"$out"
 
@@ -149,7 +178,7 @@ edits; this default mode is not a frozen snapshot.
   a **Git source snapshot**. It copies tracked working files (including
   dirty versions) and nonignored untracked files. Git metadata, nested
   repositories and common untracked build/cache trees are omitted. Requires
-  Git and Python 3.8+. The copy budget is 512 MiB with at least 4 KiB charged
+  Git. The copy budget is 512 MiB with at least 4 KiB charged
   per entry. Pause concurrent writers; capture is not atomic. This is a
   per-launch flag, not a change to the isolation setting.
 - `m.agent --snapshot 'review local edits'` captures a private starting tree
@@ -179,13 +208,27 @@ metadata from each layer, so IDs survive session restarts, not `/tmp` cleanup.
     m.vfs diff ID -p           # patch for review, including ignored files
     m.vfs merge ID src/main.zig          # preview a snapshot merge
     m.vfs merge ID --apply src/main.zig  # explicitly update the parent
+    m.vfs queue A B --verify 'zig build test'  # try layers in order, in a scratch
     m.vfs run ID git status    # run at the original project root
     m.vfs ID cat src/main.zig  # shorthand for run; full layer paths also work
+    m.vfs fork ID              # new independent layer from ID's current state
+    m.vfs checkpoint ID [NAME] # save the current state, print its name
+    m.vfs checkpoints ID       # saved states; "current" is where edits began
+    m.vfs rollback ID [NAME]   # discard edits, return to a saved state
     m.vfs destroy ID           # permanently discard all private changes
 
 The separate `cinnamon-vfs` binary installed by `zig build` manages these same
 layers from a terminal. Replace `m.vfs` with `cinnamon-vfs` in the commands above;
 for example, `cinnamon-vfs diff ID` works without starting a chat.
+
+In a chat, [`/review`](terminal.md#slash-commands) shows the same layers as diffs
+and applies them hunk by hunk. It runs the merge below in a child of cinnamon
+(`src/tools/vfs_review.bash`), costs no model turn, and isn't in the script catalog.
+For live layers it relies on `baseline`, a list of inodes and change times written
+when the layer is made, in about 0.4 s at most, and shared by its forks
+(`src/tools/vfs_baseline.zig`). Each file's dirty pages are written out first.
+That write-protects them, so a later change through an old memory mapping gets a
+new change time.
 
 `merge` uses Python 3 and Git for a three-way merge from a snapshot into
 its original parent. Review `diff` first. Select exact root-relative paths
@@ -196,6 +239,37 @@ would merge. Conflicts during preflight leave the selection untouched.
 Replacement is atomic per file, not a transaction: avoid concurrent writers.
 Parent permission bits are preserved; ownership and extended metadata are
 not copied. The Git index and the snapshot stay unchanged.
+
+`queue` is that merge tried for several layers at once, so finding out
+whether subagents' work fits together costs one call instead of a merge and
+a check per layer. It copies the current parent into a scratch tree under
+`/tmp` — a full copy by default, or Git's files alone with `--source`, for
+trees too large to copy whole — then applies each layer to the scratch with
+the same three-way merge, over every file the layer changed outside `.git`,
+and runs the quoted `--verify` command at the project root after each one.
+Only `--snapshot` and `--source` layers can queue, as with `merge`, and they
+have to come from one project and from the workspace you're in. Busy layers
+refuse before anything is copied, and a layer's read-only and deny policies
+refuse its covered paths before they're applied or shown.
+
+The queue stops at the first problem and says which kind it was. A conflict
+with the current parent or an earlier layer isn't a broken check, so verify
+doesn't run for that step and the scratch keeps exactly the layers before it;
+policy refusals and changes `merge` can't apply — binaries, symlinks, mode
+changes, files in directories that don't exist everywhere — stop it the same
+way. When the check itself fails, the report names the layer that broke it,
+shows the end of its output, and leaves later layers untried. Verify runs on
+a throwaway overlay, so what it builds never reaches the next layer or the
+diff, and nothing it leaves running outlives it. The queue doesn't check
+the parent on its own first, because that would spend a whole build saying
+what you presumably know; if the first layer fails, it's worth checking
+whether the parent already did.
+
+Either way, the parent isn't written and nothing merges automatically. A
+failing queue keeps its scratch and prints the path, because the tree that
+failed is the evidence; delete it when you're done. When every layer passes,
+the report prints the combined diff against the parent you started from,
+removes the scratch, and leaves applying the layers to you.
 
 Check the mode with `m.vfs list`. `diff` compares the merged tree to the
 captured copy in snapshot mode, or to the **current** parent in live mode.
@@ -212,14 +286,51 @@ view: the parent ID records provenance, not a saved copy of the lower files.
 Save wanted changes explicitly before destruction. Nothing merges automatically;
 never copy `upper/` wholesale because it contains OverlayFS deletion markers.
 
+**Forks and rollback.** `m.vfs fork ID` prints a new layer that starts where
+ID is now, with the same project, mode, baseline, merge parent and file
+policies. The two never see each other's later edits. Nothing is copied: the
+current changes become a shared read-only directory and both layers get an empty
+one on top, so many forks of one starting point cost little time or space.
+Destroying a layer keeps only the directories its forks still read; the last
+fork removes them. `diff` and `merge` on a fork use the original baseline, so
+they include inherited edits as well as its own.
+
+`checkpoint` works the same way. Without a name it picks `c1`, `c2` and so on.
+`rollback` without a name returns to where the current edits began: the last
+checkpoint or rollback, or `start`, which every layer has. For a fork, `start`
+is the state it was forked from. Rollback discards unsaved edits for good but
+keeps every checkpoint, so you can move to a later one again. In live mode only
+the layer's own changes are saved; untouched files still follow the parent.
+All three refuse a busy layer. One state can stack at most 32 saved sets of
+changes; past that, fork and checkpoint fail until you roll back or start again.
+
+**File policies** are set when the layer is created and apply to its forks and
+to layers nested in it for the same project:
+
+    m.vfs create --source --read-only docs --read-only '**/*.lock' --deny '**/.env'
+
+Patterns start at the project root. `*` stays within one directory, `**` crosses
+directories, and a match covers everything below it. Case matters. Deny wins over
+read-only, and `.git` can't be covered. `run` mounts existing matches read-only,
+or hides them behind an entry that can't be opened. It finds them when a command
+starts, by walking the tree, and stops if there are more than 256 separate
+matches: name the directory instead. Files created during the command and
+symlinks aren't mounted, so `diff` and `merge` check again. `diff` prints the
+other changes, names each violation on stderr and fails; denied content never
+appears in it. `merge` refuses a selection containing a covered path, and `queue` stops on a layer that changed one. Policies
+need Python 3 and guard against mistakes, not against a hostile command.
+
 This is project isolation, not a security sandbox. Paths outside the project
 (including symlink targets, external Git metadata and caches), host services
 and credentials remain shared. Interrupted runs can leave temporary layers.
 
 `m.todo` updates a read-only task panel shown between live tool rows and the
 composer during multi-step work (up to 12 short items). Pass one task per
-line on stdin to set or replace the list, a 1-based number to mark earlier
-items done and make that item current, or `done` when finished. Completed
+line on stdin to set or replace the list, `add` with tasks as arguments or
+on stdin to append new ones without losing progress, `remove` with 1-based
+numbers to drop tasks (shifting remaining dependencies), a 1-based number
+to mark earlier items done and make that item current, or `done` when
+finished. Completed
 lists settle to a single summary line at turn end; unfinished lists print in
 full and persist until finished or cleared with `/new`. The composer's
 bottom edge doubles as the progress line, filling in heavy dashes from
@@ -239,6 +350,29 @@ calls are ignored so they cannot overwrite the parent list.
     m.todo 2
     zig build test
     m.todo done
+
+Each task waits for the line above it. When that isn't true, end the line
+with the earlier tasks it does need, or `[after none]`, and several can be
+in progress at once:
+
+    m.todo <<'LIST'
+    Bridge checkout
+    Verify and promote bridge
+    Release Core
+    Release frontend [after 2]
+    Verify production [after 3,4]
+    LIST
+    m.todo 3 4
+    m.todo done 4
+
+Running tasks move: three circling dots in Ghostty and Kitty (the composer's
+frame shows the same ones while the model thinks), the tool rows'
+spinner elsewhere, and a still `▸` once the list is in scrollback. The panel
+leaves the dependencies out. When
+it's short on rows, running tasks are shown first. Starting a task ticks off what it
+waited for and leaves other branches alone. Tasks can only wait for earlier
+lines, so a list can't wait on itself in a circle. Plan steps take the same
+marker. This tracks the work; it doesn't start anything by itself.
 
 Planning isn't a mode you enter, so there's no `/plan`. The model puts
 `m.plan` at the top of a script when it judges the work complex, risky or
@@ -272,7 +406,6 @@ failures since the plan earn a reminder to do exactly that.
     verify: zig build test and the e2e refresh case
     risks: a racing refresh could spend the token twice
     PLAN
-    m.edit src/provider/auth.zig 'old' 'new'
     m.todo 2
 
 A plan holds a goal, an approach, two to twelve steps as a short title and
@@ -314,6 +447,25 @@ and a line about what it's doing. You can use it from a shell too:
 
     cmn inbox                                  # who's running, and on what
     cmn inbox send fix-auth-refresh "rebase before you build"
+
+The list groups agents by folder, yours first, because a name alone doesn't
+say who's worth messaging:
+
+    mcode — /home/jo/dev/mcode · main · your folder
+      59345 agent-list-context (you) · working 4m
+          Adding folder context to the agent list
+      22085 startup-latency · idle 2h
+          okay commit the changes please
+          recent edits: src/main.zig, src/ui/interactive.zig
+
+A heading gives the folder's name, its full path and the branch checked out
+there, or a short commit when that checkout is detached, so two folders that
+share a name still come apart. Under it, each agent has its ID and name, how
+long it's been working or idle, its line about the work, the files it edited
+last, and its VFS layer or parent where it has one. Your own row and your
+parent and subagents are marked as such, and working agents come before idle
+ones. Recent edits need tracing on, so an agent without any hasn't
+necessarily touched nothing. `owners` prints its candidates the same way.
 
 A busy agent reads its messages with its next request after a tool call, so
 they cost no extra turn. An idle session starts a turn for them and keeps your
@@ -367,11 +519,12 @@ used. `@path` imports in a `CLAUDE.md` aren't expanded, and
 `.claude/CLAUDE.md`, `CLAUDE.local.md` and `~/.claude/CLAUDE.md` aren't read.
 
 Commands run with your full permissions, without confirmation and without
-a sandbox.
+a sandbox, unless you turn on the [optional one](settings.md#sandbox).
 
 ## Usage
 
-    /usage                 # inside cinnamon
+    /usage                 # inside cinnamon, with plan limits
+    /context               # what fills the context window
     cmn usage            # in the shell
     cmn usage --json
 
@@ -385,14 +538,25 @@ twice. When a response doesn't report a count, the report marks the affected
 figure with `+` instead of treating the request as free; `--json` also gives
 the number of requests behind every figure.
 
-This is local history, not a provider's remaining quota or bill. It can't
+The recorded counts are local history, not a provider's remaining quota or bill. It can't
 backfill work from before recording existed, failed or interrupted responses
 don't get invented counts, and a provider that reports nothing still shows
 up as an unreported request. Records live in private JSONL files under the
 state directory described below, in `cinnamon/usage/` rather than with tool
 traces, and carry only the time, provider, model, mode, any different tier served,
 and token counts.
-Inside a session, `/usage` starts with the context window as one block of
+
+Inside a session, `/usage` shows what providers say is left of your
+plans: Claude, ChatGPT, Copilot and Antigravity sign-ins, OpenCode Go's
+5-hour, weekly and monthly meters, and an OpenRouter key's limit and
+spending (run `cmn usage` for recorded token history, or `cmn usage --plans`
+for both). It asks them side by side, waits at most eleven
+seconds, and keeps the answers for five minutes in `cinnamon/picks/` under the
+state directory, shared by every session and by roles set to `auto`. When one
+fails, its last answer stays with its age, and it isn't asked again for a
+minute. Muse Code and other API keys aren't asked.
+
+`/context` shows the context window as one block of
 equal squares, coloured by the system prompt, `AGENTS.md`, tool definitions,
 user messages, replies, tool calls and tool results, with free space grey
 and a legend alongside or below. Providers count only whole requests, so the split is
@@ -401,14 +565,15 @@ bytes per token before there is one. The limit comes from the provider's
 model list; if it doesn't give one, the grid shows only what's used. The
 shell form has no live conversation to show.
 
-The shell form reads no credentials and makes no network request. `/usage`
+The shell form reads no credentials and makes no network request. `/context`
 never calls the model, but fetches that model list once for each connection,
 waiting at most 1.5 seconds. `/usage`
 graphs fourteen rolling 24-hour periods and scales each model against
 the largest, split into uncached input, cache reads and output; the shell form keeps the wider table.
 `CINNAMON_TRACE=0`, or `trace` set to `off` in settings, turns usage
 recording off along with tool traces, and headless chat requests then
-don't ask the provider to include usage either. An interactive session
+don't ask the provider to include usage either, unless a
+[spending limit](settings.md#spending-limits) needs it. An interactive session
 still asks while token stats are on. Some strict chat endpoints reject
 that optional request field; when one returns 400 or 422, cinnamon retries
 the request once without it and remembers the rejection for that process
@@ -430,8 +595,8 @@ TASKS
 it fills a free slot as soon as a worker finishes. Each task gets its own
 `--source` snapshot. It accepts one to eight lines, up to 64 simple exact
 paths in all (letters, digits, dots, underscores, slashes, internal `+`/`-`;
-no spaces). It needs Git, Python, and Bubblewrap overlay support, and cannot
-run inside VFS. It is not a sandbox. It checks declared paths for overlap
+no spaces). It needs Git and Bubblewrap overlay support, and Python 3 for
+`--apply`. It cannot run inside VFS. It is not a sandbox. It checks declared paths for overlap
 before launching, requires a real patch per child and compares the resulting
 `m.vfs diff` file list with the allowed paths. Generated artifacts can fail
 this check; keep build outputs outside the source tree. Tasks must be
@@ -444,11 +609,62 @@ results before applying in input order; a late write failure can leave
 earlier merges in place. Check the combined result with `m.verify` and
 remove retained layers with `m.vfs destroy ID` when no longer needed.
 
+### Best of several attempts
+
+When a command can tell whether a change is right, one call can try it
+several times and hand back a single patch to review:
+
+    m.agent --attempts 3 --verify 'zig build test' <<'TASK'
+    Fix the race in src/pool.zig.
+    TASK
+
+cinnamon takes one copy of the project, forks it 2 to 5 times and gives each
+child the same task. The copy is a `--source` snapshot in Git and a
+`--snapshot` elsewhere; pass `--snapshot` when the check needs `.git` or
+ignored dependencies. `--vfs`, `--worktree` and `--shared` are refused because
+they don't give every attempt one fixed starting point. Up to four attempts run
+at a time, as in `m.batch`, and a fifth takes the first free slot.
+
+The check runs in a fork of each finished layer, from the same directory
+as the script. That fork is then discarded, so build output and anything else
+the check writes never reaches the patch. Each attempt passes, fails or runs
+out of time on its own.
+
+The smallest passing patch wins, counted in added and removed lines. Files
+Git ignores and the build and cache folders `--source` omits don't count; the
+result names them. Two things come before size. An attempt that leaves existing
+tests alone beats one that doesn't, and fewer binary files beat more.
+An existing test means a file in a folder such as `tests` or with a name such as
+`test_x.py`, `x_test.go` or `x.spec.ts`, a script the check itself runs, or a
+changed test block inside a source file. New test files are fine. This is a
+guess from names and lines: it can't see a check weakened through a build file
+or an ordinary helper, so still read the patch.
+
+The result is the winner's answer, its layer ID and size, any warning about
+changed tests, one line per losing attempt and the `m.vfs` commands to review
+and merge. Losing layers are destroyed unless you pass `--keep`. Nothing merges
+by itself. If no attempt passes, the call fails with the end of each output
+and keeps every layer that has changes.
+
+Attempts stop a few seconds before `execute`'s timeout, so those that finished
+still count; raise that timeout for real work. `--attempt-timeout SECONDS`
+stops each one sooner, child and check together, and is the only limit with
+`--async`. Processes an attempt leaves behind are stopped with it. Cancelling
+the script stops everything at once and leaves the layers, whose IDs are
+printed first; see `m.vfs list`. An attempt can't start attempts of its own.
+Every attempt is a full subagent, so three cost about three times as much.
+
 `m.inbox owners PATH` lists other live agents with recent edits to a path.
 `m.inbox send-owner PATH TEXT` routes only to a unique matching editor, never
-to self or across working directories or VFS IDs. This is best-effort history,
-not a lock. Native edits and applied merges publish up to eight recent entries
-when tracing is enabled. Both commands also work as `cmn inbox ...`.
+to self or across working directories or VFS IDs. Nobody has to remember to
+ask, though: a native edit, write or patch checks the same registry itself and
+adds a one-line warning naming the other agent to the result the model already
+reads, so spotting a collision costs no extra turn. The warning never blocks
+the change, since a recent editor may be idle, and a missing or corrupt
+registry never fails one either. It doesn't cover unmerged VFS layers, whose
+changed paths the registry doesn't name. This is best-effort history, not a
+lock. Native edits and applied merges publish up to eight recent entries when
+tracing is enabled. Both commands also work as `cmn inbox ...`.
 
 ### Prompt cache routing
 
@@ -485,6 +701,12 @@ same name can appear. Comments and strings are not matches. Pass at most 32
 files of up to 1 MiB each. Results are capped per category. No matches, a
 parse error or a skipped file gives a nonzero exit status.
 
+Inside `execute`, `m.context [--blame] PATH [SYMBOL]` gathers a bounded
+pre-edit bundle in one step: risk/test flags and line count, recent `git log`
+(plus a short `git blame` window around the symbol with `--blame`), symbol
+declarations and repo callers (or a file outline when `SYMBOL` is omitted), and
+related test files.
+
     cmn trace analyze --last 5
     cmn trace analyze --last 20 --json
 
@@ -511,7 +733,79 @@ of git/rg and selected project names, not a recursive index or file bodies.
 
 Inside execute, `m.verify unit zig build test` runs the given command and
 returns its status. Use a short non-sensitive label. Reports show observed
-exit codes, `m.write`/`m.edit` paths and `m.todo done` where available.
+exit codes, `write`/`edit`/`patch` paths and `m.todo done` where available.
+When a script changes code and no `m.verify` has passed since, its result
+carries one note saying so. Checking in the same script avoids the note. A
+failed or trivial check, or one an edit overlapped, does not count. Files such
+as Markdown and images are skipped, and an active `/goal` keeps its own gate.
+The note rides on a result the model reads anyway, and never blocks an answer.
+
+A passing check in a Git tree is kept by its inputs, so the next script
+doesn't pay for the same build or suite again. The fingerprint covers the
+command and the program it resolves to, the directory and environment, HEAD,
+the index, refs and configuration, and the contents of every changed,
+untracked and individually ignored file. Unchanged tracked files aren't read,
+because HEAD and the index already name them, which keeps even a large tree
+at a fraction of a second. A hit prints one cached-pass line and still records
+the check under the label the script used. Only passes are kept, the tree has
+to fingerprint the same after the run as before it, and any doubt — no
+repository, a conflict, submodules, an unreadable file, stdin, a shell
+function, output redirected to a file — means the real command runs.
+Entries live a day in a private directory under the user's cache, hold no
+output or arguments, and are bounded in number.
+
+The boundary is worth knowing. Ignored directories such as build caches and
+installed dependencies count by name rather than by contents, since hashing
+one would cost more than the check and the check rewrites it anyway. Files
+outside the tree, the clock and the network aren't inputs either, and a hit
+doesn't recreate anything a build would have written. `m.check` goes through
+`m.verify`, so it shares all of this. Put `CINNAMON_NO_CHECK_CACHE=1` before
+either one when a check depends on anything outside that list. The forced run
+refreshes the entry, and a failure it finds drops the stale pass.
+
+`m.check --fast` is the lane for the middle of a fix loop, where the whole
+suite is right before you finish and wasteful every time you touch a file. It
+compares the working tree with HEAD and picks the tests a change probably
+touches: for Python, the test files whose imports reach a changed module,
+transitively, and for Go, the packages with tests that reach a changed
+package, keeping test imports apart from ordinary ones. The picked tests run
+through `m.verify` under their own command, so the cache above holds a subset
+exactly as it holds a suite. Selection is bounded in files, bytes and time,
+and it gives up rather than maps a tree it can't map cheaply.
+
+Honesty matters more than coverage there, because static imports miss dynamic
+loading and data a test reads by name. A subset says so before it runs and
+again afterwards, cached or not, and in the evidence it is its own outcome:
+passing one doesn't settle the unchecked note, satisfy a goal check, or read
+as a pass in a summary or a trace, though failing one is a real failure. Where
+the mapping isn't sound, the lane runs the full suite and says why. That covers
+Zig and Rust, whose compile is the expensive part anyway, as well as build
+files like `pyproject.toml` and `go.mod`, a changed file no test reaches, a
+clean tree, and anything it can't establish. A plain `m.check` hasn't changed
+at all.
+
+Two more notes work the same way, each at most once a turn and never both on
+one result. When a turn changes or removes lines in an existing test file and
+also changes other code, the agent is asked to confirm that the request calls
+for the test change, and to mention it. New test files and added tests don't
+count. When a check has passed on an edit of about 150 or more code lines, or
+on one whose path names a sensitive area such as auth, payments or migrations,
+the agent is told that `m.agent --role review` is an option. cinnamon never
+starts that review itself, and says nothing if one already ran, in a subagent,
+or during a `/goal`. Merged layers don't report line counts, so there only the
+path can prompt a review.
+
+When `write` or `edit` adds a named function in Zig, Python, TypeScript,
+JavaScript, Go or Rust, cinnamon looks for one elsewhere in the project that
+likely does the same job. A match adds one line to that result with its place,
+callers and test. It compares names, the calls and constants in both bodies,
+and the shape of the code, so a match is a hint rather than proof, and most
+rewritten duplicates are missed. Methods, tests, samples, vendored, generated,
+hidden and Git-ignored files stay out, as do exact copies under the same name,
+which are usually moves. There are at most two such notes a turn. The search
+runs nothing from the project, and gives up without a word at its time limit
+(120 ms), 4,000 files or 24 MiB.
+
 These are best-effort shell reports, not an audit log: arbitrary shell writes
 are not tracked, child paths can be isolated, and a completed checklist does
 not certify that every requirement was met. Closing a checklist in the same
@@ -519,6 +813,17 @@ turn as a plan echoes its short verification target to the model. With tracing
 on, incoming mail also carries up to eight recent native edit paths from
 this conversation, so a task switch need not erase attribution. This reminder follows the saved conversation on resume, reload and compatible
 model switches, and resets for a new conversation.
+
+In an interactive session, a result can also end with up to five compiler or
+type errors its edits caused, from the [language servers](extending.md#language-servers)
+already running for colours. Only errors the file didn't have before are called
+new. A file with nothing to compare against gets its errors as they are now.
+The wait is under 250 ms for all files together, and there is none without an
+edited file that a running server handles, or while that server is resting. An
+answer that is late or about older text is left out, so no note doesn't mean no
+errors. `typescript-language-server` waits about 350 ms before it checks, so
+its errors show when the script runs that long after its edit, as with a
+check. A server that keeps missing the wait is waited for less and less often.
 
 `m.agent --async NAME --deliverable patch` launches a tmux job and reports
 completion and the output tail via inbox. Wait before ending a one-shot run.
@@ -542,7 +847,7 @@ Each agent process that completes a tool call gets its own private
 `~/.local/state/cinnamon/traces/` when `XDG_STATE_HOME` isn't an absolute
 path. One versioned object covers each model-visible `execute` or `search`
 call, including failed, malformed and interrupted calls. It carries the
-call's ID, run and parent IDs, depth, provider and model, start time and
+call's ID, run and parent IDs, depth, working directory, provider and model, start time and
 elapsed milliseconds, tool name, arguments, `ok`, and the output returned
 to the model — including the existing 50KB output bound and replacement of
 invalid UTF-8. The native functions inside a script don't get separate
@@ -556,8 +861,9 @@ attempt rather than per logical model request. It records when connection
 setup began and the monotonic offsets for response head, first SSE event,
 first text, reasoning or tool content, protocol finish, and attempt end.
 Refused, interrupted and transport-failed attempts stay in the log, with
-status when one arrived, planned retry delay, connection reuse, request
-size, token counts on success, and the same depth, run and parent IDs as
+status when one arrived, planned retry delay, connection reuse, whether a
+[hedge](settings.md#hedging-a-slow-first-token) started and whether the fallback answered, request
+size, token counts on success, and the same depth, directory, run and parent IDs as
 tool traces. It doesn't contain prompts, reasoning, response text or
 credentials.
 
@@ -566,6 +872,46 @@ Their records share the root `run_id` and name the spawning call in
 `parent_id`. A future exporter can read the versioned JSONL directly;
 nothing is uploaded, and files stay until you delete them. If cinnamon can't
 write a trace, it warns once on stderr and continues the run.
+
+### Replaying a run
+
+    cmn trace list                 # runs from this directory, newest first
+    cmn trace list --all --last 50 # every directory
+    cmn trace replay               # the latest run from this directory
+    cmn trace replay 3f2a91 --json # one from the list
+
+`cmn trace replay` shows one run as a timeline of model turns, scripts and
+subagents, splits its wall time between model and scripts, and lists where
+time may have been lost. It reads the local logs and calls no model. RUN is the
+start of a task ID, as `cmn trace list` prints, or of a `run_id`, which covers
+everything that process did. Records from before cinnamon stored a directory
+appear only with `--all`; replay them by ID.
+
+Each entry under the timeline is marked `recorded` or `estimate` and says
+what it rests on. JSON output has the same entries under `findings`:
+
+- `failed_script`, `model_retry` and `idle_gap` (10 seconds or more) come
+  straight from the logs. Why a gap happened isn't recorded.
+- `failed_edit` starts from the edit's own error. Time to the later script that
+  edited the path is an estimate, since it can include other work.
+- `batchable_scripts` is an estimate: scripts in consecutive turns that
+  succeeded, are fully understood, and touch separate paths, where no later
+  path or search word appears in earlier output. Its time is the model turns
+  between them. The model may still have had a reason the logs don't hold.
+- `repeated_read` is an estimate: the same lines read again with no recorded
+  edit between. Writes by ordinary commands aren't recorded, so it says when
+  some ran, and it gives up after one that commonly changes files. It can't
+  see that compaction dropped the first copy.
+- `turn_wait` is time between turns, probably spent waiting for you.
+
+Entries can overlap, so their times don't add up to a saving. A script with
+a loop, variable or unfamiliar command supports no claim, so the list is a floor
+rather than a full account. Subagent time is reported apart from the parent's.
+
+Default output names files, directories and familiar programs, but no arguments, search
+patterns, tasks or output. `--full` adds script bodies, their output and each
+subagent's steps, which can hold secrets. Damaged records are skipped and
+counted, as are lines over 4 MiB.
 
     jq -s 'sort_by(.started_ms)[] | {started_ms, depth, name, ok, elapsed_ms, output}' "${XDG_STATE_HOME:-$HOME/.local/state}/cinnamon/traces/"*.jsonl
     rm -r "${XDG_STATE_HOME:-$HOME/.local/state}/cinnamon/traces"
@@ -622,6 +968,11 @@ by the kernel.
 
 cinnamon's binary size and startup were remeasured on December 30, 2026. The memory
 figures come from an earlier, smaller build.
+
+`bench/ab_test.py` compares harness changes on fixed tasks. Correctness is a
+gate; how large, focused and reviewable each change was is reported beside it
+and can't move it. The runner can also compare two builds and export correct
+pairs for blind review. See [code quality](../bench/README.md#code-quality).
 
 ## The TUI library
 

@@ -153,18 +153,103 @@ const Parent = struct {
     dir: Io.Dir,
     leaf: []const u8,
 
-    fn close(p: Parent, io: Io) void {
-        if (p.dir.handle != Io.Dir.cwd().handle) p.dir.close(io);
+    fn close(p: Parent, io: Io, root: Io.Dir) void {
+        if (p.dir.handle != root.handle) p.dir.close(io);
     }
 };
+
+pub const AppliedFile = struct {
+    path: []const u8,
+    text: []const u8,
+    stat: Io.File.Stat,
+};
+
+pub const ApplyOptions = struct {
+    label: []const u8 = "quick-fix",
+    encoding: Encoding = .utf16,
+    root: Io.Dir = .cwd(),
+    /// When non-null, every file touched by the edit must match an entry here.
+    allowed_files: ?[]const []const u8 = null,
+    /// Expected document version for `opened_path` in `documentChanges`.
+    opened_version: i64 = open_version,
+    /// When non-null, reject if `opened_path`'s current bytes don't match.
+    expected_hash: ?u64 = null,
+};
+
+/// Validates and atomically applies a `WorkspaceEdit` anchored at `opened_path`.
+/// Rejects edits outside `allowed_files` (when set), resource ops,
+/// `needsConfirmation`, symlinks, `..`, non-regular files, overlapping edits,
+/// and stale file stamps. Returns the newly written files (empty when
+/// rejected or when no bytes changed).
+pub fn applyWorkspaceEdit(
+    a: Allocator,
+    gpa: Allocator,
+    io: Io,
+    cwd: []const u8,
+    opened_path: []const u8,
+    workspace: Value,
+    options: ApplyOptions,
+) ![]const AppliedFile {
+    var sink_buf: [64]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&sink_buf);
+    var plan: Plan = .{
+        .a = a,
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .root = options.root,
+        .err = &sink.writer,
+        .encoding = options.encoding,
+        .label = options.label,
+        .opened_version = options.opened_version,
+    };
+    if (options.allowed_files) |raw_allowed| {
+        var list: std.ArrayList([]const u8) = .empty;
+        for (raw_allowed) |entry| {
+            const rel = plan.relative(entry) catch continue;
+            try list.append(a, rel);
+        }
+        plan.allowed_files = list.items;
+    }
+    const opened = plan.target(opened_path) catch return &.{};
+    if (options.expected_hash) |want| {
+        if (std.hash.Wyhash.hash(0, opened.text) != want) return &.{};
+    }
+    if (!(try plan.collect(opened, workspace))) return &.{};
+    if (plan.files.items.len == 0) return &.{};
+    plan.stillCurrent(opened) catch return &.{};
+    for (plan.files.items) |file| plan.stillCurrent(file.orig) catch return &.{};
+    var applied: std.ArrayList(AppliedFile) = .empty;
+    for (plan.files.items) |file| {
+        const wrote = plan.replace(file) catch return applied.items;
+        if (!wrote) continue;
+        const dir = plan.parent(file.orig.path) catch return applied.items;
+        defer dir.close(io, plan.root);
+        const handle, const new_stat = plan.regular(dir) catch return applied.items;
+        handle.close(io);
+        try applied.append(a, .{
+            .path = file.orig.path,
+            .text = file.result,
+            .stat = new_stat,
+        });
+    }
+    return applied.items;
+}
 
 pub const Plan = struct {
     a: Allocator,
     gpa: Allocator,
     io: Io,
     cwd: []const u8,
+    root: Io.Dir = .cwd(),
     err: *Io.Writer,
     encoding: Encoding = .utf16,
+    label: []const u8 = "rename",
+    /// When non-null, every touched file's workspace-relative path must match
+    /// an entry in this slice.
+    allowed_files: ?[]const []const u8 = null,
+    /// Expected document version for `opened` in `documentChanges`.
+    opened_version: i64 = open_version,
     files: std.ArrayList(File) = .empty,
     seen: std.StringHashMapUnmanaged(void) = .empty,
     bytes: usize = 0,
@@ -186,8 +271,8 @@ pub const Plan = struct {
     // Descend one component at a time and never dereference a symlink.
     // Keep the resulting parent descriptor for the subsequent atomic rename.
     fn parent(p: Plan, path: []const u8) !Parent {
-        var current: Parent = .{ .dir = .cwd(), .leaf = std.fs.path.basename(path) };
-        errdefer current.close(p.io);
+        var current: Parent = .{ .dir = p.root, .leaf = std.fs.path.basename(path) };
+        errdefer current.close(p.io, p.root);
         if (std.fs.path.dirname(path)) |dirname| {
             var parts = std.mem.tokenizeScalar(u8, dirname, '/');
             while (parts.next()) |part| {
@@ -195,7 +280,7 @@ pub const Plan = struct {
                     error.NotDir, error.SymLinkLoop => return error.UnsafePath,
                     else => return why,
                 };
-                current.close(p.io);
+                current.close(p.io, p.root);
                 current.dir = child;
             }
         }
@@ -217,13 +302,12 @@ pub const Plan = struct {
 
     fn snapshot(p: Plan, path: []const u8) !Snapshot {
         const dir = try p.parent(path);
-        defer dir.close(p.io);
+        defer dir.close(p.io, p.root);
         const handle, const stat = try p.regular(dir);
         defer handle.close(p.io);
         if (stat.size > max_file) return error.FileTooLarge;
         // Reopen the verified regular file, not a potentially swapped path.
-        var proc: [64]u8 = undefined;
-        const file = try Io.Dir.cwd().openFile(p.io, try std.fmt.bufPrint(&proc, "/proc/self/fd/{d}", .{handle.handle}), .{});
+        const file = try @import("platform").reopen(p.io, handle);
         defer file.close(p.io);
         const text = try p.a.alloc(u8, @intCast(stat.size));
         if (try file.readPositionalAll(p.io, text, 0) != text.len or !same(stat, try file.stat(p.io))) return error.FileChanged;
@@ -243,19 +327,27 @@ pub const Plan = struct {
 
     fn stillCurrent(p: Plan, orig: Snapshot) !void {
         const dir = try p.parent(orig.path);
-        defer dir.close(p.io);
+        defer dir.close(p.io, p.root);
         try p.unchanged(orig, dir);
     }
 
     fn add(p: *Plan, opened: Snapshot, uri: Value, version: Value, edits: Value, annotations: Value) !void {
         if (uri != .string or edits != .array) return error.BadWorkspaceEdit;
         const path = try p.relative(try uriPath(p.a, uri.string));
+        if (p.allowed_files) |allowed| {
+            var ok = false;
+            for (allowed) |entry| if (std.mem.eql(u8, path, entry)) {
+                ok = true;
+                break;
+            };
+            if (!ok) return error.FileNotAllowed;
+        }
         if (p.seen.count() >= max_files or edits.array.items.len > max_edits - p.edits) return error.WorkspaceTooLarge;
         const slot = try p.seen.getOrPut(p.a, path);
         if (slot.found_existing) return error.DuplicateDocument;
         const is_opened = std.mem.eql(u8, path, opened.path);
         // gopls uses version 0 for an unopened, on-disk document.
-        const expected_version: i64 = if (is_opened) open_version else 0;
+        const expected_version: i64 = if (is_opened) p.opened_version else 0;
         if (version != .null and (version != .integer or version.integer != expected_version)) return error.WrongVersion;
         const orig = if (is_opened) opened else try p.snapshot(path);
         if (orig.text.len > max_workspace - p.bytes) return error.WorkspaceTooLarge;
@@ -344,37 +436,39 @@ pub const Plan = struct {
     }
 
     pub fn failure(p: Plan, path: []const u8, why: anyerror) !u8 {
-        const hint: []const u8 = switch (why) {
-            error.NotLocalUri => "expected a local file URI",
-            error.BadPath => "expected a UTF-8 path to a file",
-            error.OutsideWorkspace => "path must stay inside the current directory and cannot contain '..'",
-            error.UnsafePath, error.SymLinkLoop => "expected a regular file reached without symlinks",
-            error.BadText => "expected UTF-8 text",
-            error.BadPosition => "server returned an invalid range or split a Unicode character",
-            error.OverlappingEdits => "server returned overlapping text edits",
-            error.UnsupportedTextEdit => "server returned a non-plain-text edit",
-            error.BadAnnotation => "server returned a malformed or undefined edit annotation",
-            error.AnnotatedEdit => "server requires separate confirmation for an edit; use an LSP client that supports it",
-            error.ResourceOperation => "server requested a file create, delete or move; only text edits are supported",
-            error.BadWorkspaceEdit => "server returned a malformed workspace edit",
-            error.MixedRepresentations => "server returned both changes and documentChanges; refusing an ambiguous edit",
-            error.DuplicateDocument => "server returned multiple entries for the same file",
-            error.WrongVersion => "server returned a version that cannot be verified against the open file",
-            error.FileChanged => "file changed during rename; retry with the current contents",
-            error.FileTooLarge => "file exceeds the 8 MiB rename limit",
-            error.WorkspaceTooLarge => "workspace edit exceeds rename limits; use the language server directly for large changes",
-            else => @errorName(why),
-        };
-        try p.err.writeAll("cinnamon: rename: ");
+        try p.err.print("cinnamon: {s}: ", .{p.label});
         try std.json.Stringify.value(path, .{}, p.err);
-        try p.err.print(": {s}\n", .{hint});
+        try p.err.writeAll(": ");
+        switch (why) {
+            error.NotLocalUri => try p.err.writeAll("expected a local file URI"),
+            error.BadPath => try p.err.writeAll("expected a UTF-8 path to a file"),
+            error.OutsideWorkspace => try p.err.writeAll("path must stay inside the current directory and cannot contain '..'"),
+            error.FileNotAllowed => try p.err.writeAll("edit touches a file outside the allowed set"),
+            error.UnsafePath, error.SymLinkLoop => try p.err.writeAll("expected a regular file reached without symlinks"),
+            error.BadText => try p.err.writeAll("expected UTF-8 text"),
+            error.BadPosition => try p.err.writeAll("server returned an invalid range or split a Unicode character"),
+            error.OverlappingEdits => try p.err.writeAll("server returned overlapping text edits"),
+            error.UnsupportedTextEdit => try p.err.writeAll("server returned a non-plain-text edit"),
+            error.BadAnnotation => try p.err.writeAll("server returned a malformed or undefined edit annotation"),
+            error.AnnotatedEdit => try p.err.writeAll("server requires separate confirmation for an edit; use an LSP client that supports it"),
+            error.ResourceOperation => try p.err.writeAll("server requested a file create, delete or move; only text edits are supported"),
+            error.BadWorkspaceEdit => try p.err.writeAll("server returned a malformed workspace edit"),
+            error.MixedRepresentations => try p.err.writeAll("server returned both changes and documentChanges; refusing an ambiguous edit"),
+            error.DuplicateDocument => try p.err.writeAll("server returned multiple entries for the same file"),
+            error.WrongVersion => try p.err.writeAll("server returned a version that cannot be verified against the open file"),
+            error.FileChanged => try p.err.print("file changed during {s}; retry with the current contents", .{p.label}),
+            error.FileTooLarge => try p.err.print("file exceeds the 8 MiB {s} limit", .{p.label}),
+            error.WorkspaceTooLarge => try p.err.print("workspace edit exceeds {s} limits; use the language server directly for large changes", .{p.label}),
+            else => try p.err.writeAll(@errorName(why)),
+        }
+        try p.err.writeByte('\n');
         try p.err.flush();
         return 1;
     }
 
     fn replace(p: Plan, file: File) !bool {
         const dir = try p.parent(file.orig.path);
-        defer dir.close(p.io);
+        defer dir.close(p.io, p.root);
         try p.unchanged(file.orig, dir);
         if (std.mem.eql(u8, file.orig.text, file.result)) return false;
         var temp = try dir.dir.createFileAtomic(p.io, dir.leaf, .{ .replace = true, .permissions = .fromMode(0o600) });
@@ -402,10 +496,10 @@ pub const Plan = struct {
                         const new_len = file.result.len - (file.orig.text.len - old_len);
                         var scratch = std.heap.ArenaAllocator.init(p.gpa);
                         defer scratch.deinit();
-                        change.send(scratch.allocator(), env, change.ofEdit(file.orig.path, file.orig.text, file.result, start, old_len, new_len));
+                        change.send(scratch.allocator(), p.io, env, change.ofEdit(file.orig.path, file.orig.text, file.result, start, old_len, new_len));
                     }
                 } else |why| {
-                    try p.err.print("cinnamon: rename: stopped after replacing {d} file(s)\n", .{replaced});
+                    try p.err.print("cinnamon: {s}: stopped after replacing {d} file(s)\n", .{ p.label, replaced });
                     return p.failure(file.orig.path, why);
                 }
             }
@@ -434,4 +528,98 @@ fn previewText(out: *Io.Writer, text: []const u8) !void {
     while (end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
     try std.json.Stringify.value(text[0..end], .{}, out);
     if (end < text.len) try out.print(" (+{d} bytes)", .{text.len - end});
+}
+
+test "Plan uses parameterized label in failure messages" {
+    const testing = std.testing;
+    var buf: [256]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    const plan: Plan = .{
+        .a = testing.allocator,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .cwd = "/tmp",
+        .err = &w,
+        .label = "quick-fix",
+    };
+    try testing.expectEqual(@as(u8, 1), try plan.failure("a.zig", error.FileChanged));
+    try testing.expectEqualStrings(
+        "cinnamon: quick-fix: \"a.zig\": file changed during quick-fix; retry with the current contents\n",
+        w.buffered(),
+    );
+
+    w = Io.Writer.fixed(&buf);
+    const allow_plan: Plan = .{
+        .a = testing.allocator,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .cwd = "/tmp",
+        .err = &w,
+        .label = "quick-fix",
+    };
+    try testing.expectEqual(@as(u8, 1), try allow_plan.failure("b.zig", error.FileNotAllowed));
+    try testing.expectEqualStrings(
+        "cinnamon: quick-fix: \"b.zig\": edit touches a file outside the allowed set\n",
+        w.buffered(),
+    );
+}
+
+test "applyWorkspaceEdit enforces allowed_files and expected_hash" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const a_path = "a.zig";
+    const b_path = "b.zig";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = a_path, .data = "const x = 1;\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = b_path, .data = "const y = 2;\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const a_abs = try std.fs.path.join(a, &.{ cwd, a_path });
+    const b_abs = try std.fs.path.join(a, &.{ cwd, b_path });
+
+    // Out-of-scope edit affecting b.zig is rejected entirely; a.zig stays unchanged.
+    const out_of_scope_json = try std.fmt.allocPrint(a,
+        \\{{"changes":{{
+        \\  "file://{s}":[{{"range":{{"start":{{"line":0,"character":10}},"end":{{"line":0,"character":11}}}},"newText":"9"}}],
+        \\  "file://{s}":[{{"range":{{"start":{{"line":0,"character":10}},"end":{{"line":0,"character":11}}}},"newText":"8"}}]
+        \\}}}}
+    , .{ a_abs, b_abs });
+    const out_of_scope = try std.json.parseFromSliceLeaky(Value, a, out_of_scope_json, .{});
+    const rejected = try applyWorkspaceEdit(a, testing.allocator, testing.io, cwd, a_path, out_of_scope, .{
+        .root = tmp.dir,
+        .allowed_files = &.{a_path},
+    });
+    try testing.expectEqual(@as(usize, 0), rejected.len);
+    try testing.expectEqualStrings("const x = 1;\n", try tmp.dir.readFileAlloc(testing.io, a_path, a, .limited(1024)));
+    try testing.expectEqualStrings("const y = 2;\n", try tmp.dir.readFileAlloc(testing.io, b_path, a, .limited(1024)));
+
+    // Mismatched expected_hash rejects before modifying anything.
+    const in_scope_json = try std.fmt.allocPrint(a,
+        \\{{"changes":{{
+        \\  "file://{s}":[{{"range":{{"start":{{"line":0,"character":10}},"end":{{"line":0,"character":11}}}},"newText":"9"}}]
+        \\}}}}
+    , .{a_abs});
+    const in_scope = try std.json.parseFromSliceLeaky(Value, a, in_scope_json, .{});
+    const stale = try applyWorkspaceEdit(a, testing.allocator, testing.io, cwd, a_path, in_scope, .{
+        .root = tmp.dir,
+        .allowed_files = &.{a_path},
+        .expected_hash = 0,
+    });
+    try testing.expectEqual(@as(usize, 0), stale.len);
+    try testing.expectEqualStrings("const x = 1;\n", try tmp.dir.readFileAlloc(testing.io, a_path, a, .limited(1024)));
+
+    // In-scope edit with matching hash applies atomically.
+    const good_hash = std.hash.Wyhash.hash(0, "const x = 1;\n");
+    const applied = try applyWorkspaceEdit(a, testing.allocator, testing.io, cwd, a_path, in_scope, .{
+        .root = tmp.dir,
+        .allowed_files = &.{a_path},
+        .expected_hash = good_hash,
+    });
+    try testing.expectEqual(@as(usize, 1), applied.len);
+    try testing.expectEqualStrings("a.zig", applied[0].path);
+    try testing.expectEqualStrings("const x = 9;\n", applied[0].text);
+    try testing.expectEqualStrings("const x = 9;\n", try tmp.dir.readFileAlloc(testing.io, a_path, a, .limited(1024)));
 }

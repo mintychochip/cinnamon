@@ -10,7 +10,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (first.len == 0 or std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
         var buf: [256]u8 = undefined;
         var help = Io.File.stdout().writerStreaming(init.io, &buf);
-        try help.interface.writeAll("Usage: cinnamon-vfs create [--snapshot|--source] | list | inspect ID | run ID COMMAND... | diff ID [-p] | merge ID [--apply] PATH... | destroy ID\n");
+        try help.interface.writeAll("Usage: cinnamon-vfs create [--snapshot|--source] [--read-only GLOB] [--deny GLOB] | list | inspect ID | run ID COMMAND... | diff ID [-p] | merge ID [--apply] PATH... | queue [--snapshot|--source] ID... --verify COMMAND | fork ID | checkpoint ID [NAME] | checkpoints ID | rollback ID [NAME] | destroy ID\n");
         try help.interface.flush();
         return if (first.len == 0) 2 else 0;
     }

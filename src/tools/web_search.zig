@@ -10,6 +10,7 @@
 //! relaxed and noted instead of erasing every result.
 
 const std = @import("std");
+const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
@@ -17,8 +18,10 @@ const auth = @import("../provider/auth.zig");
 const json = @import("../core/json.zig");
 const sse = @import("../provider/sse.zig");
 const tools = @import("tools.zig");
+const change = @import("change.zig");
 const Trace = @import("../core/trace.zig");
 const Tokens = @import("../core/usage.zig").Tokens;
+const spending = @import("../core/spending.zig");
 
 pub const default_limit: usize = 10;
 pub const max_limit: usize = 20;
@@ -148,6 +151,8 @@ pub const Env = struct {
     /// `defaultTimeoutMs(provider)` (60s LLM-backed, 20s direct API/scraper).
     timeout_ms: ?u32 = null,
     record_usage: bool = false,
+    /// Tell the transcript what was found, over the script's progress pipe.
+    report: bool = false,
 };
 
 const SearchError = error{ OutOfMemory, Search, WriteFailed };
@@ -162,6 +167,8 @@ const Context = struct {
     e: *const Env,
     last_error: []const u8 = "",
     last_status: ?u16 = null,
+    /// What a model used before its search failed.
+    spent: Tokens = .{},
 
     fn fail(c: *Context, status: ?u16, comptime fmt: []const u8, args: anytype) error{ Search, OutOfMemory } {
         c.last_status = status;
@@ -286,6 +293,11 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         else => return tools.failure(arena, "auth init failed: {t}", .{err}),
     };
     defer a.deinit();
+    if (spending.Budget.init(gpa, io, env, .{}, false)) |found| {
+        var budget = found;
+        defer budget.deinit();
+        if (budget.refusal(null)) |why| return tools.failure(arena, "{s}", .{why});
+    }
 
     const search_env: Env = .{
         .gpa = gpa,
@@ -294,6 +306,7 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         .env = env,
         .auth = &a,
         .record_usage = true,
+        .report = true,
     };
     return run(&search_env, opts);
 }
@@ -323,6 +336,7 @@ pub fn run(e: *const Env, opts: Options) error{OutOfMemory}!tools.Result {
         const resp = dispatch(&ctx, id, opts, &parsed, explicit) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             error.Search => {
+                if (e.record_usage and hasUsage(ctx.spent)) spending.recordSearch(e.gpa, e.io, e.env, ctx.spent);
                 try failures.append(e.arena, .{ .provider = id, .message = ctx.last_error, .status = ctx.last_status });
                 continue;
             },
@@ -344,6 +358,7 @@ pub fn run(e: *const Env, opts: Options) error{OutOfMemory}!tools.Result {
             continue;
         }
 
+        if (e.report) change.sendLine(e.arena, try encodeReport(e.arena, opts.query, final_resp.sources));
         return .{
             .ok = true,
             .text = try formatForLlm(e.arena, &final_resp, filtered.dropped),
@@ -365,11 +380,70 @@ pub fn run(e: *const Env, opts: Options) error{OutOfMemory}!tools.Result {
     return .{ .ok = false, .text = out.items };
 }
 
+/// Sources a search row has room to list.
+pub const max_reported = 5;
+
+/// `web`, pid, how many sources, the query, then a title and URL for each
+/// of the first few. The limits keep the line inside one 4096-byte write.
+/// It goes to whoever is watching, so a search still shows its results
+/// when the script pipes or captures the text.
+fn encodeReport(arena: Allocator, query: []const u8, sources: []const Source) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "web\t{d}\t{d}\t", .{ linux.getpid(), sources.len });
+    try appendReportField(&out, arena, query, 300);
+    for (sources[0..@min(sources.len, max_reported)]) |source| {
+        try out.append(arena, '\t');
+        try appendReportField(&out, arena, source.title, 160);
+        try out.append(arena, '\t');
+        // Half a URL opens the wrong page, so a huge one leaves its site.
+        const url = source.url;
+        const site = if (std.mem.find(u8, url, "://")) |at| std.mem.findAnyPos(u8, url, at + 3, "/?#") orelse url.len else 0;
+        try appendReportField(&out, arena, if (url.len <= 500) url else url[0..site], 500);
+    }
+    return out.items;
+}
+
+fn appendReportField(out: *std.ArrayList(u8), arena: Allocator, text: []const u8, limit: usize) error{OutOfMemory}!void {
+    const start = out.items.len;
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        if (out.items.len > start) try out.append(arena, ' ');
+        try out.appendSlice(arena, word);
+        if (out.items.len - start > limit) break;
+    }
+    if (out.items.len - start <= limit) return;
+    var end = start + limit - "…".len;
+    while (end > start and out.items[end] & 0xC0 == 0x80) end -= 1;
+    out.shrinkRetainingCapacity(end);
+    try out.appendSlice(arena, "…");
+}
+
+test "a search report fits one pipe write" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var long: std.ArrayList(u8) = .empty;
+    for (0..400) |_| try long.appendSlice(a, "é");
+    const path: [600]u8 = @splat('x');
+    const huge: Source = .{
+        .title = try std.mem.concat(a, u8, &.{ "a\tb\n", long.items }),
+        .url = try std.mem.concat(a, u8, &.{ "https://example.com/", &path }),
+    };
+    const sources: [9]Source = @splat(huge);
+    const line = try encodeReport(a, long.items, &sources);
+    try std.testing.expect(line.len < 4096);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+    try std.testing.expectEqual(3 + 2 * max_reported, std.mem.countScalar(u8, line, '\t'));
+    try std.testing.expect(std.mem.endsWith(u8, line, "\thttps://example.com"));
+    try std.testing.expect(std.mem.find(u8, line, "\t9\t") != null);
+}
+
 fn hasUsage(t: Tokens) bool {
     return t.input != null or t.output != null or t.total != null;
 }
 
 fn recordUsage(e: *const Env, id: ProviderId, model: ?[]const u8, tokens: Tokens) void {
+    spending.recordSearch(e.gpa, e.io, e.env, tokens);
     var trace = Trace.init(e.io, e.env, true) orelse return;
     defer trace.deinit(e.io);
     const dummy_cfg: auth.Config = .{
@@ -887,8 +961,8 @@ const HttpResponse = struct {
 fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) void {
     var sent: usize = 0;
     while (sent < bytes.len) {
-        const rc = std.os.linux.write(fd, bytes[sent..].ptr, bytes.len - sent);
-        switch (std.posix.errno(rc)) {
+        const rc = linux.write(fd, bytes[sent..].ptr, bytes.len - sent);
+        switch (linux.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) return;
                 sent += rc;
@@ -900,8 +974,8 @@ fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) void {
 }
 
 fn monotonicMs() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
 }
 
@@ -965,21 +1039,21 @@ fn httpRequest(
     }
 
     var pipe_fds: [2]std.posix.fd_t = undefined;
-    if (std.posix.errno(std.os.linux.pipe2(&pipe_fds, .{ .CLOEXEC = true })) != .SUCCESS) {
+    if (linux.errno(linux.pipe2(&pipe_fds, .{ .CLOEXEC = true })) != .SUCCESS) {
         return httpRequestInner(ctx, provider, method, url, headers, body, content_type, accept, user_agent);
     }
     const read_fd = pipe_fds[0];
     const write_fd = pipe_fds[1];
 
-    const pid_rc = std.os.linux.fork();
-    const pid_err = std.posix.errno(pid_rc);
+    const pid_rc = linux.fork();
+    const pid_err = linux.errno(pid_rc);
     if (pid_err != .SUCCESS) {
-        _ = std.os.linux.close(read_fd);
-        _ = std.os.linux.close(write_fd);
+        _ = linux.close(read_fd);
+        _ = linux.close(write_fd);
         return httpRequestInner(ctx, provider, method, url, headers, body, content_type, accept, user_agent);
     }
     if (pid_rc == 0) {
-        _ = std.os.linux.close(read_fd);
+        _ = linux.close(read_fd);
         // Fresh client inside child so parent's pool stays untouched.
         var child_auth = ctx.e.auth.*;
         child_auth.client = .{ .allocator = ctx.e.gpa, .io = ctx.e.io };
@@ -996,16 +1070,16 @@ fn httpRequest(
             writeAllFd(write_fd, &hdr);
             writeAllFd(write_fd, msg[0..@min(msg.len, 1024)]);
         }
-        _ = std.os.linux.close(write_fd);
-        std.os.linux.exit_group(0);
+        _ = linux.close(write_fd);
+        linux.exit_group(0);
     }
 
-    const pid: std.os.linux.pid_t = @intCast(pid_rc);
-    _ = std.os.linux.close(write_fd);
-    defer _ = std.os.linux.close(read_fd);
+    const pid: linux.pid_t = @intCast(pid_rc);
+    _ = linux.close(write_fd);
+    defer _ = linux.close(read_fd);
 
-    const pidfd_rc = std.os.linux.pidfd_open(pid, 0);
-    if (std.posix.errno(pidfd_rc) != .SUCCESS) {
+    const pidfd_rc = linux.pidfd_open(pid, 0);
+    if (linux.errno(pidfd_rc) != .SUCCESS) {
         // Fallback: wait synchronously if pidfd is unavailable.
         var buf: std.ArrayList(u8) = .empty;
         var tmp: [8192]u8 = undefined;
@@ -1015,11 +1089,11 @@ fn httpRequest(
             try buf.appendSlice(ctx.e.arena, tmp[0..n]);
         }
         var status: i32 = 0;
-        _ = std.os.linux.waitpid(pid, &status, 0);
+        _ = linux.waitpid(pid, &status, 0);
         return decodeChildResult(ctx, provider, buf.items);
     }
     const pidfd: std.posix.fd_t = @intCast(pidfd_rc);
-    defer _ = std.os.linux.close(pidfd);
+    defer _ = linux.close(pidfd);
 
     const deadline = monotonicMs() + @as(i64, timeout_ms);
     var out: std.ArrayList(u8) = .empty;
@@ -1033,7 +1107,7 @@ fn httpRequest(
         const left = deadline - monotonicMs();
         if (left <= 0) {
             timed_out = true;
-            _ = std.os.linux.kill(pid, .KILL);
+            _ = linux.kill(pid, .KILL);
             break;
         }
         const wait_ms: i32 = @intCast(@min(left, std.math.maxInt(i32)));
@@ -1062,7 +1136,7 @@ fn httpRequest(
         }
     }
     var status: i32 = 0;
-    _ = std.os.linux.waitpid(pid, &status, 0);
+    _ = linux.waitpid(pid, &status, 0);
     if (timed_out) {
         return ctx.fail(null, "{s} timed out after {d}s.", .{ provider.label(), @max(1, timeout_ms / 1000) });
     }
@@ -1455,11 +1529,14 @@ fn parseCodexSse(ctx: *Context, raw: []const u8, default_model: []const u8, limi
                 tokens.update(getField(r, "usage"));
             }
         } else if (std.mem.eql(u8, etype, "error") or std.mem.eql(u8, etype, "response.failed")) {
+            if (getObject(ev, "response")) |r| tokens.update(getField(r, "usage"));
+            ctx.spent = tokens;
             const msg = extractErrorMessage(ctx.e.arena, data);
             return ctx.fail(500, "Codex request failed: {s}", .{truncateBytes(msg, 240)});
         }
     }
     if (!web_search_invoked) {
+        ctx.spent = tokens;
         return ctx.fail(null, "Codex returned a completion without invoking web search.", .{});
     }
     tokens.finish(false);
@@ -2415,7 +2492,7 @@ test "auto chain falls back past failing provider to next available one" {
     defer server.deinit(testing.io);
     const port = server.socket.address.getPort();
 
-    const pid = std.os.linux.fork();
+    const pid = linux.fork();
     if (pid == 0) {
         // Child: respond 429 for first request (Brave), 200 HTML for second (DDG).
         for (0..2) |idx| {
@@ -2431,7 +2508,7 @@ test "auto chain falls back past failing provider to next available one" {
             const ctype = if (idx == 0) "application/json" else "text/html";
             var resp_buf: [512]u8 = undefined;
             const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status_line, ctype, body.len, body }) catch std.process.exit(3);
-            _ = std.os.linux.write(stream.socket.handle, reply.ptr, reply.len);
+            _ = linux.write(stream.socket.handle, reply.ptr, reply.len);
         }
         std.process.exit(0);
     }
@@ -2460,7 +2537,7 @@ test "auto chain falls back past failing provider to next available one" {
     };
     const r = try run(&e, .{ .query = "zig programming" });
     var status: i32 = 0;
-    _ = std.os.linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), &status, 0);
 
     try testing.expect(r.ok);
     try testing.expect(std.mem.find(u8, r.text, "Zig Home") != null);
@@ -2679,7 +2756,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
     defer server.deinit(testing.io);
     const port = server.socket.address.getPort();
 
-    const pid = std.os.linux.fork();
+    const pid = linux.fork();
     if (pid == 0) {
         for (cases) |c| {
             var stream = server.accept(testing.io) catch std.process.exit(10);
@@ -2694,7 +2771,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
             if (std.mem.find(u8, body, c.required_substr) == null) std.process.exit(23);
             var resp_buf: [1024]u8 = undefined;
             const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ c.ctype, c.resp_body.len, c.resp_body }) catch std.process.exit(13);
-            _ = std.os.linux.write(stream.socket.handle, reply.ptr, reply.len);
+            _ = linux.write(stream.socket.handle, reply.ptr, reply.len);
         }
         // Final request: Exa MCP without EXA_API_KEY.
         {
@@ -2710,7 +2787,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
             const mcp_body = "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: M\\nURL: https://m.example\\nText: ok\"}]}}";
             var resp_buf: [512]u8 = undefined;
             const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ mcp_body.len, mcp_body }) catch std.process.exit(13);
-            _ = std.os.linux.write(stream.socket.handle, reply.ptr, reply.len);
+            _ = linux.write(stream.socket.handle, reply.ptr, reply.len);
         }
         std.process.exit(0);
     }
@@ -2765,7 +2842,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
     try testing.expect(std.mem.find(u8, mcp_r.text, "https://m.example") != null);
 
     var status: i32 = 0;
-    _ = std.os.linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), &status, 0);
     try testing.expectEqual(@as(i32, 0), status);
 }
 
@@ -2779,7 +2856,7 @@ test "hung provider times out and auto chain falls back to next provider" {
     defer server.deinit(testing.io);
     const port = server.socket.address.getPort();
 
-    const pid = std.os.linux.fork();
+    const pid = linux.fork();
     if (pid == 0) {
         // First request (Brave): accept and hold open without replying so the
         // client must hit its per-provider timeout to reach the fallback.
@@ -2795,7 +2872,7 @@ test "hung provider times out and auto chain falls back to next provider" {
         const body = "<div class=\"result\"><a class=\"result__a\" href=\"https://fallback.example\">Fallback Hit</a></div>";
         var resp_buf: [512]u8 = undefined;
         const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch std.process.exit(4);
-        _ = std.os.linux.write(stream.socket.handle, reply.ptr, reply.len);
+        _ = linux.write(stream.socket.handle, reply.ptr, reply.len);
         std.process.exit(0);
     }
 
@@ -2826,7 +2903,7 @@ test "hung provider times out and auto chain falls back to next provider" {
     const r = try run(&e, .{ .query = "timeout test" });
     const elapsed = monotonicMs() - start;
     var status: i32 = 0;
-    _ = std.os.linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), &status, 0);
 
     try testing.expect(r.ok);
     try testing.expect(std.mem.find(u8, r.text, "Fallback Hit") != null);

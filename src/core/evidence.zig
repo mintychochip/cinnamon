@@ -11,10 +11,15 @@ checks: std.ArrayList(Str) = .empty,
 plan_done: ?bool = null,
 goal_checks: ?*@import("goal_checks.zig") = null,
 evaluation: ?*@import("completion.zig") = null,
+unchecked: ?*@import("unchecked.zig") = null,
+stakes: ?*@import("stakes.zig") = null,
+similar: ?*@import("similar.zig") = null,
+seen: ?*@import("seen.zig") = null,
 
 pub fn edited(e: *Evidence, raw: Str) void {
     if (raw.len == 0) return;
     if (e.goal_checks) |checks| checks.invalidate();
+    if (e.unchecked) |unchecked| unchecked.edited(raw);
     if (e.evaluation) |evaluation| {
         evaluation.edited = true;
         evaluation.invalidate();
@@ -26,6 +31,12 @@ pub fn edited(e: *Evidence, raw: Str) void {
 }
 
 pub fn observe(e: *Evidence, line: Str) void {
+    if (e.stakes) |stakes| stakes.observe(e.arena, line, e.depth);
+    if (e.similar) |similar| similar.observe(line, e.depth);
+    if (std.mem.startsWith(u8, line, "seen\t")) {
+        if (e.seen) |seen| seen.observe(line, e.depth);
+        return;
+    }
     if (std.mem.startsWith(u8, line, "merged\t")) return e.edited(line[7..]);
     if (Change.Report.parse(line)) |c| {
         if (c.kind == .read or c.depth != e.depth) return;
@@ -38,19 +49,28 @@ pub fn observe(e: *Evidence, line: Str) void {
     const action = fields.next() orelse return;
     if (std.mem.eql(u8, kind, "todo")) {
         if (std.mem.eql(u8, action, "done")) e.plan_done = true else if (std.mem.eql(u8, action, "set") or std.mem.eql(u8, action, "at")) e.plan_done = false;
+    } else if (std.mem.eql(u8, kind, "verifying")) {
+        const depth = std.fmt.parseInt(u8, fields.next() orelse return, 10) catch return;
+        if (depth == e.depth) if (e.unchecked) |unchecked| unchecked.started(action);
     } else if (std.mem.eql(u8, kind, "verify")) {
         const status = std.fmt.parseInt(u8, action, 10) catch return;
         const label = fields.next() orelse return;
+        var subset = false;
         if (fields.next()) |depth| {
+            subset = std.mem.eql(u8, fields.rest(), "subset");
             if ((std.fmt.parseInt(u8, depth, 10) catch return) == e.depth) {
-                if (e.goal_checks) |checks| checks.record(label, status, fields.rest());
+                if (e.unchecked) |unchecked| unchecked.finished(label, status, fields.rest());
+                // A subset never reaches a goal criterion, whatever
+                // label it ran under: the tests it didn't pick are
+                // exactly the ones a criterion might need.
+                if (!subset) if (e.goal_checks) |checks| checks.record(label, status, fields.rest());
                 if (e.evaluation) |evaluation| evaluation.observe(label, status, fields.rest());
             }
         }
         if (e.checks.items.len >= 32) return;
         if (label.len == 0 or label.len > 64) return;
         for (label) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return;
-        const check = std.fmt.allocPrint(e.arena, "{s}:exit={d}", .{ label, status }) catch return;
+        const check = std.fmt.allocPrint(e.arena, "{s}{s}:exit={d}", .{ label, if (subset) ":subset" else "", status }) catch return;
         e.checks.append(e.arena, check) catch return;
     }
 }
@@ -185,5 +205,27 @@ test "goal evidence tracks events in order without logging command arguments" {
     e.observe("edit\t10\t0\t1\t0\tlocal\t0\t0");
     try std.testing.expect(checks.missing() != null);
     e.observe("verify\t10\t0\tgoal1\t0\tzig build test");
+    try std.testing.expect(checks.missing() == null);
+}
+
+test "a subset settles neither the unchecked note nor a goal criterion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var checks = @import("goal_checks.zig").init("verify");
+    var evaluation: @import("completion.zig") = .{ .required = true };
+    var unchecked: @import("unchecked.zig") = .{};
+    var e: Evidence = .{ .arena = arena.allocator(), .depth = 0, .goal_checks = &checks, .evaluation = &evaluation, .unchecked = &unchecked };
+    e.edited("calc.py");
+    // Even under a goal label, which m.check itself never uses.
+    e.observe("verifying\t1\tgoal1\t0");
+    e.observe("verify\t1\t0\tgoal1\t0\tsubset");
+    try std.testing.expect(unchecked.dirty);
+    try std.testing.expect(checks.missing() != null);
+    try std.testing.expect(evaluation.gap().? == .missing);
+    try std.testing.expectEqualStrings("goal1:subset:exit=0", e.checks.items[0]);
+    // The full check afterwards still counts in every layer.
+    e.observe("verifying\t1\tgoal1\t0");
+    e.observe("verify\t1\t0\tgoal1\t0\tzig build test");
+    try std.testing.expect(!unchecked.dirty);
     try std.testing.expect(checks.missing() == null);
 }

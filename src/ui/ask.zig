@@ -9,8 +9,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const posix = std.posix;
+const linux = @import("platform").linux;
+const posix = @import("platform").posix;
 const tui = @import("tui");
 const tools = @import("../tools/tools.zig");
 
@@ -165,9 +165,15 @@ const Request = struct {
     question: []u8,
     options: [][]u8,
     /// Asked by cinnamon itself for a client it drives, so the answer stays in
-    /// this process and only the listed choices count.
+    /// this process.
     local: bool = false,
+    /// Takes no typed answer, only a listed choice.
+    fixed: bool = false,
     batch: bool = false,
+    /// Several choices can be toggled before submitting.
+    multi: bool = false,
+    /// Parallel to `options` when `multi` is set; empty otherwise.
+    checked: []bool = &.{},
     /// The choice highlighted when it comes up.
     start: usize = 0,
 
@@ -176,11 +182,14 @@ const Request = struct {
         gpa.free(r.question);
         for (r.options) |option| gpa.free(option);
         gpa.free(r.options);
+        if (r.checked.len > 0) gpa.free(r.checked);
     }
 };
 
-pub fn sendReply(path: []const u8, line: []const u8) void {
-    var buf: [128]u8 = undefined;
+pub fn sendReply(asked: []const u8, line: []const u8) void {
+    var buf: [256]u8 = undefined;
+    var host_buf: [256]u8 = undefined;
+    const path = @import("../tools/sandbox.zig").hostPath(asked, &host_buf);
     if (path.len >= buf.len) return;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -190,6 +199,8 @@ pub fn sendReply(path: []const u8, line: []const u8) void {
     if (posix.errno(rc) != .SUCCESS) return;
     const fd: posix.fd_t = @intCast(rc);
     defer _ = linux.close(fd);
+    // Only a pipe: a link in the directory could lead to any other file.
+    if (posix.errno(linux.lseek(fd, 0, linux.SEEK.CUR)) != .SPIPE) return;
     _ = writeAll(fd, line);
 }
 
@@ -206,7 +217,7 @@ pub fn replyPathOk(path: []const u8) bool {
 
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
 // The composer's frame colour; cyan stays for the chosen answer.
-const border: tui.Style = .{ .fg = .{ .indexed = 141 } };
+const border: tui.Style = .{ .fg = tui.colors.accent };
 const dim: tui.Style = .{ .dim = true };
 
 /// A question for a client that draws it itself. Slices into the report.
@@ -246,12 +257,30 @@ pub const Queue = struct {
     cursor: usize = 0,
     /// The last local question's answer, until `takeLocal`.
     answered: ?Local = null,
+    typed: std.ArrayList(u8) = .empty,
+    picked: std.ArrayList(usize) = .empty,
 
-    pub const Local = union(enum) { chosen: usize, dismissed };
+    /// `typed` and `picked` are good until the next local question.
+    pub const Local = union(enum) {
+        chosen: usize,
+        picked: struct { indices: []const usize, other: []const u8 = "" },
+        typed: []const u8,
+        dismissed,
+    };
 
-    /// Asks with fixed choices. One at a time: the caller takes an answer
-    /// before asking again.
-    pub fn askLocal(q: *Queue, gpa: Allocator, question: []const u8, options: []const []const u8, start: usize) error{OutOfMemory}!void {
+    pub const How = struct {
+        /// The choice highlighted at first.
+        start: usize = 0,
+        /// Only the listed choices count, as for an approval.
+        fixed: bool = false,
+        /// One of several, so Esc skips it.
+        skip: bool = false,
+        /// Several choices can be toggled with Space or digits before Enter.
+        multi: bool = false,
+    };
+
+    /// One at a time: the caller takes an answer before asking again.
+    pub fn askLocal(q: *Queue, gpa: Allocator, question: []const u8, options: []const []const u8, how: How) error{OutOfMemory}!void {
         q.gpa = gpa;
         q.answered = null;
         try q.waiting.ensureUnusedCapacity(gpa, 1);
@@ -265,7 +294,20 @@ pub const Queue = struct {
             owned[made] = try gpa.dupe(u8, option);
             made += 1;
         }
-        const entry: Request = .{ .reply = &.{}, .question = try gpa.dupe(u8, question), .options = owned, .local = true, .start = start };
+        const checked: []bool = if (how.multi and options.len > 0) try gpa.alloc(bool, options.len) else &.{};
+        if (checked.len > 0) @memset(checked, false);
+        errdefer if (checked.len > 0) gpa.free(checked);
+        const entry: Request = .{
+            .reply = &.{},
+            .question = try gpa.dupe(u8, question),
+            .options = owned,
+            .local = true,
+            .fixed = how.fixed,
+            .batch = how.skip,
+            .multi = how.multi,
+            .checked = checked,
+            .start = how.start,
+        };
         if (q.current == null) {
             q.current = entry;
             q.resetInput();
@@ -291,6 +333,8 @@ pub const Queue = struct {
         q.waiting.deinit(gpa);
         for (q.settled.items) |text| gpa.free(text);
         q.settled.deinit(gpa);
+        q.typed.deinit(gpa);
+        q.picked.deinit(gpa);
         q.text.deinit(gpa);
     }
 
@@ -375,9 +419,18 @@ pub const Queue = struct {
         defer entry.deinit(gpa);
         if (entry.local) {
             q.answered = .dismissed;
-            if (answer) |text| for (entry.options, 0..) |option, i| if (std.mem.eql(u8, option, text)) {
-                q.answered = .{ .chosen = i };
-            };
+            if (answer) |text| {
+                for (entry.options, 0..) |option, i| {
+                    if (!std.mem.eql(u8, option, text)) continue;
+                    q.answered = .{ .chosen = i };
+                    break;
+                } else if (!entry.fixed) {
+                    q.typed.clearRetainingCapacity();
+                    if (q.typed.appendSlice(gpa, text)) |_| {
+                        q.answered = .{ .typed = q.typed.items };
+                    } else |_| {}
+                }
+            }
         }
         if (answer) |text| {
             var line: std.ArrayList(u8) = .empty;
@@ -396,6 +449,37 @@ pub const Queue = struct {
         q.promote();
     }
 
+    fn finishMulti(q: *Queue) void {
+        const gpa = q.gpa.?;
+        var entry = q.current.?;
+        const other = std.mem.trim(u8, q.text.items, " ");
+        q.picked.clearRetainingCapacity();
+        for (entry.checked, 0..) |on, i| if (on) q.picked.append(gpa, i) catch {};
+        if (q.picked.items.len == 0 and other.len == 0) return;
+        q.current = null;
+        defer entry.deinit(gpa);
+        q.typed.clearRetainingCapacity();
+        if (other.len > 0) q.typed.appendSlice(gpa, other) catch {};
+        if (entry.local) q.answered = .{ .picked = .{ .indices = q.picked.items, .other = q.typed.items } };
+        var shown: std.ArrayList(u8) = .empty;
+        defer shown.deinit(gpa);
+        shown.print(gpa, "{s}\n› ", .{entry.question}) catch {};
+        var first = true;
+        for (q.picked.items) |i| {
+            if (!first) shown.appendSlice(gpa, ", ") catch {};
+            shown.appendSlice(gpa, entry.options[i]) catch {};
+            first = false;
+        }
+        if (other.len > 0) {
+            if (!first) shown.appendSlice(gpa, ", ") catch {};
+            shown.appendSlice(gpa, other) catch {};
+        }
+        if (shown.toOwnedSlice(gpa)) |note|
+            q.settled.append(gpa, note) catch gpa.free(note)
+        else |_| {}
+        q.promote();
+    }
+
     fn custom(q: *const Queue) bool {
         return q.selected >= q.current.?.options.len;
     }
@@ -403,7 +487,7 @@ pub const Queue = struct {
     /// The choices, and the typed answer where one is taken.
     fn answers(q: *const Queue) usize {
         const entry = &q.current.?;
-        return entry.options.len + @intFromBool(!entry.local);
+        return entry.options.len + @intFromBool(!entry.fixed);
     }
 
     fn move(q: *Queue, down: bool) void {
@@ -470,7 +554,7 @@ pub const Queue = struct {
         if (q.current == null) return;
         switch (ev) {
             .paste => |text| {
-                if (q.current.?.local) return;
+                if (q.current.?.fixed) return;
                 q.selected = q.current.?.options.len;
                 q.cursor = q.text.items.len;
                 try q.insert(text);
@@ -486,6 +570,7 @@ pub const Queue = struct {
             .escape => return q.finish(null),
             .enter => {
                 if (pressed.ctrl or pressed.alt) return;
+                if (entry.multi) return q.finishMulti();
                 if (!q.custom()) return q.finish(entry.options[q.selected]);
                 const answer = std.mem.trim(u8, q.text.items, " ");
                 if (answer.len > 0) q.finish(answer);
@@ -505,17 +590,26 @@ pub const Queue = struct {
                 else => {},
             }
         }
-        // A digit picks a choice while one is highlighted; anything else
-        // printable starts the typed answer, so the user never has to
-        // find the Other row first.
+        // A digit picks (or toggles, in multi mode) a choice while one is
+        // highlighted; Space toggles in multi mode; anything else printable
+        // starts the typed answer, so the user never has to find Other first.
         if (!q.custom()) {
             if (pressed.code == .character and !pressed.ctrl and !pressed.alt) {
-                if (pressed.char >= '1' and pressed.char <= '9') {
-                    const at = pressed.char - '1';
-                    if (at < entry.options.len) q.finish(entry.options[at]);
+                if (entry.multi and pressed.char == ' ' and q.selected < entry.checked.len) {
+                    entry.checked[q.selected] = !entry.checked[q.selected];
                     return;
                 }
-                if (entry.local) return;
+                if (pressed.char >= '1' and pressed.char <= '9') {
+                    const at = pressed.char - '1';
+                    if (at < entry.options.len) {
+                        if (entry.multi) {
+                            q.selected = at;
+                            entry.checked[at] = !entry.checked[at];
+                        } else q.finish(entry.options[at]);
+                    }
+                    return;
+                }
+                if (entry.fixed) return;
                 q.selected = entry.options.len;
                 q.cursor = q.text.items.len;
             } else return;
@@ -580,8 +674,9 @@ pub const Queue = struct {
             _ = try tui.drawPreview(frame.sub(2, 0, cols -| 2, 1), entry.question, .{ .bold = true });
             if (height < 2) return .{ .row = 0, .col = 0 };
             const label = if (q.custom()) (if (q.text.items.len > 0) q.text.items else "Type your answer…") else entry.options[q.selected];
-            _ = try frame.text(0, 1, "› ", accent);
-            _ = try tui.drawPreview(frame.sub(2, 1, cols -| 2, 1), label, if (q.custom() and q.text.items.len == 0) dim else .{});
+            const mark = if (entry.multi and !q.custom()) (if (entry.checked[q.selected]) "› [x] " else "› [ ] ") else "› ";
+            _ = try frame.text(0, 1, mark, accent);
+            _ = try tui.drawPreview(frame.sub(mark.len, 1, cols -| mark.len, 1), label, if (q.custom() and q.text.items.len == 0) dim else .{});
             return .{ .row = 1, .col = 2 };
         }
         const content_cols = cols - 6;
@@ -614,8 +709,15 @@ pub const Queue = struct {
             if (i < entry.options.len) {
                 var num: [4]u8 = undefined;
                 const label = std.fmt.bufPrint(&num, "{d}.", .{i + 1}) catch unreachable;
-                _ = try content.text(2, row, label, if (chosen) accent else dim);
-                _ = try tui.drawPreview(content.sub(5, row, content_cols -| 5, 1), entry.options[i], if (chosen) accent else .{});
+                if (entry.multi) {
+                    const on = entry.checked[i];
+                    _ = try content.text(2, row, if (on) "[x]" else "[ ]", if (on or chosen) accent else dim);
+                    _ = try content.text(6, row, label, if (chosen) accent else dim);
+                    _ = try tui.drawPreview(content.sub(9, row, content_cols -| 9, 1), entry.options[i], if (chosen or on) accent else .{});
+                } else {
+                    _ = try content.text(2, row, label, if (chosen) accent else dim);
+                    _ = try tui.drawPreview(content.sub(5, row, content_cols -| 5, 1), entry.options[i], if (chosen) accent else .{});
+                }
             } else if (q.text.items.len == 0) {
                 const placeholder = if (entry.options.len > 0) "Type another answer…" else "Type your answer…";
                 _ = try tui.drawPreview(content.sub(2, row, content_cols -| 2, 1), placeholder, dim);
@@ -627,12 +729,15 @@ pub const Queue = struct {
             }
         }
         if (footer > 0) {
-            const hints = if (entry.batch)
-                (if (entry.options.len > 0) "↑↓ or 1-6 choose · Enter answer · Esc skip" else "Enter answer · Esc skip")
-            else if (entry.options.len > 0)
-                "↑↓ or 1-6 choose · Enter answer · Esc cancel"
+            var hint_buf: [96]u8 = undefined;
+            const end = if (entry.batch) "skip" else "cancel";
+            const top = @min(entry.options.len, 9);
+            const hints = if (entry.options.len == 0)
+                std.fmt.bufPrint(&hint_buf, "Enter answer · Esc {s}", .{end}) catch unreachable
+            else if (entry.multi)
+                std.fmt.bufPrint(&hint_buf, "↑↓ move · Space/1-{d} toggle · Enter done · Esc {s}", .{ top, end }) catch unreachable
             else
-                "Enter answer · Esc cancel";
+                std.fmt.bufPrint(&hint_buf, "↑↓ or 1-{d} choose · Enter answer · Esc {s}", .{ top, end }) catch unreachable;
             _ = try tui.drawPreview(content.sub(0, inner.rows - 1, content_cols, 1), hints, dim);
         }
         return cursor;
@@ -709,7 +814,7 @@ test "a local question takes only its own choices and starts where it's told" {
     var q: Queue = .{};
     defer q.deinit();
     const options = [_][]const u8{ "Allow", "Deny" };
-    try q.askLocal(testing.allocator, "Run rm -rf build?", &options, 1);
+    try q.askLocal(testing.allocator, "Run rm -rf build?", &options, .{ .start = 1, .fixed = true });
     try testing.expect(q.takeLocal() == null);
     // Typing meant for the composer can't answer it.
     try q.handle(.{ .paste = "yes" });
@@ -717,16 +822,65 @@ test "a local question takes only its own choices and starts where it's told" {
     try testing.expect(q.active() and q.takeLocal() == null);
     try q.handle(.{ .key = .{ .code = .enter } });
     try testing.expectEqual(Queue.Local{ .chosen = 1 }, q.takeLocal().?);
-    try q.askLocal(testing.allocator, "Again?", &options, 1);
+    try q.askLocal(testing.allocator, "Again?", &options, .{ .start = 1, .fixed = true });
     try q.handle(.{ .key = .{ .code = .page_down } });
     try q.handle(.{ .key = .{ .code = .down } }); // Around to the first; there's no typed row.
     try q.handle(.{ .key = .{ .code = .enter } });
     try testing.expectEqual(Queue.Local{ .chosen = 0 }, q.takeLocal().?);
-    try q.askLocal(testing.allocator, "Again?", &options, 1);
+    try q.askLocal(testing.allocator, "Again?", &options, .{ .start = 1, .fixed = true });
     try q.handle(.{ .key = .{ .code = .escape } });
     try testing.expectEqual(Queue.Local.dismissed, q.takeLocal().?);
-    try q.askLocal(testing.allocator, "Again?", &options, 1);
+    try q.askLocal(testing.allocator, "Again?", &options, .{ .start = 1, .fixed = true });
     q.dropAll("gone");
+    try testing.expectEqual(Queue.Local.dismissed, q.takeLocal().?);
+}
+
+test "a local question can take a typed answer or be skipped" {
+    var q: Queue = .{};
+    defer q.deinit();
+    const options = [_][]const u8{ "Blue", "Green" };
+    try q.askLocal(testing.allocator, "Color?", &options, .{});
+    try q.handle(.{ .paste = "purple" });
+    try q.handle(.{ .key = .{ .code = .enter } });
+    try testing.expectEqualStrings("purple", q.takeLocal().?.typed);
+    try q.askLocal(testing.allocator, "Color?", &options, .{ .skip = true });
+    try q.handle(.{ .key = .{ .code = .character, .char = '2' } });
+    try testing.expectEqual(Queue.Local{ .chosen = 1 }, q.takeLocal().?);
+    try q.askLocal(testing.allocator, "Color?", &options, .{ .skip = true });
+    try q.handle(.{ .key = .{ .code = .escape } });
+    try testing.expectEqual(Queue.Local.dismissed, q.takeLocal().?);
+    try testing.expectEqualStrings("Color?\nSkipped.", q.settled.items[2]);
+}
+
+test "a local multi-select question toggles choices, accepts other text and rejects empty submit" {
+    var q: Queue = .{};
+    defer q.deinit();
+    const options = [_][]const u8{ "Small", "Medium", "Large" };
+    try q.askLocal(testing.allocator, "Sizes?", &options, .{ .multi = true, .skip = true });
+    try q.handle(.{ .key = .{ .code = .enter } });
+    try testing.expect(q.active() and q.takeLocal() == null);
+    try q.handle(.{ .key = .{ .code = .character, .char = ' ' } });
+    try q.handle(.{ .key = .{ .code = .character, .char = '3' } });
+    try q.handle(.{ .key = .{ .code = .character, .char = '3' } });
+    try q.handle(.{ .key = .{ .code = .character, .char = '2' } });
+    try q.handle(.{ .paste = "XL" });
+    try q.handle(.{ .key = .{ .code = .enter } });
+    const picked = q.takeLocal().?.picked;
+    try testing.expectEqualSlices(usize, &.{ 0, 1 }, picked.indices);
+    try testing.expectEqualStrings("XL", picked.other);
+    try testing.expectEqualStrings("Sizes?\n› Small, Medium, XL", q.settled.items[0]);
+
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    try q.askLocal(testing.allocator, "Sizes?", &options, .{ .multi = true });
+    try q.handle(.{ .key = .{ .code = .character, .char = '2' } });
+    _ = try q.draw(&canvas, .{ .cols = 60, .rows = 12 });
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try canvas.write(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "[x]") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "Space/1-3 toggle") != null);
+    try q.handle(.{ .key = .{ .code = .escape } });
     try testing.expectEqual(Queue.Local.dismissed, q.takeLocal().?);
 }
 

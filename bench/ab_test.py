@@ -28,11 +28,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 if __package__:
-    from . import big_ledger, ledger_service, order_batch, shipment_rules, skill_tasks
+    from . import big_ledger, ledger_service, order_batch, quality, quality_tasks, quality_test, shipment_rules, skill_tasks
 else:
     import big_ledger
     import ledger_service
     import order_batch
+    import quality
+    import quality_tasks
+    import quality_test
     import shipment_rules
     import skill_tasks
 
@@ -43,6 +46,7 @@ class Task:
     prompt: str
     files: dict[str, str]
     checks: dict[str, str]  # Named Python checks held outside the fixture
+    expected: tuple[str, ...] | None = None  # Globs the change should stay within; metrics only
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,7 @@ class Config:
     candidate: str = "b"
     progress: bool = False
     skills_dir: Path | None = None
+    candidate_cinnamon: Path | None = None  # Second build for the `binary` arm
 
 
 TASKS = (
@@ -305,6 +310,7 @@ MEDIUM_TASK = Task(shipment_rules.NAME, shipment_rules.PROMPT, shipment_rules.FI
 LARGE_FILE_TASK = Task(ledger_service.NAME, ledger_service.PROMPT, ledger_service.FILES, ledger_service.CHECKS)
 BIG_LEDGER_TASK = Task(big_ledger.NAME, big_ledger.PROMPT, big_ledger.FILES, big_ledger.CHECKS)
 SKILL_TASKS = tuple(Task(**fields) for fields in skill_tasks.TASKS)
+QUALITY_TASKS = tuple(Task(**fields) for fields in quality_tasks.TASKS)
 
 STATS_FIELDS = ("model_requests", "tool_calls", "execute_calls", "search_calls", "tool_failures")
 
@@ -411,7 +417,7 @@ def run_agent(config: Config, task: Task, workspace: Path, run_dir: Path, arm: s
     env.update(
         # Skills are a setting rather than a harness. Every other arm leaves
         # them out, so A is the same prompt it always was.
-        CINNAMON_HARNESS="a" if arm == "skills" else arm,
+        CINNAMON_HARNESS="a" if arm in ("skills", "binary") else arm,
         CINNAMON_SKILLS="all" if arm == "skills" else "off",
         CINNAMON_RETRIES="0",  # waits inside cinnamon would count as wall time
         CINNAMON_STATS_DIR=str(run_dir / "stats"),
@@ -419,7 +425,8 @@ def run_agent(config: Config, task: Task, workspace: Path, run_dir: Path, arm: s
         # Personal skills differ between machines, so they're opt-in here.
         CINNAMON_SKILLS_DIR=str(config.skills_dir or ""),
     )
-    command = [str(config.cinnamon), *config.provider_args, "-p", task.prompt]
+    cinnamon = config.candidate_cinnamon if arm == "binary" else config.cinnamon
+    command = [str(cinnamon), *config.provider_args, "-p", task.prompt]
     snapshotter = _snapshotter(workspace, run_dir) if config.progress else None
     started_ms = time.time() * 1000
     started = time.perf_counter()
@@ -820,6 +827,8 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
     stats, processes, stats_complete = read_stats(run_dir, timed_out)
 
     after = hashes(workspace)
+    diff, patch = quality.measure(task.files, workspace, task.expected)
+    (run_dir / "changes.patch").write_text(patch, encoding="utf-8", errors="backslashreplace", newline="")
     checks = grade(task, workspace)
     passed = exit_code == 0 and bool(checks) and all(c["passed"] for c in checks.values())
     run = {
@@ -837,6 +846,7 @@ def run_one(config: Config, task: Task, repeat: int, arm: str) -> dict:
         **read_tokens(run_dir, stats["model_requests"] if stats_complete else 0),
         "changed_files": sorted(k for k in before.keys() | after.keys()
                                 if before.get(k) != after.get(k)),
+        "diff": diff,
         "run_dir": str(run_dir.relative_to(config.output)),
         # Graded after the latency clock: snapshots never see the checks.
         "progress": grade_progress(task, run_dir) if config.progress else [],
@@ -888,15 +898,13 @@ def summarize(runs: list[dict], candidate: str) -> dict:
 
     by_key = {(r["task"], r["repeat"], r["arm"]): r for r in runs}
     keys = sorted({(r["task"], r["repeat"]) for r in runs})
-    pairs = []
+    pairs = quality.correct_pairs(runs, candidate)
     regressions = []
     for task, repeat in keys:
         a = by_key.get((task, repeat, "a"))
         b = by_key.get((task, repeat, candidate))
         if a and a["passed"] and b and not b["passed"]:
             regressions.append({"task": task, "repeat": repeat})
-        if a and b and all(r["passed"] and r["stats_complete"] for r in (a, b)):
-            pairs.append((a, b))
     # The runner invents sleeps and restarts after 429s and transport
     # failures; cinnamon itself had exited. Those failures don't erase a
     # correct result, but they break the pair's timing conditions.
@@ -937,6 +945,7 @@ def summarize(runs: list[dict], candidate: str) -> dict:
                         [(a, b) for a, b in latency_pairs if a["task"] == task],
                         [(a, b) for a, b in pairs if a["task"] == task])
                     for task in tasks},
+        "quality": quality.summarize(pairs),
     }
 
 
@@ -957,11 +966,17 @@ def experiment(config: Config, tasks=TASKS, announce=print) -> dict:
     planned = schedule(tasks, config.repeats, config.seed, config.candidate)
     runs = []
     binary_hash = sha256(config.cinnamon.read_bytes())
+    candidate_hash = sha256(config.candidate_cinnamon.read_bytes()) if config.candidate_cinnamon else None
+    for task in tasks:  # What a blind reviewer needs beside the diffs.
+        write_fixture(task, config.output / task.name / "fixture")
+        (config.output / task.name / "prompt.txt").write_text(task.prompt)
 
     def save() -> dict:
         result = {
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "cinnamon": str(config.cinnamon), "cinnamon_sha256": binary_hash,
+            "candidate_cinnamon": str(config.candidate_cinnamon) if config.candidate_cinnamon else None,
+            "candidate_cinnamon_sha256": candidate_hash,
             "provider_args": list(config.provider_args),
             "skills_dir": str(config.skills_dir) if config.skills_dir else None,
             "seed": config.seed, "repeats": config.repeats, "timeout": config.timeout,
@@ -1084,6 +1099,7 @@ def show(summary: dict) -> None:
               f"output {tokens(p['median_output_tokens'])} ({p['output_tokens_pairs']} pairs), "
               f"faster/slower {p['candidate_faster']}/{p['candidate_slower']}")
         timing(p, "    ", f"Timing deltas ({p['root_tool_seconds_pairs']} pairs)")
+    quality.show(summary["quality"], summary["candidate"])
     print("Small samples describe these runs; they don't prove a general improvement.")
 
 
@@ -1342,6 +1358,7 @@ print(Path.cwd())
         else:
             raise AssertionError("incomplete schedule was reported")
     print("self-test passed: fresh pairs, child stats and tokens, saved reports, independent check, summary")
+    quality_test.run(sys.modules[__name__])
 
 
 def main() -> int:
@@ -1362,14 +1379,20 @@ def main() -> int:
                         help="fresh restarts allowed after DNS or other transport failures")
     parser.add_argument("--progress", action="store_true",
                         help="snapshot the workspace after each root tool call and grade percent of checks passing per turn")
-    parser.add_argument("--candidate", choices=("b", "explore", "edit", "verify", "sread", "scontext", "cache", "compact", "sread_native", "sread_tool", "sread_slim", "quant", "skills"), default="b",
-                        help="compare this variant against a (default: b)")
-    parser.add_argument("--tasks", help="comma-separated names; default four short tasks; shipment-rules, ledger-service, big-ledger, and order-batch are opt-in")
+    parser.add_argument("--candidate", choices=("b", "explore", "edit", "verify", "sread", "scontext", "cache", "compact", "sread_native", "sread_tool", "sread_slim", "quant", "skills", "binary"),
+                        help="compare this variant against a (default: b, or binary with --candidate-cinnamon)")
+    parser.add_argument("--candidate-cinnamon", metavar="PATH",
+                        help="compare this build with --cinnamon, both on the default harness")
+    parser.add_argument("--tasks", help="comma-separated names; default four short tasks; shipment-rules, ledger-service, big-ledger, order-batch, and the four quality-* tasks (all of them: quality) are opt-in")
     parser.add_argument("--skills-dir", type=Path,
                         help="personal skills for the skills candidate (default: none, so results don't depend on yours)")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--report", type=Path, metavar="RESULTS_JSON",
                         help="report a completed schedule from disk without calling a model")
+    parser.add_argument("--review-export", type=Path, nargs=2, metavar=("RESULTS_JSON", "DIR"),
+                        help="write correct pairs as blind X and Y diffs to DIR, and the key to DIR-key.json")
+    parser.add_argument("--review-report", type=Path, nargs="+", metavar="JSON",
+                        help="KEY_JSON SCORES_JSON [SCORES_JSON ...]: report blind scores as paired results")
     parser.add_argument("--dry-run", action="store_true", help="show the schedule; call no model")
     parser.add_argument("--self-test", action="store_true", help="test the runner with a stub")
     args = parser.parse_args()
@@ -1381,16 +1404,41 @@ def main() -> int:
             parser.error(f"cannot report {args.report}: {exc}")
         show(summary)
         return 0 if summary["gate_passed"] else 1
+    if args.review_export:
+        try:
+            exported = quality.export_review(*args.review_export)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            parser.error(f"cannot export {args.review_export[0]}: {exc}")
+        print(f"{exported['pairs']} pair(s) to score in {args.review_export[1]}, "
+              f"{exported['identical']} identical left out.\n"
+              f"Keep the key from reviewers: {exported['key']}")
+        return 0
+    if args.review_report:
+        if len(args.review_report) < 2:
+            parser.error("--review-report needs the key and at least one scores file")
+        try:
+            review = quality.read_review(args.review_report[0], args.review_report[1:])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            parser.error(f"cannot read review: {exc}")
+        quality.show_review(review)
+        return 1 if review["unscored"] else 0
     if args.self_test:
         self_test()
         return 0
     if args.repeats < 1 or args.timeout <= 0 or args.rate_limit_wait < 0 or args.rate_limit_retries < 0 or args.transport_retries < 0:
         parser.error("--repeats and --timeout must be positive; retry settings cannot be negative")
 
+    candidate = args.candidate or ("binary" if args.candidate_cinnamon else "b")
+    if candidate == "binary" and not args.candidate_cinnamon:
+        parser.error("--candidate binary needs --candidate-cinnamon")
+    if candidate != "binary" and args.candidate_cinnamon:
+        parser.error("--candidate-cinnamon compares builds on the default harness; test one change at a time")
+
     tasks = TASKS
     if args.tasks:
-        wanted = args.tasks.split(",")
-        known = {t.name: t for t in (*TASKS, MEDIUM_TASK, LARGE_FILE_TASK, BIG_LEDGER_TASK, LONG_TASK, *SKILL_TASKS)}
+        wanted = [name for item in args.tasks.split(",") for name in
+                  ([t.name for t in QUALITY_TASKS] if item == "quality" else [item])]
+        known = {t.name: t for t in (*TASKS, MEDIUM_TASK, LARGE_FILE_TASK, BIG_LEDGER_TASK, LONG_TASK, *SKILL_TASKS, *QUALITY_TASKS)}
         if len(set(wanted)) != len(wanted):
             parser.error("duplicate task; use --repeats instead")
         unknown = [name for name in wanted if name not in known]
@@ -1398,8 +1446,12 @@ def main() -> int:
             parser.error(f"unknown tasks {unknown}; choose from {sorted(known)}")
         tasks = tuple(known[name] for name in wanted)
 
-    found = shutil.which(args.cinnamon) if "/" not in args.cinnamon else args.cinnamon
-    cinnamon = Path(found or args.cinnamon).resolve()
+    def binary(name):
+        found = shutil.which(name) if "/" not in name else name
+        return Path(found or name).resolve()
+
+    cinnamon = binary(args.cinnamon)
+    candidate_cinnamon = binary(args.candidate_cinnamon) if args.candidate_cinnamon else None
     output = (args.output or Path("bench/results") /
               datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
     provider_args = []
@@ -1410,20 +1462,26 @@ def main() -> int:
     config = Config(cinnamon, output, args.repeats, args.timeout, args.seed,
                     tuple(provider_args), rate_limit_wait=args.rate_limit_wait,
                     rate_limit_retries=args.rate_limit_retries,
-                    transport_retries=args.transport_retries, candidate=args.candidate,
+                    transport_retries=args.transport_retries, candidate=candidate,
                     progress=args.progress,
-                    skills_dir=args.skills_dir.resolve() if args.skills_dir else None)
+                    skills_dir=args.skills_dir.resolve() if args.skills_dir else None,
+                    candidate_cinnamon=candidate_cinnamon)
 
-    planned = schedule(tasks, args.repeats, args.seed, args.candidate)
+    planned = schedule(tasks, args.repeats, args.seed, candidate)
     print(f"{len(planned)} unsandboxed model runs: {len(tasks)} tasks × "
           f"{args.repeats} repeats × 2 arms, timeout {args.timeout:g}s each.")
     print(f"binary: {cinnamon}\noutput: {output}")
+    if candidate_cinnamon:
+        print(f"candidate binary: {candidate_cinnamon}")
     if args.dry_run:
         for task, repeat, arm in planned:
             print(f"  {task.name} repeat {repeat + 1} arm {arm}")
         return 0
-    if not cinnamon.is_file() or not os.access(cinnamon, os.X_OK):
-        parser.error(f"cinnamon isn't executable: {cinnamon} (build it first)")
+    for path in filter(None, (cinnamon, candidate_cinnamon)):
+        if not path.is_file() or not os.access(path, os.X_OK):
+            parser.error(f"cinnamon isn't executable: {path} (build it first)")
+    if candidate_cinnamon and candidate_cinnamon.read_bytes() == cinnamon.read_bytes():
+        print("Both builds are identical, so any difference is noise.")
     if output.exists() and any(output.iterdir()):
         parser.error(f"output already has results: {output}")
     output.mkdir(parents=True, exist_ok=True)

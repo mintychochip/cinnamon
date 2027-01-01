@@ -7,16 +7,21 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const tools = @import("tools.zig");
+
+const platform = @import("platform");
+const linux = platform.linux;
+
+const spending = @import("../core/spending.zig").variable;
 const job = @import("job.zig");
+const tools = @import("tools.zig");
+
 const max_tmux_output = 4 * 1024 * 1024;
 const max_tmux_errors = 64 * 1024;
 const tmux_wait_s = 10;
 const default_wait_s = 30;
 const wait_poll_ms = 200;
 
-pub const usage = "m.term start NAME [COMMAND] | job NAME COMMAND | send NAME TEXT | key NAME KEY... | read NAME [LINES] | wait NAME [TEXT [SECONDS]] | list | stop NAME";
+pub const usage = "m.term start NAME [COMMAND] | job NAME COMMAND | watch NAME SECONDS CHECK | send NAME TEXT | key NAME KEY... | read NAME [LINES] | wait NAME [TEXT [SECONDS]] | list | stop NAME";
 const session_format = "#{session_name}\t#{?session_attached,shared with the user,detached}\t#{pane_current_command}\t#{pane_current_path}#{?@cinnamon_job,\tjob #{@cinnamon_job},}";
 
 pub const Tmux = struct {
@@ -35,6 +40,8 @@ pub const Tmux = struct {
         });
     }
 };
+/// The spending totals a terminal's shell passes on, so `send` can tell.
+pub const limit_option = "@cinnamon_spending";
 const base = [_][]const u8{ "tmux", "-L", "cinnamon", "-f", "/dev/null" };
 
 /// A shell in here is a new root: it mustn't inherit a script's place in
@@ -42,7 +49,7 @@ const base = [_][]const u8{ "tmux", "-L", "cinnamon", "-f", "/dev/null" };
 pub fn cleanEnv(arena: Allocator, env: *const std.process.Environ.Map) !*std.process.Environ.Map {
     const copy = try arena.create(std.process.Environ.Map);
     copy.* = try env.clone(arena);
-    for ([_][]const u8{ "CINNAMON_AGENT_DEPTH", "CINNAMON_AGENT_ID", "CINNAMON_TRACE_RUN", "CINNAMON_TRACE_PARENT", "CINNAMON_STREAM_OPTIONS_REJECTED", "TMUX", "TMUX_PANE" }) |name|
+    for ([_][]const u8{ "CINNAMON_AGENT_DEPTH", "CINNAMON_AGENT_ID", "CINNAMON_TRACE_RUN", "CINNAMON_TRACE_PARENT", "CINNAMON_STREAM_OPTIONS_REJECTED", spending, "TMUX", "TMUX_PANE" }) |name|
         _ = copy.swapRemove(name);
     return copy;
 }
@@ -67,7 +74,7 @@ pub fn runCli(arena: Allocator, io: Io, env: *const std.process.Environ.Map, arg
 fn command(t: Tmux, script_env: *const std.process.Environ.Map, args: []const []const u8) !tools.Result {
     const a = t.arena;
     if (args.len == 0) return tools.failure(a, "usage: {s}", .{usage});
-    const verb = std.meta.stringToEnum(enum { job, start, send, key, read, wait, list, stop }, args[0]) orelse
+    const verb = std.meta.stringToEnum(enum { job, watch, start, send, key, read, wait, list, stop }, args[0]) orelse
         return tools.failure(a, "usage: {s}", .{usage});
     if (verb == .list) {
         const r = try t.run(&.{ "list-sessions", "-F", session_format });
@@ -78,19 +85,32 @@ fn command(t: Tmux, script_env: *const std.process.Environ.Map, args: []const []
     const rest = args[2..];
     // `=` asks for this exact session; the colon makes it a pane target.
     const pane = try std.fmt.allocPrint(a, "={s}:", .{name});
-    if (verb == .job) return job.start(t, script_env, name, pane, rest);
-    if (verb != .start and !(try t.run(&.{ "has-session", "-t", pane })).term.success())
+    if (verb == .job) return job.start(t, script_env, name, pane, rest, null);
+    if (verb == .watch) {
+        const seconds = if (rest.len == 2) std.fmt.parseInt(u16, rest[0], 10) catch 0 else 0;
+        if (seconds == 0 or std.mem.trim(u8, rest[1], " \t\r\n").len == 0)
+            return tools.failure(a, "usage: m.term watch NAME SECONDS 'CHECK' (1-65535 seconds)", .{});
+        return job.start(t, script_env, name, pane, rest[1..], try std.fmt.allocPrint(a, "{d}", .{seconds}));
+    }
+    const found = if (verb != .start) try t.run(&.{ "has-session", "-t", pane, ";", "show-options", "-qv", "-t", pane, limit_option }) else null;
+    if (found) |r| if (!r.term.success())
         return tools.failure(a, "no terminal \"{s}\"; see m.term list, or start it", .{name});
     switch (verb) {
-        .list, .job => unreachable,
+        .list, .job, .watch => unreachable,
         .start => {
-            const r = try t.run(&.{ "new-session", "-d", "-s", name, "-x", "120", "-y", "40" });
+            // What it starts still counts toward this run's limit.
+            const ids = script_env.get(spending) orelse "";
+            const r = try t.run(try std.mem.concat(a, []const u8, &.{
+                &.{ "new-session", "-d", "-s", name, "-x", "120", "-y", "40" },
+                if (ids.len == 0) &.{} else &.{ "-e", try std.fmt.allocPrint(a, "{s}={s}", .{ spending, ids }), ";", "set-option", "-t", pane, limit_option, ids },
+            }));
             if (!r.term.success()) return failed(a, r);
             if (rest.len > 0) try typeLine(t, pane, try std.mem.join(a, " ", rest));
             return done(a, "started {s}; the user can watch or type in it with: cmn terminal {s}", .{ name, name });
         },
         .send => {
             if (rest.len != 1) return tools.failure(a, "usage: m.term send NAME TEXT", .{});
+            try passLimit(t, pane, std.mem.trim(u8, found.?.stdout, "\n"), script_env.get(spending) orelse "");
             try typeLine(t, pane, rest[0]);
             return .{ .ok = true, .text = "" };
         },
@@ -118,6 +138,18 @@ pub fn done(a: Allocator, comptime fmt: []const u8, args: anytype) !tools.Result
 
 pub fn failed(a: Allocator, r: std.process.RunResult) !tools.Result {
     return tools.failure(a, "tmux: {s}", .{std.mem.trim(u8, r.stderr, " \r\n")});
+}
+
+/// A terminal can be older than the limit, or left over from an earlier one.
+/// Only its shell can take the new totals, so a program running there is
+/// left alone.
+fn passLimit(t: Tmux, pane: []const u8, has: []const u8, ids: []const u8) !void {
+    if (std.mem.eql(u8, has, ids)) return;
+    const r = try t.run(&.{ "display-message", "-p", "-t", pane, "#{pane_pid}" });
+    if (!try shellHasTerminal(t, r.stdout)) return;
+    // The leading space keeps it out of most shells' history.
+    try typeLine(t, pane, try std.fmt.allocPrint(t.arena, " export {s}={s}", .{ spending, ids }));
+    _ = try t.run(&.{ "set-option", "-t", pane, limit_option, ids });
 }
 
 fn typeLine(t: Tmux, pane: []const u8, text: []const u8) !void {
@@ -164,6 +196,7 @@ fn wait(t: Tmux, pane: []const u8, name: []const u8, rest: []const []const u8) !
 pub fn shellHasTerminal(t: Tmux, described: []const u8) !bool {
     var it = std.mem.tokenizeAny(u8, described, " \n");
     const pid = it.next() orelse return error.TerminalClosed;
+    if (platform.is_macos) return platform.foreground(std.fmt.parseInt(i32, pid, 10) catch return false) orelse error.TerminalClosed;
     const path = try std.fmt.allocPrint(t.arena, "/proc/{s}/stat", .{pid});
     const file = Io.Dir.cwd().openFile(t.io, path, .{}) catch return error.TerminalClosed;
     defer file.close(t.io);

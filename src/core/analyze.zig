@@ -9,7 +9,7 @@ const Str = []const u8;
 pub const max_tasks = 1000;
 const max_line = 1024 * 1024;
 const max_id = 256;
-const Kind = enum { requests, traces };
+pub const Kind = enum { requests, traces };
 
 // Never retain trace contents. Only the decoded length of output is used.
 const Record = struct {
@@ -280,50 +280,64 @@ const Scan = struct {
         s.slots[i].task_id = s.ids[i][0..id.len];
     }
 
-    fn read(s: *Scan, gpa: Allocator, io: Io, path: Str, kind: Kind, buf: []u8) !void {
-        const dir = Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
+    pub fn skipped(s: *Scan, _: Str) void {
+        s.report.skipped += 1;
+    }
+
+    pub fn unreadable(s: *Scan) void {
+        s.report.unreadable += 1;
+    }
+
+    pub fn line(s: *Scan, scratch: Allocator, kind: Kind, text: Str) !void {
+        const r = std.json.parseFromSliceLeaky(Record, scratch, text, .{ .ignore_unknown_fields = true }) catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            s.report.skipped += 1;
+            return;
         };
-        defer dir.close(io);
-        var scratch: std.heap.ArenaAllocator = .init(gpa);
-        defer scratch.deinit();
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            if (!std.mem.endsWith(u8, entry.name, ".jsonl") or (entry.kind != .file and entry.kind != .unknown)) continue;
-            const file = dir.openFile(io, entry.name, .{ .follow_symlinks = false }) catch {
-                s.report.unreadable += 1;
-                continue;
-            };
-            defer file.close(io);
-            var reader = file.readerStreaming(io, buf);
-            while (true) {
-                const line = reader.interface.takeDelimiter('\n') catch |e| switch (e) {
-                    error.StreamTooLong => {
-                        s.report.skipped += 1;
-                        _ = reader.interface.discardDelimiterInclusive('\n') catch |d| {
-                            if (d != error.EndOfStream) s.report.unreadable += 1;
-                            break;
-                        };
-                        continue;
-                    },
-                    error.ReadFailed => {
-                        s.report.unreadable += 1;
-                        break;
-                    },
-                } orelse break;
-                if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
-                _ = scratch.reset(.retain_capacity);
-                const r = std.json.parseFromSliceLeaky(Record, scratch.allocator(), line, .{ .ignore_unknown_fields = true }) catch |e| {
-                    if (e == error.OutOfMemory) return error.OutOfMemory;
-                    s.report.skipped += 1;
-                    continue;
-                };
-                try s.record(kind, r);
-            }
-        }
+        try s.record(kind, r);
     }
 };
+
+/// Every line of every log in `path`. The sink sees one at a time and hears
+/// about what couldn't be read, so no caller holds a history in memory.
+pub fn eachLine(gpa: Allocator, io: Io, path: Str, kind: Kind, buf: []u8, sink: anytype) !void {
+    const dir = Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |e| switch (e) {
+        error.FileNotFound => return,
+        else => return e,
+    };
+    defer dir.close(io);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".jsonl") or (entry.kind != .file and entry.kind != .unknown)) continue;
+        const file = dir.openFile(io, entry.name, .{ .follow_symlinks = false }) catch {
+            sink.unreadable();
+            continue;
+        };
+        defer file.close(io);
+        var reader = file.readerStreaming(io, buf);
+        while (true) {
+            const line = reader.interface.takeDelimiter('\n') catch |e| switch (e) {
+                error.StreamTooLong => {
+                    sink.skipped(reader.interface.buffered());
+                    _ = reader.interface.discardDelimiterInclusive('\n') catch |d| {
+                        if (d != error.EndOfStream) sink.unreadable();
+                        break;
+                    };
+                    continue;
+                },
+                error.ReadFailed => {
+                    sink.unreadable();
+                    break;
+                },
+            } orelse break;
+            if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+            _ = scratch.reset(.retain_capacity);
+            try sink.line(scratch.allocator(), kind, line);
+        }
+    }
+}
 
 fn collect(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, last: usize) !Report {
     const slots = try arena.alloc(Task, last);
@@ -336,8 +350,8 @@ fn collect(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Env
         s.selecting = selecting;
         s.report.skipped = 0;
         s.report.unreadable = 0;
-        try s.read(gpa, io, requests, .requests, buf);
-        try s.read(gpa, io, traces, .traces, buf);
+        try eachLine(gpa, io, requests, .requests, buf, &s);
+        try eachLine(gpa, io, traces, .traces, buf, &s);
     }
     for (s.report.tasks) |*t| {
         if (t.started_ms == std.math.maxInt(u64)) t.started_ms = t.last_activity_ms;

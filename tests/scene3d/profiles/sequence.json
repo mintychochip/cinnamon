@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"torus","id":"ring","radius":1.2,"minor_radius":0.38,"segments":64,"rings":24},
+    {"op":"material","id":"ring","color":[255,185,75]},
+    {"op":"sphere","id":"orb","radius":1,"segments":48,"rings":24},
+    {"op":"material","id":"orb","color":[78,168,255]}
+  ],
+  "inspect": [],
+  "renders": [
+    {"file":"ring.png","ids":["ring"],"options":{"width":128,"height":128,"background":[42,24,36]}},
+    {"file":"orb.png","ids":["orb"],"options":{"width":128,"height":128,"background":[18,36,60]}}
+  ],
+  "sequences": [{
+    "file":"middle.png", "width":128, "height":128, "frame":15,
+    "strips":[
+      {"frames":["ring.png"],"channel":1,"start":1,"duration":20},
+      {"frames":["orb.png"],"channel":2,"start":10,"duration":20,
+       "transition":{"kind":"crossfade","frames":11}}
+    ]
+  }]
+}

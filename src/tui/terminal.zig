@@ -1,8 +1,9 @@
 //! Inline terminal primitives. The application owns scrollback; a Region owns
 //! only the live rows below it. No alternate screen, timers or worker thread.
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
+const platform = @import("platform");
+const linux = platform.linux;
+const posix = platform.posix;
 const Writer = std.Io.Writer;
 
 pub const Size = struct {
@@ -33,7 +34,7 @@ pub const Input = struct {
     pub fn init() !Input {
         var mask = posix.sigemptyset();
         posix.sigaddset(&mask, .WINCH);
-        const fd = try posix.signalfd(-1, &mask, linux.SFD.CLOEXEC);
+        const fd = try platform.watchResize(&mask);
         var previous: posix.sigset_t = undefined;
         posix.sigprocmask(posix.SIG.BLOCK, &mask, &previous);
         return .{ .fd = fd, .previous = previous };
@@ -53,8 +54,7 @@ pub const Input = struct {
         };
         if (try posix.poll(&fds, timeout_ms) == 0) return .timeout;
         if (fds[1].revents != 0) {
-            var info: linux.signalfd_siginfo = undefined;
-            _ = try posix.read(input.fd, std.mem.asBytes(&info));
+            try platform.drainResize(input.fd);
             return .resize;
         }
         return if (fds[0].revents != 0) .key else .wake;

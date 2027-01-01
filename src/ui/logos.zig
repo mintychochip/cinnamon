@@ -11,7 +11,9 @@ const sources = std.StaticStringMap([]const u8).initComptime(.{
     .{ "copilot", @embedFile("logos/copilot.svg") },
     .{ "muse-code", @embedFile("logos/muse.svg") },
     .{ "antigravity", @embedFile("logos/antigravity.svg") },
+    .{ "mistral-vibe", @embedFile("logos/mistral.svg") },
     .{ "openrouter", @embedFile("logos/openrouter.svg") },
+    .{ "opencode-go", @embedFile("logos/opencode.svg") },
     .{ "anthropic", @embedFile("logos/anthropic.svg") },
     .{ "openai", @embedFile("logos/openai.svg") },
     .{ "google", @embedFile("logos/google.svg") },
@@ -52,7 +54,7 @@ const sources = std.StaticStringMap([]const u8).initComptime(.{
 /// colour variants upstream ships — Meta's own is thirteen segments, so
 /// its two blues stand in for the lot at this size — and the solids are
 /// each provider's brand or main accent colour. Marks that really are
-/// black and white, like OpenAI's, Vercel's and xAI's, aren't here:
+/// black and white, like OpenAI's, OpenCode's, Vercel's and xAI's, aren't here:
 /// the login panel gives those the terminal's foreground, and the
 /// footer a middle grey, since an image can't ask for either.
 const Paint = struct {
@@ -153,6 +155,54 @@ pub fn graphics(env: *const std.process.Environ.Map) bool {
     return std.mem.find(u8, term, "ghostty") != null or std.mem.find(u8, term, "kitty") != null;
 }
 
+/// A two-cell, one-row Kitty graphics placement, for the footer's small
+/// images. The placeholder cells are ordinary text as far as layout,
+/// diffing and scrolling are concerned; the caller owns the image ID,
+/// the span and the setup bytes, because what it caches around them —
+/// a provider, a thinking level — is its own business.
+pub const Placement = struct {
+    pub const size = 64; // transmitted pixels, square and mostly transparent
+
+    // The diacritics encode row then column: U+0305 is 0 and U+030D is 1
+    // in the protocol's table.
+    const cells = "\u{10eeee}\u{305}\u{305}\u{10eeee}\u{305}\u{30d}";
+
+    /// The placeholder cells, whose foreground colour carries the image ID.
+    pub fn spans(id: u24) [1]tui.Span {
+        return .{.{ .text = cells, .style = .{ .fg = .{ .rgb = .{
+            @intCast(id >> 16), @truncate(id >> 8), @truncate(id),
+        } } } }};
+    }
+
+    /// Replace `setup` with the transmission of `pixels`, which is
+    /// `pixels_size` square straight-alpha RGBA. Logos keep `size`; an
+    /// image retransmitted every animation frame can afford fewer.
+    pub fn transmit(gpa: std.mem.Allocator, setup: *std.ArrayList(u8), id: u24, pixels: []const u8, pixels_size: usize) !void {
+        std.debug.assert(pixels.len == pixels_size * pixels_size * 4);
+        const encoded = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(pixels.len));
+        defer gpa.free(encoded);
+        const payload = std.base64.standard.Encoder.encode(encoded, pixels);
+        setup.clearRetainingCapacity();
+        // `U=1` makes the placement virtual — invisible itself, and the
+        // prototype the placeholder cells draw — and `q=2` keeps the
+        // terminal from answering into the editor's input. Chunks stay
+        // inside the protocol's 4096-byte payload.
+        var at: usize = 0;
+        while (at < payload.len) {
+            const chunk = payload[at..@min(payload.len, at + 4096)];
+            const more: u8 = @intFromBool(at + chunk.len < payload.len);
+            if (at == 0) {
+                try setup.print(gpa, "\x1b_Ga=T,U=1,q=2,f=32,s={d},v={d},c=2,r=1,i={d},m={d};", .{ pixels_size, pixels_size, id, more });
+            } else {
+                try setup.print(gpa, "\x1b_Gm={d};", .{more});
+            }
+            try setup.appendSlice(gpa, chunk);
+            try setup.appendSlice(gpa, "\x1b\\");
+            at += chunk.len;
+        }
+    }
+};
+
 /// The current provider's logo as a two-cell terminal image. The
 /// placeholder cells are ordinary text as far as layout, diffing and
 /// scrolling are concerned, and the transmission is rebuilt only when
@@ -171,23 +221,12 @@ pub const Icon = struct {
     generation: u64 = 0,
     spans: [1]tui.Span,
 
-    // One row, two columns. The diacritics encode row then column:
-    // U+0305 is 0 and U+030D is 1 in the protocol's table.
-    const placeholders = "\u{10eeee}\u{305}\u{305}\u{10eeee}\u{305}\u{30d}";
-    const size = 64; // transmitted pixels, square and mostly transparent
+    const size = Placement.size;
     const mark = 56; // the logo inside them, short of the row's full height
 
     pub fn init(gpa: std.mem.Allocator) Icon {
         const id = tui.picture.imageId();
-        return .{
-            .gpa = gpa,
-            .image = tui.Svg.init(gpa),
-            .id = id,
-            // The placeholder's foreground colour carries the image ID.
-            .spans = .{.{ .text = placeholders, .style = .{ .fg = .{ .rgb = .{
-                @intCast(id >> 16), @truncate(id >> 8), @truncate(id),
-            } } } }},
-        };
+        return .{ .gpa = gpa, .image = tui.Svg.init(gpa), .id = id, .spans = Placement.spans(id) };
     }
 
     pub fn deinit(i: *Icon) void {
@@ -240,27 +279,7 @@ pub const Icon = struct {
         for (0..raster.height) |y|
             @memcpy(pixels[((y0 + y) * size + x0) * 4 ..][0 .. raster.width * 4], raster.rgba[y * raster.width * 4 ..][0 .. raster.width * 4]);
 
-        const encoded = try i.gpa.alloc(u8, std.base64.standard.Encoder.calcSize(pixels.len));
-        defer i.gpa.free(encoded);
-        const payload = std.base64.standard.Encoder.encode(encoded, pixels);
-        i.setup.clearRetainingCapacity();
-        // `U=1` makes the placement virtual — invisible itself, and the
-        // prototype the placeholder cells draw — and `q=2` keeps the
-        // terminal from answering into the editor's input. Chunks stay
-        // inside the protocol's 4096-byte payload.
-        var at: usize = 0;
-        while (at < payload.len) {
-            const chunk = payload[at..@min(payload.len, at + 4096)];
-            const more: u8 = @intFromBool(at + chunk.len < payload.len);
-            if (at == 0) {
-                try i.setup.print(i.gpa, "\x1b_Ga=T,U=1,q=2,f=32,s={d},v={d},c=2,r=1,i={d},m={d};", .{ size, size, i.id, more });
-            } else {
-                try i.setup.print(i.gpa, "\x1b_Gm={d};", .{more});
-            }
-            try i.setup.appendSlice(i.gpa, chunk);
-            try i.setup.appendSlice(i.gpa, "\x1b\\");
-            at += chunk.len;
-        }
+        try Placement.transmit(i.gpa, &i.setup, i.id, pixels, Placement.size);
         return true;
     }
 };

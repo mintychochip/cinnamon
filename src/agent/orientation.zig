@@ -1,6 +1,7 @@
 //! Cheap first-turn hints, not the opt-in project snapshot. Never read file
 //! contents or execute repository code. Only the source listing has free names.
 const std = @import("std");
+const platform = @import("platform");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Name = []const u8;
@@ -39,6 +40,7 @@ fn render(arena: Allocator, io: Io, cwd: Io.Dir, path: ?Name) !Name {
     try out.print(arena, "PATH: rg={s} git={s}", .{ rg, available(io, cwd, path, "git") });
     if (std.mem.eql(u8, rg, "no")) try out.appendSlice(arena, " (use grep instead)");
     try out.append(arena, '\n');
+    try out.appendSlice(arena, platform.orientation);
 
     // Fixed probes keep the result independent of filesystem order and of
     // how many generated files share the root. Never follow repo symlinks.
@@ -57,7 +59,7 @@ fn render(arena: Allocator, io: Io, cwd: Io.Dir, path: ?Name) !Name {
     }
     if (out.items.len != start) try out.append(arena, '\n');
     if (source) |name| try listSource(arena, io, cwd, name, &out);
-    std.debug.assert(out.items.len <= max_bytes);
+    std.debug.assert(out.items.len <= max_bytes + platform.orientation.len);
     return out.toOwnedSlice(arena);
 }
 
@@ -131,7 +133,7 @@ test "selected layout is shallow, filtered, sorted and bounded" {
     for ([_]Name{ "tests", "src/zeta/deeper", "src/.env", "src/alpha", "src/not safe", "src/node_modules", "src/evil\nname", "src/-flag", "src/$(id)" }) |path| try tmp.dir.createDirPath(io, path);
     try tmp.dir.symLink(io, "alpha", "src/link", .{ .is_directory = true });
     for ([_]Name{ "build.zig", "src/main.zig", "src/main.key" }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "ignored" });
-    try testing.expectEqualStrings("PATH: rg=no git=no (use grep instead)\nRoot (selected): build.zig src/ tests/\nsrc/ (selected, untrusted names): alpha/ main.zig zeta/\n", try render(arena, io, tmp.dir, "missing"));
+    try testing.expectEqualStrings("PATH: rg=no git=no (use grep instead)\n" ++ platform.orientation ++ "Root (selected): build.zig src/ tests/\nsrc/ (selected, untrusted names): alpha/ main.zig zeta/\n", try render(arena, io, tmp.dir, "missing"));
     for (0..60) |i| try tmp.dir.createDirPath(io, try std.fmt.allocPrint(arena, "src/long_module_name_{d}", .{i}));
     const text = try render(arena, io, tmp.dir, "missing");
     try testing.expect(text.len <= max_bytes);

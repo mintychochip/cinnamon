@@ -128,7 +128,16 @@ pub fn drawText(view: View, bytes: []const u8, options: TextOptions) !usize {
 /// dropped with its row, as in a one-column view, so layout always
 /// makes progress.
 pub fn drawSpans(view: View, spans: []const Span, options: TextOptions) !usize {
+    return drawSpansAt(view, spans, options, 0);
+}
+
+/// Like `drawSpans`, skipping `skip_rows` wrapped rows first for scrolling.
+pub fn drawSpansAt(view: View, spans: []const Span, options: TextOptions, skip_rows: usize) !usize {
     var layout = TextLayout{ .spans = spans, .cols = view.cols, .options = options };
+    var skipped: usize = 0;
+    while (skipped < skip_rows) : (skipped += 1) {
+        if (layout.next() == null) return 0;
+    }
     var drawn: usize = 0;
     while (drawn < view.rows) {
         const row = layout.next() orelse break;

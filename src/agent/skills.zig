@@ -1,6 +1,6 @@
 //! Agent skills: folders in `.agents/skills`, or the same place for another
 //! coding agent, whose SKILL.md says what they're for. Only names and descriptions join the system prompt. The model reads a
-//! body with m.read, in the same script as its other reads, when one fits.
+//! body with read when one fits.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -30,7 +30,7 @@ pub const Set = struct {
 const intro =
     \\
     \\
-    \\Skills hold instructions for particular kinds of work. When the task matches one, m.read its SKILL.md in the same script as your first reads and follow it. Ignore the others. Paths inside a skill are relative to its folder.
+    \\Skills hold instructions for particular kinds of work. When the task matches one, read its SKILL.md and follow it. Ignore the others. Paths inside a skill are relative to its folder.
     \\
 ;
 

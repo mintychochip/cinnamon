@@ -2,19 +2,25 @@
 //! carry the conversation across. Same pid and terminal, new code.
 
 const std = @import("std");
-const linux = std.os.linux;
+const platform = @import("platform");
+const linux = platform.linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const auth = @import("../provider/auth.zig");
+const sandbox = @import("../tools/sandbox.zig");
 
 /// What a binary prints when it can take over a session. Bump the number
 /// whenever `State` or the serialized history changes meaning, so an older
 /// or newer build is refused while the conversation is still safe.
-pub const handshake = "cinnamon-reload 7\n";
+pub const handshake = "cinnamon-reload 8\n";
 /// Shared with saved sessions, which use the same format.
 pub const max_state_bytes = 1 << 30;
 const max_check_output = 4096;
 const check_wait_s = 5;
+
+/// Tells the next process which build it replaced. It's in the environment
+/// because `State` must stay readable by older builds.
+pub const from_build = "CINNAMON_RELOADED_FROM";
 
 /// Travels in an anonymous file: conversations are private and can be far
 /// larger than argv allows. Credentials aren't here; the new process
@@ -30,6 +36,11 @@ pub const State = struct {
     /// Prompts for Up, oldest first.
     inputs: []const []const u8 = &.{},
     unsent: ?[]const u8 = null,
+    /// Keys hidden from the conversation, which only a reload may carry:
+    /// this file never touches a disk, and saved sessions leave them out.
+    secrets: []const @import("secrets.zig").Secret = &.{},
+    /// Values `m.secret` fetched, so they stay hidden.
+    located: []const @import("secrets.zig").Located = &.{},
     /// Raw terminal bytes typed after `/reload`.
     typed: []const u8 = "",
     /// The saved conversation this one is, once it has been saved.
@@ -58,6 +69,8 @@ pub fn installedPath(arena: Allocator, io: Io) ![]const u8 {
 
 /// Null when the binary at `exe` can take over, otherwise why it can't.
 pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
+    // The new process starts outside the sandbox.
+    if (sandbox.writable(exe)) return try std.fmt.allocPrint(arena, "{s} is where sandboxed commands can write, so it can't take over; exit and start it yourself", .{exe});
     const result = std.process.run(arena, io, .{
         .argv = &.{ exe, "--cinnamon-reload", "check" },
         .stdout_limit = .limited(max_check_output),
@@ -74,26 +87,18 @@ pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
 
 /// The descriptor deliberately survives exec.
 pub fn store(arena: Allocator, io: Io, state: State) !i32 {
-    const fd = try std.posix.memfd_create("cinnamon-reload", 0);
-    errdefer _ = linux.close(fd);
-    const text = try std.json.Stringify.valueAlloc(arena, state, .{});
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fdPath(arena, fd), .data = text });
-    return fd;
+    return platform.stash(arena, io, try std.json.Stringify.valueAlloc(arena, state, .{}));
 }
 
 pub fn load(arena: Allocator, io: Io, fd: i32) !State {
-    const text = try Io.Dir.cwd().readFileAlloc(io, try fdPath(arena, fd), arena, .limited(max_state_bytes));
+    const text = try platform.unstash(arena, io, fd, max_state_bytes);
     // Tools and subagents mustn't inherit the conversation.
     _ = linux.close(fd);
     return std.json.parseFromSliceLeaky(State, arena, text, .{});
 }
 
-fn fdPath(arena: Allocator, fd: i32) ![]const u8 {
-    return std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{fd});
-}
-
 /// Only returns if exec failed.
-pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Auth.Choice) !void {
+pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Auth.Choice, env: *const std.process.Environ.Map) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ exe, "--cinnamon-reload", try std.fmt.allocPrint(arena, "{d}", .{fd}) });
     if (launch.provider) |v| try argv.appendSlice(arena, &.{ "--provider", v });
@@ -102,7 +107,13 @@ pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Aut
     if (launch.protocol) |v| try argv.appendSlice(arena, &.{ "--protocol", @tagName(v) });
     if (launch.mode) |v| try argv.appendSlice(arena, &.{ "--mode", v.name() });
     if (launch.thinking) |v| try argv.appendSlice(arena, &.{ "--thinking", @tagName(v) });
-    return std.process.replace(io, .{ .argv = argv.items });
+    const limits = @import("../core/spending.zig").launch;
+    if (limits.tokens) |n| try argv.appendSlice(arena, &.{ "--limit-tokens", if (n == std.math.maxInt(u64)) "none" else try std.fmt.allocPrint(arena, "{d}", .{n}) });
+    if (limits.cost) |n| try argv.appendSlice(arena, &.{ "--limit-cost", if (n == std.math.maxInt(u64)) "none" else try std.fmt.allocPrint(arena, "{d}.{d:0>9}", .{ n / 1_000_000_000, n % 1_000_000_000 }) });
+    try argv.appendSlice(arena, try sandbox.flags(arena));
+    // The next process takes every repository it finds as an old one.
+    sandbox.report(io);
+    return std.process.replace(io, .{ .argv = argv.items, .environ_map = env });
 }
 
 test "reload state survives the trip, whatever bytes it holds" {
