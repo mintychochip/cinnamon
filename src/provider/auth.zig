@@ -5,6 +5,8 @@
 //! ChatGPT and OpenRouter, and GitHub's device flow for Copilot.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
@@ -867,14 +869,14 @@ const Callback = struct {
     fn wait(c: *Callback, io: Io, arena: Allocator) !Params {
         const deadline = unixNow(io) + login_wait_s;
         while (unixNow(io) < deadline) {
-            var fds = [_]std.posix.pollfd{.{ .fd = c.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, login_poll_ms) == 0) continue;
+            var fds = [_]posix.pollfd{.{ .fd = c.server.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, login_poll_ms) == 0) continue;
             var stream = try c.server.accept(io);
             defer stream.close(io);
             var buf: [8192]u8 = undefined;
             var used: usize = 0;
             while (used < buf.len and std.mem.find(u8, buf[0..used], "\r\n\r\n") == null) {
-                const n = std.posix.read(stream.socket.handle, buf[used..]) catch break;
+                const n = posix.read(stream.socket.handle, buf[used..]) catch break;
                 if (n == 0) break;
                 used += n;
             }
@@ -896,7 +898,7 @@ const Callback = struct {
 
     const Params = struct { code: []const u8, state: ?[]const u8 };
 
-    fn respond(fd: std.posix.fd_t, status: []const u8, body: []const u8) void {
+    fn respond(fd: posix.fd_t, status: []const u8, body: []const u8) void {
         var head: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&head, "HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, body.len }) catch return;
         _ = linux.write(fd, text.ptr, text.len);

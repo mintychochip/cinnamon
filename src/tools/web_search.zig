@@ -10,6 +10,8 @@
 //! relaxed and noted instead of erasing every result.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -958,7 +960,7 @@ const HttpResponse = struct {
     body: []const u8,
 };
 
-fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) void {
+fn writeAllFd(fd: posix.fd_t, bytes: []const u8) void {
     var sent: usize = 0;
     while (sent < bytes.len) {
         const rc = linux.write(fd, bytes[sent..].ptr, bytes.len - sent);
@@ -1038,7 +1040,7 @@ fn httpRequest(
         return httpRequestInner(ctx, provider, method, url, headers, body, content_type, accept, user_agent);
     }
 
-    var pipe_fds: [2]std.posix.fd_t = undefined;
+    var pipe_fds: [2]posix.fd_t = undefined;
     if (linux.errno(linux.pipe2(&pipe_fds, .{ .CLOEXEC = true })) != .SUCCESS) {
         return httpRequestInner(ctx, provider, method, url, headers, body, content_type, accept, user_agent);
     }
@@ -1084,7 +1086,7 @@ fn httpRequest(
         var buf: std.ArrayList(u8) = .empty;
         var tmp: [8192]u8 = undefined;
         while (buf.items.len < max_response_bytes + 4) {
-            const n = std.posix.read(read_fd, &tmp) catch break;
+            const n = posix.read(read_fd, &tmp) catch break;
             if (n == 0) break;
             try buf.appendSlice(ctx.e.arena, tmp[0..n]);
         }
@@ -1092,15 +1094,15 @@ fn httpRequest(
         _ = linux.waitpid(pid, &status, 0);
         return decodeChildResult(ctx, provider, buf.items);
     }
-    const pidfd: std.posix.fd_t = @intCast(pidfd_rc);
+    const pidfd: posix.fd_t = @intCast(pidfd_rc);
     defer _ = linux.close(pidfd);
 
     const deadline = monotonicMs() + @as(i64, timeout_ms);
     var out: std.ArrayList(u8) = .empty;
     var tmp: [8192]u8 = undefined;
-    var fds = [_]std.posix.pollfd{
-        .{ .fd = pidfd, .events = std.posix.POLL.IN, .revents = 0 },
-        .{ .fd = read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+    var fds = [_]posix.pollfd{
+        .{ .fd = pidfd, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = read_fd, .events = posix.POLL.IN, .revents = 0 },
     };
     var timed_out = false;
     while (true) {
@@ -1111,11 +1113,11 @@ fn httpRequest(
             break;
         }
         const wait_ms: i32 = @intCast(@min(left, std.math.maxInt(i32)));
-        _ = std.posix.poll(&fds, wait_ms) catch |err| switch (err) {
+        _ = posix.poll(&fds, wait_ms) catch |err| switch (err) {
             else => break,
         };
         if (fds[1].revents != 0) {
-            const n = std.posix.read(read_fd, &tmp) catch break;
+            const n = posix.read(read_fd, &tmp) catch break;
             if (n == 0) {
                 fds[1].fd = -1;
             } else if (out.items.len + n <= max_response_bytes + 4) {
@@ -1128,9 +1130,9 @@ fn httpRequest(
     if (!timed_out and fds[1].fd >= 0) {
         var rounds: usize = 0;
         while (rounds < 256 and out.items.len < max_response_bytes + 4) : (rounds += 1) {
-            if ((std.posix.poll(fds[1..2], 0) catch 0) == 0) break;
+            if ((posix.poll(fds[1..2], 0) catch 0) == 0) break;
             if (fds[1].revents == 0) break;
-            const n = std.posix.read(read_fd, &tmp) catch break;
+            const n = posix.read(read_fd, &tmp) catch break;
             if (n == 0) break;
             try out.appendSlice(ctx.e.arena, tmp[0..n]);
         }
@@ -2499,7 +2501,7 @@ test "auto chain falls back past failing provider to next available one" {
             var stream = server.accept(testing.io) catch std.process.exit(2);
             defer stream.close(testing.io);
             var buf: [4096]u8 = undefined;
-            _ = std.posix.read(stream.socket.handle, &buf) catch {};
+            _ = posix.read(stream.socket.handle, &buf) catch {};
             const body = if (idx == 0)
                 "{\"error\":\"rate limited\"}"
             else
@@ -2648,13 +2650,13 @@ test "formatForLlm renders relaxed notes and explicit unavailable provider error
     try testing.expect(std.mem.find(u8, bad_env.text, "SAIREN_WEB_SEARCH_PROVIDER") != null);
 }
 
-fn readHttpRequest(arena: Allocator, fd: std.posix.fd_t) ![]const u8 {
+fn readHttpRequest(arena: Allocator, fd: posix.fd_t) ![]const u8 {
     var data: std.ArrayList(u8) = .empty;
     var buf: [4096]u8 = undefined;
     var header_end: ?usize = null;
     var content_len: usize = 0;
     while (true) {
-        const n = std.posix.read(fd, &buf) catch break;
+        const n = posix.read(fd, &buf) catch break;
         if (n == 0) break;
         try data.appendSlice(arena, buf[0..n]);
         if (header_end == null) {
@@ -2863,12 +2865,12 @@ test "hung provider times out and auto chain falls back to next provider" {
         var stalled = server.accept(testing.io) catch std.process.exit(2);
         defer stalled.close(testing.io);
         var buf: [2048]u8 = undefined;
-        _ = std.posix.read(stalled.socket.handle, &buf) catch {};
+        _ = posix.read(stalled.socket.handle, &buf) catch {};
 
         // Second request (DDG): accept and reply immediately.
         var stream = server.accept(testing.io) catch std.process.exit(3);
         defer stream.close(testing.io);
-        _ = std.posix.read(stream.socket.handle, &buf) catch {};
+        _ = posix.read(stream.socket.handle, &buf) catch {};
         const body = "<div class=\"result\"><a class=\"result__a\" href=\"https://fallback.example\">Fallback Hit</a></div>";
         var resp_buf: [512]u8 = undefined;
         const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch std.process.exit(4);

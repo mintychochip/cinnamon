@@ -1,5 +1,7 @@
 //! Observe explicit file deliverables independently of reported check results.
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Io = std.Io;
 const Str = []const u8;
 const limit = 16 * 1024 * 1024;
@@ -40,7 +42,7 @@ pub fn sample(io: Io, path: Str) Stamp {
     };
     if (entry.kind != .file or entry.size > limit) return .invalid;
     const file: Io.File = .{
-        .handle = std.posix.openat(dir.handle, name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return .invalid,
+        .handle = posix.openat(dir.handle, name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return .invalid,
         .flags = .{ .nonblocking = true },
     };
     defer file.close(io);

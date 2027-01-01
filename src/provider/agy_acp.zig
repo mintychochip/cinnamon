@@ -6,11 +6,12 @@
 //! has the terms this follows.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
 const linux = @import("platform").linux;
-const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
 const json = @import("../core/json.zig");

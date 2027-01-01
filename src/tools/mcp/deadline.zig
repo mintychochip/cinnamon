@@ -4,8 +4,9 @@
 //! the process, wherever it's stuck.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const linux = @import("platform").linux;
-const posix = std.posix;
 
 var fired: std.atomic.Value(bool) = .init(false);
 var socket: std.atomic.Value(i32) = .init(-1);

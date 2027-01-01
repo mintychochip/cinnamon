@@ -8,8 +8,8 @@
 
 const std = @import("std");
 const platform = @import("platform");
+const posix = platform.posix;
 const linux = platform.linux;
-const posix = std.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Trace = @import("../core/trace.zig");

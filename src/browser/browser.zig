@@ -5,10 +5,11 @@
 //! request over it, so no port is open and no page can reach the browser.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = @import("platform").linux;
-const posix = @import("platform").posix;
 const tools = @import("../tools/tools.zig");
 const decide = @import("../tools/decide.zig");
 const Trace = @import("../core/trace.zig");

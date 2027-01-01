@@ -1,6 +1,8 @@
 //! In-memory snapshots owned by one live pin. Record only after a successful
 //! local load. External resources referenced by the source are not captured.
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 
 pub const History = struct {
@@ -82,7 +84,7 @@ pub const History = struct {
         if (new_path.len == 0 or std.mem.findScalar(u8, new_path, 0) != null) return error.InvalidPath;
         const file = try std.Io.Dir.cwd().createFile(io, new_path, .{
             .exclusive = true,
-            .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600)),
+            .permissions = @fromBackingInt(@as(posix.mode_t, 0o600)),
         });
         defer file.close(io);
         try file.writeStreamingAll(io, bytes);

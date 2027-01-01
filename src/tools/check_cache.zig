@@ -16,6 +16,8 @@
 //! all have to match, before the run and again after it.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -107,7 +109,7 @@ const Fingerprint = struct {
         // way artifact.zig does: a file swapped for a FIFO between the
         // two can't stall the fingerprint.
         const file: Io.File = .{
-            .handle = std.posix.openat(Io.Dir.cwd().handle, path, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return error.NoCache,
+            .handle = posix.openat(Io.Dir.cwd().handle, path, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return error.NoCache,
             .flags = .{ .nonblocking = true },
         };
         defer file.close(f.io);

@@ -11,6 +11,8 @@
 //! catalogs. Plan usage changes by the minute and is applied at each launch.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const antigravity = @import("../provider/antigravity.zig");
@@ -108,8 +110,8 @@ const Picker = struct {
                 slot.* = null;
             };
             if (!waiting or p.now() >= deadline) return results;
-            var none: [0]std.posix.pollfd = .{};
-            _ = std.posix.poll(&none, poll_ms) catch {};
+            var none: [0]posix.pollfd = .{};
+            _ = posix.poll(&none, poll_ms) catch {};
         }
     }
 

@@ -3,6 +3,8 @@
 //! the answer to matter, and nothing ever waits for it.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Io = std.Io;
 const linux = @import("platform").linux;
 const tui = @import("tui");
@@ -76,9 +78,9 @@ pub fn confine(parent: i32, timeout_ms: u32) void {
 
 /// Ends this process after a while, whatever it's blocked on.
 pub fn limitTime(timeout_ms: u32) void {
-    std.posix.sigaction(.ALRM, &.{
-        .handler = .{ .handler = std.posix.SIG.DFL },
-        .mask = std.posix.sigemptyset(),
+    posix.sigaction(.ALRM, &.{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = posix.sigemptyset(),
         .flags = 0,
     }, null);
     // setitimer counts microseconds, whatever std calls the field.

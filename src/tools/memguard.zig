@@ -16,6 +16,7 @@ const Io = std.Io;
 const Env = std.process.Environ.Map;
 const Str = []const u8;
 const platform = @import("platform");
+const posix = platform.posix;
 const sandbox = @import("sandbox.zig");
 
 const mib: u64 = 1024 * 1024;

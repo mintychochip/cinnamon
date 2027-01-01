@@ -2,11 +2,12 @@
 //! `m.mcp` calls and the broker that holds the server for them.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Str = []const u8;
 const linux = @import("platform").linux;
-const posix = @import("platform").posix;
 const json = @import("../../core/json.zig");
 const field = @import("config.zig").field;
 

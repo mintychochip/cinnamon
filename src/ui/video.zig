@@ -1,7 +1,8 @@
 //! A silent, paced decoder. Socket backpressure bounds
 //! memory even when a modal covers the panel and the UI stops reading.
 const std = @import("std");
-const posix = @import("platform").posix;
+const platform = @import("platform");
+const posix = platform.posix;
 const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

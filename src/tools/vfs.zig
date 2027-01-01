@@ -1,4 +1,6 @@
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const attempts = @import("attempts.zig");
 const baseline = @import("vfs_baseline.zig");
 const forks = @import("vfs_fork.zig");
@@ -41,7 +43,7 @@ fn checkOwned(fd: linux.fd_t, kind: u16) !void {
 // NONBLOCK prevents a FIFO masquerading as metadata from stalling list.
 fn read(io: Io, dir: Io.Dir, name: Str, buf: []u8) !Str {
     const file: Io.File = .{
-        .handle = try std.posix.openat(dir.handle, name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0),
+        .handle = try posix.openat(dir.handle, name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0),
         .flags = .{ .nonblocking = true },
     };
     defer file.close(io);

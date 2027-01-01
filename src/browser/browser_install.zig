@@ -6,6 +6,8 @@
 //! and only that ID may start the native messaging host.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Trace = @import("../core/trace.zig");
@@ -109,7 +111,7 @@ const Install = struct {
         if (try s.read(key) != null) try argv.append(s.arena, try std.fmt.allocPrint(s.arena, "--pack-extension-key={s}", .{key}));
         _ = try std.process.run(s.arena, s.io, .{ .argv = argv.items, .timeout = .{ .duration = .{ .raw = .fromSeconds(pack_wait_s), .clock = .awake } } });
         if (try s.read(try s.at("extension.crx")) == null) return error.PackFailed;
-        try Io.Dir.cwd().setFilePermissions(s.io, key, @fromBackingInt(@as(std.posix.mode_t, 0o600)), .{});
+        try Io.Dir.cwd().setFilePermissions(s.io, key, @fromBackingInt(@as(posix.mode_t, 0o600)), .{});
         try config.save(s.io, try s.at("version"), version);
         try config.save(s.io, try s.at("digest"), &digest);
     }
@@ -122,7 +124,7 @@ const Install = struct {
             try found.append(s.arena, b);
         };
         if (found.items.len == 0) return s.problem("no Chrome, Chromium or Brave found; Firefox can't be driven this way", .{});
-        var dir = try Io.Dir.cwd().createDirPathOpen(s.io, s.dir, .{ .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o700)) });
+        var dir = try Io.Dir.cwd().createDirPathOpen(s.io, s.dir, .{ .permissions = @fromBackingInt(@as(posix.mode_t, 0o700)) });
         dir.close(s.io);
         s.pack(binary) catch |e| return s.problem("{s} couldn't pack the extension ({t})", .{ binary, e });
         const id = try crxId((try s.read(try s.at("extension.crx"))).?);
@@ -132,7 +134,7 @@ const Install = struct {
         const exe = link[0..try Io.Dir.cwd().readLink(s.io, "/proc/self/exe", &link)];
         const launcher = try s.at("host.sh");
         try config.save(s.io, launcher, try std.fmt.allocPrint(s.arena, "#!/bin/sh\nexec {s} --sairen-browser-host {s}\n", .{ try quoted(s.arena, exe), try quoted(s.arena, s.dir) }));
-        try Io.Dir.cwd().setFilePermissions(s.io, launcher, @fromBackingInt(@as(std.posix.mode_t, 0o700)), .{});
+        try Io.Dir.cwd().setFilePermissions(s.io, launcher, @fromBackingInt(@as(posix.mode_t, 0o700)), .{});
         const manifest = try std.json.Stringify.valueAlloc(s.arena, .{
             .name = host_name,
             .description = "Connects sairen to this browser",

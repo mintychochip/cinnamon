@@ -7,11 +7,12 @@
 //! never holds up a turn.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
 const linux = @import("platform").linux;
-const posix = @import("platform").posix;
 const tui = @import("tui");
 const change = @import("change.zig");
 const rename = @import("lsp_rename.zig");

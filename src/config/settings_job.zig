@@ -1,7 +1,8 @@
 //! Run the existing login and models commands without blocking the live
 //! composer on a browser callback, token refresh or catalog request.
 const std = @import("std");
-const posix = std.posix;
+const platform = @import("platform");
+const posix = platform.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const max_output_bytes = 4 * 1024 * 1024;

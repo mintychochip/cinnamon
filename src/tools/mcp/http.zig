@@ -3,11 +3,12 @@
 //! broker only hands out the session.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Str = []const u8;
 const http = std.http;
-const posix = std.posix;
 const config = @import("config.zig");
 const wire = @import("wire.zig");
 const deadline = @import("deadline.zig");

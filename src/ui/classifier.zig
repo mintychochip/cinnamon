@@ -6,7 +6,8 @@
 //! never adds these calls to its own conversation context.
 
 const std = @import("std");
-const posix = std.posix;
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Writer = std.Io.Writer;
@@ -489,7 +490,7 @@ pub const Classifier = struct {
         if (c.child) |*child| {
             // The serve loop catches SIGTERM and waits on stdin, so TERM
             // alone would leave kill() waiting forever for it.
-            if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+            if (child.id) |pid| posix.kill(pid, .KILL) catch {};
             child.kill(c.io);
             c.child = null;
         }

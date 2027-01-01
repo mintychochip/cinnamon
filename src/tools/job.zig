@@ -8,9 +8,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const posix = std.posix;
 
 const platform = @import("platform");
+const posix = platform.posix;
 const linux = platform.linux;
 
 const inbox = @import("../agent/inbox.zig");

@@ -10,6 +10,8 @@
 //! usually says nothing. Standard library only, so `bench/similar.zig` can
 //! run it over any tree.
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Str = []const u8;
@@ -411,16 +413,16 @@ pub const Project = struct {
     fn capture(a: Allocator, io: Io, argv: []const Str, clock: Clock) !Str {
         var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
         defer child.kill(io);
-        errdefer if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+        errdefer if (child.id) |pid| posix.kill(pid, .KILL) catch {};
         const fd = child.stdout.?.handle;
         var out: std.ArrayList(u8) = .empty;
         while (true) {
             const left = git_ms - clock.elapsed();
             if (left <= 0) return error.TooSlow;
-            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, @intCast(left)) == 0) return error.TooSlow;
+            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, @intCast(left)) == 0) return error.TooSlow;
             try out.ensureUnusedCapacity(a, 64 * 1024);
-            const n = try std.posix.read(fd, out.unusedCapacitySlice());
+            const n = try posix.read(fd, out.unusedCapacitySlice());
             if (n == 0) break;
             out.items.len += n;
             if (out.items.len > max_git_bytes) return error.TooBig;

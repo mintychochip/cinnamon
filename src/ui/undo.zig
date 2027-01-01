@@ -6,9 +6,10 @@
 //! done before anything else writes. One that isn't is no use to `/undo`.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const posix = std.posix;
 const Env = std.process.Environ.Map;
 const testing = std.testing;
 

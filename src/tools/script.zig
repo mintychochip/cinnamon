@@ -14,6 +14,7 @@ const Io = std.Io;
 const testing = std.testing;
 
 const platform = @import("platform");
+const posix = platform.posix;
 
 const inbox = @import("../agent/inbox.zig");
 const browser = @import("../browser/browser.zig");
@@ -2938,7 +2939,7 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         var compact_out: tools.CompactOutput = .{ .arena = arena, .limit = @max(limit, 1024) };
         var buf: [16 * 1024]u8 = undefined;
         while (true) {
-            const n = std.posix.read(0, &buf) catch break;
+            const n = posix.read(0, &buf) catch break;
             if (n == 0) break;
             try compact_out.feed(buf[0..n]);
         }

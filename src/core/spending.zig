@@ -23,6 +23,7 @@ const Goal = @import("../agent/goal.zig").Goal;
 const interrupt = @import("interrupt.zig");
 const Job = @import("../config/settings_job.zig").Job;
 const platform = @import("platform");
+const posix = platform.posix;
 const linux = platform.linux;
 
 pub const variable = "SAIREN_SPENDING";
@@ -316,7 +317,7 @@ const Ledger = struct {
         const file = try Io.Dir.cwd().createFile(io, &path(&id), .{
             .read = true,
             .exclusive = true,
-            .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600)),
+            .permissions = @fromBackingInt(@as(posix.mode_t, 0o600)),
         });
         var l: Ledger = .{ .id = id, .file = file, .ours = true };
         errdefer l.close(io);

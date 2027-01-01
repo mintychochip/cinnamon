@@ -5,6 +5,8 @@
 //! lock beside it, so two terminals can't overwrite each other's turns.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -17,8 +19,8 @@ const reload = @import("reload.zig");
 pub const keep_ms = 30 * std.time.ms_per_day;
 const max_title = 200;
 const head_bytes = 16 * 1024;
-const private_dir: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o700));
-const private_file: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600));
+const private_dir: Io.File.Permissions = @fromBackingInt(@as(posix.mode_t, 0o700));
+const private_file: Io.File.Permissions = @fromBackingInt(@as(posix.mode_t, 0o600));
 
 pub const Id = [16]u8;
 
