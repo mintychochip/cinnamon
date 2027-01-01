@@ -56,6 +56,16 @@ pub fn setPalette(palette: ?Palette) void {
     active_palette = palette;
 }
 
+/// Whether a theme palette is currently installed (truecolor or indexed).
+pub fn hasPalette() bool {
+    return active_palette != null;
+}
+
+/// Resolve a named or indexed colour through the active theme palette.
+pub fn resolveColor(color: Color) Color {
+    return resolve(color);
+}
+
 fn resolve(color: Color) Color {
     const palette = if (active_palette) |*p| p else return color;
     return switch (color) {

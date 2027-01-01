@@ -157,6 +157,8 @@ fn palette(t: *const Theme) tui.Palette {
         .{ tui.colors.running, t.orange }, // running subagents, output tokens
         .{ tui.colors.queued, t.yellow }, // queued tasks, a usage chart part
         .{ tui.colors.free_context, t.muted }, // free context
+        .{ tui.colors.panel_surface, t.surface }, // panel tile background
+        .{ tui.colors.panel_track, between(t.surface, between(t.surface, t.muted)) }, // bar tracks, subtle rules, pill active
         .{ tui.colors.prompt, between(t.text, t.muted) }, // the user's messages
         .{ tui.colors.festive_green, t.green }, // the banner's name
         .{ tui.colors.festive_red, t.red }, // the banner's greeting

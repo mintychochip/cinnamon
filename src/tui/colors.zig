@@ -28,6 +28,9 @@ pub const input_tokens = path;
 pub const output_tokens = running;
 pub const cache_tokens = command;
 pub const free_context = slot(240);
+/// Raised tile background and recessed bar/grid tracks for panels.
+pub const panel_surface = slot(236);
+pub const panel_track = slot(238);
 pub const chart_green = slot(78);
 pub const chart_red = slot(203);
 pub const chart_orange = slot(209);
