@@ -9,6 +9,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const testing = std.testing;
+
 const tools = @import("tools.zig");
 
 const max_file_bytes = 4 * 1024 * 1024;
@@ -619,6 +621,8 @@ const Hunk = struct {
     end: Anchor,
     middle: []const Anchor = &.{},
     body: []const []const u8,
+    move_after: ?Anchor = null,
+    moved: bool = false,
 };
 
 pub fn runPatch(arena: Allocator, io: Io, args: []const []const u8, content: []const u8) error{OutOfMemory}!tools.Result {
@@ -650,14 +654,31 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
     const first_lf = std.mem.findScalar(u8, raw_file, '\n') orelse 0;
     const crlf = first_lf > 0 and raw_file[first_lf - 1] == '\r';
 
-    // Validate all anchors before mutating anything.
+    // Lower each move to a paired removal and insertion against the same
+    // original file, so normal overlap and stale-anchor checks cover both.
+    var expanded: std.ArrayList(Hunk) = .empty;
     for (hunks) |h| {
+        try expanded.append(arena, h);
+        if (h.move_after) |dest| {
+            if (h.start.line > h.end.line or h.end.line > lines.len)
+                return tools.failure(arena, "invalid move range in {s}", .{path});
+            try expanded.append(arena, .{
+                .kind = .insert_after,
+                .start = dest,
+                .end = dest,
+                .body = lines[h.start.line - 1 .. h.end.line],
+                .moved = true,
+            });
+        }
+    }
+    const sorted = expanded.items;
+    for (sorted) |h| {
         if (h.kind == .insert_after and h.start.line == 0) continue;
         if (h.start.line == 0 or h.start.line > lines.len)
             return tools.failure(arena, "line {d} is out of range for {s} ({d} lines)", .{ h.start.line, path, lines.len });
         if (h.end.line < h.start.line or h.end.line > lines.len)
             return tools.failure(arena, "range {d}-{d} is out of range for {s} ({d} lines)", .{ h.start.line, h.end.line, path, lines.len });
-        if (check_every_line and h.end.line - h.start.line > h.middle.len + 1)
+        if (check_every_line and h.move_after == null and h.end.line - h.start.line > h.middle.len + 1)
             return tools.failure(arena, "every changed line needs its own LINE#hhhh anchor; list lines {d}-{d} separated by commas", .{ h.start.line, h.end.line });
         if (try checkAnchor(arena, path, lines, h.start)) |err_res| return err_res;
         for (h.middle) |middle| if (try checkAnchor(arena, path, lines, middle)) |err_res| return err_res;
@@ -667,7 +688,6 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
     }
 
     // Sort by line position and reject overlapping hunks.
-    const sorted = try arena.dupe(Hunk, hunks);
     std.mem.sort(Hunk, sorted, {}, struct {
         fn less(_: void, a: Hunk, b: Hunk) bool {
             if (a.start.line != b.start.line) return a.start.line < b.start.line;
@@ -701,7 +721,7 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
                 try out_lines.append(arena, .{ .text = lines[cursor - 1] });
             }
             for (h.body) |b| {
-                try out_lines.append(arena, .{ .text = b, .original = false });
+                try out_lines.append(arena, .{ .text = b, .original = h.moved });
                 added += 1;
             }
         } else {
@@ -755,8 +775,8 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
         .change = @import("change.zig").ofEdit(path, raw_file, buf.items, first, raw_file.len - first - suffix, buf.items.len - first - suffix),
         .text = try std.fmt.allocPrint(arena, "patched {s} ({d} hunk{s}, +{d}/-{d} lines, now {d} lines)", .{
             path,
-            sorted.len,
-            if (sorted.len == 1) "" else "s",
+            hunks.len,
+            if (hunks.len == 1) "" else "s",
             added,
             removed,
             out_lines.items.len,
@@ -792,6 +812,20 @@ fn parsePatch(arena: Allocator, content: []const u8) ![]Hunk {
             if (cur) |*c| {
                 if (c.header.kind == .delete and c.body.items.len > 0) return error.DeleteHasBody;
                 try hunks.append(arena, .{ .kind = c.header.kind, .start = c.header.start, .end = c.header.end, .middle = c.header.middle, .body = c.body.items });
+            }
+            if (std.mem.startsWith(u8, line, "@ move ")) {
+                const spec = line[7..];
+                const after = std.mem.find(u8, spec, " after ") orelse return error.BadHeader;
+                const dash = std.mem.findScalar(u8, spec[0..after], '-') orelse return error.BadHeader;
+                try hunks.append(arena, .{
+                    .kind = .delete,
+                    .start = try parseAnchor(spec[0..dash], false),
+                    .end = try parseAnchor(spec[dash + 1 .. after], false),
+                    .move_after = try parseAnchor(spec[after + 7 ..], true),
+                    .body = &.{},
+                });
+                cur = null;
+                continue;
             }
             const header = try parseHunkHeader(arena, std.mem.trim(u8, line[2..], " \t"));
             cur = .{ .header = header, .body = .empty };
@@ -1086,8 +1120,6 @@ fn runWaterfillImpl(arena: Allocator, io: Io, args: []const []const u8) !tools.R
 
 // -- Tests ------------------------------------------------------------------
 
-const testing = std.testing;
-
 const Tmp = struct {
     dir: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
@@ -1186,6 +1218,30 @@ test "m.patch validates hashes, rejects stale edits with fresh context, and appl
     try testing.expect(prepend.ok);
     const with_hdr = try Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(4096));
     try testing.expect(std.mem.startsWith(u8, with_hdr, "# header\na = 1\n"));
+}
+
+test "move patch reuses original lines and validates both ends and destination" {
+    var t: Tmp = .init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const path = try t.path("move.txt");
+    const initial = "one\r\ntwo\r\nthree\r\nfour";
+    try t.dir.dir.writeFile(testing.io, .{ .sub_path = "move.txt", .data = initial });
+    const move = try std.fmt.allocPrint(a, "@ move 1#{s}-3#{s} after 4#{s}\n", .{ &lineHash("one"), &lineHash("three"), &lineHash("four") });
+    for ([_][]const u8{
+        try std.fmt.allocPrint(a, "@ move 1#{s}-3#{s} after 4#{s}", .{ &lineHash("one"), &lineHash("two"), &lineHash("four") }),
+        try std.fmt.allocPrint(a, "@ move 1#{s}-3#{s} after 4#{s}", .{ &lineHash("one"), &lineHash("three"), &lineHash("two") }),
+        try std.fmt.allocPrint(a, "@ move 1#{s}-3#{s} after 2#{s}", .{ &lineHash("one"), &lineHash("three"), &lineHash("two") }),
+        try std.mem.concat(a, u8, &.{ move, "unexpected body\n" }),
+    }) |bad| {
+        try testing.expect(!(try runPatchMode(a, testing.io, &.{path}, bad, true)).ok);
+        try testing.expectEqualStrings(initial, try Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(4096)));
+    }
+    try testing.expect((try runPatchMode(a, testing.io, &.{path}, move, true)).ok);
+    try testing.expectEqualStrings("four\r\none\r\ntwo\r\nthree", try Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(4096)));
+    const back = try std.fmt.allocPrint(a, "@ move 2#{s}-4#{s} after 0", .{ &lineHash("one"), &lineHash("three") });
+    try testing.expect((try runPatchMode(a, testing.io, &.{path}, back, true)).ok);
+    try testing.expectEqualStrings(initial, try Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(4096)));
 }
 
 test "checked patches verify interior lines and preserve line endings" {

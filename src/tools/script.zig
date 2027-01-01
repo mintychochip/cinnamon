@@ -41,6 +41,8 @@ const web_search = @import("web_search.zig");
 
 const max_stdin_bytes = 16 * 1024 * 1024;
 
+const patch_description = "Use original LINE#hhhh anchors from read(hash:true). @ A#hhhh,B#hhhh replaces consecutive lines (list each); prefix - to delete. @ +A#hhhh inserts after A; +0 prepends. Move an inclusive block without retyping it: @ move A#hhhh-B#hhhh after C#hhhh (or after 0 to prepend), no body. All anchors checked before writing.";
+
 const definitions = [_]tools.Definition{
     .{ .name = "execute", .description = "Run one Bash script in the working directory, with the scheduling and workflow helpers (m.parallel, m.verify, m.agent, etc.) from the system prompt inlined. Put independent jobs in m.parallel rather than spending a turn on each. Use read, write, edit and patch directly for file operations. Returns the script's output, last 50KB.", .parameters =
     \\{"type":"object","properties":{"script":{"type":"string"},"timeout":{"type":"integer","description":"Seconds, default 120"},"mmd":{"type":"string","description":"Optional Mermaid flowchart detail to draw for the user above this call, only when branches or dependencies need a diagram; it doesn't run"}},"required":["script"]}
@@ -54,10 +56,10 @@ const definitions = [_]tools.Definition{
     .{ .name = "write", .description = "Create or overwrite a file, creating parent directories.", .parameters =
     \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}
     },
-    .{ .name = "edit", .description = "Replace old with new in a file. old must match exactly, whitespace included, and occur exactly once.", .parameters =
+    .{ .name = "edit", .description = "Replace the shortest unique exact old text with new. For distant changes use separate patch hunks; don't repeat unchanged code.", .parameters =
     \\{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}
     },
-    .{ .name = "patch", .description = "Patch lines using LINE#hhhh anchors from read with hash: true. A hunk header @ LINE#hhhh replaces a line; @ A#hhhh,B#hhhh lists consecutive lines; prefix with - to delete or use @ +LINE#hhhh to insert after a line. @ +0 prepends. Every replaced or deleted line must be checked. All hunks are validated before writing.", .parameters =
+    .{ .name = "patch", .description = patch_description, .parameters =
     \\{"type":"object","properties":{"path":{"type":"string"},"patch":{"type":"string"}},"required":["path","patch"]}
     },
 };
@@ -201,10 +203,10 @@ const catalog = blk: {
     entries[tools.natives.len + 9] = .{
         .name = "patch",
         .usage = "patch({path, patch})",
-        .description = "Patch lines using LINE#hhhh anchors from read with hash: true. A hunk header @ LINE#hhhh replaces a line; @ A#hhhh,B#hhhh lists consecutive lines; prefix with - to delete or use @ +LINE#hhhh to insert after a line. @ +0 prepends. Every replaced or deleted line must be checked. All hunks are validated before writing.",
+        .description = patch_description,
         .contract = "copy anchors from read(hash: true); one hash per replaced or deleted line; stale anchors fail without writing",
         .example = "patch({\"path\":\"a.zig\",\"patch\":\"@ 42#a3f1\\nconst timeout = 60;\\n\"})",
-        .concepts = "hashline hash anchored patch replace insert delete stale guard numbered lines edit multiple hunks",
+        .concepts = "hashline hash anchored patch replace insert delete move reorder block stale guard numbered lines edit multiple hunks",
         .arguments =
         \\{"type":"object","properties":{"path":{"type":"string"},"patch":{"type":"string"}},"required":["path","patch"]}
         ,
