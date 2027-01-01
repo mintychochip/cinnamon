@@ -31,16 +31,13 @@ of the files, so nothing they change reaches yours until it's merged.
 
 ## Install
 
-On Linux, x64 or arm64:
+On Linux x64 or arm64, download the matching archive from
+[Releases](https://github.com/mintychochip/cinnamon/releases), extract it, and
+keep `cmn` and `cinnamon` together on your `PATH`. Run `cmn login` to start.
+`npm install -g cinnamon-agent` works too, once that package is published.
 
-```sh
-npm install -g cinnamon-agent
-cmn login
-```
-
-Each [release](https://github.com/mintychochip/cinnamon/releases) also has the
-binaries on their own. There is no native Windows build, and the
-[macOS port](docs/macos.md) compiles but has never been run on a Mac.
+There is no native Windows build, and the [macOS port](docs/macos.md) compiles
+but has never been run on a Mac.
 
 To build it yourself you need Linux and Zig 0.17:
 
