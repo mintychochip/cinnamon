@@ -29,6 +29,7 @@
     "mcp-servers",
     "browser-and-terminal",
     "language-servers",
+    "autoresearch",
     "---How it works---",
     "architecture",
     "two-tools-and-where-the-turns-go",

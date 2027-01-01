@@ -1,0 +1,104 @@
+---
+title: "autoresearch"
+description: "Run a deterministic search over candidate configurations with `--search`, using proxy rankings, independent challenge gates, and optional paired samples."
+---
+
+## What autoresearch does
+
+`--search` plans the next run in a deterministic search over a finite grid of categorical combinations. It uses no model calls. Only full measurements train a policy or enter the archive. The result is a JSON plan.
+
+Put the directives below in `autoresearch.metrics`. They are append-only control records.
+
+## Define the grid
+
+```
+#axis backend zig c rust
+#axis scheduler fifo fair
+#point trial-a 0
+```
+
+- `#axis <name> <value>...` adds one axis. Up to 12 axes; each axis needs at least 2 unique values; names must be unique.
+- The whole grid can hold at most 4096 combinations.
+- `#point <name> <id>` maps a trial or proxy name to a grid position. IDs must be unique and within the grid.
+- When a grid is defined, every trial and every proxy must have a `#point`.
+- Do not add `#point` or `#policy` when there are no axes.
+
+## Choose the policy and limits
+
+```
+#policy population
+#budget 64
+#patience 10
+```
+
+- `#policy grid|population|surrogate` sets the strategy (default `grid`). Before any measurements, all policies pick the lowest available ID. `grid` continues in ID order. `population` and `surrogate` choose from full measurements; `surrogate` also weighs nearby measured points.
+- `#budget <n>` stops the search when that many trials are no longer pending (1 to 128, default 128).
+- `#patience <n>` stops the search after `n` consecutive full observations add no candidate that is undominated by earlier ones (1 to 128).
+
+## Rank candidates with proxies
+
+```
+#fidelity lower 0.25
+#proxy trial-a 3.2
+```
+
+- `#fidelity lower|higher <fraction>` sets the proxy ranking direction and the fraction to promote. Use it once; the fraction must be greater than 0 and at most 1.
+- `#proxy <name> <score>` must come after `#fidelity`. Names must be unique, must not start with `#`, and must not be `metric`; scores must be finite.
+- Promotion takes the top `ceil(fraction × number of proxies)` pending names, plus one pending name outside the top for exploration. It selects from the full proxy list, not only unmeasured entries.
+- The plan lists promoted names in `promote`.
+
+## Require independent challenges
+
+```
+#require unicode ASCII training corpus misses multibyte input
+#challenge trial-a unicode pass
+```
+
+- `#require <check> [reason]` declares a required check. Up to 32 checks; names must be unique and cannot match a metric name. Non-empty reason text is reported in blind spots.
+- `#challenge <candidate> <check> pass|fail` records one result. The candidate must exist in the current measurements, the check must be declared, and each candidate/check pair can be set once.
+- If any `#require` exists, only candidates with `pass` on every required check are approved. Missing or failed results are reported, and those candidates are excluded from `validated`.
+- `gates.blind_spots` automatically notes when there is only one metric, when no metric has a min or max bound, and when no independent challenge is required. It also includes requirement reasons.
+
+## Add paired samples
+
+```
+#sample trial-a 1 4
+#sample trial-b 3 3
+```
+
+- Each `#sample` line carries one value per metric, in metric order. The nth `#sample` for each eligible candidate must describe the same block, such as the same seed, case, or machine.
+- If any `#sample` is present, every eligible candidate needs at least 3 samples and the same count. Unknown candidates, missing or extra values, non-finite values, and misaligned counts are errors.
+- Without samples, removal requires point Pareto dominance and strict separation of the ±noise bands. An exact tie at zero noise does not block dominance.
+- With samples, removal also requires, for each metric, enough paired wins that the one-sided binomial probability of a strict win exceeds 1/2, with a 5% Bonferroni bound across all ordered eligible pairs. Ties count against the winner. This tests typical wins, not the size of wins.
+- The sample test assumes independent identically distributed blocks and a fixed comparison set and sample size, not repeated looks or adaptive reuse.
+- Summary rows alone determine hard-limit eligibility; samples cannot restore a candidate rejected there.
+
+## Trial provenance
+
+`autoresearch.metrics` is append-only. Use `#trial` to record lineage and `#result` to attach a measured row. Only measured rows enter tradeoff analysis. Older readers ignore these two records.
+
+- `#trial <name> <parents> <idea>` starts a trial. `<parents>` is a comma-separated list of already-measured trial names; unknown, unmeasured, or duplicate parents are rejected. The name must be unique, must not start with `#`, must not be `metric`, and cannot contain a comma. Idea text is required.
+- A `#result` record marks a pending trial as measured and records its row.
+- Legacy rows and the baseline need no `#trial` or `#result`.
+
+## Read the plan
+
+`--search` produces a JSON object with these fields:
+
+- `status`, `policy`, `size`, `attempted`, `measured`, `budget`, `stalled`
+- `pending`: trial names still pending
+- `next_id` and `config`: the chosen next grid position and its axis values
+- `promote`: proxy-ranked candidates to run
+- `archive`: candidate names surviving dominance confidence
+- `validated`: archive after challenge gates
+- `gates`: fidelity ranking, promotions, blind spots, required checks, missing results, failed results, and passed candidates
+
+Status values:
+
+- `PENDING`: one or more trials are still pending; `pending` lists them.
+- `EXHAUSTED`: every grid combination has been attempted.
+- `BUDGET`: the attempted count reached `#budget`.
+- `PLATEAU`: the stalled count reached `#patience`.
+- `SEARCH`: more work remains. Run `promote` if present; otherwise use `next_id` and `config`.
+- `SCREENED`: the grid is fully mapped, or there are no axes but a proxy ranking exists.
+- `ARCHIVE`: there are no axes and no proxy ranking, so there is nothing to search or screen.
