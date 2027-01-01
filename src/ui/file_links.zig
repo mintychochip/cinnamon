@@ -12,8 +12,14 @@ source_root: ?[]const u8,
 pub fn init(io: std.Io, home: ?[]const u8, exe: []const u8) Links {
     const bin = std.fs.path.dirname(exe) orelse "";
     const suffix = "/zig-out/bin";
-    const win_suffix = "\\zig-out\\bin";
-    const matched = std.mem.endsWith(u8, bin, suffix) or std.mem.endsWith(u8, bin, win_suffix);
+    const matched = bin.len >= suffix.len and blk: {
+        const tail = bin[bin.len - suffix.len ..];
+        for (tail, suffix) |a, b| {
+            const na = if (a == '\\') '/' else a;
+            if (na != b) break :blk false;
+        }
+        break :blk true;
+    };
     return .{ .io = io, .home = home, .source_root = if (matched) bin[0 .. bin.len - suffix.len] else null };
 }
 
