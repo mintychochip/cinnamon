@@ -3157,8 +3157,41 @@ if shutil.which("tmux"):
         check("a finished job starts a turn in an idle session",
               len(mock.requests) == 3 and mock.requests[2][0]["messages"][-1]["content"].endswith("compiled"), mock.requests[-1])
         collect(.3)
+        if shutil.which("timeout") or shutil.which("gtimeout"):
+            mock.reset([
+                execute("w1", "m.term watch login 12 'echo private-output; test -f verified'"),
+                reply("Waiting for verification."), reply("Verification received."),
+            ])
+            send("watch verification\r")
+            read_until("Waiting for verification.")
+            (tmp / "verified").touch()
+            read_until("Verification received.")
+            report = mock.requests[-1][0]["messages"][-1]["content"]
+            check("verification wakes an idle session once without forwarding check output",
+                  len(mock.requests) == 3 and report.endswith("check passed")
+                  and "private-output" not in report, report)
+        collect(.3)
         send("/quit\r")
         check("a session with a job exits cleanly", proc.wait(timeout=5) == 0)
+        if shutil.which("timeout") or shutil.which("gtimeout"):
+            mock.reset([
+                execute("w2", "m.term watch stuck 1 'sleep 30'\nm.inbox wait 5"),
+                execute("w3", "m.term watch broken 10 'exit 7'\nm.inbox wait 5"),
+                execute("w4", "m.term watch cancel 12 'echo $$ > probe.pid; exec sleep 10'\n"
+                              "for i in {1..50}; do test -s probe.pid && break; sleep .05; done\n"
+                              "m.term stop cancel\nsleep .5\n"
+                              "if ! kill -0 $(cat probe.pid) 2>/dev/null; then echo probe-stopped; fi"),
+                reply("Not verified."),
+            ])
+            r = run("-p", "check watcher failures", environ=term_env, timeout=20)
+            reports = [m["content"] for m in mock.requests[-1][0]["messages"]
+                       if m["role"] == "user" and "background job" in m["content"]]
+            check("a hung check times out and a permanent error stops immediately",
+                  r.returncode == 0 and len(reports) == 2 and "watch timed out" in reports[0]
+                  and "check failed with exit 7" in reports[1], reports)
+            check("stopping a watch terminates its active check",
+                  (tmp / "probe.pid").exists() and "probe-stopped" in mock.requests[-1][0]["messages"][-1]["content"],
+                  mock.requests[-1][0]["messages"][-1])
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         proc = spawn_tty(slave, [CINNAMON, "terminal", "job"], term_env)

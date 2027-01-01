@@ -8,11 +8,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const posix = std.posix;
+
 const platform = @import("platform");
 const linux = platform.linux;
-const posix = std.posix;
-const config = @import("../config/config.zig");
+
 const inbox = @import("../agent/inbox.zig");
+const config = @import("../config/config.zig");
 const Budget = @import("../core/spending.zig").Budget;
 const spending = @import("../core/spending.zig").variable;
 const term = @import("term.zig");
@@ -33,6 +35,7 @@ const output_poll_ms = 100;
 const Spec = struct {
     name: []const u8,
     command: []const u8,
+    watch_seconds: ?[]const u8 = null,
     /// The inbox directory and the agent in it to tell.
     dir: []const u8,
     agent: []const u8,
@@ -40,7 +43,7 @@ const Spec = struct {
     env: []const []const u8,
 };
 
-pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []const u8, pane: []const u8, rest: []const []const u8) !tools.Result {
+pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []const u8, pane: []const u8, rest: []const []const u8, watch_seconds: ?[]const u8) !tools.Result {
     const a = t.arena;
     const text = try std.mem.join(a, " ", rest);
     if (std.mem.trim(u8, text, " \t\r\n").len == 0) return tools.failure(a, "usage: m.term job NAME COMMAND", .{});
@@ -69,6 +72,7 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
     try config.save(t.io, path, try std.json.Stringify.valueAlloc(a, Spec{
         .name = name,
         .command = text,
+        .watch_seconds = watch_seconds,
         .dir = dir,
         .agent = agent,
         .env = env.items,
@@ -124,7 +128,7 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     try Io.Dir.cwd().deleteFile(io, args[0]);
 
     const started = Io.Clock.awake.now(io);
-    const outcome = if (execute(io, &env, spec.command)) |ended|
+    const outcome = if (execute(io, &env, spec)) |ended|
         try describe(arena, ended, @intCast(@max(0, started.durationTo(Io.Clock.awake.now(io)).toMilliseconds())))
     else |err|
         try std.fmt.allocPrint(arena, "couldn't start: {t}", .{err});
@@ -147,9 +151,14 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
 
 fn leaveToCommand(_: posix.SIG) callconv(.c) void {}
 
-fn execute(io: Io, env: *const std.process.Environ.Map, text: []const u8) !std.process.Child.Term {
+fn execute(io: Io, env: *const std.process.Environ.Map, spec: Spec) !std.process.Child.Term {
     // As in a script, `build | tail` fails when the build does.
-    var child = try std.process.spawn(io, .{ .argv = &.{ platform.bash(io), "-o", "pipefail", "-c", text }, .environ_map = env });
+    const bash = platform.bash(io);
+    const argv: []const []const u8 = if (spec.watch_seconds) |seconds|
+        &.{ bash, "-c", @embedFile("watch.bash"), "watch", seconds, spec.command }
+    else
+        &.{ bash, "-o", "pipefail", "-c", spec.command };
+    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env });
     return child.wait(io);
 }
 

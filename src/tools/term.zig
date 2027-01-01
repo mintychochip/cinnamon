@@ -7,18 +7,21 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+
 const platform = @import("platform");
 const linux = platform.linux;
-const tools = @import("tools.zig");
-const job = @import("job.zig");
+
 const spending = @import("../core/spending.zig").variable;
+const job = @import("job.zig");
+const tools = @import("tools.zig");
+
 const max_tmux_output = 4 * 1024 * 1024;
 const max_tmux_errors = 64 * 1024;
 const tmux_wait_s = 10;
 const default_wait_s = 30;
 const wait_poll_ms = 200;
 
-pub const usage = "m.term start NAME [COMMAND] | job NAME COMMAND | send NAME TEXT | key NAME KEY... | read NAME [LINES] | wait NAME [TEXT [SECONDS]] | list | stop NAME";
+pub const usage = "m.term start NAME [COMMAND] | job NAME COMMAND | watch NAME SECONDS CHECK | send NAME TEXT | key NAME KEY... | read NAME [LINES] | wait NAME [TEXT [SECONDS]] | list | stop NAME";
 const session_format = "#{session_name}\t#{?session_attached,shared with the user,detached}\t#{pane_current_command}\t#{pane_current_path}#{?@cinnamon_job,\tjob #{@cinnamon_job},}";
 
 pub const Tmux = struct {
@@ -71,7 +74,7 @@ pub fn runCli(arena: Allocator, io: Io, env: *const std.process.Environ.Map, arg
 fn command(t: Tmux, script_env: *const std.process.Environ.Map, args: []const []const u8) !tools.Result {
     const a = t.arena;
     if (args.len == 0) return tools.failure(a, "usage: {s}", .{usage});
-    const verb = std.meta.stringToEnum(enum { job, start, send, key, read, wait, list, stop }, args[0]) orelse
+    const verb = std.meta.stringToEnum(enum { job, watch, start, send, key, read, wait, list, stop }, args[0]) orelse
         return tools.failure(a, "usage: {s}", .{usage});
     if (verb == .list) {
         const r = try t.run(&.{ "list-sessions", "-F", session_format });
@@ -82,12 +85,18 @@ fn command(t: Tmux, script_env: *const std.process.Environ.Map, args: []const []
     const rest = args[2..];
     // `=` asks for this exact session; the colon makes it a pane target.
     const pane = try std.fmt.allocPrint(a, "={s}:", .{name});
-    if (verb == .job) return job.start(t, script_env, name, pane, rest);
+    if (verb == .job) return job.start(t, script_env, name, pane, rest, null);
+    if (verb == .watch) {
+        const seconds = if (rest.len == 2) std.fmt.parseInt(u16, rest[0], 10) catch 0 else 0;
+        if (seconds == 0 or std.mem.trim(u8, rest[1], " \t\r\n").len == 0)
+            return tools.failure(a, "usage: m.term watch NAME SECONDS 'CHECK' (1-65535 seconds)", .{});
+        return job.start(t, script_env, name, pane, rest[1..], try std.fmt.allocPrint(a, "{d}", .{seconds}));
+    }
     const found = if (verb != .start) try t.run(&.{ "has-session", "-t", pane, ";", "show-options", "-qv", "-t", pane, limit_option }) else null;
     if (found) |r| if (!r.term.success())
         return tools.failure(a, "no terminal \"{s}\"; see m.term list, or start it", .{name});
     switch (verb) {
-        .list, .job => unreachable,
+        .list, .job, .watch => unreachable,
         .start => {
             // What it starts still counts toward this run's limit.
             const ids = script_env.get(spending) orelse "";

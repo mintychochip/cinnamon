@@ -337,4 +337,16 @@ Its name can be used again once it's done. Stopping a job sends no report, and
 neither does one whose agent has exited. A headless run doesn't wait for its
 jobs unless the model does, with `m.inbox wait`.
 
+For a sign-in command that waits for browser approval, use `m.term job` and
+let the process report its exit. If the process returns before verification,
+`m.term watch login 300 'test -f verified'` checks a readiness signal instead.
+Use a read-only Bash check for the intended session, not the sign-in action
+itself. Exit 0 means ready, 1 retries after two seconds, and any other status
+ends the watch as an error. The deadline in seconds covers even a stuck check
+and requires `timeout` or `gtimeout` from coreutils. Check output is discarded.
+
+Like a job, the watch sends one result and wakes an idle session. You don't
+need to type “done”. A timeout or error isn't verification, and a successful
+check doesn't approve a later action. `m.term stop login` cancels silently.
+
 The model hears about each only on machines that have it.
