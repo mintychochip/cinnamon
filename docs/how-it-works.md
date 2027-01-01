@@ -79,9 +79,9 @@ redirections and stateful commands stay with Bash from the start.
   (C, POSIX or C.UTF-8). Long listings and other locales use system `ls`.
 - Zig workers handle literal `grep`, `cat`, `head`, `tail`, `wc`, numeric
   `sed -n` print ranges, bytewise `sort`, `uniq` and `cut` (one field, or
-  `-b` and `-c` lists) on small regular files (128 KiB total). `cut -c`
+  `-b` and `-c` lists) on small regular files (128 KiB total; `grep` reads up to 1 MiB). `cut -c`
   declines non-ASCII input. `grep` lives in `src/tools/fast/grep`.
-- `grep -E` covers a small linear-time subset of extended expressions, and
+- `grep` patterns with `.`, and `grep -E`, cover a small linear-time subset of extended expressions, and
   `grep -r` searches one directory in GNU's order with bounded files and
   output. Anything uncertain goes to system `grep`.
 - `find` handles one starting directory with `-name`, `-path`, `-type`,

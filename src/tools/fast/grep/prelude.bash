@@ -33,18 +33,18 @@ __cinnamon_grep_supported() {
     [[ -f $__cinnamon_grep_path ]] || return 1
   fi
     [[ $__cinnamon_grep_path != - && $__cinnamon_grep_pattern != *$'\n'* &&
-       ( $__cinnamon_grep_flags == *[FE]* || $__cinnamon_grep_pattern != *[.\*\[\\]* ) ]]
+       ( $__cinnamon_grep_flags == *[FE]* || $__cinnamon_grep_pattern != *[\*\[\\]* ) ]]
 }
 grep() {
   case $- in *x*) { local -; set +x; } 2>/dev/null ;; esac
   if (( $# < 2 )) || ! __cinnamon_system grep; then command grep "$@"; return; fi
   # Skip the option walk for pattern/file and one simple flag group.
   if (( $# == 2 )); then
-    case $1 in -?*|*[.\*\[\\$'\n']*) command grep "$@"; return ;; esac
+    case $1 in -?*|*[\*\[\\$'\n']*) command grep "$@"; return ;; esac
     if [[ $2 == -* || ! -f $2 ]]; then command grep "$@"; return; fi
   elif (( $# == 3 )) && [[ $1 == -?* && $1 != -*[!nFqclLiv]* ]]; then
     if [[ $2 == -?* || $3 == -* || ! -f $3 || $2 == *$'\n'* ||
-          ( $1 != *F* && $2 == *[.\*\[\\]* ) ]]; then
+          ( $1 != *F* && $2 == *[\*\[\\]* ) ]]; then
       command grep "$@"; return
     fi
   elif ! __cinnamon_grep_supported "$@"; then

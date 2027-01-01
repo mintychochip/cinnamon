@@ -14,14 +14,48 @@ const file_commands = [_][]const u8{ "ls", "cat", "head", "tail", "wc", "sed", "
 /// or scheduling functions. Bash still runs the unmodified script: only its
 /// builtin cd can update PWD, OLDPWD, CDPATH and logical symlink state.
 pub fn simple(script: []const u8) bool {
-    if (mem.findNone(u8, script, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./,:+- \t\n;&|\"'") != null) return false;
-    var commands = mem.tokenizeAny(u8, script, ";&|\n");
-    while (commands.next()) |command| {
-        var words = mem.tokenizeAny(u8, command, " \t");
-        const name = words.next() orelse continue;
-        for (file_commands ++ .{ "cd", "pwd", "grep", "basename", "dirname" }) |known| {
-            if (mem.eql(u8, name, known)) break;
-        } else return false;
+    var i: usize = 0;
+    var named = false;
+    while (i < script.len) {
+        const c = script[i];
+        switch (c) {
+            ';', '&', '|', '\n' => {
+                named = false;
+                i += 1;
+            },
+            ' ', '\t' => i += 1,
+            else => {
+                // The two redirections scripts use to tidy errors.
+                for ([_][]const u8{ "2>/dev/null", "2>&1" }) |redirect| {
+                    if (!mem.startsWith(u8, script[i..], redirect)) continue;
+                    const after = i + redirect.len;
+                    if (after != script.len and mem.findScalar(u8, " \t\n;&|", script[after]) == null) continue;
+                    i = after;
+                    break;
+                } else {
+                    // One word, which may join quoted and bare parts.
+                    var end = i;
+                    while (end < script.len and mem.findScalar(u8, " \t\n;&|", script[end]) == null) {
+                        const q = script[end];
+                        if (q == '\'' or q == '"') {
+                            const close = mem.findScalarPos(u8, script, end + 1, q) orelse return false;
+                            // Double quotes still expand; single quotes never do.
+                            if (q == '"' and mem.findAny(u8, script[end + 1 .. close], "\\$`!") != null) return false;
+                            end = close + 1;
+                        } else if (std.ascii.isAlphanumeric(q) or mem.findScalar(u8, "_./,:+-", q) != null) {
+                            end += 1;
+                        } else return false;
+                    }
+                    if (!named) {
+                        for (file_commands ++ .{ "cd", "pwd", "grep", "basename", "dirname", "echo", "true" }) |known| {
+                            if (mem.eql(u8, script[i..end], known)) break;
+                        } else return false;
+                        named = true;
+                    }
+                    i = end;
+                }
+            },
+        }
     }
     return true;
 }
@@ -96,6 +130,14 @@ test "only literal navigation and inspection skip the helper library" {
     try std.testing.expect(simple("cd src && ls -A; pwd\ncd -"));
     try std.testing.expect(simple("grep -n 'two words' data | head -n 3"));
     try std.testing.expect(simple("sed -n '1,20p' file"));
+    try std.testing.expect(simple("find src -name '*.zig'; grep -E 'a|$(b); m.read' f"));
+    try std.testing.expect(!simple("grep \"$x\" f"));
+    try std.testing.expect(!simple("grep 'open f"));
+    try std.testing.expect(simple("ls x 2>/dev/null || true; echo ---; grep a f 2>&1"));
+    try std.testing.expect(!simple("ls > f"));
+    try std.testing.expect(!simple("ls 2>/dev/nullx"));
+    try std.testing.expect(!simple("ls 2>file"));
+    try std.testing.expect(!simple("cat *.zig"));
     try std.testing.expect(!simple("cat f | m.read main.zig"));
     try std.testing.expect(!simple("cd src && m.read main.zig"));
     try std.testing.expect(!simple("cd $(m.agent choose)"));

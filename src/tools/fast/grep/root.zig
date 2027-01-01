@@ -29,6 +29,8 @@ const Search = struct {
     recursive: bool = false,
     /// Compiled by the caller when `extended`; `pattern` is then its source.
     re: ?*Regex = null,
+    /// A basic pattern run on the regex engine because it uses `.`.
+    basic: bool = false,
     /// The `path:` prefix of a recursive search.
     label: ?[]const u8 = null,
 
@@ -96,11 +98,14 @@ const Search = struct {
         if (mem.eql(u8, file, "-") or mem.findScalar(u8, needle, '\n') != null) return null;
         var anchor_start = false;
         var anchor_end = false;
+        const basic = !fixed and !extended and mem.findScalar(u8, needle, '.') != null;
         if (recursive and (quiet or counting or invert or listing == false or
             before != null or after != null or both != null)) return null;
-        if (extended) {
+        if (extended or basic) {
             var re: Regex = undefined;
-            if (fixed or !re.compile(needle, ignore_case)) return null;
+            var buf: [max_basic * 2]u8 = undefined;
+            const source = if (basic) asExtended(needle, &buf) orelse return null else needle;
+            if (fixed or !re.compile(source, ignore_case)) return null;
         } else if (!fixed) {
             if (mem.startsWith(u8, needle, "^")) {
                 anchor_start = true;
@@ -128,9 +133,34 @@ const Search = struct {
             .invert = invert,
             .anchor_start = anchor_start,
             .anchor_end = anchor_end,
-            .extended = extended,
+            .extended = extended or basic,
+            .basic = basic,
             .recursive = recursive,
         };
+    }
+
+    const max_basic = 64;
+
+    /// The extended spelling of a basic pattern whose only operators are `.`
+    /// and anchors at the two ends.
+    fn asExtended(needle: []const u8, buf: *[max_basic * 2]u8) ?[]const u8 {
+        if (needle.len > max_basic) return null;
+        var n: usize = 0;
+        for (needle, 0..) |c, i| {
+            switch (c) {
+                '*', '[', '\\' => return null,
+                '^' => if (i != 0) return null,
+                '$' => if (i + 1 != needle.len) return null,
+                '(', ')', '+', '?', '|', '{', '}' => {
+                    buf[n] = '\\';
+                    n += 1;
+                },
+                else => {},
+            }
+            buf[n] = c;
+            n += 1;
+        }
+        return buf[0..n];
     }
 
     fn emit(s: Search, out: *Io.Writer, number: usize, line: []const u8, match: bool) !void {
@@ -400,7 +430,9 @@ fn execute(io: Io, env: *const std.process.Environ.Map, args: []const []const u8
         // Classes and ranges were only checked against these locales.
         const collate = env.get("LC_ALL") orelse env.get("LC_COLLATE") orelse env.get("LANG") orelse "C";
         if (!knownLocale(locale) or !knownLocale(collate)) return fallback;
-        if (!re.compile(search.pattern, search.ignore_case)) return fallback;
+        var buf: [Search.max_basic * 2]u8 = undefined;
+        const source = if (search.basic) Search.asExtended(search.pattern, &buf) orelse return fallback else search.pattern;
+        if (!re.compile(source, search.ignore_case)) return fallback;
         search.re = &re;
     }
 
@@ -410,15 +442,16 @@ fn execute(io: Io, env: *const std.process.Environ.Map, args: []const []const u8
     if (search.recursive) return recurse(io, search, utf8, out, stdout);
     // Don't open a FIFO, even briefly: the writer might have only one reader.
     const stat = cwd.statFile(io, search.path, .{}) catch return fallback;
-    if (stat.kind != .file or stat.size > max_size) return fallback;
+    if (stat.kind != .file or stat.size > tree.limits.file) return fallback;
     if (stdout) |output| {
         const dest = output.stat(io) catch return fallback;
         if (dest.kind == .file and dest.inode == stat.inode) return fallback;
     }
     const file = cwd.openFile(io, search.path, .{}) catch return fallback;
     defer file.close(io);
-    var buf: [max_size + 1]u8 = undefined;
-    const n = file.readPositionalAll(io, buf[0 .. stat.size + 1], 0) catch return fallback;
+    const buf = std.heap.page_allocator.alloc(u8, @intCast(stat.size + 1)) catch return fallback;
+    defer std.heap.page_allocator.free(buf);
+    const n = file.readPositionalAll(io, buf, 0) catch return fallback;
     const bytes = buf[0..n];
     if (n != stat.size) return fallback;
     if (!search.reads(bytes, utf8)) return fallback;
@@ -506,7 +539,9 @@ test "overlapping context isn't printed twice and a miss returns one" {
 test "grep declines syntax and inputs it couldn't reproduce before output" {
     try testing.expect(Search.parse(&.{ "^-", "f" }) != null);
     try testing.expect(Search.parse(&.{ "^$", "f" }) == null);
-    try testing.expect(Search.parse(&.{ "a.c", "f" }) == null);
+    try testing.expect(Search.parse(&.{ "a.c", "f" }).?.basic);
+    try testing.expect(Search.parse(&.{ "a.c*", "f" }) == null);
+    try testing.expect(Search.parse(&.{ "a.^c", "f" }) == null);
     try testing.expect(Search.parse(&.{"^-"}) == null);
     try testing.expect(Search.parse(&.{ "-rn", "hit", "." }) != null);
     try testing.expect(Search.parse(&.{ "-rc", "hit", "." }) == null);
