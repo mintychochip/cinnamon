@@ -366,9 +366,9 @@ fn touchesTests(arena: Allocator, path: Str, file: File, runs: *const std.array_
 
 /// Whether a file is a test, or something tests read, by its path alone.
 pub fn isTestPath(arena: Allocator, path: Str) !bool {
-    const name = std.fs.path.basenamePosix(path);
+    const name = std.fs.path.basename(path);
     if (try isTestName(arena, name)) return true;
-    var folders = std.mem.splitScalar(u8, path[0 .. path.len - name.len], '/');
+    var folders = std.mem.splitAny(u8, path[0 .. path.len - name.len], "/\\");
     while (folders.next()) |folder| if (isTestFolder(folder)) return true;
     return false;
 }

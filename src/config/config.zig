@@ -1,5 +1,7 @@
 //! Files in the user's sairen configuration directory.
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -10,7 +12,7 @@ pub fn path(arena: Allocator, env: *const std.process.Environ.Map, comptime name
     return std.fmt.allocPrint(arena, "{s}/.config/sairen/" ++ name, .{home});
 }
 
-const private: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600));
+const private: Io.File.Permissions = @fromBackingInt(@as(posix.mode_t, 0o600));
 
 /// A migrated config directory may be a symlink. Open it normally first:
 /// createDirPath rejects a symlink as its final component with NotDir.

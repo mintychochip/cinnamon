@@ -1,6 +1,8 @@
 //! Interactive sairen session: local commands and agent turns.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
@@ -1239,7 +1241,7 @@ pub const Connection = struct {
                 if (interrupt.requested()) return false;
                 // The renewal prints nothing to stdout, so the pipe wakes this
                 // when it ends. The second slot is the composer's.
-                var fds: [2]std.posix.pollfd = @splat(.{ .fd = c.renewal.?.child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 });
+                var fds: [2]posix.pollfd = @splat(.{ .fd = platform.fdOfHandle(c.renewal.?.child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 });
                 try agent.out.poll(&fds, renewal_poll_ms);
             }
         }
@@ -1381,8 +1383,8 @@ pub const Connection = struct {
                 c.dropWindowJob(gpa, agent);
                 return;
             }
-            var none: [0]std.posix.pollfd = .{};
-            _ = try std.posix.poll(&none, window_poll_ms);
+            var none: [0]posix.pollfd = .{};
+            _ = try posix.poll(&none, window_poll_ms);
         }
         // A silent endpoint keeps its child: the meter's poll collects it
         // if it ever answers, and drops it at its own deadline.

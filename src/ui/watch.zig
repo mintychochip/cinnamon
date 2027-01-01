@@ -8,8 +8,8 @@
 
 const std = @import("std");
 const platform = @import("platform");
+const posix = platform.posix;
 const linux = platform.linux;
-const posix = std.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Trace = @import("../core/trace.zig");
@@ -170,7 +170,7 @@ fn writeAll(to: i32, bytes: []const u8) bool {
 fn openBrowser(arena: Allocator, io: Io, url: []const u8) ?linux.pid_t {
     const argv = @import("../core/optional_tool.zig").argv(arena, io, &.{ platform.open_command, url }) catch return null;
     const child = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return null;
-    return child.id;
+    return platform.fdOfHandle(child.id);
 }
 
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, open: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
@@ -235,7 +235,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
         try s.reap();
         fds.clearRetainingCapacity();
         try fds.append(gpa, .{ .fd = inbox, .events = posix.POLL.IN, .revents = 0 });
-        try fds.append(gpa, .{ .fd = listener.socket.handle, .events = posix.POLL.IN, .revents = 0 });
+        try fds.append(gpa, .{ .fd = platform.fdOfHandle(listener.socket.handle), .events = posix.POLL.IN, .revents = 0 });
         for (s.clients.items) |client| try fds.append(gpa, .{ .fd = client.fd, .events = posix.POLL.IN, .revents = 0 });
         if (try posix.poll(fds.items, poll_ms) == 0) continue;
         // Backwards, since dropping one moves the last into its place.
@@ -253,9 +253,9 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
         if (fds.items[1].revents != 0) {
             const stream = listener.accept(io) catch continue;
             const wait: linux.timeval = .{ .sec = 1, .usec = 0 };
-            _ = linux.setsockopt(stream.socket.handle, linux.SOL.SOCKET, linux.SO.SNDTIMEO, @ptrCast(&wait), @sizeOf(linux.timeval));
+            _ = linux.setsockopt(platform.fdOfHandle(stream.socket.handle), linux.SOL.SOCKET, linux.SO.SNDTIMEO, @ptrCast(&wait), @sizeOf(linux.timeval));
             if (s.clients.items.len >= 64) s.drop(0);
-            try s.clients.append(gpa, .{ .fd = stream.socket.handle });
+            try s.clients.append(gpa, .{ .fd = platform.fdOfHandle(stream.socket.handle) });
         }
     }
 }

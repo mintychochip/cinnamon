@@ -2,6 +2,8 @@
 //! The whole listing is built before the first byte is written, so anything
 //! unexpected can still decline with 125.
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Io = std.Io;
 const mem = std.mem;
 const Env = std.process.Environ.Map;
@@ -270,8 +272,9 @@ pub fn stage(io: Io, env: *const Env, args: []const []const u8, out: *Io.Writer)
 
 pub fn run(arena: mem.Allocator, io: Io, env: *const Env, args: []const []const u8) u8 {
     // A closed stdout would be reused by the first directory we open.
-    const flags = std.posix.system.fcntl(1, std.posix.F.GETFD, @as(usize, 0));
-    if (std.posix.errno(flags) != .SUCCESS) return fallback;
+    const linux = @import("platform").linux;
+    const flags = linux.fcntl(1, linux.F.GETFD, @as(usize, 0));
+    if (posix.errno(flags) != .SUCCESS) return fallback;
     const stdout = Io.File.stdout();
     // GNU quotes names on a terminal, and reports device errors its own way.
     if (stdout.isTty(io) catch return fallback) return fallback;
@@ -330,6 +333,7 @@ test "find bracket and wildcard matching" {
 }
 
 test "find matches GNU find byte for byte" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // Linux-only GNU find parity test
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

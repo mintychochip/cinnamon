@@ -1,4 +1,6 @@
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Writer = std.Io.Writer;
 
 const linux = @import("platform").linux;
@@ -696,7 +698,7 @@ pub const Output = struct {
             if (o.composer) |ed| while (o.tty.typing.pending() and ed.queued == null and ed.pending.items.len == 0 and !@import("../core/interrupt.zig").requested()) {
                 const left = end - tui.session.milliseconds();
                 if (left <= 0) break;
-                var fds: [1]std.posix.pollfd = undefined;
+                var fds: [1]posix.pollfd = undefined;
                 o.poll(&fds, @intCast(left)) catch return error.WriteFailed;
                 if (fds[0].revents != 0) break;
             };
@@ -1472,15 +1474,15 @@ pub const Output = struct {
 
     /// Reserve the last poll slot for the composer. A local command or
     /// EOF stops watching stdin until readLine can handle it.
-    pub fn poll(o: *Output, fds: []std.posix.pollfd, timeout_ms: i32) !void {
+    pub fn poll(o: *Output, fds: []posix.pollfd, timeout_ms: i32) !void {
         const ed = o.composer.?;
         const input = &fds[fds.len - 1];
-        input.* = .{ .fd = if (ed.queued == null or ed.modalActive()) ed.input_fd else -1, .events = std.posix.POLL.IN, .revents = 0 };
+        input.* = .{ .fd = if (ed.queued == null or ed.modalActive()) ed.input_fd else -1, .events = posix.POLL.IN, .revents = 0 };
         // Bound the existing wait, never the tool deadline. Check the
         // clock even on readable fds: a noisy child may never time out.
         const next = o.tty.nextFrame();
         const left: i32 = @intCast(@max(0, next - tui.session.milliseconds()));
-        _ = try std.posix.poll(fds, if (timeout_ms < 0) left else @min(left, timeout_ms));
+        _ = try posix.poll(fds, if (timeout_ms < 0) left else @min(left, timeout_ms));
         if (o.background) |b| b.run(b.ctx);
         o.pumpClassifier() catch {};
         if (input.revents != 0 or tui.session.milliseconds() >= next) {
@@ -3158,6 +3160,9 @@ pub const Output = struct {
             var rest = url["file://".len..];
             if (std.mem.startsWith(u8, rest, "localhost/")) rest = rest["localhost".len..];
             if (!std.mem.startsWith(u8, rest, "/")) return null;
+            if (comptime platform.is_windows) {
+                if (rest.len >= 3 and std.ascii.isAlphabetic(rest[1]) and rest[2] == ':') rest = rest[1..];
+            }
             if (rest.len > buf.len) return null;
             @memcpy(buf[0..rest.len], rest);
             break :blk std.Uri.percentDecodeInPlace(buf[0..rest.len]);
@@ -5414,7 +5419,7 @@ test "driving a browser shows above the composer until the turn settles it" {
     var plain_buf: [16384]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -6955,20 +6960,22 @@ test "local links open folders and table cells, and dead links lose their underl
     const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
     var out: Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = t.allocator, .composer = &ed };
     defer o.deinit();
     o.tty.screen_override = .{ .cols = 110, .rows = 24 };
     o.file_links = @import("file_links.zig").init(t.io, root, try std.fs.path.join(a, &.{ root, "zig-out/bin/cin" }));
-    const text = try std.fmt.allocPrint(a, "- [src/]({s}/src) and [folder](src/example-dir) and [gone](~/src/no-file.zig) and <mailto:a@example.org>\n\n| Place | What |\n|---|---|\n| [table folder](~/src/table-dir) | [table file](~/src/table-test.zig) |\n", .{root});
+    const root_uri = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, a, root, "\\", "/") else root;
+    const text = try std.fmt.allocPrint(a, "- [src/]({s}/src) and [folder](src/example-dir) and [gone](~/src/no-file.zig) and <mailto:a@example.org>\n\n| Place | What |\n|---|---|\n| [table folder](~/src/table-dir) | [table file](~/src/table-test.zig) |\n", .{root_uri});
     try o.emit(.{ .text = text });
     try o.emit(.done);
     // The bullet's folders and both table cells reach the terminal as
     // real targets, not just as underlined words.
+    const file_scheme = if (comptime platform.is_windows) "file:///" else "file://";
     for ([_][]const u8{ "src", "src/example-dir", "src/table-dir", "src/table-test.zig" }) |name| {
-        const osc = try std.fmt.allocPrint(a, "\x1b]8;;file://{s}/{s}\x1b\\", .{ root, name });
+        const osc = try std.fmt.allocPrint(a, "\x1b]8;;{s}{s}/{s}\x1b\\", .{ file_scheme, root_uri, name });
         try t.expect(std.mem.find(u8, out.written(), osc) != null);
     }
     for ([_][]const u8{ "gone", "a@example.org" }) |label| {
@@ -6989,7 +6996,7 @@ test "local links open folders and table cells, and dead links lose their underl
     } else return error.TestUnexpectedResult;
     const bytes = try o.itemBytes(70, entry.item);
     for ([_][]const u8{ "src/table-dir", "src/table-test.zig" }) |name| {
-        const osc = try std.fmt.allocPrint(a, "\x1b]8;;file://{s}/{s}\x1b\\", .{ root, name });
+        const osc = try std.fmt.allocPrint(a, "\x1b]8;;{s}{s}/{s}\x1b\\", .{ file_scheme, root_uri, name });
         try t.expect(std.mem.find(u8, bytes, osc) != null);
     }
     const frame = o.canvasOf();
@@ -7005,7 +7012,7 @@ test "hover highlights web links once and restores the text pointer on leave" {
     const t = std.testing;
     var buf: [8192]u8 = undefined;
     var out = Writer.fixed(&buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     ed.mouse(true);
@@ -7032,7 +7039,7 @@ test "scrolling uploads a picture once, until a clear or the budget drops it" {
     const t = std.testing;
     var out: Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var pic: tui.Picture = .{ .gpa = t.allocator, .graphics = true, .id = 1234, .raster = .{
@@ -7094,7 +7101,7 @@ test "wheel scroll keeps pointer coordinates aligned across wrapped rows" {
     const t = std.testing;
     var buf: [16384]u8 = undefined;
     var out = Writer.fixed(&buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     ed.mouse(true);
@@ -7157,7 +7164,7 @@ test "folding a card in the scrolled view ends browsing when nothing is left to 
     const t = std.testing;
     var buf: [65536]u8 = undefined;
     var out = Writer.fixed(&buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = t.allocator, .composer = &ed };
@@ -7198,7 +7205,7 @@ test "plan step details unfold by click and stay folded after resize" {
     const testing = std.testing;
     var out_buf: [8192]u8 = undefined;
     var out = Writer.fixed(&out_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = testing.allocator, .composer = &ed };
@@ -7230,7 +7237,7 @@ test "a shell row shows its title, actions and output, and unfolds by click" {
     const testing = std.testing;
     var out_buf: [32768]u8 = undefined;
     var out = Writer.fixed(&out_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = testing.allocator, .composer = &ed };
@@ -7451,7 +7458,7 @@ test "the composer's progress line follows the task list to 100% and back to not
     var plain_buf: [65536]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -7662,7 +7669,7 @@ test "running tasks animate from pictures the terminal already holds" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var pictures = tui.Pictures.init(testing.allocator, true);
@@ -7740,7 +7747,7 @@ test "browser globe uploads read and act frames once and falls back when idle" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var pictures = tui.Pictures.init(testing.allocator, true);
@@ -7782,7 +7789,7 @@ test "todo panel respects row budgets across normal, short, tiny, resized, and h
     var plain_buf: [65536]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -8288,7 +8295,7 @@ test "panel clicks switch views and retain the tab across a wider journal replay
     var out_buf: [32768]u8 = undefined;
     var plain_buf: [32768]u8 = undefined;
     var out = Writer.fixed(&out_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     ed.term.options.mouse = true;
@@ -8408,7 +8415,7 @@ test "comparison notes unfold by click, redraw what follows and stay open on res
     var out_buf: [32768]u8 = undefined;
     var plain_buf: [32768]u8 = undefined;
     var out = Writer.fixed(&out_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     ed.term.options.mouse = true;
@@ -8496,7 +8503,7 @@ test "headless failures name the diagnostic, not the first useful line" {
 
 /// An editor on a pipe instead of a terminal, framed the way interactive
 /// frames it. The caller keeps the pipe's write end for typeahead.
-fn testComposer(w: *Writer, fds: *[2]std.posix.fd_t) tui.Editor {
+fn testComposer(w: *Writer, fds: *[2]posix.fd_t) tui.Editor {
     _ = linux.pipe(fds);
     var ed: tui.Editor = .{
         .gpa = std.testing.allocator,
@@ -8510,7 +8517,7 @@ fn testComposer(w: *Writer, fds: *[2]std.posix.fd_t) tui.Editor {
     return ed;
 }
 
-fn freeComposer(ed: *tui.Editor, fds: [2]std.posix.fd_t) void {
+fn freeComposer(ed: *tui.Editor, fds: [2]posix.fd_t) void {
     _ = linux.close(fds[0]);
     _ = linux.close(fds[1]);
     ed.deinitHistory();
@@ -8535,7 +8542,7 @@ test "a ! command polls and animates outside a turn" {
     var err_buf: [64]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -8547,7 +8554,7 @@ test "a ! command polls and animates outside a turn" {
     const next = o.tty.nextFrame();
     // The framed border moves at its own rate; the spinner below doesn't.
     try testing.expectEqual(o.tty.now + tui.Status.tick_ms, next);
-    var poll_fds: [1]std.posix.pollfd = undefined;
+    var poll_fds: [1]posix.pollfd = undefined;
     try o.poll(&poll_fds, -1);
     try testing.expect(o.tty.now >= next);
     // The row's own clock moves the spinner on, with no turn to time it.
@@ -8561,7 +8568,7 @@ test "parsed calls stream as provisional rows, then queue behind running work" {
     var err_buf: [64]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -8604,7 +8611,7 @@ test "a search result redraws at every width and its title is a link" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .out = &out.writer, .err = &out.writer, .mode = .tty, .allocator = testing.allocator, .composer = &ed };
@@ -8694,7 +8701,7 @@ test "silent work names its phase, tasks and current child command" {
     var err_buf: [64]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -8765,7 +8772,7 @@ test "focus remains above the idle draft and titles change only on transitions" 
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator, .composer = &ed };
@@ -8807,7 +8814,7 @@ test "the composer stays under the whole turn and catches typeahead" {
     var err_buf: [64]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -8869,7 +8876,7 @@ test "live rows and the composer fit the screen, resized or tiny" {
     var err_buf: [64]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -8960,7 +8967,7 @@ test "a modal can center itself between transcript rows above live output" {
     };
     var buf: [8192]u8 = undefined;
     var out = Writer.fixed(&buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = std.testing.allocator, .composer = &ed };
@@ -8990,7 +8997,7 @@ test "the composer holds the bottom through streaming, tools, menu and modal" {
     var err_buf: [64]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var modal: TestModal = .{};
@@ -9103,7 +9110,7 @@ test "stats stay by the composer after a turn, only while turned on" {
     var err_buf: [64]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -9195,7 +9202,7 @@ test "the rate measures generation, not the wait before the first token" {
     var err_buf: [64]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out, .err = &err, .allocator = testing.allocator, .composer = &ed };
@@ -9222,7 +9229,7 @@ test "a narrow frame keeps timing and leaves the footer for the model" {
     var err_buf: [64]u8 = undefined;
     var out = Writer.fixed(&out_buf);
     var err = Writer.fixed(&err_buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     ed.accept = struct {
@@ -9350,7 +9357,7 @@ test "docked agents panel expands on desktop and compacts on narrow/short panes"
     defer out.deinit();
     var err: Writer.Allocating = .init(testing.allocator);
     defer err.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &err.writer, .allocator = testing.allocator, .composer = &ed };
@@ -9538,7 +9545,7 @@ test "adjacent reads of one file settle as a single counted row" {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var plain: [32768]u8 = undefined;
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{
@@ -9631,7 +9638,7 @@ test "adjacent external read_file calls settle as a single counted row" {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var plain: [32768]u8 = undefined;
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{
@@ -9684,7 +9691,7 @@ test "file headers right align request stats and leave them off narrow or delega
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator, .composer = &ed };
@@ -9825,7 +9832,7 @@ test "mail shows one 📬 NAME row, and a resize clips it at the new width" {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var plain: [16384]u8 = undefined;
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator, .composer = &ed };
@@ -9870,7 +9877,7 @@ test "a streamed code fence keeps its language icon through a redraw" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var pictures = tui.Pictures.init(testing.allocator, true);
@@ -9896,7 +9903,7 @@ test "SGR wheel and drag reach the visible CAD pin without lending the mouse" {
     if (screen.rows < 15 or screen.cols < 24) return error.SkipZigTest;
     var out: Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     ed.mouse(true);
@@ -9926,7 +9933,7 @@ test "SGR drag stays highlighted across streaming commits and copies the origina
     const t = std.testing;
     var buf: [16384]u8 = undefined;
     var out = Writer.fixed(&buf);
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out, &fds);
     defer freeComposer(&ed, fds);
     defer ed.clearSelection() catch unreachable;
@@ -10051,7 +10058,7 @@ test "shifted scrolling leaves the same screen as painting it whole" {
     defer arena.deinit();
     var out: Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var pic: tui.Picture = .{ .gpa = t.allocator, .graphics = true, .id = 1234, .raster = .{
@@ -10156,7 +10163,7 @@ test "responsive layout sheds chrome on narrow and tiny panes and restores it wi
 
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator, .composer = &ed };
@@ -10278,7 +10285,7 @@ test "pumpClassifier updates settled execute entry from headless JSONL loop" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     const mock = [_][]const u8{
-        "/bin/sh",
+        if (comptime platform.is_windows) platform.bash(testing.io) else "/bin/sh",
         "-c",
         \\while IFS= read -r line; do
         \\  case "$line" in
@@ -10293,7 +10300,7 @@ test "pumpClassifier updates settled execute entry from headless JSONL loop" {
 
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{
@@ -10363,7 +10370,7 @@ test "bash rows from antigravity or muse are inspectable and keep their Bash ver
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{
@@ -10410,7 +10417,7 @@ test "clicking an inline CAD model pins it, non-CAD image does not" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     ed.chrome = .{ .placeholder = "Ask…", .footer_left = "model", .footer_right = "help", .border_style = .{}, .footer_style = .{}, .placeholder_style = .{} };
@@ -10472,12 +10479,14 @@ test "clicking a file link to a CAD model pins it instead of spawning openLink" 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "part.obj", .data = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n" });
     const abs_path = try tmp.dir.realPathFileAlloc(testing.io, "part.obj", testing.allocator);
     defer testing.allocator.free(abs_path);
-    const file_url = try std.fmt.allocPrint(testing.allocator, "file://{s}", .{abs_path});
+    const abs_url = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, testing.allocator, abs_path, "\\", "/") else abs_path;
+    defer if (comptime platform.is_windows) testing.allocator.free(abs_url);
+    const file_url = try std.fmt.allocPrint(testing.allocator, "{s}{s}", .{ if (comptime platform.is_windows) "file:///" else "file://", abs_url });
     defer testing.allocator.free(file_url);
 
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{
@@ -10505,14 +10514,14 @@ test "clicking a file link to a CAD model pins it instead of spawning openLink" 
     try testing.expect(at_col != null);
     try testing.expect(try o.linkHit(entry, 60, frame.rows, 0, 0, .{ .above = frame.rows, .visible = 20, .click = true, .click_col = at_col.? }));
     try testing.expect(o.pin.path != null);
-    try testing.expectEqualStrings(abs_path, o.pin.path.?);
+    try testing.expectEqualStrings(if (comptime platform.is_windows) abs_url else abs_path, o.pin.path.?);
 }
 
 test "showLive repaints the transcript when a tall recalled prompt shrinks" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator, .composer = &ed };
@@ -10560,7 +10569,7 @@ test "a classified shell call reads as its class and one outcome line" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     const mock = [_][]const u8{
-        "/bin/sh",
+        if (comptime platform.is_windows) platform.bash(testing.io) else "/bin/sh",
         "-c",
         \\while IFS= read -r line; do
         \\  case "$line" in
@@ -10575,7 +10584,7 @@ test "a classified shell call reads as its class and one outcome line" {
 
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     var ed = testComposer(&out.writer, &fds);
     defer freeComposer(&ed, fds);
     var o: Output = .{

@@ -314,7 +314,7 @@ pub fn note(s: *Seen, arena: Allocator, cwd: Str) !?Str {
 }
 
 fn shown(cwd: Str, path: Str) Str {
-    if (cwd.len > 1 and std.mem.startsWith(u8, path, cwd) and path.len > cwd.len and path[cwd.len] == '/')
+    if (cwd.len > 1 and std.mem.startsWith(u8, path, cwd) and path.len > cwd.len and (path[cwd.len] == '/' or path[cwd.len] == '\\'))
         return path[cwd.len + 1 ..];
     return path;
 }

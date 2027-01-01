@@ -12,8 +12,8 @@ const Value = std.json.Value;
 const Env = std.process.Environ.Map;
 const Str = []const u8;
 const platform = @import("platform");
+const posix = platform.posix;
 const linux = platform.linux;
-const posix = std.posix;
 const files = @import("../../config/config.zig");
 const settings = @import("../../config/settings.zig");
 const rules = @import("../../agent/rules.zig");
@@ -48,7 +48,7 @@ const keep_files_ns = 7 * std.time.ns_per_day;
 pub var active: ?struct { env: *const Env, trust: rules.Trust } = null;
 
 fn configured(arena: Allocator, io: Io) error{OutOfMemory}!config.Set {
-    if (platform.is_macos) return .{};
+    if (platform.is_macos or platform.is_windows) return .{};
     const a = active orelse return .{};
     const cwd = std.process.currentPathAlloc(io, arena) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{};
     return config.load(arena, io, a.env, cwd, a.trust);

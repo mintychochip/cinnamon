@@ -7,6 +7,7 @@
 //!   Hunks must not overlap, and replacement is atomic per file.
 
 const std = @import("std");
+const platform = @import("platform");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -756,7 +757,7 @@ fn runPatchImpl(arena: Allocator, io: Io, args: []const []const u8, content: []c
         }
     }
     if (std.mem.eql(u8, raw_file, buf.items)) return .{ .ok = true, .text = try std.fmt.allocPrint(arena, "no changes to {s}", .{path}) };
-    var atomic = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = .fromMode(0o600) });
+    var atomic = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = if (comptime platform.is_windows) .default_file else platform.withMode(0o600) });
     defer atomic.deinit(io);
     try atomic.file.writeStreamingAll(io, buf.items);
     try atomic.file.setPermissions(io, existing_stat.permissions);

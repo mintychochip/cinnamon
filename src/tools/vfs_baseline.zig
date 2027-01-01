@@ -58,7 +58,7 @@ const Header = struct {
 
 /// Never fails a layer: without this file its changes are view-only.
 pub fn record(io: Io, layer: Io.Dir, root: Str) void {
-    if (platform.is_macos) return;
+    if (platform.is_macos or platform.is_windows) return;
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     write(arena.allocator(), io, layer, root, limit_ms) catch layer.deleteFile(io, name) catch {};
@@ -66,7 +66,7 @@ pub fn record(io: Io, layer: Io.Dir, root: Str) void {
 
 /// A fork shares its source's file, so it can't differ from it.
 pub fn inherit(from: Io.Dir, to: Io.Dir) void {
-    _ = linux.linkat(from.handle, name, to.handle, name, 0);
+    _ = linux.linkat(platform.fdOfHandle(from.handle), name, platform.fdOfHandle(to.handle), name, 0);
 }
 
 fn clock(id: linux.clockid_t) i64 {
@@ -134,7 +134,7 @@ fn write(a: Allocator, io: Io, layer: Io.Dir, root: Str, limit: i64) !void {
     const deadline = clock(.BOOTTIME) + limit * std.time.ns_per_ms;
     const top = try Io.Dir.openDirAbsolute(io, root, .{ .iterate = true, .follow_symlinks = false });
     defer top.close(io);
-    const at = try stat(top.handle, "", linux.AT.EMPTY_PATH);
+    const at = try stat(platform.fdOfHandle(top.handle), "", linux.AT.EMPTY_PATH);
     var boot: [64]u8 = undefined;
     var head: Header = .{
         .root = root,
@@ -146,7 +146,7 @@ fn write(a: Allocator, io: Io, layer: Io.Dir, root: Str, limit: i64) !void {
     };
     var body: std.ArrayList(u8) = .empty;
     var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-    const fs = platform.filesystem(top.handle) orelse 0;
+    const fs = platform.filesystem(platform.fdOfHandle(top.handle)) orelse 0;
     if (std.mem.findScalar(usize, &trusted, fs) == null) {
         head.why = try std.fmt.allocPrint(a, "the project's filesystem (type {x}) isn't one whose change times can be trusted", .{fs});
     } else {
@@ -165,7 +165,7 @@ fn write(a: Allocator, io: Io, layer: Io.Dir, root: Str, limit: i64) !void {
             }
             const dir = if (folder.path.len == 0) top else top.openDir(io, folder.path, .{ .iterate = true, .follow_symlinks = false }) catch continue;
             defer if (folder.path.len > 0) dir.close(io);
-            if ((stat(dir.handle, "", linux.AT.EMPTY_PATH) catch continue).ino != folder.ino) continue;
+            if ((stat(platform.fdOfHandle(dir.handle), "", linux.AT.EMPTY_PATH) catch continue).ino != folder.ino) continue;
             const start = body.items.len;
             try int(&body, a, u32, @intCast(folder.path.len));
             try int(&body, a, u32, 0);
@@ -182,13 +182,13 @@ fn write(a: Allocator, io: Io, layer: Io.Dir, root: Str, limit: i64) !void {
                     break :walk;
                 }
                 const child = try a.dupeSentinel(u8, entry.name, 0);
-                var s = stat(dir.handle, child, 0) catch break false;
+                var s = stat(platform.fdOfHandle(dir.handle), child, 0) catch break false;
                 const plain = s.mode & linux.S.IFMT == linux.S.IFREG and s.dev_major == at.dev_major and s.dev_minor == at.dev_minor;
                 const ino = s.ino;
                 var sure = true;
                 // One that's too young can't be trusted either way.
                 if (plain and !young(s, started)) {
-                    if (settled(dir.handle, child, deadline)) |after| {
+                    if (settled(platform.fdOfHandle(dir.handle), child, deadline)) |after| {
                         s = after orelse {
                             body.shrinkRetainingCapacity(start);
                             head.cut = true;
@@ -226,7 +226,7 @@ fn write(a: Allocator, io: Io, layer: Io.Dir, root: Str, limit: i64) !void {
 
     const json = try std.json.Stringify.valueAlloc(a, head, .{});
     for ([_]Str{ json, "\n" }) |part| hash.update(part);
-    const file = try layer.createFile(io, name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    const file = try layer.createFile(io, name, .{ .exclusive = true, .permissions = platform.withMode(0o600) });
     defer file.close(io);
     for ([_]Str{ json, "\n", body.items, &hash.finalResult() }) |part| try file.writeStreamingAll(io, part);
 }
@@ -238,7 +238,7 @@ fn int(out: *std.ArrayList(u8), a: Allocator, comptime T: type, value: T) !void 
 }
 
 test "a record names each file, marks young ones and ends in its own hash" {
-    if (platform.is_macos) return error.SkipZigTest;
+    if (platform.is_macos or platform.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -274,7 +274,7 @@ test "a record names each file, marks young ones and ends in its own hash" {
 }
 
 test "no folder is opened once there's no time left" {
-    if (platform.is_macos) return error.SkipZigTest;
+    if (platform.is_macos or platform.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

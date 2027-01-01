@@ -109,6 +109,7 @@ fn listSource(arena: Allocator, io: Io, cwd: Io.Dir, name: Name, out: *std.Array
 const testing = std.testing;
 
 test "PATH checks execute permission, regular files, links and empty components" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // Zig 0.17 dirSetFilePermissions TODO on Windows
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;

@@ -16,6 +16,7 @@ const Io = std.Io;
 const Env = std.process.Environ.Map;
 const Str = []const u8;
 const platform = @import("platform");
+const posix = platform.posix;
 const sandbox = @import("sandbox.zig");
 
 const mib: u64 = 1024 * 1024;
@@ -241,7 +242,7 @@ fn releaseLock() void {
 }
 
 fn ensureSessionScope(io: Io) ?Str {
-    if (platform.is_macos) return null;
+    if (platform.is_macos or platform.is_windows) return null;
     acquireLock();
     defer releaseLock();
     if (session_ready) return session_scope_buf[0..session_scope_len];
@@ -295,8 +296,8 @@ fn startAnchor(io: Io, out_buf: []u8) ?usize {
         .stderr = .ignore,
     }) catch return null;
 
-    if (child.stdin) |f| platform.setCloexec(f.handle);
-    if (child.stdout) |f| platform.setCloexec(f.handle);
+    if (child.stdin) |f| platform.setCloexec(platform.fdOfHandle(f.handle));
+    if (child.stdout) |f| platform.setCloexec(platform.fdOfHandle(f.handle));
 
     const out = child.stdout orelse {
         child.kill(io);
@@ -305,7 +306,7 @@ fn startAnchor(io: Io, out_buf: []u8) ?usize {
     var buf: [std.fs.max_path_bytes + 64]u8 = undefined;
     var n_total: usize = 0;
     while (n_total < buf.len) {
-        const n = platform.posix.read(out.handle, buf[n_total..]) catch break;
+        const n = platform.posix.read(platform.fdOfHandle(out.handle), buf[n_total..]) catch break;
         if (n == 0) break;
         n_total += n;
         if (std.mem.findScalar(u8, buf[0..n_total], '\n') != null) break;
@@ -325,7 +326,7 @@ fn startAnchor(io: Io, out_buf: []u8) ?usize {
 
 /// Tear down the session anchor scope when sairen exits.
 pub fn finishSession(io: Io) void {
-    if (platform.is_macos) return;
+    if (platform.is_macos or platform.is_windows) return;
     acquireLock();
     var child = anchor_child;
     anchor_child = null;
@@ -481,7 +482,7 @@ pub fn begin(io: Io, env: ?*const Env, command: Str, now_ms: i64, tier_override:
     };
 
     // Inside a nested sandbox, /sys is read-only; rely on parent cgroup + lazy poll.
-    if (tier == .tier2 and !platform.is_macos and sandbox.inside(io) == null) {
+    if (tier == .tier2 and !platform.is_macos and !platform.is_windows and sandbox.inside(io) == null) {
         if (ensureSessionScope(io)) |scope| {
             const seq = cmd_seq.fetchAdd(1, .monotonic) + 1;
             const path = std.fmt.bufPrint(&g.cgroup_path_buf, "{s}/cmd-{d}", .{ scope, seq }) catch return g;
@@ -560,7 +561,7 @@ pub fn formatFooter(arena: Allocator, outcome: Outcome) !Str {
 /// Moves initial processes into `anchor/`, enables `+memory +pids` on the
 /// parent scope, prints the scope path, and waits until stdin closes.
 pub fn runAnchor(arena: Allocator, io: Io, out: *Io.Writer, args: []const Str) !u8 {
-    if (platform.is_macos) return 1;
+    if (platform.is_macos or platform.is_windows) return 1;
     const scope = platform.selfCgroupPath(arena, io) orelse return 1;
     const anchor_dir = try std.fs.path.join(arena, &.{ scope, "anchor" });
     Io.Dir.cwd().createDir(io, anchor_dir, .default_dir) catch return 1;
@@ -612,7 +613,7 @@ pub fn runAnchor(arena: Allocator, io: Io, out: *Io.Writer, args: []const Str) !
 
 /// `--sairen-tool mem-run CGROUP_DIR ARGV...`: join the cgroup before exec.
 pub fn runExec(io: Io, err: *Io.Writer, args: []const Str) !u8 {
-    if (platform.is_macos or args.len < 2) return 126;
+    if (platform.is_macos or platform.is_windows or args.len < 2) return 126;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var pid_buf: [24]u8 = undefined;
     const procs = std.fmt.bufPrint(&path_buf, "{s}/cgroup.procs", .{args[0]}) catch return 126;
@@ -714,7 +715,7 @@ test "parseMemoryEvents and formatFooter report actionable diagnostics" {
 }
 
 test "watchdog polls don't grow the process" {
-    if (platform.is_macos) return error.SkipZigTest;
+    if (platform.is_macos or platform.is_windows) return error.SkipZigTest;
     const mapped = struct {
         fn bytes() !u64 {
             var buf: [128]u8 = undefined;

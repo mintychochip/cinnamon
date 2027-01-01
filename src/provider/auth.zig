@@ -5,6 +5,8 @@
 //! ChatGPT and OpenRouter, and GitHub's device flow for Copilot.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
@@ -867,28 +869,28 @@ const Callback = struct {
     fn wait(c: *Callback, io: Io, arena: Allocator) !Params {
         const deadline = unixNow(io) + login_wait_s;
         while (unixNow(io) < deadline) {
-            var fds = [_]std.posix.pollfd{.{ .fd = c.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, login_poll_ms) == 0) continue;
+            var fds = [_]posix.pollfd{.{ .fd = platform.fdOfHandle(c.server.socket.handle), .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, login_poll_ms) == 0) continue;
             var stream = try c.server.accept(io);
             defer stream.close(io);
             var buf: [8192]u8 = undefined;
             var used: usize = 0;
             while (used < buf.len and std.mem.find(u8, buf[0..used], "\r\n\r\n") == null) {
-                const n = std.posix.read(stream.socket.handle, buf[used..]) catch break;
+                const n = posix.read(platform.fdOfHandle(stream.socket.handle), buf[used..]) catch break;
                 if (n == 0) break;
                 used += n;
             }
             const target = requestTarget(buf[0..used]) orelse continue;
             if (!std.mem.startsWith(u8, target, c.path)) {
-                respond(stream.socket.handle, "404 Not Found", "not the callback");
+                respond(platform.fdOfHandle(stream.socket.handle), "404 Not Found", "not the callback");
                 continue;
             }
             const params = parseAuthorization(try arena.dupe(u8, target));
             if (params.code == null) {
-                respond(stream.socket.handle, "400 Bad Request", "No code in the redirect. Return to sairen and try again.");
+                respond(platform.fdOfHandle(stream.socket.handle), "400 Bad Request", "No code in the redirect. Return to sairen and try again.");
                 return error.NoCode;
             }
-            respond(stream.socket.handle, "200 OK", "Signed in. You can close this tab and return to sairen.");
+            respond(platform.fdOfHandle(stream.socket.handle), "200 OK", "Signed in. You can close this tab and return to sairen.");
             return .{ .code = params.code.?, .state = params.state };
         }
         return error.TimedOut;
@@ -896,7 +898,7 @@ const Callback = struct {
 
     const Params = struct { code: []const u8, state: ?[]const u8 };
 
-    fn respond(fd: std.posix.fd_t, status: []const u8, body: []const u8) void {
+    fn respond(fd: posix.fd_t, status: []const u8, body: []const u8) void {
         var head: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&head, "HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, body.len }) catch return;
         _ = linux.write(fd, text.ptr, text.len);
@@ -1320,6 +1322,7 @@ fn unixNow(io: Io) i64 {
 }
 
 test "a process waiting on the store lock reuses the refreshed token" {
+    if (platform.is_windows) return error.SkipZigTest; // uses flock
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1390,6 +1393,7 @@ test "a deferred renewal resolves at once and says the token is stale" {
 }
 
 test "loopback callback receives code and state" {
+    if (platform.is_windows) return error.SkipZigTest; // uses Winsock accept + curl
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var server = try Callback.listen(std.testing.io, 0, "/callback");

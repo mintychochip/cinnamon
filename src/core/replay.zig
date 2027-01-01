@@ -5,6 +5,8 @@
 //! task the parser can't vouch for is reduced to a program name; `--full` is
 //! the only way to see bodies.
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Trace = @import("trace.zig");
@@ -1859,7 +1861,7 @@ fn writeAtomic(io: Io, path: Str, bytes: Str) !void {
         else => return err,
     };
     defer dir.close(io);
-    const private: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600));
+    const private: Io.File.Permissions = @fromBackingInt(@as(posix.mode_t, 0o600));
     var tmp = try dir.createFileAtomic(io, base, .{ .replace = true, .permissions = private });
     defer tmp.deinit(io);
     try tmp.file.writeStreamingAll(io, bytes);

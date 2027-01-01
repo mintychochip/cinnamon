@@ -5,10 +5,11 @@
 //! be sent is dropped, and the file operation has already finished.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 
 const linux = @import("platform").linux;
-const posix = @import("platform").posix;
 
 pub const Kind = enum { read, write, edit };
 

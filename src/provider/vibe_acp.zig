@@ -11,11 +11,12 @@
 //! - `session/request_permission` honors `MISTRAL_VIBE_APPROVAL` (`allow` | `deny` | `ask`).
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
 const linux = @import("platform").linux;
-const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
 const json = @import("../core/json.zig");
@@ -87,7 +88,7 @@ pub fn models(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
-        .pgid = 0,
+        .pgid = if (comptime platform.is_windows) null else 0,
     }) catch return .missing;
     defer {
         // Cleared as they close: `wait` closes what the child still holds,
@@ -100,8 +101,10 @@ pub fn models(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
             f.close(io);
             child.stdout = null;
         }
-        _ = linux.kill(child.id.?, .TERM);
-        _ = child.wait(io) catch {};
+        if (comptime platform.is_windows) child.kill(io) else {
+            _ = linux.kill(child.id.?, .TERM);
+            _ = child.wait(io) catch {};
+        }
     }
     const cwd = std.process.currentPathAlloc(io, arena) catch ".";
     const init_msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++ initialize ++ "}\n";
@@ -111,14 +114,14 @@ pub fn models(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     try new_msg.writer.writeAll(",\"mcpServers\":[]}}\n");
 
     child.stdin.?.writeStreamingAll(io, init_msg) catch return .missing;
-    const init_reply = readReply(gpa, arena, child.stdout.?.handle, 1, discovery_wait_ms) catch |err| switch (err) {
+    const init_reply = readReply(gpa, arena, platform.fdOfHandle(child.stdout.?.handle), 1, discovery_wait_ms) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .failed = "vibe-acp didn't answer initialize" },
     } orelse return .missing;
     if (member(init_reply, "error") != null) return .{ .failed = "vibe-acp refused initialize" };
 
     child.stdin.?.writeStreamingAll(io, new_msg.written()) catch return .{ .failed = "vibe-acp closed before session/new" };
-    const sess_reply = readReply(gpa, arena, child.stdout.?.handle, 2, discovery_wait_ms) catch |err| switch (err) {
+    const sess_reply = readReply(gpa, arena, platform.fdOfHandle(child.stdout.?.handle), 2, discovery_wait_ms) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .failed = "vibe-acp didn't answer session/new" },
     } orelse return .{ .failed = "vibe-acp closed before listing models" };
@@ -139,7 +142,7 @@ pub fn probe(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.E
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
-        .pgid = 0,
+        .pgid = if (comptime platform.is_windows) null else 0,
     }) catch return false;
     defer {
         if (child.stdin) |f| {
@@ -150,11 +153,13 @@ pub fn probe(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.E
             f.close(io);
             child.stdout = null;
         }
-        _ = linux.kill(child.id.?, .TERM);
-        _ = child.wait(io) catch {};
+        if (comptime platform.is_windows) child.kill(io) else {
+            _ = linux.kill(child.id.?, .TERM);
+            _ = child.wait(io) catch {};
+        }
     }
     child.stdin.?.writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++ initialize ++ "}\n") catch return false;
-    const reply = (readReply(gpa, arena, child.stdout.?.handle, 1, 5000) catch return false) orelse return false;
+    const reply = (readReply(gpa, arena, platform.fdOfHandle(child.stdout.?.handle), 1, 5000) catch return false) orelse return false;
     return member(reply, "error") == null;
 }
 
@@ -261,7 +266,7 @@ pub const Link = struct {
         var child = l.child orelse return null;
         l.child = null;
         interrupt.clearChild();
-        stopTree(arena, io, child.id.?);
+        stopTree(arena, io, platform.fdOfHandle(child.id.?));
         return child.wait(io) catch null;
     }
 
@@ -273,7 +278,7 @@ pub const Link = struct {
 
     fn hungUp(l: *const Link) bool {
         const child = l.child orelse return false;
-        var fds = [_]posix.pollfd{.{ .fd = child.stdout.?.handle, .events = 0, .revents = 0 }};
+        var fds = [_]posix.pollfd{.{ .fd = platform.fdOfHandle(child.stdout.?.handle), .events = 0, .revents = 0 }};
         _ = posix.poll(&fds, 0) catch return true;
         return fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR) != 0;
     }
@@ -307,7 +312,7 @@ pub const Link = struct {
                 .stdin = .pipe,
                 .stdout = .pipe,
                 .stderr = .ignore,
-                .pgid = 0,
+                .pgid = if (comptime platform.is_windows) null else 0,
             });
             _ = try t.call("initialize", initialize) orelse return;
         }
@@ -599,7 +604,7 @@ const Exchange = struct {
     fn read(t: *Exchange) !bool {
         const child = &(t.link.child orelse return false);
         var fds = [_]posix.pollfd{
-            .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = platform.fdOfHandle(child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 },
             undefined,
         };
         if (t.out.composer != null) try t.out.poll(&fds, poll_ms) else _ = try posix.poll(fds[0..1], poll_ms);
@@ -629,7 +634,7 @@ const Exchange = struct {
             t.requests.clearRetainingCapacity();
             t.asked = false;
             t.out.questions.dropAll("the turn was cancelled");
-            interrupt.killChildNext(t.link.child.?.id.?);
+            interrupt.killChildNext(platform.fdOfHandle(t.link.child.?.id.?));
             return;
         };
         if (now - since > grace_ms) return error.Interrupted;

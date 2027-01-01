@@ -29,11 +29,15 @@ jobs:
             target: x86_64-linux-musl
             test: true
             smoke: true
+            archive: tar.gz
+            bin: cin
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             target: aarch64-linux-musl
             test: true
             smoke: true
+            archive: tar.gz
+            bin: cin
           # macOS is cross-built on the Linux runners: this repository has no
           # macOS runners, and the port has never been run on a Mac anyway.
           - platform: macos-arm64
@@ -41,13 +45,27 @@ jobs:
             target: aarch64-macos
             test: false
             smoke: false
+            archive: tar.gz
+            bin: cin
           - platform: macos-x64
             runner: ubuntu-24.04
             target: x86_64-macos
             test: false
             smoke: false
+            archive: tar.gz
+            bin: cin
+          - platform: windows-x64
+            runner: windows-latest
+            target: x86_64-windows-gnu
+            test: true
+            smoke: true
+            archive: zip
+            bin: cin.exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Check the tag against build.zig.zon
@@ -68,7 +86,7 @@ jobs:
           zig build --release=small -Dtarget=${{ matrix.target }}
       - name: Run the binary
         if: matrix.smoke
-        run: zig-out/bin/cin --version
+        run: zig-out/bin/${{ matrix.bin }} --version
       - name: Check the binary it cannot run
         if: ${{ !matrix.smoke }}
         run: |
@@ -83,21 +101,34 @@ jobs:
           file zig-out/bin/cin | grep -q "$arch" || { echo "not built for $arch"; exit 1; }
       # The binary embeds these icon sets, and their licenses ask for the notice.
       - run: cat src/tui/icons/README.md src/ui/logos/README.md > THIRD_PARTY_NOTICES.md
-      # The list comes from the build: Linux installs sairen-vfs and macOS does
-      # not, and the loop below fails if the archive misses anything installed.
+      # The list comes from the build: Linux installs sairen-vfs and macOS/Windows
+      # do not, and the check below fails if the archive misses anything installed.
       - name: Package the archive
         run: |
-          files=$(cd zig-out/bin && ls)
-          tar -czf sairen-${{ matrix.platform }}.tar.gz -C zig-out/bin $files \
-            -C "$PWD" LICENSE THIRD_PARTY_NOTICES.md
-          for f in $files; do
-            tar -tzf sairen-${{ matrix.platform }}.tar.gz | grep -qx "$f" ||
-              { echo "archive is missing $f"; exit 1; }
-          done
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            pwsh -NoProfile -Command '
+              $ErrorActionPreference = "Stop"
+              $files = @(Get-ChildItem -File zig-out/bin | ForEach-Object { $_.FullName })
+              $dest = "sairen-${{ matrix.platform }}.zip"
+              Compress-Archive -Force -Path ($files + @("LICENSE", "THIRD_PARTY_NOTICES.md")) -DestinationPath $dest
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $dest).Path)
+              try { $entries = @($zip.Entries | ForEach-Object { $_.Name }) } finally { $zip.Dispose() }
+              Get-ChildItem -File zig-out/bin | ForEach-Object { if ($entries -notcontains $_.Name) { throw "archive is missing $($_.Name)" } }
+            '
+          else
+            files=$(cd zig-out/bin && ls)
+            tar -czf sairen-${{ matrix.platform }}.tar.gz -C zig-out/bin $files \
+              -C "$PWD" LICENSE THIRD_PARTY_NOTICES.md
+            for f in $files; do
+              tar -tzf sairen-${{ matrix.platform }}.tar.gz | grep -qx "$f" ||
+                { echo "archive is missing $f"; exit 1; }
+            done
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: sairen-${{ matrix.platform }}
-          path: sairen-${{ matrix.platform }}.tar.gz
+          path: sairen-${{ matrix.platform }}.${{ matrix.archive }}
           if-no-files-found: error
 
   pack:
@@ -119,7 +150,7 @@ jobs:
         run: |
           npm install --global --prefix "$RUNNER_TEMP/npm" ./dist/*.tgz
           "$RUNNER_TEMP/npm/bin/cin" --version
-      - run: cd dist && sha256sum -- *.tar.gz > SHA256SUMS
+      - run: cd dist && shopt -s nullglob && sha256sum -- *.tar.gz *.zip > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: release
@@ -149,7 +180,8 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && exit 0
           flags=(--verify-tag --generate-notes)
           case $GITHUB_REF_NAME in *-*) flags+=(--prerelease) ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS "${flags[@]}"
+          shopt -s nullglob
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/SHA256SUMS "${flags[@]}"
       - uses: actions/setup-node@v4
         with:
           node-version: 24

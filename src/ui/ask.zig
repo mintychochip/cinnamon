@@ -7,12 +7,13 @@
 //! pauses while a question is up, because thinking time isn't run time.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
 
 const linux = @import("platform").linux;
-const posix = @import("platform").posix;
 const tui = @import("tui");
 
 const tools = @import("../tools/tools.zig");

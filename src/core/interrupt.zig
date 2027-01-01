@@ -165,7 +165,7 @@ pub fn clearChild() void {
 }
 
 test "a crash puts the terminal back before it kills the process" {
-    if (platform.is_macos) return error.SkipZigTest; // opens its terminal the Linux way
+    if (platform.is_macos or platform.is_windows) return error.SkipZigTest; // opens its terminal the Linux way
     const t = std.testing;
     for ([_]enum { panic, fault, sent, bare }{ .panic, .fault, .sent, .bare }) |how| {
         const master = try posix.openat(linux.AT.FDCWD, "/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);

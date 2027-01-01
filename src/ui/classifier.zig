@@ -6,7 +6,8 @@
 //! never adds these calls to its own conversation context.
 
 const std = @import("std");
-const posix = std.posix;
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Writer = std.Io.Writer;
@@ -186,7 +187,9 @@ const Worker = struct {
         if (w.child) |*child| {
             // The serve loop catches SIGTERM and waits on stdin, so TERM
             // alone would leave kill() waiting forever for it.
-            if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+            if (comptime !platform.is_windows) if (child.id) |pid| {
+                _ = platform.linux.kill(pid, .KILL);
+            };
             child.kill(io);
             w.child = null;
         }
@@ -690,7 +693,7 @@ pub const Classifier = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
-            .pgid = 0,
+            .pgid = if (comptime platform.is_windows) null else 0,
         }) catch {
             c.noteFailure(w);
             return false;
@@ -805,8 +808,8 @@ pub const Classifier = struct {
     fn readAvailable(c: *Classifier, w: *Worker) void {
         const child = &(w.child orelse return);
         var fds: [2]posix.pollfd = .{
-            .{ .fd = if (!w.stdout_closed and child.stdout != null) child.stdout.?.handle else -1, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (!w.stderr_closed and child.stderr != null) child.stderr.?.handle else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (!w.stdout_closed and child.stdout != null) platform.fdOfHandle(child.stdout.?.handle) else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (!w.stderr_closed and child.stderr != null) platform.fdOfHandle(child.stderr.?.handle) else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         if (fds[0].fd < 0 and fds[1].fd < 0) return;
         // Loop while data is immediately readable so a full reply arrives in one poll.
@@ -1408,7 +1411,7 @@ test "defaultFallback picks opencode-go and skips heavy plan and client-only pro
 test "classifier warns once with the child's words after repeated failures" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
-    const mock = [_][]const u8{ "/bin/sh", "-c", "echo 'not signed in to claude: run cin login claude' >&2; exit 1" };
+    const mock = [_][]const u8{ if (comptime platform.is_windows) platform.bash(testing.io) else "/bin/sh", "-c", "echo 'not signed in to claude: run cin login claude' >&2; exit 1" };
     var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .command = &mock });
     defer c.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1519,7 +1522,7 @@ test "persistent classifier communicates with a mock --serve JSONL subprocess" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     const mock = [_][]const u8{
-        "/bin/sh",
+        if (comptime platform.is_windows) platform.bash(testing.io) else "/bin/sh",
         "-c",
         \\while IFS= read -r line; do
         \\  case "$line" in

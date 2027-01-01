@@ -1,6 +1,8 @@
 //! `cin login`, `logout`, `providers` and `models`.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Io = std.Io;
 
 const Settings = @import("../config/settings.zig").Settings;
@@ -32,17 +34,17 @@ pub const Ui = struct {
 
     fn readLine(ui: *Ui, hidden: bool) ![]const u8 {
         const tty = Io.File.stdin().isTty(ui.io) catch false;
-        var original: ?std.posix.termios = null;
+        var original: ?posix.termios = null;
         if (hidden and tty) {
-            original = std.posix.tcgetattr(0) catch null;
+            original = posix.tcgetattr(0) catch null;
             if (original) |o| {
                 var t = o;
                 t.lflag.ECHO = false;
-                std.posix.tcsetattr(0, .DRAIN, t) catch {};
+                posix.tcsetattr(0, .DRAIN, t) catch {};
             }
         }
         defer if (original) |o| {
-            std.posix.tcsetattr(0, .DRAIN, o) catch {};
+            posix.tcsetattr(0, .DRAIN, o) catch {};
             ui.out.writeByte('\n') catch {};
             ui.out.flush() catch {};
         };

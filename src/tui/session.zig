@@ -1,8 +1,9 @@
 //! Single-threaded Linux terminal session. stdin and the writer (stdout) must
 //! refer to the same tty. The caller owns the writer and the event loop.
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const linux = @import("platform").linux;
-const posix = std.posix;
 const terminal = @import("terminal.zig");
 const events = @import("events.zig");
 const frames = @import("frames.zig");

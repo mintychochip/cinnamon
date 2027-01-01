@@ -653,7 +653,7 @@ pub fn parseSpec(allocator: Allocator, text: []const u8, err_buf: []u8) ParseRes
 
 fn statSig(io: Io, file_path: []const u8) ?FileSig {
     const stat = Io.Dir.cwd().statFile(io, file_path, .{}) catch return null;
-    return .{ .inode = stat.inode, .mtime = stat.mtime.nanoseconds, .size = stat.size };
+    return .{ .inode = @bitCast(stat.inode), .mtime = stat.mtime.nanoseconds, .size = stat.size };
 }
 
 fn recordPath(file_path: []const u8) void {

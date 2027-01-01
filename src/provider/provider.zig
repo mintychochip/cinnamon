@@ -614,9 +614,9 @@ const InteractiveIo = struct {
 
     fn operate(ctx: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
         switch (op) {
-            .net_read => |read| try wait(read.socket_handle, std.posix.POLL.IN),
+            .net_read => |read| try wait(platform.fdOfHandle(read.socket_handle), posix.POLL.IN),
             .net_write => |write| {
-                try wait(write.socket_handle, std.posix.POLL.OUT);
+                try wait(platform.fdOfHandle(write.socket_handle), posix.POLL.OUT);
                 var piece = write.header;
                 for (write.data, 0..) |bytes, i| {
                     if (piece.len > 0) break;
@@ -636,12 +636,12 @@ const InteractiveIo = struct {
         return base.vtable.operate(ctx, op);
     }
 
-    fn wait(fd: std.posix.fd_t, events: i16) std.Io.Cancelable!void {
+    fn wait(fd: posix.fd_t, events: i16) std.Io.Cancelable!void {
         // Headless runs have no composer to keep alive.
         if (out.composer == null) return;
         while (true) {
             if (interrupt.requested()) return error.Canceled;
-            var fds = [_]std.posix.pollfd{ .{ .fd = fd, .events = events, .revents = 0 }, undefined };
+            var fds = [_]posix.pollfd{ .{ .fd = fd, .events = events, .revents = 0 }, undefined };
             out.poll(&fds, stream_poll_ms) catch return error.Canceled;
             if (fds[0].revents != 0) return;
         }
@@ -682,9 +682,9 @@ const InteractiveRead = struct {
                 if (self.race) |r| r.lose();
                 return error.Canceled;
             }
-            var fds = [_]std.posix.pollfd{
-                .{ .fd = op.net_read.socket_handle, .events = std.posix.POLL.IN, .revents = 0 },
-                .{ .fd = if (self.race) |r| r.fd else -1, .events = std.posix.POLL.IN, .revents = 0 },
+            var fds = [_]posix.pollfd{
+                .{ .fd = platform.fdOfHandle(op.net_read.socket_handle), .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = if (self.race) |r| r.fd else -1, .events = posix.POLL.IN, .revents = 0 },
                 undefined,
             };
             // Wake at the threshold, but never before looking at the
@@ -693,7 +693,7 @@ const InteractiveRead = struct {
             const left: ?i32 = if (self.race) |r| r.left() else null;
             if (self.out.composer != null) {
                 self.out.poll(&fds, left orelse -1) catch return error.Canceled;
-            } else _ = std.posix.poll(fds[0..2], if (left) |ms| @min(ms, stream_poll_ms) else stream_poll_ms) catch return error.Canceled;
+            } else _ = posix.poll(fds[0..2], if (left) |ms| @min(ms, stream_poll_ms) else stream_poll_ms) catch return error.Canceled;
             // A pause in the stream still earns the coalesced preview.
             if (self.calls) |hook| hook.flush(hook.context, false) catch return error.Canceled;
             if (fds[0].revents != 0) {
@@ -715,7 +715,7 @@ const InteractiveRead = struct {
                     r.drain();
                     if (r.won) return error.Canceled;
                 }
-                if (r.due()) r.start(op.net_read.socket_handle);
+                if (r.due()) r.start(platform.fdOfHandle(op.net_read.socket_handle));
             }
         }
         return self.io.operate(op);
@@ -969,7 +969,7 @@ const Race = struct {
             // The child is dead or dying, so this ends at its EOF.
             while (true) {
                 var buf: [16384]u8 = undefined;
-                const n = std.posix.read(r.fd, &buf) catch break;
+                const n = posix.read(r.fd, &buf) catch break;
                 if (n == 0) break;
                 r.incoming.appendSlice(r.provider.gpa, buf[0..n]) catch break;
                 r.frames();
@@ -1014,7 +1014,7 @@ const Race = struct {
     fn drain(r: *Race) void {
         if (r.state != .running) return;
         var buf: [16384]u8 = undefined;
-        const n = std.posix.read(r.fd, &buf) catch 0;
+        const n = posix.read(r.fd, &buf) catch 0;
         if (n == 0) {
             if (r.failure == null and !r.clean) r.failure = "the fallback request ended unexpectedly";
             r.stop();
@@ -1072,13 +1072,13 @@ const Race = struct {
     /// resumes after the signal.
     fn waitReadable(r: *Race, out: *Output, calls: ?CallHook) void {
         while (r.state == .running and !interrupt.requested()) {
-            var fds = [_]std.posix.pollfd{
-                .{ .fd = r.fd, .events = std.posix.POLL.IN, .revents = 0 },
+            var fds = [_]posix.pollfd{
+                .{ .fd = r.fd, .events = posix.POLL.IN, .revents = 0 },
                 undefined,
             };
             if (out.composer != null) {
                 out.poll(&fds, -1) catch return;
-            } else _ = std.posix.poll(fds[0..1], stream_poll_ms) catch return;
+            } else _ = posix.poll(fds[0..1], stream_poll_ms) catch return;
             if (calls) |hook| hook.flush(hook.context, false) catch return;
             if (fds[0].revents != 0) return;
         }
@@ -1542,11 +1542,11 @@ pub const Provider = struct {
             if (left <= 0) break;
             const slice: i32 = @intCast(@min(left, 50));
             if (out.composer != null) {
-                var fds: [1]std.posix.pollfd = undefined;
+                var fds: [1]posix.pollfd = undefined;
                 try out.poll(&fds, slice);
             } else {
-                var none: [0]std.posix.pollfd = .{};
-                _ = try std.posix.poll(&none, slice);
+                var none: [0]posix.pollfd = .{};
+                _ = try posix.poll(&none, slice);
             }
         }
         out.endRetry();
@@ -1571,7 +1571,7 @@ pub const Provider = struct {
             req.connection.?.stream_writer.io = waiting_io;
             req.connection.?.stream_reader.io = waiting_io;
             const socket_reader = &req.connection.?.stream_reader;
-            interrupt.setSocket(socket_reader.stream.socket.handle);
+            interrupt.setSocket(platform.fdOfHandle(socket_reader.stream.socket.handle));
             if (out.composer != null or calls != null or race != null) socket_reader.io = .{ .userdata = &input, .vtable = &InteractiveRead.vtable };
             response = exchange(&req, body, &p.sent) catch |err| {
                 socket_reader.io = input.io;

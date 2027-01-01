@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const optional_tool = @import("../core/optional_tool.zig");
@@ -94,7 +95,7 @@ pub fn keep(arena: Allocator, io: Io, dir: []const u8, bytes: []const u8, buf: [
     // Named by content, so pasting the same picture twice keeps one file.
     const marker = try std.fmt.bufPrint(buf, open ++ "{x:0>16}.{t}]", .{ std.hash.Wyhash.hash(0, bytes), kind });
     const opened = try Io.Dir.cwd().createDirPathOpen(io, dir, .{
-        .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o700)),
+        .permissions = @fromBackingInt(@as(posix.mode_t, 0o700)),
     });
     opened.close(io);
     try config.save(io, try std.fs.path.join(arena, &.{ dir, marker[open.len .. marker.len - 1] }), bytes);
@@ -313,7 +314,7 @@ test "missing clipboard tools leave no child behind" {
     const gpa = std.testing.allocator;
     const env = std.process.Environ.Map.init(gpa);
     var clipboard: Clipboard = .{ .gpa = gpa, .io = io, .env = &env, .dir = null };
-    if (platform.is_macos) return error.SkipZigTest; // counts them in /proc
+    if (platform.is_macos or platform.is_windows) return error.SkipZigTest; // counts them in /proc
     const children = "/proc/thread-self/children";
     const before = try Io.Dir.cwd().readFileAlloc(io, children, gpa, .limited(4096));
     defer gpa.free(before);

@@ -1,0 +1,54 @@
+---
+title: "Windows"
+description: "Windows build instructions, platform seam design, and known differences from Linux."
+---
+
+<a id="windows" className="command-anchor" />
+
+The program compiles natively for `x86_64-windows-gnu` and runs on Windows.
+Because Sairen's scripts are Bash scripts, install [Git for Windows](https://gitforwindows.org)
+unless you run with `--no-tools`.
+
+## Installing on Windows
+
+Prebuilt archives ship with each [release](https://github.com/mintychochip/sairen/releases)
+as `sairen-windows-x64.zip`.
+
+To build from source, install Zig 0.17 and Git for Windows:
+
+```powershell
+git clone https://github.com/mintychochip/sairen
+cd sairen
+zig build --release=small
+.\zig-out\bin\cin.exe --version
+```
+
+Sairen checks `SAIREN_BASH` first, then the standard Git for Windows install
+locations (`C:\Program Files\Git\bin\bash.exe`, `C:\Program Files (x86)\Git\bin\bash.exe`,
+and `C:\Program Files\Git\usr\bin\bash.exe`).
+
+From Linux, cross-compile with:
+
+```sh
+zig build -Dtarget=x86_64-windows-gnu --release=small
+```
+
+## How it works
+
+The program is written against POSIX descriptors. Windows uses handles instead,
+so `src/core/platform_windows.zig` sits behind `src/core/platform.zig` and
+translates descriptors, pipes, polling, console modes, window size, monotonic
+time, descriptor paths (`GetFinalPathNameByHandleW`), and temporary handoff
+files onto Win32 APIs.
+
+## What's different
+
+Features that rely on Linux-only kernel primitives fail closed:
+
+- `--sandbox`, `m.vfs`, `m.batch`, `--attempts`, `/review`, and the cgroup
+  memory guard require Bubblewrap, OverlayFS, or cgroup v2. Subagents use Git
+  worktrees instead.
+- The unix-socket inbox, `signalfd` restart path, MCP servers, and the
+  separate ACP reader thread have no Windows equivalent here and refuse.
+- Windows keeps the file's default ACL, so POSIX modes such as `0o600` and
+  `0o644` behave the same there.

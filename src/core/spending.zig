@@ -23,6 +23,7 @@ const Goal = @import("../agent/goal.zig").Goal;
 const interrupt = @import("interrupt.zig");
 const Job = @import("../config/settings_job.zig").Job;
 const platform = @import("platform");
+const posix = platform.posix;
 const linux = platform.linux;
 
 pub const variable = "SAIREN_SPENDING";
@@ -256,7 +257,7 @@ const Ledger = struct {
     fn mark(file: Io.File, kind: enum { using, unused, done }) bool {
         // BSD kernels may weigh these against flock, and two processes would
         // then wait for each other. Leave the small file behind instead.
-        if (platform.is_macos) return kind != .unused;
+        if (platform.is_macos or platform.is_windows) return kind != .unused;
         const lock: linux.Flock = .{
             .type = switch (kind) {
                 .using => linux.F.RDLCK,
@@ -269,7 +270,7 @@ const Ledger = struct {
             .pid = 0,
             ._unused = {},
         };
-        while (true) switch (linux.errno(linux.fcntl(file.handle, if (kind == .using) linux.F.OFD_SETLKW else linux.F.OFD_SETLK, @intFromPtr(&lock)))) {
+        while (true) switch (linux.errno(linux.fcntl(platform.fdOfFile(file), if (kind == .using) linux.F.OFD_SETLKW else linux.F.OFD_SETLK, @intFromPtr(&lock)))) {
             .SUCCESS => return true,
             .INTR => continue,
             else => return false,
@@ -316,7 +317,7 @@ const Ledger = struct {
         const file = try Io.Dir.cwd().createFile(io, &path(&id), .{
             .read = true,
             .exclusive = true,
-            .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600)),
+            .permissions = @fromBackingInt(@as(posix.mode_t, 0o600)),
         });
         var l: Ledger = .{ .id = id, .file = file, .ours = true };
         errdefer l.close(io);
@@ -753,6 +754,7 @@ test "prices come only from a list that gives them" {
 }
 
 test "a child shares the total, can only add a smaller limit, and nothing is lost" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = testing.io;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -787,6 +789,7 @@ test "an ended run's limit refuses rather than disappearing" {
 }
 
 test "a resumed goal gets as much again and a new one starts over" {
+    if (platform.is_windows) return error.SkipZigTest;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var b = Budget.init(testing.allocator, testing.io, &env, .{ .tokens = 100 }, true).?;
@@ -816,6 +819,7 @@ test "a resumed goal gets as much again and a new one starts over" {
 }
 
 test "a total stays while anyone uses it and goes with the last" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = testing.io;
     var first = try Ledger.create(io, .{ .tokens = 10 });
     var second = try Ledger.open(io, &first.id);
