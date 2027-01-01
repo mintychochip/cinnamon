@@ -17,36 +17,16 @@
     "url": "https://github.com/mintychochip/sairen",
     "branch": "main"
   },
-  "policy": {
-    "max_packet_diff_lines": 800,
-    "deny_unknown_tokens": true,
-    "require_up_to_date_marker": true,
-    "ignore_globs": [
-      "tests/**",
-      "bench/**",
-      "**/*.md",
-      "docs-engine/**"
-    ]
-  },
-  "updates": {
-    "srn": { "provider": "chatgpt", "limit_tokens": "80k" },
-    "settle_s": 120,
-    "cooldown_s": 900,
-    "max_pages_per_run": 4,
-    "max_pages_per_day": 40,
-    "max_drafts_per_run": 3,
-    "max_waiting_drafts": 5
-  },
+  "model": { "provider": "chatgpt" },
   "autopilot": {
     "limit_tokens": "1500k",
     "max_revisions": 3,
     "max_repair_rounds": 1,
     "timeout_s": 900,
-    "daily_pages": 3,
+    "daily_pages": 2,
     "preferences_file": "docs-engine/preferences.md"
   },
   "extractors": {
-    "gaps": { "roots": ["src"], "suffixes": [".zig", ".bash", ".js"] },
     "readme": {
       "path": "README.md",
       "target_page": "index"
@@ -77,61 +57,78 @@
   },
   "navigation": [
     {
-      "group": "Start",
+      "group": "Get started",
+      "question": "How do I begin?",
+      "holds": "First steps: install it, connect a model, finish a first task",
       "pages": [
         "index",
         "your-first-session",
         "providers",
-        "inside-paseo-and-other-clients",
         "macos"
       ]
     },
     {
-      "group": "Everyday use",
+      "group": "Use Sairen",
+      "question": "How do I do this?",
+      "holds": "Doing a task with the tool while working: prompts, goals, undo, subagents, experiments, browser, images",
       "pages": [
-        "using-the-terminal",
-        "keys-and-passwords-in-the-composer",
-        "keys-that-already-live-somewhere",
         "the-prompt",
-        "slash-commands",
         "the-transcript",
+        "using-the-terminal",
+        "autoresearch",
+        "browser-and-terminal",
         "while-it-drives-a-browser",
         "images-cad-models-and-video",
         "bar-charts",
-        "comparison-tables",
+        "comparison-tables"
+      ]
+    },
+    {
+      "group": "Stay in control",
+      "question": "What can it touch or spend?",
+      "holds": "Limits and safety: what the tool may touch, read, remember or spend",
+      "pages": [
+        "sandbox",
+        "folder-trust",
+        "keys-and-passwords-in-the-composer",
+        "keys-that-already-live-somewhere",
         "usage",
+        "tool-traces"
+      ]
+    },
+    {
+      "group": "Customize",
+      "question": "How do I make it mine?",
+      "holds": "Changing or extending the tool: models, skills, plugins, servers, themes, other apps",
+      "pages": [
+        "settings",
+        "skills",
+        "plugins",
+        "mcp-servers",
+        "language-servers",
+        "inside-paseo-and-other-clients",
         "christmas-mode-and-the-pet"
       ]
     },
     {
-      "group": "Configure and extend",
+      "group": "Look it up",
+      "question": "What's the exact name?",
+      "holds": "Looking up an exact command, flag, setting or function name",
       "pages": [
-        "settings",
-        "folder-trust",
-        "sandbox",
-        "skills",
-        "plugins",
-        "mcp-servers",
-        "browser-and-terminal",
-        "language-servers",
-        "autoresearch"
+        "slash-commands",
+        "command-line",
+        "two-tools-and-where-the-turns-go",
+        "task-runtime"
       ]
     },
     {
-      "group": "How it works",
+      "group": "How it's built",
+      "question": "How does it work inside?",
+      "holds": "How the tool is built inside, for contributors and the curious",
       "pages": [
         "architecture",
-        "two-tools-and-where-the-turns-go",
-        "task-runtime",
-        "tool-traces",
         "how-it-stays-small",
-        "measured"
-      ]
-    },
-    {
-      "group": "Reference",
-      "pages": [
-        "command-line",
+        "measured",
         "the-tui-library",
         "model-picker-radar"
       ]

@@ -12,9 +12,7 @@ if str(ENGINE_ROOT) not in sys.path:
     sys.path.insert(0, str(ENGINE_ROOT))
 
 from docs_engine.config import load_config, validate_config_schema
-from docs_engine.extract import extract_facts, write_facts
-from docs_engine.graph import build_plan, load_ledger, save_ledger, seed_ledger_from_facts
-from docs_engine.updater import find_unknown_tokens, run_sync
+from docs_engine.extract import extract_facts
 from docs_engine.verify import verify_all
 from docs_engine.viewer import build_viewer
 
@@ -166,78 +164,6 @@ class DocsEngineTests(unittest.TestCase):
             self.assertTrue(report["ok"], report)
             self.assertEqual(report["counts"]["fail"], 0)
 
-    def test_impact_graph_ledger_and_packets(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cfg = load_config(_make_fixture(root), root=root)
-            facts = extract_facts(cfg)
-            write_facts(cfg, facts)
-            save_ledger(cfg, seed_ledger_from_facts(cfg, facts))
-
-            # Modify sandbox source -> assisted packet; modify settings -> editorial flag.
-            (root / "src/tools/sandbox.zig").write_text(
-                'const x = "SAIREN_SANDBOX_ROOT";\nconst y = 2;\n', encoding="utf-8"
-            )
-            (root / "src/config/settings.zig").write_text(
-                (root / "src/config/settings.zig").read_text(encoding="utf-8") + "// change\n",
-                encoding="utf-8",
-            )
-            facts2 = extract_facts(cfg)
-            plan = build_plan(cfg, facts2, explicit_changed=["src/tools/sandbox.zig"])
-            self.assertEqual(plan["counts"]["impacted_assisted"], 1)
-            self.assertEqual(plan["counts"]["stale_editorial"], 1)
-            self.assertEqual(plan["counts"]["fresh"], 1)
-            self.assertEqual(plan["counts"]["packets"], 2)
-
-    def test_updater_guardrails_and_up_to_date_fast_path(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cfg = load_config(_make_fixture(root), root=root)
-            facts = extract_facts(cfg)
-            save_ledger(cfg, seed_ledger_from_facts(cfg, facts))
-
-            plan = build_plan(
-                cfg,
-                facts,
-                explicit_changed=["src/tools/sandbox.zig", "src/config/settings.zig"],
-            )
-
-            # 1. Reject hallucinated flag
-            def bad_runner(pkt, text):
-                return {"status": "UPDATED", "reason": "bad", "content": text + "\nTry `--fake-flag`.\n"}
-
-            res = run_sync(cfg, facts, plan, runner=bad_runner, apply=True)
-            by_slug = {r.slug: r for r in res}
-            self.assertEqual(by_slug["sandbox"].status, "rejected")
-            self.assertEqual(by_slug["essay"].status, "skipped")
-            self.assertNotIn("--fake-flag", (root / "docs/content/docs/sandbox.mdx").read_text())
-
-            # 2. Accept grounded edit & write cleanly
-            def good_runner(pkt, text):
-                return {"status": "UPDATED", "reason": "clarify", "content": text + "\nUses `--sandbox`.\n"}
-
-            res2 = run_sync(cfg, facts, plan, runner=good_runner, apply=True)
-            by_slug2 = {r.slug: r for r in res2}
-            self.assertEqual(by_slug2["sandbox"].status, "updated")
-            self.assertTrue(by_slug2["sandbox"].written)
-            self.assertIn("--sandbox", (root / "docs/content/docs/sandbox.mdx").read_text())
-
-            # 3. UP_TO_DATE updates ledger without editing file
-            res3 = run_sync(cfg, facts, plan, runner="mock", apply=True)
-            by_slug3 = {r.slug: r for r in res3}
-            self.assertEqual(by_slug3["sandbox"].status, "up_to_date")
-            self.assertEqual(load_ledger(cfg)["pages"]["sandbox"]["last_status"], "up_to_date")
-
-    def test_unknown_tokens_detection(self) -> None:
-        facts = {"known_tokens": {"flags": ["--model"], "slash_commands": ["/help"]}}
-        bad = find_unknown_tokens(
-            "Use `--model`.",
-            "Use `--model`, `--nope`, `/help`, `/ghost`.",
-            facts,
-        )
-        self.assertEqual(bad["flags"], ["--nope"])
-        self.assertEqual(bad["slash_commands"], ["/ghost"])
-
     def test_verify_catches_broken_links_and_orphans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -262,9 +188,8 @@ class DocsEngineTests(unittest.TestCase):
             root = Path(tmp)
             cfg = load_config(_make_fixture(root), root=root)
             facts = extract_facts(cfg)
-            plan = build_plan(cfg, facts, explicit_changed=["src/tools/sandbox.zig"])
             verify = verify_all(cfg, facts)
-            out = build_viewer(cfg, facts, plan, verify)
+            out = build_viewer(cfg, facts, verify)
             html = out.read_text(encoding="utf-8")
             self.assertIn("<!DOCTYPE html>", html)
             self.assertIn("viewer-data", html)

@@ -65,9 +65,9 @@ class DocsConfig:
         return self.raw.get("policy", {})
 
     @property
-    def updates(self) -> dict[str, Any]:
-        """Runner settings and limits for automatic updates."""
-        return self.raw.get("updates", {})
+    def model(self) -> dict[str, Any]:
+        """Which provider and model `cin` uses, unless a run names others."""
+        return self.raw.get("model", {})
 
     def nav_page_order(self) -> list[str]:
         order: list[str] = []

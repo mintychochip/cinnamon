@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -11,25 +12,18 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock
 
 ENGINE_ROOT = Path(__file__).resolve().parents[1]
 if str(ENGINE_ROOT) not in sys.path:
     sys.path.insert(0, str(ENGINE_ROOT))
 
-from docs_engine.autopilot import (
-    AutopilotError,
-    _audit_pages,
-    _format_review_comments,
-    extract_code_owners,
-    is_allowed_doc_path,
-    load_preferences,
-    parse_agent_report,
-    parse_revision_round,
-    run_autopilot,
-    run_autopilot_revise,
-    sanitize_public_text,
-)
+from docs_engine.autopilot import _audit_pages, parse_agent_report, run_autopilot, run_autopilot_revise
+from docs_engine.checks import _heaviest_page
+from docs_engine.context import AutopilotError, _format_review_comments, extract_code_owners, is_allowed_doc_path, load_preferences, parse_revision_round, sanitize_public_text
+from docs_engine import readable, theme
 from docs_engine.config import load_config
+from docs_engine.decisions import Decider
 from docs_engine.panel import Panel, PanelError
 
 
@@ -805,6 +799,127 @@ class PanelTests(unittest.TestCase):
         self.panel.act("comment", {"number": 3, "text": "Use plain words."})
         self.assertIn("pr merge 3 -R o/r --merge --delete-branch --match-head-commit abc", self.log.read_text())
         self.assertIn("pr comment 3 -R o/r --body-file -|Use plain words.", self.log.read_text())
+
+
+class ReadingTests(AgentIsUntrustedTests):
+    """Only the new tests run here; the base class provides the fixture."""
+
+    LONG = "This sentence keeps going " + "and going " * 14 + "until nobody wants to read it. It says `--sandbox` and 42. " + "More words follow here. " * 6
+    EVIDENCE = {"page": "settings", "claim": "c", "file": "src/main.zig", "quote": "srn help Show help"}
+
+    def test_measures_only_prose(self) -> None:
+        page = f"---\ntitle: x\n---\n\n## Head\n\n```sh\n{self.LONG}\n```\n\n| a | {self.LONG} |\n\nShort one.\n\n- {self.LONG}\n- Fine.\n"
+        self.assertEqual(len(readable.heavy(page)), 1)
+        self.assertEqual(readable.words("Run `cin --a --b --c` now."), 3)
+        folded = 'Seen here.\n\n<Accordions>\n<Accordion title="Why?">\nHidden words here.\n</Accordion>\n</Accordions>\n'
+        self.assertEqual(readable.in_view(folded), 2)
+        self.assertEqual(readable.added_weight(page, page + "\nA new short line.\n"), [])
+        self.assertEqual(readable.lost_facts("Use `--sandbox`, 42 times or 7%.", "Use `--sandbox`."), ["42", "7%"])
+
+    def test_dense_edit_is_sent_back_once_then_allowed_with_a_note(self) -> None:
+        report = f"print(json.dumps({{'decision': 'updated', 'summary': 's', 'evidence': [{self.EVIDENCE!r}]}}))\n"
+        dense = f"page.write_text(page.read_text().split('NEW')[0] + 'NEW ' + {self.LONG!r} + '\\n')\n"
+        fixed = "if d['repair']:\n    assert 'limit 50' in d['prompt']\n    page.write_text(page.read_text().split('NEW')[0] + 'NEW short line.\\n')\n"
+        meta = self._run(dense + fixed + report)
+        self.assertEqual((meta["repair_rounds"], meta["warnings"]), (1, []))
+        meta = self._run(dense + report)
+        self.assertEqual(meta["decision"], "updated")
+        self.assertIn("limit 50", meta["warnings"][0])
+
+    def test_lightening_a_page_flags_lost_facts(self) -> None:
+        page = self.root / "docs/content/docs/settings.mdx"
+        page.write_text(page.read_text() + f"\n{self.LONG}\n", encoding="utf-8")
+        _git(self.root, "commit", "-qam", "dense page")
+        self.assertEqual(_heaviest_page(self.cfg), "settings")
+        agent = _write_script(
+            self.side / "agent.py",
+            "import json, pathlib, sys\nd = json.load(sys.stdin)\nassert 'easier to read' in d['prompt']\n"
+            "p = pathlib.Path(d['workspace']) / 'docs/content/docs/settings.mdx'\n"
+            f"p.write_text(p.read_text().replace({' '.join(self.LONG.split())!r}, 'Short.').replace({self.LONG.strip()!r}, 'Short.'))\n"
+            f"print(json.dumps({{'decision': 'updated', 'summary': 's', 'evidence': [{self.EVIDENCE!r}]}}))\n",
+        )
+        meta = run_autopilot(self.cfg, "HEAD", runner="command", runner_cmd=agent, out_dir=self.side / "o", is_daily=True, only_pages=["settings"])
+        self.assertIn("--sandbox", " ".join(meta["warnings"]))
+
+
+for _name in [n for n in dir(AgentIsUntrustedTests) if n.startswith("test_")]:
+    setattr(ReadingTests, _name, None)
+
+
+class FakeDecider:
+    ready = True
+
+    def __init__(self, yes=0.9, pick=None) -> None:
+        self.odds, self.pick = yes, pick
+
+    def yes(self, state: str, question: str) -> float | None:
+        return self.odds(state) if callable(self.odds) else self.odds
+
+    def choose(self, state: str, question: str, options: dict) -> tuple[str, float] | None:
+        return self.pick
+
+
+class DecisionTests(AgentIsUntrustedTests):
+    REPORT = "print(json.dumps({'decision': 'updated', 'summary': 's', 'evidence': [{'page': 'settings', 'claim': 'Help is shown', 'file': 'src/main.zig', 'quote': 'srn help Show help'}]}))\n"
+
+    def test_unnoticeable_commits_skip_the_agent(self) -> None:
+        meta = self._run("sys.exit(1)\n", decider=FakeDecider(0.05))
+        self.assertEqual((meta["decision"], meta["decided_by"]), ("no_change", "decision model"))
+        self.assertIn("bump", meta["checked"][0]["area"])
+        for unsure in (0.5, None):  # Any doubt, or no answer, and the agent looks.
+            with self.assertRaises(AutopilotError):
+                self._run("sys.exit(1)\n", decider=FakeDecider(unsure))
+
+    def test_doubtful_evidence_gets_a_second_try_then_a_flag(self) -> None:
+        odds = lambda state: 0.1 if state.startswith("Claim") else 0.9
+        edit = "page.write_text(page.read_text().split('NEW')[0] + 'NEW line.\\n')\nif d['repair']: assert 'may not show' in d['prompt']\n"
+        meta = self._run(edit + self.REPORT, decider=FakeDecider(odds))
+        self.assertEqual((meta["decision"], meta["repair_rounds"]), ("updated", 1))
+        self.assertIn("Check this one", (self.side / "out/body.md").read_text())
+
+    def test_new_page_gets_name_and_group_advice(self) -> None:
+        body = (
+            "(ws / 'docs/content/docs/extra.mdx').write_text('---\\ntitle: While it exports things for you\\ndescription: d\\n---\\n\\nHi.\\n')\n"
+            "for f, add in ((ws / 'docs-engine/docs.json', True), (ws / 'docs/content/docs/meta.json', False)):\n"
+            "    j = json.loads(f.read_text())\n"
+            "    (j['navigation'][0]['pages'] if add else j['pages']).append('extra')\n"
+            "    if add: j['pages']['extra'] = {'mode': 'assisted', 'sources': ['src/main.zig']}\n"
+            "    f.write_text(json.dumps(j))\n"
+        ).replace(".append('extra')", ".append('extra') if 'extra' not in str(j.get('navigation', j['pages'])) else None")
+        meta = self._run(body + self.REPORT.replace("'settings'", "'extra'"), decider=FakeDecider(0.9, ("Customize", 0.8)))
+        notes = " ".join(meta["warnings"])
+        self.assertIn("longer than four words", notes)
+        self.assertIn('belongs under "Customize"', notes)
+
+    def test_service_errors_mean_no_answer(self) -> None:
+        self.assertIsNone(Decider("opencode-go", "").yes("s", "q"))
+        os.environ["DOCS_DECIDER_URL"] = "http://127.0.0.1:9/none"
+        self.addCleanup(os.environ.pop, "DOCS_DECIDER_URL")
+        with unittest.mock.patch("docs_engine.decisions.time.sleep"):
+            self.assertIsNone(Decider("x", "k").choose("s", "q", {"a": "b"}))
+
+
+for _case in (DecisionTests,):
+    for _name in [n for n in dir(AgentIsUntrustedTests) if n.startswith("test_")]:
+        setattr(_case, _name, None)
+
+
+class ThemeTests(unittest.TestCase):
+    def test_every_theme_is_readable(self) -> None:
+        for name, (light, dark, paper, night) in theme.PRESETS.items():
+            for mode, p in (("light", theme.palette(light, paper, False)), ("dark", theme.palette(dark, night, True))):
+                pairs = [(t, b) for t in ("text", "muted", "faint", "accent") for b in ("bg", "surface", "side", "surface-2", "accent-soft")]
+                pairs += [("on-accent", "accent"), ("on-ink", "ink")] + [(k, f"{k}-bg") for k in ("pass", "warn", "fail")]
+                for text, back in pairs:
+                    with self.subTest(f"{name} {mode}: {text} on {back}"):
+                        self.assertGreaterEqual(theme.contrast(p[text], p[back]), 4.5)
+
+    def test_presets_match_the_docs_site(self) -> None:
+        source = ENGINE_ROOT.parent / "docs/lib/theme.ts"
+        if not source.exists():
+            self.skipTest("no docs site theme")
+        rows = re.findall(r"(\w+): \{ light: '(#\w+)', dark: '(#\w+)', backgroundLight: '(#\w+)', backgroundDark: '(#\w+)' \}", source.read_text())
+        self.assertEqual({r[0]: r[1:] for r in rows}, theme.PRESETS)
 
 
 if __name__ == "__main__":

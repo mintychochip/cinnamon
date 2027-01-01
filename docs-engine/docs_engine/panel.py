@@ -16,8 +16,8 @@ import threading
 import time
 from typing import Any
 
+from .ask import ask
 from .config import DocsConfig
-from .updater import ask_srn
 
 BRANCH = "docs/auto-update"
 WORKFLOWS = {"docs-update.yml": "update", "docs-revise.yml": "revise"}
@@ -98,7 +98,7 @@ class Panel:
         self.data: dict[str, Any] = {}
         self.diffs: dict[str, str] = {}
         self.jobs: dict[int, list[dict[str, Any]]] = {}
-        self.srn = dict(cfg.updates.get("srn", {}))
+        self.model = dict(cfg.model)
         self.explaining: dict[str, float] = {}
 
     def _gh(self, *args: str, timeout: int = 30, stdin: str | None = None) -> str:
@@ -159,7 +159,7 @@ class Panel:
 
         def write() -> None:
             try:
-                reply = ask_srn(self.srn, EXPLAIN, prompt)
+                reply = ask(self.model, EXPLAIN, prompt)
                 plain = {k: " ".join(str(reply[k]).split())[:220] for k in ("headline", "before", "now", "why")}
             except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError):
                 return  # The page shows the exact wording instead.
