@@ -216,7 +216,8 @@ class Renderer:
         find = lambda q: subprocess.check_output(['fc-match', '-f', '%{file}', q], text=True)
         paths = [path or find('JetBrainsMono Nerd Font Mono:style=Regular'),
                  find('JetBrainsMono Nerd Font Mono:style=Bold')]
-        extra = [find('Noto Sans Mono'), find('Noto Sans Symbols2'), find('Noto Sans Symbols'), find('DejaVu Sans Mono')]
+        extra = [find('Noto Sans Mono'), find('Noto Sans Symbols2'), find('Noto Sans Symbols'), find('DejaVu Sans Mono'),
+                 find('Adwaita Mono')]
         self.fonts = [(ImageFont.truetype(p, SIZE), set(TTFont(p, fontNumber=0).getBestCmap())) for p in paths + extra]
         self.base = self.fonts[0][0].getmetrics()[0]
         self.missing, self.cells = set(), {}
@@ -357,7 +358,7 @@ def main():
         s.settle(1.5)
         s.take()
         s.hold(1)
-        turn('the tests are failing. find out why and fix the code')
+        turn('the tests are failing. find out why and fix the code, in a sentence or two')
         done('fix')
 
         s.speed = 1.0
@@ -376,7 +377,8 @@ def main():
         s.take()
 
         s.hold(.6)
-        turn('time both functions in dedupe.py on 5,000 unique ids and chart the results, lower is better')
+        turn('time both functions in dedupe.py on 5,000 unique ids and chart the results, lower is '
+             'better, with one line of comment')
         done('chart')
         s.type('/new')
         s.key('Enter', 1)

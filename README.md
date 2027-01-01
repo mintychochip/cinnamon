@@ -111,6 +111,8 @@ tests/browser.sh               # real Chrome; needs bubblewrap
 zig run docs/build.zig -- --check  # broken links and undocumented commands
 ```
 
-None of these call a model. The experiments in [bench](bench/README.md) can.
+None of these call a model. The experiments in [bench](bench/README.md) can, and
+so does `python3 docs/recordings/record.py zig-out/bin/cinnamon`, which records
+the GIFs above from a real session (needs tmux, ffmpeg, Pillow and fontTools).
 `zig build docs` builds the docs as a website in `zig-out/docs`; new pages and
 sections also need a line in `nav` in `docs/build.zig`.
