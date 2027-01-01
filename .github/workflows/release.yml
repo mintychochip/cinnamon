@@ -34,14 +34,15 @@ jobs:
             target: aarch64-linux-musl
             test: true
             smoke: true
+          # macOS is cross-built on the Linux runners: this repository has no
+          # macOS runners, and the port has never been run on a Mac anyway.
           - platform: macos-arm64
-            runner: macos-14
+            runner: ubuntu-24.04-arm
             target: aarch64-macos
             test: false
-            smoke: true
-          # Intel Macs are cross-built on an arm runner, so the binary is not run.
+            smoke: false
           - platform: macos-x64
-            runner: macos-14
+            runner: ubuntu-24.04
             target: x86_64-macos
             test: false
             smoke: false
