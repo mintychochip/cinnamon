@@ -1,104 +1,98 @@
 ---
-title: "autoresearch"
-description: "Run a deterministic search over candidate configurations with `--search`, using proxy rankings, independent challenge gates, and optional paired samples."
+title: "Autoresearch"
+description: "Let Sairen try ideas one at a time, measure each one, and keep the versions that are really better."
 ---
 
-## What autoresearch does
+Use `/autoresearch` to improve something you can measure, such as speed, memory use, or accuracy. Sairen measures the starting point, tries one idea at a time, and keeps a record of every result.
 
-`--search` plans the next run in a deterministic search over a finite grid of categorical combinations. It uses no model calls. Only full measurements train a policy or enter the archive. The result is a JSON plan.
+## Start a run
 
-Put the directives below in `autoresearch.metrics`. They are append-only control records.
+Say what to improve and what must not break:
 
-## Define the grid
-
-```
-#axis backend zig c rust
-#axis scheduler fifo fair
-#point trial-a 0
+```text
+/autoresearch make the parser benchmark faster without breaking the tests
 ```
 
-- `#axis <name> <value>...` adds one axis. Up to 12 axes; each axis needs at least 2 unique values; names must be unique.
-- The whole grid can hold at most 4096 combinations.
-- `#point <name> <id>` maps a trial or proxy name to a grid position. IDs must be unique and within the grid.
-- When a grid is defined, every trial and every proxy must have a `#point`.
-- Do not add `#point` or `#policy` when there are no axes.
+Include a target or a limit if you have one. Without either, Sairen keeps experimenting until you pause it, and every turn uses tokens.
 
-## Choose the policy and limits
+- `/autoresearch pause` stops for now, and `/autoresearch resume` continues.
+- `/autoresearch clear` ends the run.
 
-```
-#policy population
-#budget 64
-#patience 10
-```
+In a Git project, the work happens on an `autoresearch/` branch in its own worktree, so your checkout stays as it is. See [`/autoresearch`](./slash-commands.mdx#autoresearch) for how it keeps and compares versions.
 
-- `#policy grid|population|surrogate` sets the strategy (default `grid`). Before any measurements, all policies pick the lowest available ID. `grid` continues in ID order. `population` and `surrogate` choose from full measurements; `surrogate` also weighs nearby measured points.
-- `#budget <n>` stops the search when that many trials are no longer pending (1 to 128, default 128).
-- `#patience <n>` stops the search after `n` consecutive full observations add no candidate that is undominated by earlier ones (1 to 128).
+## Read the results
 
-## Rank candidates with proxies
+Two files in that worktree hold the record:
 
-```
-#fidelity lower 0.25
-#proxy trial-a 3.2
-```
+- `autoresearch.md` describes each idea and what happened, including failures.
+- `autoresearch.metrics` holds the measurements.
 
-- `#fidelity lower|higher <fraction>` sets the proxy ranking direction and the fraction to promote. Use it once; the fraction must be greater than 0 and at most 1.
-- `#proxy <name> <score>` must come after `#fidelity`. Names must be unique, must not start with `#`, and must not be `metric`; scores must be finite.
-- Promotion takes the top `ceil(fraction × number of proxies)` pending names, plus one pending name outside the top for exploration. It selects from the full proxy list, not only unmeasured entries.
-- The plan lists promoted names in `promote`.
+Sairen compares the measurements with `m.tradeoff`, a helper it runs in its own scripts. You can ask it to run any of these:
 
-## Require independent challenges
+| Command | Shows |
+| --- | --- |
+| `m.tradeoff --charts autoresearch.metrics` | Which versions to keep, with charts |
+| `m.tradeoff --history autoresearch.metrics` | Every trial in order, with its idea and outcome |
+| `m.tradeoff --search autoresearch.metrics` | What to try next, as JSON |
 
-```
-#require unicode ASCII training corpus misses multibyte input
-#challenge trial-a unicode pass
-```
+## Search a fixed set of options
 
-- `#require <check> [reason]` declares a required check. Up to 32 checks; names must be unique and cannot match a metric name. Non-empty reason text is reported in blind spots.
-- `#challenge <candidate> <check> pass|fail` records one result. The candidate must exist in the current measurements, the check must be declared, and each candidate/check pair can be set once.
-- If any `#require` exists, only candidates with `pass` on every required check are approved. Missing or failed results are reported, and those candidates are excluded from `validated`.
-- `gates.blind_spots` automatically notes when there is only one metric, when no metric has a min or max bound, and when no independent challenge is required. It also includes requirement reasons.
+When there is a known list of settings to try, Sairen can work through the combinations instead of inventing ideas. Here is a log with two settings and six combinations:
 
-## Add paired samples
-
-```
-#sample trial-a 1 4
-#sample trial-b 3 3
+```text
+metric latency lower ms
+metric memory lower MB max=128
+baseline 100±2 40
+#axis worker cold warm
+#axis batch one four eight
+#point baseline 0
+#policy surrogate
+#budget 5
 ```
 
-- Each `#sample` line carries one value per metric, in metric order. The nth `#sample` for each eligible candidate must describe the same block, such as the same seed, case, or machine.
-- If any `#sample` is present, every eligible candidate needs at least 3 samples and the same count. Unknown candidates, missing or extra values, non-finite values, and misaligned counts are errors.
-- Without samples, removal requires point Pareto dominance and strict separation of the ±noise bands. An exact tie at zero noise does not block dominance.
-- With samples, removal also requires, for each metric, enough paired wins that the one-sided binomial probability of a strict win exceeds 1/2, with a 5% Bonferroni bound across all ordered eligible pairs. Ties count against the winner. This tests typical wins, not the size of wins.
-- The sample test assumes independent identically distributed blocks and a fixed comparison set and sample size, not repeated looks or adaptive reuse.
-- Summary rows alone determine hard-limit eligibility; samples cannot restore a candidate rejected there.
+Each `#axis` line names a setting and its values. `#point` records which combination a trial used, numbered from 0 with the last setting changing fastest. A search can have up to 12 settings and 4,096 combinations.
 
-## Trial provenance
+`#policy` decides the order:
 
-`autoresearch.metrics` is append-only. Use `#trial` to record lineage and `#result` to attach a measured row. Only measured rows enter tradeoff analysis. Older readers ignore these two records.
+- `grid` tries combinations in order. This is the default.
+- `population` mixes and varies the best versions so far.
+- `surrogate` favors combinations similar to ones that did well, and some that are unexplored.
 
-- `#trial <name> <parents> <idea>` starts a trial. `<parents>` is a comma-separated list of already-measured trial names; unknown, unmeasured, or duplicate parents are rejected. The name must be unique, must not start with `#`, must not be `metric`, and cannot contain a comma. Idea text is required.
-- A `#result` record marks a pending trial as measured and records its row.
-- Legacy rows and the baseline need no `#trial` or `#result`.
+None of them guarantees the best possible result unless every combination is measured.
 
-## Read the plan
+### When the search stops
 
-`--search` produces a JSON object with these fields:
+The `status` in the `--search` output says where things stand:
 
-- `status`, `policy`, `size`, `attempted`, `measured`, `budget`, `stalled`
-- `pending`: trial names still pending
-- `next_id` and `config`: the chosen next grid position and its axis values
-- `promote`: proxy-ranked candidates to run
-- `archive`: candidate names surviving dominance confidence
-- `validated`: archive after challenge gates
-- `gates`: fidelity ranking, promotions, blind spots, required checks, missing results, failed results, and passed candidates
+| Status | Meaning |
+| --- | --- |
+| `SEARCH` | There is another combination to try, given in `next_id` and `config` |
+| `PENDING` | A trial still needs its measurement or its outcome |
+| `EXHAUSTED` | Every combination was tried |
+| `BUDGET` | The `#budget` was reached. The baseline and failed trials count, and the most allowed is 128 |
+| `PLATEAU` | The last `#patience` trials brought no improvement |
+| `SCREENED` | Quick scoring is finished, and the chosen trials are done |
+| `ARCHIVE` | No settings were listed, so there is nothing to search |
 
-Status values:
+## Guard against false wins
 
-- `PENDING`: one or more trials are still pending; `pending` lists them.
-- `EXHAUSTED`: every grid combination has been attempted.
-- `BUDGET`: the attempted count reached `#budget`.
-- `PLATEAU`: the stalled count reached `#patience`.
-- `SEARCH`: more work remains. Run `promote` if present; otherwise use `next_id` and `config`.
-- `SCREENED`: the grid is fully mapped, or there are no axes but a proxy ranking exists.
-- `ARCHIVE`: there are no axes and no proxy ranking, so there is nothing to search or screen.
+A version can score well and still be worse in ways the numbers miss. These lines in `autoresearch.metrics` help:
+
+- **Limits:** `max=128` on a metric rules out any version above it. `min=` works the same way.
+- **Required checks:** `#require unicode Test non-ASCII inputs` names a check every version must pass, and `#challenge trial-a unicode pass` records the result. A version with a missing or failed check is left out of `validated`, the list to choose from.
+- **Repeated measurements:** `#sample trial-a 98 41` records one repeat, with a value for each metric. Give every version at least three, measured under the same conditions in the same order.
+
+The `gates.blind_spots` field warns about gaps, such as having only one metric or no required checks. Sairen can't tell whether a recorded result is true, so look at the checks yourself before you rely on a winner.
+
+## Lines that record a trial
+
+Sairen writes these for you. They are useful when you read a log or continue someone else's:
+
+| Line | Meaning |
+| --- | --- |
+| `#trial exp3 exp1,exp2 combine both changes` | `exp3` is starting, based on `exp1` and `exp2` |
+| `exp3 92±2 41` | Its measurements |
+| `#result exp3 kept` | The decision after measuring: `kept`, `frontier`, or `dropped` |
+| `#result exp4 failed tests broke` | The trial failed before it was measured, and why |
+
+`frontier` means better on one metric and worse on another, so it's saved as an alternative.
