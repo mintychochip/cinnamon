@@ -152,6 +152,7 @@
       "mode": "assisted",
       "sources": [
         "src/provider/provider.zig",
+        "src/provider/acp_retry.zig",
         "src/provider/modes.zig",
         "src/provider/thinking.zig",
         "src/provider/auth.zig"
@@ -205,6 +206,7 @@
         "src/tui/markdown.zig",
         "src/tui/mermaid.zig",
         "src/tui/table.zig",
+        "src/tui/highlight.zig",
         "src/ui/output.zig"
       ]
     },
