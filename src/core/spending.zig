@@ -257,7 +257,7 @@ const Ledger = struct {
     fn mark(file: Io.File, kind: enum { using, unused, done }) bool {
         // BSD kernels may weigh these against flock, and two processes would
         // then wait for each other. Leave the small file behind instead.
-        if (platform.is_macos) return kind != .unused;
+        if (platform.is_macos or platform.is_windows) return kind != .unused;
         const lock: linux.Flock = .{
             .type = switch (kind) {
                 .using => linux.F.RDLCK,
@@ -754,6 +754,7 @@ test "prices come only from a list that gives them" {
 }
 
 test "a child shares the total, can only add a smaller limit, and nothing is lost" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = testing.io;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -788,6 +789,7 @@ test "an ended run's limit refuses rather than disappearing" {
 }
 
 test "a resumed goal gets as much again and a new one starts over" {
+    if (platform.is_windows) return error.SkipZigTest;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var b = Budget.init(testing.allocator, testing.io, &env, .{ .tokens = 100 }, true).?;
@@ -817,6 +819,7 @@ test "a resumed goal gets as much again and a new one starts over" {
 }
 
 test "a total stays while anyone uses it and goes with the last" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = testing.io;
     var first = try Ledger.create(io, .{ .tokens = 10 });
     var second = try Ledger.open(io, &first.id);

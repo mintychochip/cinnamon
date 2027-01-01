@@ -509,7 +509,17 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
     const guard_tier: ?memguard.Tier = if (worker != null) .tier1 else null;
     var mem = if (hooks.memguard) memguard.begin(io, secrets.environment(), command, nowMs(), guard_tier) else memguard.Guard{};
     defer _ = mem.finish(io);
-    const base_argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe| &.{ exe, "--sairen-tool", "shell-native", command, script } else &.{ platform.bash(io), "-c", script });
+    const script_file: ?platform.Handoff = if (comptime platform.is_windows)
+        if (worker == null) try platform.Handoff.init(arena, io, "sairen-script", script) else null
+    else
+        null;
+    defer if (script_file) |sf| sf.deinit(io);
+    const base_argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe|
+        &.{ exe, "--sairen-tool", "shell-native", command, script }
+    else if (script_file) |sf|
+        &.{ platform.bash(io), sf.path }
+    else
+        &.{ platform.bash(io), "-c", script });
     var child = try std.process.spawn(io, .{
         .argv = try mem.wrapArgv(arena, base_argv),
         .environ_map = secrets.environment(),

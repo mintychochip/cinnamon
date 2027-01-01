@@ -57,8 +57,8 @@ fn resolveName(links: Links, arena: Allocator, name: []const u8) ?[]const u8 {
 
 fn uri(arena: Allocator, path: []const u8) ![]const u8 {
     var buf: std.Io.Writer.Allocating = .init(arena);
-    try buf.writer.writeAll("file://");
     const norm = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, arena, path, "\\", "/") else path;
+    try buf.writer.writeAll(if (std.mem.startsWith(u8, norm, "/")) "file://" else "file:///");
     try (std.Uri.Component{ .raw = norm }).formatPath(&buf.writer);
     return buf.written();
 }

@@ -291,7 +291,7 @@ pub const posix = struct {
         var got: windows.DWORD = 0;
         if (ReadFile(handle, buf.ptr, @intCast(buf.len), &got, null) == 0) {
             return switch (GetLastError()) {
-                109, 232 => error.BrokenPipe,
+                109, 232 => 0,
                 6 => error.InputOutput,
                 10013 => error.AccessDenied,
                 else => error.InputOutput,

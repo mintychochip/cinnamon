@@ -320,7 +320,7 @@ test "CLAUDE.md stands in where a directory has no AGENTS.md" {
     t.trusted = &.{};
     const wary = try t.loadFrom("repo/a");
     try testing.expectEqualStrings("agents", wary.text);
-    try testing.expect(std.mem.endsWith(u8, wary.untrusted[0], "/repo/CLAUDE.md"));
+    try testing.expect(std.mem.endsWith(u8, try Tree.normSlash(t.arena_state.allocator(), wary.untrusted[0]), "/repo/CLAUDE.md"));
 
     // An AGENTS.md read by another path already, or one that can't be
     // read, isn't a missing one.
@@ -367,7 +367,7 @@ test "a folder further up needs trust of its own" {
     const some = try t.loadFrom("repo/a/empty/here");
     try t.expectText("@/repo/a/AGENTS.md:\nmiddle\n\n@/repo/a/empty/here/AGENTS.md:\nhere", some);
     try testing.expectEqual(@as(usize, 1), some.untrusted.len);
-    try testing.expect(std.mem.endsWith(u8, some.untrusted[0], "/repo/AGENTS.md"));
+    try testing.expect(std.mem.endsWith(u8, try Tree.normSlash(t.arena_state.allocator(), some.untrusted[0]), "/repo/AGENTS.md"));
     // Nobody to ask about trust means none.
     const arena = t.arena_state.allocator();
     var here = try t.tmp.dir.openDir(testing.io, "repo/a", .{});

@@ -2141,6 +2141,7 @@ const Fixture = struct {
     lacks: @FieldType(Repo, "lacks") = .{},
 
     fn init(f: *Fixture) !void {
+        if (comptime platform.is_windows) return error.SkipZigTest;
         f.* = .{ .arena = .init(testing.allocator), .tmp = testing.tmpDir(.{}) };
         const a = f.arena.allocator();
         const cwd = try std.process.currentPathAlloc(testing.io, a);

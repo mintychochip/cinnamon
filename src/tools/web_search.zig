@@ -2485,6 +2485,7 @@ test "response parsers cover anthropic, codex SSE, xai, exa MCP, perplexity, bra
 }
 
 test "auto chain falls back past failing provider to next available one" {
+    if (comptime platform.is_windows) return error.SkipZigTest; // uses linux.fork()
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2680,6 +2681,7 @@ fn readHttpRequest(arena: Allocator, fd: posix.fd_t) ![]const u8 {
 }
 
 test "loopback request capture verifies POST provider URLs and JSON bodies" {
+    if (comptime platform.is_windows) return error.SkipZigTest; // uses linux.fork()
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2849,6 +2851,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
 }
 
 test "hung provider times out and auto chain falls back to next provider" {
+    if (comptime platform.is_windows) return error.SkipZigTest; // uses linux.fork()
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

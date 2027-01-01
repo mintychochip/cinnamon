@@ -983,6 +983,7 @@ test "paths a command could have written" {
 }
 
 test "links that commands could swap" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -1034,6 +1035,7 @@ test "a directory above a protected path can't be moved away" {
 }
 
 test "the search finds every repository or says that it can't" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();

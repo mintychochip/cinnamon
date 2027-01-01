@@ -2943,6 +2943,9 @@ pub const Output = struct {
             var rest = url["file://".len..];
             if (std.mem.startsWith(u8, rest, "localhost/")) rest = rest["localhost".len..];
             if (!std.mem.startsWith(u8, rest, "/")) return null;
+            if (comptime platform.is_windows) {
+                if (rest.len >= 3 and std.ascii.isAlphabetic(rest[1]) and rest[2] == ':') rest = rest[1..];
+            }
             if (rest.len > buf.len) return null;
             @memcpy(buf[0..rest.len], rest);
             break :blk std.Uri.percentDecodeInPlace(buf[0..rest.len]);
@@ -6665,8 +6668,9 @@ test "local links open folders and table cells, and dead links lose their underl
     // The bullet's folders and both table cells reach the terminal as
     // real targets, not just as underlined words.
     const root_uri = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, a, root, "\\", "/") else root;
+    const file_scheme = if (comptime platform.is_windows) "file:///" else "file://";
     for ([_][]const u8{ "src", "src/example-dir", "src/table-dir", "src/table-test.zig" }) |name| {
-        const osc = try std.fmt.allocPrint(a, "\x1b]8;;file://{s}/{s}\x1b\\", .{ root_uri, name });
+        const osc = try std.fmt.allocPrint(a, "\x1b]8;;{s}{s}/{s}\x1b\\", .{ file_scheme, root_uri, name });
         try t.expect(std.mem.find(u8, out.written(), osc) != null);
     }
     for ([_][]const u8{ "gone", "a@example.org" }) |label| {
@@ -9917,7 +9921,7 @@ test "clicking a file link to a CAD model pins it instead of spawning openLink" 
     defer testing.allocator.free(abs_path);
     const abs_url = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, testing.allocator, abs_path, "\\", "/") else abs_path;
     defer if (comptime platform.is_windows) testing.allocator.free(abs_url);
-    const file_url = try std.fmt.allocPrint(testing.allocator, "file://{s}", .{abs_url});
+    const file_url = try std.fmt.allocPrint(testing.allocator, "{s}{s}", .{ if (comptime platform.is_windows) "file:///" else "file://", abs_url });
     defer testing.allocator.free(file_url);
 
     var out: Writer.Allocating = .init(testing.allocator);
@@ -9950,7 +9954,7 @@ test "clicking a file link to a CAD model pins it instead of spawning openLink" 
     try testing.expect(at_col != null);
     try testing.expect(try o.linkHit(entry, 60, frame.rows, 0, 0, .{ .above = frame.rows, .visible = 20, .click = true, .click_col = at_col.? }));
     try testing.expect(o.pin.path != null);
-    try testing.expectEqualStrings(abs_path, o.pin.path.?);
+    try testing.expectEqualStrings(if (comptime platform.is_windows) abs_url else abs_path, o.pin.path.?);
 }
 
 test "showLive repaints the transcript when a tall recalled prompt shrinks" {

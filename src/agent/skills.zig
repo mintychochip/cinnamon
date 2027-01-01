@@ -147,7 +147,7 @@ const Loader = struct {
         why.* = "needs frontmatter with a description";
         if (try parse(l.arena, head, l.role)) |description| return description;
         // Claude Code lets a skill leave the description out.
-        if (std.mem.find(u8, file, "/.claude/skills/") != null or std.mem.find(u8, file, "\\.claude\\skills\\") != null)
+        if (std.mem.find(u8, file, ".claude/skills") != null or std.mem.find(u8, file, ".claude\\skills") != null)
             if (firstParagraph(head)) |text| return try oneLine(l.arena, text);
         return error.Invalid;
     }
