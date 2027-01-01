@@ -37,6 +37,9 @@ extern "kernel32" fn CloseHandle(handle: windows.HANDLE) callconv(.winapi) windo
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) windows.DWORD;
 extern "kernel32" fn GetLastError() callconv(.winapi) windows.DWORD;
 extern "kernel32" fn GetModuleFileNameW(module: ?windows.HANDLE, name: [*]u16, len: windows.DWORD) callconv(.winapi) windows.DWORD;
+extern "kernel32" fn GetConsoleScreenBufferInfo(handle: windows.HANDLE, info: *ConsoleScreenBufferInfo) callconv(.winapi) windows.DWORD;
+extern "kernel32" fn GetFinalPathNameByHandleW(handle: windows.HANDLE, buf: [*]u16, len: windows.DWORD, flags: windows.DWORD) callconv(.winapi) windows.DWORD;
+extern "kernel32" fn CreatePipe(read: *windows.HANDLE, write: *windows.HANDLE, attrs: ?*anyopaque, size: windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: windows.DWORD, share: windows.DWORD, attrs: ?*anyopaque, disposition: windows.DWORD, flags: windows.DWORD, template: ?windows.HANDLE) callconv(.winapi) windows.HANDLE;
 
 const STD_INPUT_HANDLE: windows.DWORD = @bitCast(@as(i32, -10));
@@ -115,6 +118,16 @@ pub fn handleOfFd(fd: i32) ?windows.HANDLE {
 }
 
 // -- The posix names the program uses -----------------------------------------
+
+const Coord = extern struct { X: i16 = 0, Y: i16 = 0 };
+const SmallRect = extern struct { Left: i16 = 0, Top: i16 = 0, Right: i16 = 0, Bottom: i16 = 0 };
+const ConsoleScreenBufferInfo = extern struct {
+    dwSize: Coord = .{},
+    dwCursorPosition: Coord = .{},
+    wAttributes: u16 = 0,
+    srWindow: SmallRect = .{},
+    dwMaximumWindowSize: Coord = .{},
+};
 
 const GENERIC_READ: u32 = 0x80000000;
 const GENERIC_WRITE: u32 = 0x40000000;
@@ -477,6 +490,16 @@ pub const posix = struct {
 
     /// The control characters, by index into `termios.cc`.
     pub const V = enum(u8) { INTR = 0, QUIT = 1, ERASE = 2, KILL = 3, EOF = 4, TIME = 5, MIN = 6, SUSP = 10 };
+
+    /// The window's size, from the console buffer the handle names.
+    pub fn consoleSize(handle: windows.HANDLE) ?winsize {
+        var info: ConsoleScreenBufferInfo = .{};
+        if (GetConsoleScreenBufferInfo(handle, &info) == 0) return null;
+        const cols: i32 = @as(i32, info.srWindow.Right) - info.srWindow.Left + 1;
+        const rows: i32 = @as(i32, info.srWindow.Bottom) - info.srWindow.Top + 1;
+        if (cols <= 0 or rows <= 0) return null;
+        return .{ .row = @intCast(rows), .col = @intCast(cols) };
+    }
 
     pub fn tcgetattr(fd: fd_t) !termios {
         var t: termios = .{};
@@ -898,7 +921,13 @@ pub const linux = struct {
     pub fn socketShutdown(_: i32, _: u32) usize {
         return std.math.maxInt(usize);
     }
-    pub fn ioctl(_: fd_t, _: usize, _: usize) usize {
+    pub fn ioctl(fd: fd_t, request: usize, arg: usize) usize {
+        if (request == T.IOCGWINSZ) {
+            const handle = handleOf(fd) orelse return std.math.maxInt(usize);
+            const ws: *posix.winsize = @ptrFromInt(arg);
+            ws.* = posix.consoleSize(handle) orelse return std.math.maxInt(usize);
+            return 0;
+        }
         return std.math.maxInt(usize);
     }
     pub fn clock_gettime(_: CLOCK, _: *timespec) usize {
@@ -1180,16 +1209,37 @@ pub fn foreground(_: i32) ?bool {
     return null;
 }
 
+/// Windows has no SIGWINCH. The console tells the size on every draw, so this
+/// hands back the read end of a pipe nobody writes to: it stays quiet, and the
+/// TUI's poll simply never reports a resize.
 pub fn watchResize(_: *const posix.sigset_t) !posix.fd_t {
-    return error.OperationNotSupported;
+    var read: windows.HANDLE = undefined;
+    var write: windows.HANDLE = undefined;
+    if (CreatePipe(&read, &write, null, 0) == 0) return error.OutOfMemory;
+    // The write end stays open for the life of the process so the read end
+    // never sees EOF and never turns readable.
+    const fd = Table.adopt(read);
+    if (fd < 0) {
+        _ = CloseHandle(read);
+        return error.OutOfMemory;
+    }
+    return fd;
 }
 
 pub fn drainResize(_: posix.fd_t) !void {}
 
+/// The path a descriptor names. Windows has no `/proc`, so this asks the
+/// kernel for the final name, which also resolves what the handle refers to.
 pub fn pathOf(fd: posix.fd_t, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
-    _ = fd;
-    _ = buf;
-    return null;
+    const handle = handleOf(fd) orelse return null;
+    var wbuf: [std.fs.max_path_bytes]u16 = undefined;
+    const n = GetFinalPathNameByHandleW(handle, &wbuf, wbuf.len, 0);
+    if (n == 0 or n >= wbuf.len) return null;
+    var wide = wbuf[0..n];
+    // `\\?\C:\dir` is the same file as `C:\dir`.
+    if (std.mem.startsWith(u16, wide, &.{ '\\', '\\', '?', '\\' })) wide = wide[4..];
+    const len = std.unicode.utf16LeToUtf8(buf, wide) catch return null;
+    return buf[0..len];
 }
 
 pub fn reopen(io: Io, file: Io.File) !Io.File {
