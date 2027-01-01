@@ -391,12 +391,12 @@ pub const Guard = struct {
 
     /// Lazy memory poll for commands without a dedicated cgroup child.
     /// Returns true if the caller should kill the child process tree now.
-    pub fn pollTick(g: *Guard, arena: Allocator, io: Io, pid: i32, now_ms: i64) bool {
+    pub fn pollTick(g: *Guard, io: Io, pid: i32, now_ms: i64) bool {
         if (!g.needsPoll()) return false;
         if (now_ms < g.next_poll_ms) return false;
         g.next_poll_ms = now_ms + g.poll_interval_ms;
 
-        const rss = platform.processTreeRss(arena, io, pid);
+        const rss = platform.processTreeRss(io, pid);
         if (rss > g.peak_rss) g.peak_rss = rss;
         if (g.limit_bytes > 0 and rss > g.limit_bytes) {
             g.watchdog_killed = true;
@@ -711,4 +711,22 @@ test "parseMemoryEvents and formatFooter report actionable diagnostics" {
     });
     defer a.free(hp);
     try std.testing.expect(std.mem.find(u8, hp, "host memory low") != null);
+}
+
+test "watchdog polls don't grow the process" {
+    if (platform.is_macos) return error.SkipZigTest;
+    const mapped = struct {
+        fn bytes() !u64 {
+            var buf: [128]u8 = undefined;
+            const text = try Io.Dir.cwd().readFile(std.testing.io, "/proc/self/statm", &buf);
+            const pages = text[0 .. std.mem.findScalar(u8, text, ' ') orelse text.len];
+            return try std.fmt.parseInt(u64, pages, 10) * std.heap.pageSize();
+        }
+    }.bytes;
+    var g: Guard = .{ .enabled = true, .poll_interval_ms = 1 };
+    const pid = platform.selfPid();
+    const before = try mapped();
+    for (0..200) |now| _ = g.pollTick(std.testing.io, pid, @intCast(now));
+    try std.testing.expect(g.peak_rss > 0);
+    try std.testing.expect(try mapped() -| before < 16 * mib);
 }

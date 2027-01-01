@@ -9,39 +9,56 @@
 //! can't drift apart.
 
 const std = @import("std");
-const platform = @import("platform");
-const actions = @import("actions.zig");
-const modes = @import("../provider/modes.zig");
-const thinking = @import("../provider/thinking.zig");
+const picture = @import("../ui/image.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const auth = @import("../provider/auth.zig");
-const tools = @import("tools.zig");
-const context_tools = @import("context_tools.zig");
-const web_search = @import("web_search.zig");
-const change = @import("change.zig");
-const decide = @import("decide.zig");
-const term = @import("term.zig");
-const term_job = @import("job.zig");
+const testing = std.testing;
+
+const platform = @import("platform");
+
 const inbox = @import("../agent/inbox.zig");
 const browser = @import("../browser/browser.zig");
-const Output = @import("../ui/output.zig").Output;
-const ask = @import("../ui/ask.zig");
-const fast = @import("fast/root.zig");
-const pipeline = @import("fast/pipeline.zig");
-const sandbox = @import("sandbox.zig");
-const quant = @import("quant.zig");
 const plugins_mod = @import("../config/plugins.zig");
-const mcp = @import("mcp/root.zig");
 const spending = @import("../core/spending.zig").variable;
+const auth = @import("../provider/auth.zig");
+const modes = @import("../provider/modes.zig");
+const thinking = @import("../provider/thinking.zig");
+const ask = @import("../ui/ask.zig");
+const Output = @import("../ui/output.zig").Output;
+const actions = @import("actions.zig");
+const change = @import("change.zig");
+const context_tools = @import("context_tools.zig");
+const decide = @import("decide.zig");
+const pipeline = @import("fast/pipeline.zig");
+const fast = @import("fast/root.zig");
+const mcp = @import("mcp/root.zig");
+const quant = @import("quant.zig");
+const sandbox = @import("sandbox.zig");
+const term = @import("term.zig");
+const term_job = @import("job.zig");
+const tools = @import("tools.zig");
+const web_search = @import("web_search.zig");
+
 const max_stdin_bytes = 16 * 1024 * 1024;
 
 const definitions = [_]tools.Definition{
-    .{ .name = "execute", .description = "Run one Bash script in the working directory, with the native functions and scheduling helpers from the system prompt inlined. Put independent jobs in m.parallel rather than spending a turn on each. Returns the script's output, last 50KB.", .parameters =
+    .{ .name = "execute", .description = "Run one Bash script in the working directory, with the scheduling and workflow helpers (m.parallel, m.verify, m.agent, etc.) from the system prompt inlined. Put independent jobs in m.parallel rather than spending a turn on each. Use read, write, edit and patch directly for file operations. Returns the script's output, last 50KB.", .parameters =
     \\{"type":"object","properties":{"script":{"type":"string"},"timeout":{"type":"integer","description":"Seconds, default 120"},"mmd":{"type":"string","description":"Optional Mermaid flowchart detail to draw for the user above this call, only when branches or dependencies need a diagram; it doesn't run"}},"required":["script"]}
     },
     .{ .name = "search", .description = "Find what a script can do, by name or by describing the job. Only needed when the prompt's signatures don't settle the choice. Returns usage, an example and arguments; runs nothing.", .parameters =
     \\{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
+    },
+    .{ .name = "read", .description = "Read a text file. Returns at most 2000 lines or 50KB; continue with offset. Set hash: true to include LINE#hhhh anchors for patch. Cinnamon remembers lines read here and reports later changes as a diff.", .parameters =
+    \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"First line, 1-based"},"limit":{"type":"integer","description":"Maximum lines"},"hash":{"type":"boolean","description":"Include LINE#hhhh anchors for patch"}},"required":["path"]}
+    },
+    .{ .name = "write", .description = "Create or overwrite a file, creating parent directories.", .parameters =
+    \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}
+    },
+    .{ .name = "edit", .description = "Replace old with new in a file. old must match exactly, whitespace included, and occur exactly once.", .parameters =
+    \\{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}
+    },
+    .{ .name = "patch", .description = "Patch lines using LINE#hhhh anchors from read with hash: true. A hunk header @ LINE#hhhh replaces a line; @ A#hhhh,B#hhhh lists consecutive lines; prefix with - to delete or use @ +LINE#hhhh to insert after a line. @ +0 prepends. Every replaced or deleted line must be checked. All hunks are validated before writing.", .parameters =
+    \\{"type":"object","properties":{"path":{"type":"string"},"patch":{"type":"string"}},"required":["path","patch"]}
     },
 };
 
@@ -130,7 +147,7 @@ const catalog = blk: {
         .description = "Run jobs at the same time, separated by a line containing only ---. Output returns in the order the jobs were written, each job keeping only its last 50KB, and the script stops after the block if any job failed, so work that depends on a job belongs after it and never inside a sibling. Jobs see variables set earlier but can't pass any back.",
         .usage = "m.parallel <<'JOBS' … jobs separated by a --- line … JOBS",
         .contract = "independent jobs inherit variables, cannot set yours; ordered output, join fails if any fail",
-        .example = "m.parallel <<'JOBS'\nm.edit a.txt 'old a' 'new a'\n---\nm.edit b.txt 'old b' 'new b'\n---\ngit status --short\nJOBS",
+        .example = "m.parallel <<'JOBS'\ngrep -n foo src/a.zig || true\n---\ngrep -n bar src/b.zig || true\n---\ngit status --short\nJOBS",
         .concepts = "simultaneously concurrent concurrency together batch batched multiple several independent independently jobs faster latency speed asynchronous same time",
     };
     entries[tools.natives.len + 3] = .{
@@ -143,18 +160,18 @@ const catalog = blk: {
     };
     entries[tools.natives.len + 4] = .{
         .name = "todo",
-        .description = "Show and update the user's live task list in the terminal for work with 3 or more steps. Pass one short task per line on stdin to set or replace the list (item 1 is current). Each task waits for the line above unless it ends with [after 1,3], naming earlier tasks, or [after none], so independent work can run side by side. Pass 1-based numbers to start tasks, which marks what they waited for done; done with numbers finishes those tasks, and done alone finishes everything. Update it inside scripts you are already running; never spend a turn solely updating tasks.",
-        .usage = "m.todo <<'LIST' … | m.todo N... | m.todo done [N...]",
-        .contract = "track 3+ steps inside existing scripts: stdin replaces list (max 12), a line waits for the one above unless it ends [after 1,3] or [after none], N... starts steps, done N... finishes those, done finishes all; never spend a turn just updating it",
-        .example = "m.todo <<'LIST'\nRead the auth code\nAdd token refresh\nUpdate the docs [after 1]\nRun the tests [after 2,3]\nLIST\nm.todo 2 3\nm.todo 4\nzig build test\nm.todo done",
-        .concepts = "todo dependencies graph parallel tasks checklist progress steps track tracking status list",
+        .description = "Show and update the user's live task list in the terminal for work with 3 or more steps. Pass one short task per line on stdin to set or replace the list (item 1 is current). Use add with tasks as arguments or on stdin to append new tasks without losing progress (max 12 total), and remove with 1-based numbers to drop tasks while keeping remaining state and dependencies. Each task waits for the line above unless it ends with [after 1,3], naming earlier tasks, or [after none], so independent work can run side by side. Pass 1-based numbers to start tasks, which marks what they waited for done; done with numbers finishes those tasks, and done alone finishes everything. Update it inside scripts you are already running; never spend a turn solely updating tasks.",
+        .usage = "m.todo <<'LIST' … | m.todo add [TASK...] | m.todo remove N... | m.todo N... | m.todo done [N...]",
+        .contract = "track 3+ steps inside existing scripts: stdin replaces list (max 12), add appends (args or stdin), remove N... drops tasks, a line waits for the one above unless it ends [after 1,3] or [after none], N... starts steps, done N... finishes those, done finishes all; never spend a turn just updating it",
+        .example = "m.todo <<'LIST'\nRead the auth code\nAdd token refresh\nUpdate the docs [after 1]\nRun the tests [after 2,3]\nLIST\nm.todo 2 3\nm.todo add 'Check expiry edge cases [after 2]'\nm.todo remove 3\nm.todo 4\nzig build test\nm.todo done",
+        .concepts = "todo dependencies graph parallel tasks checklist progress steps track tracking status list add append remove delete drop",
     };
     entries[tools.natives.len + 5] = .{
         .name = "plan",
         .description = "Record a plan of action before changing anything, when you judge the work complex, risky or ambiguous enough to need one or when cinnamon suggests it. cinnamon validates the plan, shows it and turns its steps into the task list before any command in the script runs, so the work follows it in the same script and planning costs no extra turn. Explore read-only in an earlier script when you need facts first, skip it for routine changes, and put a revised m.plan first in a later script when evidence changes the approach.",
         .usage = "m.plan <<'PLAN' … PLAN",
         .contract = "first statement of the first changing script: goal:, approach:, 2-12 numbered steps as '1. Short title — what changes and where', verify:, optional risks:. Steps become the tasks; a later m.plan revises it",
-        .example = "m.plan <<'PLAN'\ngoal: refresh tokens without logging anyone out\napproach: rotate on the provider path that owns credentials\n1. Rotate in the provider — src/provider/auth.zig checks expiry\n2. Keep old sessions working — read the previous shape\nverify: zig build test and the e2e refresh case\nrisks: a racing refresh could spend the token twice\nPLAN\nm.edit src/provider/auth.zig 'old' 'new'\nm.todo 2",
+        .example = "m.plan <<'PLAN'\ngoal: refresh tokens without logging anyone out\napproach: rotate on the provider path that owns credentials\n1. Rotate in the provider — src/provider/auth.zig checks expiry\n2. Keep old sessions working — read the previous shape\nverify: zig build test and the e2e refresh case\nrisks: a racing refresh could spend the token twice\nPLAN\nm.todo 2",
         .concepts = "plan planning approach design strategy course action before execution complex risky ambiguous multi-part revise replan",
     };
     entries[tools.natives.len + 6] = .{
@@ -183,11 +200,14 @@ const catalog = blk: {
     };
     entries[tools.natives.len + 9] = .{
         .name = "patch",
-        .usage = "m.patch PATH <<'PATCH' … PATCH (each hunk starts with @ LINE#hhhh[,LINE#hhhh…] from m.read --hash)",
-        .description = "Patch lines using LINE#hhhh anchors from m.read --hash. A hunk header @ LINE#hhhh replaces a line; @ A#hhhh,B#hhhh lists consecutive lines; prefix with - to delete or use @ +LINE#hhhh to insert after a line. @ +0 prepends. Every replaced or deleted line must be checked. All hunks are validated before writing.",
-        .contract = "copy anchors from the read; one hash per replaced or deleted line; stale anchors fail without writing",
-        .example = "m.patch a.zig <<'PATCH'\n@ 42#a3f1\nconst timeout = 60;\nPATCH",
+        .usage = "patch({path, patch})",
+        .description = "Patch lines using LINE#hhhh anchors from read with hash: true. A hunk header @ LINE#hhhh replaces a line; @ A#hhhh,B#hhhh lists consecutive lines; prefix with - to delete or use @ +LINE#hhhh to insert after a line. @ +0 prepends. Every replaced or deleted line must be checked. All hunks are validated before writing.",
+        .contract = "copy anchors from read(hash: true); one hash per replaced or deleted line; stale anchors fail without writing",
+        .example = "patch({\"path\":\"a.zig\",\"patch\":\"@ 42#a3f1\\nconst timeout = 60;\\n\"})",
         .concepts = "hashline hash anchored patch replace insert delete stale guard numbered lines edit multiple hunks",
+        .arguments =
+        \\{"type":"object","properties":{"path":{"type":"string"},"patch":{"type":"string"}},"required":["path","patch"]}
+        ,
     };
     entries[tools.natives.len + 10] = .{
         .name = "rename",
@@ -248,7 +268,7 @@ const drivers = [_]Entry{ .{
 }, .{
     .name = "browser",
     .usage = browser.usage,
-    .contract = "drives the user's own browser, in tabs you open and tabs they share with the cinnamon toolbar button. open goes on in the tab you last used of those you opened, and leaves a page that's already showing as it is, so stay in one tab; open URL --reload loads it again, as after you edit the site. Use --new only to keep two pages at once, then name each with -t. Commands without -t stay in your own last tab, never another agent's; when you have one, a tab the user shares needs -t, with its number from tabs. read 'GOAL' returns the parts of a large page that match, each with where it sits, plus any open dialog or alert. It matches words, not meaning, so use words the page itself would show and quote each alternative as its own goal: m.browser read 'first appeared' 'initial release'. The top match isn't always the answer, and a miss doesn't prove something is absent: try other words, open a region with read rN, or search the whole page with m.browser read full | grep. Small pages come back whole, and a bare read outlines a large one. After you act, run changes in the same script rather than reading again: it lists what appeared, changed or went away since your last read or changes. A reply of clicked only means the click was sent. If changes shows nothing, wait for the text you expect or check again before retrying, and never repeat a click that could buy, send, publish or delete until you know the first one didn't work. Controls look like [3 button \"Save\"]; ELEMENT is that number, the name, text=WORDS for anything showing those words, or css=SELECTOR for an attribute or structure, as in css='[data-testid=save]'. When several share a name, say which one by text from its row, card or section heading: m.browser click Delete --in 'Invoice 42'. An element that still matches more than once is an error listing the candidates, never a guess. read css=.price prints just those elements. A new page needs a new read. The browser carries the user's logins, so ask before you buy, send, publish or delete anything.",
+    .contract = "drives the user's own browser, in tabs you open and tabs they share with the cinnamon toolbar button. open goes on in the tab you last used of those you opened, and leaves a page that's already showing as it is, so stay in one tab; open URL --reload loads it again, as after you edit the site. Use --new only to keep two pages at once, then name each with -t. Commands without -t stay in your own last tab, never another agent's; when you have one, a tab the user shares needs -t, with its number from tabs. read 'GOAL' returns the parts of a large page that match, each with where it sits, plus any open dialog or alert. It matches words, not meaning, so use words the page itself would show and quote each alternative as its own goal: m.browser read 'first appeared' 'initial release'. The top match isn't always the answer, and a miss doesn't prove something is absent: try other words, open a region with read rN, or search the whole page with m.browser read full | grep. Small pages come back whole, and a bare read outlines a large one. After you act, run changes in the same script rather than reading again: it lists what appeared, changed or went away since your last read or changes. A reply of clicked only means the click was sent. If changes shows nothing, wait for the text you expect or check again before retrying, and never repeat a click that could buy, send, publish or delete until you know the first one didn't work. Controls look like [3 button \"Save\"]; ELEMENT is that number, the name, text=WORDS for anything showing those words, or css=SELECTOR for an attribute or structure, as in css='[data-testid=save]'. When several share a name, say which one by text from its row, card or section heading: m.browser click Delete --in 'Invoice 42'. An element that still matches more than once is an error listing the candidates, never a guess. read css=.price prints just those elements. A new page needs a new read. capture-key PROVIDER ELEMENT [--in TEXT] reads an API key directly from the element into cinnamon's credential store over the private socket without exposing the key to the model, transcript or argv. The browser carries the user's logins, so ask before you buy, send, publish or delete anything.",
     .description = "Open, read, click and type in pages in the user's browser. If none is connected, the user can run `cmn browser install` once.",
     .example = "m.browser open localhost:3000\nm.browser read 'email' 'sign in'\nm.browser type Email a@example.com\nm.browser click 'Sign in'\nm.browser wait Welcome\nm.browser changes",
     .concepts = "browser web page website tab click form login navigate chrome chromium brave screenshot screenshots dom javascript ui automate automation drive",
@@ -256,9 +276,9 @@ const drivers = [_]Entry{ .{
     .name = "decide",
     .usage = decide.usage,
     .contract = "asks a fast decision model one question about the text on stdin and prints only its answer: yes or no without options, an option's name, or a 0-based level with --score. It judges the text and explains nothing, so use it to branch or to sort many items inside a script instead of spending a turn; keep hard or risky judgments yourself. --min fails when it's less sure than P: kind=$(m.decide --min 0.8 'What failed?' build='compile error' test='failing test' <<<\"$out\") || m.guide <<<\"$out\"",
-    .description = "Classify, filter or score text with the user's decision (System One) model, such as Laya or Jev. Small ones read only about 512 tokens, so pass the part that matters. A local laya-serve is used when it's up; `cmn settings set decider` names another.",
+    .description = "Classify, filter or score text with the user's decision (System One) model, such as Jev or Laya. Small ones read only about 512 tokens, so pass the part that matters. auto uses OpenCode Go jev-1.16 when signed in; `cmn settings set decider` names another.",
     .example = "while read -r line; do\n  [[ $(m.decide 'Is this a real error?' <<<\"$line\") == yes ]] && printf '%s\\n' \"$line\"\ndone < build.log",
-    .concepts = "decide decision classify classification route routing triage label filter score rate yes no judge laya jev systemone system one fast cheap",
+    .concepts = "decide decision classify classification route routing triage label filter score rate yes no judge laya jev opencode systemone system one fast cheap",
 }, .{
     .name = "inbox",
     .usage = inbox.usage,
@@ -275,7 +295,15 @@ const modeling: Entry = .{
     .example = "m.3d inspect bracket.step",
     .concepts = "modeling CAD 3d geometry measure diameter thickness mesh ring STEP OBJ STL gltf vox bbmodel Minecraft Blockbench diff preview",
 };
-const searchable = catalog ++ drivers ++ [_]Entry{modeling};
+const tradeoff: Entry = .{
+    .name = "tradeoff",
+    .usage = @import("tradeoff.zig").usage,
+    .contract = "deterministic Pareto frontier and tradeoff recommender over stdin or a file; returns keep/frontier/drop, recommended pick, specialist choices, optional ```chart blocks, and optional ```svg Pareto curve",
+    .description = "Evaluate multi-metric experiments with optional ±/+- noise bands, hard min/max limits, and weights (stdin, `-`, or file). Lines are `metric NAME lower|higher [UNIT] [min=X] [max=X] [weight=W]` followed by `NAME VAL[±NOISE]... [ref=REF] [note=TEXT]` (`ref=` works before or after `note=`). First row (or `baseline`) is the baseline. Prints verdict for --check (default last row), non-dominated frontier (guarding against noise cycles), dominated/over-limit drops (with near-limit noise hint), correlation-adjusted balanced gain (n >= 4 eligible, complete-linkage) or weighted winner, and specialist choices. --charts appends up to 40-row Plot-ready ```chart blocks keeping baseline, recommended, frontier, and newest rows. --svg [--x NAME] [--y NAME] appends an inline 2D Pareto frontier ```svg plot (defaulting to two uncorrelated metrics). --obj PATH [--z NAME] exports a vertex-colored 3D Pareto surface mesh (.obj) for m.3d / /pin (reusing --x/--y, requiring 3+ metrics).",
+    .example = "m.tradeoff --charts <<'EOF'\nmetric latency lower ms max=120\nmetric memory lower MB\nbaseline 142±3 28±0.5\nexp1 98±1.5 34±0.6 ref=autoresearch/p-exp1\nEOF",
+    .concepts = "autoresearch tradeoff pareto frontier metrics baseline noise dominate keep drop chart recommendation weights limits",
+};
+const searchable = catalog ++ drivers ++ [_]Entry{ modeling, tradeoff };
 const interactive_catalog = searchable ++ [_]Entry{ question, pin };
 
 /// Names a plugin can't take, experiment helpers included.
@@ -304,24 +332,35 @@ pub fn driversPrompt(arena: Allocator, harness: Harness, has_term: bool, has_bro
 
 /// The signatures the model starts with, generated from the catalog so it
 /// rarely has a reason to search.
-const intro = "\nWork through execute; call search only when unsure what a script can do. execute is one fail-fast Bash script, with pipefail, containing:\n";
-const failures = " m.edit takes literal Bash strings: \\n inside single quotes is two characters, not a newline, so a multiline anchor needs a real multiline quoted string or heredoc variables. Discovery probes can legitimately miss: put || true on grep, git log, ls and other optional checks, so useful parallel output isn't reported as a failed script. Don't mask edits or tests. Prefer m.read over cat for a file you may edit: cinnamon remembers those lines and puts a diff in your next request if the file changes under you.";
+const intro = "\nUse the read, write, edit and patch tools directly for files, and execute for commands, builds, tests and scheduling; call search only when unsure what a script can do. execute is one fail-fast Bash script, with pipefail, containing:\n";
+const failures = " Discovery probes can legitimately miss: put || true on grep, git log, ls and other optional checks, so useful parallel output isn't reported as a failed script. Don't mask edits or tests. Prefer read over cat for a file you may edit: cinnamon remembers those lines and puts a diff in your next request if the file changes under you.";
 /// What the transcript does with a diagram. Muse Code gets this piece
 /// on its own, since its own prompt can't know cinnamon draws Mermaid and
 /// tells it to draw with text characters instead.
 pub const mermaid_prompt = "\nPut diagrams in a ```mermaid fence (```mmd works too): cinnamon's transcript draws it as a terminal flowchart, and the user wants that drawing. Don't hand-draw architecture or data flow with box or ASCII characters in a text fence, whatever a general preference for text diagrams says — it doesn't know this transcript renders Mermaid. Use flowchart LR or TD, A[label], A{choice}, A -->|label| B chains with that ASCII arrow and labels of a few words, with the detail a label can't carry in the prose around it. Only acyclic flowcharts draw, so a feedback loop becomes a note under the chart, and subgraphs and styling flatten away. A diagram still has to earn its place over prose. Panes are often only about fifty columns wide, so a wide Markdown table below one wraps into noise; use a short list unless every cell is brief." ++
     "\nWhen offering a visual choice, show the options in the same reply before asking the user to pick. Use labeled previews with the same content and scale. For a new direction, show 2–3 distinct alternatives; for a single change, show before and after. Prefer actual previews when available; otherwise label them as sketches and use simple ```svg fences, which the terminal renders inline. If the user already specified the change, just make it.";
 const diagrams = mermaid_prompt ++ " When one belongs with a call, the same source can go in execute's optional mmd detail instead.\nWhen the user asks for metric results, or you compare measurements from tests, benchmarks or experiments, draw them with a ```chart fence in the reply: optional title:, unit: and better: lower|higher lines, then one `label: value` line per bar, up to 40, as in `simd scan: 98.2 ±1.5 kept`. The ±noise and short note are optional. With better: the first bar is the baseline and the rest show their change from it. Use one unit per chart and only measured numbers; a single number needs no chart.\nWhen comparing options field by field, use a Markdown table with the fields down the side and one column per option (| Field | A | B |). Start each option cell with ✓, ◐ for partial or ✗, and follow every ◐ with a note of a few words on what's missing. cinnamon colours the marks and folds the notes behind a click, so put the conclusion in the prose.\nTo show the user a local image, SVG or CAD file (STEP, IGES, STL, OBJ, PLY, OFF, AMF, 3MF, glTF, DXF, bbmodel, Minecraft JSON, VOX), put ![caption](path) on a line of its own; the transcript draws it. Use m.3d inspect|tree|check|ring PATH, diff BEFORE AFTER [NEW.ppm], render|dimensions PATH NEW.ppm, section PATH x|y|z [AT] NEW.ppm or build JOB NEW_DIR.";
+fn isDirectFileTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "write") or
+        std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "patch");
+}
+
 pub const prompt = blk: {
     var text: []const u8 = intro;
-    for (catalog) |entry| text = text ++ "  " ++ entry.usage ++ "\n";
+    for (catalog) |entry| {
+        if (isDirectFileTool(entry.name)) continue;
+        text = text ++ "  " ++ entry.usage ++ "\n";
+    }
     break :blk text ++
-        "Batch independent reads, edits and commands into one m.parallel: the jobs start together, their output returns in the order written, and a failed job stops the script, so dependent work belongs after the block. Jobs see earlier variables but can't pass any back. Use m.agent for sizable independent tasks that deserve fresh context, several at once in m.parallel; give each the complete task and raise execute's timeout when the work needs it. --async NAME uses m.term job for independent work; inbox gets status and last lines, so request a short answer. Wait before ending a one-shot run. --deliverable patch fails without isolated file changes (VFS or worktree); default answer. For a hard change that a command can check, --attempts 3 --verify COMMAND returns the smallest passing patch of several tries in one call. Respect the user’s isolation setting unless asked to override it. In auto mode in Git each child prefers a live copy-on-write view (--vfs), otherwise a worktree at HEAD (--worktree). Outside Git auto shares cwd (--shared). Use --snapshot for a fixed copy up to 512 MiB. m.vfs diff ID compares with the snapshot or current parent; -p includes ignored file contents. Use --source for Git files without ignored caches or .git. m.batch schedules disjoint --source patches at Git root; preview first unless integration is intended. Snapshot merge previews text edits/adds/deletes; only --apply writes. Destroy discards edits. Nothing auto-merges. It returns the final answer, two levels deep at most, so simple reads and commands stay in this script. Capture output you don't need to see and print only what decides the next step. Use m.verify LABEL COMMAND [ARG ...] for checks (simple labels like unit or build); records exit status. In a Git tree, a check identical to one that already passed — same command, environment and file contents — returns that pass without rerunning and says so; CINNAMON_NO_CHECK_CACHE=1 before m.verify forces the real run, which a check needs when it reads anything outside the tree or inside an ignored directory. After code edits, end that same script with the m.verify that would catch a mistake: a pass needs no extra turn, and a failure stops the script with the edits kept. Report unchecked requirements separately from passed checks. m.guide is top-level only. When a result needs your judgment, stop there — out=$(cmd 2>&1) || m.guide <<<\"$out\" — instead of guessing the rest. For work with 3+ steps, keep m.todo current as you go: start each step's script with m.todo N, and put m.todo done after the last check in the script that finishes the work. Never spend a turn just updating it. A list or plan step waits for the one above; when that isn't true, end its title with the earlier steps it needs, as in [after 1,3], or [after none], then start several with m.todo 2 3 and finish one with m.todo done 2. Plan when the work earns it — several parts, real risk, or an approach you had to choose — and skip routine changes. Explore read-only first if you need facts, then put m.plan first in the first script that changes anything: goal:, approach:, 2-12 steps as '1. Short title — what changes and where', verify:, optional risks:. cinnamon shows it and makes the steps the tasks before anything runs, and the work follows in that same script with m.todo N against those steps, without spending a turn on planning alone. Revise with a new m.plan when evidence changes the approach. cinnamon may suggest planning for multi-part or risky prompts, or after repeated failures; the call stays yours." ++ failures ++ diagrams;
+        "Batch independent reads, edits and commands into one m.parallel: the jobs start together, their output returns in the order written, and a failed job stops the script, so dependent work belongs after the block. Jobs see earlier variables but can't pass any back. Use m.agent for sizable independent tasks that deserve fresh context, several at once in m.parallel; give each the complete task and raise execute's timeout when the work needs it. --async NAME uses m.term job for independent work; inbox gets status and last lines, so request a short answer. Wait before ending a one-shot run. --deliverable patch fails without isolated file changes (VFS or worktree); default answer. For a hard change that a command can check, --attempts 3 --verify COMMAND returns the smallest passing patch of several tries in one call. Respect the user’s isolation setting unless asked to override it. In auto mode in Git each child prefers a live copy-on-write view (--vfs), otherwise a worktree at HEAD (--worktree). Outside Git auto shares cwd (--shared). Use --snapshot for a fixed copy up to 512 MiB. m.vfs diff ID compares with the snapshot or current parent; -p includes ignored file contents. Use --source for Git files without ignored caches or .git. m.batch schedules disjoint --source patches at Git root; preview first unless integration is intended. Snapshot merge previews text edits/adds/deletes; only --apply writes. Destroy discards edits. Nothing auto-merges. It returns the final answer, two levels deep at most, so simple reads and commands stay in this script. Capture output you don't need to see and print only what decides the next step. Use m.verify LABEL COMMAND [ARG ...] for checks (simple labels like unit or build); records exit status. In a Git tree, a check identical to one that already passed — same command, environment and file contents — returns that pass without rerunning and says so; CINNAMON_NO_CHECK_CACHE=1 before m.verify forces the real run, which a check needs when it reads anything outside the tree or inside an ignored directory. After code edits, end that same script with the m.verify that would catch a mistake: a pass needs no extra turn, and a failure stops the script with the edits kept. Report unchecked requirements separately from passed checks. m.guide is top-level only. When a result needs your judgment, stop there — out=$(cmd 2>&1) || m.guide <<<\"$out\" — instead of guessing the rest. For work with 3+ steps, keep m.todo current as you go: start each step's script with m.todo N, append discovered work with m.todo add (args or stdin), drop obsolete steps with m.todo remove N..., and put m.todo done after the last check in the script that finishes the work. Never spend a turn just updating it. A list or plan step waits for the one above; when that isn't true, end its title with the earlier steps it needs, as in [after 1,3], or [after none], then start several with m.todo 2 3 and finish one with m.todo done 2. Plan when the work earns it — several parts, real risk, or an approach you had to choose — and skip routine changes. Explore read-only first if you need facts, then put m.plan first in the first script that changes anything: goal:, approach:, 2-12 steps as '1. Short title — what changes and where', verify:, optional risks:. cinnamon shows it and makes the steps the tasks before anything runs, and the work follows in that same script with m.todo N against those steps, without spending a turn on planning alone. Revise with a new m.plan when evidence changes the approach. cinnamon may suggest planning for multi-part or risky prompts, or after repeated failures; the call stays yours." ++ failures ++ diagrams;
 };
 
 pub const decision_prompt = blk: {
     var text: []const u8 = intro;
-    for (catalog) |entry| text = text ++ "  " ++ entry.usage ++ " — " ++ entry.contract ++ "\n";
+    for (catalog) |entry| {
+        if (isDirectFileTool(entry.name)) continue;
+        text = text ++ "  " ++ entry.usage ++ " — " ++ entry.contract ++ "\n";
+    }
     break :blk text ++
         \\Before writing a script, identify the next decision that needs new evidence. Run everything you can specify up to that point in one execute. Use m.parallel for independent work; put dependent commands after the join. Pass data and branch on status locally. Don't guess an edit before understanding the code. Discover project checks from the repo and include relevant verification after edits. Earlier writes survive failure.
         \\Return only evidence for the next decision or final answer. For example: out=$(cmd 2>&1) || m.guide 'check failed' <<<"$out"
@@ -386,7 +425,7 @@ pub const edit_prompt = prompt ++
     \\=== cinnamon new ===
     \\replacement text
     \\EDIT
-    \\The old text must occur exactly once. The separator is a line by itself; m.replace treats the surrounding blocks as lines, so m.edit remains available when a trailing newline matters.
+    \\The old text must occur exactly once. The separator is a line by itself; m.replace treats the surrounding blocks as lines, so the edit tool remains available when a trailing newline matters.
 ;
 pub const verify_prompt = prompt ++
     \\
@@ -444,18 +483,26 @@ pub const Context = struct {
 pub const Invocation = union(enum) {
     execute: ExecuteArgs,
     search: SearchArgs,
+    read: ReadArgs,
+    write: WriteArgs,
+    edit: EditArgs,
+    patch: PatchArgs,
     read_code: ReadCodeArgs,
     patch_file: PatchFileArgs,
     invalid: tools.Result,
 
     /// One bounded line summarizing what the call actually runs (unwrapping
-    /// `m.parallel`, `m.web_search`, `m.agent`, `m.read`/`write`/`edit`, and
-    /// hiding heredoc/`m.todo` scaffolding) or falling back to the first real
-    /// command line for ordinary Bash. The terminal clips further by cells.
+    /// `m.parallel`, `m.web_search`, `m.agent`, and hiding heredoc/`m.todo`
+    /// scaffolding) or falling back to the first real command line for
+    /// ordinary Bash. The terminal clips further by cells.
     pub fn display(call: Invocation, arena: Allocator) error{OutOfMemory}![]const u8 {
         return switch (call) {
             .execute => |args| summarizeScript(arena, args.script),
             .search => |args| summarize(arena, args.query, false),
+            .read => |args| formatReadDisplay(arena, args),
+            .write => |args| args.path,
+            .edit => |args| args.path,
+            .patch => |args| args.path,
             .read_code => |args| std.fmt.allocPrint(arena, "{s} {s}", .{ args.mode orelse "lines", args.path }),
             .patch_file => |args| std.fmt.allocPrint(arena, "patch {s}", .{args.path}),
             .invalid => "",
@@ -467,14 +514,14 @@ pub const Invocation = union(enum) {
     pub fn scriptText(call: Invocation) ?[]const u8 {
         return switch (call) {
             .execute => |args| args.script,
-            .search, .read_code, .patch_file, .invalid => null,
+            .search, .read, .write, .edit, .patch, .read_code, .patch_file, .invalid => null,
         };
     }
 
     pub fn diagram(call: Invocation) []const u8 {
         return switch (call) {
             .execute => |args| args.mmd orelse "",
-            .search, .read_code, .patch_file, .invalid => "",
+            .search, .read, .write, .edit, .patch, .read_code, .patch_file, .invalid => "",
         };
     }
 
@@ -482,6 +529,10 @@ pub const Invocation = union(enum) {
         return switch (call) {
             .execute => |args| tools.asResult(arena, execute(context, arena, io, args)),
             .search => |args| tools.asResult(arena, search(context, arena, io, args)),
+            .read => |args| runDirectRead(context, arena, io, args),
+            .write => |args| runDirectWrite(context, arena, io, args),
+            .edit => |args| runDirectEdit(context, arena, io, args),
+            .patch => |args| runDirectPatch(context, arena, io, args),
             .read_code => |args| runReadCode(arena, io, args),
             .patch_file => |args| patched: {
                 // It would write from this process, which isn't sandboxed.
@@ -495,6 +546,192 @@ pub const Invocation = union(enum) {
         };
     }
 };
+
+const ReadArgs = struct {
+    path: []const u8,
+    offset: ?usize = null,
+    limit: ?usize = null,
+    hash: ?bool = null,
+};
+
+const WriteArgs = struct {
+    path: []const u8,
+    content: []const u8,
+};
+
+const EditArgs = struct {
+    path: []const u8,
+    old: []const u8,
+    new: []const u8,
+};
+
+const PatchArgs = struct {
+    path: []const u8,
+    patch: []const u8,
+};
+
+fn formatReadDisplay(arena: Allocator, args: ReadArgs) error{OutOfMemory}![]const u8 {
+    if (args.offset) |from| {
+        const first = @max(from, 1);
+        if (args.limit) |limit| {
+            return if (limit == 0) args.path else std.fmt.allocPrint(arena, "{s}:{d}–{d}", .{ args.path, first, first +| (limit - 1) });
+        }
+        return std.fmt.allocPrint(arena, "{s}:{d}–end", .{ args.path, first });
+    }
+    if (args.limit) |limit| {
+        return if (limit == 0) args.path else std.fmt.allocPrint(arena, "{s}:1–{d}", .{ args.path, limit });
+    }
+    return args.path;
+}
+
+fn directShellUi(context: Context) ?tools.ShellUi {
+    var hooks: tools.ShellUi = if (context.output) |out|
+        if (out.mode == .tty or out.mode == .agent or out.mode == .acp)
+            .{ .progress = .{ .ctx = out, .line = Output.childProgress } }
+        else
+            .{}
+    else
+        .{};
+    hooks.evidence = context.evidence;
+    hooks.spending = context.spending;
+    return hooks;
+}
+
+fn emitDirectChange(context: Context, arena: Allocator, io: Io, result: tools.Result) void {
+    const c = result.change orelse return;
+    if (@import("../core/seen.zig").report(arena, io, c, context.depth) catch null) |line| {
+        if (context.evidence) |e| e.observe(line);
+    }
+    if (context.depth > 0 and c.kind == .read) return;
+    if (change.encode(arena, c, context.depth) catch null) |raw_line| {
+        const line = @import("../ui/secrets.zig").scrub(arena, raw_line) catch return;
+        if (context.evidence) |e| e.observe(line);
+        if (context.output) |out| {
+            if (out.mode == .tty or out.mode == .agent or out.mode == .acp) {
+                Output.childProgress(out, line) catch {};
+            }
+        }
+    }
+    if (c.kind == .read) return;
+    if (@import("../core/stakes.zig").report(arena, c, context.depth) catch null) |line| {
+        if (context.evidence) |e| e.observe(line);
+    }
+    if (c.before == .unknown) return;
+    const added = @import("../core/similar.zig").report(arena, c.path, c.old, c.new, context.depth, platform.linux.getpid()) catch return;
+    var lines = std.mem.tokenizeScalar(u8, added, '\n');
+    while (lines.next()) |line| {
+        if (context.evidence) |e| e.observe(line);
+    }
+}
+
+fn scrubDirectResult(arena: Allocator, result: tools.Result) error{OutOfMemory}!tools.Result {
+    var out = result;
+    out.text = try @import("../ui/secrets.zig").scrub(arena, result.text);
+    return out;
+}
+
+/// The result for a picture, or null when `path` isn't one, which leaves
+/// missing files and text to the ordinary read and its errors.
+fn directImage(arena: Allocator, io: Io, path: []const u8) error{OutOfMemory}!?tools.Result {
+    const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(picture.max_bytes + 1)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => {
+            const file = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+            defer file.close(io);
+            var head: [12]u8 = undefined;
+            var reader = file.reader(io, &.{});
+            reader.interface.readSliceAll(&head) catch return null;
+            if (picture.sniff(&head) == null) return null;
+            return try tools.failure(arena, "{s} is over 3.75 MB, too large to show; save a smaller copy and read that", .{path});
+        },
+        else => return null,
+    };
+    const kind = picture.sniff(bytes) orelse return null;
+    if (picture.oversized(bytes)) return try tools.failure(arena, "{s} is over 8000 pixels on a side; save a smaller copy and read that", .{path});
+    return .{ .ok = true, .image = bytes, .text = try std.fmt.allocPrint(arena, "{s}: {t} image, {d} bytes, attached.", .{ path, kind, bytes.len }) };
+}
+
+test "a direct read of a picture carries the picture, and text stays text" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+    try dir.dir.writeFile(io, .{ .sub_path = "a.png", .data = png });
+    try dir.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hello\n" });
+    const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    const shown = (try directImage(arena, io, try std.fs.path.join(arena, &.{ root, "a.png" }))).?;
+    try std.testing.expectEqualStrings(png, shown.image.?);
+    try std.testing.expect(try directImage(arena, io, try std.fs.path.join(arena, &.{ root, "a.txt" })) == null);
+    try std.testing.expect(try directImage(arena, io, try std.fs.path.join(arena, &.{ root, "missing" })) == null);
+}
+
+fn runDirectRead(context: Context, arena: Allocator, io: Io, args: ReadArgs) error{OutOfMemory}!tools.Result {
+    @import("../ui/secrets.zig").learn(arena, args.path) catch {};
+    var argv: std.ArrayList([]const u8) = .empty;
+    if (args.hash orelse false) try argv.append(arena, "--hash");
+    try argv.append(arena, args.path);
+    if (args.offset != null or args.limit != null) {
+        try argv.append(arena, try std.fmt.allocPrint(arena, "{d}", .{args.offset orelse 1}));
+        if (args.limit) |l| try argv.append(arena, try std.fmt.allocPrint(arena, "{d}", .{l}));
+    }
+    if (sandbox.active != null) {
+        return tools.asResult(arena, tools.runSandboxedTool(arena, io, "read", argv.items, "", directShellUi(context)));
+    }
+    if (try directImage(arena, io, args.path)) |shown| return shown;
+    const result = if (args.hash orelse false)
+        try context_tools.runRead(arena, io, argv.items)
+    else
+        try tools.runNative(arena, io, "read", argv.items, "", false);
+    emitDirectChange(context, arena, io, result);
+    return scrubDirectResult(arena, result);
+}
+
+const secret_marker_msg = "nothing was written: the new text has a hidden secret's marker where the real value belongs. Edit only the other lines, or put the key there with m.secret save NAME=SOURCE --to FILE";
+
+fn runDirectWrite(context: Context, arena: Allocator, io: Io, args: WriteArgs) error{OutOfMemory}!tools.Result {
+    if (@import("../ui/secrets.zig").hasMarker(args.content)) return tools.failure(arena, secret_marker_msg, .{});
+    @import("../ui/secrets.zig").learn(arena, args.path) catch {};
+    if (sandbox.active != null) {
+        var result = try tools.asResult(arena, tools.runSandboxedTool(arena, io, "write", &.{args.path}, args.content, directShellUi(context)));
+        if (result.ok) attachCollision(arena, &result, inbox.collisionIn(arena, io, context.inbox_dir, context.agent_id, args.path));
+        return result;
+    }
+    var result = try tools.runNative(arena, io, "write", &.{args.path}, args.content, false);
+    emitDirectChange(context, arena, io, result);
+    if (changedPath(result)) |path| attachCollision(arena, &result, inbox.collisionIn(arena, io, context.inbox_dir, context.agent_id, path));
+    return scrubDirectResult(arena, result);
+}
+
+fn runDirectEdit(context: Context, arena: Allocator, io: Io, args: EditArgs) error{OutOfMemory}!tools.Result {
+    if (@import("../ui/secrets.zig").hasMarker(args.new)) return tools.failure(arena, secret_marker_msg, .{});
+    @import("../ui/secrets.zig").learn(arena, args.path) catch {};
+    if (sandbox.active != null) {
+        var result = try tools.asResult(arena, tools.runSandboxedTool(arena, io, "edit", &.{ args.path, args.old, args.new }, "", directShellUi(context)));
+        if (result.ok) attachCollision(arena, &result, inbox.collisionIn(arena, io, context.inbox_dir, context.agent_id, args.path));
+        return result;
+    }
+    var result = try tools.runNative(arena, io, "edit", &.{ args.path, args.old, args.new }, "", context.harness == .b);
+    emitDirectChange(context, arena, io, result);
+    if (changedPath(result)) |path| attachCollision(arena, &result, inbox.collisionIn(arena, io, context.inbox_dir, context.agent_id, path));
+    return scrubDirectResult(arena, result);
+}
+
+fn runDirectPatch(context: Context, arena: Allocator, io: Io, args: PatchArgs) error{OutOfMemory}!tools.Result {
+    if (@import("../ui/secrets.zig").hasMarker(args.patch)) return tools.failure(arena, secret_marker_msg, .{});
+    @import("../ui/secrets.zig").learn(arena, args.path) catch {};
+    if (sandbox.active != null) {
+        var result = try tools.asResult(arena, tools.runSandboxedTool(arena, io, "patch", &.{args.path}, args.patch, directShellUi(context)));
+        if (result.ok) attachCollision(arena, &result, inbox.collisionIn(arena, io, context.inbox_dir, context.agent_id, args.path));
+        return result;
+    }
+    var result = try context_tools.runPatchMode(arena, io, &.{args.path}, args.patch, context.harness != .scontext);
+    emitDirectChange(context, arena, io, result);
+    if (changedPath(result)) |path| attachCollision(arena, &result, inbox.collisionIn(arena, io, context.inbox_dir, context.agent_id, path));
+    return scrubDirectResult(arena, result);
+}
 
 const ReadCodeArgs = struct {
     path: []const u8,
@@ -567,6 +804,32 @@ pub fn parseFor(arena: Allocator, name: []const u8, arguments: []const u8, harne
             .invalid => |result| .{ .invalid = result },
         };
     }
+    if (harness != .sread_tool and harness != .sread_native) {
+        if (std.mem.eql(u8, name, "read")) {
+            return switch (try decode(ReadArgs, arena, arguments)) {
+                .ok => |args| .{ .read = args },
+                .invalid => |result| .{ .invalid = result },
+            };
+        }
+        if (std.mem.eql(u8, name, "write")) {
+            return switch (try decode(WriteArgs, arena, arguments)) {
+                .ok => |args| .{ .write = args },
+                .invalid => |result| .{ .invalid = result },
+            };
+        }
+        if (std.mem.eql(u8, name, "edit")) {
+            return switch (try decode(EditArgs, arena, arguments)) {
+                .ok => |args| .{ .edit = args },
+                .invalid => |result| .{ .invalid = result },
+            };
+        }
+        if (std.mem.eql(u8, name, "patch")) {
+            return switch (try decode(PatchArgs, arena, arguments)) {
+                .ok => |args| .{ .patch = args },
+                .invalid => |result| .{ .invalid = result },
+            };
+        }
+    }
     if ((harness == .sread_tool or harness == .sread_native) and std.mem.eql(u8, name, "read_code")) {
         return switch (try decode(ReadCodeArgs, arena, arguments)) {
             .ok => |args| .{ .read_code = args },
@@ -579,7 +842,7 @@ pub fn parseFor(arena: Allocator, name: []const u8, arguments: []const u8, harne
             .invalid => |result| .{ .invalid = result },
         };
     }
-    return .{ .invalid = try tools.failure(arena, "unknown tool \"{s}\"; use execute, or search when unsure what a script can do", .{name}) };
+    return .{ .invalid = try tools.failure(arena, "unknown tool \"{s}\"; use read, write, edit, patch, execute, or search", .{name}) };
 }
 
 /// The display for a call whose arguments are still arriving. Only
@@ -593,6 +856,7 @@ pub fn previewDisplay(arena: Allocator, name: []const u8, arguments: []const u8,
         return if (std.mem.trim(u8, text, " \t\r\n").len == 0) "" else summarizeScript(arena, text);
     }
     if (std.mem.eql(u8, name, "search")) return if (fields.query) |q| summarize(arena, q, false) else "";
+    if (harness != .sread_tool and harness != .sread_native and isDirectFileTool(name)) return fields.path orelse "";
     if ((harness == .sread_tool or harness == .sread_native) and std.mem.eql(u8, name, "read_code")) {
         const path = fields.path orelse return "";
         return std.fmt.allocPrint(arena, "{s} {s}", .{ fields.mode orelse "lines", path });
@@ -787,6 +1051,9 @@ fn todoHeredocDelim(line: []const u8) ?[]const u8 {
     const after = line["m.todo".len..];
     if (after.len == 0 or (after[0] != ' ' and after[0] != '\t')) return null;
     var rest = std.mem.trimStart(u8, after, " \t");
+    if (std.mem.startsWith(u8, rest, "add") and rest.len > 3 and (rest[3] == ' ' or rest[3] == '\t')) {
+        rest = std.mem.trimStart(u8, rest[3..], " \t");
+    }
     if (!std.mem.startsWith(u8, rest, "<<")) return null;
     rest = rest[2..];
     if (rest.len > 0 and rest[0] == '-') rest = rest[1..];
@@ -806,10 +1073,12 @@ fn isTodoLine(line: []const u8) bool {
     const after = line["m.todo".len..];
     if (after.len == 0 or (after[0] != ' ' and after[0] != '\t')) return false;
     const arg = std.mem.trim(u8, after, " \t");
+    if (arg.len == 0) return false;
+    if (std.mem.startsWith(u8, arg, "add") and (arg.len == 3 or arg[3] == ' ' or arg[3] == '\t')) return true;
     var words = std.mem.tokenizeAny(u8, arg, " \t");
     var index: usize = 0;
     while (words.next()) |word| : (index += 1) {
-        if (index == 0 and std.mem.eql(u8, word, "done")) continue;
+        if (index == 0 and (std.mem.eql(u8, word, "done") or std.mem.eql(u8, word, "remove"))) continue;
         if (word.len > 2) return false;
         for (word) |c| if (!std.ascii.isDigit(c)) return false;
     }
@@ -2024,8 +2293,18 @@ fn readShellToken(arena: Allocator, text: []const u8, pos: *usize) error{OutOfMe
             if (ch == quote) {
                 quote = 0;
             } else if (quote == '"' and ch == '\\' and i + 1 < text.len) {
-                i += 1;
-                try out.append(arena, text[i]);
+                const next = text[i + 1];
+                // Inside double quotes bash keeps the backslash before
+                // anything it doesn't escape, so regex escapes like \b
+                // and \s survive the word.
+                if (next == '\n') {
+                    i += 1;
+                } else if (next == '"' or next == '\\' or next == '$' or next == '`') {
+                    i += 1;
+                    try out.append(arena, next);
+                } else {
+                    try out.append(arena, ch);
+                }
             } else {
                 try out.append(arena, ch);
             }
@@ -2289,13 +2568,10 @@ const shell_options =
 ;
 
 const prelude_body =
-    \\m.read() { "$__cinnamon_exe" --cinnamon-tool read "$@"; }
-    \\m.write() { "$__cinnamon_exe" --cinnamon-tool write "$@"; }
-    \\m.edit() { "$__cinnamon_exe" --cinnamon-tool edit "$@"; }
-    \\m.patch() { "$__cinnamon_exe" --cinnamon-tool patch "$@"; }
     \\m.rename() { "$__cinnamon_exe" --cinnamon-tool rename "$@"; }
     \\m.3d() { "$__cinnamon_exe" modeling "$@"; }
     \\m.inspect() { "$__cinnamon_exe" --cinnamon-tool inspect "$@"; }
+    \\m.tradeoff() { "$__cinnamon_exe" --cinnamon-tool tradeoff "$@"; }
     \\m.context() { "$__cinnamon_exe" --cinnamon-tool context "$@"; }
     \\m.secret() { "$__cinnamon_exe" --cinnamon-tool secret "$@"; }
     \\m.web_search() { "$__cinnamon_exe" --cinnamon-tool web_search "$@"; }
@@ -2446,39 +2722,53 @@ const prelude_body =
     \\  cat >/dev/null
     \\}
     \\m.todo() {
-    \\  if (( $# == 0 )); then
-    \\    local -a items=() deps=()
-    \\    local line after n after_re='^(.*[^[:space:]])[[:space:]]*\[after( [^]]*)\]$'
-    \\    while IFS= read -r line || [[ -n $line ]]; do
-    \\      line=${line//$'\t'/ }
-    \\      line=${line//$'\r'/}
-    \\      line=${line#"${line%%[![:space:]]*}"}
-    \\      line=${line%"${line##*[![:space:]]}"}
-    \\      [[ -n $line ]] || continue
-    \\      if (( ${#items[@]} >= 12 )); then
-    \\        printf 'error: m.todo accepts at most 12 items\n' >&2
-    \\        return 1
-    \\      fi
-    \\      after=
-    \\      if [[ $line =~ $after_re ]]; then
-    \\        line=${BASH_REMATCH[1]}
-    \\        read -ra deps <<<"${BASH_REMATCH[2]//,/ }"
-    \\        after="${deps[*]}"
-    \\        [[ $after == none ]] || for n in "${deps[@]:-0}"; do
-    \\          if ! [[ $n =~ ^([1-9]|1[0-2])$ ]] || (( n > ${#items[@]} )); then
-    \\            printf 'error: m.todo: [after …] takes the numbers of earlier lines, as in [after 1,3], or [after none]\n' >&2
-    \\            return 1
-    \\          fi
-    \\        done
-    \\      fi
-    \\      items+=("${line:0:120}${after:+ [after $after]}")
-    \\    done
+    \\  local after_re='^(.*[^[:space:]])[[:space:]]*\[after( [^]]*)\]$'
+    \\  if (( $# == 0 )) || [[ $1 == add ]]; then
+    \\    local action=set read_args=0
+    \\    if (( $# > 0 )); then action=add; shift; (( $# > 0 )) && read_args=1; fi
+    \\    local -a raw_lines=() items=() deps=()
+    \\    local line after n
+    \\    if (( read_args )); then
+    \\      raw_lines=("$@")
+    \\    else
+    \\      while IFS= read -r line || [[ -n $line ]]; do raw_lines+=("$line"); done
+    \\    fi
+    \\    if (( ${#raw_lines[@]} )); then
+    \\      for line in "${raw_lines[@]}"; do
+    \\        line=${line//$'\t'/ }
+    \\        line=${line//$'\r'/}
+    \\        line=${line#"${line%%[![:space:]]*}"}
+    \\        line=${line%"${line##*[![:space:]]}"}
+    \\        [[ -n $line ]] || continue
+    \\        if (( ${#items[@]} >= 12 )); then
+    \\          printf 'error: m.todo accepts at most 12 items\n' >&2
+    \\          return 1
+    \\        fi
+    \\        after=
+    \\        if [[ $line =~ $after_re ]]; then
+    \\          line=${BASH_REMATCH[1]}
+    \\          read -ra deps <<<"${BASH_REMATCH[2]//,/ }"
+    \\          after="${deps[*]}"
+    \\          [[ $after == none ]] || for n in "${deps[@]:-0}"; do
+    \\            if ! [[ $n =~ ^([1-9]|1[0-2])$ ]] || { [[ $action == set ]] && (( n > ${#items[@]} )); }; then
+    \\              printf 'error: m.todo: [after …] takes the numbers of earlier lines, as in [after 1,3], or [after none]\n' >&2
+    \\              return 1
+    \\            fi
+    \\          done
+    \\        fi
+    \\        items+=("${line:0:120}${after:+ [after $after]}")
+    \\      done
+    \\    fi
     \\    if (( ${#items[@]} == 0 )); then
-    \\      printf 'error: m.todo needs at least 1 item\n' >&2
+    \\      if [[ $action == add ]]; then
+    \\        printf 'error: m.todo add needs at least 1 item\n' >&2
+    \\      else
+    \\        printf 'error: m.todo needs at least 1 item\n' >&2
+    \\      fi
     \\      return 1
     \\    fi
     \\    (( __cinnamon_depth == 0 )) || return 0
-    \\    local payload="todo"$'\t'"$$"$'\t'"set" item
+    \\    local payload="todo"$'\t'"$$"$'\t'"$action" item
     \\    for item in "${items[@]}"; do payload+=$'\t'"$item"; done
     \\    printf '%s\n' "$payload" >&3 2>/dev/null || true
     \\  elif (( $# == 1 )) && [[ $1 == done ]]; then
@@ -2486,10 +2776,15 @@ const prelude_body =
     \\    printf 'todo\t%s\tdone\n' "$$" >&3 2>/dev/null || true
     \\  else
     \\    local action=at step steps=
-    \\    if [[ $1 == done ]]; then action=finish; shift; fi
+    \\    if [[ $1 == done ]]; then action=finish; shift;
+    \\    elif [[ $1 == remove ]]; then action=remove; shift; fi
+    \\    if (( $# == 0 )); then
+    \\      printf 'error: usage: m.todo <<'\''LIST'\'' ... LIST | m.todo add [TASK...] | m.todo remove N... | m.todo N... (1-12) | m.todo done [N...]\n' >&2
+    \\      return 1
+    \\    fi
     \\    for step in "$@"; do
     \\      if ! [[ $step =~ ^([1-9]|1[0-2])$ ]]; then
-    \\        printf 'error: usage: m.todo <<'\''LIST'\'' ... LIST | m.todo N... (1-12) | m.todo done [N...]\n' >&2
+    \\        printf 'error: usage: m.todo <<'\''LIST'\'' ... LIST | m.todo add [TASK...] | m.todo remove N... | m.todo N... (1-12) | m.todo done [N...]\n' >&2
     \\        return 1
     \\      fi
     \\      steps+=$'\t'"$step"
@@ -2664,6 +2959,8 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         try ask.request(arena, io, args[1..])
     else if (std.mem.eql(u8, args[0], "inspect"))
         try @import("inspect.zig").run(arena, io, args[1..])
+    else if (std.mem.eql(u8, args[0], "tradeoff"))
+        try @import("tradeoff.zig").run(arena, io, args[1..])
     else if (std.mem.eql(u8, args[0], "context"))
         try @import("pre_edit.zig").run(arena, io, env, args[1..])
     else if (std.mem.eql(u8, args[0], "web_search"))
@@ -2695,10 +2992,10 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         try find(arena, io, args[1..], harness)
     else
         try tools.runNative(arena, io, args[0], args[1..], content, harness == .b);
-    // Every native write and edit a script can make — m.edit, m.write,
-    // m.patch, m.patch_file and m.replace — reports its change here, so
-    // the collision warning rides the result the model already reads
-    // instead of costing the turn an m.inbox owners call would.
+    // Every native write and edit — edit, write, patch, m.patch_file and
+    // m.replace — reports its change here, so the collision warning rides
+    // the result the model already reads instead of costing the turn an
+    // m.inbox owners call would.
     if (changedPath(result)) |path| attachCollision(arena, &result, inbox.collision(arena, io, env, path));
     if (result.change) |c| {
         var report = c;
@@ -2872,8 +3169,6 @@ fn stem(word: []const u8) []const u8 {
     return word;
 }
 
-const testing = std.testing;
-
 const TestArena = struct {
     arena: std.heap.ArenaAllocator,
     fn init() TestArena {
@@ -2884,21 +3179,27 @@ const TestArena = struct {
     }
 };
 
-test "the model sees execute and search, in every protocol's shape" {
+test "the model sees read, write, edit, patch, execute and search, in every protocol's shape" {
     inline for (.{ .chat, .anthropic, .responses }) |protocol| {
         const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, schemas(protocol), .{});
         defer parsed.deinit();
-        try testing.expectEqual(2, parsed.value.array.items.len);
+        try testing.expectEqual(6, parsed.value.array.items.len);
         try testing.expect(std.mem.find(u8, schemas(protocol), "\"mmd\"") != null);
-        // Names only: descriptions are free to mention the script functions.
-        for (parsed.value.array.items, [_][]const u8{ "execute", "search" }) |tool, name| {
+        for (parsed.value.array.items, [_][]const u8{ "execute", "search", "read", "write", "edit", "patch" }) |tool, name| {
             const object = if (tool.object.get("function")) |f| f.object else tool.object;
             try testing.expectEqualStrings(name, object.get("name").?.string);
         }
     }
-    // The signatures come instead, in the prompt.
-    for (catalog) |entry| try testing.expect(std.mem.find(u8, prompt, entry.usage) != null);
+    // Non-file script signatures live in the prompt; direct file tools carry schemas.
     for (catalog) |entry| {
+        if (isDirectFileTool(entry.name)) {
+            try testing.expect(std.mem.find(u8, prompt, entry.usage) == null);
+            continue;
+        }
+        try testing.expect(std.mem.find(u8, prompt, entry.usage) != null);
+    }
+    for (catalog) |entry| {
+        if (isDirectFileTool(entry.name)) continue;
         try testing.expect(std.mem.find(u8, decision_prompt, entry.usage) != null);
         try testing.expect(std.mem.find(u8, decision_prompt, entry.contract) != null);
     }
@@ -2922,24 +3223,24 @@ test "search ranks an exact name, a paraphrase, and nothing at all" {
     const a = t.allocator();
 
     const exact = try search(.{}, a, testing.io, .{ .query = "edit" });
-    try testing.expect(std.mem.find(u8, exact.text, "m.edit PATH OLD NEW") != null);
-    try testing.expect(std.mem.find(u8, exact.text, "m.read") == null);
+    try testing.expect(std.mem.find(u8, exact.text, "edit({path, old, new})") != null);
+    try testing.expect(std.mem.find(u8, exact.text, "read(") == null);
     // The schema the prompt doesn't carry arrives here.
     try testing.expect(std.mem.find(u8, exact.text, "\"required\":[\"path\",\"old\",\"new\"]") != null);
 
     const vague = try search(.{}, a, testing.io, .{ .query = "fix a typo in a sentence" });
-    const edit_at = std.mem.find(u8, vague.text, "m.edit PATH") orelse return error.NoEdit;
+    const edit_at = std.mem.find(u8, vague.text, "edit({path, old, new})") orelse return error.NoEdit;
     if (std.mem.find(u8, vague.text, "m.parallel")) |other| try testing.expect(edit_at < other);
 
     const together = try search(.{}, a, testing.io, .{ .query = "run several independent jobs at the same time" });
     const parallel_at = std.mem.find(u8, together.text, "m.parallel <<") orelse return error.NoParallel;
-    if (std.mem.find(u8, together.text, "m.read [--hash]")) |other| try testing.expect(parallel_at < other);
+    if (std.mem.find(u8, together.text, "read({path")) |other| try testing.expect(parallel_at < other);
 
     const delegate = try search(.{}, a, testing.io, .{ .query = "delegate a separate investigation to another agent" });
     try testing.expect(std.mem.find(u8, delegate.text, "m.agent <<'TASK'") != null);
 
     const patch = try search(.{}, a, testing.io, .{ .query = "patch" });
-    try testing.expect(std.mem.find(u8, patch.text, "m.patch PATH") != null);
+    try testing.expect(std.mem.find(u8, patch.text, "patch({path, patch})") != null);
     const rename = try search(.{}, a, testing.io, .{ .query = "rename" });
     try testing.expect(std.mem.find(u8, rename.text, "m.rename [--apply]") != null);
 
@@ -3121,7 +3422,7 @@ test "a script can't recurse into the model-visible tools" {
         try testing.expect(!r.ok);
     }
     const usage = try tools.runNative(t.allocator(), testing.io, "edit", &.{"only-a-path"}, "", false);
-    try testing.expectEqualStrings("error: usage: m.edit PATH OLD NEW", usage.text);
+    try testing.expectEqualStrings("error: usage: edit({path, old, new})", usage.text);
 }
 
 test "a decoded call displays its command or query, never raw JSON" {
@@ -3141,6 +3442,9 @@ test "a decoded call displays its command or query, never raw JSON" {
 
     const only_todo = try parse(a, "execute", "{\"script\":\"m.todo <<'LIST'\\nOne\\nTwo\\nLIST\\nm.todo done\"}");
     try testing.expectEqualStrings("update tasks", try only_todo.display(a));
+
+    const add_remove_todo = try parse(a, "execute", "{\"script\":\"m.todo add <<'LIST'\\nThree\\nLIST\\nm.todo add 'Four'\\nm.todo remove 2\"}");
+    try testing.expectEqualStrings("update tasks", try add_remove_todo.display(a));
 
     // Malformed and unknown calls still produce the result the model and
     // trace recorder need, even though they have nothing worth displaying.
@@ -3341,6 +3645,22 @@ test "goal reads are the browser's default prompt, and only the control lacks th
     try std.testing.expect(std.mem.find(u8, control, "read prints the page") != null);
 }
 
+test "a search pattern keeps regex escapes inside double quotes" {
+    var t: TestArena = .init();
+    defer t.arena.deinit();
+    const a = t.allocator();
+    // Bash only strips the backslash before $ ` " \ and newline inside
+    // double quotes; \b and \s belong to the regex, not the shell.
+    try testing.expectEqualStrings(
+        "search \"\\btps\\b|\\bTPS\\b\" in src",
+        try summarizeScript(a, "grep -rn \"\\btps\\b\\|\\bTPS\\b\" src --include='*.zig' 2>/dev/null | head -n 40"),
+    );
+    try testing.expectEqualStrings(
+        "search \"tty.now\\s*=|start = 0\" in src/ui/output.zig",
+        try summarizeScript(a, "grep -n \"tty.now\\s*=\\|start = 0\" src/ui/output.zig | head -30"),
+    );
+}
+
 test "reads of one file become one action" {
     var t: TestArena = .init();
     defer t.arena.deinit();
@@ -3423,7 +3743,37 @@ test "m.todo validates items, indexes, done, and suppresses subagents" {
     for ([_][]const u8{ "\tset\tOne\tTwo [after none]\tThree [after 1 2]\n", "\tat\t1\t2\n", "\tfinish\t2\n" }) |wanted|
         try testing.expect(std.mem.find(u8, graph.text, wanted) != null);
 
-    for ([_][]const u8{ "m.todo 0", "m.todo 13", "m.todo abc", "m.todo 1 x", "m.todo done x", "m.todo <<<'One [after 1]'", "m.todo <<<'One [after ]'", "m.todo <<<$'One\\nTwo [after *]'" }) |cmd| {
+    const mutate = try executeWith(.{}, a, testing.io, "/bin/false",
+        \\exec 3>&1
+        \\m.todo add "Four [after 1, 2]" "Five"
+        \\m.todo add <<'LIST'
+        \\Six [after none]
+        \\LIST
+        \\m.todo remove 2 4
+    , null);
+    try testing.expect(mutate.ok);
+    for ([_][]const u8{ "\tadd\tFour [after 1 2]\tFive\n", "\tadd\tSix [after none]\n", "\tremove\t2\t4\n" }) |wanted|
+        try testing.expect(std.mem.find(u8, mutate.text, wanted) != null);
+
+    for ([_][]const u8{
+        "m.todo 0",
+        "m.todo 13",
+        "m.todo abc",
+        "m.todo 1 x",
+        "m.todo done x",
+        "m.todo remove",
+        "m.todo remove 0",
+        "m.todo remove 13",
+        "m.todo remove x",
+        "m.todo add <<<'   '",
+        "m.todo add '   '",
+        "m.todo add 'Bad [after 0]'",
+        "m.todo add 'Bad [after 13]'",
+        "m.todo add 'Bad [after ]'",
+        "m.todo <<<'One [after 1]'",
+        "m.todo <<<'One [after ]'",
+        "m.todo <<<$'One\\nTwo [after *]'",
+    }) |cmd| {
         const bad = try executeWith(.{}, a, testing.io, "/bin/false", cmd, null);
         try testing.expect(!bad.ok);
     }
@@ -3475,6 +3825,68 @@ test "m.plan is in the catalog, hides from the row, and only runs when the loop 
     try testing.expect(std.mem.find(u8, late.text, "after") == null);
     const twice = try executeWith(.{ .plan_accepted = true }, a, testing.io, "/bin/false", try std.mem.concat(a, u8, &.{ plan, plan, "printf 'after\\n'\n" }), null);
     try testing.expect(!twice.ok and std.mem.find(u8, twice.text, "after") == null);
+}
+
+test "default schemas expose read, write, edit, patch alongside execute and search; m.* file helpers are gone" {
+    inline for (.{ .chat, .anthropic, .responses }) |protocol| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, schemasFor(protocol, .a), .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 6), parsed.value.array.items.len);
+        const text = schemasFor(protocol, .a);
+        for ([_][]const u8{ "execute", "search", "read", "write", "edit", "patch" }) |name| {
+            try testing.expect(std.mem.find(u8, text, name) != null);
+        }
+    }
+    for ([_][]const u8{ prompt, decision_prompt }) |p| {
+        for ([_][]const u8{ "m.read", "m.write", "m.edit", "m.patch" }) |old| {
+            try testing.expect(std.mem.find(u8, p, old) == null);
+        }
+    }
+
+    var t: TestArena = .init();
+    defer t.arena.deinit();
+    const a = t.allocator();
+    const prelude_check = try executeWith(.{}, a, testing.io, "/bin/false",
+        \\for f in m.read m.write m.edit m.patch; do
+        \\  declare -F "$f" >/dev/null && echo "found:$f" || echo "gone:$f"
+        \\done
+    , null);
+    try testing.expect(prelude_check.ok);
+    for ([_][]const u8{ "gone:m.read", "gone:m.write", "gone:m.edit", "gone:m.patch" }) |want| {
+        try testing.expect(std.mem.find(u8, prelude_check.text, want) != null);
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/sample.txt", .{tmp.sub_path});
+
+    const w_call = try parse(a, "write", try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"content\":\"alpha\\nbeta\\ngamma\\n\"}}", .{path}));
+    try testing.expect(w_call == .write);
+    try testing.expectEqualStrings(path, try w_call.display(a));
+    try testing.expect((try w_call.run(.{}, a, testing.io)).ok);
+
+    const r_call = try parse(a, "read", try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"offset\":2,\"limit\":1}}", .{path}));
+    try testing.expect(r_call == .read);
+    const r_res = try r_call.run(.{}, a, testing.io);
+    try testing.expect(r_res.ok);
+    try testing.expect(std.mem.startsWith(u8, r_res.text, "beta\n"));
+
+    const e_call = try parse(a, "edit", try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"old\":\"beta\",\"new\":\"BETA\"}}", .{path}));
+    try testing.expect(e_call == .edit);
+    try testing.expect((try e_call.run(.{}, a, testing.io)).ok);
+
+    const rh_call = try parse(a, "read", try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"hash\":true,\"offset\":2,\"limit\":1}}", .{path}));
+    const rh_res = try rh_call.run(.{}, a, testing.io);
+    try testing.expect(rh_res.ok);
+    const h2 = context_tools.lineHash("BETA");
+    const want_anchor = try std.fmt.allocPrint(a, "2#{s}| BETA", .{&h2});
+    try testing.expect(std.mem.find(u8, rh_res.text, want_anchor) != null);
+
+    const p_call = try parse(a, "patch", try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"patch\":\"@ 2#{s}\\npatched\\n\"}}", .{ path, &h2 }));
+    try testing.expect(p_call == .patch);
+    try testing.expect((try p_call.run(.{}, a, testing.io)).ok);
+    const final_text = try Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(4096));
+    try testing.expectEqualStrings("alpha\npatched\ngamma\n", final_text);
 }
 
 test "sread_tool exposes valid 4-tool schemas and dispatches read_code + patch_file" {
