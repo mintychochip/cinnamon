@@ -106,7 +106,8 @@
         "plugins",
         "mcp-servers",
         "browser-and-terminal",
-        "language-servers"
+        "language-servers",
+        "autoresearch"
       ]
     },
     {
@@ -130,6 +131,7 @@
     }
   ],
   "pages": {
+    "autoresearch": {"mode": "assisted", "sources": ["src/tools/research_confidence.zig", "src/tools/research_gates.zig", "src/tools/research_history.zig", "src/tools/research_policy.zig", "src/tools/research_search.zig"]},
     "index": {
       "mode": "generated",
       "sources": ["README.md"],
