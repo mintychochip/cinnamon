@@ -5662,7 +5662,7 @@ last = mock.requests[-1][0]["messages"]
 check("an agent names itself and a message follows its tool result",
       r.returncode == 0 and len(mock.requests) == 2
       and "m.inbox name NAME" in mock.requests[0][0]["messages"][0]["content"]
-      and "parser-rewrite (you)\tworking" in last[3]["content"] and "Splitting the lexer" in last[3]["content"]
+      and "parser-rewrite (you) · working " in last[3]["content"] and f"{tmp.name} — " in last[3]["content"] and "Splitting the lexer" in last[3]["content"]
       and "a message arrived" in last[3]["content"]
       and last[4]["role"] == "user" and last[4]["content"].endswith("from a shell"), (r.stderr, last))
 check("an agent that exits leaves the list", "no agents are running" in inbox_cli().stdout)
@@ -5678,7 +5678,7 @@ send("please fix the auth refresh\r")
 read_until("Ready.")
 collect(.3)
 listed = inbox_cli("list").stdout
-check("the first prompt names a session", "\tfix-auth-refresh\tidle\t" in listed, listed)
+check("the first prompt names a session", f"{tmp.name} — " in listed and "your folder" in listed and "fix-auth-refresh · idle " in listed, listed)
 send("half a draft")
 collect(.3)
 mock.reset([

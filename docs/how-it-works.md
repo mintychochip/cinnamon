@@ -442,6 +442,25 @@ and a line about what it's doing. You can use it from a shell too:
     cmn inbox                                  # who's running, and on what
     cmn inbox send fix-auth-refresh "rebase before you build"
 
+The list groups agents by folder, yours first, because a name alone doesn't
+say who's worth messaging:
+
+    mcode — /home/jo/dev/mcode · main · your folder
+      59345 agent-list-context (you) · working 4m
+          Adding folder context to the agent list
+      22085 startup-latency · idle 2h
+          okay commit the changes please
+          recent edits: src/main.zig, src/ui/interactive.zig
+
+A heading gives the folder's name, its full path and the branch checked out
+there, or a short commit when that checkout is detached, so two folders that
+share a name still come apart. Under it, each agent has its ID and name, how
+long it's been working or idle, its line about the work, the files it edited
+last, and its VFS layer or parent where it has one. Your own row and your
+parent and subagents are marked as such, and working agents come before idle
+ones. Recent edits need tracing on, so an agent without any hasn't
+necessarily touched nothing. `owners` prints its candidates the same way.
+
 A busy agent reads its messages with its next request after a tool call, so
 they cost no extra turn. An idle session starts a turn for them and keeps your
 draft. After 10 such turns in a row, new messages wait, and then they ride

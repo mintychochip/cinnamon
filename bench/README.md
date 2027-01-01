@@ -428,3 +428,39 @@ because its own latency and prompt cost more than the extra narrowing
 saves when the shortlist is already short. That says nothing about
 pages where lexical search can't separate the candidates, which is the
 case worth building a task for next.
+
+## Inbox recipients
+
+`inbox_eval.py` measures whether an agent can pick the right agent to message,
+and whether it bothers at all during a coding task. The runner plants fake
+agents as real Unix datagram sockets with published JSON beside them, then
+gives a real headless cinnamon one task and grades the datagrams that land. A
+confident final answer doesn't count, and a fake peer answers coding-task
+messages once, since a peer that never replies turns good coordination into a
+long wait and an unfinished edit.
+
+```sh
+python3 bench/inbox_eval.py --old /tmp/cinnamon-before --dry-run
+python3 bench/inbox_eval.py --old /tmp/cinnamon-before \
+  --new zig-out/bin/cinnamon --thinking medium \
+  --output bench/results/inbox-1
+```
+
+The 30 cases aren't a sample of real messaging. Controls cover what a flat
+listing already showed, context cases need a branch, recent edits, timing or
+a VFS layer, traps point that extra context at the wrong agent while the
+detail is right, and proactive cases never mention the inbox. Read the groups
+separately rather than quoting the pooled rate.
+
+On 2026-12-31, three models at medium thinking ran every case on a clean HEAD
+build and one with only the folder-grouped listing added, 180 runs in all. The
+grouped list went 88/90 against 61/90, with 28 paired wins, one loss and 61
+ties. Controls, traps and send-nothing cases didn't move at all, which is the
+useful part of that number: the extra fields didn't mislead anyone there.
+Context cases went from 9/33 to 33/33, mostly because the old arm usually
+declined to guess rather than messaging the wrong agent (17 misses against 7
+wrong recipients). Coding tasks moved less, 13/18 to 16/18, and both arms
+already listed agents on their own when the user asked them to coordinate.
+Median requests on correct sends stayed at three, while the listing grew by
+about a quarter. That growth happens once per lookup, so it doesn't buy a turn
+back by itself; what it buys is a decision the agent couldn't make before.
