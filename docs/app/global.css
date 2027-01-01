@@ -116,20 +116,20 @@ html > body[data-scroll-locked] {
   border: 1px solid var(--color-fd-border);
 }
 
-.prose img[src^='/diagrams/'] {
+.prose img[src$='.svg'] {
   display: block;
   margin: 1.5rem auto;
   padding: 0.75rem;
   background: var(--color-fd-card);
 }
 
-.prose img[src^='/recordings/'] {
+.prose img[src$='.gif'] {
   display: block;
   margin: 1.5rem auto;
   box-shadow: 0 8px 28px -12px rgba(0, 0, 0, 0.22);
 }
 
-.dark .prose img[src^='/recordings/'] {
+.dark .prose img[src$='.gif'] {
   box-shadow: 0 10px 32px -12px rgba(0, 0, 0, 0.6);
 }
 
@@ -280,7 +280,7 @@ html > body[data-scroll-locked] {
     padding: 0.5rem;
   }
 
-  .prose img[src^='/diagrams/'] {
+  .prose img[src$='.svg'] {
     padding: 0.45rem;
   }
 }

@@ -77,14 +77,15 @@ def check_site(tab, base):
     box.fill('--sandbox-network')
     dialog.get_by_text('--sandbox-network on|off', exact=False).first.wait_for()
     box.fill('/undo')
-    dialog.get_by_text('/undo puts files back as they were', exact=False).wait_for()
-    box.press('Enter')
+    hit = dialog.get_by_text('Applying is undone with /undo like a turn', exact=False).first
+    hit.wait_for()
+    hit.click()
     tab.wait_for_url('**/slash-commands/**')
     tab.locator('.command-catalog summary').click()
     tab.locator('.command-catalog a[href="#review"]').click()
     tab.wait_for_url('**/slash-commands/#review')
     assert tab.locator('#review').count() == 1
-    assert tab.get_by_text('/review lists the layers', exact=False).first.is_visible()
+    assert tab.get_by_text('lists the layers subagents left', exact=False).first.is_visible()
 
     response = tab.request.get(base + '/api/search')
     assert response.ok and len(response.body()) > 1000

@@ -10,7 +10,7 @@ import {
   ViewOptionsPopover,
 } from 'fumadocs-ui/layouts/docs/page';
 import { getMDXComponents } from '@/components/mdx';
-import { gitConfig } from '@/lib/shared';
+import { basePath, gitConfig } from '@/lib/shared';
 import { source } from '@/lib/source';
 
 export default async function Page(props: PageProps<'/[[...slug]]'>) {
@@ -19,7 +19,7 @@ export default async function Page(props: PageProps<'/[[...slug]]'>) {
   if (!page) notFound();
 
   const { body: MDX, toc } = await page.data.load();
-  const markdownUrl = `/llms.mdx${page.url}.md`;
+  const markdownUrl = `${basePath}/llms.mdx${page.url}.md`;
   const description = page.data.description?.trim();
 
   return (

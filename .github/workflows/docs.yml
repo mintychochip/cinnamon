@@ -36,6 +36,8 @@ jobs:
       - run: npm --prefix docs run check
       - run: npm --prefix docs run types:check
       - run: npm --prefix docs run build
+        env:
+          NEXT_PUBLIC_BASE_PATH: /sairen
       - uses: actions/upload-pages-artifact@v3
         with:
           path: zig-out/docs

@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { commands } from '@/lib/generated-commands';
 
 export function CommandCatalog() {
@@ -27,10 +28,10 @@ export function CommandCatalog() {
       </summary>
       <div className="command-catalog-grid">
         {commands.map((command) => (
-          <a key={command.name} href={command.href} className="command-catalog-item">
+          <Link key={command.name} href={command.href} className="command-catalog-item">
             <code className="command-catalog-name">/{command.name}</code>
             <span className="command-catalog-desc">{command.description}</span>
-          </a>
+          </Link>
         ))}
       </div>
     </details>
