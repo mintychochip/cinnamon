@@ -4,12 +4,15 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Env = std.process.Environ.Map;
-const literal = @import("literal.zig");
-const text = @import("text.zig");
-const lines = @import("lines.zig");
-const grep = @import("grep/root.zig");
-const ls = @import("ls.zig");
 const eql = std.mem.eql;
+
+const find = @import("find.zig");
+const grep = @import("grep/root.zig");
+const lines = @import("lines.zig");
+const literal = @import("literal.zig");
+const ls = @import("ls.zig");
+const text = @import("text.zig");
+
 const fallback = 125;
 const limit = 128 * 1024;
 const workspace_limit = 64 * 1024 * 1024;
@@ -88,6 +91,7 @@ pub fn candidate(script: []const u8) bool {
         const source = plan.argv(0);
         if (eql(u8, source[0], "grep") and !grep.accepts(source[1..])) return false;
         if (eql(u8, source[0], "ls") and !ls.accepts(source[1..])) return false;
+        if (eql(u8, source[0], "find") and !find.accepts(source[1..])) return false;
     }
     return count != 0;
 }
@@ -130,6 +134,8 @@ fn evaluate(arena: Allocator, io: Io, env: *const Env, script: []const u8, resul
                 grep.stage(io, env, args, out, if (plan.len() > 1) text.headLines(plan.argv(1)) else null)
             else if (eql(u8, name, "ls"))
                 ls.stage(workspace.allocator(), io, env, args, out)
+            else if (eql(u8, name, "find"))
+                find.stage(io, env, args, out)
             else if (eql(u8, name, "sort") or eql(u8, name, "uniq") or eql(u8, name, "cut"))
                 lines.stage(workspace.allocator(), io, env, name, args, input, out)
             else
@@ -174,8 +180,11 @@ test "pipeline eligibility is all-or-nothing" {
     try std.testing.expect(!candidate("ls\ncd src\nls"));
     try std.testing.expect(!candidate("ls\nls\nls\nls\nls\nls\nls\nls\nls"));
     try std.testing.expect(!candidate("ls | head > out"));
-    try std.testing.expect(!candidate("ls -la"));
-    try std.testing.expect(!candidate("grep -r needle src"));
+    try std.testing.expect(candidate("find src -name '*.zig' | head -3"));
+    try std.testing.expect(!candidate("find . -delete"));
+    try std.testing.expect(!candidate("ls | find"));
+    try std.testing.expect(candidate("grep -rn needle src | head"));
+    try std.testing.expect(!candidate("grep -rc needle src"));
     try std.testing.expect(!candidate("ls /dev/fd | wc -l"));
     try std.testing.expect(!candidate("ls /proc/self/fd"));
 }

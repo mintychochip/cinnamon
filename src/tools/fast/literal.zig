@@ -60,7 +60,7 @@ pub fn parse(script: []const u8) ?Plan {
         if (start == n) return null;
         const name = plan.words[start];
         if (!oneOf(name, &.{ "head", "tail", "wc", "sed", "sort", "uniq", "cut" }) and
-            !(plan.count == 0 and oneOf(name, &.{ "grep", "ls", "cat" }))) return null;
+            !(plan.count == 0 and oneOf(name, &.{ "grep", "ls", "cat", "find" }))) return null;
         plan.ends[plan.count] = n;
         plan.count += 1;
         if (rest.len == 0) return plan;

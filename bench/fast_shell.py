@@ -48,6 +48,11 @@ extra = [
     'head -n 1000 log', 'tail -n 1000 log', 'tail -n +40000 log',
     'grep -Fn a.b data', 'grep -n missing data', 'grep -n needle data | wc -l',
     'command -v cat', 'cat data | head -1', 'ls -1 sub | sort',
+    'cut -c1-4 data', 'cut -c 3,5-7,9- data', 'cut -b -4 binary', 'cut -c2 binary',
+    "grep -E 'needle|^7:' data", "grep -cE 'a+b?c*' data", "grep -E 'x{2}' data",
+    'grep -r needle sub', 'grep -rn . sub', 'grep -rl needle .', 'grep -r needle sub//',
+    'find sub', 'find sub -type f', "find sub -name 'f 1*'", "find . -maxdepth 1 -path '*da*'",
+    'find missing', 'find bin -type l',
 ]
 
 

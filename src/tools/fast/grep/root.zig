@@ -3,6 +3,8 @@
 const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
+const Regex = @import("regex.zig").Regex;
+const tree = @import("tree.zig");
 
 const fallback = 125;
 const max_size = 128 * 1024;
@@ -23,6 +25,12 @@ const Search = struct {
     anchor_start: bool,
     anchor_end: bool,
     head_lines: ?usize = null,
+    extended: bool = false,
+    recursive: bool = false,
+    /// Compiled by the caller when `extended`; `pattern` is then its source.
+    re: ?*Regex = null,
+    /// The `path:` prefix of a recursive search.
+    label: ?[]const u8 = null,
 
     fn parse(args: []const []const u8) ?Search {
         var numbered = false;
@@ -32,6 +40,8 @@ const Search = struct {
         var listing: ?bool = null;
         var ignore_case = false;
         var invert = false;
+        var extended = false;
+        var recursive = false;
         var before: ?usize = null;
         var after: ?usize = null;
         var both: ?usize = null;
@@ -55,6 +65,8 @@ const Search = struct {
                     'L' => listing = false,
                     'i' => ignore_case = true,
                     'v' => invert = true,
+                    'E' => extended = true,
+                    'r' => recursive = true,
                     'A', 'B', 'C' => {
                         const digits = if (next < arg.len) arg[next..] else blk: {
                             i += 1;
@@ -84,7 +96,12 @@ const Search = struct {
         if (mem.eql(u8, file, "-") or mem.findScalar(u8, needle, '\n') != null) return null;
         var anchor_start = false;
         var anchor_end = false;
-        if (!fixed) {
+        if (recursive and (quiet or counting or invert or listing == false or
+            before != null or after != null or both != null)) return null;
+        if (extended) {
+            var re: Regex = undefined;
+            if (fixed or !re.compile(needle, ignore_case)) return null;
+        } else if (!fixed) {
             if (mem.startsWith(u8, needle, "^")) {
                 anchor_start = true;
                 needle = needle[1..];
@@ -111,10 +128,16 @@ const Search = struct {
             .invert = invert,
             .anchor_start = anchor_start,
             .anchor_end = anchor_end,
+            .extended = extended,
+            .recursive = recursive,
         };
     }
 
     fn emit(s: Search, out: *Io.Writer, number: usize, line: []const u8, match: bool) !void {
+        if (s.label) |label| {
+            try out.writeAll(label);
+            try out.writeByte(':');
+        }
         if (s.numbered) {
             var prefix: [24]u8 = undefined;
             const n = std.fmt.printInt(&prefix, number, 10, .lower, .{});
@@ -137,6 +160,16 @@ const Search = struct {
     /// Vectorized first/last-byte search, the shape glibc's memmem uses. A
     /// skip table looks cleverer and measured 10-25x slower on source text.
     fn find(s: Search, bytes: []const u8, from: usize) ?usize {
+        // A regex "hit" is the start of a matching line, consuming nothing.
+        if (s.re) |re| {
+            var start = from;
+            while (start < bytes.len) {
+                const end = mem.findScalarPos(u8, bytes, start, '\n') orelse bytes.len;
+                if (re.matches(bytes[start..end])) return start;
+                start = end + 1;
+            }
+            return null;
+        }
         if (s.pattern.len > bytes.len or from > bytes.len - s.pattern.len) return null;
         var i = from;
         const limit = bytes.len - s.pattern.len;
@@ -184,21 +217,44 @@ const Search = struct {
             const at = m.s.find(m.bytes, m.pos) orelse return null;
             m.found = at;
             if (numbered) m.line += 1 + mem.countScalar(u8, m.bytes[m.pos..at], '\n');
-            m.end = mem.findScalarPos(u8, m.bytes, at + m.s.pattern.len, '\n') orelse m.bytes.len;
+            const length = if (m.s.re == null) m.s.pattern.len else 0;
+            m.end = mem.findScalarPos(u8, m.bytes, at + length, '\n') orelse m.bytes.len;
             m.pos = @min(m.end + 1, m.bytes.len);
             return m.line;
         }
     };
 
+    /// Whether these bytes mean the same to us as to GNU grep.
+    pub fn reads(s: Search, bytes: []const u8, utf8: bool) bool {
+        // GNU grep calls invalid UTF-8 binary only in a UTF-8 locale; in C it's bytes.
+        if (plainAscii(bytes)) return true;
+        if (mem.findScalar(u8, bytes, 0) != null or (utf8 and !std.unicode.utf8ValidateSlice(bytes))) return false;
+        // `.`, negations, ranges, classes and folding see characters, not bytes.
+        if (s.re) |re| return re.any_bytes and !s.ignore_case;
+        // Scanning every codepoint against GNU grep found exactly three that
+        // fold to ASCII: dotted and dotless i, and long s. An em dash or an
+        // accent can't match an ASCII pattern, so it shouldn't cost a fallback.
+        if (s.ignore_case and utf8) {
+            if (mem.findAny(u8, s.pattern, "iI") != null and
+                (mem.find(u8, bytes, "\xc4\xb0") != null or mem.find(u8, bytes, "\xc4\xb1") != null)) return false;
+            if (mem.findAny(u8, s.pattern, "sS") != null and mem.find(u8, bytes, "\xc5\xbf") != null) return false;
+        }
+        return true;
+    }
+
     fn lineCount(bytes: []const u8) usize {
         return mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n');
+    }
+
+    fn everyLine(s: Search) bool {
+        return s.re == null and s.pattern.len == 0;
     }
 
     /// Quiet and listing modes need only the first selected line.
     fn selectedCount(s: Search, bytes: []const u8) usize {
         if (bytes.len == 0) return 0;
         const any = s.quiet or s.listing != null;
-        if (s.pattern.len == 0) return if (s.invert) 0 else if (any) 1 else lineCount(bytes);
+        if (s.everyLine()) return if (s.invert) 0 else if (any) 1 else lineCount(bytes);
         if (any and !s.invert) return @intFromBool(s.find(bytes, 0) != null);
         var matches: Matches = .{ .s = s, .bytes = bytes };
         if (any) {
@@ -215,7 +271,7 @@ const Search = struct {
         return if (s.invert) lineCount(bytes) - total else total;
     }
 
-    fn scan(s: Search, bytes: []const u8, out: *Io.Writer) !u8 {
+    pub fn scan(s: Search, bytes: []const u8, out: *Io.Writer) !u8 {
         if (s.quiet or s.counting or s.listing != null) {
             const total = s.selectedCount(bytes);
             if (s.quiet) return if (total > 0) 0 else 1;
@@ -238,9 +294,9 @@ const Search = struct {
         var matches: Matches = .{ .s = s, .bytes = bytes };
         // A miss shouldn't pay to split every line.
         const need_numbers = s.numbered or s.context or s.invert;
-        var wanted: ?usize = if (s.pattern.len == 0) null else matches.next(need_numbers);
-        if (s.pattern.len > 0 and wanted == null and !s.invert) return 1;
-        if (s.pattern.len > 0 and !s.invert and s.before == 0 and s.after == 0) {
+        var wanted: ?usize = if (s.everyLine()) null else matches.next(need_numbers);
+        if (!s.everyLine() and wanted == null and !s.invert) return 1;
+        if (!s.everyLine() and !s.invert and s.before == 0 and s.after == 0) {
             // Without context there's no reason to split lines nobody asked for.
             var previous: usize = 0;
             var emitted: usize = 0;
@@ -267,8 +323,8 @@ const Search = struct {
         var first: usize = 1;
         while (lines.next()) |line| {
             number += 1;
-            const found = s.pattern.len == 0 or wanted == number;
-            if (found and s.pattern.len > 0) wanted = matches.next(true);
+            const found = s.everyLine() or wanted == number;
+            if (found and !s.everyLine()) wanted = matches.next(true);
             const match = found != s.invert;
             if (!match and remaining == 0) {
                 if (number - first >= s.before) {
@@ -339,7 +395,19 @@ fn execute(io: Io, env: *const std.process.Environ.Map, args: []const []const u8
             if (mem.findAny(u8, search.pattern, "iI") != null) return fallback;
     }
 
+    var re: Regex = undefined;
+    if (search.extended) {
+        // Classes and ranges were only checked against these locales.
+        const collate = env.get("LC_ALL") orelse env.get("LC_COLLATE") orelse env.get("LANG") orelse "C";
+        if (!knownLocale(locale) or !knownLocale(collate)) return fallback;
+        if (!re.compile(search.pattern, search.ignore_case)) return fallback;
+        search.re = &re;
+    }
+
     const cwd = Io.Dir.cwd();
+    // GNU rewrites repeated trailing slashes in the paths it prints.
+    if (search.recursive and mem.endsWith(u8, search.path, "//")) return fallback;
+    if (search.recursive) return recurse(io, search, utf8, out, stdout);
     // Don't open a FIFO, even briefly: the writer might have only one reader.
     const stat = cwd.statFile(io, search.path, .{}) catch return fallback;
     if (stat.kind != .file or stat.size > max_size) return fallback;
@@ -353,20 +421,42 @@ fn execute(io: Io, env: *const std.process.Environ.Map, args: []const []const u8
     const n = file.readPositionalAll(io, buf[0 .. stat.size + 1], 0) catch return fallback;
     const bytes = buf[0..n];
     if (n != stat.size) return fallback;
-    // GNU grep calls invalid UTF-8 binary only in a UTF-8 locale; in C it's bytes.
-    if (!plainAscii(bytes)) {
-        if (mem.findScalar(u8, bytes, 0) != null or (utf8 and !std.unicode.utf8ValidateSlice(bytes))) return fallback;
-        // Scanning every codepoint against GNU grep found exactly three that
-        // fold to ASCII: dotted and dotless i, and long s. An em dash or an
-        // accent can't match an ASCII pattern, so it shouldn't cost a fallback.
-        if (search.ignore_case and utf8) {
-            if (mem.findAny(u8, search.pattern, "iI") != null and
-                (mem.find(u8, bytes, "\xc4\xb0") != null or mem.find(u8, bytes, "\xc4\xb1") != null)) return fallback;
-            if (mem.findAny(u8, search.pattern, "sS") != null and mem.find(u8, bytes, "\xc5\xbf") != null) return fallback;
-        }
-    }
+    if (!search.reads(bytes, utf8)) return fallback;
 
     return search.scan(bytes, out);
+}
+
+fn knownLocale(locale: []const u8) bool {
+    if (mem.eql(u8, locale, "C")) return true;
+    if (!mem.startsWith(u8, locale, "C.") and !mem.startsWith(u8, locale, "en_")) return false;
+    return mem.endsWith(u8, locale, ".UTF-8") or mem.endsWith(u8, locale, ".utf8");
+}
+
+fn recurse(io: Io, search: Search, utf8: bool, out: *Io.Writer, stdout: ?Io.File) !u8 {
+    if (search.path.len == 0 or search.path.len >= 2048) return fallback;
+    // A file operand gets no prefix from GNU: openDir declines it.
+    const dir = Io.Dir.cwd().openDir(io, search.path, .{ .iterate = true }) catch return fallback;
+    defer dir.close(io);
+    const memory = std.heap.page_allocator.alloc(u8, tree.limits.file + 1 + tree.limits.output) catch return fallback;
+    defer std.heap.page_allocator.free(memory);
+    var staged = Io.Writer.fixed(memory[tree.limits.file + 1 ..]);
+    var walk: tree.Walk(Search) = .{
+        .io = io,
+        .search = search,
+        .utf8 = utf8,
+        .out = &staged,
+        .output_inode = null,
+        .buffer = memory[0 .. tree.limits.file + 1],
+    };
+    if (stdout) |output| {
+        const dest = output.stat(io) catch return fallback;
+        if (dest.kind == .file) walk.output_inode = dest.inode;
+    }
+    @memcpy(walk.path[0..search.path.len], search.path);
+    walk.directory(dir, search.path.len, 0) catch return fallback;
+    try out.writeAll(staged.buffered());
+    try out.flush();
+    return if (walk.matched) 0 else 1;
 }
 
 fn writeError(writer: *Io.File.Writer) u8 {
@@ -418,7 +508,12 @@ test "grep declines syntax and inputs it couldn't reproduce before output" {
     try testing.expect(Search.parse(&.{ "^$", "f" }) == null);
     try testing.expect(Search.parse(&.{ "a.c", "f" }) == null);
     try testing.expect(Search.parse(&.{"^-"}) == null);
-    try testing.expect(Search.parse(&.{ "-r", "hit", "." }) == null);
+    try testing.expect(Search.parse(&.{ "-rn", "hit", "." }) != null);
+    try testing.expect(Search.parse(&.{ "-rc", "hit", "." }) == null);
+    try testing.expect(Search.parse(&.{ "-rv", "hit", "." }) == null);
+    try testing.expect(Search.parse(&.{ "-EF", "hit", "f" }) == null);
+    try testing.expect(Search.parse(&.{ "-E", "a{2}", "f" }) == null);
+    try testing.expect(Search.parse(&.{ "-E", "a|b$", "f" }) != null);
     try testing.expect(Search.parse(&.{ "hit", "a", "b" }) == null);
     try testing.expect(Search.parse(&.{ "hit", "-" }) == null);
     try testing.expect(Search.parse(&.{ "-A", "many", "hit", "f" }) == null);
@@ -465,6 +560,7 @@ test "staged grep stops before overflow and preserves grep status" {
     var out = Io.Writer.fixed(&buf);
     try testing.expectEqual(1, stage(io, &env, &.{ "miss", path }, &out, 1));
     try testing.expectEqual(fallback, stage(io, &env, &.{ "-r", "hit", path }, &out, null));
+    try testing.expectEqual(fallback, stage(io, &env, &.{ "-P", "hit", path }, &out, null));
     try testing.expectEqualStrings("", out.buffered());
     try testing.expectEqual(0, stage(io, &env, &.{ "-n", "hit", path }, &out, 2));
     try testing.expectEqualStrings("2:hit\n4:hit2\n", out.buffered());
@@ -473,4 +569,49 @@ test "staged grep stops before overflow and preserves grep status" {
     try testing.expectEqualStrings("hit\n", out.buffered());
     out = Io.Writer.fixed(&buf);
     try testing.expectEqual(fallback, stage(io, &env, &.{ "hit", path }, &out, null));
+}
+
+test "extended search keeps context, counts and declines character semantics" {
+    var re: Regex = undefined;
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var search = Search.parse(&.{ "-nE", "-A1", "^h(i|o)t$", "f" }).?;
+    try testing.expect(re.compile(search.pattern, false));
+    search.re = &re;
+    try testing.expectEqual(0, try search.scan("hit\n\nx\nhot", &out));
+    try testing.expectEqualStrings("1:hit\n2-\n--\n4:hot\n", out.buffered());
+    try testing.expect(!search.reads("é.\n", true) or re.any_bytes);
+    try testing.expect(re.compile("a.b", false));
+    try testing.expect(!search.reads("é\n", true));
+    try testing.expect(search.reads("ascii\n", true));
+}
+
+test "recursive search prefixes paths, skips symlinks and stages nothing on doubt" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/sub/f", .data = "no\nhit" });
+    try tmp.dir.symLink(io, "sub/f", "d/link", .{});
+    const path = try tmp.dir.realPathFileAlloc(io, "d", testing.allocator);
+    defer testing.allocator.free(path);
+    const slashed = try mem.concat(testing.allocator, u8, &.{ path, "/" });
+    defer testing.allocator.free(slashed);
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectEqual(0, stage(io, &env, &.{ "-rn", "hit", slashed }, &out.writer, null));
+    const expected = try std.fmt.allocPrint(testing.allocator, "{s}sub/f:2:hit\n", .{slashed});
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, out.written());
+    out.clearRetainingCapacity();
+    try testing.expectEqual(1, stage(io, &env, &.{ "-rl", "miss", path }, &out.writer, null));
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/sub/binary", .data = "hit\x00" });
+    try testing.expectEqual(fallback, stage(io, &env, &.{ "-r", "hit", path }, &out.writer, null));
+    try testing.expectEqualStrings("", out.written());
+}
+
+test {
+    _ = @import("regex.zig");
 }

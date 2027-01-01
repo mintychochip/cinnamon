@@ -13,7 +13,7 @@ __cinnamon_grep_supported() {
         --) __cinnamon_grep_options=0; continue ;;
         -?*)
           case $__cinnamon_grep_arg in
-            -*[!nFqclLivABC0-9]*|-[0-9]*|-*[nFqclLiv][0-9]*) return 1 ;;
+            -*[!nFqclLivErABC0-9]*|-[0-9]*|-*[nFqclLivEr][0-9]*) return 1 ;;
             -*[ABC]) __cinnamon_grep_count=1 ;;
           esac
           __cinnamon_grep_flags+=$__cinnamon_grep_arg
@@ -26,10 +26,14 @@ __cinnamon_grep_supported() {
       *) return 1 ;;
     esac
   done
-  (( __cinnamon_grep_words == 2 && ! __cinnamon_grep_count )) &&
+  (( __cinnamon_grep_words == 2 && ! __cinnamon_grep_count )) || return 1
+  if [[ $__cinnamon_grep_flags == *r* ]]; then
+    [[ -d $__cinnamon_grep_path ]] || return 1
+  else
+    [[ -f $__cinnamon_grep_path ]] || return 1
+  fi
     [[ $__cinnamon_grep_path != - && $__cinnamon_grep_pattern != *$'\n'* &&
-       ( $__cinnamon_grep_flags == *F* || $__cinnamon_grep_pattern != *[.\*\[\\]* ) &&
-       -f $__cinnamon_grep_path ]]
+       ( $__cinnamon_grep_flags == *[FE]* || $__cinnamon_grep_pattern != *[.\*\[\\]* ) ]]
 }
 grep() {
   case $- in *x*) { local -; set +x; } 2>/dev/null ;; esac

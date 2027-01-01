@@ -3,11 +3,12 @@
 const std = @import("std");
 const grep = @import("grep/root.zig");
 const ls = @import("ls.zig");
+const find = @import("find.zig");
 const text = @import("text.zig");
 
 const lines = @import("lines.zig");
 const mem = std.mem;
-const file_commands = [_][]const u8{ "ls", "cat", "head", "tail", "wc", "sed", "sort", "uniq", "cut" };
+const file_commands = [_][]const u8{ "ls", "cat", "head", "tail", "wc", "sed", "sort", "uniq", "cut", "find" };
 
 /// Simple navigation and inspection don't need to parse the agent, workspace,
 /// or scheduling functions. Bash still runs the unmodified script: only its
@@ -34,6 +35,8 @@ fn wrapper(comptime name: []const u8) []const u8 {
         locale ++ "case ${1-} in -*[!aA1-]*) command ls \"$@\"; return ;; esac\n"
     else if (mem.eql(u8, name, "sed"))
         "if (( $# != 3 )) || [[ $1 != -n ]]; then command sed \"$@\"; return; fi\n"
+    else if (mem.eql(u8, name, "find"))
+        locale ++ "case \" $* \" in \" -\"[HLPDO]*|*\" -exec\"*|*\" -ok\"*|*\" -delete \"*|*\" -o \"*|*\" ! \"*|*\" -print0 \"*|*\" -printf \"*) command find \"$@\"; return ;; esac\n"
     else
         (if (mem.eql(u8, name, "sort")) locale else "") ++
             "if (( ! $# )) || [[ ${!#} == - || ! -f ${!#} ]]; then command " ++ name ++ " \"$@\"; return; fi\n";
@@ -49,6 +52,8 @@ fn mentions(script: []const u8, name: []const u8) bool {
     var start: usize = 0;
     while (mem.findPos(u8, script, start, name)) |pos| {
         start = pos + name.len;
+        // `m.find` is its own helper, not a use of the system command.
+        if (mem.eql(u8, name, "find") and mem.endsWith(u8, script[0..pos], "m.")) continue;
         if (pos != 0 and std.ascii.isAlphanumeric(script[pos - 1])) continue;
         if (start == script.len or !std.ascii.isAlphanumeric(script[start])) return true;
     }
@@ -99,6 +104,7 @@ test "only literal navigation and inspection skip the helper library" {
 pub fn run(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8, args: []const []const u8) u8 {
     if (std.mem.eql(u8, name, "grep")) return grep.run(io, env, args);
     if (std.mem.eql(u8, name, "ls")) return ls.run(arena, io, env, args);
+    if (std.mem.eql(u8, name, "find")) return find.run(arena, io, env, args);
     if (std.mem.eql(u8, name, "sort") or std.mem.eql(u8, name, "uniq") or std.mem.eql(u8, name, "cut"))
         return lines.run(arena, io, env, name, args);
     return text.run(arena, io, env, name, args);
@@ -107,6 +113,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
 test "load native command tests" {
     _ = grep;
     _ = ls;
+    _ = find;
     _ = text;
     _ = lines;
 }
@@ -120,4 +127,14 @@ test "keep executable discovery and background tail outside functions" {
     defer a.free(setup);
     try std.testing.expect(mem.find(u8, setup, "cat()") != null);
     try std.testing.expect(mem.find(u8, setup, "tail()") == null);
+}
+
+test "find wrapper leaves the m.find helper alone" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("", try prelude(a, "m.find 'refresh token'"));
+    const setup = try prelude(a, "m.find x; find . -name x");
+    defer a.free(setup);
+    try std.testing.expect(mem.find(u8, setup, "\nfind() {") != null);
+    try std.testing.expect(mem.find(u8, setup, "m.find()") == null);
+    try std.testing.expect(simple("find src -type f | head -3"));
 }

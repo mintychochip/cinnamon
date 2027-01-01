@@ -8,6 +8,17 @@ const Command = enum { sort, uniq, cut };
 
 const bytewise = @import("locale.zig").bytewise;
 
+/// One-based, inclusive. An open end is maxInt(u32), far past any input.
+const Range = struct {
+    start: u32,
+    end: u32,
+
+    fn before(_: void, a: Range, b: Range) bool {
+        return a.start < b.start;
+    }
+};
+const max_ranges = 32;
+
 const Options = struct {
     command: Command,
     reverse: bool = false,
@@ -16,6 +27,36 @@ const Options = struct {
     count: bool = false,
     delimiter: ?u8 = null,
     field: usize = 0,
+    ranges: [max_ranges]Range = undefined,
+    range_count: usize = 0,
+    /// -c is multibyte-aware in some GNU builds and locales; -b never is.
+    characters: bool = false,
+
+    /// Accept only the unambiguous spelling: N, N-M, N- and -M joined by
+    /// commas. Blank separators and every GNU diagnostic stay with GNU.
+    fn parseList(opts: *Options, list: []const u8) bool {
+        if (opts.range_count != 0 or mem.findNone(u8, list, "0123456789,-") != null) return false;
+        var items = mem.splitScalar(u8, list, ',');
+        while (items.next()) |item| {
+            if (opts.range_count == max_ranges) return false;
+            var range: Range = .{ .start = 1, .end = std.math.maxInt(u32) };
+            if (mem.findScalar(u8, item, '-')) |dash| {
+                const low = item[0..dash];
+                const high = item[dash + 1 ..];
+                if (low.len == 0 and high.len == 0) return false;
+                if (low.len != 0) range.start = std.fmt.parseUnsigned(u32, low, 10) catch return false;
+                if (high.len != 0) range.end = std.fmt.parseUnsigned(u32, high, 10) catch return false;
+            } else {
+                range.start = std.fmt.parseUnsigned(u32, item, 10) catch return false;
+                range.end = range.start;
+            }
+            if (range.start == 0 or range.end < range.start) return false;
+            opts.ranges[opts.range_count] = range;
+            opts.range_count += 1;
+        }
+        mem.sortUnstable(Range, opts.ranges[0..opts.range_count], {}, Range.before);
+        return true;
+    }
 
     fn parse(name: []const u8, args: []const []const u8) ?Options {
         return parseArgs(name, args, false);
@@ -65,6 +106,10 @@ const Options = struct {
                             opts.field = std.fmt.parseUnsigned(u32, value, 10) catch return null;
                             if (opts.field == 0) return null;
                         },
+                        'b', 'c' => {
+                            if (!opts.parseList(value)) return null;
+                            opts.characters = arg[1] == 'c';
+                        },
                         else => return null,
                     }
                 },
@@ -75,7 +120,11 @@ const Options = struct {
             if (path.len == 0 or mem.eql(u8, path, "-") or path[0] == '+') return null;
             if (!end_options and path[0] == '-') return null;
         }
-        if (opts.command == .cut and opts.field == 0) return null;
+        if (opts.command == .cut) {
+            if (opts.range_count == 0) {
+                if (opts.field == 0) return null;
+            } else if (opts.field != 0 or opts.delimiter != null) return null;
+        }
         if (opts.repeated and opts.unique) return null;
         return opts;
     }
@@ -93,6 +142,19 @@ const Options = struct {
         return fields.next() orelse "";
     }
 
+    // Sorted ranges may overlap; each selected byte is written once, in order.
+    fn writeRanges(opts: *const Options, line: []const u8, out: *Io.Writer) !void {
+        var done: usize = 0;
+        for (opts.ranges[0..opts.range_count]) |range| {
+            const from = @max(range.start - 1, done);
+            if (from >= line.len) break;
+            const to = @min(range.end, line.len);
+            if (to <= from) continue;
+            try out.writeAll(line[from..to]);
+            done = to;
+        }
+    }
+
     fn emit(opts: Options, lines: []const []const u8, out: *Io.Writer) !void {
         var i: usize = 0;
         while (i < lines.len) {
@@ -106,7 +168,9 @@ const Options = struct {
                 if (opts.repeated and n == 1) continue;
                 if (opts.count) try out.print("{d:>7} ", .{n});
             }
-            try out.writeAll(if (opts.command == .cut) opts.select(line) else line);
+            if (opts.range_count != 0) {
+                try opts.writeRanges(line, out);
+            } else try out.writeAll(if (opts.command == .cut) opts.select(line) else line);
             try out.writeByte('\n');
         }
         try out.flush();
@@ -128,6 +192,9 @@ fn execute(arena: mem.Allocator, io: Io, env: *const Env, name: []const u8, args
     const opts = Options.parseArgs(name, args, input != null) orelse return fallback;
     if (opts.command == .sort and !bytewise(env)) return fallback;
     const data = input orelse @import("text.zig").readOne(arena, io, args[args.len - 1]) orelse return fallback;
+    if (opts.characters) for (data) |byte| {
+        if (byte >= 128) return fallback;
+    };
     const lines = prepare(arena, opts, data) catch return fallback;
     try opts.emit(lines, out);
     return 0;
@@ -186,6 +253,43 @@ test "cut preserves undelimited lines and emits empty or missing fields" {
     try expectOutput("cut", &.{ "-d", ":", "-f2", "f" }, "a:b:c\na::b\nplain\na:", "b\n\nplain\n\n");
     try expectOutput("cut", &.{ "-f", "3", "-d,", "f" }, ",x\n,,z\n", "\nz\n");
     try expectOutput("cut", &.{ "-f1", "f" }, "x\ty\n\n", "x\n\n");
+}
+
+test "cut byte and character lists are a sorted union" {
+    const data = "abcdefg\nab\n\nxyz";
+    try expectOutput("cut", &.{ "-c", "2", "f" }, data, "b\nb\n\ny\n");
+    try expectOutput("cut", &.{ "-c2-4", "f" }, data, "bcd\nb\n\nyz\n");
+    try expectOutput("cut", &.{ "-b3-", "f" }, data, "cdefg\n\n\nz\n");
+    try expectOutput("cut", &.{ "-b", "-2", "f" }, data, "ab\nab\n\nxy\n");
+    try expectOutput("cut", &.{ "-c6,1-2,2-3,6,5-", "f" }, data, "abcefg\nab\n\nxyz\n");
+    try expectOutput("cut", &.{ "-c4294967295", "f" }, "a", "\n");
+    try expectOutput("cut", &.{ "-b2-3", "f" }, "a\x00\xff\r\n", "\x00\xff\n");
+    try expectOutput("cut", &.{ "-c1", "f" }, "", "");
+    const too_many = comptime blk: {
+        var list: []const u8 = "1";
+        for (0..max_ranges) |_| list = list ++ ",1";
+        break :blk list;
+    };
+    for ([_][]const u8{ "0", "", "-", "1,", ",1", "1,,2", "2-1", "-0", "0-", "1-2-3", "+1", "=1", "1 2", "4294967296", too_many }) |list| {
+        try testing.expect(Options.parse("cut", &.{ "-c", list, "f" }) == null);
+    }
+    for ([_][]const []const u8{ &.{ "-c1", "-c2", "f" }, &.{ "-c1", "-b2", "f" }, &.{ "-c1", "-f2", "f" }, &.{ "-f2", "-b1", "f" }, &.{ "-d:", "-c1", "f" }, &.{ "-c1", "-s", "f" }, &.{ "-c", "f" }, &.{"-c1"} }) |args| {
+        try testing.expect(Options.parse("cut", args) == null);
+    }
+}
+
+test "cut -c declines non-ASCII before writing, -b does not" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var env = Env.init(testing.allocator);
+    defer env.deinit();
+    var buf: [32]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const a = arena.allocator();
+    try testing.expectEqual(fallback, stage(a, testing.io, &env, "cut", &.{"-c1"}, "a\nh\xc3\xa9\n", &out));
+    try testing.expectEqual(0, out.end);
+    try testing.expectEqual(0, stage(a, testing.io, &env, "cut", &.{"-b2"}, "h\xc3\xa9\n", &out));
+    try testing.expectEqualStrings("\xc3\n", out.buffered());
 }
 
 test "decline uncertain options, operands and collation before reading" {
