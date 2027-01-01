@@ -46,7 +46,14 @@ jobs:
       - run: zig-out/bin/cmn --version
       # The binary embeds these icon sets, and their licenses ask for the notice.
       - run: cat src/tui/icons/README.md src/ui/logos/README.md > THIRD_PARTY_NOTICES.md
-      - run: tar -czf cinnamon-${{ matrix.platform }}.tar.gz -C zig-out/bin cinnamon cmn -C "$PWD" LICENSE THIRD_PARTY_NOTICES.md
+      # Every installed binary, so the archive matches a source build.
+      - run: |
+          tar -czf cinnamon-${{ matrix.platform }}.tar.gz -C zig-out/bin cinnamon cmn cinnamon-vfs \
+            -C "$PWD" LICENSE THIRD_PARTY_NOTICES.md
+          for f in zig-out/bin/*; do
+            tar -tzf cinnamon-${{ matrix.platform }}.tar.gz | grep -qx "$(basename "$f")" ||
+              { echo "archive is missing $(basename "$f")"; exit 1; }
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: cinnamon-${{ matrix.platform }}
@@ -88,27 +95,12 @@ jobs:
       contents: write
       id-token: write # npm provenance and trusted publishing
     steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@v4
         with:
           name: release
           path: dist
-      - name: Publish to npm
-        env:
-          # Needed for the first publish; trusted publishing can replace it after.
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          name=$(tar -xOf dist/*.tgz package/package.json | jq -r .name)
-          version=${GITHUB_REF_NAME#v}
-          if npm view "$name@$version" version 2>/dev/null | grep -q .; then
-            echo "$name@$version is already published"
-            exit 0
-          fi
-          case $version in *-*) tag=next ;; *) tag=latest ;; esac
-          npm publish ./dist/*.tgz --access public --provenance --tag "$tag"
+      # The tag's release does not wait on npm: a fork or a fresh repo has no
+      # token, and the binaries are the point.
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -118,3 +110,24 @@ jobs:
           flags=(--verify-tag --generate-notes)
           case $GITHUB_REF_NAME in *-*) flags+=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS "${flags[@]}"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish to npm
+        env:
+          # Set NPM_TOKEN to publish; without it the release above still ships.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN is not set, so npm publish is skipped"
+            exit 0
+          fi
+          name=$(tar -xOf dist/*.tgz package/package.json | jq -r .name)
+          version=${GITHUB_REF_NAME#v}
+          if npm view "$name@$version" version 2>/dev/null | grep -q .; then
+            echo "$name@$version is already published"
+            exit 0
+          fi
+          case $version in *-*) tag=next ;; *) tag=latest ;; esac
+          npm publish ./dist/*.tgz --access public --provenance --tag "$tag"
