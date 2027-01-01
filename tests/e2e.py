@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end checks against a mock OpenAI-compatible provider.
 
-Usage: python3 tests/e2e.py [path-to-cinnamon]
+Usage: python3 tests/e2e.py [path-to-sairen]
 """
 import atexit
 import urllib.error
@@ -26,7 +26,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cinnamon").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
 passed = 0
 
 
@@ -171,19 +171,27 @@ class Mock:
 
 
 mock = Mock()
-tmp = Path(tempfile.mkdtemp(prefix="cinnamon-e2e-"))
+tmp = Path(tempfile.mkdtemp(prefix="sairen-e2e-"))
 atexit.register(shutil.rmtree, tmp, ignore_errors=True)  # /tmp is often a small tmpfs
 env = {k: v for k, v in os.environ.items()
-       if "API_KEY" not in k and not k.startswith("CINNAMON_") and k != "HF_TOKEN"}
+       if "API_KEY" not in k and not k.startswith("SAIREN_") and k != "HF_TOKEN"}
+# Exercise login without opening provider setup pages on the user's desktop.
+open_bin = tmp / "mock-openers"
+open_bin.mkdir()
+for name in ("xdg-open", "open"):
+    opener = open_bin / name
+    opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$0.urls"\n')
+    opener.chmod(0o755)
+env["PATH"] = f"{open_bin}:{env['PATH']}"
 env["GROQ_API_KEY"] = "must-not-leak"
 env["TERM"] = "xterm-256color"
-env["CINNAMON_CHRISTMAS"] = "0"  # Generic terminal snapshots must not depend on the test date.
-env["CINNAMON_DECIDER"] = "off"  # keep tests off the network
-env["CINNAMON_CLASSIFY"] = "off"  # no extra classifier child against the mock
-env["CINNAMON_CONFIG_DIR"] = str(tmp / "config")
+env["SAIREN_CHRISTMAS"] = "0"  # Generic terminal snapshots must not depend on the test date.
+env["SAIREN_DECIDER"] = "off"  # keep tests off the network
+env["SAIREN_CLASSIFY"] = "off"  # no extra classifier child against the mock
+env["SAIREN_CONFIG_DIR"] = str(tmp / "config")
 env["XDG_STATE_HOME"] = str(tmp / "state")  # traces are on by default
 env["XDG_RUNTIME_DIR"] = str(tmp / "runtime")  # apart from the agents you're running
-base = [CINNAMON, "--base-url", mock.url, "--model", "mock-1"]
+base = [SAIREN, "--base-url", mock.url, "--model", "mock-1"]
 
 
 def run(*args, stdin=None, timeout=10, environ=None):
@@ -289,7 +297,7 @@ check("guide stopped the script and the next turn fixed the file",
 # --- planning the model chooses ----------------------------------------------
 # A multi-part prompt earns a suggestion judged locally, in the prompt the
 # model was going to read anyway. Exploration comes first, then the plan
-# tops the first changing script: cinnamon shows it before that script runs,
+# tops the first changing script: sairen shows it before that script runs,
 # the work follows in the same script, and planning costs no extra request.
 (tmp / "plan.txt").write_text("old\n")
 plan_script = """m.plan <<'PLAN'
@@ -318,7 +326,7 @@ check("a suggested plan precedes execution without an extra turn",
       and r.stderr.index("Plan —") < r.stderr.rindex("[Execute]"),
       (r.returncode, r.stdout, r.stderr, mock.requests))
 check("the suggestion rides the prompt and leaves the call to the model",
-      "[cinnamon: this looks multi-part enough that a plan may help, though the call is yours."
+      "[sairen: this looks multi-part enough that a plan may help, though the call is yours."
       in mock.requests[0][0]["messages"][1]["content"]
       and "m.plan <<'PLAN'" in mock.requests[0][0]["messages"][0]["content"],
       mock.requests[0][0]["messages"])
@@ -351,7 +359,7 @@ check("a thin plan runs nothing, then the model's own plan carries the work",
 
 # The other suggestion comes from evidence. Two failing scripts put one
 # sentence on the result the model already has to read, and it can stop,
-# plan, and carry on without cinnamon spending a turn on the advice either.
+# plan, and carry on without sairen spending a turn on the advice either.
 (tmp / "plan3.txt").write_text("old\n")
 mock.reset([
     execute("c1", "printf 'first failure\\n' >&2; exit 1"),
@@ -377,8 +385,8 @@ check("repeated failures suggest a plan on the next tool result",
 sys_path = tmp / "system.txt"
 sys_path.write_text("Constrained policy prompt only.")
 r_ver = run("--version")
-check("--version prints cinnamon version and exits 0",
-      r_ver.returncode == 0 and r_ver.stdout.startswith("cinnamon "),
+check("--version prints sairen version and exits 0",
+      r_ver.returncode == 0 and r_ver.stdout.startswith("sairen "),
       (r_ver.returncode, r_ver.stdout, r_ver.stderr))
 
 mock.reset([
@@ -390,7 +398,7 @@ mock.reset([
     ],
 ])
 r_nt = run("--no-tools", "--json", "--json-object", "--system-file", str(sys_path), '{"candidate":1}',
-           environ={**env, "CINNAMON_TRACE": "0"})
+           environ={**env, "SAIREN_TRACE": "0"})
 nt_events = [json.loads(line) for line in r_nt.stdout.splitlines() if line.strip()]
 nt_req = mock.requests[0][0]
 check("constrained mode omits tools, AGENTS.md, ignores stray calls, emits usage",
@@ -415,7 +423,7 @@ serve_input = "\n".join([
     json.dumps({"system": "Policy A.", "prompt": "first", "reset": True}),
     json.dumps({"system": "Policy A.", "prompt": "second", "reset": True}),
 ]) + "\n"
-r_sv = run("--serve", "--json-object", stdin=serve_input, environ={**env, "CINNAMON_TRACE": "0"})
+r_sv = run("--serve", "--json-object", stdin=serve_input, environ={**env, "SAIREN_TRACE": "0"})
 sv_events = [json.loads(line) for line in r_sv.stdout.splitlines() if line.strip()]
 sv_done_count = sum(1 for e in sv_events if e.get("type") in ("done", "turn"))
 check("--serve handles multiple turns in one process without tools or AGENTS.md",
@@ -494,11 +502,11 @@ check("a failed subagent stops dependent work with its error",
 
 # A role puts a subagent on another model, or another provider with its own
 # key. What the parent learned about its endpoint must not follow it there.
-role_env = {**env, "CINNAMON_CONFIG_DIR": str(tmp / "role-config"), "CINNAMON_API_KEY": "parent-key"}
+role_env = {**env, "SAIREN_CONFIG_DIR": str(tmp / "role-config"), "SAIREN_API_KEY": "parent-key"}
 
 
 def roles(*args, stdin=None):
-    return subprocess.run([CINNAMON, *args], cwd=tmp, env=role_env, input=stdin,
+    return subprocess.run([SAIREN, *args], cwd=tmp, env=role_env, input=stdin,
                           capture_output=True, text=True, timeout=10)
 
 
@@ -511,12 +519,12 @@ try:
         r = roles(*args, stdin=stdin)
         assert r.returncode == 0, (args, r.stdout, r.stderr)
     r = roles("settings", "role")
-    check("settings lists roles", r.stdout.startswith("role default: the provider's default model (groq) — what cinnamon starts on")
+    check("settings lists roles", r.stdout.startswith("role default: the provider's default model (groq) — what sairen starts on")
           and "role fast: mock-2 (parent's provider) — simple lookups" in r.stdout
           and "role deep: big-1 (groq)" in r.stdout, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "default", "other")
     check("default can't be saved as a second role",
-          r.returncode == 1 and "default is the model cinnamon starts on" in r.stderr, (r.stdout, r.stderr))
+          r.returncode == 1 and "default is the model sairen starts on" in r.stderr, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "bad", "m", "--provider", "nope")
     check("a role with an unknown provider isn't saved",
           r.returncode == 1 and "unknown provider" in r.stderr
@@ -553,7 +561,7 @@ try:
     def picked(extra=(), judge=None):
         mock.reset([execute("c1", "m.agent --role task 'look'\n"), *extra, reply("Done.")])
         elsewhere.reset(([judge] if judge else []) + [reply("picked answer")])
-        return run("-p", "delegate", environ={**role_env, "CINNAMON_DECIDER": elsewhere.url} if judge else role_env)
+        return run("-p", "delegate", environ={**role_env, "SAIREN_DECIDER": elsewhere.url} if judge else role_env)
     r = picked()
     check("a role without a model gets one by its words, asking no model",
           r.returncode == 0 and len(mock.requests) == 2
@@ -579,7 +587,7 @@ try:
           and elsewhere.requests[1][0]["model"] == "wide-5-pro"
           and "m.decide" in mock.requests[0][0]["messages"][0]["content"], (r.stderr, elsewhere.requests))
     # The page's event stream shows a pick step by step.
-    watcher = subprocess.Popen([CINNAMON, "watch", "--no-open"], env=role_env, stdout=subprocess.PIPE, text=True)
+    watcher = subprocess.Popen([SAIREN, "watch", "--no-open"], env=role_env, stdout=subprocess.PIPE, text=True)
     try:
         address = watcher.stdout.readline().split()[-1]
         roles("settings", "role", "set", "task", "--prompt", "Small edits, watched.")
@@ -597,8 +605,8 @@ try:
         except urllib.error.HTTPError as e:
             guarded = e.code == 404
         seen = {e["ev"]: e.get("data") for e in events}
-        check("cmn watch streams a role's judgement, ranking and run",
-              guarded and "<title>cmn watch</title>" in page
+        check("srn watch streams a role's judgement, ranking and run",
+              guarded and "<title>srn watch</title>" in page
               and [e["ev"] for e in events if e["ev"] in ("start", "listed", "judge", "rank", "pick", "model", "end")]
               == ["start", "listed", "judge", "rank", "pick", "model", "end"]
               and seen["start"] == {"role": "task", "task": "look", "auto": True}
@@ -664,10 +672,10 @@ def deciding_with(answer):
         handler.wfile.write(data)
     return step
 decide_paths = []
-decide_env = {k: v for k, v in env.items() if k != "CINNAMON_DECIDER"}
-decide_env.update(CINNAMON_CONFIG_DIR=str(tmp / "decide-config"), CINNAMON_API_KEY="chat-key",
-                  CINNAMON_DECIDER_API_KEY="decide-key")
-r = subprocess.run([CINNAMON, "settings", "set", "decider", mock.url + "#tiny"], env=decide_env,
+decide_env = {k: v for k, v in env.items() if k != "SAIREN_DECIDER"}
+decide_env.update(SAIREN_CONFIG_DIR=str(tmp / "decide-config"), SAIREN_API_KEY="chat-key",
+                  SAIREN_DECIDER_API_KEY="decide-key")
+r = subprocess.run([SAIREN, "settings", "set", "decider", mock.url + "#tiny"], env=decide_env,
                    capture_output=True, text=True, timeout=10)
 assert r.returncode == 0, r.stderr
 mock.reset([
@@ -742,10 +750,10 @@ mock.reset([reply("Plain.")])
 r = run("--no-tools", "-p", "go")
 check("--no-tools leaves plugins out",
       "shout" not in json.dumps(mock.requests[0][0]) and "plugin" not in r.stderr, r.stderr)
-r = subprocess.run([CINNAMON, "plugins"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
-check("cmn plugins lists them", r.returncode == 1 and "m.shout" in r.stdout and "/louder" in r.stdout, r)
-alias = subprocess.run([CINNAMON, "extensions"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
-check("cmn extensions reports the same plugins and errors", (alias.returncode, alias.stdout, alias.stderr) == (r.returncode, r.stdout, r.stderr), alias)
+r = subprocess.run([SAIREN, "plugins"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
+check("srn plugins lists them", r.returncode == 1 and "m.shout" in r.stdout and "/louder" in r.stdout, r)
+alias = subprocess.run([SAIREN, "extensions"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
+check("srn extensions reports the same plugins and errors", (alias.returncode, alias.stdout, alias.stderr) == (r.returncode, r.stdout, r.stderr), alias)
 shutil.rmtree(tmp / "config" / "plugins")
 
 # --- JSONL ------------------------------------------------------------------
@@ -763,7 +771,7 @@ check("json events parse and cover the turn",
 # the exact provider result, not just that a file appeared. A child gets its
 # own file and names the spawning call as its parent.
 trace_state = tmp / "trace-state"
-traced = {**env, "XDG_STATE_HOME": str(trace_state), "CINNAMON_PROMPT_CACHE_KEY": "1"}  # custom endpoints stay unkeyed
+traced = {**env, "XDG_STATE_HOME": str(trace_state), "SAIREN_PROMPT_CACHE_KEY": "1"}  # custom endpoints stay unkeyed
 failing = "printf 'héllo \"quoted\" \\\\ \\377\\nsecond\\n'; exit 7"
 mock.reset([
     [chunk({"reasoning": "trace-reasoning-secret"})] + execute("c1", failing),
@@ -773,7 +781,7 @@ mock.reset([
     reply("Done."),
 ])
 r = run("--json", "trace-prompt-secret", environ=traced)
-trace_dir = trace_state / "cinnamon/traces"
+trace_dir = trace_state / "sairen/traces"
 files = sorted(trace_dir.glob("*.jsonl"))
 records = [json.loads(line) for f in files for line in f.read_text().splitlines()]
 roots = sorted((x for x in records if x["depth"] == 0),
@@ -782,7 +790,7 @@ child = next(x for x in records if x["depth"] == 1)
 schema = {"version", "started_ms", "elapsed_ms", "depth", "id", "run_id", "task_id", "trigger", "turn", "cwd",
           "provider", "model", "call_id", "name", "arguments", "ok", "output"}
 check("default traces keep the exact schema and provider result in private files",
-      "CINNAMON_TRACE" not in traced and r.returncode == 0
+      "SAIREN_TRACE" not in traced and r.returncode == 0
       and len(files) == 2 and len(records) == 3
       and trace_dir.stat().st_mode & 0o777 == 0o700
       and all(f.stat().st_mode & 0o777 == 0o600 for f in files)
@@ -806,7 +814,7 @@ check("a subagent trace shares the run and names its parent call",
           == {roots[0]["run_id"], child["id"].rsplit(":", 1)[0]},
       records)
 
-request_dir = trace_state / "cinnamon/requests"
+request_dir = trace_state / "sairen/requests"
 request_files = sorted(request_dir.glob("*.jsonl"))
 request_records = [json.loads(line) for f in request_files
                    for line in f.read_text().splitlines()]
@@ -854,7 +862,7 @@ def delayed_tool(handler):
 mock.reset([(400, "invalid request"), delayed_tool,
             (429, "slow down", {"retry-after-ms": "40"}), reply("Done.")])
 r = run("-p", "go", environ={**env, "XDG_STATE_HOME": str(timing_state)})
-timed = [json.loads(line) for f in (timing_state / "cinnamon/requests").glob("*.jsonl")
+timed = [json.loads(line) for f in (timing_state / "sairen/requests").glob("*.jsonl")
          for line in f.read_text().splitlines()]
 timed.sort(key=lambda x: (x["request"], x["attempt"]))
 check("request timing separates head, first content, generation and retries",
@@ -874,9 +882,9 @@ check("request timing separates head, first content, generation and retries",
 
 untraced = tmp / "trace-off"
 mock.reset([execute("c1", "printf 'ran\\n'"), reply("Done.")])
-r = run("-p", "go", environ={**traced, "CINNAMON_TRACE": "0",
+r = run("-p", "go", environ={**traced, "SAIREN_TRACE": "0",
                              "XDG_STATE_HOME": str(untraced)})
-check("CINNAMON_TRACE=0 creates no state and doesn't ask for usage",
+check("SAIREN_TRACE=0 creates no state and doesn't ask for usage",
       r.returncode == 0 and not untraced.exists()
       and all("stream_options" not in q[0] for q in mock.requests),
       (r.returncode, r.stderr, mock.requests))
@@ -907,10 +915,10 @@ usage_config = tmp / "broken-config-usage"
 usage_config.mkdir()
 (usage_config / "auth.json").write_text("not json")
 usage_env = {**env, "XDG_STATE_HOME": str(usage_state),
-             "CINNAMON_CONFIG_DIR": str(usage_config)}
+             "SAIREN_CONFIG_DIR": str(usage_config)}
 
 def usage_cli(*args, stdin=None):
-    return subprocess.run([CINNAMON, "usage", *args], cwd=tmp, env=usage_env,
+    return subprocess.run([SAIREN, "usage", *args], cwd=tmp, env=usage_env,
                           input=stdin, capture_output=True, text=True, timeout=10)
 
 mock.reset([])
@@ -943,14 +951,14 @@ mock.reset([
     reply("Done."),  # completed, but this provider response reports nothing
 ])
 r = run("-p", "usage-prompt-secret", environ={**usage_env,
-                                               "CINNAMON_CONFIG_DIR": env["CINNAMON_CONFIG_DIR"]})
+                                               "SAIREN_CONFIG_DIR": env["SAIREN_CONFIG_DIR"]})
 check("chat usage is requested on every logical request",
       r.returncode == 0 and len(mock.requests) == 3
       and all(q[0]["stream_options"] == {"include_usage": True}
               for q in mock.requests),
       (r.returncode, r.stderr, mock.requests))
 
-live_env = {**usage_env, "CINNAMON_CONFIG_DIR": env["CINNAMON_CONFIG_DIR"]}
+live_env = {**usage_env, "SAIREN_CONFIG_DIR": env["SAIREN_CONFIG_DIR"]}
 mock.reset([[
     {"type": "message_start", "message": {"usage": {
         "input_tokens": 10, "cache_creation_input_tokens": 5,
@@ -984,13 +992,13 @@ check("Anthropic and Responses don't get chat stream options",
       and all("stream_options" not in q[0] for q in mock.requests),
       (r.stderr, r2.stderr, r3.stderr, mock.requests))
 
-# Failed and unfinished responses may have cost something, but cinnamon has no
+# Failed and unfinished responses may have cost something, but sairen has no
 # completed provider record for either and mustn't invent one.
 mock.reset([(401, "bad key"), [text("never finished")],
             [{"error": {"message": "mid-stream boom"}}]])
 failures = [run("-p", "go", environ=live_env) for _ in range(3)]
 
-usage_dir = usage_state / "cinnamon/usage"
+usage_dir = usage_state / "sairen/usage"
 now_ms = int(time.time() * 1000)
 seeded = [
     {"version": 1, "timestamp_ms": now_ms - 2 * 86400000, "provider": "old",
@@ -1039,7 +1047,7 @@ check("usage files are private and carry no prompt or credential",
       and "must-not-leak" not in usage_text,
       usage_text)
 
-limits = subprocess.run([CINNAMON, "usage"], cwd=tmp, env={**env, "XDG_STATE_HOME": str(usage_state)},
+limits = subprocess.run([SAIREN, "usage"], cwd=tmp, env={**env, "XDG_STATE_HOME": str(usage_state)},
                         capture_output=True, text=True, timeout=10)
 check("usage defaults to plans even with recorded history",
       limits.returncode == 0 and limits.stdout.startswith("Plan limits\n")
@@ -1056,13 +1064,13 @@ check("usage text marks lower bounds and repeated reads don't grow it",
       first_report.stdout)
 bad = usage_cli("extra")
 bad_flag = usage_cli("--bogus")
-help_run = subprocess.run([CINNAMON, "--help"], cwd=tmp, env=live_env,
+help_run = subprocess.run([SAIREN, "--help"], cwd=tmp, env=live_env,
                           capture_output=True, text=True, timeout=10)
 check("usage rejects arguments before work and appears in help",
       bad.returncode == bad_flag.returncode == 2
       and "unexpected argument extra" in bad.stderr
       and "unexpected argument --bogus" in bad_flag.stderr
-      and "cmn usage [--tokens] [--plans] [--json]" in help_run.stdout and not mock.requests,
+      and "srn usage [--tokens] [--plans] [--json]" in help_run.stdout and not mock.requests,
       (bad, bad_flag, help_run.stdout))
 
 # A strict endpoint needn't name the optional field it rejected. The same
@@ -1078,7 +1086,7 @@ mock.reset([
 ])
 r = run("-p", "go", environ=strict_env)
 strict_usage = subprocess.run(
-    [CINNAMON, "usage", "--json"], cwd=tmp, env=strict_env,
+    [SAIREN, "usage", "--json"], cwd=tmp, env=strict_env,
     capture_output=True, text=True, timeout=10)
 check("a strict chat endpoint loses stream options, not the run",
       r.returncode == 0 and "Strict done." in r.stdout
@@ -1110,13 +1118,13 @@ check("rate limits and overloads are retried after the requested wait",
 for name, step, extra in [
     ("a wait past the budget fails at once", (429, "daily limit", {"Retry-After": "3600"}), {}),
     ("an exhausted quota isn't retried", (429, "insufficient_quota"), {}),
-    ("CINNAMON_RETRIES=0 turns retries off", (429, "slow down", {"Retry-After": "1"}), {"CINNAMON_RETRIES": "0"}),
+    ("SAIREN_RETRIES=0 turns retries off", (429, "slow down", {"Retry-After": "1"}), {"SAIREN_RETRIES": "0"}),
 ]:
     mock.reset([step, reply("too late")])
     r = run("-p", "go", environ=dict(env, **extra))
     check(name, r.returncode == 1 and len(mock.requests) == 1 and "HTTP 429: " + step[1] in r.stderr, r)
 mock.reset([(429, "slow down", {"retry-after-ms": "20"})] * 3)
-r = run("--json", "go", environ=dict(env, CINNAMON_RETRIES="2"))
+r = run("--json", "go", environ=dict(env, SAIREN_RETRIES="2"))
 check("exhausted retries report the last error with its status",
       r.returncode == 1 and len(mock.requests) == 3 and json.loads(r.stdout)["status"] == 429, r)
 mock.reset([execute("c1", "m.agent 'child'"), (429, "slow down", {"retry-after-ms": "50"}),
@@ -1141,8 +1149,8 @@ check("SIGINT cancels a retry wait promptly",
     "fn initialize() {\n    timeout = 30;\n}\nfn reconnect() {\n    timeout = 30;\n}\n")
 ambiguous = ("edit", {"path": "timeout.txt", "old": "timeout = 30;", "new": "timeout = 5;"})
 mock.reset([call_tool("c1", ambiguous[0], **ambiguous[1]), reply("Seen.")])
-r = run("-p", "change reconnect", environ={**env, "CINNAMON_HARNESS": "a",
-                                             "CINNAMON_STATS_DIR": str(tmp / "stats-a")})
+r = run("-p", "change reconnect", environ={**env, "SAIREN_HARNESS": "a",
+                                             "SAIREN_STATS_DIR": str(tmp / "stats-a")})
 stats_a = [json.loads(f.read_text()) for f in (tmp / "stats-a").glob("*.json")]
 check("arm A keeps the current prompt and sparse edit error",
       r.returncode == 0
@@ -1154,8 +1162,8 @@ check("arm A keeps the current prompt and sparse edit error",
 
 mock.reset([execute("c1", "m.agent 'child task'"),
             call_tool("c2", ambiguous[0], **ambiguous[1]), reply("child seen"), reply("Done.")])
-r = run("-p", "change reconnect", environ={**env, "CINNAMON_HARNESS": "b",
-                                             "CINNAMON_STATS_DIR": str(tmp / "stats-b")})
+r = run("-p", "change reconnect", environ={**env, "SAIREN_HARNESS": "b",
+                                             "SAIREN_STATS_DIR": str(tmp / "stats-b")})
 stats_b = [json.loads(f.read_text()) for f in (tmp / "stats-b").glob("*.json")]
 prompts = [mock.requests[i][0]["messages"][0]["content"] for i in (0, 1)]
 check("arm B contracts and edit context reach child agents, with all requests counted",
@@ -1174,7 +1182,7 @@ check("arm B contracts and edit context reach child agents, with all requests co
 (tmp / "aaa_explore.py").write_text("EXPLORE_MARKER = 41\n")
 (tmp / ".env").write_text("TOKEN=explore-secret\n")
 mock.reset([reply("Seen.")])
-r = run("-p", "inspect the marker", environ={**env, "CINNAMON_HARNESS": "explore"})
+r = run("-p", "inspect the marker", environ={**env, "SAIREN_HARNESS": "explore"})
 messages = mock.requests[0][0]["messages"]
 check("explore adds a bounded project snapshot to the first request only as data",
       r.returncode == 0 and "inspect the marker" in messages[1]["content"]
@@ -1194,12 +1202,12 @@ fi
 m.replace replace.txt <<'EDIT'
 beta
 gamma
-=== cinnamon new ===
+=== sairen new ===
 B
 G
 EDIT
 """), reply("Done.")])
-r = run("-p", "replace the block", environ={**env, "CINNAMON_HARNESS": "edit"})
+r = run("-p", "replace the block", environ={**env, "SAIREN_HARNESS": "edit"})
 check("edit accepts one heredoc for an exact multiline replacement",
       r.returncode == 0 and (tmp / "replace.txt").read_text() == "alpha\nB\nG\n"
       and "m.replace PATH" in mock.requests[0][0]["messages"][0]["content"]
@@ -1210,7 +1218,7 @@ check("edit accepts one heredoc for an exact multiline replacement",
 patch_path = tmp / "patch variant.txt"
 original = "first\nsecond\nthird\n"
 patch_path.write_text(original)
-anchors = subprocess.run([CINNAMON, "--cinnamon-tool", "read", "--hash", patch_path.name],
+anchors = subprocess.run([SAIREN, "--sairen-tool", "read", "--hash", patch_path.name],
                          cwd=tmp, env=env, capture_output=True, text=True, timeout=10, check=True)
 first, _, last = re.findall(r"^(\d+#[0-9a-f]{4})\|", anchors.stdout, re.M)
 patch_body = f"@ {first}-{last}\nafter\n"
@@ -1219,7 +1227,7 @@ patch_script = f"""m.patch_file '{patch_path.name}' <<'PATCH'
 m.verify patch-check grep -qx after '{patch_path.name}'
 """
 patch_state = tmp / "patch-variant-state"
-patch_env = {**env, "CINNAMON_HARNESS": "sread_tool", "XDG_STATE_HOME": str(patch_state)}
+patch_env = {**env, "SAIREN_HARNESS": "sread_tool", "XDG_STATE_HOME": str(patch_state)}
 mock.reset([
     tool_call("direct-patch", "patch_file", json.dumps({"path": patch_path.name, "patch": patch_body})),
     reply("Patched directly."),
@@ -1236,7 +1244,7 @@ check("m.patch_file and m.verify finish in one execute call",
 patch_path.write_text(original.replace("first", "stale"))
 mock.reset([execute("stale-patch", patch_script), reply("Stale anchor.")])
 r = run("-p", "try a stale patch", environ=patch_env)
-patch_traces = {record["call_id"]: record for path in (patch_state / "cinnamon/traces").glob("*.jsonl")
+patch_traces = {record["call_id"]: record for path in (patch_state / "sairen/traces").glob("*.jsonl")
                 for record in map(json.loads, path.read_text().splitlines())}
 check("stale m.patch_file stops before verification and does not write",
       r.returncode == 0 and patch_path.read_text() == "stale\nsecond\nthird\n"
@@ -1250,8 +1258,8 @@ check("direct and batched patch both record the edited file; only the batch reco
       and patch_traces["batched-patch"]["ok"]
       and patch_traces["batched-patch"]["edited_files"] == [patch_path.name]
       and patch_traces["batched-patch"]["checks"] == ["patch-check:exit=0"], patch_traces)
-no_patch = subprocess.run([CINNAMON, "--cinnamon-tool", "patch_file", patch_path.name],
-                          cwd=tmp, env={**env, "CINNAMON_HARNESS": "a"}, input=patch_body,
+no_patch = subprocess.run([SAIREN, "--sairen-tool", "patch_file", patch_path.name],
+                          cwd=tmp, env={**env, "SAIREN_HARNESS": "a"}, input=patch_body,
                           capture_output=True, text=True, timeout=10)
 check("the default harness cannot invoke the experimental patch worker",
       no_patch.returncode == 1 and "only available in the sread_tool experiment" in no_patch.stderr,
@@ -1261,7 +1269,7 @@ check("the default harness cannot invoke the experimental patch worker",
 (tmp / "tests/test_variant.py").write_text(
     "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n")
 mock.reset([execute("c1", "cd tests && m.check"), reply("Checked.")])
-r = run("-p", "check it", environ={**env, "CINNAMON_HARNESS": "verify"})
+r = run("-p", "check it", environ={**env, "SAIREN_HARNESS": "verify"})
 check("verify runs the conventional suite from the original directory",
       r.returncode == 0
       and "m.check" in mock.requests[0][0]["messages"][0]["content"]
@@ -1272,7 +1280,7 @@ check("verify runs the conventional suite from the original directory",
 (tmp / "tests/test_variant.py").write_text(
     "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self): self.assertTrue(False)\n")
 mock.reset([execute("c1", "m.check"), reply("Failed as expected.")])
-r = run("-p", "check it", environ={**env, "CINNAMON_HARNESS": "verify"})
+r = run("-p", "check it", environ={**env, "SAIREN_HARNESS": "verify"})
 check("verify returns a failing suite to the model",
       r.returncode == 0 and "FAILED" in mock.requests[1][0]["messages"][3]["content"],
       (r.returncode, r.stderr, mock.requests))
@@ -1285,7 +1293,7 @@ check("verify returns a failing suite to the model",
 (tmp / "quant-demo/credentials.json").write_text('{"refresh": "hunter2"}\n')
 mock.reset([execute("c1", "cd quant-demo && m.find -k 2 'refresh session token' "
                           "'rotate logs archive'"), reply("Found.")])
-r = run("-p", "where do tokens refresh", environ={**env, "CINNAMON_HARNESS": "quant"})
+r = run("-p", "where do tokens refresh", environ={**env, "SAIREN_HARNESS": "quant"})
 found = mock.requests[1][0]["messages"][3]["content"]
 check("quant answers every query from one index build",
       r.returncode == 0
@@ -1300,9 +1308,9 @@ check("quant answers every query from one index build",
       and "hunter2" not in found,
       (r.returncode, r.stderr, mock.requests))
 mock.reset([execute("c1", "declare -F m.find || echo no-find\n"
-                          "\"$__cinnamon_exe\" --cinnamon-tool find token || true"),
+                          "\"$__sairen_exe\" --sairen-tool find token || true"),
             reply("Seen.")])
-r = run("-p", "look around", environ={**env, "CINNAMON_HARNESS": "a"})
+r = run("-p", "look around", environ={**env, "SAIREN_HARNESS": "a"})
 check("arm A has no m.find and can't reach the index directly",
       r.returncode == 0
       and "m.find" not in mock.requests[0][0]["messages"][0]["content"]
@@ -1403,7 +1411,7 @@ cmp expected.err actual.err
 [[ $(PATH="$PWD/bin:$PATH" grep hit other.txt) == 'wrapper grep' ]]
 (exec grep -n hit other.txt) >/dev/null
 (set -x; grep hit other.txt >/dev/null) 2>trace.out
-if command grep -q __cinnamon_grep trace.out; then exit 9; fi
+if command grep -q __sairen_grep trace.out; then exit 9; fi
 m.parallel <<'JOBS'
 grep -n hit other.txt
 ---
@@ -1440,15 +1448,15 @@ check("a grep function from the environment wins over the built-in one",
       (r.returncode, r.stderr, mock.requests))
 
 mock.reset([execute("c1", "if type m.check >/dev/null 2>&1 || type m.replace >/dev/null 2>&1; then exit 9; fi\nprintf isolated"), reply("A.")])
-r = run("-p", "go", environ={**env, "CINNAMON_HARNESS": "a"})
+r = run("-p", "go", environ={**env, "SAIREN_HARNESS": "a"})
 check("arm A exposes neither candidate helper",
       r.returncode == 0 and "isolated" in mock.requests[1][0]["messages"][3]["content"],
       (r.returncode, r.stderr, mock.requests))
 
 mock.reset([])
-r = run("-p", "go", environ={**env, "CINNAMON_HARNESS": "c"})
+r = run("-p", "go", environ={**env, "SAIREN_HARNESS": "c"})
 check("an unknown harness arm is a usage error before any request",
-      r.returncode == 2 and "CINNAMON_HARNESS must be a, b, explore, edit, or verify" in r.stderr
+      r.returncode == 2 and "SAIREN_HARNESS must be a, b, explore, edit, or verify" in r.stderr
       and not mock.requests, (r.returncode, r.stderr, mock.requests))
 
 # --- provider failures -------------------------------------------------------
@@ -1498,12 +1506,18 @@ def spawn_tty(fd, argv=base, environ=None):
     def claim():
         os.setsid()
         fcntl.ioctl(fd, termios.TIOCSCTTY, 0)
-    return subprocess.Popen(argv, cwd=tmp, env=env if environ is None else environ,
+    # Keep headless leak-check sentinels out of interactive catalog warmup:
+    # neither of these environment keys has a mock endpoint attached.
+    child_env = (env if environ is None else environ).copy()
+    for key, sentinel in (("GROQ_API_KEY", "must-not-leak"), ("META_API_KEY", "must-not-bill")):
+        if child_env.get(key) == sentinel:
+            del child_env[key]
+    return subprocess.Popen(argv, cwd=tmp, env=child_env,
                             stdin=fd, stdout=fd, stderr=fd, preexec_fn=claim)
 
 
 def folder_trust(action, environ=env, cwd=tmp):
-    return subprocess.check_output([CINNAMON, "settings", "trust", action], cwd=cwd, env=environ, text=True)
+    return subprocess.check_output([SAIREN, "settings", "trust", action], cwd=cwd, env=environ, text=True)
 
 
 proc = spawn_tty(slave, base + ["do not send"])
@@ -1558,14 +1572,20 @@ check("folder trust defaults to exit before sending the initial prompt",
       and not mock.requests and not folder_trust("list"), question)
 folder_trust("add")
 folder_trust("remove")
-proc = spawn_tty(slave)
+# ./model requires a saved endpoint, not just the current session's flags.
+picker_config = tmp / "picker-config"
+picker_config.mkdir()
+(picker_config / "settings.json").write_text(json.dumps({"base_url": mock.url, "model": "mock-1"}))
+picker_env = {**env, "SAIREN_CONFIG_DIR": str(picker_config)}
+proc = spawn_tty(slave, environ=picker_env)
 os.close(slave)
 read_until("Esc Quit")
 send(b"\x1b[A")
 read_until("› Trust and remember")
 send("\r")
-startup = read_until("Ask cinnamon…")
-check("approval remembers the exact folder", folder_trust("list").splitlines() == [str(tmp.resolve())])
+startup = read_until("Ask sairen…")
+check("approval remembers the exact folder", folder_trust("list", picker_env).splitlines() == [str(tmp.resolve())])
+folder_trust("add")  # Subsequent terminal cases use the default test config.
 collect(.1)                          # a read can end partway through a frame
 # Nobody has typed anything, so anything the terminal sends now is the
 # idle screen failing to hold still.
@@ -1575,13 +1595,13 @@ while time.time() < deadline:
     ready, _, _ = select.select([master], [], [], .05)
     if ready: animated += os.read(master, 65536)
 check("interactive startup clears before a composer that holds still",
-      startup.index(b"\x1b[H\x1b[2J") < startup.index(b"Ask cinnamon")
+      startup.index(b"\x1b[H\x1b[2J") < startup.index(b"Ask sairen")
       and b"\x1b[3J" not in startup and not animated,
       (startup, animated))
 send("asd")
 read_until("asd")
 send(b"\x03")
-cleared = read_until("Ask cinnamon…")
+cleared = read_until("Ask sairen…")
 check("Ctrl-C clears the draft without echoing it into scrollback", b"asd" not in cleared, cleared)
 send("hellp\x7fo\r")                 # backspace before submitting
 read_until("Hello there.")
@@ -1620,19 +1640,20 @@ seen = read_until("Type ./ or ../ for paths")
 send("./model\r")
 model_panel = read_until("session custom/mock-1") + collect(.2)
 send(b"\x1b")                              # the picker is the first page, so Esc closes it
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/new please\r")
 read_until("Usage: /new")
 send("/comamnd\r")
 read_until("Unknown command: /comamnd")
 read_until("Type /help to list commands.")
 check("/help, ./model, bad usage and unknown commands stay local",
-      len(mock.requests) == 6 and b"Tab roles" in model_panel
+      # At 40 columns the loading footer clips the Tab hint. Check the tabs themselves.
+      len(mock.requests) == 6 and all(tab in model_panel for tab in (b"LLM", b"Decision", b"Roles"))
       and all(s in seen for s in (b"Start a fresh conversation", b"Clear screen",
                                   b"Pick a model and edit", b"Logins, theme and token",
                                   b"Show what fills the", b"for roles) and searches settings",
                                   b"List commands",
-                                  b"Exit cinnamon (also /quit)")), seen)
+                                  b"Exit sairen (also /quit)")), seen)
 
 send("/tmp/file\r")
 read_until("Path kept.")
@@ -1645,7 +1666,7 @@ time.sleep(0.1)
 send(" ./new \r")                    # waits for the running turn, then resets
 read_until("Clear kept context.")
 read_until("\x1b[H\x1b[2J")          # /new clears back to the composer
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 check("paths, pasted commands and /clear keep context",
       mock.requests[6][0]["messages"][-1]["content"] == "/tmp/file"
       and mock.requests[7][0]["messages"][-1]["content"] == "/new\nplease explain"
@@ -1657,10 +1678,10 @@ send("./wat fresh one\r")            # not a command, so a path in a prompt
 read_until("Fresh one.")
 send("/new\r")
 read_until("\x1b[H\x1b[2J")          # /new clears back to the composer
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/new\r")                       # resetting an empty conversation is fine
 read_until("\x1b[H\x1b[2J")          # /new clears back to the composer
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("fresh two\r")
 read_until("Fresh two.")
 first, fresh = mock.requests[0][0], mock.requests[10][0]
@@ -1699,7 +1720,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "PATH": f"{clip}:{env['PATH']}", "WAYLAND_DISPLAY": "wayland-test", "DISPLAY": ""})
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send(b"\x16")
 read_until("No supported image in the clipboard")
 (clip / "types").write_text("text/html\nimage/png\n")
@@ -1723,7 +1744,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send(".\r")
 read_until("Nothing to continue yet.")
 send("!\r")
@@ -1769,7 +1790,7 @@ send("/quit\r")
 check("quit after shortcuts", proc.wait(timeout=5) == 0)
 
 # /reload execs the binary on disk, in place, with the conversation.
-reload_bin = tmp / "reload-cinnamon"
+reload_bin = tmp / "reload-sairen"
 
 
 def install_reload(data):
@@ -1780,7 +1801,7 @@ def install_reload(data):
     os.replace(staged, reload_bin)
 
 
-good_build = Path(CINNAMON).read_bytes()
+good_build = Path(SAIREN).read_bytes()
 install_reload(good_build)
 (tmp / "reload-note.txt").write_text("helper-still-works\n")
 mock.reset([reply("Before reload."), execute("r1", "m.inspect answer inspect.zig && cat reload-note.txt"), reply("Helper ran."),
@@ -1790,7 +1811,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 cooked = termios.tcgetattr(slave)
 proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("remember me\r")
 read_until("Before reload.")
 install_reload(b"#!/bin/sh\necho broken build >&2\nexit 1\n")
@@ -1831,7 +1852,7 @@ master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("forget me\r")
 read_until("Old talk.")
 buf = b""
@@ -1855,8 +1876,8 @@ os.close(slave)
 resume_state = tmp / "resume-state"
 # --continue refuses model flags, so the endpoint comes from the environment.
 resume_env = {**env, "XDG_STATE_HOME": str(resume_state),
-              "CINNAMON_BASE_URL": base[base.index("--base-url") + 1], "CINNAMON_MODEL": "mock-1"}
-resume_dir = resume_state / "cinnamon" / "sessions"
+              "SAIREN_BASE_URL": base[base.index("--base-url") + 1], "SAIREN_MODEL": "mock-1"}
+resume_dir = resume_state / "sairen" / "sessions"
 
 
 def resume_tty(*args):
@@ -1864,7 +1885,7 @@ def resume_tty(*args):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     buf = b""
-    return spawn_tty(slave, argv=[CINNAMON, *args], environ=resume_env)
+    return spawn_tty(slave, argv=[SAIREN, *args], environ=resume_env)
 
 
 mock.reset([reply("First answer."), reply("Second answer."), reply("Other answer."),
@@ -1881,7 +1902,7 @@ check("--continue refuses model flags", proc.wait(timeout=5) == 2)
 os.close(slave)
 
 proc = resume_tty()
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("alpha topic\r")
 read_until("First answer.")
 deadline = time.time() + 5
@@ -1909,7 +1930,7 @@ check("--continue leaves a conversation open elsewhere alone", proc.wait(timeout
 os.close(slave)
 
 proc = resume_tty()
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("beta topic\r")
 read_until("Other answer.")
 send("/resume\r")
@@ -1959,7 +1980,7 @@ mock.reset([
     sized(reply("SUMMARY-THREE mid-turn"), 9000), sized(reply("Turn finished."), 6000),
 ])
 proc = resume_tty()
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/compact\r")
 read_until("Nothing to compact yet.")
 check("/compact with no conversation costs no request", not mock.requests)
@@ -2015,7 +2036,7 @@ mock.reset([execute("h1", "echo RAW-ONLY"), reply("Original answer."),
             execute("invalid", "echo not-a-summary"), reply("BRIEF-ONE"),
             reply("Next answer."), reply("BRIEF-TWO"), reply("Continued work.")])
 proc = resume_tty()
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/handoff\r")
 read_until("Nothing to hand off yet.")
 check("empty handoff makes no request", not mock.requests)
@@ -2058,7 +2079,7 @@ mock.reset([execute("a1", noisy), execute("a2", noisy), execute("a3", "echo thir
             execute("a4", noisy), reply("More numbers."), sized(reply("RAW-RECENT"), 190000),
             sized(reply("PRESSURE-BRIEF"), 3000), reply("Kept working.")])
 proc = resume_tty()
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("read some numbers\r")
 read_until("Ready for cleanup.")
 send("/compact auto\r")
@@ -2084,7 +2105,7 @@ send("/quit\r")
 check("auto session exits cleanly", proc.wait(timeout=5) == 0)
 os.close(slave)
 
-# AGENTS.md from the repository root down, wherever in it cinnamon starts.
+# AGENTS.md from the repository root down, wherever in it sairen starts.
 nested = tmp / "above" / "repo"
 deep = nested / "src" / "ui"
 deep.mkdir(parents=True)
@@ -2117,7 +2138,7 @@ proc = spawn_tty(slave, argv=["env", "-C", str(deep)] + base)
 os.close(slave)
 buf = b""
 seen = read_until("folder not trusted")
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("hi\r")
 read_until("Asked.")
 send("/quit\r")
@@ -2157,7 +2178,7 @@ proc = spawn_tty(slave, argv=["env", "-C", str(deep)] + base)
 os.close(slave)
 buf = b""
 read_until("Left out")
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("first\r")
 read_until("Before the edit.")
 (nested / "AGENTS.md").write_text("Rule from the root.\n")
@@ -2187,10 +2208,10 @@ check("a bad AGENTS.md further up is skipped and named",
 mock.reset([])
 r = run_in(deep, "-p", "hi")
 check("a bad AGENTS.md right here stops the start with the reason",
-      r.returncode == 1 and r.stderr == f"cinnamon: can't read {deep}/AGENTS.md: it's 256 KB or more\n" and not mock.requests, r)
+      r.returncode == 1 and r.stderr == f"sairen: can't read {deep}/AGENTS.md: it's 256 KB or more\n" and not mock.requests, r)
 (deep / "AGENTS.md").write_text("Rule for the UI.")
 rough_env = {**resume_env, "XDG_STATE_HOME": str(tmp / "rough-state")}
-rough_dir = tmp / "rough-state" / "cinnamon" / "sessions"
+rough_dir = tmp / "rough-state" / "sairen" / "sessions"
 
 
 def rough_tty(*args):
@@ -2198,7 +2219,7 @@ def rough_tty(*args):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
     buf = b""
-    return spawn_tty(slave, argv=["env", "-C", str(deep), CINNAMON, *args], environ=rough_env)
+    return spawn_tty(slave, argv=["env", "-C", str(deep), SAIREN, *args], environ=rough_env)
 
 
 def rough_saves(count):
@@ -2215,7 +2236,7 @@ mock.reset([
     reply("Other talk."), reply("Back again."), reply("Still here."),
 ])
 proc = rough_tty()
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("count for me\r")
 read_until("Numbers read.")
 full = rough_saves(1)
@@ -2238,7 +2259,7 @@ check("a summary never replaces the full conversation when that couldn't be save
       and sum("SHORT-SUMMARY" in body for body in saves.values()) == 1
       and [json.loads(body.split("\n")[0])["title"] for body in saves.values()] == ["count for me"] * 2, list(saves))
 send("/new\r")
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("other topic\r")
 read_until("Other talk.")
 rough_saves(3)
@@ -2281,8 +2302,8 @@ for sig, codes in ((signal.SIGTERM, (130,)), (signal.SIGSEGV, (-signal.SIGSEGV, 
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     cooked = termios.tcgetattr(slave)
     buf = b""
-    proc = spawn_tty(slave, environ={**env, "CINNAMON_MOUSE": "1"})
-    seen = read_until("Ask cinnamon…") + collect(.2)
+    proc = spawn_tty(slave, environ={**env, "SAIREN_MOUSE": "1"})
+    seen = read_until("Ask sairen…") + collect(.2)
     raw_mode = termios.tcgetattr(slave) != cooked
     proc.send_signal(sig)
     code = proc.wait(timeout=20)
@@ -2308,7 +2329,7 @@ class Away:
         self.proc = spawn_tty(slave, environ={**away_env, **(extra or {})})
         os.close(slave)
         self.sessions.append(self)
-        self.until("Ask cinnamon…")
+        self.until("Ask sairen…")
         count = len(mock.requests)
         self.send(prompt + "\r")
         wait_requests(count + 1)
@@ -2344,11 +2365,11 @@ away_env = {k: v for k, v in env.items()
             if k not in ("TMUX", "STY", "LC_TERMINAL", "VTE_VERSION", "KONSOLE_VERSION")}
 away_env["TERM_PROGRAM"] = "iTerm.app"
 quiet_config = tmp / "quiet-config"
-r = subprocess.run([CINNAMON, "settings", "set", "notify", "off"], capture_output=True, text=True,
-                   env={**env, "CINNAMON_CONFIG_DIR": str(quiet_config)})
+r = subprocess.run([SAIREN, "settings", "set", "notify", "off"], capture_output=True, text=True,
+                   env={**env, "SAIREN_CONFIG_DIR": str(quiet_config)})
 check("notifications can be turned off from the shell",
       r.returncode == 0 and json.loads((quiet_config / "settings.json").read_text()) == {"notify": False}, r.stderr)
-folder_trust("add", {**env, "CINNAMON_CONFIG_DIR": str(quiet_config)})
+folder_trust("add", {**env, "SAIREN_CONFIG_DIR": str(quiet_config)})
 mock.reset([])
 away = Away("long one", reply("Long done."))
 back = Away("came back", reply("Back done."))
@@ -2357,7 +2378,7 @@ stopped = Away("stop me", reply("Never shown."))
 failing = Away("fail", (403, "forbidden"), {"TMUX": "/tmp/none,1,1"})
 looping = Away("/goal loop it", reply("Turn one."))
 queueing = Away("first", reply("First done."))
-quiet = Away("say nothing", reply("Quiet done."), {"CINNAMON_CONFIG_DIR": str(quiet_config)})
+quiet = Away("say nothing", reply("Quiet done."), {"SAIREN_CONFIG_DIR": str(quiet_config)})
 picking = Away("then pick", reply("Then pick."))
 # Both keys are read at the end of a long turn, the second by the check for
 # a late focus report rather than by the prompt.
@@ -2388,16 +2409,16 @@ Away.drain(.5)
 stopped.gate.set()
 here = f" · {tmp.name}"
 check("a long turn tells a user who looked away, once",
-      len(away.alerts()) == 1 and re.fullmatch(r"cinnamon: finished in 1\ds" + re.escape(here), away.alerts()[0])
+      len(away.alerts()) == 1 and re.fullmatch(r"sairen: finished in 1\ds" + re.escape(here), away.alerts()[0])
       and b"\x07" not in away.raw, away.alerts())
 check("no notification when focused, unknown, stopped or turned off",
       not any(s.alerts() for s in (back, unsure, stopped, quiet)),
       [s.alerts() for s in (back, unsure, stopped, quiet)])
 check("the setting also stops focus reports", b"\x1b[?1004h" in away.raw and b"\x1b[?1004" not in quiet.raw)
 check("tmux gets a wrapped notification and a bell",
-      re.search(rb"\x1bPtmux;\x1b\x1b\]9;cinnamon: failed after 1\ds.*?\x1b\x1b\\\x1b\\\x07", failing.raw), failing.raw[-600:])
+      re.search(rb"\x1bPtmux;\x1b\x1b\]9;sairen: failed after 1\ds.*?\x1b\x1b\\\x1b\\\x07", failing.raw), failing.raw[-600:])
 check("a goal notifies at its end, not between turns",
-      len(looping.alerts()) == 1 and looping.alerts()[0].startswith("cinnamon: goal done in 1"), looping.alerts())
+      len(looping.alerts()) == 1 and looping.alerts()[0].startswith("sairen: goal done in 1"), looping.alerts())
 check("queued prompts notify once, after the last",
       len(queueing.alerts()) == 1 and queueing.raw.index(b"Second done.") < queueing.raw.index(b"\x1b]9;"),
       queueing.alerts())
@@ -2409,7 +2430,7 @@ check("focus reports don't redraw an idle prompt", len(away.raw) == before, away
 mock.steps += [execute("n1", "x=$(m.ask 'Ship it?' yes no); echo \"got $x\""), reply("Asked.")]
 away.send("ask me\r")
 away.until("Ship it?")
-away.until("\x1b]9;cinnamon has a question" + here)
+away.until("\x1b]9;sairen has a question" + here)
 away.send("\x1b[I\x1b[O\r")
 away.until("Asked.")
 Away.drain(.3)
@@ -2446,7 +2467,7 @@ for answer, colorterm in ((b"\x1b]11;rgb:1010/1414/1515\x1b\\", "truecolor"), (b
     proc = spawn_tty(slave, environ={**env, "COLORTERM": colorterm})
     os.close(slave)
     buf = b""
-    startup = read_until("Ask cinnamon…") + collect(.2)
+    startup = read_until("Ask sairen…") + collect(.2)
     os.write(master, b"shade " + answer + b"it\r")
     seen = read_until("Soft reply.") + collect(.4)
     shaded = b"48;2;23;29;30" in seen
@@ -2479,7 +2500,7 @@ def undo_tty(argv=base):
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     started = subprocess.Popen(argv, cwd=undo_repo / "sub", env=undo_env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=claim)
-    read_until("Ask cinnamon…")
+    read_until("Ask sairen…")
     return started
 
 
@@ -2506,10 +2527,10 @@ send("first\r")
 read_until("First pass.")
 # Streamed text precedes the end of a turn. Wait for the idle prompt so
 # the next input starts a new undo record instead of steering this one.
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("second\r")
 read_until("Second pass.")
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("talk\r")
 read_until("Only talk.")
 undo_asked = len(mock.requests)
@@ -2534,7 +2555,7 @@ read_until("Undid")
 seen = undo_plain(collect(.3))
 check("/undo reverts the last turn and leaves a file changed since",
       (undo_repo / "edited").read_text() == "one\n2\n" and (undo_repo / "second").read_text() == "theirs\n")
-undo_backups = undo_state / "cinnamon" / "undo-backup"
+undo_backups = undo_state / "sairen" / "undo-backup"
 undo_kept = list(undo_backups.iterdir())
 check("/undo keeps what it replaced, privately, and says where",
       len(undo_kept) == 1 and undo_kept[0].name in re.sub(r"\s", "", seen) and (undo_kept[0] / "edited").read_text() == "one\n2\nthree\n"
@@ -2566,7 +2587,7 @@ send("\r")
 read_until("Undid")
 collect(.2)
 check("/undo typed during a turn waits for it", not (undo_repo / "late").exists())
-undo_private = undo_state / "cinnamon" / "undo"
+undo_private = undo_state / "sairen" / "undo"
 check("snapshots are private", undo_private.stat().st_mode & 0o777 == 0o700
       and all(p.stat().st_mode & 0o777 == 0o700 for p in undo_private.iterdir() if p.is_dir()))
 proc.kill()
@@ -2584,7 +2605,7 @@ check("a session deletes its own snapshots", proc.wait(timeout=5) == 0 and not l
 os.close(slave)
 mock.reset([reply("Fine.")])
 proc = resume_tty()
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("hello\r")
 read_until("Fine.")
 for name in ("undo", "diff"):
@@ -2803,7 +2824,7 @@ send("/quit\r")
 check("without git a session works and /undo says why it can't", proc.wait(timeout=5) == 0)
 os.close(slave)
 # Evidence belongs to the files it was gathered on, and /undo to this tree.
-undo_env.update(PATH=env["PATH"], CINNAMON_GOAL_REVIEW="evidence")
+undo_env.update(PATH=env["PATH"], SAIREN_GOAL_REVIEW="evidence")
 mock.reset([
     execute("g1", "cd ..; printf goal > edited; m.verify goal1 true; m.verify goal2 true"), reply("Need you.\nGOAL: BLOCKED"),
     execute("w1", "cd ..; m.agent --worktree 'edit apart'"), execute("w2", "printf child > isolated"), reply("Child done."),
@@ -2841,18 +2862,18 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "XDG_STATE_HOME": str(usage_tty_state)})
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/us")
 completion = read_until("Show plan limits")
 send(b"\x03")
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/context\r")
 empty_context = read_until("Estimated at 4 bytes per token")
 def usage_modal(command):
     send(command + "\r")
     panel = read_until("Esc close", timeout=3)
     send(b"\x1b")
-    read_until("Ask cinnamon…")
+    read_until("Ask sairen…")
     return panel
 
 empty_usage = usage_modal("/usage")
@@ -2886,9 +2907,9 @@ plan_config.mkdir()
 (plan_config / "auth.json").write_text(json.dumps({"default": "claude", "providers": {
     "claude": {"type": "oauth", "access": "plan-token", "base_url": mock.url},
     "opencode-go": {"type": "api_key", "key": "go-token", "base_url": mock.url}}}))
-plan_env = {**env, "CINNAMON_CONFIG_DIR": str(plan_config), "XDG_STATE_HOME": str(plan_state)}
+plan_env = {**env, "SAIREN_CONFIG_DIR": str(plan_config), "XDG_STATE_HOME": str(plan_state)}
 folder_trust("add", plan_env)
-plan_cache = plan_state / "cinnamon/picks/plan.usage.json"
+plan_cache = plan_state / "sairen/picks/plan.usage.json"
 def plan_usage():
     global buf
     master_fd, slave = pty.openpty()
@@ -2897,11 +2918,11 @@ def plan_usage():
     child = spawn_tty(slave, environ=plan_env)
     os.close(slave)
     buf = b""
-    read_until("Ask cinnamon…")
+    read_until("Ask sairen…")
     send("/usage\r")
     seen = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("50% left") + collect(.1))
     send(b"\x1b")
-    read_until("Ask cinnamon…")
+    read_until("Ask sairen…")
     send("/exit\r")
     child.wait(timeout=5)
     return seen.decode(errors="replace")
@@ -2913,8 +2934,8 @@ mock.go_plan = {"usage": {name: {"status": "ok", "percent": used, "resetsAt": "2
                           for name, used in (("rolling", 30), ("weekly", 100), ("monthly", 50))}}
 seen = plan_usage()
 again = plan_usage()
-shell_limits = subprocess.check_output([CINNAMON, "usage"], cwd=tmp, env=plan_env, text=True, timeout=10)
-check("/usage and cmn usage share plan limits without token history",
+shell_limits = subprocess.check_output([SAIREN, "usage"], cwd=tmp, env=plan_env, text=True, timeout=10)
+check("/usage and srn usage share plan limits without token history",
       all("Claude Pro/Max" in x and "88% left · resets in" in x and "17% left" in x
           and "OpenCode Go" in x and "70% left" in x and "0% left" in x and "50% left" in x
           and "Monthly" in x and "Token usage" not in x and "Local history" not in x
@@ -2956,7 +2977,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("start\r")
 read_until("Enter steers")
 send("\x1b[200~use blue\nwith care\x1b[201~\rand keep testx\x7fs\runsent draft")
@@ -3028,7 +3049,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("show the work\r")
 seen = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", read_until("Inline done."))
 check("reads and edits show inline, a subagent's edits included",
@@ -3074,7 +3095,7 @@ for kind in ("works", "silent"):
     proc = spawn_tty(slave, environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}", "FAKE_LSP": kind, "FAKE_LSP_PID": str(lsp_pid)})
     os.close(slave)
     buf = b""
-    read_until("Ask cinnamon…")
+    read_until("Ask sairen…")
     send("colour it\r")
     seen = read_until("Coloured.")
     check(f"a language server that {kind} leaves the card readable, coloured when it answers",
@@ -3105,7 +3126,7 @@ for flags in (["-p"], ["--json"]):
 
 # A terminal outlives its script and turn, and the user can join the same one.
 if shutil.which("tmux"):
-    term_dir = tempfile.mkdtemp(prefix="cinnamon-tmux-")
+    term_dir = tempfile.mkdtemp(prefix="sairen-tmux-")
     term_env = {**env, "TMUX_TMPDIR": term_dir}
     try:
         mock.reset([
@@ -3151,7 +3172,7 @@ if shutil.which("tmux"):
         proc = spawn_tty(slave, environ=term_env)
         os.close(slave)
         buf = b""
-        read_until("Ask cinnamon…")
+        read_until("Ask sairen…")
         send("start the build\r")
         read_until("Started it.")
         read_until("NIGHTLY > finished after")
@@ -3196,16 +3217,16 @@ if shutil.which("tmux"):
                   mock.requests[-1][0]["messages"][-1])
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        proc = spawn_tty(slave, [CINNAMON, "terminal", "job"], term_env)
+        proc = spawn_tty(slave, [SAIREN, "terminal", "job"], term_env)
         os.close(slave)
         buf = b""
         read_until("got-blue")
         send("echo from-$((40+2))\r")
         read_until("from-42")
         send(b"\x02d")
-        check("cmn terminal joins the same terminal and can leave it", proc.wait(timeout=5) == 0)
+        check("srn terminal joins the same terminal and can leave it", proc.wait(timeout=5) == 0)
     finally:
-        subprocess.run(["tmux", "-L", "cinnamon", "kill-server"], env=term_env, capture_output=True)
+        subprocess.run(["tmux", "-L", "sairen", "kill-server"], env=term_env, capture_output=True)
         shutil.rmtree(term_dir, ignore_errors=True)
 
 # Live work: a silent request, then parallel children blocked in their own
@@ -3237,7 +3258,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("delegate quietly\r")
 seen = read_until("inspect auth")
 read_until("inspect tools")
@@ -3278,7 +3299,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("start\r")
 read_until("-> queues")
 send("-> second task")
@@ -3365,7 +3386,11 @@ check("anthropic history shape",
       "input_schema" in body["tools"][0] and isinstance(body["system"], str)
       and "Use the read, write, edit and patch tools directly" in body["system"]
       and "Project instructions (AGENTS.md):\nAlways frob" in body["system"]
-      and [t["name"] for t in body["tools"]] == ["execute", "search"]
+      and [t["name"] for t in body["tools"]] == ["execute", "search", "read", "write", "edit", "patch"]
+      and body["tools"][-1].get("cache_control") == {"type": "ephemeral"}
+      and mock.requests[0][0]["messages"][0]["content"][0].get("cache_control") == {"type": "ephemeral"}
+      and "cache_control" not in body["messages"][0]["content"][0]
+      and body["messages"][2]["content"][0].get("cache_control") == {"type": "ephemeral"}
       and body["messages"][1]["content"][-1]["type"] == "tool_use"
       and body["messages"][2]["content"][0]["tool_use_id"] == "toolu_1"
       and "gamma" in body["messages"][2]["content"][0]["content"], body)
@@ -3395,7 +3420,7 @@ check("responses history shape",
 
 # --- credential store -----------------------------------------------------------
 def bare(*args, stdin=None):
-    return subprocess.run([CINNAMON, *args], cwd=tmp, env=env, input=stdin,
+    return subprocess.run([SAIREN, *args], cwd=tmp, env=env, input=stdin,
                           capture_output=True, text=True, timeout=10)
 
 r = bare("login", "groq", "--base-url", mock.url, "--model", "mock-1", "--api-key", "-", stdin="secret-key\n")
@@ -3410,17 +3435,18 @@ for line in r.stdout.splitlines()[1:]:
     fields = line.split()
     provider_ids.append(fields[1] if fields[0] == "*" else fields[0])
 expected_providers = [
-    "claude", "chatgpt", "copilot", "muse-code", "antigravity", "openrouter", "opencode-go",
+    "claude", "chatgpt", "copilot", "muse-code", "antigravity", "mistral-vibe",
+    "openrouter", "opencode-go",
     "anthropic", "openai",
     "google", "xai", "deepseek", "mistral", "groq", "cerebras", "together",
-    "fireworks", "nvidia", "huggingface", "moonshot", "zai", "baseten",
+    "fireworks", "fireworks-nexus", "nvidia", "huggingface", "moonshot", "zai", "baseten",
     "deepinfra", "inception", "minimax", "nebius", "novita", "ollama-cloud",
     "ovhcloud", "sambanova", "scaleway", "siliconflow", "venice", "vercel",
     "muse", "stepfun", "stepfun-plan",
     "ollama", "lmstudio", "llamacpp",
 ]
-check("providers lists exactly 40 providers with auth methods",
-      provider_ids == expected_providers and len(set(provider_ids)) == 40
+check("providers lists the complete catalog once with auth methods",
+      provider_ids == expected_providers and len(set(provider_ids)) == len(expected_providers)
       and "*  groq" in r.stdout and "key saved" in r.stdout
       and "oauth/key" in r.stdout and "local/key" in r.stdout
       and "NVIDIA_API_KEY" in r.stdout and "AI_GATEWAY_API_KEY" in r.stdout
@@ -3446,7 +3472,7 @@ check("logout", r.returncode == 0 and "groq" not in json.loads(auth_file.read_te
 # Zig tests. Every provider that accepts a key, including local servers,
 # logs in here and must send that exact key to its models endpoint.
 mock.reset([])
-key_providers = expected_providers[5:]
+key_providers = expected_providers[expected_providers.index("openrouter"):]
 failures = []
 for ident in key_providers:
     args = ["login", ident, "--base-url", mock.url]
@@ -3457,7 +3483,8 @@ for ident in key_providers:
         failures.append((ident, "login", r.returncode, r.stdout, r.stderr))
         continue
     r = bare("models", ident)
-    if r.returncode != 0 or r.stdout != "mock-1\nmock-2\n":
+    prefix = "auto\n" if ident == "fireworks-nexus" else ""
+    if r.returncode != 0 or r.stdout != prefix + "mock-1\nmock-2\n":
         failures.append((ident, "models", r.returncode, r.stdout, r.stderr))
 def routed(i, ident):
     path, headers = mock.gets[i]
@@ -3470,6 +3497,16 @@ check("all key and local providers log in and route credentials",
       not failures and len(mock.gets) == len(key_providers)
       and all(routed(i, ident) for i, ident in enumerate(key_providers)),
       (failures, mock.gets))
+
+for ident, model in (("fireworks", "accounts/fireworks/models/glm-5p3-flash"),
+                     ("fireworks-nexus", "auto")):
+    mock.reset([reply("ok")])
+    r = bare("--provider", ident, "-p", "go")
+    check(f"{ident} keeps its own default model and key",
+          r.returncode == 0 and len(mock.requests) == 1
+          and mock.requests[0][0]["model"] == model
+          and mock.requests[0][1].get("Authorization") == f"Bearer fake-{ident}",
+          (r.stdout, r.stderr, mock.requests))
 
 # OpenCode Go refuses a request that doesn't name its conversation, and
 # its catalog carries decision and embedding models beside the chat ones.
@@ -3485,13 +3522,15 @@ mock.models = [
     {"id": "text-embedding-3-small", "type": "embedding"},
 ]
 r = bare("models", "opencode-go")
-levels = bare("models", "--cinnamon-levels", "opencode-go")
+levels = bare("models", "--sairen-levels", "opencode-go")
+decisions = bare("models", "--sairen-decision", "opencode-go")
 check("Go lists only its chat models, with the levels it publishes",
       r.stdout == "glm-5.3-flash\nclaude-haiku-5-5\nminimax-m3\n"
       and levels.stdout == "glm-5.3-flash\tlow,high,max\n"
                             "claude-haiku-5-5\toff,low,medium,high,xhigh,max\n"
-                            "minimax-m3\toff,on\n",
-      (r.stdout, levels.stdout, levels.stderr))
+                            "minimax-m3\toff,on\n"
+      and decisions.stdout == "jev-1.16\n",
+      (r.stdout, levels.stdout, levels.stderr, decisions.stdout, decisions.stderr))
 mock.models = [{"id": "mock-1", "context_window": 200000}, {"id": "mock-2"}]
 # The parent reasons, delegates, then continues. Its two requests are one
 # conversation and the child's is another, and DeepSeek-style reasoning
@@ -3505,7 +3544,7 @@ check("Go requests name one conversation each, subagents included",
       and all(re.fullmatch(r"ses_[0-9a-f]{32}", s) for s in sessions)
       and sessions[0] == sessions[2] != sessions[1]
       and all(h.get("Authorization") == "Bearer fake-opencode-go" for _, h in mock.requests)
-      and all(h.get("user-agent") == "cinnamon" for _, h in mock.requests)
+      and all(h.get("user-agent") == "sairen" for _, h in mock.requests)
       and all(body["model"] == "glm-5.3-flash" for body, _ in mock.requests)
       and mock.requests[0][0]["reasoning_effort"] == "low"
       and any(m.get("reasoning_content") == "go reasoning"
@@ -3518,7 +3557,7 @@ check("a provider that never asked gets no session header",
       r.returncode == 0 and "x-opencode-session" not in mock.requests[0][1], mock.requests)
 
 # The reported bug: NVIDIA is the saved default and has a key, but no model
-# was ever chosen. Bare cinnamon must still open and use the catalog default.
+# was ever chosen. Bare sairen must still open and use the catalog default.
 r = bare("login", "nvidia", "--base-url", mock.url, "--api-key", "-",
          stdin="fake-nvidia\n")
 check("NVIDIA login needs no model",
@@ -3528,7 +3567,7 @@ check("NVIDIA login needs no model",
 mock.reset([reply("NVIDIA worked.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-proc = spawn_tty(slave, [CINNAMON])
+proc = spawn_tty(slave, [SAIREN])
 os.close(slave)
 buf = b""
 header = read_until("nvidia/qwen/qwen4-35b-a3b")
@@ -3539,7 +3578,7 @@ time.sleep(0.2)
 send(b"\x03")
 # A tap that lands idle but before raw mode exits 130 from the signal
 # handler; the editor's double tap returns 0. Either way it exits.
-check("bare cinnamon opens with NVIDIA and no saved model",
+check("bare sairen opens with NVIDIA and no saved model",
       proc.wait(timeout=5) in (0, 130)
       and b"nvidia/qwen/qwen4-35b-a3b" in header
       and mock.requests[0][0]["model"] == "qwen/qwen4-35b-a3b"
@@ -3582,7 +3621,7 @@ finally:
 
 # --- inference modes ------------------------------------------------------------
 def run_usage(environ, *args):
-    return subprocess.run([CINNAMON, "usage", *args], cwd=tmp, env=environ,
+    return subprocess.run([SAIREN, "usage", *args], cwd=tmp, env=environ,
                           capture_output=True, text=True, timeout=10)
 
 r = bare("modes")
@@ -3609,8 +3648,8 @@ check("each provider gets its own form of a mode", sent == {
     ("huggingface", "fast"): (0, "a/b:fastest", None, None)}, sent)
 mock.reset([(400, "unknown field stream_options"), execute("c1", "m.agent 'child task'"),
             reply("child"), reply("Parent done.")])
-r = run("--mode", "flex", "-p", "go", environ={**env, "CINNAMON_MODE": "spot"})
-check("the flag beats CINNAMON_MODE, survives the usage retry, and reaches subagents",
+r = run("--mode", "flex", "-p", "go", environ={**env, "SAIREN_MODE": "spot"})
+check("the flag beats SAIREN_MODE, survives the usage retry, and reaches subagents",
       r.returncode == 0 and len(mock.requests) == 4
       and all(b.get("service_tier") == "flex" for b, _ in mock.requests), (r.stderr, mock.requests))
 mock.reset([])
@@ -3639,7 +3678,7 @@ check("usage separates modes and downgrades",
       sorted((m.get("mode", ""), m.get("served", ""), m["requests"]) for m in split)
       == [("", "", 1), ("flex", "", 1), ("flex", "default", 1)]
       and "[flex, served default]" in run_usage(mode_env, "--tokens").stdout, split)
-r = subprocess.run([CINNAMON, "--cinnamon-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
+r = subprocess.run([SAIREN, "--sairen-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
                    input=json.dumps({"url": mock.url + "/models", "model": "mock-1-fast",
                                      "base_model": "mock-1", "user_agent": "t", "headers": []}))
 check("an unlisted variant uses its base model's context limit", r.stdout == "200000\n", (r.stdout, r.stderr))
@@ -3654,7 +3693,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("one\r")
 read_until("First answer.")
 send("/mode flex\r")
@@ -3740,8 +3779,8 @@ check("Responses effort goes out and encrypted reasoning returns",
 # A subagent keeps its parent's level, and --thinking sets its own.
 mock.reset([execute("c1", "m.agent 'child'\nm.agent --thinking low 'quick'"),
             reply("child"), reply("quick"), reply("Parent done.")])
-r = run("--thinking", "high", "-p", "go", environ={**env, "CINNAMON_THINKING": "off"})
-check("the flag beats CINNAMON_THINKING, reaches subagents, and m.agent can lower it",
+r = run("--thinking", "high", "-p", "go", environ={**env, "SAIREN_THINKING": "off"})
+check("the flag beats SAIREN_THINKING, reaches subagents, and m.agent can lower it",
       r.returncode == 0
       and [b.get("reasoning_effort") for b, _ in mock.requests] == ["high", "high", "low", "high"],
       (r.stderr, mock.requests))
@@ -3750,7 +3789,7 @@ check("the flag beats CINNAMON_THINKING, reaches subagents, and m.agent can lowe
 mock.models = [{"id": "mock-1", "context_window": 200000,
                 "reasoning": {"supported_efforts": ["low", "high", "max"], "mandatory": False}},
                {"id": "mock-2"}]
-r = subprocess.run([CINNAMON, "--cinnamon-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
+r = subprocess.run([SAIREN, "--sairen-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
                    input=json.dumps({"url": mock.url + "/models", "provider": "openrouter", "model": "mock-1",
                                      "base_model": "mock-1", "user_agent": "t", "headers": []}))
 check("the window lookup also brings published thinking levels",
@@ -3764,7 +3803,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("one")
 send("\x1b[Z\x1b[Z")          # auto -> off -> minimal
 read_until("Thinking: minimal")
@@ -3785,9 +3824,9 @@ check("Shift-Tab cycles thinking without touching the draft, and /thinking sets 
 
 
 # A saved level, a role's own, and a model change that can't keep it.
-think_env = {**env, "CINNAMON_CONFIG_DIR": str(tmp / "thinking-config")}
+think_env = {**env, "SAIREN_CONFIG_DIR": str(tmp / "thinking-config")}
 def thought(*args):
-    return subprocess.run([CINNAMON, *args], cwd=tmp, env=think_env,
+    return subprocess.run([SAIREN, *args], cwd=tmp, env=think_env,
                           capture_output=True, text=True, timeout=10)
 for args in (("settings", "set", "base-url", mock.url), ("settings", "set", "model", "mock-1"),
              ("settings", "set", "thinking", "high"),
@@ -3804,12 +3843,12 @@ check("a saved level runs the session and a role keeps its own",
 # An isolated config and state directory, so saved defaults can't borrow
 # the credential store above or leave traces in its state.
 settings_state = tmp / "settings-state"
-settings_env = {**env, "CINNAMON_CONFIG_DIR": str(tmp / "settings-config"),
+settings_env = {**env, "SAIREN_CONFIG_DIR": str(tmp / "settings-config"),
                 "XDG_STATE_HOME": str(settings_state)}
 settings_file = tmp / "settings-config" / "settings.json"
 
 def configured(*args, stdin=None, environ=None):
-    return subprocess.run([CINNAMON, *args], cwd=tmp,
+    return subprocess.run([SAIREN, *args], cwd=tmp,
                           env=settings_env if environ is None else environ,
                           input=stdin, capture_output=True, text=True, timeout=10)
 
@@ -3846,13 +3885,13 @@ check("saved endpoint and model run without a catalog key or traces",
 before = settings_file.read_text()
 mock.reset([reply("Flag."), reply("Environment.")])
 configured("--model", "flag-model", "-p", "go")
-configured("-p", "go", environ={**settings_env, "CINNAMON_MODEL": "env-model"})
+configured("-p", "go", environ={**settings_env, "SAIREN_MODEL": "env-model"})
 check("flag and environment models win once without rewriting settings",
       [body["model"] for body, _ in mock.requests] == ["flag-model", "env-model"]
       and settings_file.read_text() == before, mock.requests)
 r = configured("settings", environ={
-    **settings_env, "CINNAMON_API_KEY": "env-secret",
-    "CINNAMON_BASE_URL": "https://user:url-secret@example.com/v1?key=query-secret"})
+    **settings_env, "SAIREN_API_KEY": "env-secret",
+    "SAIREN_BASE_URL": "https://user:url-secret@example.com/v1?key=query-secret"})
 check("settings list never prints environment credentials",
       r.returncode == 0 and "<private or invalid URL>" in r.stdout
       and "-secret" not in r.stdout + r.stderr, (r.stdout, r.stderr))
@@ -3915,7 +3954,7 @@ try:
     configured("settings", "set", "model", "groq-model")
     mock.reset([reply("One-off."), reply("Environment selection.")])
     configured("--provider", "nvidia", "-p", "go")
-    configured("-p", "go", environ={**settings_env, "CINNAMON_PROVIDER": "nvidia"})
+    configured("-p", "go", environ={**settings_env, "SAIREN_PROVIDER": "nvidia"})
     check("one-off selections don't inherit the saved model",
           [body["model"] for body, _ in mock.requests]
           == ["qwen/qwen4-35b-a3b", "qwen/qwen4-35b-a3b"], mock.requests)
@@ -3988,14 +4027,14 @@ mock.reset([gated_settings, reply("After overlay.")
             + [{"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 80}}]])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-proc = spawn_tty(slave, [CINNAMON], environ=settings_env)
+proc = spawn_tty(slave, [SAIREN], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/set")
 seen = read_until("Logins, theme and token stats")
 send(b"\x03")
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 # Both panels open from the composer's own input poll while the request
 # is gated. Typing in settings searches settings — roles aren't there
 # to find — and the model catalog comes from the endpoints in a child,
@@ -4014,11 +4053,14 @@ send(b"\x1b")
 collect(.3)
 send("/model\r")
 screens = read_until("custom/mock-1")
-catalog = read_until("Type to filter") + collect(.3)
+# The tabs are above the session label and need not repaint when models arrive.
+catalog = screens + read_until("Type to filter") + collect(.3)
 catalog_in_flight = (not settings_gate.is_set() and len(mock.gets) == 2
                      and all(path == "/v1/models" for path, _ in mock.gets))
+send("\t")                                # decision category
+read_until("SAIREN_DECIDER overrides the saved value")
 send("\t")                                # roles, with the catalog kept
-screens += read_until("what cinnamon starts on") + collect(.2)
+screens += read_until("what sairen starts on") + collect(.2)
 send("\t")                                # and back to the picker
 read_until("Type to filter")
 collect(.2)
@@ -4037,15 +4079,18 @@ read_until("Provider login")
 send("\r")
 read_until("Choose a provider")
 send("groq")
-read_until("1 of 40")
+read_until(f"1 of {len(expected_providers)}")
 send("\x0c")                              # Ctrl-L signs in again
 read_until("Paste or type the API key")
+check("Groq setup uses the mock browser",
+      any("https://console.groq.com/keys" in log.read_text().splitlines()
+          for log in open_bin.glob("*.urls")))
 send("new-secret\r")
 login_output = read_until("Type to filter")
 send("\x1b[B\r")
 read_until("Saved groq/mock-2")
 send(b"\x1b")
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("which model?\r")
 read_until("After overlay.")
 read_until("↑1.2k ↓80")
@@ -4063,7 +4108,7 @@ read_until("Search: token")
 send(b"\x1b")                              # clears "token"
 read_until("Provider login")
 send(b"\x1b")
-settled = (read_until("Ask cinnamon…") + collect(.3)).decode(errors="replace")
+settled = (read_until("Ask sairen…") + collect(.3)).decode(errors="replace")
 stats_hidden = "↑1.2k" not in settled and "━" not in settled
 interactive_asked = all("stream_options" in body for body, _ in mock.requests)
 send("/exit\r")
@@ -4075,8 +4120,8 @@ settings_checks = {
     "panel": all(x in panel for x in (b"Provider login", b"Search: type a setting", b"/model picks models and roles")),
     "no_roles_row": b"Model roles" not in panel,
     "searched": b"Search: roles" in searched,
-    "screens": b"what cinnamon starts on" in screens and b"custom/mock-1" in screens,
-    "grouped": all(x in catalog for x in (b"Custom endpoint", b"Groq", b"All", b"Tab roles", b"mock-1", b"mock-2")),
+    "screens": b"what sairen starts on" in screens and b"custom/mock-1" in screens,
+    "grouped": all(x in catalog for x in (b"Custom endpoint", b"Groq", b"All", b"LLM", b"Decision", b"Roles", b"Tab decision", b"mock-1", b"mock-2")),
     "no_repeated_provider": b"groq/mock-1" not in catalog,
     "no_auto": b"picks one to suit" not in catalog and b"Thinking" in catalog,
     "no_shell_settings": not any(word in panel for word in (b"base-url", b"protocol", b"trace")),
@@ -4098,10 +4143,10 @@ before_roles = settings_file.read_text()
 mock.reset([reply("Knows roles.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-proc = spawn_tty(slave, [CINNAMON], environ=settings_env)
+proc = spawn_tty(slave, [SAIREN], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")          # stats are off, so there's no meter to wait for
+read_until("Ask sairen…")          # stats are off, so there's no meter to wait for
 send("/settings roles\r")
 read_until("Add a role")
 send("a")
@@ -4117,7 +4162,7 @@ read_until("Saved groq/mock-1")
 send(b"\x1b")
 read_until("Add a role")
 send(b"\x1b")                              # /settings roles opened /model, so this closes
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("hello\r")
 read_until("Knows roles.")
 send("/exit\r")
@@ -4146,10 +4191,10 @@ bad_theme = configured("settings", "set", "theme", "chartreuse")
 mock.reset([reply("Themed.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
-proc = spawn_tty(slave, [CINNAMON], environ={**settings_env, "COLORTERM": "truecolor"})
+proc = spawn_tty(slave, [SAIREN], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("!echo shell before the theme\r")
 read_until("shell before the theme")
 collect(.4)        # let the command settle before opening the panel
@@ -4160,7 +4205,7 @@ preview = read_until("Dark and vivid") + collect(.25)
 send(b"\x1b")                              # back without keeping it
 restored = read_until("colours for the chat") + collect(.25)
 send(b"\x1b")
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/settings theme\r")
 read_until("fix the failing test")
 send("\x1b[B\x1b[B")
@@ -4170,15 +4215,15 @@ send("\r")
 read_until("Theme Dracula")
 collect(.25)
 send(b"\x1b")
-repainted = read_until("Ask cinnamon…") + collect(.25)
+repainted = read_until("Ask sairen…") + collect(.25)
 send("/exit\r")
 theme_exit = proc.wait(timeout=5)
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
-proc = spawn_tty(slave, [CINNAMON], environ={**settings_env, "COLORTERM": "truecolor"})
+proc = spawn_tty(slave, [SAIREN], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-restarted = read_until("Ask cinnamon…")
+restarted = read_until("Ask sairen…")
 send("/exit\r")
 headless_themed = configured("-p", "go")
 # The submitted prompt is the real session, not the sample beside the
@@ -4296,10 +4341,10 @@ def pump(needle=None, settle=.2):
         if time.time() > deadline:
             if needle: raise AssertionError(f"no {needle!r} on screen: {screen.lines()}")
             return screen.lines()
-lines = pump("Ask cinnamon…")
+lines = pump("Ask sairen…")
 check("a fresh session shows only the idle composer",
       not any(x.strip() for x in lines[:12])
-      and lines[12].startswith("╭") and "Ask cinnamon…" in lines[13]
+      and lines[12].startswith("╭") and "Ask sairen…" in lines[13]
       and lines[14].startswith("╰") and "━" not in lines[14]
       and "Ctrl-C" not in lines[15] and "/help" not in lines[15], lines)
 send("go wide\r")
@@ -4320,7 +4365,9 @@ check("tools keep their row and the border names the command",
 send("/")
 lines = pump("Start a fresh")
 check("a menu grows upward, never past the bottom",
-      "Enter steers" in lines[15] and any(x.startswith("╭─ Running until") for x in lines[:12]), lines)
+      # After the first response, token stats can displace the steering hint.
+      "custom/mock-1" in lines[15] and "/new" in lines[10]
+      and lines[7].startswith("╭─ Running until"), lines)
 send(b"\x1b")
 pump(settle=.3)
 send(b"\x7f")
@@ -4339,18 +4386,18 @@ opened = pump("Esc close")
 check("usage starts at the top with the latest conversation below",
       "Usage" in opened[1] and any("tall line 29" in x for x in opened[6:]), opened)
 send(b"\x1b")
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("/settings\r")
 opened = pump(settle=.6)
 send(b"\x1b")
-lines = pump("Ask cinnamon…", settle=.6)
+lines = pump("Ask sairen…", settle=.6)
 check("settings leaves conversation below and Esc restores the composer",
       "Settings" in opened[0] and any("tall line 29" in x for x in opened[-4:])
       and any("tall line 29" in x for x in lines[8:12]) and lines[12].startswith("╭"), (opened, lines))
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 80, 0, 0))
 screen.resize(10)
 proc.send_signal(signal.SIGWINCH)
-lines = pump("Ask cinnamon…")
+lines = pump("Ask sairen…")
 check("a height-only resize re-anchors the composer",
       lines[6].startswith("╭") and "━" in lines[8], lines)
 check("a resize keeps the end of the transcript above the composer",
@@ -4358,13 +4405,13 @@ check("a resize keeps the end of the transcript above the composer",
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 screen.resize(16)
 proc.send_signal(signal.SIGWINCH)
-pump("Ask cinnamon…", settle=.4)
+pump("Ask sairen…", settle=.4)
 send("/christmas\r")
 pump("Christmas mode", settle=.6)
 send("/settings\r")
 pump(settle=.6)
 send(b"\x1b")
-lines = pump("Ask cinnamon…", settle=.6)
+lines = pump("Ask sairen…", settle=.6)
 check("snow leaves the transcript its rows after a full-screen panel closes",
       any("tall line 2" in x for x in lines[:12]) and lines[12].startswith("╭"), lines)
 send("/christmas\r")
@@ -4411,7 +4458,7 @@ def click(needle):
     row = row_of(needle)
     mouse(0, row)
     mouse(0, row, up=True)
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send(b"\x07settings")
 pump("Commands: settings")
 send("\r")
@@ -4427,7 +4474,7 @@ mouse(64, row_of("Token stats"))
 lines = pump()
 check("the settings wheel moves selection", "›" not in lines[row_of("Token stats")], lines)
 send(b"\x1b")
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("write it\r")
 folded = pump("After the fold.", settle=.5)
 check("a long write folds", any("… 24 more lines" in x for x in folded), folded)
@@ -4445,11 +4492,12 @@ check("a click opens the fold, whole and in order, through scrollback",
       and sum("Write    folded.txt" in x for x in history) == 1
       and sum("After the fold." in x for x in history) == 1
       and lines[20].startswith("╭") and lines[22].startswith("╰"), history)
+previous_rows = screen.scrollback[-3:]
 mouse(64, 10)
 scrolled = pump()
 check("the wheel moves the rows by a notch and leaves the composer alone",
-      scrolled[3:20] == lines[:17] and [x.split("+ ")[1] for x in scrolled[:3]] == ["fold 14", "fold 15", "fold 16"]
-      and scrolled[20:] == lines[20:], (lines, scrolled))
+      scrolled[:20] == previous_rows + lines[:17]
+      and scrolled[20:] == lines[20:], (previous_rows, lines, scrolled))
 click("show less")
 lines = pump("24 more lines")
 check("a click in the scrolled view folds it again above the same composer",
@@ -4503,7 +4551,7 @@ def anthropic_truncated_tool(ident="toolu_trunc"):
 
 mock.reset([anthropic_truncated_tool("toolu_trunc_1"), anthropic_truncated_tool("toolu_trunc_2")])
 r_trunc = subprocess.run(
-    [CINNAMON, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock", "--json", "-p", "go"],
+    [SAIREN, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock", "--json", "-p", "go"],
     cwd=tmp, env=env, capture_output=True, text=True, timeout=15,
 )
 trunc_events = [json.loads(line) for line in r_trunc.stdout.splitlines() if line.strip()]
@@ -4538,10 +4586,10 @@ def anthropic_text(message):
 mock.reset([anthropic_truncated_tool("toolu_trunc_first"), gated_anthropic_truncated_tool, anthropic_text("Second answer.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
-proc = spawn_tty(slave, [CINNAMON, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
+proc = spawn_tty(slave, [SAIREN, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("first turn\r")
 wait_requests(2)
 send("stale guidance\r")
@@ -4599,14 +4647,14 @@ for model, extra, cap in (("claude-opus-5-6", [], 128000),
                           ("claude-opus-5-6", ["--max-tokens", "77"], 77)):
     mock.reset([anthropic_text("Capped.")])
     capped = subprocess.run(
-        [CINNAMON, "--base-url", mock.url, "--protocol", "anthropic", "--model", model, *extra, "-p", "go"],
+        [SAIREN, "--base-url", mock.url, "--protocol", "anthropic", "--model", model, *extra, "-p", "go"],
         cwd=tmp, env=env, capture_output=True, text=True, timeout=15)
     check(f"{model} {' '.join(extra)} sends max_tokens {cap}",
           capped.returncode == 0 and mock.requests[0][0]["max_tokens"] == cap,
           (capped.stdout, capped.stderr, [b.get("max_tokens") for b, _ in mock.requests]))
 
 # Every keyed provider gets its own field name, with and without a flag.
-short = {"groq", "fireworks", "nvidia", "baseten", "inception", "novita", "siliconflow"}
+short = {"groq", "fireworks", "fireworks-nexus", "nvidia", "baseten", "inception", "novita", "siliconflow"}
 plain_name = {"google", "deepseek", "mistral", "together", "nvidia", "huggingface", "zai",
               "deepinfra", "novita", "siliconflow", "lmstudio", "ollama", "ollama-cloud",
               "stepfun", "stepfun-plan"}
@@ -4614,14 +4662,14 @@ cap_names = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 def caps(body):
     return {k: body[k] for k in cap_names if k in body}
 def capped_run(ident, *args):
-    return subprocess.run([CINNAMON, "--provider", ident, "--base-url", mock.url, "--model", "m", *args, "-p", "go"],
+    return subprocess.run([SAIREN, "--provider", ident, "--base-url", mock.url, "--model", "m", *args, "-p", "go"],
                           cwd=tmp, env=cap_env, capture_output=True, text=True, timeout=15)
-cap_env = {**env, "CINNAMON_CONFIG_DIR": str(tmp / "cap-config")}
+cap_env = {**env, "SAIREN_CONFIG_DIR": str(tmp / "cap-config")}
 wrong = []
 for ident in key_providers:
     if ident == "anthropic":
         continue
-    login = subprocess.run([CINNAMON, "login", ident, "--base-url", mock.url, "--model", "m", "--api-key", "-"],
+    login = subprocess.run([SAIREN, "login", ident, "--base-url", mock.url, "--model", "m", "--api-key", "-"],
                            cwd=tmp, env=cap_env, input="k\n", capture_output=True, text=True, timeout=15)
     name = "max_tokens" if ident in plain_name else "max_completion_tokens"
     for args, wanted in (((), {name: 32768} if ident in short else {}), (("--max-tokens", "77"), {name: 77})):
@@ -4682,16 +4730,16 @@ images = [a[i + 1] for i, x in enumerate(a) if x == "--image"]
 for p in images:  # the real muse refuses the whole turn over one of these
     try: open(p, "rb").read()
     except OSError as e: print(f"failed to read --image {p}: {e.strerror} (os error {e.errno})", file=sys.stderr); sys.exit(1)
-with open(log, "a") as f: f.write(json.dumps([o["--session-id"], o["--model"], prompt, "META_API_KEY" in os.environ, os.environ.get("CINNAMON_AGENT_ID", ""), os.environ.get("CINNAMON_EXE", ""), images, o.get("--reasoning-effort")]) + "\\n")
+with open(log, "a") as f: f.write(json.dumps([o["--session-id"], o["--model"], prompt, "META_API_KEY" in os.environ, os.environ.get("SAIREN_AGENT_ID", ""), os.environ.get("SAIREN_EXE", ""), images, o.get("--reasoning-effort")]) + "\\n")
 if "inbox-" in prompt:
     # Muse Code's own shell, which is the only way it can reach the inbox.
     import subprocess
-    exe = os.environ["CINNAMON_EXE"]
+    exe = os.environ["SAIREN_EXE"]
     subprocess.run([exe, "inbox", "name", "muse-lexer-split", "Splitting from Muse"], check=True)
     if "inbox-send-test" in prompt:
         subprocess.run([exe, "inbox", "send", "fix-auth-refresh", "Token.tag from Muse"], check=True)
     if "inbox-self-test" in prompt:
-        shell = {k: v for k, v in os.environ.items() if k != "CINNAMON_AGENT_ID"}
+        shell = {k: v for k, v in os.environ.items() if k != "SAIREN_AGENT_ID"}
         subprocess.run([exe, "inbox", "send", "muse-lexer-split", "shell mail while busy"], env=shell, check=True)
 def say(t, **p): print(json.dumps({"payload_type": t, "payload": p}), flush=True)
 if "fail" in prompt.split(): say("run.terminal.failed", reason="out of quota"); sys.exit(1)
@@ -4709,9 +4757,9 @@ say("run.terminal.completed", text=answer)
 (muse_bin / "muse").chmod(0o755)
 muse_log = tmp / "muse.log"
 muse_env = {**env, "PATH": f"{muse_bin}:{env['PATH']}", "MUSE_LOG": str(muse_log),
-            "META_API_KEY": "must-not-bill", "CINNAMON_CONFIG_DIR": str(tmp / "muse-config")}
+            "META_API_KEY": "must-not-bill", "SAIREN_CONFIG_DIR": str(tmp / "muse-config")}
 def muse_run(*args, stdin=None, environ=None):
-    return subprocess.run([CINNAMON, *args], cwd=tmp, env=environ or muse_env, input=stdin,
+    return subprocess.run([SAIREN, *args], cwd=tmp, env=environ or muse_env, input=stdin,
                           capture_output=True, text=True, timeout=20)
 def muse_calls():
     return [json.loads(line) for line in muse_log.read_text().splitlines()] if muse_log.exists() else []
@@ -4730,14 +4778,14 @@ check("muse gets the prompt without the billed key",
       and muse_calls()[0][2].endswith("read it") and not muse_calls()[0][3], muse_calls())
 # Muse's own prompt tells it to draw with text characters, since it can't
 # know this transcript renders Mermaid. Without this it hand-draws boxes.
-check("muse knows the transcript draws mermaid, without cinnamon's tools",
+check("muse knows the transcript draws mermaid, without sairen's tools",
       "```mmd works too" in muse_calls()[0][2] and "Don't hand-draw" in muse_calls()[0][2]
       and "execute's optional mmd" not in muse_calls()[0][2], muse_calls()[0][2])
-# A marker is plain text, so a pasted transcript can quote cinnamon's own
+# A marker is plain text, so a pasted transcript can quote sairen's own
 # example and name a file that never existed here. The readable picture
 # still goes, the missing and corrupt ones just warn, and the turn runs
 # instead of dying on --image and failing again on every `.` resend.
-image_dir = Path(env["XDG_STATE_HOME"]) / "cinnamon" / "images"
+image_dir = Path(env["XDG_STATE_HOME"]) / "sairen" / "images"
 image_dir.mkdir(parents=True, exist_ok=True)
 real_image = image_dir / "1111111111111111.png"
 real_image.write_bytes(png)
@@ -4768,10 +4816,10 @@ folder_trust("add", muse_env)
 muse_log.unlink()
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 90, 0, 0))
-proc = spawn_tty(slave, [CINNAMON], muse_env)
+proc = spawn_tty(slave, [SAIREN], muse_env)
 os.close(slave)
 screen = Screen(20, 90)
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("first question\r")
 lines = pump("Muse answer.")
 check("the TUI shows what muse ran", any("Read the data file" in x for x in screen.scrollback + lines)
@@ -4906,9 +4954,9 @@ say("result", {"conversation_id": cid, "status": "SUCCESS", "response": "Agy ans
 (agy_bin / "agy").chmod(0o755)
 agy_log = tmp / "agy.log"
 agy_env = {**env, "PATH": f"{agy_bin}:{env['PATH']}", "AGY_LOG": str(agy_log),
-           "CINNAMON_CONFIG_DIR": str(tmp / "agy-config")}
+           "SAIREN_CONFIG_DIR": str(tmp / "agy-config")}
 def agy_run(*args, environ=None):
-    return subprocess.run([CINNAMON, *args], cwd=tmp, env=environ or agy_env, stdin=subprocess.DEVNULL,
+    return subprocess.run([SAIREN, *args], cwd=tmp, env=environ or agy_env, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=20)
 def agy_calls():
     return [json.loads(line) for line in agy_log.read_text().splitlines()] if agy_log.exists() else []
@@ -4916,10 +4964,10 @@ r = agy_run("login", "antigravity")
 check("antigravity signs in through agy", r.returncode == 0 and "Opening the browser" in r.stdout
       and "Signed in to Antigravity" in r.stdout, (r.stdout, r.stderr))
 check("antigravity lists each model once", agy_run("models", "antigravity").stdout == "gemini-4-carbon\nclaude-opus-5-5\n")
-r = agy_run("models", "--cinnamon-levels", "antigravity")
+r = agy_run("models", "--sairen-levels", "antigravity")
 check("the picker gets each antigravity model's levels",
       r.stdout == "gemini-4-carbon\tlow,medium\nclaude-opus-5-5\thigh\n", (r.stdout, r.stderr))
-r = agy_run("--cinnamon-plan", "antigravity")
+r = agy_run("--sairen-plan", "antigravity")
 check("agy's two sets of limits stay apart", {(w["scope"], w["used"]) for w in json.loads(r.stdout)["windows"]} >= {("all", 60), ("others", 0)}, (r.stdout, r.stderr))
 r = agy_run("--json", "-p", "read it")
 events = [json.loads(line) for line in r.stdout.splitlines()]
@@ -4956,10 +5004,10 @@ def agy_tty(*args):
     global proc, screen, master
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-    proc = spawn_tty(slave, [CINNAMON, *args], agy_env)
+    proc = spawn_tty(slave, [SAIREN, *args], agy_env)
     os.close(slave)
     screen = Screen(24, 100)
-    pump("Ask cinnamon…")
+    pump("Ask sairen…")
 def agy_seen(key):
     return [c for c in agy_calls() if key in c]
 def agy_until(ready):
@@ -5001,10 +5049,10 @@ check("one agy process and conversation carry the session, and only news is sent
       len(asked) == 4 and len({c["pid"] for c in asked}) == 1 and len({c["sid"] for c in asked}) == 1
       and asked[1]["prompt"] == "permit second" and asked[0]["settings"] == {"model": "gemini-4-carbon"}, asked)
 start = agy_seen("init")[0]
-check("cinnamon names itself to agy, which approves everything by default", start["args"] == ["acp", "--dangerously-skip-permissions"]
-      and start["init"]["clientInfo"]["name"] == "cinnamon" and "_meta" not in start["init"]
+check("sairen names itself to agy, which approves everything by default", start["args"] == ["acp", "--dangerously-skip-permissions"]
+      and start["init"]["clientInfo"]["name"] == "sairen" and "_meta" not in start["init"]
       and agy_seen("new")[0]["new"]["mcpServers"] == [], start)
-check("cinnamon tells agy it takes questions as forms", start["init"]["clientCapabilities"] == {"elicitation": {"form": {}}}, start)
+check("sairen tells agy it takes questions as forms", start["init"]["clientCapabilities"] == {"elicitation": {"form": {}}}, start)
 def agy_ask(prompt, *steps, ends="Heard you."):
     before = len(agy_seen("form"))
     send(prompt + "\r")
@@ -5056,7 +5104,7 @@ shown = [x for x in screen.scrollback + lines if "left" in x or "tokens" in x an
 check("/context shows agy's own count and /usage its plan limits", any("18k of 1m tokens" in x for x in shown)
       and any("40% left · refreshes in 3 days, 2 hours" in x for x in shown) and any("100% left" in x for x in shown), shown[-30:])
 send(b"\x1b")
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("vanish now\r")
 pump("agy stopped before the turn was complete")
 pump(settle=.5)
@@ -5105,7 +5153,7 @@ send("/exit\r")
 check("the antigravity session exits cleanly", proc.wait(timeout=5) == 0)
 deadline = time.time() + 5
 while Path(f"/proc/{pid}").exists() and "Z" not in Path(f"/proc/{pid}/stat").read_text() and time.time() < deadline: time.sleep(.05)
-check("agy ends with cinnamon", not Path(f"/proc/{pid}").exists() or ") Z" in Path(f"/proc/{pid}/stat").read_text())
+check("agy ends with sairen", not Path(f"/proc/{pid}").exists() or ") Z" in Path(f"/proc/{pid}/stat").read_text())
 
 # Live m.todo panel, /todo toggle mid-turn, resize compaction, persistence,
 # settling to a single line, and /new reset.
@@ -5133,7 +5181,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("start tasks\r")
 lines = pump("Add refresh")
 # The progress line is the frame's bottom edge, so the composer sits
@@ -5166,7 +5214,7 @@ proc.send_signal(signal.SIGWINCH)
 lines = pump("Tasks 1/3")
 check("short screen compacts the task panel cleanly",
       any("Tasks 1/3 · Add refresh" in x for x in lines)
-      and any("Ask cinnamon…" in x for x in lines)
+      and any("Ask sairen…" in x for x in lines)
       and any(" 1/3 · 33% ─╯" in x for x in lines),
       lines)
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
@@ -5200,7 +5248,7 @@ check("the todo session exits cleanly", proc.wait(timeout=5) == 0)
 
 # Driving a browser shows above the composer: what it does, then where. The
 # stand-in below answers on the socket the browser extension's host opens.
-browser_dir = tmp / "state/cinnamon/browser"
+browser_dir = tmp / "state/sairen/browser"
 browser_dir.mkdir(parents=True, exist_ok=True)
 browser_click = threading.Event()
 browser_read = threading.Event()
@@ -5217,6 +5265,9 @@ def fake_browser():
             head = conn.recv(4)
             if len(head) < 4: continue
             args = json.loads(conn.recv(struct.unpack("<I", head)[0]))
+            # The extension unwraps the agent's ownership prefix before dispatch.
+            if args[0] == "as":
+                args = args[2:]
             page = "\ntab 7: My Shop http://shop.test/cart?token=sekrit"
             if args[0] == "click": browser_click.wait(8)
             said = {"open": "opened" + page, "type": 'filled [2 text "Email"]' + page,
@@ -5242,7 +5293,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(18, 80)
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("buy it\r")
 lines = pump("clicking control 3")
 at = next(i for i, x in enumerate(lines) if "clicking control 3" in x)
@@ -5279,7 +5330,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(18, 80)
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("release it\r")
 lines = pump("2 running")
 check("independent tasks are in progress together",
@@ -5325,7 +5376,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("run parent\r")
 deadline = time.time() + 10
 while not (tmp / "todo-int").exists() and time.time() < deadline:
@@ -5411,7 +5462,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(20, 80)
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("ask me\r")
 lines = pump("Which release should I prepare?")
 check("m.ask stays at the bottom of the terminal",
@@ -5427,7 +5478,7 @@ lines = pump("Release done.")
 check("a choice resumes the same script and answering time doesn't time it out",
       "selected=preview" in ask_tools()[-1]
       and any("› preview" in x for x in screen.scrollback + lines)
-      and any("Ask cinnamon…" in x for x in lines),
+      and any("Ask sairen…" in x for x in lines),
       (ask_tools(), lines, screen.scrollback))
 
 send("color\r")
@@ -5528,15 +5579,15 @@ exited = proc.wait(timeout=5)
 check("the queued /exit runs after the answered turn",
       "last=keep" in ask_tools()[-1] and exited == 0, ask_tools())
 
-# A dead sign-in must not keep cinnamon from opening: /login is the fix, and
+# A dead sign-in must not keep sairen from opening: /login is the fix, and
 # the same session has to pick the new credential up.
 dead_dir = tmp / "dead-config"
 dead_dir.mkdir()
 (dead_dir / "auth.json").write_text(json.dumps({"default": "claude", "providers": {
     "claude": {"type": "oauth", "access": "dead", "expires": 1},
     "groq": {"type": "api_key", "key": "dead-key", "base_url": mock.url, "model": "mock-1"}}}))
-dead_env = {**settings_env, "CINNAMON_CONFIG_DIR": str(dead_dir)}
-for name in ("CINNAMON_PROVIDER", "CINNAMON_MODEL", "CINNAMON_BASE_URL", "CINNAMON_API_KEY"):
+dead_env = {**settings_env, "SAIREN_CONFIG_DIR": str(dead_dir)}
+for name in ("SAIREN_PROVIDER", "SAIREN_MODEL", "SAIREN_BASE_URL", "SAIREN_API_KEY"):
     dead_env.pop(name, None)
 r = configured("-p", "hi", stdin="", environ=dead_env)
 check("a dead sign-in still fails a one-shot run",
@@ -5545,7 +5596,7 @@ folder_trust("add", dead_env)
 mock.reset([reply("Back online.")])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-proc = spawn_tty(slave, [CINNAMON, "first prompt"], environ=dead_env)
+proc = spawn_tty(slave, [SAIREN, "first prompt"], environ=dead_env)
 os.close(slave)
 buf = b""
 opened = read_until("Type /login to sign in")
@@ -5557,7 +5608,7 @@ blocked_requests = len(mock.requests)
 send("/login\r")
 read_until("Choose a provider to sign in to")
 send("groq")       # which has a saved key
-read_until("1 of 40")
+read_until(f"1 of {len(expected_providers)}")
 send("\r")
 read_until("Paste or type the API key")
 send("live-key\r")
@@ -5575,7 +5626,7 @@ collect(.2)
 send("hello again\r")
 read_until("Back online.")
 send("/exit\r")
-check("cinnamon opens with a dead sign-in and /login reconnects the session",
+check("sairen opens with a dead sign-in and /login reconnects the session",
       proc.wait(timeout=5) == 0 and b"sign-in expired" in opened
       and blocked_requests == 0 and len(mock.requests) == 1
       and mock.requests[0][1].get("Authorization") == "Bearer live-key"
@@ -5589,7 +5640,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("go\r")
 read_until("Rate limited, retrying in")
 send("draft kept")
@@ -5616,7 +5667,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(30, 100)
-pump("Ask cinnamon…")
+pump("Ask sairen…")
 send("/goal tidy up\r")
 lines = pump("Goal done in 2 turns.")
 nudged = [json.dumps(b["messages"][-1]) for b, _ in mock.requests]
@@ -5659,7 +5710,7 @@ def goal_prompt(i):
     return mock.requests[i][0]["messages"][-1]["content"]
 
 
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/goal\r")
 read_until("No goal.")
 check("/goal alone costs no request", not mock.requests, mock.requests)
@@ -5722,7 +5773,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("/autoresearch\r")
 read_until("No autoresearch.")
 check("/autoresearch alone costs no request", not mock.requests, mock.requests)
@@ -5757,7 +5808,7 @@ proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
 read_until("plugin broken skipped")
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 for spelling in ("./extensions", "/extensions"):
     send(spelling + "\r")
     read_until("Extensions")
@@ -5779,7 +5830,7 @@ check("a session with plugins exits cleanly", proc.wait(timeout=5) == 0)
 
 # --- Messages between agents --------------------------------------------------
 def inbox_cli(*args, stdin=""):
-    return subprocess.run([CINNAMON, "inbox", *args], cwd=tmp, env=env, input=stdin,
+    return subprocess.run([SAIREN, "inbox", *args], cwd=tmp, env=env, input=stdin,
                           capture_output=True, text=True, timeout=10)
 
 
@@ -5790,7 +5841,7 @@ def headless(prompt):
 # A busy agent gets a message with its next request, and wait stops for one.
 mock.reset([
     execute("i1", "m.inbox name 'Parser rewrite' 'Splitting the lexer'\nm.inbox list\n"
-                  "(sleep .3; env -u CINNAMON_AGENT_ID \"$__cinnamon_exe\" inbox send parser-rewrite 'from a shell') >/dev/null &\n"
+                  "(sleep .3; env -u SAIREN_AGENT_ID \"$__sairen_exe\" inbox send parser-rewrite 'from a shell') >/dev/null &\n"
                   "m.inbox wait 5"),
     reply("Got it."),
 ])
@@ -5810,7 +5861,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("please fix the auth refresh\r")
 read_until("Ready.")
 collect(.3)
@@ -5826,7 +5877,7 @@ r = headless("tell the other agent")
 shown = read_until("📬") + read_until("LEXER_SPLIT > Token.kind is now Token.tag …")
 shown += read_until("Mail handled.")
 wait_requests(3)
-got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another cinnamon agent" in b["messages"][-1]["content"]]
+got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another sairen agent" in b["messages"][-1]["content"]]
 check("a message starts a turn in an idle session",
       r.returncode == 0 and len(got) == 1 and "lexer-split (id " in got[0]
       and got[0].endswith("Token.kind is now Token.tag\n\nThe parser moved with it.")
@@ -5869,7 +5920,7 @@ r = muse_run("-p", "inbox-self-test")
 calls = muse_calls()[before:]
 check("a headless muse-code agent names itself and reads its mail",
       r.returncode == 0 and len(calls) == 2
-      and '"$CINNAMON_EXE" inbox name' in calls[0][2] and "never poll" in calls[0][2]
+      and '"$SAIREN_EXE" inbox name' in calls[0][2] and "never poll" in calls[0][2]
       and calls[0][4].isdigit() and calls[0][5].endswith("/exe")
       and calls[1][2].endswith("shell mail while busy") and calls[0][0] == calls[1][0],
       (r.returncode, r.stderr, calls))
@@ -5881,7 +5932,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask cinnamon…")
+read_until("Ask sairen…")
 send("please fix the auth refresh\r")
 read_until("Ready again.")
 collect(.3)
@@ -5892,7 +5943,7 @@ read_until("MUSE_LEXER_SPLIT > Token.tag from Muse")
 read_until("Muse mail handled.")
 got = mock.requests[-1][0]["messages"][-1]["content"]
 check("a muse-code agent's message carries its name and a way back",
-      r.returncode == 0 and "another cinnamon agent, muse-lexer-split (id " in got
+      r.returncode == 0 and "another sairen agent, muse-lexer-split (id " in got
       and "use m.inbox send " in got and got.endswith("Token.tag from Muse"), (r.stderr, got))
 collect(.3)
 send("/quit\r")
@@ -5903,18 +5954,21 @@ check("both sessions leave nothing behind",
 # A terminal with graphics placeholders gets the provider's logo and a
 # readable model name; the exact ID stays in /model, and a plain terminal
 # never sees an image transmission at all.
+footer_config = tmp / "footer-config"
+footer_config.mkdir()
+(footer_config / "auth.json").write_text(json.dumps({"default": "anthropic", "providers": {
+    "anthropic": {"type": "api_key", "key": "fake", "base_url": mock.url}}}))
 for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-    graphics_env = {**env, "TERM": term, "ANTHROPIC_API_KEY": "fake",
-                    "CINNAMON_CONFIG_DIR": str(tmp / "footer-config")}
+    graphics_env = {**env, "TERM": term, "SAIREN_CONFIG_DIR": str(footer_config)}
     folder_trust("add", graphics_env)
     graphics_env.pop("TMUX", None)
-    proc = spawn_tty(slave, [CINNAMON, "--provider", "anthropic", "--model", "claude-opus-5-6"],
+    proc = spawn_tty(slave, [SAIREN, "--provider", "anthropic", "--model", "claude-opus-5-6"],
                      environ=graphics_env)
     os.close(slave)
     buf = b""
-    startup = read_until("Ask cinnamon…") + collect(.2)
+    startup = read_until("Ask sairen…") + collect(.2)
     if drawn:
         check("ghostty footer draws the logo beside a readable name",
               b"\x1b_Ga=T,U=1,q=2,f=32,s=64,v=64,c=2,r=1,i=" in startup

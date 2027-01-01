@@ -706,7 +706,7 @@ pub const Project = struct {
         const f = p.functions.items[m.at];
         const home = p.files.items[f.file];
         var out: std.ArrayList(u8) = .empty;
-        try out.print(p.a, "\n[cinnamon: Similar existing code: {f}:{d} {s}{s}", .{ std.json.fmt(home.path, .{}), f.line, f.name, if (f.public) "" else " (private there)" });
+        try out.print(p.a, "\n[sairen: Similar existing code: {f}:{d} {s}{s}", .{ std.json.fmt(home.path, .{}), f.line, f.name, if (f.public) "" else " (private there)" });
         var used: usize = 0;
         var tested: ?Str = null;
         // A file with its own function of that name is calling that one.
@@ -1135,7 +1135,7 @@ test "an existing helper is named with who uses and tests it" {
     try f.put("billing.py", "from net.retry import with_retry\nwith_retry(charge)\n");
     try f.put("tests/test_retry.py", "def test_it():\n    with_retry(flaky)\n");
     var s: Similar = .{};
-    try testing.expectEqualStrings("\n[cinnamon: Similar existing code: \"net/retry.py\":3 with_retry, used in \"billing.py\", tested in \"tests/test_retry.py\". Reuse it if it fits.]", try f.note(&s, "api/client.py", "retry_call"));
+    try testing.expectEqualStrings("\n[sairen: Similar existing code: \"net/retry.py\":3 with_retry, used in \"billing.py\", tested in \"tests/test_retry.py\". Reuse it if it fits.]", try f.note(&s, "api/client.py", "retry_call"));
     // Not when the model wrote that one too, in the same turn.
     s.observe("defined\t1\t0\tnet/retry.py\twith_retry", 0);
     try testing.expectEqualStrings("", try f.note(&s, "api/client.py", "retry_call"));

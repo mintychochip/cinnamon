@@ -116,7 +116,7 @@ pub const Loader = struct {
             if (plan.fresh(self.started) or within(self.started, plan.tried, retry_ms)) continue;
             asked = true;
             plan.tried = self.started;
-            slot.* = Job.start(gpa, io, env, &.{ "--cinnamon-plan", id }) catch {
+            slot.* = Job.start(gpa, io, env, &.{ "--sairen-plan", id }) catch {
                 plan.problem = "couldn't be asked";
                 continue;
             };
@@ -254,7 +254,7 @@ fn write(arena: Allocator, io: Io, file: ?[]const u8, plans: []const Plan) void 
     config_file.save(io, file orelse return, text) catch {};
 }
 
-/// `--cinnamon-plan ID`: asks one provider and prints a `Plan` as JSON.
+/// `--sairen-plan ID`: asks one provider and prints a `Plan` as JSON.
 pub fn print(a: *auth.Auth, id: []const u8, out: *Io.Writer) !u8 {
     const def = auth.find(id) orelse return 2;
     var plan = ask(a, def) catch |err| switch (err) {

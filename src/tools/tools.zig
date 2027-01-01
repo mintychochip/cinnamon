@@ -26,10 +26,10 @@ pub const natives = [_]struct {
 }{
     .{
         .usage = "read({path, offset?, limit?, hash?})",
-        .contract = "text from 1-based offset; up to 2000 lines/50KB; hash:true adds LINE#hhhh anchors for patch; cinnamon remembers the lines, so a later change to them arrives as a diff",
+        .contract = "text from 1-based offset; up to 2000 lines/50KB; hash:true adds LINE#hhhh anchors for patch; sairen remembers the lines, so a later change to them arrives as a diff",
         .example = "read({\"path\":\"README.md\",\"offset\":1,\"limit\":20})",
         .concepts = "inspect view show display open peek preview contents examine fetch load cat head tail lines page",
-        .tool = .{ .name = "read", .description = "Read a text file. Returns at most 2000 lines or 50KB; continue with offset. Set hash: true to include LINE#hhhh anchors for patch. Cinnamon remembers lines read here and reports later changes as a diff.", .parameters =
+        .tool = .{ .name = "read", .description = "Read a text file. Returns at most 2000 lines or 50KB; continue with offset. Set hash: true to include LINE#hhhh anchors for patch. Sairen remembers lines read here and reports later changes as a diff.", .parameters =
         \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"First line, 1-based"},"limit":{"type":"integer","description":"Maximum lines"},"hash":{"type":"boolean","description":"Include LINE#hhhh anchors for patch"}},"required":["path"]}
         },
     },
@@ -383,7 +383,7 @@ pub fn shellWithWorker(arena: Allocator, io: Io, prelude: []const u8, command: [
 pub fn runSandboxedTool(arena: Allocator, io: Io, tool_name: []const u8, tool_args: []const []const u8, stdin_data: []const u8, ui: ?ShellUi) !Result {
     const sandbox_exec = "exec 3>&250 2>&1 250>&-\nprintf '%s\\n' \"$1\" >&3\nshift\nexec \"$@\"\n";
     var raw_argv: std.ArrayList([]const u8) = .empty;
-    try raw_argv.appendSlice(arena, &.{ platform.bash(io), "-c", sandbox_exec, "_", sandbox.started, sandbox.exe_path, "--cinnamon-tool", tool_name });
+    try raw_argv.appendSlice(arena, &.{ platform.bash(io), "-c", sandbox_exec, "_", sandbox.started, sandbox.exe_path, "--sairen-tool", tool_name });
     try raw_argv.appendSlice(arena, tool_args);
     const hooks = ui orelse ShellUi{};
     var tries: usize = 1;
@@ -503,13 +503,13 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
     // On its own line so that a syntax error in the command is captured too.
     // A composer means a user is there, which is the whole licence `m.ask`
     // needs; headless and subagent scripts never get the flag.
-    const script = try std.mem.concat(arena, u8, &.{ if (sandbox.active != null) sandbox.redirect else "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__cinnamon_interactive=1\n" else "", if (sandbox.network != null) sandbox.git_function else "", prelude, command });
+    const script = try std.mem.concat(arena, u8, &.{ if (sandbox.active != null) sandbox.redirect else "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__sairen_interactive=1\n" else "", if (sandbox.network != null) sandbox.git_function else "", prelude, command });
     try secrets.learn(arena, command);
     try sandbox.settle(arena, io);
     const guard_tier: ?memguard.Tier = if (worker != null) .tier1 else null;
     var mem = if (hooks.memguard) memguard.begin(io, secrets.environment(), command, nowMs(), guard_tier) else memguard.Guard{};
     defer _ = mem.finish(io);
-    const base_argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe| &.{ exe, "--cinnamon-tool", "shell-native", command, script } else &.{ platform.bash(io), "-c", script });
+    const base_argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe| &.{ exe, "--sairen-tool", "shell-native", command, script } else &.{ platform.bash(io), "-c", script });
     var child = try std.process.spawn(io, .{
         .argv = try mem.wrapArgv(arena, base_argv),
         .environ_map = secrets.environment(),

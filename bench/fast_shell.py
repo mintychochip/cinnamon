@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check real Bash output/status, then alternate stock and fast cinnamon preludes."""
+"""Check real Bash output/status, then alternate stock and fast sairen preludes."""
 import argparse
 import os
 from pathlib import Path
@@ -10,15 +10,15 @@ import tempfile
 import time
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('binary', type=Path, nargs='?', default=Path('zig-out/bin/cinnamon'))
-parser.add_argument('--baseline', type=Path, help='also verify and time an earlier cinnamon binary instead of timing stock')
+parser.add_argument('binary', type=Path, nargs='?', default=Path('zig-out/bin/sairen'))
+parser.add_argument('--baseline', type=Path, help='also verify and time an earlier sairen binary instead of timing stock')
 parser.add_argument('--rounds', type=int, default=7)
 parser.add_argument('--repeat', type=int, default=40, help='calls per shell; 1 includes startup per operation')
 parser.add_argument('--check', action='store_true', help='parity only')
 args = parser.parse_args()
 exe = str(args.binary.resolve())
 env = dict(os.environ, LC_ALL='C.UTF-8', PATH='/usr/bin:/bin')
-for key in ('BASH_ENV', 'POSIXLY_CORRECT', 'QUOTING_STYLE', 'LOCPATH', '_POSIX2_VERSION', 'CINNAMON_FAST_SHELL'):
+for key in ('BASH_ENV', 'POSIXLY_CORRECT', 'QUOTING_STYLE', 'LOCPATH', '_POSIX2_VERSION', 'SAIREN_FAST_SHELL'):
     env.pop(key, None)
 
 cases = {
@@ -57,8 +57,8 @@ extra = [
 
 
 def prelude(script, fast, worker=None, binary=exe):
-    return subprocess.check_output([binary, '--cinnamon-tool', 'shell-prelude', worker or binary, script],
-                                   env=dict(env, CINNAMON_FAST_SHELL=str(int(fast))), text=True)
+    return subprocess.check_output([binary, '--sairen-tool', 'shell-prelude', worker or binary, script],
+                                   env=dict(env, SAIREN_FAST_SHELL=str(int(fast))), text=True)
 
 
 def run(script, capture=True):
@@ -101,7 +101,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if run(probe)[0] != 1:
             raise SystemExit(f"{name}: wrapper not reached")
         command, *argv = shlex.split(script)
-        worker = shlex.join([exe, '--cinnamon-tool', 'shell-' + command, *argv])
+        worker = shlex.join([exe, '--sairen-tool', 'shell-' + command, *argv])
         if run(worker) != run(script):
             raise SystemExit(f'{name}: native path did not match')
     for name in ('basename', 'dirname'):

@@ -1,58 +1,115 @@
-//! Two dots chasing around a tilted orbit beside a running task. They grow
-//! and brighten as they pass in front, and shrink behind. Each step is a
-//! small SVG drawn as a two-cell terminal image. The terminal keeps them
-//! all, so a tick only names a different one.
-
+//! Live marks are selected locally from the same labels the terminal shows.
+//! No inspection of model reasoning, file contents, or raw tool arguments.
 const std = @import("std");
+
 const tui = @import("tui");
 
-pub const step_ms = 40;
-/// Half a turn, where each dot reaches the other's place and the loop
-/// closes. A full turn takes 1.2 seconds.
-const count = 15;
+const art = @import("motion_art.zig");
+pub const Motion = art.Motion;
 
-pub const frames: [count][]const u8 = blk: {
-    @setEvalBranchQuota(200_000);
-    var all: [count][]const u8 = undefined;
-    for (&all, 0..) |*source, i| {
-        var dots: []const u8 = "";
-        for (0..2) |dot| {
-            const turn = (@as(f64, @floatFromInt(dot)) + @as(f64, @floatFromInt(i)) / count) / 2 * 2 * std.math.pi;
-            const front = (1 + @sin(turn)) / 2;
-            // Tenths of a pixel. The space on the right is the gap before
-            // the task's name.
-            dots = dots ++ std.fmt.comptimePrint("<circle cx=\"{d}\" cy=\"{d}\" r=\"{d}\" fill-opacity=\"0.{d}\"/>", .{
-                whole(270 + 200 * @cos(turn)), whole(320 + 105 * @sin(turn)), whole(48 + 42 * front), whole(45 + 54 * front),
-            });
+pub const step_ms = 40;
+
+/// One stable slot per requested frame. Rasterizing on demand avoids a burst
+/// of uploads on every change of activity. No frames are allocated for plain
+/// terminals; even a full set of loops is bounded by the artwork's lengths.
+pub const Cache = struct {
+    loops: [std.enums.values(Motion).len][]?tui.Picture = @splat(&.{}),
+
+    pub fn deinit(self: *Cache, gpa: std.mem.Allocator) void {
+        for (self.loops) |loop| {
+            for (loop) |*slot| if (slot.*) |*p| p.deinit();
+            gpa.free(loop);
         }
-        source.* = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 640\">" ++
-            "<ellipse cx=\"270\" cy=\"320\" rx=\"200\" ry=\"105\" fill=\"none\" stroke=\"#e8825f\" stroke-opacity=\"0.24\" stroke-width=\"22\"/>" ++
-            "<g fill=\"#e8825f\">" ++ dots ++ "</g></svg>";
     }
-    break :blk all;
+
+    pub fn frame(self: *Cache, gpa: std.mem.Allocator, motion: Motion, elapsed: i64) !?*tui.Picture {
+        const loop = &self.loops[@backingInt(motion)];
+        if (loop.len == 0) {
+            loop.* = try gpa.alloc(?tui.Picture, art.count(motion));
+            @memset(loop.*, null);
+        }
+        const i = @as(usize, @intCast(@max(0, elapsed))) / step_ms % loop.len;
+        const slot = &loop.*[i];
+        if (slot.* == null) {
+            var buf: [2048]u8 = undefined;
+            var w = std.Io.Writer.fixed(&buf);
+            try art.draw(&w, motion, i);
+            slot.* = try tui.Pictures.renderIcon(gpa, w.buffered(), 32);
+        }
+        return if (slot.*) |*picture| picture else null;
+    }
 };
 
-fn whole(comptime value: f64) u32 {
-    return @intFromFloat(@round(value));
-}
+const verbs = std.StaticStringMap(Motion).initComptime(.{
+    .{ "think", .thinking },         .{ "consider", .pondering },        .{ "ponder", .pondering },
+    .{ "brainstorm", .idea },        .{ "design", .idea },               .{ "plan", .planning },
+    .{ "todo", .planning },          .{ "compare", .comparing },         .{ "diff", .comparing },
+    .{ "decide", .deciding },        .{ "choose", .deciding },           .{ "investigate", .investigating },
+    .{ "find", .investigating },     .{ "search", .investigating },      .{ "grep", .investigating },
+    .{ "rg", .investigating },       .{ "read", .reading },              .{ "cat", .reading },
+    .{ "scan", .scanning },          .{ "list", .scanning },             .{ "ls", .scanning },
+    .{ "explore", .scanning },       .{ "browse", .browsing },           .{ "browser", .browsing },
+    .{ "web_search", .browsing },    .{ "inspect", .inspecting },        .{ "examine", .inspecting },
+    .{ "trace", .tracing },          .{ "log", .tracing },               .{ "code", .coding },
+    .{ "write", .coding },           .{ "implement", .coding },          .{ "add", .coding },
+    .{ "edit", .editing },           .{ "patch", .editing },             .{ "update", .editing },
+    .{ "change", .editing },         .{ "type", .typing },               .{ "draft", .typing },
+    .{ "document", .typing },        .{ "run", .running },               .{ "build", .building },
+    .{ "compile", .building },       .{ "make", .building },             .{ "refactor", .refactoring },
+    .{ "rename", .refactoring },     .{ "move", .refactoring },          .{ "test", .testing },
+    .{ "tests", .testing },          .{ "pytest", .testing },            .{ "debug", .debugging },
+    .{ "fix", .debugging },          .{ "reproduce", .debugging },       .{ "review", .reviewing },
+    .{ "audit", .reviewing },        .{ "check", .verifying },           .{ "verify", .verifying },
+    .{ "validate", .verifying },     .{ "retry", .retrying },            .{ "wait", .waiting },
+    .{ "ask", .waiting },            .{ "delegate", .delegating },       .{ "agent", .delegating },
+    .{ "batch", .delegating },       .{ "collaborate", .collaborating }, .{ "inbox", .collaborating },
+    .{ "parallel", .collaborating }, .{ "merge", .merging },             .{ "integrate", .merging },
+    .{ "save", .saving },            .{ "commit", .saving },             .{ "polish", .polishing },
+    .{ "format", .polishing },       .{ "fmt", .polishing },             .{ "finish", .polishing },
+    .{ "considering", .thinking },   .{ "weighing", .pondering },        .{ "brainstorming", .idea },
+    .{ "mapping", .planning },       .{ "choosing", .deciding },         .{ "searching", .investigating },
+    .{ "listing", .scanning },       .{ "web", .browsing },              .{ "following", .tracing },
+    .{ "writing", .coding },         .{ "updating", .editing },          .{ "drafting", .typing },
+    .{ "moving", .refactoring },     .{ "isolating", .debugging },       .{ "checking", .verifying },
+    .{ "assigning", .delegating },   .{ "combining", .merging },         .{ "finishing", .polishing },
+});
 
-pub fn at(elapsed: i64) usize {
-    return @intCast(@mod(@divFloor(elapsed, step_ms), count));
-}
-
-test "every step draws and differs from the next, around the loop" {
-    const t = std.testing;
-    var pictures = tui.Pictures.init(t.allocator, true);
-    defer pictures.deinit();
-    for (frames, 0..) |source, i| {
-        const now = (try pictures.icon(source)).?;
-        const next = (try pictures.icon(frames[(i + 1) % count])).?;
-        try t.expect(!std.mem.eql(u8, now.raster.rgba, next.raster.rgba));
-        // The gap before the name stays clear.
-        const r = now.raster;
-        for (0..r.height) |y| for (r.width * 9 / 10..r.width) |x| try t.expectEqual(0, r.rgba[(y * r.width + x) * 4 + 3]);
+/// Prefer the leading verb over incidental words in paths or prose. Look
+/// through common command wrappers such as `zig build test` and `m.verify`.
+pub fn label(text: []const u8) ?Motion {
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n:()");
+    var fallback: ?Motion = null;
+    for (0..5) |_| {
+        const raw = words.next() orelse break;
+        var buf: [24]u8 = undefined;
+        if (raw.len > buf.len) break;
+        const lower = std.ascii.lowerString(&buf, raw);
+        const word = std.mem.cutPrefix(u8, lower, "m.") orelse lower;
+        if (std.mem.eql(u8, word, "git") or std.mem.eql(u8, word, "zig") or std.mem.eql(u8, word, "cargo") or
+            std.mem.eql(u8, word, "npm") or std.mem.eql(u8, word, "go") or std.mem.eql(u8, word, "vfs")) continue;
+        const action = std.meta.stringToEnum(Motion, word) orelse verbs.get(word) orelse break;
+        if (action != .running and action != .building) return action;
+        fallback = action;
     }
-    try t.expectEqual(0, at(0));
-    try t.expectEqual(1, at(step_ms));
-    try t.expectEqual(0, at(step_ms * count));
+    return fallback;
+}
+
+test "all gallery actions are selectable and cache distinct, reusable frames" {
+    const t = std.testing;
+    var cache: Cache = .{};
+    defer cache.deinit(t.allocator);
+    try t.expectEqual(30, std.enums.values(Motion).len);
+    for (std.enums.values(Motion)) |motion| {
+        try t.expectEqual(motion, label(@tagName(motion)).?);
+        const first = (try cache.frame(t.allocator, motion, 0)).?;
+        const period: i64 = @intCast(art.count(motion) * step_ms);
+        const later = (try cache.frame(t.allocator, motion, @divTrunc(period, 4))).?;
+        try t.expect(!std.mem.eql(u8, first.raster.rgba, later.raster.rgba));
+        try t.expectEqual(first, (try cache.frame(t.allocator, motion, period)).?);
+    }
+    try t.expectEqual(Motion.testing, label("zig build test").?);
+    try t.expectEqual(Motion.verifying, label("m.verify build zig build").?);
+    try t.expectEqual(Motion.reading, label("Read tests/e2e.py").?);
+    try t.expectEqual(Motion.comparing, label("git diff").?);
+    try t.expect(label("some/test/file") == null);
 }

@@ -25,15 +25,15 @@ const Job = @import("../config/settings_job.zig").Job;
 const platform = @import("platform");
 const linux = platform.linux;
 
-pub const variable = "CINNAMON_SPENDING";
-/// What `cmn -p` returns when a limit stopped it.
+pub const variable = "SAIREN_SPENDING";
+/// What `srn -p` returns when a limit stopped it.
 pub const exit_status = 3;
 pub const none = std.math.maxInt(u64);
 
-pub const prefix = "/tmp/cinnamon-spending.";
+pub const prefix = "/tmp/sairen-spending.";
 /// Where a sandbox shows its commands the totals of the run they're part of.
 /// Only root can write there outside one.
-pub const sandbox_prefix = "/run/cinnamon-spending.";
+pub const sandbox_prefix = "/run/sairen-spending.";
 const max_nested = 4;
 const price_wait_ms = 10_000;
 const nano = 1e9;
@@ -186,7 +186,7 @@ fn number(v: std.json.Value, name: []const u8) ?f64 {
     };
 }
 
-/// `--cinnamon-price`: one model's prices from its provider's list.
+/// `--sairen-price`: one model's prices from its provider's list.
 pub fn printPrice(out: *Io.Writer, models: std.json.Value, model: []const u8) !u8 {
     const p = Price.from(auth.modelEntry(models, model) orelse return 1) orelse return 1;
     try out.print("{d} {d} {d} {d} {d}\n", .{ p.prompt, p.completion, p.cache_read, p.cache_write, p.request });
@@ -200,7 +200,7 @@ fn lookUp(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, config: *
     if (!std.mem.eql(u8, config.id, "openrouter") and !std.mem.eql(u8, config.id, "opencode-go")) return null;
     const query = std.json.Stringify.valueAlloc(gpa, auth.WindowQuery.from(config.*), .{}) catch return null;
     defer gpa.free(query);
-    var job = Job.start(gpa, io, env, &.{"--cinnamon-price"}) catch return null;
+    var job = Job.start(gpa, io, env, &.{"--sairen-price"}) catch return null;
     defer job.deinit(gpa, io);
     job.answer(io, query) catch return null;
     const start = Io.Clock.awake.now(io);
@@ -508,7 +508,7 @@ pub const Budget = struct {
         if (b.broken) |why| return why;
         if (b.in_goal and b.goal == null) return "a spending total couldn't be created in /tmp";
         if (config) |c| if (std.mem.eql(u8, c.id, "muse-code") or std.mem.eql(u8, c.id, "antigravity"))
-            return b.say("{s} sends its own requests, so cinnamon can't hold it to a spending limit. Use another provider.", .{c.id});
+            return b.say("{s} sends its own requests, so sairen can't hold it to a spending limit. Use another provider.", .{c.id});
         var i: usize = 0;
         while (b.at(i)) |l| : (i += 1) {
             const r = l.read(b.io) catch return "the spending total can't be read";
@@ -517,7 +517,7 @@ pub const Budget = struct {
                 return b.explain(&r, l.ours, i == b.count);
             }
             if (r.max_cost != none) if (config) |c| if (!b.priced(l, &r, c))
-                return b.say("a cost limit needs the model's price, and cinnamon has none for {s}/{s}. Use a token limit instead: --limit-tokens N with --limit-cost none.", .{ c.id, c.model });
+                return b.say("a cost limit needs the model's price, and sairen has none for {s}/{s}. Use a token limit instead: --limit-tokens N with --limit-cost none.", .{ c.id, c.model });
         }
         return null;
     }

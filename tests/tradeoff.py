@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for `cinnamon --cinnamon-tool tradeoff` (`m.tradeoff`).
+"""Integration tests for `sairen --sairen-tool tradeoff` (`m.tradeoff`).
 
 Exercises CLI invocation, verdicts, noise bands, weights, correlation
 deduplication, 3-cycle dominance protection, chart capping, option parsing,
@@ -14,15 +14,15 @@ import tempfile
 
 
 def find_binary():
-    raw = os.environ.get('CINNAMON_BIN') or (
-        sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon'
+    raw = os.environ.get('SAIREN_BIN') or (
+        sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen'
     )
     return str(Path(raw).resolve())
 
 
 def run_tradeoff(binary, *args, stdin_text=None):
     return subprocess.run(
-        [binary, '--cinnamon-tool', 'tradeoff', *args],
+        [binary, '--sairen-tool', 'tradeoff', *args],
         input=stdin_text,
         capture_output=True,
         text=True,

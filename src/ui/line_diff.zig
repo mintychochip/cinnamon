@@ -28,6 +28,7 @@ pub const Pairs = struct {
         var added: usize = 0;
         var it = lines;
         while (it.next()) |line| {
+            if (line.len == 0 or (line[0] != '-' and line[0] != '+')) continue;
             const side, const count = if (line[0] == '-') .{ &olds, &removed } else .{ &news, &added };
             if (count.* < max_lines) side[count.*] = line[1..];
             count.* += 1;

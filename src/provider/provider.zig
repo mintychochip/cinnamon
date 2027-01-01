@@ -131,7 +131,7 @@ pub const Reply = struct {
 
     /// Output tokens known so far: the provider's count when it has
     /// reported one, otherwise an estimate from the streamed bytes.
-    /// Four bytes a token matches the estimate the rest of cinnamon uses.
+    /// Four bytes a token matches the estimate the rest of sairen uses.
     pub fn liveTokens(r: *const Reply) ?u64 {
         if (r.tokens.output) |n| if (n > 0) return n;
         return if (r.generated > 0) @intCast((r.generated + 3) / 4) else null;
@@ -336,7 +336,7 @@ pub const Reply = struct {
                 // The finished item carries the encrypted content, and
                 // with store:false nothing else brings the reasoning
                 // back. It goes into the history exactly as it arrived,
-                // since cinnamon doesn't know which of its fields the
+                // since sairen doesn't know which of its fields the
                 // backend checks.
                 if (done) {
                     seg.text.clearRetainingCapacity();
@@ -593,7 +593,7 @@ const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 /// dead for as long as the network stalls. This is the client's Io with
 /// only the socket operations swapped for ones that wait in the composer's
 /// poll. Every other call keeps the original userdata, so the state is
-/// global, which is safe because Cinnamon is single-threaded.
+/// global, which is safe because Sairen is single-threaded.
 ///
 /// The name lookup and TCP connect aren't operations and still block.
 const InteractiveIo = struct {
@@ -654,7 +654,7 @@ const InteractiveIo = struct {
 ///
 /// This wait is also where a hedge lives, because it's the only place
 /// that sees every stall: before the headers, inside a partial event,
-/// and after bookkeeping that isn't a first token. Cinnamon is built
+/// and after bookkeeping that isn't a first token. Sairen is built
 /// single-threaded, so the fallback runs in a forked child and its pipe
 /// joins this poll beside the socket and the composer.
 const InteractiveRead = struct {
@@ -1832,12 +1832,14 @@ test "retry waits honor the server and otherwise back off" {
 // Look at the raw validation response: the field can be named in `param`
 // or `loc` even when the human-readable message contains no parameter name.
 fn cacheKeyRefused(status: u16, text: []const u8) bool {
-    return (status == 400 or status == 422) and std.mem.find(u8, text, "prompt_cache_key") != null;
+    return (status == 400 or status == 422) and
+        (std.mem.find(u8, text, "prompt_cache_key") != null or std.mem.find(u8, text, "cache_control") != null);
 }
 
 test "cache routing fallback only on explicit validation errors" {
     try std.testing.expect(cacheKeyRefused(400, "Unknown parameter: prompt_cache_key"));
     try std.testing.expect(cacheKeyRefused(422, "{\"param\":\"prompt_cache_key\"}"));
+    try std.testing.expect(cacheKeyRefused(400, "Unknown parameter: cache_control"));
     try std.testing.expect(!cacheKeyRefused(400, "context too long"));
     for ([_]u16{ 200, 401, 403, 429, 503 }) |status|
         try std.testing.expect(!cacheKeyRefused(status, "prompt_cache_key"));

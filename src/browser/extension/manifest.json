@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
-  "name": "Cinnamon",
+  "name": "Sairen",
   "version": "0",
-  "description": "Lets Cinnamon on this computer drive the tabs it opens and the tabs you share.",
+  "description": "Lets Sairen on this computer drive the tabs it opens and the tabs you share.",
   "minimum_chrome_version": "126",
   "permissions": ["alarms", "debugger", "nativeMessaging", "tabs"],
-  "action": { "default_title": "Share this tab with Cinnamon" },
+  "action": { "default_title": "Share this tab with Sairen" },
   "background": { "service_worker": "background.js" }
 }

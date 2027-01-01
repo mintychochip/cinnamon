@@ -41,7 +41,7 @@ const scratch_keep_bytes = 64 * 1024;
 const body_keep_bytes = 64 * 1024;
 
 const preamble =
-    \\You are cinnamon, a coding agent working in the user's terminal.
+    \\You are sairen, a coding agent working in the user's terminal.
     \\Look at the relevant code before changing it. Prefer edit over write for existing files. Check your work when a quick check exists. For a bug fix, reproduce it with a failing test first when practical, then fix it and run that same test.
     \\Let the request set how far you go. Do what it needs without asking, but before anything that reaches beyond the local work or is hard to undo, have the user's go-ahead for that step; approval covers what it was given for, not later work. Otherwise finish locally, show the result and offer the next step.
     \\When the scope is unclear, first say in your own words what you think the user wants and where you will stop, then carry on with that reading. Ask instead only when a wrong guess would be costly or hard to undo.
@@ -136,7 +136,7 @@ pub const Agent = struct {
     /// switched under their own reasoning.
     pending_thinking: ?Config = null,
     in_turn: bool = false,
-    /// Replaces cinnamon's built-in system prompt, cwd, and AGENTS.md.
+    /// Replaces sairen's built-in system prompt, cwd, and AGENTS.md.
     custom_system: ?[]const u8 = null,
     harness: script.Harness = .a,
     explored: bool = false,
@@ -184,7 +184,7 @@ pub const Agent = struct {
     stakes: @import("../core/stakes.zig") = .{},
     /// Functions this turn added that the project may already have.
     similar: @import("../core/similar.zig") = .{},
-    /// Files read through cinnamon's own tools, for diffs when they move.
+    /// Files read through sairen's own tools, for diffs when they move.
     seen: @import("../core/seen.zig") = .{},
     /// Where other agents' messages arrive; null when it couldn't be opened.
     inbox: ?*const Inbox = null,
@@ -212,14 +212,14 @@ pub const Agent = struct {
 
     pub const Options = struct {
         harness: script.Harness = .a,
-        prompt_cache_routing: bool = false,
+        prompt_cache_routing: bool = true,
         stats_dir: ?[]const u8 = null,
         trace: ?*Trace = null,
         stream_options_rejected: bool = false,
         no_tools: bool = false,
         json_object: bool = false,
         max_tokens: ?u32 = null,
-        /// Replaces cinnamon's built-in system prompt, cwd, and AGENTS.md.
+        /// Replaces sairen's built-in system prompt, cwd, and AGENTS.md.
         system_prompt: ?[]const u8 = null,
         /// Where pasted images live; null leaves their markers as text.
         images_dir: ?[]const u8 = null,
@@ -474,7 +474,7 @@ pub const Agent = struct {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const why = rules_mod.reason(err);
             if (a.project == null) {
-                try a.out.err.print("cinnamon: can't read {s}: {s}\n", .{ failed, why });
+                try a.out.err.print("sairen: can't read {s}: {s}\n", .{ failed, why });
                 try a.out.err.flush();
                 return error.BadRules;
             }
@@ -488,7 +488,7 @@ pub const Agent = struct {
         if (rules.unread.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, can't be read: {s}", .{try std.mem.join(arena, ", ", rules.unread)}));
         if (rules.untrusted.len > 0)
-            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run cmn settings trust add in its folder, then start cinnamon again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run srn settings trust add in its folder, then start sairen again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
         const skills: skills_mod.Set = if (a.skills == .off) .{} else try skills_mod.load(arena, a.io, cwd, if (a.skills == .all) a.skills_dirs else &.{}, a.trust, a.role.name);
         if (skills.skipped.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Skills left out: {s}", .{try std.mem.join(arena, ", ", skills.skipped)}));
@@ -542,9 +542,9 @@ pub const Agent = struct {
                 .quant => quant_system_prompt,
                 .a, .explore, .cache, .compact, .web_full, .web_vector, .web_decide => system_prompt,
             };
-            // Muse Code has its own prompt and tools, so cinnamon's would only
+            // Muse Code has its own prompt and tools, so sairen's would only
             // describe things it can't call. The transcript is still
-            // cinnamon's, though, and nothing in Muse's prompt knows it draws
+            // sairen's, though, and nothing in Muse's prompt knows it draws
             // Mermaid; left alone, it hand-draws the diagram in text.
             const own = !a.usesClient();
             break :sys try std.mem.concat(arena, u8, &.{
@@ -591,6 +591,28 @@ pub const Agent = struct {
         try a.writePrefix(system);
     }
 
+    fn cacheApiSystem(cfg: Config) bool {
+        return cfg.protocol == .anthropic and !cfg.oauth and std.mem.eql(u8, cfg.id, "anthropic") and
+            std.mem.eql(u8, cfg.endpoint, "https://api.anthropic.com/v1/messages");
+    }
+
+    fn writeAnthropicPrefix(a: *const Agent, w: *Io.Writer, cfg: Config, system: []const u8) !void {
+        try w.writeAll(",\"stream\":true,\"system\":");
+        if (cfg.oauth or cacheApiSystem(cfg)) {
+            try w.writeByte('[');
+            // Only subscription tokens expect the Claude Code identity first.
+            if (cfg.oauth) try w.writeAll("{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},");
+            try w.writeAll("{\"type\":\"text\",\"text\":");
+            try json.string(w, system);
+            try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]");
+        } else try json.string(w, system);
+        if (!a.no_tools) {
+            try w.writeAll(",\"tools\":");
+            try w.writeAll(script.schemasFor(.anthropic, a.harness));
+        }
+        try w.writeAll(",\"messages\":[");
+    }
+
     fn writePrefix(a: *Agent, system: []const u8) !void {
         const w = &a.body.writer;
         try w.writeAll("{\"model\":");
@@ -607,20 +629,7 @@ pub const Agent = struct {
                 try json.string(w, system);
                 try w.writeByte('}');
             },
-            .anthropic => {
-                try w.writeAll(",\"stream\":true,\"system\":");
-                if (a.config.oauth) {
-                    // Claude subscription tokens expect the Claude Code identity first.
-                    try w.writeAll("[{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":");
-                    try json.string(w, system);
-                    try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]");
-                } else try json.string(w, system);
-                if (!a.no_tools) {
-                    try w.writeAll(",\"tools\":");
-                    try w.writeAll(script.schemasFor(.anthropic, a.harness));
-                }
-                try w.writeAll(",\"messages\":[");
-            },
+            .anthropic => try a.writeAnthropicPrefix(w, a.config, system),
             .responses => {
                 try w.writeAll(",\"store\":false,\"stream\":true");
                 if (!a.no_tools) {
@@ -732,6 +741,11 @@ pub const Agent = struct {
     pub fn run(a: *Agent, prompt: []const u8) !void {
         if (a.trace) |t| t.beginTask(a.io, "user", false);
         return a.runTyped(prompt, prompt);
+    }
+
+    fn goalSteering(a: *Agent, arena: Allocator, text: []const u8) ![]const u8 {
+        const g = a.current_goal orelse return text;
+        return g.steer(arena, a.io, a.review_env orelse return text, text);
     }
 
     /// `run`, with images attached only for the markers in `typed`.
@@ -892,6 +906,10 @@ pub const Agent = struct {
             var results: std.ArrayList(tools.Result) = .empty;
             var failed_scripts: usize = 0;
             var checklist_closed = false;
+            if (reply.calls.items.len > 0) if (a.current_goal) |g| {
+                if (g.tryClarify(a.io, a.review_env, reply.text.items)) |note|
+                    try a.out.emit(.{ .notice = note });
+            };
             if (reply.calls.items.len > 0) if (a.before_tools) |hook| hook.run(hook.ctx);
             if (reply.calls.items.len > 0) if (a.out.servers) |servers| servers.beforeTools(arena);
             // Collected now, or an edit below would move a baseline over
@@ -955,6 +973,7 @@ pub const Agent = struct {
                         .trace_parent = span_id,
                         .trace_task = if (a.trace) |t| if (t.task_active) &t.task_id else null else null,
                         .evidence = &evidence,
+                        .goal_policy = if (a.current_goal) |g| if (g.state == .active) g.policy else .{} else .{},
                         .spending = if (a.budget) |b| b.childIds() else "",
                         .isolation = a.isolation,
                         .stream_options_rejected = a.stream_options_rejected,
@@ -1000,7 +1019,7 @@ pub const Agent = struct {
             if (results.items.len != 0 and !interrupt.requested()) {
                 const last = &results.items[results.items.len - 1];
                 if (checklist_closed and a.planning.plans_this_turn > 0) if (a.planning.current) |plan| {
-                    if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[cinnamon: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
+                    if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[sairen: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
                 };
                 // A failed script already has the model's attention, and an
                 // active goal or a check-only turn has its own gate.
@@ -1047,6 +1066,8 @@ pub const Agent = struct {
                 try a.saveAnswer(reply.text.items);
                 // Before `done`, which prints the list.
                 if (a.current_goal) |g| {
+                    if (g.tryClarify(a.io, a.review_env, reply.text.items)) |note|
+                        try a.out.emit(.{ .notice = note });
                     g.checkCompletion(a.io, a.review_env, reply.text.items);
                     if (g.accepts(reply.text.items) and !interrupt.requested()) a.out.finishTodo();
                 }
@@ -1058,7 +1079,7 @@ pub const Agent = struct {
             const from = a.body.writer.end;
             var images = false;
             for (guidance) |line| {
-                if (try a.userMessage(line, line)) images = true;
+                if (try a.userMessage(try a.goalSteering(arena, line), line)) images = true;
             }
             if (images) steered = .{ .from = from, .to = a.body.writer.end };
             // One turn can fill the window by itself, so this is checked
@@ -1336,7 +1357,7 @@ pub const Agent = struct {
     }
 
     /// Muse Code runs its own tools, so it gets the inbox as a shell
-    /// command rather than one of cinnamon's functions.
+    /// command rather than one of sairen's functions.
     pub fn inboxCommand(a: *const Agent) []const u8 {
         return if (a.usesClient()) inbox_mod.shell_command else "m.inbox";
     }
@@ -1468,7 +1489,7 @@ pub const Agent = struct {
             // split its tool loop into requests, so this is the finest
             // evidence it offers; guidance counts as its own request.
             a.out.finishThinking(result.settled_thinking, result.reasoning_tokens);
-            if (!a.usesAgy() and !a.usesVibe() and !result.model_used) a.out.warn("muse didn't report using {s}; cmn models muse-code lists its models", .{a.config.model});
+            if (!a.usesAgy() and !a.usesVibe() and !result.model_used) a.out.warn("muse didn't report using {s}; srn models muse-code lists its models", .{a.config.model});
             if (a.out.composer != null) a.out.modelDone(result.context orelse result.tokens.input, result.tokens.output);
             // It can't be steered mid-turn, so guidance is the next turn,
             // and waiting mail rides along with it. Without guidance a
@@ -1478,11 +1499,12 @@ pub const Agent = struct {
             const mail = try a.takeMail(arena, guidance.len == 0);
             if (guidance.len == 0 and mail.len == 0) {
                 try a.saveAnswer(result.text.items);
+                if (a.current_goal) |g| g.checkCompletion(a.io, a.review_env, result.text.items);
                 return a.out.emit(.done);
             }
             start = a.body.writer.end;
             for (mail) |letter| try a.message("user", letter);
-            for (guidance) |line| try a.message("user", line);
+            for (guidance) |line| try a.message("user", try a.goalSteering(arena, line));
             if (mail.len > 0) start = a.body.writer.end;
             shown = try std.mem.join(arena, "\n", guidance);
         }
@@ -1490,7 +1512,7 @@ pub const Agent = struct {
 
     fn askClient(a: *Agent, arena: Allocator, session: ?[]const u8, prompt: []const u8, images: []const []const u8, result: *muse.Result) !void {
         if (@import("../tools/sandbox.zig").active != null) {
-            result.failure = "this client runs its own commands, which cinnamon can't sandbox; choose another provider or start with --no-sandbox";
+            result.failure = "this client runs its own commands, which sairen can't sandbox; choose another provider or start with --no-sandbox";
             return;
         }
         const agent_id = if (a.inbox) |box| box.id else "";
@@ -1571,7 +1593,7 @@ pub const Agent = struct {
             self.attempt += 1;
             const a = self.agent;
             const config = if (timing.fallback) self.hedge.?.config.? else a.config;
-            a.trace.?.recordRequest(self.arena, a.io, &config, a.depth, self.request, self.attempt, timing, self.routed and !timing.fallback) catch |err|
+            a.trace.?.recordRequest(self.arena, a.io, &config, a.depth, self.request, self.attempt, timing, if (timing.fallback) a.cacheHint(config) != .none else self.routed) catch |err|
                 a.out.warn("request trace not saved ({t})", .{err});
         }
     };
@@ -1629,19 +1651,42 @@ pub const Agent = struct {
         return a.conversation_id.?;
     }
 
+    const CacheHint = enum { none, key, ephemeral };
+
+    // Match the actual destination, not just the provider selected before
+    // a base URL override. OpenAI compatibility alone says nothing about caching.
+    fn cacheHint(a: *const Agent, cfg: Config) CacheHint {
+        if (!a.prompt_cache_routing) return .none;
+        const eq = std.mem.eql;
+        if (a.prompt_cache_rejected and eq(u8, cfg.endpoint, a.config.endpoint)) return .none;
+        if (cfg.oauth) {
+            if (cfg.protocol == .responses and eq(u8, cfg.id, "chatgpt") and
+                eq(u8, cfg.endpoint, "https://chatgpt.com/backend-api/codex/responses")) return .key;
+            return .none;
+        }
+        if (cfg.protocol == .responses) {
+            if (eq(u8, cfg.id, "openai") and eq(u8, cfg.endpoint, "https://api.openai.com/v1/responses")) return .key;
+            return .none;
+        }
+        if (cfg.protocol != .chat) return .none;
+        if (eq(u8, cfg.id, "openrouter") and eq(u8, cfg.endpoint, "https://openrouter.ai/api/v1/chat/completions"))
+            return if (std.mem.startsWith(u8, cfg.model, "anthropic/claude-")) .ephemeral else .key;
+        inline for (.{ "openai", "mistral", "fireworks", "fireworks-nexus", "together" }) |id| {
+            const def = comptime @import("../provider/auth.zig").find(id).?;
+            if (eq(u8, cfg.id, id) and eq(u8, cfg.endpoint, def.base_url ++ "/chat/completions")) return .key;
+        }
+        return .none;
+    }
+
     // Request-only: never persist the routing key in saved history.
-    fn writePromptCacheKey(a: *Agent, w: *Io.Writer) !void {
-        if (!a.prompt_cache_routing or a.prompt_cache_rejected) return;
-        const endpoint: []const u8 = if (a.config.oauth) codex: {
-            if (a.config.protocol != .responses or !std.mem.eql(u8, a.config.id, "chatgpt")) return;
-            break :codex "https://chatgpt.com/backend-api/codex/responses";
-        } else if (!std.mem.eql(u8, a.config.id, "openai")) return else switch (a.config.protocol) {
-            .chat => "https://api.openai.com/v1/chat/completions",
-            .responses => "https://api.openai.com/v1/responses",
-            else => return,
-        };
-        if (!std.mem.eql(u8, a.config.endpoint, endpoint)) return;
+    fn writeCacheHint(a: *Agent, w: *Io.Writer, hint: CacheHint) !void {
+        if (hint == .none) return;
         try w.print(",\"prompt_cache_key\":\"{s}\"", .{a.conversationId()});
+        if (hint == .ephemeral) try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}");
+    }
+
+    fn writePromptCacheKey(a: *Agent, w: *Io.Writer) !void {
+        try a.writeCacheHint(w, a.cacheHint(a.config));
     }
 
     /// Where a fallback model comes from. Main owns the settings and the
@@ -1688,7 +1733,7 @@ pub const Agent = struct {
                 // between protocols is what /model does between turns, as
                 // text, which isn't something to do quietly mid-request.
                 if (isClient(config.id)) {
-                    a.noHedge("the fallback runs its own client, so cinnamon can't race it");
+                    a.noHedge("the fallback runs its own client, so sairen can't race it");
                     return null;
                 }
                 if (config.protocol != a.config.protocol) {
@@ -1803,7 +1848,15 @@ pub const Agent = struct {
         const w = &out.writer;
         try w.writeAll("{\"model\":");
         try json.string(w, config.model);
-        try w.writeAll(body[from..a.prefix_len]);
+        if (cacheApiSystem(a.config) != cacheApiSystem(config)) {
+            // A proxy may accept only a plain system string. Re-encode the
+            // prefix for the destination without touching conversation history.
+            const prefix = try std.mem.concat(arena, u8, &.{ body[0..a.prefix_len], "]}" });
+            const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, prefix, .{});
+            const system = root.object.get("system").?;
+            const text = if (system == .string) system.string else system.array.items[0].object.get("text").?.string;
+            try a.writeAnthropicPrefix(w, config, text);
+        } else try w.writeAll(body[from..a.prefix_len]);
         if (config.protocol == .anthropic and std.mem.endsWith(u8, kept, "}]}")) {
             try w.writeAll(kept[0 .. kept.len - 3]);
             try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]}]");
@@ -1811,6 +1864,7 @@ pub const Agent = struct {
             try w.writeAll(kept);
             try w.writeByte(']');
         }
+        try a.writeCacheHint(w, a.cacheHint(config));
         // The fallback's own cap, mode and thinking, never the primary's:
         // each belongs to one model. A cap the user chose still holds.
         if (limits.field(config.id, config.protocol)) |name| if (a.max_tokens orelse limits.initial(config.id, config.protocol, config.model)) |n|
@@ -1889,8 +1943,9 @@ pub const Agent = struct {
         const fields = w.end;
         while (true) {
             w.end = fields;
-            if (!omit_key) try a.writePromptCacheKey(w);
-            request_trace.routed = w.end != fields;
+            const hint = if (omit_key) CacheHint.none else a.cacheHint(a.config);
+            try a.writeCacheHint(w, hint);
+            request_trace.routed = hint != .none;
             if (limits.field(a.config.id, a.config.protocol)) |name| if (a.max_tokens orelse cap) |n|
                 try w.print(",\"{t}\":{d}", .{ name, n });
             if (ask_usage) try w.writeAll(",\"stream_options\":{\"include_usage\":true}");
@@ -1910,7 +1965,7 @@ pub const Agent = struct {
                 const status = a.provider.status orelse 0;
                 // Retry only a pre-stream validation refusal naming this field.
                 // Do not drop usage or alter the output cap on its behalf.
-                if (request_trace.routed and a.provider.cache_key_refused) {
+                if (hint != .none and a.provider.cache_key_refused) {
                     omit_key = true;
                     continue;
                 }
@@ -1953,7 +2008,7 @@ pub const Agent = struct {
         // fallback's success teaches nothing about the primary either.
         if (omit_key and !fallback_won) {
             a.prompt_cache_rejected = true;
-            a.out.warn("provider rejected prompt_cache_key; continuing without cache routing", .{});
+            a.out.warn("provider rejected the prompt cache hint; continuing without it", .{});
         }
         if (asked_usage and !ask_usage and !fallback_won) a.stream_options_rejected = true;
         if (cap != a.cap and !fallback_won) {
@@ -2582,7 +2637,7 @@ test "default Anthropic arm emits valid JSON with bounded cache_control breakpoi
         .protocol = .anthropic,
         .oauth = true,
         .headers = &.{},
-        .user_agent = "cinnamon-test",
+        .user_agent = "sairen-test",
     };
 
     var a_agent = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, oauth_cfg, 0, .{ .harness = .a });
@@ -2607,8 +2662,9 @@ test "default Anthropic arm emits valid JSON with bounded cache_control breakpoi
     @memcpy(w.buffer[end - 3 .. end], "}]}");
     try testing.expect(std.mem.endsWith(u8, w.buffered(), "}]}"));
 
-    // Non-OAuth API key keeps system as a plain string while still caching tools + rolling turn.
+    // The API key path caches the system without the subscription identity.
     var api_cfg = oauth_cfg;
+    api_cfg.id = "anthropic";
     api_cfg.oauth = false;
     var api_agent = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, api_cfg, 0, .{ .harness = .a });
     defer api_agent.deinit();
@@ -2618,7 +2674,15 @@ test "default Anthropic arm emits valid JSON with bounded cache_control breakpoi
     aw.end = aend - 3;
     try aw.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}");
     try testing.expect(try std.json.validate(testing.allocator, aw.buffered()));
-    try testing.expect(std.mem.find(u8, aw.buffered(), "\"system\":\"") != null);
+    try testing.expectEqual(3, std.mem.count(u8, aw.buffered(), "\"cache_control\""));
+    try testing.expect(std.mem.find(u8, aw.buffered(), "You are Claude Code") == null);
+    var proxy = api_cfg;
+    proxy.endpoint = "https://proxy.invalid/messages";
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = try api_agent.hedgeBody(arena.allocator(), proxy, aend, true, true);
+    try testing.expect(try std.json.validate(testing.allocator, body));
+    try testing.expect(std.mem.find(u8, body, "\"system\":\"") != null);
 }
 
 test "context attributes content to its source in every protocol" {
@@ -2886,7 +2950,7 @@ test "idle agent releases scratch and oversized body without losing live bytes" 
     try testing.expectEqualStrings(saved, a.history());
 }
 
-test "prompt cache routing is opt-in, stable per conversation and restricted to official endpoints" {
+test "prompt cache routing defaults on, stable per conversation and restricted to official endpoints" {
     const testing = std.testing;
     var provider: Provider = undefined;
     var out: Output = undefined;
@@ -2904,6 +2968,23 @@ test "prompt cache routing is opt-in, stable per conversation and restricted to 
     defer a.deinit();
     var buf: [128]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
+    try testing.expect(a.prompt_cache_routing);
+    inline for (.{ "mistral", "together", "fireworks", "fireworks-nexus", "openrouter" }) |id| {
+        var cfg = a.config;
+        cfg.id = id;
+        cfg.endpoint = comptime @import("../provider/auth.zig").find(id).?.base_url ++ "/chat/completions";
+        if (comptime std.mem.eql(u8, id, "openrouter")) {
+            try testing.expect(a.cacheHint(cfg) == .key);
+            cfg.model = "anthropic/claude-sonnet-4.6";
+            try a.writeCacheHint(&w, a.cacheHint(cfg));
+            try testing.expect(std.mem.find(u8, w.buffered(), "\"cache_control\":{\"type\":\"ephemeral\"}") != null);
+            w.end = 0;
+            try testing.expect(a.cacheHint(cfg) == .ephemeral);
+        } else try testing.expect(a.cacheHint(cfg) == .key);
+        cfg.endpoint = "https://proxy.invalid/chat/completions";
+        try testing.expect(a.cacheHint(cfg) == .none);
+    }
+    a.prompt_cache_routing = false;
     try a.writePromptCacheKey(&w);
     try testing.expectEqual(0, w.end);
     a.prompt_cache_routing = true;
@@ -3109,7 +3190,7 @@ test "a muse agent learns the transcript draws mermaid" {
     var sink: Io.Writer.Discarding = .init(&sink_buf);
     var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = testing.allocator };
     var dummy_provider: Provider = undefined;
-    // Muse Code skips cinnamon's prompt, and its own tells it to draw with
+    // Muse Code skips sairen's prompt, and its own tells it to draw with
     // text characters. Without this piece it hand-draws the architecture
     // in a text fence, which is exactly what the user kept seeing.
     var a = try Agent.init(testing.allocator, testing.io, &dummy_provider, &out, .{
@@ -3127,7 +3208,7 @@ test "a muse agent learns the transcript draws mermaid" {
     const system = a.body.writer.buffered();
     try testing.expect(std.mem.find(u8, system, "```mmd works too") != null);
     try testing.expect(std.mem.find(u8, system, "Don't hand-draw") != null);
-    // Not the rest of cinnamon's prompt: those tools aren't Muse's to call.
+    // Not the rest of sairen's prompt: those tools aren't Muse's to call.
     try testing.expect(std.mem.find(u8, system, "execute's optional mmd") == null);
     try testing.expect(std.mem.find(u8, system, "m.parallel") == null);
 }
@@ -3201,7 +3282,7 @@ test "ChatGPT cache refusal retries unkeyed once and records only routing flags"
         try a.request(arena, &reply);
         try t.expect(a.prompt_cache_rejected);
     }
-    const record = try tmp.dir.readFileAlloc(t.io, "cinnamon/requests/" ++ trace.agent_id ++ ".jsonl", arena, .limited(16384));
+    const record = try tmp.dir.readFileAlloc(t.io, "sairen/requests/" ++ trace.agent_id ++ ".jsonl", arena, .limited(16384));
     try t.expectEqual(1, std.mem.count(u8, record, "\"prompt_cache_routed\":true"));
     try t.expectEqual(2, std.mem.count(u8, record, "\"prompt_cache_routed\":false"));
     try t.expect(std.mem.find(u8, record, &a.conversation_id.?) == null);

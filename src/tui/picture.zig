@@ -404,22 +404,28 @@ pub const Pictures = struct {
     pub fn icon(s: *Pictures, source: []const u8) Allocator.Error!?*Picture {
         if (!s.graphics) return null;
         for (s.icons.items) |entry| if (entry.source.ptr == source.ptr) return entry.picture;
-        const side = 64;
-        var renderer = Svg.init(s.gpa);
+        var rendered = (try renderIcon(s.gpa, source, 64)) orelse return null;
+        errdefer rendered.deinit();
+        const p = try s.gpa.create(Picture);
+        errdefer s.gpa.destroy(p);
+        p.* = rendered;
+        try s.icons.append(s.gpa, .{ .source = source, .picture = p });
+        return p;
+    }
+
+    /// Rasterize transient SVG without retaining its address. The caller owns
+    /// the result and can cache it by animation and frame instead.
+    pub fn renderIcon(gpa: Allocator, source: []const u8, comptime side: usize) Allocator.Error!?Picture {
+        var renderer = Svg.init(gpa);
         defer renderer.deinit();
         _ = renderer.render(source, .{ .cols = side, .rows = side / 2 }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
-        const raster = (try renderer.toRaster(s.gpa)) orelse return null;
-        defer s.gpa.free(raster.rgba);
-        const square = try letterbox(s.gpa, .{ .width = raster.width, .height = raster.height, .rgba = raster.rgba }, side, side);
-        errdefer s.gpa.free(square.rgba);
-        const p = try s.gpa.create(Picture);
-        errdefer s.gpa.destroy(p);
-        p.* = .{ .gpa = s.gpa, .raster = square, .id = imageId(), .graphics = true };
-        try s.icons.append(s.gpa, .{ .source = source, .picture = p });
-        return p;
+        const raster = (try renderer.toRaster(gpa)) orelse return null;
+        defer gpa.free(raster.rgba);
+        const square = try letterbox(gpa, .{ .width = raster.width, .height = raster.height, .rgba = raster.rgba }, side, side);
+        return .{ .gpa = gpa, .raster = square, .id = imageId(), .graphics = true };
     }
 
     fn cached(s: *Pictures, bytes: []const u8) ?*Picture {

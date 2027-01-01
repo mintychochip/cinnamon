@@ -20,7 +20,7 @@ pub const linux = if (is_macos) darwin.linux else std.os.linux;
 pub const posix = if (is_macos) darwin.posix else std.posix;
 
 comptime {
-    if (!is_macos and builtin.os.tag != .linux) @compileError("cinnamon supports Linux and, experimentally, macOS");
+    if (!is_macos and builtin.os.tag != .linux) @compileError("sairen supports Linux and, experimentally, macOS");
 }
 
 /// Opens a URL in the user's browser.
@@ -58,7 +58,7 @@ const bash_check = "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))";
 const bash_dirs = [_][]const u8{ "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin" };
 
 /// The Bash that runs scripts. macOS's own is 3.2 from 2007, so there it's
-/// $CINNAMON_BASH, else the first on PATH that isn't the system's, else
+/// $SAIREN_BASH, else the first on PATH that isn't the system's, else
 /// Homebrew's or MacPorts' for a PATH that leaves them out.
 pub fn bash(io: Io) []const u8 {
     if (!is_macos) return "bash";
@@ -77,7 +77,7 @@ pub fn bash(io: Io) []const u8 {
         }
     };
     if (found.path.len > 0) return found.path;
-    if (std.c.getenv("CINNAMON_BASH")) |named| if (named[0] != 0) {
+    if (std.c.getenv("SAIREN_BASH")) |named| if (named[0] != 0) {
         found.path = std.mem.span(named);
         return found.path;
     };
@@ -97,8 +97,8 @@ pub fn bashProblem(arena: Allocator, io: Io) !?[]const u8 {
         if (result.term.success()) return null;
     } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     return try std.fmt.allocPrint(arena,
-        \\cinnamon's scripts need Bash {s} or newer, and the one found here ({s}) isn't. macOS comes with 3.2.
-        \\Install one with `brew install bash`, or set CINNAMON_BASH to the path of yours. --no-tools works without it.
+        \\sairen's scripts need Bash {s} or newer, and the one found here ({s}) isn't. macOS comes with 3.2.
+        \\Install one with `brew install bash`, or set SAIREN_BASH to the path of yours. --no-tools works without it.
     , .{ bash_needed, path });
 }
 
@@ -107,8 +107,8 @@ pub fn bashProblem(arena: Allocator, io: Io) !?[]const u8 {
 pub const shell_overrides = if (!is_macos) "" else
     \\m.vfs() { printf 'm.vfs: needs Linux (Bubblewrap and OverlayFS), so it is unavailable on macOS; m.agent --worktree isolates a subagent\n' >&2; return 2; }
     \\m.batch() { printf 'm.batch: needs Linux (Bubblewrap and OverlayFS), so it is unavailable on macOS; run m.agent --worktree jobs in m.parallel\n' >&2; return 2; }
-    \\__cinnamon_vfs() { printf 'm.agent: --vfs, --snapshot and --source need Linux (Bubblewrap and OverlayFS); use --worktree or --shared on macOS\n' >&2; return 2; }
-    \\__cinnamon_attempts_options() { printf 'm.agent: --attempts needs Linux (Bubblewrap and OverlayFS), so it is unavailable on macOS\n' >&2; return 2; }
+    \\__sairen_vfs() { printf 'm.agent: --vfs, --snapshot and --source need Linux (Bubblewrap and OverlayFS); use --worktree or --shared on macOS\n' >&2; return 2; }
+    \\__sairen_attempts_options() { printf 'm.agent: --attempts needs Linux (Bubblewrap and OverlayFS), so it is unavailable on macOS\n' >&2; return 2; }
     \\
 ;
 
@@ -202,7 +202,7 @@ pub fn writeOut(fd: posix.fd_t, offset: u64, len: u64) bool {
 /// exec, to memory that never touches a disk.
 pub fn stash(arena: Allocator, io: Io, data: []const u8) !i32 {
     if (is_macos) return darwin.stash(io, data);
-    const fd = try posix.memfd_create("cinnamon-reload", 0);
+    const fd = try posix.memfd_create("sairen-reload", 0);
     errdefer _ = linux.close(fd);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{fd}), .data = data });
     return fd;
@@ -294,10 +294,84 @@ pub fn selfCgroupPath(arena: Allocator, io: Io) ?[]const u8 {
 }
 
 /// Sum of resident memory (bytes) for `root` and its descendants via /proc.
-/// Returns 0 on macOS or if /proc cannot be read. It is polled for as long as
-/// a command runs, so everything it reads is freed before it returns.
+/// Returns 0 on macOS or if /proc cannot be read. Walks each process's
+/// `/proc/<pid>/task/<tid>/children` with fixed stack buffers so polling a
+/// long-lived command never scans all of /proc or retains memory; falls back
+/// to a stack-buffered /proc scan if `children` is unavailable or huge.
 pub fn processTreeRss(io: Io, root: i32) u64 {
-    if (is_macos) return 0;
+    if (is_macos or root <= 0) return 0;
+    const dir = Io.Dir.openDirAbsolute(io, "/proc", .{}) catch return 0;
+    defer dir.close(io);
+    const page_bytes: u64 = @intCast(std.heap.pageSize());
+    return processTreeRssChildren(io, dir, root, page_bytes) orelse processTreeRssScan(io, root, page_bytes);
+}
+
+fn readRssBytes(io: Io, dir: Io.Dir, pid: i32, page_bytes: u64) u64 {
+    var path_buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{d}/statm", .{pid}) catch return 0;
+    var buf: [128]u8 = undefined;
+    const line = dir.readFile(io, path, &buf) catch return 0;
+    var fields = std.mem.tokenizeAny(u8, line, " \t\n");
+    _ = fields.next(); // total program size
+    const rss_pages_str = fields.next() orelse return 0;
+    const rss_pages = std.fmt.parseInt(u64, rss_pages_str, 10) catch return 0;
+    return rss_pages *| page_bytes;
+}
+
+fn processTreeRssChildren(io: Io, dir: Io.Dir, root: i32, page_bytes: u64) ?u64 {
+    var queue: [256]i32 = undefined;
+    var head: usize = 0;
+    var tail: usize = 1;
+    queue[0] = root;
+    var total: u64 = 0;
+
+    while (head < tail) : (head += 1) {
+        const pid = queue[head];
+        total +|= readRssBytes(io, dir, pid, page_bytes);
+
+        var task_path_buf: [32]u8 = undefined;
+        const task_path = std.fmt.bufPrint(&task_path_buf, "{d}/task", .{pid}) catch return null;
+        var task_dir = dir.openDir(io, task_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => if (pid == root) return 0 else continue,
+            error.AccessDenied => if (pid == root) return null else continue,
+            else => return null,
+        };
+        defer task_dir.close(io);
+
+        var it = task_dir.iterate();
+        while (it.next(io) catch return null) |entry| {
+            _ = std.fmt.parseInt(i32, entry.name, 10) catch continue;
+            var child_path_buf: [64]u8 = undefined;
+            const child_path = std.fmt.bufPrint(&child_path_buf, "{s}/children", .{entry.name}) catch return null;
+            var cbuf: [4096]u8 = undefined;
+            const text = task_dir.readFile(io, child_path, &cbuf) catch |err| switch (err) {
+                error.FileNotFound, error.AccessDenied => if (pid == root) return null else continue,
+                else => return null,
+            };
+            // Avoid silently truncating a huge children list.
+            if (text.len == cbuf.len) return null;
+            var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n");
+            while (tokens.next()) |tok| {
+                const child_pid = std.fmt.parseInt(i32, tok, 10) catch continue;
+                if (child_pid <= 0) continue;
+                var seen = false;
+                for (queue[0..tail]) |q| {
+                    if (q == child_pid) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen) continue;
+                if (tail >= queue.len) return null;
+                queue[tail] = child_pid;
+                tail += 1;
+            }
+        }
+    }
+    return total;
+}
+
+fn processTreeRssScan(io: Io, root: i32, page_bytes: u64) u64 {
     var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -307,12 +381,10 @@ pub fn processTreeRss(io: Io, root: i32) u64 {
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
-        const path = std.fmt.allocPrint(arena, "{s}/stat", .{entry.name}) catch break;
-        const file = dir.openFile(io, path, .{}) catch continue;
-        defer file.close(io);
-        var buf: [1024]u8 = undefined;
-        var reader = file.readerStreaming(io, &buf);
-        const stat = reader.interface.allocRemaining(arena, .limited(4096)) catch continue;
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/stat", .{entry.name}) catch continue;
+        var stat_buf: [2048]u8 = undefined;
+        const stat = dir.readFile(io, path, &stat_buf) catch continue;
         const close = std.mem.findScalarLast(u8, stat, ')') orelse continue;
         var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
         _ = fields.next(); // state
@@ -326,20 +398,9 @@ pub fn processTreeRss(io: Io, root: i32) u64 {
         for (procs.items) |proc| if (proc.parent == targets.items[i])
             targets.append(arena, proc.pid) catch break;
     }
-    const page_bytes: u64 = @intCast(std.heap.pageSize());
     var total: u64 = 0;
     for (targets.items) |pid| {
-        const path = std.fmt.allocPrint(arena, "{d}/statm", .{pid}) catch break;
-        const file = dir.openFile(io, path, .{}) catch continue;
-        defer file.close(io);
-        var buf: [128]u8 = undefined;
-        var reader = file.readerStreaming(io, &buf);
-        const line = reader.interface.peekGreedy(1) catch continue;
-        var fields = std.mem.tokenizeAny(u8, line, " \t\n");
-        _ = fields.next(); // total program size
-        const rss_pages_str = fields.next() orelse continue;
-        const rss_pages = std.fmt.parseInt(u64, rss_pages_str, 10) catch continue;
-        total +|= rss_pages *| page_bytes;
+        total +|= readRssBytes(io, dir, pid, page_bytes);
     }
     return total;
 }
@@ -374,7 +435,7 @@ test "a handoff can be read by its path and its descriptor" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const h: Handoff = try .init(arena, io, "cinnamon-test", "hello");
+    const h: Handoff = try .init(arena, io, "sairen-test", "hello");
     defer h.deinit(io);
     try std.testing.expectEqualStrings("hello", try Io.Dir.cwd().readFileAlloc(io, h.path, arena, .limited(64)));
     var buf: [16]u8 = undefined;
@@ -432,4 +493,48 @@ test "a resize wakes whoever polls, once" {
     try std.testing.expectEqual(1, try posix.poll(&fds, 5000));
     try drainResize(fd);
     try std.testing.expectEqual(0, try posix.poll(&fds, 0));
+}
+
+test "processTreeRss walks children without scanning /proc and matches fallback scan" {
+    if (is_macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    const page_bytes: u64 = @intCast(std.heap.pageSize());
+    const self_pid = selfPid();
+
+    const fast = processTreeRss(io, self_pid);
+    try std.testing.expect(fast > 0);
+    const scan = processTreeRssScan(io, self_pid, page_bytes);
+    try std.testing.expect(scan > 0);
+
+    // Non-existent / invalid PIDs yield 0.
+    try std.testing.expectEqual(@as(u64, 0), processTreeRss(io, -1));
+    try std.testing.expectEqual(@as(u64, 0), processTreeRss(io, 0));
+
+    // A live child's RSS is included in the parent's total.
+    var pipe_fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(posix.E.SUCCESS, linux.errno(linux.pipe2(&pipe_fds, .{})));
+    const rc = linux.fork();
+    try std.testing.expectEqual(posix.E.SUCCESS, linux.errno(rc));
+    if (rc == 0) {
+        _ = linux.close(pipe_fds[1]);
+        var b: [1]u8 = undefined;
+        _ = linux.read(pipe_fds[0], &b, 1);
+        linux.exit_group(0);
+    }
+    _ = linux.close(pipe_fds[0]);
+    const child_pid: i32 = @intCast(rc);
+    defer {
+        _ = linux.close(pipe_fds[1]);
+        var status: i32 = 0;
+        _ = linux.waitpid(child_pid, &status, 0);
+    }
+
+    const dir = try Io.Dir.openDirAbsolute(io, "/proc", .{});
+    defer dir.close(io);
+    const tree = processTreeRssChildren(io, dir, self_pid, page_bytes).?;
+    const child_rss = readRssBytes(io, dir, child_pid, page_bytes);
+    try std.testing.expect(child_rss > 0);
+    try std.testing.expect(tree > child_rss);
+    const scan_tree = processTreeRssScan(io, self_pid, page_bytes);
+    try std.testing.expect(scan_tree > child_rss);
 }

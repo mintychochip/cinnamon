@@ -74,10 +74,10 @@ fn wrapper(comptime name: []const u8) []const u8 {
     else
         (if (mem.eql(u8, name, "sort")) locale else "") ++
             "if (( ! $# )) || [[ ${!#} == - || ! -f ${!#} ]]; then command " ++ name ++ " \"$@\"; return; fi\n";
-    return "if __cinnamon_install " ++ name ++ "; then\n" ++ name ++ "() {\n" ++
+    return "if __sairen_install " ++ name ++ "; then\n" ++ name ++ "() {\n" ++
         "case $- in *x*) { local -; set +x; } 2>/dev/null ;; esac\n" ++ guard ++
-        "if ! __cinnamon_system " ++ name ++ "; then command " ++ name ++ " \"$@\"; return; fi\n" ++
-        "\"$__cinnamon_exe\" --cinnamon-tool shell-" ++ name ++ " \"$@\" || { case $? in 125) command " ++ name ++ " \"$@\" ;; *) return \"$?\" ;; esac; }\n}\nfi\n";
+        "if ! __sairen_system " ++ name ++ "; then command " ++ name ++ " \"$@\"; return; fi\n" ++
+        "\"$__sairen_exe\" --sairen-tool shell-" ++ name ++ " \"$@\" || { case $? in 125) command " ++ name ++ " \"$@\" ;; *) return \"$?\" ;; esac; }\n}\nfi\n";
 }
 
 /// Avoid loading ls for `else`, cat for `location`, etc. A command constructed
@@ -119,7 +119,7 @@ pub fn prelude(arena: mem.Allocator, script: []const u8) ![]const u8 {
         try body.appendSlice(arena, @embedFile("grep/prelude.bash"));
     if (body.items.len == 0) return "";
     return mem.concat(arena, u8, &.{
-        "if [[ ${CINNAMON_FAST_SHELL-1} != 0 ]]; then\n",
+        "if [[ ${SAIREN_FAST_SHELL-1} != 0 ]]; then\n",
         @embedFile("guard.bash"),
         body.items,
         "fi\n",

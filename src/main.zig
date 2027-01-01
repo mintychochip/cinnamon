@@ -1,41 +1,45 @@
 const std = @import("std");
+const Io = std.Io;
+
 const platform = @import("platform");
 const tui = @import("tui");
-const Io = std.Io;
-const auth = @import("provider/auth.zig");
-const interrupt = @import("core/interrupt.zig");
-const login = @import("ui/login.zig");
-const provider_mod = @import("provider/provider.zig");
-const script = @import("tools/script.zig");
+
+const acp = @import("agent/acp.zig");
+const Agent = @import("agent/agent.zig").Agent;
+const inbox_mod = @import("agent/inbox.zig");
+const browser = @import("browser/browser.zig");
+const browser_install = @import("browser/browser_install.zig");
+const pick = @import("config/pick.zig");
 const plugins_mod = @import("config/plugins.zig");
-const Trace = @import("core/trace.zig");
-const usage_mod = @import("core/usage.zig");
-const analyze = @import("core/analyze.zig");
-const replay = @import("core/replay.zig");
-const spending = @import("core/spending.zig");
-const secrets = @import("ui/secrets.zig");
 const settings_mod = @import("config/settings.zig");
 const Settings = settings_mod.Settings;
-const Agent = @import("agent/agent.zig").Agent;
-const Output = @import("ui/output.zig").Output;
-const theme = @import("ui/theme.zig");
-const session = @import("ui/interactive.zig");
-const reload = @import("ui/reload.zig");
-const sessions = @import("ui/sessions.zig");
+const analyze = @import("core/analyze.zig");
+const interrupt = @import("core/interrupt.zig");
+const replay = @import("core/replay.zig");
+const snapshot = @import("core/snapshot.zig");
+const spending = @import("core/spending.zig");
+const Trace = @import("core/trace.zig");
+const usage_mod = @import("core/usage.zig");
+const auth = @import("provider/auth.zig");
 const modes = @import("provider/modes.zig");
+const provider_mod = @import("provider/provider.zig");
 const thinking = @import("provider/thinking.zig");
-const pick = @import("config/pick.zig");
 const decide = @import("tools/decide.zig");
-const browser = @import("browser/browser.zig");
 const lsp = @import("tools/lsp.zig");
 const mcp = @import("tools/mcp/root.zig");
-const browser_install = @import("browser/browser_install.zig");
-const term = @import("tools/term.zig");
-const inbox_mod = @import("agent/inbox.zig");
-const watch = @import("ui/watch.zig");
-const snapshot = @import("core/snapshot.zig");
 const sandbox = @import("tools/sandbox.zig");
-const acp = @import("agent/acp.zig");
+const script = @import("tools/script.zig");
+const term = @import("tools/term.zig");
+const btw = @import("ui/btw.zig");
+const session = @import("ui/interactive.zig");
+const login = @import("ui/login.zig");
+const Output = @import("ui/output.zig").Output;
+const reload = @import("ui/reload.zig");
+const secrets = @import("ui/secrets.zig");
+const sessions = @import("ui/sessions.zig");
+const theme = @import("ui/theme.zig");
+const watch = @import("ui/watch.zig");
+
 const max_window_query = 64 * 1024;
 const max_system_file = 1024 * 1024;
 const max_piped_prompt = 16 * 1024 * 1024;
@@ -45,30 +49,30 @@ const turn_keep_bytes = 64 * 1024; // capacity kept between served turns
 pub const panic = std.debug.FullPanic(interrupt.panic);
 
 const usage =
-    \\usage: cmn [options] [prompt...]
-    \\       cmn login [provider] [--manual] [--model NAME]  (--manual prints URL without opening browser)
-    \\       cmn login <provider> --api-key - | --api-key-env VAR
-    \\       cmn logout <provider> | providers | models [provider]
-    \\       cmn usage [--tokens] [--plans] [--json]
-    \\       cmn trace analyze [--last N] [--json]
-    \\       cmn trace list [--all] [--last N] [--json]
-    \\       cmn trace replay [RUN] [--full] [--json]
-    \\       cmn trace capture [--redact] [--raw] [--out PATH] <RUN|PATH>
-    \\       cmn modes [provider] | thinking [provider]
-    \\       cmn extensions | plugins
-    \\       cmn acp [--provider ID] [--model NAME] [--thinking LEVEL]
-    \\       cmn watch [--no-open]
-    \\       cmn browser install | uninstall
-    \\       cmn lsp [install [language...]]
-    \\       cmn lsp rename [--apply] PATH LINE COLUMN NEW_NAME
-    \\       cmn mcp [list [SERVER]] | remove NAME
-    \\       cmn mcp add NAME [options] URL | -- COMMAND [ARG...]
+    \\usage: srn [options] [prompt...]
+    \\       srn login [provider] [--manual] [--model NAME]  (--manual prints URL without opening browser)
+    \\       srn login <provider> --api-key - | --api-key-env VAR
+    \\       srn logout <provider> | providers | models [provider]
+    \\       srn usage [--tokens] [--plans] [--json]
+    \\       srn trace analyze [--last N] [--json]
+    \\       srn trace list [--all] [--last N] [--json]
+    \\       srn trace replay [RUN] [--full] [--json]
+    \\       srn trace capture [--redact] [--raw] [--out PATH] <RUN|PATH>
+    \\       srn modes [provider] | thinking [provider]
+    \\       srn extensions | plugins
+    \\       srn acp [--provider ID] [--model NAME] [--thinking LEVEL]
+    \\       srn watch [--no-open]
+    \\       srn browser install | uninstall
+    \\       srn lsp [install [language...]]
+    \\       srn lsp rename [--apply] PATH LINE COLUMN NEW_NAME
+    \\       srn mcp [list [SERVER]] | remove NAME
+    \\       srn mcp add NAME [options] URL | -- COMMAND [ARG...]
 ++ "\n       " ++ @import("tools/modeling.zig").usage ++ "\n" ++
-    \\       cmn terminal [name]
-    \\       cmn inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]
-    \\       cmn settings [list] | get <key> | set <key> <value> | unset <key>
-    \\       cmn settings trust [list|add|remove]
-    \\       cmn settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
+    \\       srn terminal [name]
+    \\       srn inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]
+    \\       srn settings [list] | get <key> | set <key> <value> | unset <key>
+    \\       srn settings trust [list|add|remove]
+    \\       srn settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
     \\
     \\Opens an interactive session, or answers one prompt and exits when -p or
     \\--json is given or when stdin or stdout is not a terminal.
@@ -91,41 +95,41 @@ const usage =
     \\      --limit-cost USD   the same in dollars, where the model's price is known
     \\      --no-thinking      the same as --thinking off
     \\      --serve            persistent headless JSONL mode on stdin/stdout (implies --no-tools --json)
-    \\      --provider ID      claude, chatgpt, copilot, groq, … (cmn providers)
-    \\  -m, --model NAME       model to use (CINNAMON_MODEL)
+    \\      --provider ID      claude, chatgpt, copilot, groq, … (srn providers)
+    \\  -m, --model NAME       model to use (SAIREN_MODEL)
     \\      --mode MODE        none, standard, or a provider mode
-    \\                         (cmn modes [provider], CINNAMON_MODE)
+    \\                         (srn modes [provider], SAIREN_MODE)
     \\      --thinking LEVEL   auto, off, low, medium, high, xhigh, max and the
-    \\                         rest, as the model offers them (cmn thinking)
-    \\      --base-url URL     custom endpoint (CINNAMON_BASE_URL, key in CINNAMON_API_KEY)
+    \\                         rest, as the model offers them (srn thinking)
+    \\      --base-url URL     custom endpoint (SAIREN_BASE_URL, key in SAIREN_API_KEY)
     \\      --protocol P       chat, anthropic or responses, for a custom endpoint
     \\  -V, --version          show version and exit
     \\  -h, --help             show this help
     \\
-    \\Run cmn providers for sign-in methods and key variables. Claude,
+    \\Run srn providers for sign-in methods and key variables. Claude,
     \\ChatGPT, Copilot and OpenRouter support account sign-in. Hosted providers
     \\have default models. For local servers, choose a model; keys are optional.
-    \\Signing in makes a provider the default. cmn settings saves provider,
+    \\Signing in makes a provider the default. srn settings saves provider,
     \\model, endpoint, protocol, isolation and tracing defaults; flags and
     \\environment variables win for one run, and credentials aren't settings.
-    \\cmn usage shows remaining plan limits, like /usage in a session.
+    \\srn usage shows remaining plan limits, like /usage in a session.
     \\--tokens or --json shows local token history; add --plans to include limits.
-    \\CINNAMON_TRACE=0 or trace off in settings turns recording off. Trace analysis shows the 20 most recently
+    \\SAIREN_TRACE=0 or trace off in settings turns recording off. Trace analysis shows the 20 most recently
     \\active tasks by default; use --last N to select up to 1000. Trace replay
-    \\shows a timeline of the latest run in this directory, or of RUN from cmn
+    \\shows a timeline of the latest run in this directory, or of RUN from srn
     \\trace list, and where it lost time. --full adds scripts and their output,
     \\which can hold secrets. Trace capture exports a run or JSONL trace file
     \\as a redacted JSON fixture (pass --raw to skip redaction, --out PATH to
     \\write atomically).
     \\
     \\Commands the model runs are not confirmed, and not sandboxed without
-    \\--sandbox or cmn settings set sandbox on.
+    \\--sandbox or srn settings set sandbox on.
     \\
     \\exit status: 0 done, 1 failed, 2 usage, 3 spending limit, 130 interrupted
     \\
 ;
 
-const version_string = "cinnamon 0.0.1\n";
+const version_string = "sairen 0.0.1\n";
 
 const Options = struct {
     print: bool = false,
@@ -157,6 +161,8 @@ const Options = struct {
     reload: ?[]const u8 = null,
     /// Reopen the latest saved conversation from this directory.
     resume_last: bool = false,
+    /// A descriptor holding one `/btw` side question, for the child that answers it.
+    btw: ?[]const u8 = null,
 };
 
 const commands = [_][]const u8{ "login", "logout", "providers", "models" };
@@ -175,12 +181,12 @@ pub fn main(init: std.process.Init) !u8 {
 
     // The experiment arm travels in the environment, so tool workers and
     // child agents can't drift into the other arm halfway through a run.
-    const harness_name = init.environ_map.get("CINNAMON_HARNESS") orelse "a";
+    const harness_name = init.environ_map.get("SAIREN_HARNESS") orelse "a";
     const harness = std.meta.stringToEnum(script.Harness, harness_name) orelse
-        return usageError(err, "CINNAMON_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_native, sread_tool, sread_slim, quant, web_full, web_vector, web_decide), not {s}", .{harness_name});
+        return usageError(err, "SAIREN_HARNESS must be a, b, explore, edit, or verify (experimental: sread, scontext, cache, compact, sread_native, sread_tool, sread_slim, quant, web_full, web_vector, web_decide), not {s}", .{harness_name});
 
-    if (init.environ_map.get("CINNAMON_SKILLS")) |name| if (std.meta.stringToEnum(settings_mod.Skills, name) == null)
-        return usageError(err, "CINNAMON_SKILLS must be project, all, or off, not {s}", .{name});
+    if (init.environ_map.get("SAIREN_SKILLS")) |name| if (std.meta.stringToEnum(settings_mod.Skills, name) == null)
+        return usageError(err, "SAIREN_SKILLS must be project, all, or off, not {s}", .{name});
 
     var args = init.minimal.args.iterate();
     _ = args.skip();
@@ -191,19 +197,19 @@ pub fn main(init: std.process.Init) !u8 {
         break :input try acp.startReader();
     } else null;
     // A script's m.read and friends, before auth gets a chance to slow them down.
-    if (first) |word| if (eql(word, "--cinnamon-tool")) {
+    if (first) |word| if (eql(word, "--sairen-tool")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
         return script.worker(init.gpa, arena, io, init.environ_map, out, err, rest.items, harness);
     };
 
-    if (first) |word| if (eql(word, "--cinnamon-snapshot")) {
+    if (first) |word| if (eql(word, "--sairen-snapshot")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
         return snapshot.worker(arena, io, init.environ_map, out, rest.items);
     };
 
-    if (first) |word| if (eql(word, "--cinnamon-browser-host"))
+    if (first) |word| if (eql(word, "--sairen-browser-host"))
         return browser.host(init.gpa, arena, io, args.next() orelse return 2);
 
     if (first) |word| if (eql(word, "browser"))
@@ -231,7 +237,7 @@ pub fn main(init: std.process.Init) !u8 {
             error.InvalidName => "a terminal name is 1 to 32 letters, digits, - or _",
             else => @errorName(e),
         };
-        try err.print("cinnamon: can't open the terminal: {s}\n", .{why});
+        try err.print("sairen: can't open the terminal: {s}\n", .{why});
         try err.flush();
         return 1;
     };
@@ -274,7 +280,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
         const path = if (tokens or as_json) Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
             error.NoStateDirectory => {
-                try err.writeAll("cinnamon: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
+                try err.writeAll("sairen: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
                 try err.flush();
                 return 1;
             },
@@ -338,7 +344,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var a = auth.Auth.init(init.gpa, arena, io, init.environ_map) catch |e| switch (e) {
         error.InvalidAuthFile => {
-            try err.writeAll("cinnamon: the credential file isn't valid JSON; fix or remove it\n");
+            try err.writeAll("sairen: the credential file isn't valid JSON; fix or remove it\n");
             try err.flush();
             return 1;
         },
@@ -347,7 +353,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer a.deinit();
 
     // `/context` asks for the model's context limit in a child it can abandon.
-    if (first) |word| if (eql(word, "--cinnamon-window")) {
+    if (first) |word| if (eql(word, "--sairen-window")) {
         var in_buf: [4096]u8 = undefined;
         var in = Io.File.stdin().readerStreaming(io, &in_buf);
         const text = try in.interface.allocRemaining(arena, .limited(max_window_query));
@@ -369,7 +375,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     };
 
-    if (first) |word| if (eql(word, "--cinnamon-price")) {
+    if (first) |word| if (eql(word, "--sairen-price")) {
         var in_buf: [4096]u8 = undefined;
         var in = Io.File.stdin().readerStreaming(io, &in_buf);
         const query = try std.json.parseFromSliceLeaky(auth.WindowQuery, arena, try in.interface.allocRemaining(arena, .limited(max_window_query)), .{});
@@ -377,17 +383,27 @@ pub fn main(init: std.process.Init) !u8 {
         return spending.printPrice(out, models, query.model);
     };
 
-    if (first) |word| if (eql(word, "--cinnamon-catalog")) {
+    if (first) |word| if (eql(word, "--sairen-catalog")) {
         if (!try loadSettings(&saved, err)) return 1;
         return pick.printCatalog(init.gpa, &a, &saved, out, err);
     };
 
-    if (first) |word| if (eql(word, "--cinnamon-goal-review") or eql(word, "--cinnamon-goal-checks")) {
+    if (first) |word| if (eql(word, "--sairen-goal-adjust")) {
         if (!try loadSettings(&saved, err)) return 1;
-        return decide.printGoalReview(&a, &saved, out, eql(word, "--cinnamon-goal-checks"));
+        return decide.printGoalAdjustment(&a, &saved, out);
     };
 
-    if (first) |word| if (eql(word, "--cinnamon-kind")) {
+    if (first) |word| if (eql(word, "--sairen-goal-clarify")) {
+        if (!try loadSettings(&saved, err)) return 1;
+        return decide.printGoalClarification(&a, &saved, out);
+    };
+
+    if (first) |word| if (eql(word, "--sairen-goal-review") or eql(word, "--sairen-goal-checks")) {
+        if (!try loadSettings(&saved, err)) return 1;
+        return decide.printGoalReview(&a, &saved, out, eql(word, "--sairen-goal-checks"));
+    };
+
+    if (first) |word| if (eql(word, "--sairen-kind")) {
         if (!try loadSettings(&saved, err)) return 1;
         return decide.printKind(&a, &saved, out);
     };
@@ -395,7 +411,7 @@ pub fn main(init: std.process.Init) !u8 {
     // A session that opened with an expired sign-in renews it here, so the
     // composer never waits on the network. The limit is there because a
     // silent server would otherwise hold the credential lock for good.
-    if (first) |word| if (eql(word, "--cinnamon-renew")) {
+    if (first) |word| if (eql(word, "--sairen-renew")) {
         @import("agent/window.zig").limitTime(renewal_ms);
         const def = auth.find(args.next() orelse return 2) orelse return 2;
         _ = a.resolveDefinition(def, "placeholder", null) catch |e| switch (e) {
@@ -410,7 +426,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     // A subscription's use, asked for by a picker that can stop waiting.
-    if (first) |word| if (eql(word, "--cinnamon-plan")) return @import("provider/plans.zig").print(&a, args.next() orelse return 2, out);
+    if (first) |word| if (eql(word, "--sairen-plan")) return @import("provider/plans.zig").print(&a, args.next() orelse return 2, out);
 
     if (first) |word| for (commands) |command| if (eql(word, command)) {
         var ui: login.Ui = .{ .out = out, .err = err, .io = io, .arena = arena };
@@ -423,7 +439,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (!try loadSettings(&saved, err)) return 1;
         return login.run(&a, &ui, command, options, &saved) catch |e| switch (e) {
             error.Auth => {
-                try err.print("cinnamon: {s}\n", .{a.message});
+                try err.print("sairen: {s}\n", .{a.message});
                 try err.flush();
                 return 1;
             },
@@ -459,13 +475,13 @@ pub fn main(init: std.process.Init) !u8 {
     var role_note: []const u8 = "";
     var undecided: ?settings_mod.Role = null;
     if (options.role) |name| {
-        if (!options.agent) return usageError(err, "--cinnamon-role is internal; use m.agent --role", .{});
+        if (!options.agent) return usageError(err, "--sairen-role is internal; use m.agent --role", .{});
         // Default is the parent's own selection, which the flags already
         // carried here, so naming it changes nothing.
         if (!eql(name, settings_mod.default_role)) {
             const role = saved.findRole(name) catch |e| switch (e) {
                 error.Settings => {
-                    try err.print("cinnamon: {s}\n", .{saved.message});
+                    try err.print("sairen: {s}\n", .{saved.message});
                     try err.flush();
                     return 1;
                 },
@@ -485,10 +501,10 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     if (options.agent_model orelse options.agent_provider) |_| {
-        if (!options.agent) return usageError(err, "--cinnamon-model is internal; use --model", .{});
+        if (!options.agent) return usageError(err, "--sairen-model is internal; use --model", .{});
         const model = options.agent_model orelse "";
         if (model.len == 0) {
-            try err.writeAll("cinnamon: m.agent --provider needs --model NAME; list them with \"$__cinnamon_exe\" models ID\n");
+            try err.writeAll("sairen: m.agent --provider needs --model NAME; list them with \"$__sairen_exe\" models ID\n");
             try err.flush();
             return 1;
         }
@@ -505,15 +521,24 @@ pub fn main(init: std.process.Init) !u8 {
             try out.flush();
             return 0;
         }
-        const fd = std.fmt.parseInt(i32, arg, 10) catch return usageError(err, "--cinnamon-reload is internal; use /reload", .{});
-        carried = reload.load(arena, io, fd) catch return usageError(err, "--cinnamon-reload is internal; use /reload", .{});
+        const fd = std.fmt.parseInt(i32, arg, 10) catch return usageError(err, "--sairen-reload is internal; use /reload", .{});
+        carried = reload.load(arena, io, fd) catch return usageError(err, "--sairen-reload is internal; use /reload", .{});
+    }
+    // A `/btw` side question from an open session: one headless turn over the
+    // conversation as text, with no tools and the session's own model.
+    var side: ?btw.Payload = null;
+    if (options.btw) |arg| {
+        const fd = std.fmt.parseInt(i32, arg, 10) catch return usageError(err, "--sairen-btw is internal; use /btw", .{});
+        side = btw.load(arena, io, fd) catch return usageError(err, "--sairen-btw is internal; use /btw", .{});
+        options.no_tools = true;
+        if (side.?.pinned) |pinned| options.choice = pinned;
     }
 
     // Before any prompt is read, so a sandbox that can't start costs nothing.
     // An editor's `!` commands run even without tools.
     if (!options.no_tools or options.acp) if (try startSandbox(arena, io, init.environ_map, &options, &saved)) |why| {
         sandbox.finish(io);
-        try err.print("cinnamon: no commands can run, because the sandbox can't start: {s}\n", .{why});
+        try err.print("sairen: no commands can run, because the sandbox can't start: {s}\n", .{why});
         try err.flush();
         return 1;
     };
@@ -546,7 +571,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (interactive and !saved.trusts(store.cwd)) {
         if (!try @import("ui/trust.zig").confirm(init.gpa, screen, store.cwd)) return 1;
         saved.setTrust(store.cwd, true) catch |e| {
-            try err.print("cinnamon: {s}\n", .{if (e == error.Settings) saved.message else @errorName(e)});
+            try err.print("sairen: {s}\n", .{if (e == error.Settings) saved.message else @errorName(e)});
             try err.flush();
             return 1;
         };
@@ -558,25 +583,26 @@ pub fn main(init: std.process.Init) !u8 {
             return usageError(err, "--continue keeps the conversation's own model; change it with /model once it's open", .{});
         const latest = store.openLatest(arena) catch |e| {
             if (e == error.OutOfMemory) return e;
-            try err.print("cinnamon: can't list the saved conversations in {s} ({t})\n", .{ store.dir.?, e });
+            try err.print("sairen: can't list the saved conversations in {s} ({t})\n", .{ store.dir.?, e });
             try err.flush();
             return 1;
         };
         carried = latest orelse {
-            try err.writeAll("cinnamon: no saved conversation to continue in this directory\n");
+            try err.writeAll("sairen: no saved conversation to continue in this directory\n");
             try err.flush();
             return 1;
         };
     } else if (interactive) if (carried) |state| store.rejoin(state.session);
     var system_prompt: ?[]const u8 = null;
+    if (side != null) system_prompt = btw.system_prompt;
     if (options.system_file) |sf| {
         system_prompt = Io.Dir.cwd().readFileAlloc(io, sf, arena, .limited(max_system_file)) catch |e| {
-            try err.print("cinnamon: cannot read system file {s}: {t}\n", .{ sf, e });
+            try err.print("sairen: cannot read system file {s}: {t}\n", .{ sf, e });
             try err.flush();
             return 1;
         };
     }
-    var prompt = options.prompt;
+    var prompt = if (side) |payload| try btw.prompt(arena, payload) else options.prompt;
     if (!interactive and !options.serve and !options.acp) {
         if (!stdin_tty) {
             var in_buf: [4096]u8 = undefined;
@@ -595,7 +621,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (undecided) |role| {
         // The first launch of a role can take a few seconds to decide, so
         // its row goes up before that.
-        Output.agentChoosing(std.fmt.parseInt(u8, init.environ_map.get("CINNAMON_AGENT_DEPTH") orelse "1", 10) catch 1, prompt);
+        Output.agentChoosing(std.fmt.parseInt(u8, init.environ_map.get("SAIREN_AGENT_DEPTH") orelse "1", 10) catch 1, prompt);
         const outcome = try pick.run(init.gpa, &a, &saved, role, options.choice);
         role_note = outcome.note;
         if (outcome.role) |ready| {
@@ -605,7 +631,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (options.agent_thinking) |level| {
-        if (!options.agent) return usageError(err, "--cinnamon-thinking is internal; use m.agent --thinking", .{});
+        if (!options.agent) return usageError(err, "--sairen-thinking is internal; use m.agent --thinking", .{});
         options.choice.thinking = level;
     }
 
@@ -618,11 +644,11 @@ pub fn main(init: std.process.Init) !u8 {
             problem = a.message;
             break :signed_out auth.Config.signed_out;
         } else {
-            try err.print("cinnamon: {s}\n", .{a.message});
-            if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("CINNAMON_MODE") == null)
-                try err.writeAll("The mode is saved; clear it with cmn settings unset mode.\n");
-            if (a.thinking_rejected and options.choice.thinking == null and init.environ_map.get("CINNAMON_THINKING") == null)
-                try err.writeAll("The level is saved; clear it with cmn settings unset thinking.\n");
+            try err.print("sairen: {s}\n", .{a.message});
+            if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("SAIREN_MODE") == null)
+                try err.writeAll("The mode is saved; clear it with srn settings unset mode.\n");
+            if (a.thinking_rejected and options.choice.thinking == null and init.environ_map.get("SAIREN_THINKING") == null)
+                try err.writeAll("The level is saved; clear it with srn settings unset thinking.\n");
             try err.flush();
             return 1;
         },
@@ -644,15 +670,15 @@ pub fn main(init: std.process.Init) !u8 {
     var servers: lsp.Pool = .{ .gpa = init.gpa, .io = io, .env = init.environ_map };
     defer servers.stop();
     // Language servers run the project's build code, and outside the sandbox.
-    if (interactive and sandbox.active == null and !eql(init.environ_map.get("CINNAMON_LSP") orelse "", "0")) output.servers = &servers;
+    if (interactive and sandbox.active == null and !eql(init.environ_map.get("SAIREN_LSP") orelse "", "0")) output.servers = &servers;
     output.shading = shading;
-    if (init.environ_map.get("CINNAMON_RETRIES")) |text|
+    if (init.environ_map.get("SAIREN_RETRIES")) |text|
         provider.retries = std.fmt.parseInt(u8, text, 10) catch
-            return usageError(err, "CINNAMON_RETRIES must be a number from 0 to 255, not {s}", .{text});
-    if (init.environ_map.get("CINNAMON_STALL_MS")) |text|
+            return usageError(err, "SAIREN_RETRIES must be a number from 0 to 255, not {s}", .{text});
+    if (init.environ_map.get("SAIREN_STALL_MS")) |text|
         provider.stall_ms = std.fmt.parseInt(u32, text, 10) catch
-            return usageError(err, "CINNAMON_STALL_MS must be a number of milliseconds, not {s}", .{text});
-    const depth = if (init.environ_map.get("CINNAMON_AGENT_DEPTH")) |text|
+            return usageError(err, "SAIREN_STALL_MS must be a number of milliseconds, not {s}", .{text});
+    const depth = if (init.environ_map.get("SAIREN_AGENT_DEPTH")) |text|
         std.fmt.parseInt(u8, text, 10) catch 0
     else
         0;
@@ -674,13 +700,13 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (inbox) |*box| box.deinit();
     var agent = Agent.init(init.gpa, io, &provider, &output, config, depth, .{
         .harness = harness,
-        .stats_dir = init.environ_map.get("CINNAMON_STATS_DIR"),
-        .prompt_cache_routing = eql(init.environ_map.get("CINNAMON_PROMPT_CACHE_KEY") orelse "", "1"),
+        .stats_dir = init.environ_map.get("SAIREN_STATS_DIR"),
+        .prompt_cache_routing = !eql(init.environ_map.get("SAIREN_PROMPT_CACHE_KEY") orelse "1", "0"),
         .trace = if (trace) |*t| t else null,
         // Internal child state, like trace correlation: a root invocation
         // must probe the endpoint it actually resolved, and so must a role
         // that left its parent's.
-        .stream_options_rejected = options.agent and !moved and eql(init.environ_map.get("CINNAMON_STREAM_OPTIONS_REJECTED") orelse "", "1"),
+        .stream_options_rejected = options.agent and !moved and eql(init.environ_map.get("SAIREN_STREAM_OPTIONS_REJECTED") orelse "", "1"),
         .no_tools = no_tools,
         .json_object = options.json_object,
         .max_tokens = options.max_tokens,
@@ -696,7 +722,7 @@ pub fn main(init: std.process.Init) !u8 {
         .inbox = if (inbox) |*box| box else null,
         .trust = saved.trust(),
         .skills = saved.skillsChoice(),
-        .skills_dirs = if (init.environ_map.get("CINNAMON_SKILLS_DIR")) |dir|
+        .skills_dirs = if (init.environ_map.get("SAIREN_SKILLS_DIR")) |dir|
             (if (dir.len > 0) try arena.dupe([]const u8, &.{dir}) else &.{})
         else if (init.environ_map.get("HOME")) |home| try @import("agent/skills.zig").personalFolders(arena, home) else &.{},
         .role = .{
@@ -724,7 +750,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer hedge_resolver.deinit();
     agent.hedge = .{ .context = &hedge_resolver, .after_ms = HedgeResolver.afterMs, .resolve = HedgeResolver.resolve };
     if (!interactive and !options.agent) if (agent.takeRulesNote()) |note| {
-        try err.print("cinnamon: {s}\n", .{note});
+        try err.print("sairen: {s}\n", .{note});
         try err.flush();
     };
 
@@ -758,7 +784,7 @@ pub fn main(init: std.process.Init) !u8 {
             .auth = &a,
             .agent = &agent,
             .w = out,
-            .version = std.mem.trim(u8, version_string["cinnamon ".len..], "\n"),
+            .version = std.mem.trim(u8, version_string["sairen ".len..], "\n"),
             .launch = reload.pin(&config),
             .children_arena = .init(init.gpa),
             .goal = .{ .gpa = init.gpa },
@@ -810,7 +836,7 @@ pub fn main(init: std.process.Init) !u8 {
 /// token waits on the credential lock and then a token server, neither
 /// with a timeout. Deferred renewal covers only the session's own
 /// provider at startup, so the fallback needs its own check here. A
-/// stale fallback isn't raced at all; the same --cinnamon-renew child
+/// stale fallback isn't raced at all; the same --sairen-renew child
 /// an interactive session uses renews it in the background, and a
 /// later request reloads the credentials and finds it good.
 const HedgeResolver = struct {
@@ -877,14 +903,14 @@ const HedgeResolver = struct {
         if (!stale) return config;
         const renewable = if (self.auth.store.get(config.id)) |c| c.refresh != null else false;
         if (!renewable) {
-            reason.* = std.fmt.allocPrint(self.auth.arena, "the fallback's {s} sign-in has expired; run cmn login {s}", .{ config.id, config.id }) catch "the fallback sign-in has expired";
+            reason.* = std.fmt.allocPrint(self.auth.arena, "the fallback's {s} sign-in has expired; run srn login {s}", .{ config.id, config.id }) catch "the fallback sign-in has expired";
             return null;
         }
         if (self.renewal == null) {
-            self.renewal = @import("config/settings_job.zig").Job.start(self.gpa, self.io, self.auth.env, &.{ "--cinnamon-renew", config.id }) catch null;
+            self.renewal = @import("config/settings_job.zig").Job.start(self.gpa, self.io, self.auth.env, &.{ "--sairen-renew", config.id }) catch null;
             if (self.renewal) |*job| job.closeInput(self.io);
         }
-        reason.* = "the fallback sign-in has expired, so cinnamon is renewing it in a child and won't race it until that's done";
+        reason.* = "the fallback sign-in has expired, so sairen is renewing it in a child and won't race it until that's done";
         return null;
     }
 };
@@ -896,7 +922,7 @@ fn limitReached(agent: *const Agent) bool {
 /// Why the sandbox that was asked for can't start, or null.
 fn startSandbox(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, options: *const Options, saved: *const Settings) !?[]const u8 {
     sandbox.asked = .{ .on = options.sandbox, .network = options.sandbox_network };
-    // A subagent or a cinnamon in a script has its parent's, whatever it asks for.
+    // A subagent or a sairen in a script has its parent's, whatever it asks for.
     if (sandbox.inside(io)) |net| {
         sandbox.network = net;
         return if (net == .on and options.sandbox_network == .off) "this already runs in a sandbox with the network on, which can't be narrowed from inside" else null;
@@ -909,8 +935,8 @@ fn startSandbox(arena: std.mem.Allocator, io: Io, env: *const std.process.Enviro
 /// Signing in can't repair a launch that names an unknown provider or a
 /// custom endpoint without a model; those are still errors in the shell.
 fn fixableInside(launch: auth.Auth.Choice, env: *const std.process.Environ.Map) bool {
-    if (launch.provider orelse env.get("CINNAMON_PROVIDER")) |id| return auth.find(id) != null;
-    return launch.base_url == null and env.get("CINNAMON_BASE_URL") == null;
+    if (launch.provider orelse env.get("SAIREN_PROVIDER")) |id| return auth.find(id) != null;
+    return launch.base_url == null and env.get("SAIREN_BASE_URL") == null;
 }
 
 const ServeRequest = struct {
@@ -989,7 +1015,7 @@ fn serveLoop(gpa: std.mem.Allocator, io: Io, agent: *Agent, provider: *provider_
 fn loadSettings(saved: *Settings, err: *Io.Writer) !bool {
     saved.load() catch |e| switch (e) {
         error.Settings => {
-            try err.print("cinnamon: {s}\n", .{saved.message});
+            try err.print("sairen: {s}\n", .{saved.message});
             try err.flush();
             return false;
         },
@@ -1057,17 +1083,19 @@ fn parseArgs(arena: std.mem.Allocator, first: ?[:0]const u8, it: *std.process.Ar
             options.no_tools = true;
         } else if (eql(arg, "-c") or eql(arg, "--continue")) {
             options.resume_last = true;
-        } else if (eql(arg, "--cinnamon-reload")) {
+        } else if (eql(arg, "--sairen-reload")) {
             options.reload = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--cinnamon-agent")) {
+        } else if (eql(arg, "--sairen-btw")) {
+            options.btw = it.next() orelse return missing(err, arg);
+        } else if (eql(arg, "--sairen-agent")) {
             options.agent = true;
-        } else if (eql(arg, "--cinnamon-role")) {
+        } else if (eql(arg, "--sairen-role")) {
             options.role = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--cinnamon-model")) {
+        } else if (eql(arg, "--sairen-model")) {
             options.agent_model = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--cinnamon-provider")) {
+        } else if (eql(arg, "--sairen-provider")) {
             options.agent_provider = it.next() orelse return missing(err, arg);
-        } else if (eql(arg, "--cinnamon-thinking")) {
+        } else if (eql(arg, "--sairen-thinking")) {
             const value = it.next() orelse return missing(err, arg);
             options.agent_thinking = thinking.Level.parse(value) orelse {
                 _ = try usageError(err, "unknown thinking level {s}; use " ++ thinking.names, .{value});
@@ -1115,8 +1143,10 @@ fn parseLogin(it: *std.process.Args.Iterator, err: *Io.Writer) !login.Options {
     while (it.next()) |arg| {
         if (eql(arg, "--manual") or eql(arg, "--no-browser")) {
             options.manual = true;
-        } else if (eql(arg, "--cinnamon-levels")) {
+        } else if (eql(arg, "--sairen-levels")) {
             options.levels = true;
+        } else if (eql(arg, "--sairen-decision")) {
+            options.decision = true;
         } else if (eql(arg, "--model") or eql(arg, "-m")) {
             options.model = it.next() orelse return missingLogin(err, arg);
         } else if (eql(arg, "--base-url")) {
@@ -1154,7 +1184,7 @@ fn missingLogin(err: *Io.Writer, arg: []const u8) !login.Options {
 }
 
 fn usageError(err: *Io.Writer, comptime fmt: []const u8, args: anytype) !u8 {
-    try err.print("cinnamon: " ++ fmt ++ "\nTry cmn --help.\n", args);
+    try err.print("sairen: " ++ fmt ++ "\nTry srn --help.\n", args);
     try err.flush();
     return 2;
 }

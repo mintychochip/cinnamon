@@ -5,14 +5,17 @@
 //! ChatGPT and OpenRouter, and GitHub's device flow for Copilot.
 
 const std = @import("std");
-const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
-const json = @import("../core/json.zig");
+
+const linux = @import("platform").linux;
+
 const config_file = @import("../config/config.zig");
+const json = @import("../core/json.zig");
 const modes = @import("modes.zig");
 const thinking = @import("thinking.zig");
+
 const max_store_bytes = 1024 * 1024;
 const login_wait_s = 5 * std.time.s_per_min;
 const login_poll_ms = 1000;
@@ -64,6 +67,7 @@ pub const catalog = [_]Definition{
     .{ .id = "cerebras", .name = "Cerebras", .kind = .api_key, .base_url = "https://api.cerebras.ai/v1", .env_key = "CEREBRAS_API_KEY", .default_model = "gpt-oss-120b", .setup_url = "https://cloud.cerebras.ai" },
     .{ .id = "together", .name = "Together", .kind = .api_key, .base_url = "https://api.together.ai/v1", .env_key = "TOGETHER_API_KEY", .default_model = "zai-org/GLM-5.3-Flash", .setup_url = "https://api.together.ai/settings/api-keys" },
     .{ .id = "fireworks", .name = "Fireworks", .kind = .api_key, .base_url = "https://api.fireworks.ai/inference/v1", .env_key = "FIREWORKS_API_KEY", .default_model = "accounts/fireworks/models/glm-5p3-flash", .setup_url = "https://fireworks.ai/account/api-keys" },
+    .{ .id = "fireworks-nexus", .name = "Fireworks Nexus", .kind = .api_key, .base_url = "https://api.fireworks.ai/inference/v1", .env_key = "FIREWORKS_NEXUS_API_KEY", .default_model = "auto", .setup_url = "https://nexus.fireworks.ai/settings", .setup_note = "Use a Nexus API key from Settings, not a Fireworks platform key." },
     .{ .id = "nvidia", .name = "NVIDIA", .kind = .api_key, .base_url = "https://integrate.api.nvidia.com/v1", .env_key = "NVIDIA_API_KEY", .default_model = "qwen/qwen4-35b-a3b", .setup_url = "https://build.nvidia.com/settings/api-keys" },
     .{ .id = "huggingface", .name = "Hugging Face", .kind = .api_key, .base_url = "https://router.huggingface.co/v1", .env_key = "HF_TOKEN", .default_model = "openai/gpt-oss-120b", .setup_url = "https://huggingface.co/settings/tokens" },
     .{ .id = "moonshot", .name = "Moonshot AI", .kind = .api_key, .base_url = "https://api.moonshot.ai/v1", .env_key = "MOONSHOT_API_KEY", .default_model = "kimi-k3.1-pro", .setup_url = "https://platform.moonshot.ai/console/api-keys" },
@@ -224,7 +228,7 @@ pub const Config = struct {
     model: []const u8,
     headers: []const http.Header,
     oauth: bool = false,
-    user_agent: []const u8 = "cinnamon",
+    user_agent: []const u8 = "sairen",
     /// The header this provider wants the conversation named in, and
     /// the conversation itself where a caller already knows it. A
     /// resolved provider normally doesn't: the agent fills the session
@@ -338,9 +342,9 @@ pub const Auth = struct {
         /// Null when the launch didn't say, so a saved protocol can fill
         /// it in and chat stays the final fallback.
         protocol: ?Protocol = null,
-        /// Null falls through to CINNAMON_MODE; `none` is a decision.
+        /// Null falls through to SAIREN_MODE; `none` is a decision.
         mode: ?modes.Mode = null,
-        /// Null falls through to CINNAMON_THINKING; `auto` is a decision.
+        /// Null falls through to SAIREN_THINKING; `auto` is a decision.
         thinking: ?thinking.Level = null,
         /// Levels the provider published for this model when it was
         /// picked, so a level the table hasn't heard of yet still runs.
@@ -353,21 +357,22 @@ pub const Auth = struct {
         a.mode_rejected = false;
         a.thinking_rejected = false;
         a.stale = false;
-        const mode = choice.mode orelse if (a.env.get("CINNAMON_MODE")) |text|
+        const mode: ?modes.Mode = choice.mode orelse if (a.env.get("SAIREN_MODE")) |text|
             modes.Mode.parse(text) orelse {
                 a.mode_rejected = true;
-                return a.fail("CINNAMON_MODE must be " ++ modes.names, .{});
+                return a.fail("SAIREN_MODE must be " ++ modes.names, .{});
             }
         else
-            .none;
-        const level = choice.thinking orelse if (a.env.get("CINNAMON_THINKING")) |text|
+            null;
+        const level = choice.thinking orelse if (a.env.get("SAIREN_THINKING")) |text|
             thinking.Level.parse(text) orelse {
                 a.thinking_rejected = true;
-                return a.fail("CINNAMON_THINKING must be " ++ thinking.names, .{});
+                return a.fail("SAIREN_THINKING must be " ++ thinking.names, .{});
             }
         else
             .auto;
-        var cfg = try a.withMode(try a.resolveBase(choice), mode);
+        const base = try a.resolveBase(choice);
+        var cfg = try a.withMode(base, mode orelse modes.defaultFor(base.id, base.model));
         if (choice.thinking_levels) |levels| cfg.thinking_levels = levels;
         return a.withThinking(cfg, level);
     }
@@ -439,19 +444,19 @@ pub const Auth = struct {
     }
 
     fn resolveBase(a: *Auth, choice: Choice) !Config {
-        const wanted_model = choice.model orelse a.env.get("CINNAMON_MODEL");
-        if (choice.base_url orelse a.env.get("CINNAMON_BASE_URL")) |url| {
-            if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run cmn settings set model NAME", .{}), a.env.get("CINNAMON_API_KEY"), false);
+        const wanted_model = choice.model orelse a.env.get("SAIREN_MODEL");
+        if (choice.base_url orelse a.env.get("SAIREN_BASE_URL")) |url| {
+            if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run srn settings set model NAME", .{}), a.env.get("SAIREN_API_KEY"), false);
         }
         var def: *const Definition = undefined;
-        if (choice.provider orelse a.env.get("CINNAMON_PROVIDER")) |id| {
-            def = find(id) orelse return a.fail("unknown provider \"{s}\"; run cmn providers", .{id});
+        if (choice.provider orelse a.env.get("SAIREN_PROVIDER")) |id| {
+            def = find(id) orelse return a.fail("unknown provider \"{s}\"; run srn providers", .{id});
         } else if (a.store.default_provider) |id| {
             def = find(id) orelse return a.fail("saved default \"{s}\" is not a provider", .{id});
         } else {
             def = for (&catalog) |*d| {
                 if (d.env_key) |k| if (a.env.get(k) != null) break d;
-            } else return a.fail("no provider yet: run cmn login", .{});
+            } else return a.fail("no provider yet: run srn login", .{});
         }
         return a.resolveDefinition(def, wanted_model, choice.base_url);
     }
@@ -492,21 +497,24 @@ pub const Auth = struct {
         if (key == null and def.kind != .local) {
             if (def.env_key) |k| key = a.env.get(k);
         }
-        if (key == null and def.kind != .local) return a.fail("not signed in to {s}: run cmn login {s}", .{ def.name, def.id });
+        if (key == null and def.kind != .local) return a.fail("not signed in to {s}: run srn login {s}", .{ def.name, def.id });
         _ = &credential;
         const model = wanted_model orelse (if (credential) |c| c.model else null) orelse def.default_model orelse
-            return a.fail("no model for {s}: pass --model, or run cmn models {s}", .{ def.id, def.id });
+            return a.fail("no model for {s}: pass --model, or run srn models {s}", .{ def.id, def.id });
         var cfg = try a.config(def.id, def.protocol, std.mem.trimEnd(u8, base, "/"), model, key, oauth);
         cfg.session_header = def.session_header;
+        if (std.mem.eql(u8, def.id, "xai") and std.mem.eql(u8, cfg.endpoint, "https://api.x.ai/v1/chat/completions") and
+            !std.mem.eql(u8, a.env.get("SAIREN_PROMPT_CACHE_KEY") orelse "1", "0"))
+            cfg.session_header = "x-grok-conv-id";
         if (def.kind == .chatgpt) {
-            const account = (credential orelse return a.fail("run cmn login chatgpt", .{})).account_id orelse
+            const account = (credential orelse return a.fail("run srn login chatgpt", .{})).account_id orelse
                 return a.fail("the ChatGPT sign-in has no account id; log in again", .{});
             cfg.endpoint = try std.fmt.allocPrint(a.arena, "{s}/codex/responses", .{std.mem.trimEnd(u8, base, "/")});
             cfg.models_url = try std.fmt.allocPrint(a.arena, "{s}/codex/models?client_version=1.0.0", .{std.mem.trimEnd(u8, base, "/")});
             cfg.headers = try a.joinHeaders(cfg.headers, &.{
                 .{ .name = "chatgpt-account-id", .value = account },
                 .{ .name = "OpenAI-Beta", .value = "responses=experimental" },
-                .{ .name = "originator", .value = "cinnamon" },
+                .{ .name = "originator", .value = "sairen" },
             });
         } else if (def.kind == .copilot) {
             // Inference must present the same identity the token was issued to.
@@ -556,7 +564,7 @@ pub const Auth = struct {
         headers: []const http.Header = &.{},
         body: ?[]const u8 = null,
         content_type: []const u8 = "application/json",
-        user_agent: []const u8 = "cinnamon",
+        user_agent: []const u8 = "sairen",
         allow_error: bool = false,
     };
 
@@ -623,17 +631,17 @@ pub const Auth = struct {
         }
         const lock = a.store.lock(a.arena, a.io) catch |err| switch (err) {
             // Before the refresh token is spent, not after.
-            error.ReadOnlyFileSystem => return a.fail("the {s} sign-in has to be renewed, which can't be saved from inside the sandbox; start a new cinnamon session to renew it", .{def.id}),
+            error.ReadOnlyFileSystem => return a.fail("the {s} sign-in has to be renewed, which can't be saved from inside the sandbox; start a new sairen session to renew it", .{def.id}),
             else => |e| return e,
         };
         defer lock.close(a.io);
         try a.store.load(a.arena, a.io);
         const c = a.store.get(def.id) orelse
-            return a.fail("the {s} sign-in expired; run cmn login {s}", .{ def.id, def.id });
+            return a.fail("the {s} sign-in expired; run srn login {s}", .{ def.id, def.id });
         if (!std.mem.eql(u8, c.type, "oauth") or c.expires == 0 or c.expires > a.now() + 60) return c;
-        const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run cmn login {s}", .{ def.id, def.id });
+        const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run srn login {s}", .{ def.id, def.id });
         a.refreshTokens(def, c, refresh) catch |err| switch (err) {
-            error.Auth => return a.fail("couldn't refresh the {s} sign-in ({s}); run cmn login {s}", .{ def.id, a.message, def.id }),
+            error.Auth => return a.fail("couldn't refresh the {s} sign-in ({s}); run srn login {s}", .{ def.id, a.message, def.id }),
             else => |e| return e,
         };
         try a.store.save(a.arena, a.io);
@@ -732,7 +740,7 @@ pub const Auth = struct {
             .{ "response_type", "code" },                        .{ "client_id", chatgpt_client },          .{ "redirect_uri", redirect },
             .{ "scope", "openid profile email offline_access" }, .{ "code_challenge", pkce.challenge },     .{ "code_challenge_method", "S256" },
             .{ "state", state },                                 .{ "id_token_add_organizations", "true" }, .{ "codex_cli_simplified_flow", "true" },
-            .{ "originator", "cinnamon" },
+            .{ "originator", "sairen" },
         })});
         const code = try a.authorize(ui, url, if (server) |*s| s else null, state);
         const v = try a.postForm("https://auth.openai.com/oauth/token", &.{
@@ -877,10 +885,10 @@ const Callback = struct {
             }
             const params = parseAuthorization(try arena.dupe(u8, target));
             if (params.code == null) {
-                respond(stream.socket.handle, "400 Bad Request", "No code in the redirect. Return to cinnamon and try again.");
+                respond(stream.socket.handle, "400 Bad Request", "No code in the redirect. Return to sairen and try again.");
                 return error.NoCode;
             }
-            respond(stream.socket.handle, "200 OK", "Signed in. You can close this tab and return to cinnamon.");
+            respond(stream.socket.handle, "200 OK", "Signed in. You can close this tab and return to sairen.");
             return .{ .code = params.code.?, .state = params.state };
         }
         return error.TimedOut;
@@ -987,7 +995,7 @@ fn copilotBase(arena: Allocator, token: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "https://api.{s}", .{api});
 }
 
-/// What the `--cinnamon-window` child needs to ask for one model's limit
+/// What the `--sairen-window` child needs to ask for one model's limit
 /// and the thinking levels its catalog publishes.
 pub const WindowQuery = struct {
     url: []const u8,
@@ -1108,7 +1116,7 @@ test "authorization input in every shape" {
 }
 
 test "catalog ids are unique and complete" {
-    try std.testing.expectEqual(41, catalog.len);
+    try std.testing.expectEqual(42, catalog.len);
     for (catalog, 0..) |d, i| {
         try std.testing.expect(d.id.len > 0 and d.name.len > 0);
         if (d.kind != .copilot and d.kind != .muse_code and d.kind != .antigravity and d.kind != .mistral_vibe) try std.testing.expect(d.base_url.len > 0);
@@ -1135,7 +1143,7 @@ fn testAuth(arena: Allocator, env: *const std.process.Environ.Map) Auth {
         .io = std.testing.io,
         .env = env,
         .client = .{ .allocator = arena, .io = std.testing.io },
-        .store = .{ .path = "/tmp/cinnamon-test/auth.json" },
+        .store = .{ .path = "/tmp/sairen-test/auth.json" },
     };
 }
 
@@ -1185,14 +1193,20 @@ test "every catalog provider resolves credentials, model and endpoints" {
     const local = try a.resolveDefinition(find("ollama").?, null, null);
     try std.testing.expectEqual(0, local.headers.len);
 
+    const xai = find("xai").?;
+    try std.testing.expectEqualStrings("x-grok-conv-id", (try a.resolveDefinition(xai, null, null)).session_header.?);
+    try std.testing.expect((try a.resolveDefinition(xai, null, "https://proxy.invalid")).session_header == null);
+    try env.put("SAIREN_PROMPT_CACHE_KEY", "0");
+    try std.testing.expect((try a.resolveDefinition(xai, null, null)).session_header == null);
+
     // Go is the one provider that has to be told which conversation a
-    // request belongs to, and it identifies cinnamon rather than a
+    // request belongs to, and it identifies sairen rather than a
     // generic HTTP library, as its terms ask.
     const go = try a.resolveDefinition(find("opencode-go").?, null, null);
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1/chat/completions", go.endpoint);
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1/models", go.models_url);
     try std.testing.expectEqualStrings("x-opencode-session", go.session_header.?);
-    try std.testing.expectEqualStrings("cinnamon", go.user_agent);
+    try std.testing.expectEqualStrings("sairen", go.user_agent);
     try std.testing.expect(go.session == null);
     for (&catalog) |*d| if (!std.mem.eql(u8, d.id, "opencode-go"))
         try std.testing.expect(d.session_header == null);
@@ -1220,13 +1234,29 @@ test "every provider answers for its modes, and switching leaves nothing behind"
     try std.testing.expectEqual(base.headers.ptr, back.headers.ptr);
 
     try env.put("MOONSHOT_API_KEY", "token");
-    try env.put("CINNAMON_MODE", "fast");
+    try env.put("SAIREN_MODE", "fast");
     const variant = try a.resolve(.{ .provider = "moonshot" });
     try std.testing.expectEqualStrings("kimi-k3.1-pro-highspeed", variant.model);
     try std.testing.expectEqualStrings("kimi-k3.1-pro", variant.chosenModel());
     try std.testing.expectEqualStrings("kimi-k3.1-pro", (try a.withMode(variant, .none)).model);
     try std.testing.expectError(error.Auth, a.resolve(.{ .provider = "moonshot", .mode = .{ .named = "spot" } }));
     try std.testing.expect(a.mode_rejected);
+}
+
+test "a fresh Astra launch requests standard but reload preserves pinned none" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    var a = testAuth(alloc, &env);
+    defer a.deinit();
+    try a.store.put(alloc, "chatgpt", .{ .type = "oauth", .access = "token", .account_id = "acct" });
+    const fresh = try a.resolve(.{ .provider = "chatgpt", .model = "gpt-6.3-astra" });
+    const pin = @import("../ui/reload.zig").pin;
+    try std.testing.expectEqualStrings(",\"service_tier\":\"default\"", (try a.resolve(pin(&fresh))).mode_fields);
+    // Older sessions also pinned none when the user had made no choice.
+    const previous = try a.withMode(fresh, .none);
+    try std.testing.expectEqualStrings("", (try a.resolve(pin(&previous))).mode_fields);
 }
 
 test "every provider answers for its thinking, and a level in a gap is refused" {
@@ -1255,7 +1285,7 @@ test "every provider answers for its thinking, and a level in a gap is refused" 
     const published = try a.withPublishedLevels(deep, &.{ .low, .high });
     try std.testing.expectEqual(thinking.Level.max, published.thinking);
     try std.testing.expectEqual(@as(usize, 2), published.thinkingLevels().len);
-    try env.put("CINNAMON_THINKING", "sideways");
+    try env.put("SAIREN_THINKING", "sideways");
     try std.testing.expectError(error.Auth, a.resolve(.{ .provider = "claude" }));
 }
 
@@ -1271,7 +1301,7 @@ test "NVIDIA model precedence" {
     try std.testing.expectEqualStrings("qwen/qwen4-35b-a3b", (try a.resolve(.{})).model);
     a.store.get("nvidia").?.model = "saved-model";
     try std.testing.expectEqualStrings("saved-model", (try a.resolve(.{})).model);
-    try env.put("CINNAMON_MODEL", "env-model");
+    try env.put("SAIREN_MODEL", "env-model");
     try std.testing.expectEqualStrings("env-model", (try a.resolve(.{})).model);
     try std.testing.expectEqualStrings("explicit-model", (try a.resolve(.{ .model = "explicit-model" })).model);
 }

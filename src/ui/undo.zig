@@ -1,6 +1,6 @@
 //! `/undo` and `/diff`: which turns changed files, and putting them back.
 //!
-//! Snapshots are taken by a child of cinnamon, so neither the prompt nor the
+//! Snapshots are taken by a child of sairen, so neither the prompt nor the
 //! model's request waits for one. Only a turn's first tool does, and a
 //! command the user runs right after a turn, because a snapshot has to be
 //! done before anything else writes. One that isn't is no use to `/undo`.
@@ -8,20 +8,22 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = @import("platform").linux;
 const posix = std.posix;
+const Env = std.process.Environ.Map;
+const testing = std.testing;
+
+const linux = @import("platform").linux;
 const tui = @import("tui");
+
+const Job = @import("../config/settings_job.zig").Job;
 const interrupt = @import("../core/interrupt.zig");
 const snapshot = @import("../core/snapshot.zig");
+const Snapshot = snapshot.Snapshot;
 const Trace = @import("../core/trace.zig");
 const change = @import("../tools/change.zig");
 const sandbox = @import("../tools/sandbox.zig");
-const Job = @import("../config/settings_job.zig").Job;
-const Output = @import("output.zig").Output;
 const keep_ms = @import("sessions.zig").keep_ms;
-
-const Snapshot = snapshot.Snapshot;
-const Env = std.process.Environ.Map;
+const Output = @import("output.zig").Output;
 
 /// How long a turn's first tool, or a command, waits for a snapshot.
 const turn_wait_ms = 10_000;
@@ -365,7 +367,7 @@ pub const History = struct {
         } };
         const phase: snapshot.Phase = if (kind == .before) .before else .after;
         var buf: [32]u8 = undefined;
-        const args = [_][]const u8{ "--cinnamon-snapshot", @tagName(phase), h.dir.?, if (kind == .after and h.pending != null) std.fmt.bufPrint(&buf, "{d}", .{h.pending.?.ended}) catch unreachable else "" };
+        const args = [_][]const u8{ "--sairen-snapshot", @tagName(phase), h.dir.?, if (kind == .after and h.pending != null) std.fmt.bufPrint(&buf, "{d}", .{h.pending.?.ended}) catch unreachable else "" };
         var job = Job.start(h.gpa, h.io, h.env, if (args[3].len > 0) &args else args[0..3]) catch |err|
             return h.finish(work, null, @errorName(err));
         job.closeInput(h.io);
@@ -471,7 +473,7 @@ pub const History = struct {
     /// Why neither command can work here, or null.
     fn unavailable(h: *History, a: Allocator) !?[]const Row {
         if (sandbox.active != null) return try message(a, "/undo and /diff are off in the sandbox, because they run git outside it.");
-        if (!h.inRepository()) return try message(a, "This folder isn't in a git repository, so cinnamon can't track file changes here.");
+        if (!h.inRepository()) return try message(a, "This folder isn't in a git repository, so sairen can't track file changes here.");
         if (!h.settle()) return try message(a, "This repository is still being read. Try again in a moment.");
         if (h.base == null) return try message(a, try std.fmt.allocPrint(a, "File changes aren't being tracked: {s}.", .{h.failure orelse "the first snapshot comes with your next prompt"}));
         return null;
@@ -613,7 +615,7 @@ pub const History = struct {
         const now = if (h.now) |*s| s else return message(a, try std.fmt.allocPrint(a, "The files couldn't be read: {s}.", .{h.failure orelse "git stopped"}));
         const base = &h.base.?;
         var repo = snapshot.Repo.open(a, h.io, h.env, h.dir.?) catch |err| return trouble(a, err);
-        const since: []const u8 = if (h.base_late) "since the first turn cinnamon could track" else "since this session started";
+        const since: []const u8 = if (h.base_late) "since the first turn sairen could track" else "since this session started";
         const items = repo.changes(base.tree, now.tree) catch |err| return trouble(a, err);
         const skipped = try snapshot.skippedChanges(a, base, now);
         var rows: std.ArrayList(Row) = .empty;
@@ -812,8 +814,6 @@ pub const Confirm = struct {
         return .{ .row = 1, .col = 3 };
     }
 };
-
-const testing = std.testing;
 
 test "the question lists everything, fits small terminals and only Enter agrees" {
     var items: [20]snapshot.Item = @splat(.{ .path = "src/\xff\x1b[2J a", .before = null, .after = .{ .mode = 0o100644, .oid = "1" } });

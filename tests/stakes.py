@@ -78,7 +78,7 @@ class Mock(Chat):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     with ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -91,8 +91,8 @@ def main():
                     (root / 'big.py').write_text(''.join(f'x{i} = {i}\n' for i in range(400)))
                     roles = {'review': None if name == 'review turned off' else {'model': 'mock-1'}}
                     (Path(tmp) / 'settings.json').write_text(json.dumps({'roles': roles}))
-                    env = dict(HOME=tmp, CINNAMON_CONFIG_DIR=tmp, XDG_STATE_HOME=tmp, XDG_RUNTIME_DIR=tmp,
-                               PATH=os.environ['PATH'], CINNAMON_DECIDER='off', CINNAMON_RETRIES='0')
+                    env = dict(HOME=tmp, SAIREN_CONFIG_DIR=tmp, XDG_STATE_HOME=tmp, XDG_RUNTIME_DIR=tmp,
+                               PATH=os.environ['PATH'], SAIREN_DECIDER='off', SAIREN_RETRIES='0')
                     server.bodies, server.children, server.scripts = [], [], scripts
                     run = subprocess.run([binary, '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
                                           '--model', 'mock-1', '-p', 'go'], env=env, cwd=root,

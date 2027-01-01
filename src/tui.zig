@@ -39,43 +39,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-pub const terminal = @import("tui/terminal.zig");
-pub const frames = @import("tui/frames.zig");
-const snow_effect = @import("tui/snow.zig");
-const pet_effect = @import("tui/pet.zig");
-const modal_poll_ms = 50;
-pub const events = @import("tui/events.zig");
-pub const session = @import("tui/session.zig");
-pub const canvas = @import("tui/canvas.zig");
-pub const colors = @import("tui/colors.zig");
-pub const widgets = @import("tui/widgets.zig");
-pub const layout = @import("tui/layout.zig");
-pub const responsive = @import("tui/responsive.zig");
-pub const markdown = @import("tui/markdown.zig");
-pub const highlight = @import("tui/highlight.zig");
-pub const languages = @import("tui/languages.zig");
-pub const mermaid = @import("tui/mermaid.zig");
-pub const plot = @import("tui/plot.zig");
-pub const table = @import("tui/table.zig");
-pub const svg = @import("tui/svg.zig");
-pub const picture = @import("tui/picture.zig");
-pub const cad = @import("tui/cad.zig");
 
-pub const Size = terminal.Size;
-pub const Position = terminal.Position;
-pub const Region = terminal.Region;
-/// Wrap stdout's writer in this so each flush reaches the screen at once.
-pub const Frames = frames.Frames;
-pub const size = terminal.size;
-/// One sanitized line within a cell limit, with an ellipsis when clipped.
-pub const preview = terminal.preview;
-pub const textWidth = terminal.textWidth;
-pub const Session = session.Session;
-pub const Event = events.Event;
-pub const Key = events.Key;
-pub const Code = events.Code;
-pub const Mouse = events.Mouse;
-pub const Decoder = events.Decoder;
+pub const Button = @import("tui/actions.zig").Button;
+pub const Dropdown = @import("tui/actions.zig").Dropdown;
+pub const ContextMenu = @import("tui/actions.zig").ContextMenu;
+pub const ActionResult = @import("tui/actions.zig").Result;
+pub const cad = @import("tui/cad.zig");
+pub const canvas = @import("tui/canvas.zig");
 pub const Canvas = canvas.Canvas;
 pub const View = canvas.View;
 pub const Style = canvas.Style;
@@ -83,6 +53,58 @@ pub const Color = canvas.Color;
 pub const Palette = canvas.Palette;
 pub const setPalette = canvas.setPalette;
 pub const Shade = canvas.Shade;
+pub const colors = @import("tui/colors.zig");
+pub const Dialog = @import("tui/dialog.zig").Dialog;
+pub const events = @import("tui/events.zig");
+pub const Event = events.Event;
+pub const Key = events.Key;
+pub const Code = events.Code;
+pub const Mouse = events.Mouse;
+pub const Decoder = events.Decoder;
+pub const Toggle = @import("tui/forms.zig").Toggle;
+pub const RadioGroup = @import("tui/forms.zig").RadioGroup;
+pub const frames = @import("tui/frames.zig");
+/// Wrap stdout's writer in this so each flush reaches the screen at once.
+pub const Frames = frames.Frames;
+pub const highlight = @import("tui/highlight.zig");
+pub const languages = @import("tui/languages.zig");
+pub const layout = @import("tui/layout.zig");
+pub const markdown = @import("tui/markdown.zig");
+pub const Markdown = markdown.Markdown;
+pub const mermaid = @import("tui/mermaid.zig");
+pub const Mermaid = mermaid.Chart;
+pub const MultiSelect = @import("tui/multi_select.zig").MultiSelect;
+pub const Breadcrumbs = @import("tui/navigation.zig").Breadcrumbs;
+pub const Accordion = @import("tui/navigation.zig").Accordion;
+const pet_effect = @import("tui/pet.zig");
+pub const picture = @import("tui/picture.zig");
+pub const Picture = picture.Picture;
+pub const Pictures = picture.Pictures;
+pub const plot = @import("tui/plot.zig");
+pub const BarChart = plot.BarChart;
+pub const Tooltip = @import("tui/popups.zig").Tooltip;
+pub const ToastStack = @import("tui/popups.zig").ToastStack;
+pub const responsive = @import("tui/responsive.zig");
+pub const SearchPicker = @import("tui/search_picker.zig").SearchPicker;
+pub const session = @import("tui/session.zig");
+pub const Session = session.Session;
+const snow_effect = @import("tui/snow.zig");
+pub const SplitPane = @import("tui/split_pane.zig").SplitPane;
+pub const svg = @import("tui/svg.zig");
+pub const Svg = svg.Svg;
+pub const table = @import("tui/table.zig");
+pub const Grid = table.Grid;
+pub const terminal = @import("tui/terminal.zig");
+pub const Size = terminal.Size;
+pub const Position = terminal.Position;
+pub const Region = terminal.Region;
+pub const size = terminal.size;
+/// One sanitized line within a cell limit, with an ellipsis when clipped.
+pub const preview = terminal.preview;
+pub const textWidth = terminal.textWidth;
+pub const TextInput = @import("tui/text_input.zig").TextInput;
+pub const TreeView = @import("tui/tree_view.zig").TreeView;
+pub const widgets = @import("tui/widgets.zig");
 pub const Rect = widgets.Rect;
 pub const Direction = widgets.Direction;
 pub const Constraint = widgets.Constraint;
@@ -96,24 +118,13 @@ pub const Span = widgets.Span;
 pub const drawSpans = widgets.drawSpans;
 pub const drawSpansAt = widgets.drawSpansAt;
 pub const measureSpans = widgets.measureSpans;
-pub const Markdown = markdown.Markdown;
-pub const Mermaid = mermaid.Chart;
-pub const BarChart = plot.BarChart;
-pub const Grid = table.Grid;
-pub const Svg = svg.Svg;
-pub const Picture = picture.Picture;
-pub const Pictures = picture.Pictures;
 pub const Border = widgets.Border;
 pub const Panel = widgets.Panel;
 pub const Scroll = widgets.Scroll;
 pub const drawScrollbar = widgets.drawScrollbar;
 pub const List = widgets.List;
-pub const TreeView = @import("tui/tree_view.zig").TreeView;
-pub const MultiSelect = @import("tui/multi_select.zig").MultiSelect;
 pub const Viewport = widgets.Viewport;
 pub const navigate = widgets.navigate;
-pub const TextInput = @import("tui/text_input.zig").TextInput;
-pub const SearchPicker = @import("tui/search_picker.zig").SearchPicker;
 pub const Table = widgets.Table;
 pub const Tabs = widgets.Tabs;
 pub const Focus = widgets.Focus;
@@ -121,19 +132,11 @@ pub const progress = widgets.progress;
 pub const statusBar = widgets.statusBar;
 pub const checkbox = widgets.checkbox;
 pub const mouseIn = widgets.mouseIn;
-pub const Button = @import("tui/actions.zig").Button;
-pub const Dropdown = @import("tui/actions.zig").Dropdown;
-pub const ContextMenu = @import("tui/actions.zig").ContextMenu;
-pub const ActionResult = @import("tui/actions.zig").Result;
-pub const Tooltip = @import("tui/popups.zig").Tooltip;
-pub const ToastStack = @import("tui/popups.zig").ToastStack;
-pub const SplitPane = @import("tui/split_pane.zig").SplitPane;
-pub const Breadcrumbs = @import("tui/navigation.zig").Breadcrumbs;
-pub const Accordion = @import("tui/navigation.zig").Accordion;
-pub const Dialog = @import("tui/dialog.zig").Dialog;
-pub const Toggle = @import("tui/forms.zig").Toggle;
-pub const RadioGroup = @import("tui/forms.zig").RadioGroup;
 
+const modal_poll_ms = 50;
+/// Stop holding live output for a button press with no release, motion
+/// or focus-loss report, matching `lendMouse`'s native selection window.
+const press_hold_ms: i64 = 5000;
 /// Write trusted text in one style. Sanitize untrusted text first, or draw
 /// it into a Canvas, which never parses ANSI.
 pub fn styled(w: *Writer, style: Style, text: []const u8) !void {
@@ -444,8 +447,9 @@ pub const Transcript = struct {
 
     /// Journal-backed clients can scroll without losing mouse coordinates.
     scroll: ?*const fn (*anyopaque, Size, usize, Transcript.Scroll) anyerror!void = null,
-    /// Snapshot of permanent rows at the current scroll offset.
-    snapshot: ?*const fn (*anyopaque, Size, usize) anyerror!Page = null,
+    /// Include the original page even if the drag has scrolled past it.
+    snapshot: ?*const fn (*anyopaque, Size, usize, ?Transcript.Scroll, ?usize) anyerror!Snapshot = null,
+    pub const Snapshot = struct { page: Page, start: usize, current: usize };
     pub const Scroll = union(enum) { up: usize, down: usize, live };
 
     pub const Pointer = struct {
@@ -546,6 +550,7 @@ pub const Editor = struct {
     transcript_pending: bool = false,
     pressed: ?usize = null,
     pressed_col: ?usize = null,
+    pressed_at: i64 = 0,
     moved_col: bool = false,
     pending: std.ArrayList([]const u8) = .empty,
     /// Prompts for after the current turn, one turn each, oldest first.
@@ -658,7 +663,10 @@ pub const Editor = struct {
     /// Report the pointer to `transcript`. Without a journal-backed scroll
     /// callback, the terminal still handles the wheel itself.
     pub fn mouse(e: *Editor, on: bool) void {
-        if (!on) e.term.pauseMouse();
+        if (!on) {
+            e.term.pauseMouse();
+            e.clearPressed();
+        }
         e.term.options.mouse = on;
         e.term.options.hover = on;
     }
@@ -681,7 +689,20 @@ pub const Editor = struct {
     }
 
     pub fn holdingView(e: *const Editor) bool {
-        return !e.modalActive() and (e.browsing or e.pressed != null or e.term.mouse_lent);
+        return !e.modalActive() and (e.browsing or e.pressed != null or e.selection != null or e.term.mouse_lent);
+    }
+
+    fn clearPressed(e: *Editor) void {
+        if (e.selection != null) return;
+        e.pressed = null;
+        e.pressed_col = null;
+    }
+
+    fn expirePressed(e: *Editor) void {
+        if (e.pressed == null or e.selection != null) return;
+        if (session.milliseconds() - e.pressed_at < press_hold_ms) return;
+        e.pressed = null;
+        e.pressed_col = null;
     }
 
     fn discardSelection(e: *Editor) void {
@@ -701,29 +722,43 @@ pub const Editor = struct {
     fn drag(e: *Editor, m: Mouse) !bool {
         const row = e.pressed orelse return false;
         const col = e.pressed_col orelse return false;
-        if (m.action == .press or (m.action == .motion and m.button != .left)) return false;
+        const wheel = m.button == .wheel_up or m.button == .wheel_down;
+        if (wheel and m.action != .press) return true;
+        if (!wheel and (m.action == .press or (m.action == .motion and m.button != .left))) return false;
         const screen = terminal.size();
         if (e.screen_dirty or e.anchorStale(screen) or (e.drawn_cols != 0 and e.drawn_cols != screen.cols)) return false;
-        if (e.selection == null) {
-            if (row == m.row and col == m.col) return false;
+        if (wheel or e.selection == null) {
+            if (!wheel and row == m.row and col == m.col) return false;
             const t = e.transcript orelse return false;
             const snapshot = t.snapshot orelse return false;
             const a = e.term.region.anchor orelse return false;
             const top = a.screen - a.span;
-            try e.point(null, false, null);
-            const page = try snapshot(t.ctx, screen, top);
+            const start = if (e.selection) |*old| blk: {
+                try old.paint(e.w, null);
+                break :blk old.start_offset;
+            } else null;
+            if (start == null) try e.point(null, false, null);
+            const view = try snapshot(t.ctx, screen, top, if (wheel) try e.wheelBurst(m) else null, start);
             const live = if (e.term.region.height == 0) "" else e.term.region.previous.written();
-            e.selection = try @import("tui/selection.zig").init(e.gpa, screen, .{ .row = row, .col = col }, top, top -| page.rows, page.bytes, live);
+            const older = view.current -| view.start;
+            const newer = view.start -| view.current;
+            const extra = older + newer;
+            const origin: Position = .{ .row = row + (if (row < top) older else extra), .col = col };
+            var next = try @import("tui/selection.zig").init(e.gpa, .{ .rows = screen.rows + extra, .cols = screen.cols }, origin, top + extra, top + extra -| view.page.rows, view.page.bytes, live);
+            next.start_offset = view.start;
+            next.first_visible = newer;
+            next.visible_history = top;
+            next.history_end = top + extra;
+            if (e.selection) |*old| old.deinit();
+            e.selection = next;
         }
         const s = &e.selection.?;
         try s.paint(e.w, .{ .row = @min(screen.rows - 1, m.row), .col = m.col });
         if (m.action == .release) {
             e.pressed = null;
             e.pressed_col = null;
-            try s.copy(e.w);
-            // A highlight that outlived the drag would hold every repaint
-            // until the next key, and the whole screen would look frozen.
-            try e.clearSelection();
+            // An empty drag must not silently hold back incoming output.
+            if (!try s.copy(e.w)) try e.clearSelection();
         }
         return true;
     }
@@ -760,13 +795,14 @@ pub const Editor = struct {
 
     fn handleMouse(e: *Editor, m: Mouse) !void {
         if (e.term.mouse_lent) return; // reports queued before the handoff
-        // Trackpad momentum can keep delivering wheel presses after the
-        // button goes down. Never move the anchor under a drag.
-        if (e.pressed != null and (m.button == .wheel_up or m.button == .wheel_down)) return;
+        if (e.pressed != null and (m.button == .wheel_up or m.button == .wheel_down)) {
+            if (!e.modalActive()) _ = try e.drag(m);
+            return;
+        }
         if (m.action == .press or e.modalActive()) try e.clearSelection();
         if (!e.modalActive() and try e.drag(m)) return;
         if (e.selection != null) {
-            if (m.action == .motion and m.button == .none) try e.clearSelection(); // release lost
+            if (e.pressed != null and m.action == .motion and m.button == .none) try e.clearSelection(); // release lost
             return;
         }
         if (e.idle_panel != null and e.idle_panel.?.mouse != null and e.term.options.mouse and e.pressed == null) {
@@ -843,6 +879,7 @@ pub const Editor = struct {
             .press => {
                 e.pressed = m.row;
                 e.pressed_col = m.col;
+                e.pressed_at = session.milliseconds();
                 e.moved_col = false;
             },
             .release => {
@@ -1178,8 +1215,10 @@ pub const Editor = struct {
             .focus => |on| {
                 e.term.focused = on;
                 if (!on) _ = e.panelMouse(null);
-                if (!on) e.pressed = null;
-                if (!on) try e.clearSelection();
+                if (!on and e.pressed != null) {
+                    try e.clearSelection();
+                    e.pressed = null;
+                }
                 if (!on and e.term.link_pointer) try e.point(null, false, null);
                 if (!on) if (e.snow) |*snow| snow.leave();
                 return null;
@@ -1206,7 +1245,10 @@ pub const Editor = struct {
         }
         if (e.modal) |modal| if (modal.active(modal.ctx)) {
             switch (event) {
-                .resize => e.screen_dirty = true,
+                .resize => {
+                    e.screen_dirty = true;
+                    e.clearPressed();
+                },
                 .eof => return .eof,
                 else => try modal.event(modal.ctx, event),
             }
@@ -1217,7 +1259,10 @@ pub const Editor = struct {
             return null;
         }
         switch (event) {
-            .resize => e.screen_dirty = true,
+            .resize => {
+                e.screen_dirty = true;
+                e.clearPressed();
+            },
             .eof => return .eof,
             .paste => |text| {
                 e.notice = null;
@@ -1424,9 +1469,11 @@ pub const Editor = struct {
             // Nothing reads input until `readLine`, and pointer reports
             // could fill the tty's queue ahead of what's typed.
             e.term.pauseMouse();
+            e.clearPressed();
             return;
         }
         _ = try e.term.mouseWait();
+        e.expirePressed();
         if (e.modal) |modal| if (modal.active(modal.ctx) and modal.polling(modal.ctx))
             try modal.event(modal.ctx, .timeout);
         while (true) {
@@ -2022,7 +2069,7 @@ pub const Editor = struct {
         e.panel_origin = origin;
         var page: Transcript.Page = .{ .bytes = "", .rows = 0, .full = false };
         if (room > 0) if (e.transcript) |t| if (t.snapshot) |snapshot| {
-            page = try snapshot(t.ctx, screen, room);
+            page = (try snapshot(t.ctx, screen, room, null, null)).page;
         };
         // Snapshot rows end in newlines. Keep the latest rows below the
         // panel when the transcript is shorter than the available space.
@@ -2934,6 +2981,53 @@ test "the pointer reaches permanent rows, and scrolling or dragging lends it bac
     try testing.expect(e.term.mouse_lent and e.holdingView());
     _ = try e.applyEvent(.{ .key = .{ .code = .character, .char = 120 } });
     try testing.expect(!e.holdingView());
+}
+
+test "a lost mouse release stops holding the view after press_hold_ms, resize, or mouse off" {
+    const testing = std.testing;
+    const linux = @import("platform").linux;
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    var fds: [2]std.posix.fd_t = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    e.input_fd = fds[0];
+    e.mouse(true);
+
+    // Timeout releases a bare press once press_hold_ms elapses.
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .press, .col = 1, .row = 1 } });
+    try testing.expect(e.holdingView() and e.pressed == 1);
+    try e.pollInput();
+    try testing.expect(e.holdingView() and e.pressed == 1);
+    e.pressed_at -= press_hold_ms;
+    try e.pollInput();
+    try testing.expect(!e.holdingView() and e.pressed == null and e.pressed_col == null);
+
+    // Resize clears a stale press whose row coordinates are invalidated.
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .press, .col = 2, .row = 3 } });
+    try testing.expect(e.holdingView());
+    _ = try e.applyEvent(.{ .resize = .{ .cols = 80, .rows = 24 } });
+    try testing.expect(!e.holdingView() and e.pressed == null);
+
+    // Disabling mouse reporting clears a press that can never receive a release.
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .press, .col = 2, .row = 3 } });
+    try testing.expect(e.holdingView());
+    e.mouse(false);
+    try testing.expect(!e.holdingView() and e.pressed == null);
+
+    // An active drag keeps holding and keeps its press anchor.
+    e.mouse(true);
+    _ = try e.applyEvent(.{ .mouse = .{ .button = .left, .action = .press, .col = 2, .row = 1 } });
+    e.selection = try @import("tui/selection.zig").init(testing.allocator, .{ .cols = 10, .rows = 2 }, .{ .row = 1, .col = 2 }, 1, 0, "abc", "def");
+    defer e.discardSelection();
+    e.pressed_at -= press_hold_ms;
+    try e.pollInput();
+    try testing.expect(e.holdingView() and e.pressed == 1);
+    _ = try e.applyEvent(.{ .resize = .{ .cols = 80, .rows = 24 } });
+    try testing.expect(e.holdingView() and e.pressed == 1);
 }
 
 test "recalled prompts can move between pooled and large storage" {

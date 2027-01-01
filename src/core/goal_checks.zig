@@ -1,8 +1,10 @@
 //! Owned by the active goal, not a turn arena or a replaceable task list.
 const std = @import("std");
-const Checks = @This();
+
 const artifact = @import("artifact.zig");
 const criteria = @import("criteria.zig");
+
+const Checks = @This();
 const Str = []const u8;
 pub const limit = 8;
 pub const Status = enum { missing, failed, stale, passed, oversized, artifact_unverified, trivial };
@@ -161,13 +163,13 @@ pub fn allDirect(c: *const Checks) bool {
     return true;
 }
 
-pub const ReviewInput = struct { entries: []const Entry, report: Str };
+pub const ReviewInput = struct { entries: []const Entry, report: ?Str, updates: Str = "" };
 
-pub fn payload(c: *const Checks, arena: std.mem.Allocator, report: Str) !Str {
+pub fn payload(c: *const Checks, arena: std.mem.Allocator, report: Str, updates: Str) !Str {
     if (c.overflow or c.count == 0 or c.missing() != null) return error.Incomplete;
     var entries: [limit]Entry = undefined;
     for (c.items[0..c.count], 0..) |*item, i| entries[i] = .{ .criterion = item.criterion, .command = item.command[0..item.len] };
-    if (c.semantic) return std.json.Stringify.valueAlloc(arena, ReviewInput{ .entries = entries[0..c.count], .report = report }, .{});
+    if (c.semantic or updates.len != 0) return std.json.Stringify.valueAlloc(arena, ReviewInput{ .entries = entries[0..c.count], .report = if (c.semantic) report else null, .updates = updates }, .{});
     return std.json.Stringify.valueAlloc(arena, entries[0..c.count], .{});
 }
 
@@ -184,7 +186,7 @@ test "every clause needs a fresh success, not an unrelated label or earlier pass
     c.invalidate();
     try std.testing.expectEqual(@as(?usize, 1), c.missing());
     const too_many = init("1;2;3;4;5;6;7;8;9");
-    try std.testing.expectError(error.Incomplete, too_many.payload(std.testing.allocator, ""));
+    try std.testing.expectError(error.Incomplete, too_many.payload(std.testing.allocator, "", ""));
 }
 
 test "raw shell rewrites, unchanged deliverables and missing outputs cannot earn a pass" {

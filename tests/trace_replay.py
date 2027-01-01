@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cmn trace list and replay, against made-up logs. No model, no network."""
+"""srn trace list and replay, against made-up logs. No model, no network."""
 import json
 import os
 from pathlib import Path
@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-BINARY = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+BINARY = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
 T0 = 1_700_000_000_000
 ROOT, CHILD, GRANDCHILD = 'a' * 32, 'b' * 32, 'c' * 32
 RUN = '1' * 32
@@ -15,7 +15,7 @@ RUN = '1' * 32
 
 class Logs:
     def __init__(self, root):
-        self.base = Path(root) / 'state/cinnamon'
+        self.base = Path(root) / 'state/sairen'
         self.cwd = str(Path(root).resolve() / 'project')
         Path(self.cwd).mkdir(parents=True)
         self.env = dict(HOME=root, XDG_STATE_HOME=str(Path(root) / 'state'), PATH=os.environ['PATH'])
@@ -43,14 +43,14 @@ class Logs:
         return self.record('traces', start, ms, agent, run, task, ok, call_id='c', name='execute',
                            arguments=json.dumps({'script': text}), output=output, **more)
 
-    def cmn(self, *args, code=0, cwd=None):
+    def srn(self, *args, code=0, cwd=None):
         r = subprocess.run([BINARY, 'trace', *args], env=self.env, cwd=cwd or self.cwd,
                            capture_output=True, text=True, timeout=60)
         assert r.returncode == code, (args, r.returncode, r.stdout, r.stderr)
         return r.stdout if code == 0 else r.stderr
 
     def json(self, *args):
-        return json.loads(self.cmn(*args, '--json'))
+        return json.loads(self.srn(*args, '--json'))
 
 
 def found(report, kind):
@@ -71,13 +71,13 @@ def timeline_and_totals(t):
     nested = t.script(1800, 3000, "m.agent 'SECRET deeper'", **kid)
     t.model(1900, 500, 1, agent=GRANDCHILD, depth=2, parent_id=nested)
     t.model(6000, 2000, 2)
-    text = t.cmn('replay')
+    text = t.srn('replay')
     for part in ('Wall 8.0s: model 3.0s (37%), scripts 5.0s (62%), other 0ms',
                  '2 model turns, 1 scripts (0 failed), 2 subagents', '1000 in (90% cached) 50 out',
                  'agent (scout)', 'agent bbbbbbbbbbbb 3.7s: 1 model turns 700ms, 1 scripts 3.0s', 'agent cccccccccccc'):
         assert part in text, (part, text)
-    assert 'SECRET' not in text and 'SECRET' not in t.cmn('replay', '--json')
-    full = t.cmn('replay', '--full')
+    assert 'SECRET' not in text and 'SECRET' not in t.srn('replay', '--json')
+    full = t.srn('replay', '--full')
     assert "script| m.agent --role scout 'SECRET task'" in full and 'output| SECRET answer' in full
     assert "SECRET deeper" in full and full.count('agent cccccccccccc') == 1
     steps = t.json('replay', '--full')['agents'][0]['steps']
@@ -109,7 +109,7 @@ def independent_scripts(t):
     t.script(9570, 10, "m.edit third.txt a b", 'edited third.txt at line 1', edited_files=['third.txt'])
     only, = found(t.json('replay'), 'batchable_scripts')
     assert only['steps'] == [2, 4, 6] and only['time_ms'] == 3500 and only['basis'] == 'estimate', only
-    assert 'estimate 3.5s    #2 #4 #6 these scripts look independent' in t.cmn('replay')
+    assert 'estimate 3.5s    #2 #4 #6 these scripts look independent' in t.srn('replay')
 
 
 def repeated_reads(t):
@@ -167,7 +167,7 @@ def failures_and_retries(t):
     assert failed['time_ms'] == 4000 and failed['message'] == 'script failed (exit 7): curl', failed
     assert report['model_turns'] == 5 and report['attempts'] == 6 and report['failed_scripts'] == 4
     assert report['other_ms'] == 2000, report['other_ms']
-    text = t.cmn('replay')
+    text = t.srn('replay')
     assert '2 attempts' in text and 'SECRET' not in text, text
 
 
@@ -181,12 +181,12 @@ def gaps_are_not_all_loss(t):
     wait, = found(report, 'turn_wait')
     assert (idle['time_ms'], idle['basis']) == (30000, 'recorded') and (wait['time_ms'], wait['basis']) == (60000, 'estimate')
     assert report['findings'][-1] == wait and report['between_turns_ms'] == 60000 and report['other_ms'] == 30000
-    assert '-- 30.0s with nothing recorded' in t.cmn('replay') and '-- 1m00s until the next turn' in t.cmn('replay')
+    assert '-- 30.0s with nothing recorded' in t.srn('replay') and '-- 1m00s until the next turn' in t.srn('replay')
 
 
 def listing_and_choosing(t):
-    assert 'No runs recorded for this directory' in t.cmn('list')
-    assert 'no recorded run names this directory' in t.cmn('replay', code=1)
+    assert 'No runs recorded for this directory' in t.srn('list')
+    assert 'no recorded run names this directory' in t.srn('replay', code=1)
     t.model(0, 1000, 1, task='10' + 'a' * 30)
     t.model(5000, 1000, 2, task='11' + 'a' * 30, turn=2)
     # The newest run belongs somewhere else, and an old one doesn't say.
@@ -196,16 +196,16 @@ def listing_and_choosing(t):
     assert [r['id'][:2] for r in runs['runs']] == ['11', '10'] and runs['without_directory'] == 1, runs
     assert [r['id'][:2] for r in t.json('list', '--all')['runs']] == ['20', 'cc', '11', '10']
     assert len(t.json('list', '--all', '--last', '1')['runs']) == 1
-    assert '/elsewhere' in t.cmn('list', '--all') and 'directory not recorded' in t.cmn('list', '--all')
+    assert '/elsewhere' in t.srn('list', '--all') and 'directory not recorded' in t.srn('list', '--all')
     assert t.json('replay')['id'][:2] == '11'
     assert t.json('replay', '10')['id'][:2] == '10'
     assert t.json('replay', 'cccc')['model_turns'] == 1  # legacy records only have a run ID
     whole = t.json('replay', ROOT)
     assert whole['model_turns'] == 2 and whole['between_turns_ms'] == 4000, whole
-    assert '2 runs start with 1' in t.cmn('replay', '1', code=1)
-    assert 'no recorded run nope' in t.cmn('replay', 'nope', code=1)
+    assert '2 runs start with 1' in t.srn('replay', '1', code=1)
+    assert 'no recorded run nope' in t.srn('replay', 'nope', code=1)
     for bad in (('replay', '--wat'), ('replay', 'a', 'b'), ('list', '--last', '0'), ('list', '--full'), ('wat',), ()):
-        assert 'Try cmn --help' in t.cmn(*bad, code=2) or bad[1:2] == ('--last',), bad
+        assert 'Try srn --help' in t.srn(*bad, code=2) or bad[1:2] == ('--last',), bad
 
 
 def damaged_and_large_logs(t):
@@ -223,23 +223,23 @@ def damaged_and_large_logs(t):
     t.raw('traces', ROOT, json.dumps(line | dict(output='x' * 5_000_000)) + '\n')
     t.script(2000, 10, 'cat after.zig', 'x')
     t.raw('traces', ROOT, json.dumps(line)[:-5])
-    text = t.cmn('replay')
+    text = t.srn('replay')
     assert '4 damaged or unsupported records in this run were skipped' in text, text
     assert text.count('malformed call') == 1 and 'read after.zig' in text and 'SEC' not in text
     assert '\x1b' not in text and '\x07' not in text
     assert "spawning script isn't in this trace" in text
     assert text.count(f'agent {CHILD[:12]}') == 1 and text.count(f'agent {GRANDCHILD[:12]}') == 1
-    assert '\x1b' not in t.cmn('replay', '--full')
+    assert '\x1b' not in t.srn('replay', '--full')
     assert t.json('replay')['skipped_records'] == 4
     # Times no clock could have produced don't stop the rest.
     t.raw('traces', ROOT, '\n' + json.dumps(line | dict(started_ms=2**64 - 1, elapsed_ms=2**64 - 1)) + '\n')
-    t.cmn('replay')
-    t.cmn('replay', '--json')
+    t.srn('replay')
+    t.srn('replay', '--json')
     # A long history of other runs only costs time.
     for i in range(3000):
         t.script(i, 1, 'cat big.zig', 'y' * 3000, agent='d' * 32, run='d' * 32, task=f'{i:032x}')
     assert len(t.json('list', '--last', '5')['runs']) == 5
-    t.cmn('replay', RUN)
+    t.srn('replay', RUN)
 
 
 def capture_fixture(t):
@@ -262,7 +262,7 @@ def capture_fixture(t):
     t.script(500, 250, cmd, out, ok=False, edited_files=['/home/alice/repo/a.zig'], checks=['zig build test'])
     t.model(750, 300, 2, tokens=dict(input=500, cache_read=200, output=40))
 
-    raw_json = t.cmn('capture', RUN)
+    raw_json = t.srn('capture', RUN)
     for secret in (
         'tok_live_abc123def456',
         'Ab12Cd34Ef56Gh78Ij90Kl',
@@ -280,7 +280,7 @@ def capture_fixture(t):
         assert secret not in raw_json, (secret, raw_json)
 
     fixture = json.loads(raw_json)
-    assert fixture['format'] == 'cinnamon.trace.fixture.v1', fixture
+    assert fixture['format'] == 'sairen.trace.fixture.v1', fixture
     assert fixture['redacted'] is True
     assert 'not system prompts' in fixture['note']
     summary = fixture['summary']
@@ -298,24 +298,24 @@ def capture_fixture(t):
 
     # --out writes atomically and --redact is accepted explicitly.
     out_path = Path(t.cwd) / 'fixtures' / 'run.json'
-    assert t.cmn('capture', '--redact', '--out', str(out_path), RUN[:8]) == ''
+    assert t.srn('capture', '--redact', '--out', str(out_path), RUN[:8]) == ''
     assert json.loads(out_path.read_text()) == fixture
 
     # Direct JSONL file path works too.
     trace_file = t.base / 'traces' / f'{ROOT}.jsonl'
-    from_file = json.loads(t.cmn('capture', str(trace_file)))
-    assert from_file['format'] == 'cinnamon.trace.fixture.v1'
+    from_file = json.loads(t.srn('capture', str(trace_file)))
+    assert from_file['format'] == 'sairen.trace.fixture.v1'
     assert len(from_file['turns']) == 1
     assert 's3cr3tp4ss' not in json.dumps(from_file)
 
     # --raw is opt-in and records redacted: false.
-    raw_fixture = json.loads(t.cmn('capture', '--raw', RUN))
+    raw_fixture = json.loads(t.srn('capture', '--raw', RUN))
     assert raw_fixture['redacted'] is False
     assert 's3cr3tp4ss' in raw_fixture['turns'][1]['script']
 
     # Error handling.
     for bad in (('capture',), ('capture', '--redact', '--raw', RUN), ('capture', '--out'), ('capture', '/no/such/file.jsonl')):
-        t.cmn(*bad, code=1 if bad[-1].endswith('.jsonl') else 2)
+        t.srn(*bad, code=1 if bad[-1].endswith('.jsonl') else 2)
 
 
 for test in (timeline_and_totals, independent_scripts, repeated_reads, failures_and_retries,

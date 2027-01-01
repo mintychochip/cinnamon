@@ -1,13 +1,13 @@
-//! Files in the user's cinnamon configuration directory.
+//! Files in the user's sairen configuration directory.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 pub fn path(arena: Allocator, env: *const std.process.Environ.Map, comptime name: []const u8) ![]const u8 {
-    if (env.get("CINNAMON_CONFIG_DIR")) |d| return std.fmt.allocPrint(arena, "{s}/" ++ name, .{d});
-    if (env.get("XDG_CONFIG_HOME")) |d| if (d.len > 0) return std.fmt.allocPrint(arena, "{s}/cinnamon/" ++ name, .{d});
+    if (env.get("SAIREN_CONFIG_DIR")) |d| return std.fmt.allocPrint(arena, "{s}/" ++ name, .{d});
+    if (env.get("XDG_CONFIG_HOME")) |d| if (d.len > 0) return std.fmt.allocPrint(arena, "{s}/sairen/" ++ name, .{d});
     const home = env.get("HOME") orelse "/tmp";
-    return std.fmt.allocPrint(arena, "{s}/.config/cinnamon/" ++ name, .{home});
+    return std.fmt.allocPrint(arena, "{s}/.config/sairen/" ++ name, .{home});
 }
 
 const private: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600));
@@ -44,16 +44,16 @@ test "linked config directory shares the lock and atomic settings file" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(t.io, "cinnamon", .default_dir);
-    try tmp.dir.symLink(t.io, "cinnamon", "linked", .{ .is_directory = true });
+    try tmp.dir.createDir(t.io, "sairen", .default_dir);
+    try tmp.dir.symLink(t.io, "sairen", "linked", .{ .is_directory = true });
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const file = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/linked/settings.json", .{tmp.sub_path});
     const held = try lock(arena.allocator(), t.io, file);
     defer held.close(t.io);
-    try tmp.dir.access(t.io, "cinnamon/settings.json.lock", .{});
+    try tmp.dir.access(t.io, "sairen/settings.json.lock", .{});
     try save(t.io, file, "{}");
     try save(t.io, file, "{\"trace\":false}");
     var bytes: [64]u8 = undefined;
-    try t.expectEqualStrings("{\"trace\":false}", try tmp.dir.readFile(t.io, "cinnamon/settings.json", &bytes));
+    try t.expectEqualStrings("{\"trace\":false}", try tmp.dir.readFile(t.io, "sairen/settings.json", &bytes));
 }

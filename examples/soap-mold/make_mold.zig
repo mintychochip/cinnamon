@@ -92,7 +92,7 @@ fn step(a: Allocator, mesh: Mesh) ![]const u8 {
         \\ISO-10303-21;
         \\HEADER;
         \\FILE_DESCRIPTION(('Faceted one-piece soap mold'),'2;1');
-        \\FILE_NAME('soap-mold.step','2025-01-01T00:00:00',(''),(''),'Cinnamon','Cinnamon','');
+        \\FILE_NAME('soap-mold.step','2025-01-01T00:00:00',(''),(''),'Sairen','Sairen','');
         \\FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
         \\ENDSEC;
         \\DATA;

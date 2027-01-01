@@ -1,10 +1,10 @@
 # Local modeling benchmark
 
-Build Cinnamon with `zig build`, then run from the repository root:
+Build Sairen with `zig build`, then run from the repository root:
 
 ```sh
 python3 bench/modeling/run.py
-python3 bench/modeling/run.py /path/to/cinnamon
+python3 bench/modeling/run.py /path/to/sairen
 ```
 
 Python 3.8+ standard library only. No downloads or external assets. The runner
@@ -53,7 +53,7 @@ PPMs on exit. A failed check exits nonzero. This checks correctness, not speed.
 For additional trusted local samples, stage a directory including sidecars:
 
 ```sh
-python3 -B bench/modeling/corpus.py --binary zig-out/bin/cinnamon --clips --roundtrip --format glb ./fixtures
+python3 -B bench/modeling/corpus.py --binary zig-out/bin/sairen --clips --roundtrip --format glb ./fixtures
 ```
 
 The report uses numeric IDs rather than filenames. This checks load, render

@@ -2,8 +2,8 @@
   "manifest": {
     "build": "a3db93c5b259",
     "blender": "5.0.1",
-    "adapter_sha256": "23311955d7f2594f85c1afe96f9e2aea5231b2dd0278d1c77495483ee03c5bf0",
-    "case_sha256": "6abf995ce36d5b26c9cf732377946db1a0bef4e6e977142e49cacebf6d817b61"
+    "case_sha256": "6abf995ce36d5b26c9cf732377946db1a0bef4e6e977142e49cacebf6d817b61",
+    "adapter_sha256": "23311955d7f2594f85c1afe96f9e2aea5231b2dd0278d1c77495483ee03c5bf0"
   },
   "artifact": {
     "version": 1,

@@ -1,4 +1,4 @@
-//! Saved conversations, for `cmn --continue` and `/resume`.
+//! Saved conversations, for `srn --continue` and `/resume`.
 //!
 //! Each is one private file: a header line that's cheap to list, then the
 //! same state `/reload` carries. Whoever has a conversation open holds a
@@ -7,7 +7,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const testing = std.testing;
+
 const tui = @import("tui");
+
 const config = @import("../config/config.zig");
 const reload = @import("reload.zig");
 
@@ -43,8 +46,8 @@ fn compatible(saved: []const u8) bool {
 }
 
 test "the number decides which saved conversations open" {
-    for ([_][]const u8{ "cinnamon-reload 4", "cinnamon-reload 8", "other-reload 6" }) |saved| try std.testing.expect(compatible(saved));
-    for ([_][]const u8{ "cinnamon-reload 3", "cinnamon-reload 9", "cinnamon-reload 77", "-reload 7", "" }) |saved| try std.testing.expect(!compatible(saved));
+    for ([_][]const u8{ "sairen-reload 4", "sairen-reload 8", "other-reload 6" }) |saved| try std.testing.expect(compatible(saved));
+    for ([_][]const u8{ "sairen-reload 3", "sairen-reload 9", "sairen-reload 77", "-reload 7", "" }) |saved| try std.testing.expect(!compatible(saved));
 }
 
 pub const Store = struct {
@@ -124,6 +127,10 @@ pub const Store = struct {
         if (state.evidence_goal) |goal| {
             hash.update("evidence-goal");
             hash.update(goal.objective);
+            if (goal.clarified.len > 0) {
+                hash.update("\x00clarified\x00");
+                hash.update(goal.clarified);
+            }
             hash.update(&.{ @intFromBool(goal.natural), @intFromBool(goal.semantic) });
             for (goal.status, goal.initial) |status, initial| {
                 hash.update(&.{ @backingInt(status), @intFromBool(initial != null) });
@@ -440,8 +447,6 @@ pub const Picker = struct {
     }
 };
 
-const testing = std.testing;
-
 fn testStore(arena: Allocator, tmp: *const testing.TmpDir, cwd: []const u8) !Store {
     return .{ .gpa = testing.allocator, .io = testing.io, .dir = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/sessions", .{tmp.sub_path}), .cwd = cwd };
 }
@@ -480,7 +485,7 @@ test "a conversation comes back only here, and only while nobody has it open" {
     const file = try b.path(arena, b.id.?, ".json");
     const id = b.id.?;
     b.reset();
-    try config.save(testing.io, file, "{\"format\":\"cinnamon-reload 0\",\"cwd\":\"/work\"}\n{}");
+    try config.save(testing.io, file, "{\"format\":\"sairen-reload 0\",\"cwd\":\"/work\"}\n{}");
     try testing.expectEqual(@as(usize, 0), (try b.list(arena)).len);
     try testing.expectError(error.Unreadable, b.open(arena, id));
 }
@@ -634,7 +639,7 @@ test "recent edits belong only to the saved conversation; legacy and invalid met
     }) |metadata| {
         _ = try s.open(arena, id);
         try config.save(testing.io, file, try std.mem.concat(arena, u8, &.{
-            "{\"format\":\"cinnamon-reload 4\",\"cwd\":\"/work\"}\n",
+            "{\"format\":\"sairen-reload 4\",\"cwd\":\"/work\"}\n",
             "{\"pinned\":{\"model\":\"m\"},\"history\":\"other\"",
             metadata,
             "}",
@@ -668,7 +673,7 @@ test "goal changes are saved even without a chat turn; v5 sessions have no goal"
     try testing.expect((try s.open(arena, id)).evidence_goal == null);
     s.reset();
     try config.save(testing.io, try s.path(arena, id, ".json"),
-        \\{"format":"cinnamon-reload 5","cwd":"/work"}
+        \\{"format":"sairen-reload 5","cwd":"/work"}
         \\{"pinned":{"model":"m"},"history":"old"}
     );
     try testing.expect((try s.open(arena, id)).evidence_goal == null);

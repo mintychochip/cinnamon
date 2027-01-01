@@ -2,7 +2,9 @@
 //! ever fetches one. Sources and licenses are in `logos/README.md`.
 
 const std = @import("std");
+
 const tui = @import("tui");
+
 const auth = @import("../provider/auth.zig");
 
 const sources = std.StaticStringMap([]const u8).initComptime(.{
@@ -24,6 +26,7 @@ const sources = std.StaticStringMap([]const u8).initComptime(.{
     .{ "cerebras", @embedFile("logos/cerebras.svg") },
     .{ "together", @embedFile("logos/together.svg") },
     .{ "fireworks", @embedFile("logos/fireworks.svg") },
+    .{ "fireworks-nexus", @embedFile("logos/fireworks.svg") },
     .{ "nvidia", @embedFile("logos/nvidia.svg") },
     .{ "huggingface", @embedFile("logos/huggingface.svg") },
     .{ "moonshot", @embedFile("logos/moonshot.svg") },

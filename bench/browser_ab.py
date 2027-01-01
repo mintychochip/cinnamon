@@ -2,7 +2,7 @@
 """Compare three ways of reading a web page, on the same browser tasks.
 
 The arms are the control (`web_full`, the earlier whole-page read and its
-prompt), `web_vector` (cinnamon's default: nodes in the extension, ranked
+prompt), `web_vector` (sairen's default: nodes in the extension, ranked
 against the goal the model passes), and `web_decide` (the same shortlist, with the
 configured decision model picking the one part that serves the goal). Both
 candidates also get `changes`, and both get identical prompt wording, so
@@ -200,32 +200,32 @@ def browser_env(work: Path) -> dict:
     env = dict(os.environ)
     env["XDG_STATE_HOME"] = str(work / "state")
     env["PATH"] = f"{work / 'bin'}:{env['PATH']}"
-    for name in ("CINNAMON_AGENT_DEPTH", "CINNAMON_TRACE_RUN", "CINNAMON_TRACE_PARENT"):
+    for name in ("SAIREN_AGENT_DEPTH", "SAIREN_TRACE_RUN", "SAIREN_TRACE_PARENT"):
         env.pop(name, None)
     return env
 
 
-def tool(cinnamon: Path, work: Path, *args: str, arm: str = "web_full") -> str:
-    env = browser_env(work) | {"CINNAMON_HARNESS": arm}
-    done = subprocess.run([str(cinnamon), "--cinnamon-tool", "browser", *args],
+def tool(sairen: Path, work: Path, *args: str, arm: str = "web_full") -> str:
+    env = browser_env(work) | {"SAIREN_HARNESS": arm}
+    done = subprocess.run([str(sairen), "--sairen-tool", "browser", *args],
                           env=env, capture_output=True, text=True, timeout=60)
     return done.stdout or done.stderr
 
 
-def close_tabs(cinnamon: Path, work: Path) -> None:
-    for line in tool(cinnamon, work, "tabs").splitlines():
+def close_tabs(sairen: Path, work: Path) -> None:
+    for line in tool(sairen, work, "tabs").splitlines():
         if line.split() and line.split(":")[0].split()[0].isdigit():
-            tool(cinnamon, work, "-t", line.split(":")[0].split()[0], "close")
+            tool(sairen, work, "-t", line.split(":")[0].split()[0], "close")
 
 
-def start_browser(cinnamon: Path, work: Path) -> subprocess.Popen:
+def start_browser(sairen: Path, work: Path) -> subprocess.Popen:
     """Install the extension into the covered folders, then launch Chrome."""
     (work / "bin").mkdir(parents=True, exist_ok=True)
     pkexec = work / "bin" / "pkexec"
     pkexec.write_text('#!/bin/sh\nexec "$@"\n')
     pkexec.chmod(0o755)
     env = browser_env(work) | {"XDG_CONFIG_HOME": str(work / "config")}
-    done = subprocess.run([str(cinnamon), "browser", "install"], env=env,
+    done = subprocess.run([str(sairen), "browser", "install"], env=env,
                           capture_output=True, text=True, timeout=180)
     if done.returncode:
         raise SystemExit(f"browser install failed:\n{done.stdout}{done.stderr}")
@@ -243,14 +243,14 @@ def start_browser(cinnamon: Path, work: Path) -> subprocess.Popen:
         stdout=(work / "chrome.log").open("w"), stderr=subprocess.STDOUT,
         start_new_session=True)
     for _ in range(120):
-        if "no tabs" in tool(cinnamon, work, "tabs") or "current" in tool(cinnamon, work, "tabs"):
+        if "no tabs" in tool(sairen, work, "tabs") or "current" in tool(sairen, work, "tabs"):
             return chrome
         time.sleep(0.5)
     raise SystemExit("the browser never connected; see chrome.log in the output")
 
 
 def trace_files(work: Path) -> set[Path]:
-    return set((work / "state/cinnamon").glob("*/*.jsonl"))
+    return set((work / "state/sairen").glob("*/*.jsonl"))
 
 
 def run_one(args, work: Path, port: int, task: str, repeat: int, arm: str) -> dict:
@@ -258,17 +258,17 @@ def run_one(args, work: Path, port: int, task: str, repeat: int, arm: str) -> di
     run_dir = args.output / run
     workspace = run_dir / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
-    close_tabs(args.cinnamon, work)
+    close_tabs(args.sairen, work)
     before = trace_files(work)
     env = browser_env(work) | {
-        "CINNAMON_HARNESS": arm, "CINNAMON_RETRIES": "0",
-        "CINNAMON_STATS_DIR": str(run_dir / "stats"),
+        "SAIREN_HARNESS": arm, "SAIREN_RETRIES": "0",
+        "SAIREN_STATS_DIR": str(run_dir / "stats"),
     }
     # An available decider would also put m.decide in the other arms'
     # prompts. Turning it off keeps the control honest; the decider arm
     # uses the configured model (OpenCode Go jev-1.16 by default).
     if arm != "web_decide":
-        env["CINNAMON_DECIDER"] = "off"
+        env["SAIREN_DECIDER"] = "off"
     url = f"http://127.0.0.1:{port}/{task}?run={run}"
     prompt = (f"Open {url} in the browser and do this there: {TASKS[task]['prompt']} "
               "It's a local test site, so there's no need to ask before acting. "
@@ -277,7 +277,7 @@ def run_one(args, work: Path, port: int, task: str, repeat: int, arm: str) -> di
               "before you finish.")
     started = time.perf_counter()
     process = subprocess.Popen(
-        [str(args.cinnamon), *args.provider_args, "-p", prompt], cwd=workspace,
+        [str(args.sairen), *args.provider_args, "-p", prompt], cwd=workspace,
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, start_new_session=True)
     timed_out = False
@@ -327,12 +327,12 @@ def probe(args, work: Path, port: int) -> None:
     goals = {"invoices": "delete invoice 42 Acme", "shop": "Aurora Trail Backpack 65L add to cart",
               "settings": "weekly summary email digest day notifications"}
     for task, goal in goals.items():
-        close_tabs(args.cinnamon, work)
-        print(tool(args.cinnamon, work, "open", f"http://127.0.0.1:{port}/{task}?run=probe").strip())
+        close_tabs(args.sairen, work)
+        print(tool(args.sairen, work, "open", f"http://127.0.0.1:{port}/{task}?run=probe").strip())
         for arm in ARMS:
             started = time.perf_counter()
-            text = tool(args.cinnamon, work, "read", goal, arm=arm) if arm != "web_full" \
-                else tool(args.cinnamon, work, "read")
+            text = tool(args.sairen, work, "read", goal, arm=arm) if arm != "web_full" \
+                else tool(args.sairen, work, "read")
             print(f"  {task} {LABELS[arm]}: {len(text.encode())} bytes, "
                   f"{(time.perf_counter() - started) * 1000:.0f}ms")
             print("    " + "\n    ".join(text.splitlines()[:8]))
@@ -369,7 +369,7 @@ def show(runs: list[dict]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cinnamon", default="zig-out/bin/cinnamon")
+    parser.add_argument("--sairen", default="zig-out/bin/sairen")
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--repeats", type=int, default=2)
@@ -381,7 +381,7 @@ def main() -> int:
     parser.add_argument("--probe", action="store_true",
                         help="drive the arms directly; call no model")
     args = parser.parse_args()
-    args.cinnamon = Path(args.cinnamon).resolve()
+    args.sairen = Path(args.sairen).resolve()
     args.output = (args.output or Path("bench/results") /
                    ("browser-" + datetime.now().strftime("%Y%m%d-%H%M%S"))).resolve()
     tasks = args.tasks.split(",") if args.tasks else list(TASKS)
@@ -396,7 +396,7 @@ def main() -> int:
     # Cover the system extension folders, as tests/browser.sh does, so
     # installing the extension touches nothing real. HOME stays the
     # user's, because the model needs their credentials.
-    if not os.environ.get("CINNAMON_BROWSER_BENCH"):
+    if not os.environ.get("SAIREN_BROWSER_BENCH"):
         work = args.output / "work"
         (work / "covers/chrome").mkdir(parents=True, exist_ok=True)
         (work / "covers/chromium").mkdir(parents=True, exist_ok=True)
@@ -405,7 +405,7 @@ def main() -> int:
                               ("chromium", "/usr/share/chromium/extensions")):
             if Path(system).is_dir():
                 binds += ["--bind", str(work / "covers" / cover), system]
-        env = dict(os.environ) | {"CINNAMON_BROWSER_BENCH": str(args.output)}
+        env = dict(os.environ) | {"SAIREN_BROWSER_BENCH": str(args.output)}
         done = subprocess.run(
             ["bwrap", "--dev-bind", "/", "/", *binds, "--die-with-parent",
              sys.executable, str(Path(__file__).resolve()),
@@ -417,9 +417,9 @@ def main() -> int:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
-    chrome = start_browser(args.cinnamon, work)
+    chrome = start_browser(args.sairen, work)
     if "web_decide" in arms:
-        print(f"decision model: {os.environ.get('CINNAMON_DECIDER', 'opencode/jev-1.16')}")
+        print(f"decision model: {os.environ.get('SAIREN_DECIDER', 'opencode/jev-1.16')}")
     try:
         if args.probe:
             probe(args, work, port)

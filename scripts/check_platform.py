@@ -15,7 +15,7 @@ PLATFORM = {"core/platform.zig", "core/platform_darwin.zig"}
 
 # Refused on macOS as a whole, before any of it runs.
 LINUX_ONLY = {"tools/vfs.bash", "tools/vfs_review.bash", "tools/vfs_review.zig", "tools/vfs_baseline.zig",
-              "tools/attempts.bash", "tools/batch.bash", "tools/mcp/broker.zig", "cinnamon_vfs.zig", "tools/sandbox.zig"}
+              "tools/attempts.bash", "tools/batch.bash", "tools/mcp/broker.zig", "sairen_vfs.zig", "tools/sandbox.zig"}
 
 # Raw syscalls std has no name for: how many, and why macOS never makes them.
 RAW_LINES = {"tools/sandbox.zig": (2, "launch returns first on macOS")}

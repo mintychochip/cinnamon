@@ -26,8 +26,13 @@ const thinking = @import("../provider/thinking.zig");
 const ranking_ms = 24 * 60 * 60 * 1000;
 const guessed_ms = 60 * 60 * 1000;
 const partial_ms = 5 * 60 * 1000;
+/// How long a kept catalog answers for the providers themselves. Asking
+/// again costs a network round trip each, and seconds for the providers
+/// that answer through their own command.
+const catalog_fresh_ms = 10 * std.time.ms_per_min;
 const max_picks = 6;
 const max_cache_bytes = 1024 * 1024;
+const max_catalog_bytes = 4 * 1024 * 1024;
 const poll_ms = 10;
 /// Percent of a plan used at which its models give way to the next choice.
 const nearly_spent = 80;
@@ -56,16 +61,24 @@ const Picker = struct {
     saved: *settings.Settings,
     store: *auth.Store,
     parent: auth.Auth.Choice,
-    /// Where `--cinnamon-catalog` writes each provider's models as soon as
+    /// Where `--sairen-catalog` writes each provider's models as soon as
     /// that provider answers, and whose command is which.
     stream: ?*Io.Writer = null,
     stream_ids: []const []const u8 = &.{},
+    /// How long `candidates` waits on the providers. The picker can be
+    /// used from the kept catalog while it waits, so it waits longer.
+    wait_s: i64 = 10,
+    /// The catalog printer answers from the kept catalog (see
+    /// `candidates`). A role pick leaves this off: which models a
+    /// provider lists right now decides where work runs, and its own
+    /// ranking is already kept.
+    use_kept: bool = false,
 
     fn now(p: *const Picker) i64 {
         return Io.Clock.real.now(p.io).toMilliseconds();
     }
 
-    /// Runs cinnamon commands side by side; one that fails or is still going
+    /// Runs sairen commands side by side; one that fails or is still going
     /// at the deadline gives null.
     fn commands(p: *Picker, list: []const []const []const u8, input: ?[]const u8, seconds: i64) ![]const ?[]const u8 {
         const results = try p.arena.alloc(?[]const u8, list.len);
@@ -119,20 +132,71 @@ const Picker = struct {
     }
 
     fn candidates(p: *Picker, ids: []const []const u8) ![]const Pick {
+        // For the picker, the last catalog answers first. A fresh one is
+        // the whole answer; an older one fills the list while the
+        // providers are asked, and a provider that stays silent this time
+        // keeps its kept models instead of dropping out until it answers.
+        const kept = if (p.use_kept) p.loadCatalog(ids) else null;
+        if (kept) |catalog| {
+            if (p.stream) |out| {
+                for (catalog.picks) |pick| try out.print("{s}\t{s}\t{s}\n", .{ pick.provider, pick.model, pick.levels });
+                try out.flush();
+            }
+            if (catalog.fresh) return catalog.picks;
+        }
         const list = try p.arena.alloc([]const []const u8, ids.len);
         for (ids, list) |id, *args| args.* = if (std.mem.eql(u8, id, "custom"))
-            try p.arena.dupe([]const u8, &.{ "models", "--cinnamon-levels", "--base-url", p.parent.base_url orelse "" })
+            try p.arena.dupe([]const u8, &.{ "models", "--sairen-levels", "--base-url", p.parent.base_url orelse "" })
         else
-            try p.arena.dupe([]const u8, &.{ "models", "--cinnamon-levels", id });
+            try p.arena.dupe([]const u8, &.{ "models", "--sairen-levels", id });
         var out: std.ArrayList(Pick) = .empty;
         p.stream_ids = ids;
-        for (ids, try p.commands(list, null, 10)) |id, result| {
+        for (ids, try p.commands(list, null, p.wait_s)) |id, result| {
             var lines = models(result orelse continue);
             while (lines.next()) |found| {
                 try out.append(p.arena, .{ .provider = id, .model = found.model, .levels = found.levels });
             }
         }
-        return out.items;
+        const all = if (kept) |catalog| try withCached(p.arena, out.items, catalog.picks, ids) else out.items;
+        // Kept only on a real answer, so a run where nobody answered can't
+        // make an old catalog look fresh.
+        if (out.items.len > 0 and p.use_kept) p.saveCatalog(ids, all);
+        return all;
+    }
+
+    const Catalog = struct { picks: []const Pick, fresh: bool };
+
+    fn catalogPath(p: *Picker) ?[]const u8 {
+        const dir = Trace.statePath(p.arena, p.env, "catalog") catch return null;
+        return std.fmt.allocPrint(p.arena, "{s}/models.tsv", .{dir}) catch null;
+    }
+
+    /// Which answering context a kept catalog belongs to. A sign-in, an
+    /// env key appearing or a different custom endpoint asks afresh.
+    fn catalogKey(p: *Picker, ids: []const []const u8) !u64 {
+        var words: std.ArrayList(u8) = .empty;
+        for ([_][]const u8{ "1", p.parent.provider orelse "", p.parent.base_url orelse "" }) |text|
+            try words.print(p.arena, "{s}\x00", .{text});
+        for (ids) |id| try words.print(p.arena, "{s}\x00", .{id});
+        return std.hash.Wyhash.hash(0, words.items);
+    }
+
+    fn loadCatalog(p: *Picker, ids: []const []const u8) ?Catalog {
+        const path = p.catalogPath() orelse return null;
+        const stat = Io.Dir.cwd().statFile(p.io, path, .{}) catch return null;
+        const text = Io.Dir.cwd().readFileAlloc(p.io, path, p.arena, .limited(max_catalog_bytes)) catch return null;
+        const key = p.catalogKey(ids) catch return null;
+        const picks = (parseCatalog(p.arena, text, key, ids) catch return null) orelse return null;
+        if (picks.len == 0) return null;
+        const signed: ?i64 = if (Io.Dir.cwd().statFile(p.io, p.store.path, .{})) |s| s.mtime.toMilliseconds() else |_| null;
+        return .{ .picks = picks, .fresh = catalogFresh(p.now(), stat.mtime.toMilliseconds(), signed) };
+    }
+
+    fn saveCatalog(p: *Picker, ids: []const []const u8, picks: []const Pick) void {
+        const path = p.catalogPath() orelse return;
+        const key = p.catalogKey(ids) catch return;
+        const text = catalogText(p.arena, key, picks) catch return;
+        config_file.save(p.io, path, text) catch {};
     }
 
     const Models = struct {
@@ -158,7 +222,7 @@ const Picker = struct {
     fn kind(p: *Picker, role: settings.Role) !Judged {
         const text = role.description orelse role.prompt orelse role.name;
         var judged: Judged = .{};
-        if ((try p.commands(&.{&.{"--cinnamon-kind"}}, text, 5))[0]) |answer| {
+        if ((try p.commands(&.{&.{"--sairen-kind"}}, text, 5))[0]) |answer| {
             var words = std.mem.tokenizeAny(u8, answer, " \n");
             const said = std.meta.stringToEnum(Kind, words.next() orelse "");
             judged.asked = words.next() orelse "";
@@ -277,13 +341,14 @@ pub fn run(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, role: setti
     return .{ .role = result, .note = note };
 }
 
-/// `--cinnamon-catalog`: every signed-in provider's models for the settings
+/// `--sairen-catalog`: every signed-in provider's models for the settings
 /// panel, one `provider<TAB>model<TAB>levels` a line, levels being what the catalog published. Providers that listed none are
-/// named on stderr.
+/// named on stderr. The kept catalog streams first (see `candidates`), so
+/// a model can appear twice; readers keep the first line for it.
 pub fn printCatalog(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, out: *Io.Writer, err: *Io.Writer) !u8 {
     var parent = saved.choose(.{});
     if (parent.provider == null and parent.base_url == null) parent.provider = a.store.default_provider;
-    var p: Picker = .{ .gpa = gpa, .arena = a.arena, .io = a.io, .env = a.env, .saved = saved, .store = &a.store, .parent = parent };
+    var p: Picker = .{ .gpa = gpa, .arena = a.arena, .io = a.io, .env = a.env, .saved = saved, .store = &a.store, .parent = parent, .wait_s = 20, .use_kept = true };
     const ids = try p.providers(.{ .name = "", .model = "auto" });
     if (ids.len == 0) try err.writeAll("Sign in to a provider first");
     p.stream = out;
@@ -300,6 +365,62 @@ pub fn printCatalog(gpa: Allocator, a: *auth.Auth, saved: *settings.Settings, ou
     try out.flush();
     try err.flush();
     return @intFromBool(all.len == 0);
+}
+
+/// A kept catalog is fresh inside the window, and only while no sign-in
+/// has landed since it was kept (the credential store is newer then).
+fn catalogFresh(now_ms: i64, kept_ms: i64, signed_ms: ?i64) bool {
+    const age = now_ms -| kept_ms;
+    if (age < 0 or age >= catalog_fresh_ms) return false;
+    if (signed_ms) |signed| if (signed > kept_ms) return false;
+    return true;
+}
+
+/// The kept catalog as text. The first line names whose it is; the rest is
+/// what `--sairen-catalog` prints.
+fn catalogText(arena: Allocator, key: u64, picks: []const Pick) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "#catalog1\t{x}\n", .{key});
+    for (picks) |pick| try out.print(arena, "{s}\t{s}\t{s}\n", .{ pick.provider, pick.model, pick.levels });
+    return out.items;
+}
+
+/// A kept catalog's models, or null when it belongs to another context.
+/// Lines for a provider nobody would ask now are left out.
+fn parseCatalog(arena: Allocator, text: []const u8, key: u64, ids: []const []const u8) !?[]const Pick {
+    var header: [40]u8 = undefined;
+    const first = std.fmt.bufPrint(&header, "#catalog1\t{x}", .{key}) catch return null;
+    const end = std.mem.findScalar(u8, text, '\n') orelse return null;
+    if (!std.mem.eql(u8, text[0..end], first)) return null;
+    var out: std.ArrayList(Pick) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, text[end + 1 ..], '\n');
+    while (lines.next()) |line| {
+        const one = std.mem.findScalar(u8, line, '\t') orelse continue;
+        const rest = line[one + 1 ..];
+        const two = std.mem.findScalar(u8, rest, '\t') orelse rest.len;
+        const model = rest[0..two];
+        if (model.len == 0 or model.len > 200 or !settings.displayable(model)) continue;
+        const provider = for (ids) |id| {
+            if (std.mem.eql(u8, id, line[0..one])) break id;
+        } else continue;
+        try out.append(arena, .{ .provider = provider, .model = model, .levels = if (two < rest.len) rest[two + 1 ..] else "" });
+    }
+    return out.items;
+}
+
+/// Fresh answers replace a provider's kept models; a provider that listed
+/// none this time keeps them.
+fn withCached(arena: Allocator, fresh: []const Pick, kept: []const Pick, ids: []const []const u8) ![]const Pick {
+    var out: std.ArrayList(Pick) = .empty;
+    try out.appendSlice(arena, fresh);
+    for (ids) |id| {
+        for (fresh) |pick| {
+            if (std.mem.eql(u8, pick.provider, id)) break;
+        } else for (kept) |pick| {
+            if (std.mem.eql(u8, pick.provider, id)) try out.append(arena, pick);
+        }
+    }
+    return out.items;
 }
 
 fn usedOf(pick: Pick, limits: []const Limit) u8 {
@@ -539,4 +660,34 @@ test "names rank models, and words judge a role when no decision model is up" {
         try testing.expectEqual(.light, try weigh(arena, "x", text, &found));
     for ([_][]const u8{ "building and polishing user interfaces: layout, styling, wording and accessibility", "in-depth review of code or a diff for real bugs, without changing files", "Finds real bugs", "plan large features", "something unheard of" }) |text|
         try testing.expectEqual(.strong, try weigh(arena, "x", text, &found));
+}
+
+test "a kept catalog answers for its context and keeps silent providers listed" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ids = &[_][]const u8{ "groq", "nvidia" };
+    const picks = &[_]Pick{ .{ .provider = "groq", .model = "g-1", .levels = "low,high" }, .{ .provider = "nvidia", .model = "n-1" } };
+    const text = try catalogText(arena, 42, picks);
+    const parsed = (try parseCatalog(arena, text, 42, ids)).?;
+    try testing.expectEqual(2, parsed.len);
+    try testing.expectEqualStrings("g-1", parsed[0].model);
+    try testing.expectEqualStrings("low,high", parsed[0].levels);
+    // Another context's catalog, and text that never was one, answer nothing.
+    try testing.expect(try parseCatalog(arena, text, 43, ids) == null);
+    try testing.expect(try parseCatalog(arena, "groq\tg-1\n", 42, ids) == null);
+    // A provider nobody would ask now leaves with its models.
+    try testing.expectEqual(1, (try parseCatalog(arena, text, 42, &.{"groq"})).?.len);
+    // Fresh inside the window, stale outside it, and a sign-in since wins.
+    try testing.expect(catalogFresh(1000, 999, null));
+    try testing.expect(catalogFresh(1000, 999, 999));
+    try testing.expect(!catalogFresh(1000, 999, 1000));
+    try testing.expect(!catalogFresh(catalog_fresh_ms + 1, 0, null));
+    try testing.expect(!catalogFresh(999, 1000, null));
+    // An answering provider replaces its kept rows; a silent one keeps them.
+    const all = try withCached(arena, &.{.{ .provider = "groq", .model = "g-2" }}, parsed, ids);
+    try testing.expectEqual(2, all.len);
+    try testing.expectEqualStrings("g-2", all[0].model);
+    try testing.expectEqualStrings("n-1", all[1].model);
 }

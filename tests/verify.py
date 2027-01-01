@@ -14,10 +14,10 @@ from goal_evidence import Chat
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     with tempfile.TemporaryDirectory() as root, HTTPServer(('127.0.0.1', 0), Chat) as server:
-        env = dict(HOME=root, CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   TERM='xterm-256color', PATH=os.environ['PATH'], CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off')
+        env = dict(HOME=root, SAIREN_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+                   TERM='xterm-256color', PATH=os.environ['PATH'], SAIREN_DECIDER='off', SAIREN_CLASSIFY='off')
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
         subprocess.run([binary, 'settings', 'trust', 'add'], env=env, cwd=root, check=True,
                        stdout=subprocess.DEVNULL)
@@ -27,7 +27,7 @@ def main():
         try:
             with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                                encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask cinnamon')
+                proc.expect_exact('Ask sairen')
                 proc.send('/verify\r')
                 proc.expect_exact('Usage: /verify')
                 assert server.calls == 0

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """/review: the layer program behind it, then the overlay on a pseudo-terminal.
 
-Usage: python3 tests/review.py [path-to-cinnamon]
+Usage: python3 tests/review.py [path-to-sairen]
 Linux only; needs Bubblewrap overlay support and git. No model is called.
 Live layers only work on ext4, XFS and Btrfs, so the projects are in /var/tmp
 or $REVIEW_TMP, which has to be on one of them.
@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "zig-out/bin/cinnamon").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "zig-out/bin/sairen").resolve())
 passed = 0
 
 
@@ -48,13 +48,13 @@ def filesystem(path):
 disk = os.environ.get("REVIEW_TMP", "/var/tmp")
 if filesystem(disk) not in ("ef53", "58465342", "9123683e"):
     sys.exit(f"{disk} isn't on ext4, XFS or Btrfs, so live layers can't be tested there; set REVIEW_TMP")
-tmp = Path(tempfile.mkdtemp(prefix="cinnamon-review.", dir=disk))
-memory = Path(tempfile.mkdtemp(prefix="cinnamon-review.", dir="/dev/shm")) if filesystem("/dev/shm") == "1021994" else None
+tmp = Path(tempfile.mkdtemp(prefix="sairen-review.", dir=disk))
+memory = Path(tempfile.mkdtemp(prefix="sairen-review.", dir="/dev/shm")) if filesystem("/dev/shm") == "1021994" else None
 layers = []
-env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "GIT_")) and "API_KEY" not in k and k != "HF_TOKEN"}
-env.update(HOME=str(tmp / "home"), CINNAMON_CONFIG_DIR=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"),
+env = {k: v for k, v in os.environ.items() if not k.startswith(("SAIREN_", "GIT_")) and "API_KEY" not in k and k != "HF_TOKEN"}
+env.update(HOME=str(tmp / "home"), SAIREN_CONFIG_DIR=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"),
            XDG_RUNTIME_DIR=str(tmp / "runtime"), XDG_CONFIG_HOME=str(tmp / "home/.config"), TERM="xterm-256color",
-           CINNAMON_CHRISTMAS="0", CINNAMON_DECIDER="off", CINNAMON_CLASSIFY="off", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+           SAIREN_CHRISTMAS="0", SAIREN_DECIDER="off", SAIREN_CLASSIFY="off", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
 for name in ("home", "config", "state", "runtime"):
     (tmp / name).mkdir(mode=0o700)
 project = tmp / "my project"
@@ -62,7 +62,7 @@ project.mkdir()
 
 
 # m.vfs, defined the way /review defines it.
-HEAD = f"__cinnamon_exe='{CINNAMON}'\nsource '{ROOT}/src/tools/vfs.bash'\nsource '{ROOT}/src/tools/vfs_review.bash'\n"
+HEAD = f"__sairen_exe='{SAIREN}'\nsource '{ROOT}/src/tools/vfs.bash'\nsource '{ROOT}/src/tools/vfs_review.bash'\n"
 
 
 def bash(script, *args, cwd=project, extra=None, ok=True, stdin=b""):
@@ -83,7 +83,7 @@ def layer(script, *flags, extra=None, cwd=project):
 @atexit.register
 def cleanup():
     for ident in layers:
-        if Path(f"/tmp/cinnamon-vfs.{ident}").exists():
+        if Path(f"/tmp/sairen-vfs.{ident}").exists():
             bash('m.vfs destroy "$1"', ident, ok=False)
     subprocess.run(["chmod", "-R", "u+rwx", str(tmp)], capture_output=True)
     shutil.rmtree(tmp, ignore_errors=True)
@@ -187,8 +187,8 @@ check("additions, deletions, binary files and permissions come through",
       read("blob") == b"\0two" and read("gone.txt") is None and read("new/dir/file") == b"hi\n" and read("empty") == b""
       and (project / "new/run").stat().st_mode & 0o777 == 0o750 and (project / "both.txt").stat().st_mode & 0o777 == 0o640
       and read(os.fsdecode(os.fsencode(odd))) is not None, got)
-check("nothing is left behind", not [p for p in project.rglob(".cinnamon-*")]
-      and not [p for p in Path(f"/tmp/cinnamon-vfs.{snap}").iterdir() if p.name.startswith(("merged", "tmp"))])
+check("nothing is left behind", not [p for p in project.rglob(".sairen-*")]
+      and not [p for p in Path(f"/tmp/sairen-vfs.{snap}").iterdir() if p.name.startswith(("merged", "tmp"))])
 files, _ = look(snap)
 check("the rest stays in the layer", [h[0][0] for h in files["edit.txt"]["hunks"]] == ["a", "o", "a"] and "gone.txt" not in files, files)
 got = take(snap, ("tool.sh", files["tool.sh"]["token"], "w"), ("crlf", files["crlf"]["token"], "0"), ("deep/b/c", files["deep/b/c"]["token"], "w"))
@@ -234,9 +234,9 @@ reset()
 # The rule above all others: an edit that wasn't shown is never lost.
 # Each of these once was, or could have been.
 HOOKED = r"""
-eval "real$(declare -f __cinnamon_vfs_review_source)"
-__cinnamon_vfs_review_source() {
-  real__cinnamon_vfs_review_source
+eval "real$(declare -f __sairen_vfs_review_source)"
+__sairen_vfs_review_source() {
+  real__sairen_vfs_review_source
   [[ $merge_main == *$'\n\ntry:\n    for name in'* ]] || exit 9
   merge_main=${merge_main/$'\n\ntry:\n    for name in'/$'\n\n'"$HOOK"$'\ntry:\n    for name in'}
 }
@@ -254,21 +254,21 @@ def hooked(ident, hook, *wanted, ok=True, extra=None):
     return r, {path: (result, note) for result, path, note in said}
 
 
-# What `--cinnamon-tool vfs-review` runs. That finds cinnamon in its parent, so
+# What `--sairen-tool vfs-review` runs. That finds sairen in its parent, so
 # only the overlay can start it, further down.
 PROGRAM = "\n".join(re.findall(r"^ *\\\\(.*)$", (ROOT / "src/tools/vfs_review.zig").read_text(), re.M))
 
 
 def strays():
-    return [p.name for p in project.rglob(".cinnamon-merge-*")]
+    return [p.name for p in project.rglob(".sairen-merge-*")]
 
 
 def kept():
-    return [p for p in project.rglob("*.cinnamon-kept-*")]
+    return [p for p in project.rglob("*.sairen-kept-*")]
 
 
 def baseline(ident):
-    return Path(f"/tmp/cinnamon-vfs.{ident}/baseline")
+    return Path(f"/tmp/sairen-vfs.{ident}/baseline")
 
 
 def sealed(data):
@@ -330,7 +330,7 @@ good = baseline(live).read_bytes()
 head = json.loads(good.partition(b"\n")[0])
 other = good[:-40] + bytes([good[-40] ^ 1]) + good[-39:]
 for name, how, why in (
-        ("made by an older cinnamon", lambda: baseline(live).unlink(), "no record"),
+        ("made by an older sairen", lambda: baseline(live).unlink(), "no record"),
         ("damaged", lambda: baseline(live).write_bytes(other), "damaged"),
         ("cut short", lambda: baseline(live).write_bytes(good[:len(good) // 2]), "damaged"),
         ("another project's", lambda: forge(live, root="/elsewhere"), "damaged"),
@@ -349,7 +349,7 @@ for name, how, why in (
 baseline(live).write_bytes(good)
 check("and the record is what made the difference", look(live)[0]["deep/a"]["cap"] == "h")
 outer = layer("true")
-inner = bash('m.vfs run "$1" bash -euc "$2"', outer, f'__cinnamon_exe={CINNAMON}; source "{ROOT}/src/tools/vfs.bash"; id=$(m.vfs create); head -1 /tmp/cinnamon-vfs.$id/baseline; m.vfs destroy $id').stdout
+inner = bash('m.vfs run "$1" bash -euc "$2"', outer, f'__sairen_exe={SAIREN}; source "{ROOT}/src/tools/vfs.bash"; id=$(m.vfs create); head -1 /tmp/sairen-vfs.$id/baseline; m.vfs destroy $id').stdout
 check("a project on an overlay isn't trusted", b"can be trusted" in inner and b"794c7630" in inner, inner)
 young = layer("echo agent >>edit.txt")
 data = bytearray(baseline(young).read_bytes()[:-32])
@@ -403,7 +403,7 @@ def publish(*a):
 hooked(live, named, *pick("edit.txt"), ok=False)
 check("a kill before the swap leaves a copy", len(strays()) == 1 and read("edit.txt") == lines)
 look(live, "summary")
-check("which the next look removes", not strays() and not kept() and not Path(f"/tmp/cinnamon-vfs.{live}/staging").exists())
+check("which the next look removes", not strays() and not kept() and not Path(f"/tmp/sairen-vfs.{live}/staging").exists())
 swap = """
 real_rename = rename
 def rename(a, old, b, new, flags):
@@ -420,13 +420,13 @@ for name in ("both.txt", "gone.txt"):
     hooked(live, swap.replace("USER", f"with open(root + '/{name}', 'ab') as f: f.write(b'mine\\n')"), *pick(name), ok=False)
     r = bash(PROGRAM, live, "destroy" if name == "gone.txt" else "summary")
     check("but an edit nobody has seen gets a name", r.returncode == 0 and not strays() and len(kept()) == 1
-          and kept()[0].name.startswith(name + ".cinnamon-kept-") and kept()[0].read_bytes().endswith(b"mine\n"), (r.stderr, kept()))
+          and kept()[0].name.startswith(name + ".sairen-kept-") and kept()[0].read_bytes().endswith(b"mine\n"), (r.stderr, kept()))
     if name == "both.txt":
         said = look(live)[1]["K"]
         kept()[0].unlink()
-        check("which is said for as long as it's there", said.startswith("both.txt.cinnamon-kept-") and "K" not in look(live)[1], said)
+        check("which is said for as long as it's there", said.startswith("both.txt.sairen-kept-") and "K" not in look(live)[1], said)
     else: kept()[0].unlink()
-check("even when the layer is destroyed first", not Path(f"/tmp/cinnamon-vfs.{live}").exists())
+check("even when the layer is destroyed first", not Path(f"/tmp/sairen-vfs.{live}").exists())
 reset()
 
 settled()
@@ -461,7 +461,7 @@ def displaced(ident, name="both.txt"):
 
 
 def journal(ident):
-    return Path(f"/tmp/cinnamon-vfs.{ident}/staging")
+    return Path(f"/tmp/sairen-vfs.{ident}/staging")
 
 
 settled()
@@ -469,7 +469,7 @@ live = layer("echo agent >>both.txt")
 displaced(live)
 r = bash('m.vfs destroy "$1"', live)
 check("a plain destroy gives an unseen edit a name, and says which", not strays() and len(kept()) == 1 and kept()[0].read_bytes() == lines + b"mine\n"
-      and kept()[0].name.encode() in r.stderr and not Path(f"/tmp/cinnamon-vfs.{live}").exists(), (r.stderr, strays()))
+      and kept()[0].name.encode() in r.stderr and not Path(f"/tmp/sairen-vfs.{live}").exists(), (r.stderr, strays()))
 kept()[0].unlink()
 reset()
 settled()
@@ -485,9 +485,9 @@ live = layer("echo agent >>deep/a")
 displaced(live, "deep/a")
 (project / "deep").rename(project / "moved")
 said = look(live)[1]
-check("an edit whose folder was moved isn't forgotten", len(strays()) == 1 and journal(live).exists() and any("may still be .cinnamon-merge-" in x for x in said.get("W", [])), said)
+check("an edit whose folder was moved isn't forgotten", len(strays()) == 1 and journal(live).exists() and any("may still be .sairen-merge-" in x for x in said.get("W", [])), said)
 r = bash('m.vfs destroy "$1"', live)
-check("and destroying says where to look", strays()[0].encode() in r.stderr and next(project.rglob(".cinnamon-merge-*")).read_bytes() == b"a\nmine\n", r.stderr)
+check("and destroying says where to look", strays()[0].encode() in r.stderr and next(project.rglob(".sairen-merge-*")).read_bytes() == b"a\nmine\n", r.stderr)
 reset()
 settled()
 live = layer("echo agent >>deep/a")
@@ -501,7 +501,7 @@ check("and is once it can", len(kept()) == 1 and not strays() and kept()[0].read
 kept()[0].unlink()
 reset()
 outer = layer("true")
-inner = layer("echo x >x", extra={"CINNAMON_VFS_ID": outer})
+inner = layer("echo x >x", extra={"SAIREN_VFS_ID": outer})
 journal(inner).write_text("x\n")
 r = bash('m.vfs destroy "$1"', inner, ok=False)
 check("nor from outside the layer that its notes are about", r.returncode != 0 and outer.encode() in r.stderr and journal(inner).exists(), r.stderr)
@@ -512,7 +512,7 @@ settled()
 live = layer("echo agent >>both.txt; echo agent >>deep/a")
 outside = tmp / "outside"
 outside.mkdir()
-staged = ".cinnamon-merge-" + "a" * 24
+staged = ".sairen-merge-" + "a" * 24
 goods = dict(folder=str(project), tmp=staged, name="both.txt", old=hashlib.sha256(b"victim\n").hexdigest(), new="0" * 64)
 (project / "way").symlink_to(outside)
 (project / ".git" / staged).write_bytes(b"victim\n")
@@ -520,7 +520,7 @@ bad = [{**goods, **x} for x in (
     dict(folder=str(outside)), dict(folder=str(project) + "/../outside"), dict(folder=str(project) + "-x"), dict(folder=str(project) + "/.git"),
     dict(folder=str(project) + "/"), dict(folder=str(project) + "/./deep"), dict(folder="deep"), dict(folder=None), dict(folder="/"), dict(folder=str(project) + "\0"),
     dict(name="../../outside/evil"), dict(name=".."), dict(name=""), dict(name=".git"), dict(name="a\0b"), dict(name=7), dict(name="\ud800"),
-    dict(tmp="../outside/" + staged), dict(tmp="edit.txt"), dict(tmp=staged + "\n"), dict(tmp=".cinnamon-merge-"), dict(tmp=[staged]),
+    dict(tmp="../outside/" + staged), dict(tmp="edit.txt"), dict(tmp=staged + "\n"), dict(tmp=".sairen-merge-"), dict(tmp=[staged]),
     dict(old=None), dict(old="x"), dict(new=5), dict(new=""), dict(extra="x"))]
 bad += [{k: v for k, v in goods.items() if k != gone} for gone in goods] + [None, [], [goods], "x", 3, {}]
 for place in (outside, project, project / "deep"): (place / staged).write_bytes(b"victim\n")
@@ -540,7 +540,7 @@ journal(live).write_text(json.dumps({**goods, "folder": str(project / "way")}) +
 look(live)
 check("nor does one that leads out through a link", everything() == before)
 for name in ("staging", "rescued"):
-    path = Path(f"/tmp/cinnamon-vfs.{live}") / name
+    path = Path(f"/tmp/sairen-vfs.{live}") / name
     for how in ("symlink_to", "hardlink_to"):
         path.unlink(missing_ok=True)
         # Not on the same disk, so the hard link leads to another file.
@@ -550,7 +550,7 @@ for name in ("staging", "rescued"):
         assert r.returncode != 0 and b"Traceback" not in r.stderr and everything() == before and (path.parent / "elsewhere").read_bytes() == b"keep\n", (name, how, r.stderr)
     path.unlink()
 check("nor is a link in place of the layer's own files followed", (outside / "keep").read_bytes() == b"keep\n")
-Path(f"/tmp/cinnamon-vfs.{live}/rescued").write_text("\n".join(json.dumps(x) for x in (str(outside / "keep"), str(project / "edit.txt"), 5, None, {})) + "\n{\n")
+Path(f"/tmp/sairen-vfs.{live}/rescued").write_text("\n".join(json.dumps(x) for x in (str(outside / "keep"), str(project / "edit.txt"), 5, None, {})) + "\n{\n")
 check("nor are other files said to be set aside", "K" not in look(live)[1])
 journal(live).write_text(json.dumps(goods) + "\n")
 look(live)
@@ -837,7 +837,7 @@ class Provider(BaseHTTPRequestHandler):
 
 server = HTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-base = [CINNAMON, "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--model", "mock-1"]
+base = [SAIREN, "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--model", "mock-1"]
 
 
 class Screen:
@@ -941,24 +941,24 @@ def listed(count):
 
 
 for ident in layers:
-    if Path(f"/tmp/cinnamon-vfs.{ident}/registry.json").exists(): bash('m.vfs destroy "$1"', ident)
-subprocess.run([CINNAMON, "settings", "trust", "add"], cwd=project / "deep", env=env, check=True, capture_output=True)
+    if Path(f"/tmp/sairen-vfs.{ident}/registry.json").exists(): bash('m.vfs destroy "$1"', ident)
+subprocess.run([SAIREN, "settings", "trust", "add"], cwd=project / "deep", env=env, check=True, capture_output=True)
 s = Screen(30, 100)
-s.until("Ask cinnamon…", .5)
+s.until("Ask sairen…", .5)
 s.send("/review\r")
 s.until("No subagent layers to review")
 check("/review says when there's nothing to review", True)
 
 time.sleep(.05)
 live = layer("sed -i 's/^line 3$/three/' edit.txt; echo late >fresh")
-snap = layer(edits, "--source", extra={"CINNAMON_AGENT_ID": "child\x1b]0;owned\x07"})
-nested = layer("echo x >x", extra={"CINNAMON_VFS_ID": live})
+snap = layer(edits, "--source", extra={"SAIREN_AGENT_ID": "child\x1b]0;owned\x07"})
+nested = layer("echo x >x", extra={"SAIREN_VFS_ID": live})
 other = tmp / "other"
 other.mkdir()
 elsewhere = bash("m.vfs create", cwd=other).stdout.decode().strip()
 layers.append(elsewhere)
 busy = layer("echo x >x")
-holder = subprocess.Popen(["flock", "-o", f"/tmp/cinnamon-vfs.{busy}", "sleep", "60"], start_new_session=True)
+holder = subprocess.Popen(["flock", "-o", f"/tmp/sairen-vfs.{busy}", "sleep", "60"], start_new_session=True)
 time.sleep(.2)
 (project / "clash.txt").write_bytes(lines.replace(b"line 30\n", b"mine\n"))
 s.send("/review\r")
@@ -1016,7 +1016,7 @@ seen = s.until("/undo takes this back.")
 want = lines.replace(b"line 3\n", b"three\n").replace(b"line 55\n", b"fifty-five\n")
 check("the accepted hunks are in the project, and the layer is kept",
       read("edit.txt") == want and read("clash.txt") == want.replace(b"line 30\n", b"mine\n") and read("gone.txt") == b"bye\n"
-      and Path(f"/tmp/cinnamon-vfs.{snap}").is_dir() and any("Applied 3 files" in x for x in seen), seen)
+      and Path(f"/tmp/sairen-vfs.{snap}").is_dir() and any("Applied 3 files" in x for x in seen), seen)
 s.send("/undo\r")
 s.until("Undo the last turn's changes to 3 files?")
 s.send("\r")
@@ -1092,30 +1092,30 @@ s.send("d")
 s.until(f"Destroy layer {live}?")
 s.send("\x1b")
 s.until("d del")
-check("Esc keeps a layer", Path(f"/tmp/cinnamon-vfs.{live}").is_dir())
+check("Esc keeps a layer", Path(f"/tmp/sairen-vfs.{live}").is_dir())
 s.send("d")
 s.until("Destroy layer")
 s.send("\r")
 s.until(f"Layer {live} is gone")
-check("destroying one is its own, confirmed step", not Path(f"/tmp/cinnamon-vfs.{live}").exists() and Path(f"/tmp/cinnamon-vfs.{snap}").is_dir())
+check("destroying one is its own, confirmed step", not Path(f"/tmp/sairen-vfs.{live}").exists() and Path(f"/tmp/sairen-vfs.{snap}").is_dir())
 s.until(listed(1))
 displaced(snap)
 s.send("r")
-s.until("set aside both.txt.cinnamon-kept-")
+s.until("set aside both.txt.sairen-kept-")
 check("the list says which edit a killed review set aside", len(kept()) == 1 and not strays())
 s.mouse(0, s.row(snap))
 s.send("d")
 s.until(f"Destroy layer {snap}?")
 s.send("\r")
-seen = s.until(f"{snap} is gone; 'both.txt.cinnamon-kept-")
-check("and so does the answer to destroying it", kept()[0].read_bytes().endswith(b"mine\n") and not Path(f"/tmp/cinnamon-vfs.{snap}").exists(), seen)
+seen = s.until(f"{snap} is gone; 'both.txt.sairen-kept-")
+check("and so does the answer to destroying it", kept()[0].read_bytes().endswith(b"mine\n") and not Path(f"/tmp/sairen-vfs.{snap}").exists(), seen)
 check("with the last one the list is empty, not gone", any("No layers left" in x for x in seen), seen)
 snap = layer("true")
 s.send("\x1b")
-s.until("Ask cinnamon…")
+s.until("Ask sairen…")
 check("no control sequence from a layer reached the terminal", not any(x in s.raw for x in (b"]0;owned\x07", b"\x1b[31m\nname", "\u202e".encode())))
 check("none of it asked a model", not Provider.asked)
 s.send("/quit\r")
 check("the session exits 0 and leaves no process on a layer", s.proc.wait(timeout=5) == 0
-      and subprocess.run(["flock", "-n", f"/tmp/cinnamon-vfs.{snap}", "true"]).returncode == 0)
+      and subprocess.run(["flock", "-n", f"/tmp/sairen-vfs.{snap}", "true"]).returncode == 0)
 print(f"\n{passed} checks passed")

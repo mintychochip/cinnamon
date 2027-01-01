@@ -362,7 +362,7 @@ fn collect(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Env
 
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, last: usize, as_json: bool) !u8 {
     const report = collect(gpa, arena, io, env, last) catch |e| {
-        try err.print("cinnamon: cannot read trace history ({t})\n", .{e});
+        try err.print("sairen: cannot read trace history ({t})\n", .{e});
         try err.flush();
         return 1;
     };
@@ -380,9 +380,9 @@ test "trace analyze selects across logs, isolates children and never prints payl
     const a = mem.allocator();
     var env = std.process.Environ.Map.init(a);
     try env.put("XDG_STATE_HOME", try tmp.dir.realPathFileAlloc(io, ".", a));
-    try tmp.dir.createDirPath(io, "cinnamon/requests");
-    try tmp.dir.createDirPath(io, "cinnamon/traces");
-    try tmp.dir.writeFile(io, .{ .sub_path = "cinnamon/requests/a.jsonl", .data =
+    try tmp.dir.createDirPath(io, "sairen/requests");
+    try tmp.dir.createDirPath(io, "sairen/traces");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sairen/requests/a.jsonl", .data =
         \\{"run_id":"r","task_id":"new","started_ms":1,"elapsed_ms":40,"ok":true,"first_content_ms":20,"tokens":{"input":100,"cache_read":30}}
         \\{"run_id":"r","task_id":"other","started_ms":100,"elapsed_ms":20,"ok":true}
         \\{"run_id":"legacy","started_ms":200,"elapsed_ms":10,"ok":true}
@@ -390,7 +390,7 @@ test "trace analyze selects across logs, isolates children and never prints payl
         \\{"run_id":"r","task_id":"new","started_ms":61,"elapsed_ms":100,"depth":1,"ok":false}
         \\bad json
     });
-    try tmp.dir.writeFile(io, .{ .sub_path = "cinnamon/traces/b.jsonl", .data =
+    try tmp.dir.writeFile(io, .{ .sub_path = "sairen/traces/b.jsonl", .data =
         \\{"task_id":"new","started_ms":61,"elapsed_ms":200,"ok":false,"arguments":"SECRET","output":"SECRET\n","edited_files":["a","a"],"checks":["test"],"plan_done":true}
         \\{"task_id":"new","started_ms":80,"elapsed_ms":99,"parent_id":"p","ok":true,"output":"child"}
         \\{"task_id":

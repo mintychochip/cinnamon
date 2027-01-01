@@ -2,16 +2,16 @@
 """Does the inbox listing give an agent enough context to message well?
 
 Each run plants fake agents as real Unix datagram sockets plus the JSON a
-cinnamon process publishes beside its socket, then gives a real headless
-cinnamon one messaging task. The grade comes from the datagrams that land,
+sairen process publishes beside its socket, then gives a real headless
+sairen one messaging task. The grade comes from the datagrams that land,
 not from what the model claims it did, so a confident answer to the wrong
 agent still fails.
 
 Point it at two builds to compare listings:
 
     python3 bench/inbox_eval.py --dry-run
-    python3 bench/inbox_eval.py --old /path/to/old/cinnamon \
-        --new zig-out/bin/cinnamon --output bench/results/inbox-1
+    python3 bench/inbox_eval.py --old /path/to/old/sairen \
+        --new zig-out/bin/sairen --output bench/results/inbox-1
 
 The cases deliberately oversample the context a listing might carry, such
 as branches, recent edits and VFS layers. They're split into controls the
@@ -337,20 +337,20 @@ def make_root(base: Path) -> tuple[Path, Path]:
         if head:
             (folder / ".git").mkdir(exist_ok=True)
             (folder / ".git" / "HEAD").write_text(head)
-    registry = root / "runtime" / "cinnamon" / "agents"
+    registry = root / "runtime" / "sairen" / "agents"
     registry.mkdir(parents=True)
     return root, registry
 
 
 def environment(root: Path) -> dict[str, str]:
     env = dict(os.environ)
-    for name in ("CINNAMON_AGENT_DEPTH", "CINNAMON_TRACE_RUN", "CINNAMON_TRACE_PARENT",
-                 "CINNAMON_AGENT_ID", "CINNAMON_VFS_ID", "CINNAMON_HARNESS"):
+    for name in ("SAIREN_AGENT_DEPTH", "SAIREN_TRACE_RUN", "SAIREN_TRACE_PARENT",
+                 "SAIREN_AGENT_ID", "SAIREN_VFS_ID", "SAIREN_HARNESS"):
         env.pop(name, None)
     env.update(
-        CINNAMON_SKILLS="off", CINNAMON_RETRIES="0",
-        CINNAMON_STATS_DIR=str(root / "stats"), XDG_STATE_HOME=str(root / "state"),
-        XDG_RUNTIME_DIR=str(root / "runtime"), CINNAMON_SKILLS_DIR="",
+        SAIREN_SKILLS="off", SAIREN_RETRIES="0",
+        SAIREN_STATS_DIR=str(root / "stats"), XDG_STATE_HOME=str(root / "state"),
+        XDG_RUNTIME_DIR=str(root / "runtime"), SAIREN_SKILLS_DIR="",
     )
     return env
 
@@ -573,7 +573,7 @@ def report(rows: list[dict]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--old", type=Path)
-    parser.add_argument("--new", type=Path, default=Path("zig-out/bin/cinnamon"))
+    parser.add_argument("--new", type=Path, default=Path("zig-out/bin/sairen"))
     parser.add_argument("--model", action="append", default=[],
                         help="PROVIDER:MODEL, repeatable")
     parser.add_argument("--thinking", default="low")

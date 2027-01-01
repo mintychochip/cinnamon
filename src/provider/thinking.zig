@@ -8,7 +8,7 @@
 //! `/models` reply where one publishes it. A published set always wins
 //! over both, because it's the only list that can't go stale.
 //!
-//! `auto` is cinnamon's name for sending nothing, not a value any provider
+//! `auto` is sairen's name for sending nothing, not a value any provider
 //! accepts. That isn't always a middle setting: Claude 4.6 and Mistral
 //! Small don't think at all without a field, while GLM and Kimi default
 //! to their top level. The notes in the table say so where it matters.
@@ -68,7 +68,7 @@ const Row = struct {
 /// the providers' own documentation, December 2026.
 pub const table = [_]Row{
     .{ .id = "claude", .levels = &.{ .off, .low, .medium, .high, .xhigh, .max }, .note = "adaptive thinking plus effort; 4.6 doesn't think on auto, 5+ always does" },
-    .{ .id = "chatgpt", .levels = five, .note = "the Codex catalog names each model's levels; ultra is a client mode, so cinnamon stops at max" },
+    .{ .id = "chatgpt", .levels = five, .note = "the Codex catalog names each model's levels; ultra is a client mode, so sairen stops at max" },
     .{ .id = "copilot", .levels = &.{ .low, .medium, .high, .xhigh, .max }, .note = "the catalog names each model's levels" },
     .{ .id = "muse-code", .levels = &.{ .off, .minimal, .low, .medium, .high, .xhigh, .max, .ultra }, .note = "Muse Code's own --reasoning-effort" },
     .{ .id = "antigravity", .levels = &.{ .low, .medium, .high, .xhigh }, .note = "agy's own --effort; its model list names each model's levels" },
@@ -85,6 +85,7 @@ pub const table = [_]Row{
     .{ .id = "cerebras", .note = "sets vary by model" },
     .{ .id = "together", .levels = &.{ .low, .medium, .high, .max }, .note = "effort on GLM-5.3 and Kimi K3, a toggle on the hybrids" },
     .{ .id = "fireworks", .levels = &.{ .off, .low, .medium, .high, .xhigh, .max }, .note = "GLM-5.3 Flash documents low and max, and auto is max" },
+    .{ .id = "fireworks-nexus", .levels = oss, .note = "Nexus Auto uses effort when picking a model" },
     .{ .id = "nvidia", .levels = toggle, .note = "no unified field: a template toggle for most, effort for a few" },
     .{ .id = "huggingface", .note = "the router catalog names each model's levels" },
     .{ .id = "moonshot", .levels = low_high_max, .note = "K3 can't turn thinking off and auto is max; K2 takes a toggle" },
@@ -167,7 +168,7 @@ pub fn list(arena: Allocator, levels: []const L) error{OutOfMemory}![]const u8 {
 // -- Model rules ----------------------------------------------------------
 //
 // Only families a provider documents. An unknown model keeps the
-// provider's row, because keeping a list of models is a job cinnamon
+// provider's row, because keeping a list of models is a job sairen
 // doesn't do anywhere else, and a refusal names the level.
 
 fn modelLevels(id: []const u8, wire: Wire, model: []const u8) ?[]const L {
@@ -189,7 +190,7 @@ fn modelLevels(id: []const u8, wire: Wire, model: []const u8) ?[]const L {
     if (eql(id, "siliconflow")) return if (siliconEffort(model)) &.{ .high, .max } else null;
     if (eql(id, "nvidia")) return nvidiaLevels(model);
     if (eql(id, "novita") or eql(id, "ovhcloud") or eql(id, "lmstudio") or eql(id, "inception") or eql(id, "deepseek")) return null;
-    if (eql(id, "fireworks")) {
+    if (eql(id, "fireworks") or eql(id, "fireworks-nexus")) {
         // Fireworks documents glm-5p3-flash as maximum by default with
         // low suggested, and says nothing about the middle.
         if (has(model, "glm-5p3")) return &.{ .low, .max };
@@ -452,8 +453,37 @@ pub fn fields(arena: Allocator, id: []const u8, wire: Wire, model: []const u8, l
     return std.fmt.allocPrint(arena, ",\"reasoning_effort\":\"{s}\"", .{effort(level)});
 }
 
+/// Whether a level chosen between turns costs the provider its prompt
+/// cache on the next one. Anthropic keys the cache on the request as a
+/// whole, so a different thinking field or effort misses it — and `auto`
+/// misses it too, since it's the absence of a field rather than a value
+/// every provider accepts. Everywhere else the level rides beside the
+/// cached prefix: an effort in the body of a request whose input tokens
+/// didn't move, or a setting inside the client that owns the
+/// conversation, so a switch there is free to make and free to undo.
+/// A gateway carrying Claude keeps Anthropic's own rule.
+pub fn clearsCache(id: []const u8, wire: Wire, model: []const u8) bool {
+    if (wire.anthropic) return true;
+    return eql(id, "openrouter") and std.mem.startsWith(u8, model, "anthropic/claude-");
+}
+
+test "a level switch costs the cache only where the provider keys the request" {
+    const testing = std.testing;
+    try testing.expect(clearsCache("claude", .{ .anthropic = true }, "claude-sonnet-4-6"));
+    try testing.expect(clearsCache("anthropic", .{ .anthropic = true }, "claude-haiku-4-5"));
+    // OpenRouter's Claude models get the same ephemeral markers, so the
+    // same rule applies behind the gateway.
+    try testing.expect(clearsCache("openrouter", .{}, "anthropic/claude-sonnet-4-6"));
+    // Beside an unchanged prefix everywhere else, the level is free.
+    try testing.expect(!clearsCache("openrouter", .{}, "openai/gpt-oss-120b"));
+    try testing.expect(!clearsCache("openai", .{}, "gpt-5.4-mini"));
+    try testing.expect(!clearsCache("chatgpt", .{ .responses = true }, "gpt-5.6-sol"));
+    try testing.expect(!clearsCache("muse-code", .{}, "muse-spark-1.3"));
+    try testing.expect(!clearsCache("mistral-vibe", .{}, "mistral-large-4-0"));
+}
+
 /// What Muse Code's client is told, or null to leave it to its own
-/// saved tier. Its spellings are cinnamon's except for off.
+/// saved tier. Its spellings are sairen's except for off.
 pub fn museEffort(level: L) ?[]const u8 {
     return switch (level) {
         .auto => null,
@@ -489,14 +519,30 @@ pub fn replay(id: []const u8) Replay {
     for ([_][]const u8{ "openrouter", "opencode-go", "vercel", "novita", "venice" }) |name|
         if (eql(id, name)) return .details;
     for ([_][]const u8{
-        "deepseek",    "moonshot",  "zai",      "minimax",      "stepfun",   "stepfun-plan",
-        "together",    "fireworks", "cerebras", "baseten",      "deepinfra", "nvidia",
-        "siliconflow", "nebius",    "ollama",   "ollama-cloud", "llamacpp",  "custom",
+        "fireworks-nexus",
+        "deepseek",
+        "moonshot",
+        "zai",
+        "minimax",
+        "stepfun",
+        "stepfun-plan",
+        "together",
+        "fireworks",
+        "cerebras",
+        "baseten",
+        "deepinfra",
+        "nvidia",
+        "siliconflow",
+        "nebius",
+        "ollama",
+        "ollama-cloud",
+        "llamacpp",
+        "custom",
     }) |name| if (eql(id, name)) return .text;
     return .none;
 }
 
-/// `cmn thinking [provider]`.
+/// `srn thinking [provider]`.
 pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []const []const u8) !void {
     try w.print("{s:<14} {s:<44} {s}\n", .{ "provider", "levels for its default model", "notes" });
     for (&table, models) |*r, model| {
@@ -507,7 +553,7 @@ pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []
         };
         try w.print("{s:<14} {s:<44} {s}\n", .{ r.id, try list(arena, offered(r.id, wire, model)), r.note });
     }
-    try w.writeAll("\nLevels follow the model, and a provider that publishes them per model\nwins over this table. Use one with --thinking, CINNAMON_THINKING, /thinking,\nShift-Tab in the composer or /model, or cmn settings set thinking.\n");
+    try w.writeAll("\nLevels follow the model, and a provider that publishes them per model\nwins over this table. Use one with --thinking, SAIREN_THINKING, /thinking,\nShift-Tab in the composer or /model, or srn settings set thinking.\n");
     try w.flush();
 }
 
@@ -517,7 +563,7 @@ pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []
 // OpenCode, Hugging Face, Vercel and Venice all name a model's levels in their
 // model list, each in its own shape. That list is the only one that
 // can't go stale when a model gains xhigh overnight, so it wins over
-// the table wherever cinnamon has it: in /model, and in a session once
+// the table wherever sairen has it: in /model, and in a session once
 // the context-window lookup has fetched the same reply.
 
 fn member(v: std.json.Value, name: []const u8) ?std.json.Value {

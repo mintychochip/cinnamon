@@ -6,7 +6,7 @@
     python3 bench/native_pipeline.py --compare-shells --rounds 39 --csv /tmp/shells.csv
 
 Use `--shell-dir DIR` (repeatable) for additional shell executables outside
-`/usr/bin:/bin`. Use `--baseline PATH` for an earlier ReleaseFast cinnamon with
+`/usr/bin:/bin`. Use `--baseline PATH` for an earlier ReleaseFast sairen with
 `shell-native` support. The benchmark discovers Dash, mksh, ksh93, Yash,
 Zsh, Brush, gosh and BusyBox ash/hush. It never installs a shell. Except for
 `ash+apps`, shell arms use the same system PATH. `ash+apps` uses a temporary
@@ -19,7 +19,7 @@ in microseconds. Every run must match Bash stdout, stderr and status. Only
 successful portable workloads are compared; use the default pipeline suite
 for failure, override and fallback semantics. `mixed` runs six inspections;
 `skip` counts after dropping a header, `lines` counts the whole 224,000-byte
-file, `builtin` runs `cd src && pwd` via Bash for cinnamon, and `fallback` forces
+file, `builtin` runs `cd src && pwd` via Bash for sairen, and `fallback` forces
 an oversized `cat` intermediate before `tail`. Do not extrapolate these
 results to arbitrary shell syntax or general interpreter performance.
 
@@ -28,8 +28,8 @@ results to arbitrary shell syntax or general interpreter performance.
 Build with `zig build -Doptimize=ReleaseFast`. These run against a loopback
 mock provider in temporary workspaces with no provider credentials:
 
-    python3 bench/session_memory.py zig-out/bin/cinnamon --cycles 10 --turns 25
-    python3 bench/agent_memory.py zig-out/bin/cinnamon --waves 12 --children 4
+    python3 bench/session_memory.py zig-out/bin/sairen --cycles 10 --turns 25
+    python3 bench/agent_memory.py zig-out/bin/sairen --waves 12 --children 4
 
 The session soak needs Python `pexpect` and `zls` on PATH. It samples the
 interactive process after each group of edits, then starts a new conversation.
@@ -39,13 +39,13 @@ of child readings is not the unique physical memory cost.
 
 ## Goal completion replay
 
-With Python `pexpect` installed and the user's OpenCode Go sign-in (or `CINNAMON_DECIDER` set):
+With Python `pexpect` installed and the user's OpenCode Go sign-in (or `SAIREN_DECIDER` set):
 
     zig build
     python3 bench/goal_ab.py
-    python3 bench/goal_ab.py zig-out/bin/cinnamon goal_holdout.json
+    python3 bench/goal_ab.py zig-out/bin/sairen goal_holdout.json
 
-`CINNAMON_DECIDER` overrides the default `opencode/jev-1.16`; the harness copies
+`SAIREN_DECIDER` overrides the default `opencode/jev-1.16`; the harness copies
 the user's credential file into its temporary config without their settings or
 state. Each pair runs
 fresh interactive sessions in alternating order, with identical scripted chat
@@ -68,7 +68,7 @@ report must not replace a paused goal’s evidence or trigger another goal turn.
 
 Run `python3 -B tests/goal_review.py` to check semantic review routing,
 rejection reasons and request counts with a scripted local reviewer. This tests
-how Cinnamon handles judgments, not model accuracy. To compare with the real
+how Sairen handles judgments, not model accuracy. To compare with the real
 decision model, add `--review` to `bench/goal_evidence.py` (also works with
 `--coding` or `--holdout`). This compares B (command relevance) with C
 (`/goal --review`, test relevance and report coverage in one request).
@@ -109,7 +109,7 @@ partial solution doesn't win.
 | `edit` | `m.replace`, which takes exact multiline old and new text in one heredoc |
 | `verify` | `m.check`, which runs the conventional Zig, Rust, Go, or Python unittest suite from the original directory, plus `m.check --fast` for the likely Python and Go tests as a labelled subset |
 | `skills` | A catalog of `.agents/skills` in the system prompt: names and descriptions up to 300 bytes, 12 KiB of descriptions in all. Bodies are read with `m.read` |
-| `binary` | A second build given with `--candidate-cinnamon`, with both arms on the default harness |
+| `binary` | A second build given with `--candidate-sairen`, with both arms on the default harness |
 
 The named candidates don't combine. Exploration runs no project commands and
 labels the snapshot as untrusted data; links, binaries, hidden paths, and
@@ -118,8 +118,8 @@ while `m.check` doesn't execute commands copied from a README.
 
 `skills` lists project skills from the current directory up to the repository
 root (folders above only when trusted), then personal ones from
-`~/.agents/skills` or `CINNAMON_SKILLS_DIR`. It is now the `skills` setting rather
-than a harness: this arm runs with `CINNAMON_SKILLS=all` and every other arm with
+`~/.agents/skills` or `SAIREN_SKILLS_DIR`. It is now the `skills` setting rather
+than a harness: this arm runs with `SAIREN_SKILLS=all` and every other arm with
 `off`. The benchmark leaves personal skills out unless `--skills-dir` names a
 folder. Use `--tasks skill-implied,skill-named`
 for work that needs a skill, and ordinary tasks with `--skills-dir` for the
@@ -212,13 +212,13 @@ don't put credentials in the URL, because the runner records its arguments.
 
 ## Latency
 
-`wall_seconds` is the comparative clock. It starts just before a cinnamon
+`wall_seconds` is the comparative clock. It starts just before a sairen
 process launches and stops when that process exits, so it includes startup,
 exploration, provider waits, tools, and child agents. Artifact copying and
 grading happen afterward.
 
 `elapsed_seconds` is only descriptive runner time. When a provider returns
-429 or DNS fails, cinnamon has exited (its own retries are off here); the runner invents the sleep, discarded
+429 or DNS fails, sairen has exited (its own retries are off here); the runner invents the sleep, discarded
 attempt, and retry fixture setup that elapsed time contains. A 75-second
 quota wait can easily swamp a harness effect in three repeats. The report
 therefore uses unretried attempts for paired medians and faster/slower
@@ -279,7 +279,7 @@ python3 bench/ab_test.py --report bench/results/RUN/results.json
 Each run starts in an opaque temporary directory, so the prompt doesn't reveal
 the task or arm and the other solution isn't nearby. After the clock stops,
 the runner grades a copied workspace with checks held outside the fixture.
-Every named check has to finish normally, cinnamon has to exit successfully, and
+Every named check has to finish normally, sairen has to exit successfully, and
 the project suite has to contain and pass tests. Grading uses isolated Python,
 ignores inherited `PYTHON*` settings, times out hung processes, and rejects
 checks that exit before their assertions finish.
@@ -289,7 +289,7 @@ idempotency, rollback, CLI persistence, and new regression tests. Those tests
 must catch targeted mutations, so superficial tests won't satisfy the prompt.
 
 Infrastructure failures don't erase correctness. The runner restarts HTTP
-429s and cinnamon's `request failed:` transport exits — DNS included — from a
+429s and sairen's `request failed:` transport exits — DNS included — from a
 fresh fixture, with separate bounds; transport gets three restarts by
 default, while auth, protocol, timeout, and model failures don't get
 restarted. If transport failure persists past the bound, the run stays
@@ -365,11 +365,11 @@ An edit to a shared prompt or tool description changes arm A too, so one
 binary can't measure it. Keep a copy of each build and compare them:
 
 ```sh
-cp zig-out/bin/cinnamon /tmp/cinnamon-before   # before the change
+cp zig-out/bin/sairen /tmp/sairen-before   # before the change
 zig build --release=small
-cp zig-out/bin/cinnamon /tmp/cinnamon-after
-python3 bench/ab_test.py --cinnamon /tmp/cinnamon-before \
-  --candidate-cinnamon /tmp/cinnamon-after --tasks quality --dry-run
+cp zig-out/bin/sairen /tmp/sairen-after
+python3 bench/ab_test.py --sairen /tmp/sairen-before \
+  --candidate-sairen /tmp/sairen-after --tasks quality --dry-run
 ```
 
 Drop `--dry-run` to run the models. Copies matter because a rebuild during the
@@ -386,7 +386,7 @@ Chromium input. `zig build test-browser-ab` runs the same cases against
 Playwright and checks a 1.3× median suite speedup, excluding navigation.
 Both drivers use accelerated Chromium frames; pass `--paced` to the Python
 benchmark for the normal display-paced control.
-Run the timing gate on an idle host. See the [internal E2E package](../tests/cinnamon_e2e/README.md)
+Run the timing gate on an idle host. See the [internal E2E package](../tests/sairen_e2e/README.md)
 for dependencies, the trained selector policy and synthetic controls.
 
 ## Browser reads
@@ -409,7 +409,7 @@ way `tests/browser.sh` does it. Pages render from what the site
 recorded, so a model that reloads to check its work sees the work. A
 task passes when the site recorded the right actions and no wrong ones,
 and `eval` or `curl` in a trace fails it however the events look. The
-decider only exists for its own arm; the others set `CINNAMON_DECIDER=off`,
+decider only exists for its own arm; the others set `SAIREN_DECIDER=off`,
 because an available decider would otherwise put `m.decide` in their prompts too.
 
 ```sh
@@ -435,15 +435,15 @@ case worth building a task for next.
 `inbox_eval.py` measures whether an agent can pick the right agent to message,
 and whether it bothers at all during a coding task. The runner plants fake
 agents as real Unix datagram sockets with published JSON beside them, then
-gives a real headless cinnamon one task and grades the datagrams that land. A
+gives a real headless sairen one task and grades the datagrams that land. A
 confident final answer doesn't count, and a fake peer answers coding-task
 messages once, since a peer that never replies turns good coordination into a
 long wait and an unfinished edit.
 
 ```sh
-python3 bench/inbox_eval.py --old /tmp/cinnamon-before --dry-run
-python3 bench/inbox_eval.py --old /tmp/cinnamon-before \
-  --new zig-out/bin/cinnamon --thinking medium \
+python3 bench/inbox_eval.py --old /tmp/sairen-before --dry-run
+python3 bench/inbox_eval.py --old /tmp/sairen-before \
+  --new zig-out/bin/sairen --thinking medium \
   --output bench/results/inbox-1
 ```
 

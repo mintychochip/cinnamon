@@ -41,7 +41,7 @@ class Chat(BaseHTTPRequestHandler):
 
 def use_saved_auth(root):
     """Keep the user's decision-model sign-in, not their settings or state."""
-    config = Path(os.environ.get('CINNAMON_CONFIG_DIR', Path.home() / '.config/cinnamon'))
+    config = Path(os.environ.get('SAIREN_CONFIG_DIR', Path.home() / '.config/sairen'))
     source = config / 'auth.json'
     if source.exists():
         target = Path(root) / 'auth.json'
@@ -53,15 +53,15 @@ def replay(server, binary, case, review, decider):
     server.calls = 0
     server.report = case['report']
     with tempfile.TemporaryDirectory() as root:
-        env = {k: v for k, v in os.environ.items() if not k.startswith('CINNAMON_') and 'API_KEY' not in k}
-        env.update(CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   CINNAMON_GOAL_REVIEW=str(int(review)), CINNAMON_DECIDER=decider, TERM='xterm-256color')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('SAIREN_') and 'API_KEY' not in k}
+        env.update(SAIREN_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+                   SAIREN_GOAL_REVIEW=str(int(review)), SAIREN_DECIDER=decider, TERM='xterm-256color')
         use_saved_auth(root)
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
         subprocess.run([binary, "settings", "trust", "add"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
         with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                            encoding='utf8', timeout=8) as proc:
-            proc.expect_exact('Ask cinnamon')
+            proc.expect_exact('Ask sairen')
             proc.delaybeforesend = None
             start = time.monotonic()
             proc.send('/goal ' + case['objective'] + '\r')
@@ -75,8 +75,8 @@ def replay(server, binary, case, review, decider):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
-    decider = os.getenv('CINNAMON_DECIDER', 'opencode/jev-1.16')
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+    decider = os.getenv('SAIREN_DECIDER', 'opencode/jev-1.16')
     dataset = sys.argv[2] if len(sys.argv) > 2 else 'goal_cases.json'
     cases = json.loads(Path(__file__).with_name(dataset).read_text())
     with HTTPServer(('127.0.0.1', 0), Chat) as server:
@@ -87,7 +87,7 @@ def main():
             for arm in (i % 2, 1 - i % 2):
                 result, ms = replay(server, binary, case, arm, decider)
                 if result == 2:
-                    raise RuntimeError('Review unavailable: check CINNAMON_DECIDER and the OpenCode Go sign-in')
+                    raise RuntimeError('Review unavailable: check SAIREN_DECIDER and the OpenCode Go sign-in')
                 accepted = result == 0
                 if accepted != case['complete']:
                     print('AB'[arm], 'false done' if accepted else 'false pause', case['name'])

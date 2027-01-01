@@ -1,0 +1,286 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0 !important;
+  --removed-body-scroll-bar-size: 0 !important;
+}
+
+/* Reading rhythm and headings */
+.prose {
+  overflow-wrap: break-word;
+}
+
+.prose :is(h2, h3, h4) {
+  scroll-margin-top: 5.5rem;
+  letter-spacing: -0.015em;
+}
+
+.prose h2 {
+  margin-top: 2.4rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+.prose h3 {
+  margin-top: 1.85rem;
+}
+
+.prose a {
+  text-underline-offset: 0.22em;
+  text-decoration-color: color-mix(in oklab, currentColor 32%, transparent);
+  transition: text-decoration-color 150ms ease, color 150ms ease;
+}
+
+.prose a:hover {
+  text-decoration-color: currentColor;
+}
+
+/* Soft inline code pills without doubling borders inside code blocks or links */
+.prose :not(pre) > code {
+  background: var(--color-fd-muted);
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.35rem;
+  padding: 0.1rem 0.35rem;
+  font-size: 0.85em;
+  font-weight: 450;
+  overflow-wrap: anywhere;
+}
+
+.prose a > code {
+  color: inherit;
+}
+
+/* Scannable, horizontally scrollable tables on narrow screens */
+.prose div:has(> table) {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.65rem;
+  background: var(--color-fd-background);
+}
+
+.prose table {
+  width: 100%;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+
+.prose thead {
+  background: var(--color-fd-muted);
+}
+
+.prose thead th {
+  padding: 0.65rem 0.875rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+  text-align: left;
+  border-bottom: 1px solid var(--color-fd-border);
+  white-space: nowrap;
+}
+
+.prose tbody td {
+  padding: 0.625rem 0.875rem;
+  vertical-align: top;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+.prose tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.prose tbody tr:nth-child(even) {
+  background: color-mix(in oklab, var(--color-fd-muted) 42%, transparent);
+}
+
+.prose td > code:first-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Keep diagrams and terminal recordings framed and readable without widening the page. */
+.prose img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.75rem;
+  border: 1px solid var(--color-fd-border);
+}
+
+.prose img[src^='/diagrams/'] {
+  display: block;
+  margin: 1.5rem auto;
+  padding: 0.75rem;
+  background: var(--color-fd-card);
+}
+
+.prose img[src^='/recordings/'] {
+  display: block;
+  margin: 1.5rem auto;
+  box-shadow: 0 8px 28px -12px rgba(0, 0, 0, 0.22);
+}
+
+.dark .prose img[src^='/recordings/'] {
+  box-shadow: 0 10px 32px -12px rgba(0, 0, 0, 0.6);
+}
+
+/* Anchor targets without dead vertical whitespace */
+.command-anchor {
+  display: block;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  line-height: 0;
+  scroll-margin-top: 6rem;
+}
+
+.prose p:has(> .command-anchor:only-child) {
+  height: 0;
+  margin: 0;
+  padding: 0;
+  line-height: 0;
+}
+
+/* Slash-command quick catalog */
+.command-catalog {
+  margin: 1.25rem 0 1.75rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.75rem;
+  background: var(--color-fd-card);
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.command-catalog-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.925rem;
+  font-weight: 600;
+  color: var(--color-fd-foreground);
+  user-select: none;
+  transition: background-color 140ms ease;
+}
+
+.command-catalog-summary::-webkit-details-marker {
+  display: none;
+}
+
+.command-catalog-summary:hover {
+  background: color-mix(in oklab, var(--color-fd-accent) 45%, transparent);
+}
+
+.command-catalog-summary:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: -2px;
+}
+
+.command-catalog-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.command-catalog-chevron {
+  flex-shrink: 0;
+  color: var(--color-fd-muted-foreground);
+  transition: transform 160ms ease;
+}
+
+.command-catalog[open] .command-catalog-chevron {
+  transform: rotate(90deg);
+}
+
+.command-catalog-count {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.6rem;
+  height: 1.4rem;
+  padding: 0 0.45rem;
+  border-radius: 9999px;
+  background: var(--color-fd-secondary);
+  border: 1px solid var(--color-fd-border);
+  color: var(--color-fd-muted-foreground);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.command-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border-top: 1px solid var(--color-fd-border);
+  background: var(--color-fd-background);
+}
+
+.command-catalog-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.5rem;
+  border: 1px solid transparent;
+  text-decoration: none;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.command-catalog-item:hover {
+  background: var(--color-fd-muted);
+  border-color: var(--color-fd-border);
+}
+
+.command-catalog-item:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 0;
+}
+
+.command-catalog-name {
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--color-fd-foreground);
+  background: var(--color-fd-muted);
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.35rem;
+  padding: 0.1rem 0.4rem;
+  overflow-wrap: anywhere;
+}
+
+.command-catalog-desc {
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--color-fd-muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .command-catalog-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.35rem;
+    padding: 0.5rem;
+  }
+
+  .prose img[src^='/diagrams/'] {
+    padding: 0.45rem;
+  }
+}

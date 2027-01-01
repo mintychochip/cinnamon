@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from suite import BASE, ROOT, compare_case, digest, live, load
+from suite import BASE, ROOT, compare, compare_case, digest, live, load
 
 
 def stage_profile(stage, name):
@@ -26,6 +26,12 @@ def stage_profile(stage, name):
         linked_check(a, b)
     elif name == 'mesh_edits':
         edits_check(a, b)
+    elif name in ('edit_layers', 'edit_select', 'edit_region', 'edit_rinset', 'edit_bevel'):
+        # Blender emits these faces in different orders across processes.
+        from profiles import edit_layers_rows
+        for ref, got in edit_layers_rows(a, b):
+            if diff := compare(ref, got):
+                raise ValueError(f'{name}: unstable reference: {diff}')
     elif diff := compare_case(name, a, b):
         raise ValueError(f'{name}: unstable reference: {diff}')
     first.update(case_sha256=digest(case), adapter_sha256=digest(BASE / 'oracle' / script))
@@ -56,7 +62,7 @@ def main():
                     faces.sort()
             payload = {'manifest': manifest, 'artifact': a}
             (stage / case.name).write_text(json.dumps(payload, indent=2, allow_nan=False) + '\n')
-    for name in ('constraints', 'linked', 'mesh_edits', 'triangulate', 'surfaces'):
+    for name in ('constraints', 'linked', 'mesh_edits', 'triangulate', 'ngon', 'edit_layers', 'edit_select', 'edit_region', 'edit_rinset', 'edit_bevel', 'surfaces'):
         stage_profile(stage, name)
     print(stage)
 

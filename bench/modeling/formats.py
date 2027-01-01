@@ -1,4 +1,4 @@
-"""Offline smoke fixtures for Cinnamon's other CAD preview readers."""
+"""Offline smoke fixtures for Sairen's other CAD preview readers."""
 
 import json
 from pathlib import Path

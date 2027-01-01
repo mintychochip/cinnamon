@@ -31,9 +31,9 @@ const string = muse.string;
 const count = antigravity.count;
 
 pub const id = "mistral-vibe";
-pub const not_installed = "the vibe-acp command isn't installed; install Mistral Vibe, then run cmn login mistral-vibe";
+pub const not_installed = "the vibe-acp command isn't installed; install Mistral Vibe, then run srn login mistral-vibe";
 
-const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"cinnamon\",\"title\":\"Cinnamon\",\"version\":\"0.0.1\"}}";
+const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"sairen\",\"title\":\"Sairen\",\"version\":\"0.0.1\"}}";
 const grace_ms = 4000;
 const poll_ms = 50;
 const discovery_wait_ms = 10_000;
@@ -86,8 +86,16 @@ pub fn models(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         .pgid = 0,
     }) catch return .missing;
     defer {
-        if (child.stdin) |f| f.close(io);
-        if (child.stdout) |f| f.close(io);
+        // Cleared as they close: `wait` closes what the child still holds,
+        // and closing a pipe twice is a use-after-free the runtime traps.
+        if (child.stdin) |f| {
+            f.close(io);
+            child.stdin = null;
+        }
+        if (child.stdout) |f| {
+            f.close(io);
+            child.stdout = null;
+        }
         _ = linux.kill(child.id.?, .TERM);
         _ = child.wait(io) catch {};
     }
@@ -130,8 +138,14 @@ pub fn probe(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.E
         .pgid = 0,
     }) catch return false;
     defer {
-        if (child.stdin) |f| f.close(io);
-        if (child.stdout) |f| f.close(io);
+        if (child.stdin) |f| {
+            f.close(io);
+            child.stdin = null;
+        }
+        if (child.stdout) |f| {
+            f.close(io);
+            child.stdout = null;
+        }
         _ = linux.kill(child.id.?, .TERM);
         _ = child.wait(io) catch {};
     }
@@ -319,7 +333,7 @@ pub const Link = struct {
 };
 
 /// Computes per-turn token usage from cumulative `vibe-acp` `_meta` counters.
-/// Matches Cinnamon's `usage.zig` convention: `input` includes `cache_read`.
+/// Matches Sairen's `usage.zig` convention: `input` includes `cache_read`.
 pub fn applyDeltaUsage(baseline: Stats, current: Stats, result: *muse.Result) void {
     if (current.used > 0) result.context = current.used;
     result.window = if (current.size > 0) current.size else default_window;
@@ -466,7 +480,7 @@ const Exchange = struct {
                     t.code = if (member(e, "code")) |c| (if (c == .integer) c.integer else 0) else 0;
                     const why = std.mem.trim(u8, string(e, "message") orelse "vibe-acp refused the request", " \r\n");
                     t.result.failure = if (t.code == -32000)
-                        "Mistral Vibe isn't signed in; run cmn login mistral-vibe"
+                        "Mistral Vibe isn't signed in; run srn login mistral-vibe"
                     else
                         why[0 .. std.mem.findAny(u8, why, "\r\n") orelse why.len];
                     return null;

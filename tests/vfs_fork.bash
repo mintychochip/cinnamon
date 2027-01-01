@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Linux integration test; requires a built cinnamon, Bubblewrap overlay, Python 3 and git.
+# Linux integration test; requires a built sairen, Bubblewrap overlay, Python 3 and git.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
-__cinnamon_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/cinnamon}")
+__sairen_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/sairen}")
 source "$repo/src/tools/vfs.bash"
 source "$repo/src/tools/workspace.bash"
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX CINNAMON_VFS_ID
-export CINNAMON_AGENT_ID="fork-test-$$"
-suite=$(mktemp -d /tmp/cinnamon-fork.XXXXXXXXXX)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX SAIREN_VFS_ID
+export SAIREN_AGENT_ID="fork-test-$$"
+suite=$(mktemp -d /tmp/sairen-fork.XXXXXXXXXX)
 declare -A made=()
 cleanup() {
   local id
@@ -24,7 +24,7 @@ reject() {
 create() { id=$(m.vfs create "$@"); made[$id]=1; }
 fork() { child=$(m.vfs fork "$1"); [[ $child =~ ^[a-zA-Z0-9]{10}$ && $child != "$1" ]]; made[$child]=1; }
 destroy() { m.vfs destroy "$1"; reject m.vfs inspect "$1"; }
-gone() { local id; for id in "$@"; do [[ ! -e /tmp/cinnamon-vfs.$id ]]; done; }
+gone() { local id; for id in "$@"; do [[ ! -e /tmp/sairen-vfs.$id ]]; done; }
 changes() { m.vfs diff "$1" | LC_ALL=C sort; }
 
 root="$suite/my project"
@@ -65,10 +65,10 @@ for mode in '' --snapshot --source; do
   fork "$base"; b=$child
   fork "$a"; c=$child
   # No fork copies a file, and an unedited layer does not deepen the stack.
-  [[ -z $(find "/tmp/cinnamon-vfs.$a/upper" "/tmp/cinnamon-vfs.$b/upper" "/tmp/cinnamon-vfs.$c/upper" -mindepth 1) ]]
+  [[ -z $(find "/tmp/sairen-vfs.$a/upper" "/tmp/sairen-vfs.$b/upper" "/tmp/sairen-vfs.$c/upper" -mindepth 1) ]]
   [[ $(m.vfs inspect "$c") == *"\"lowers\": ["*"$base/upper"* && $(m.vfs inspect "$c") != *"$a/upper"* ]]
   row=$(m.vfs list | grep "^$a ")
-  [[ $row == *"fork_of=$base" && $row == *"$CINNAMON_AGENT_ID"* ]]
+  [[ $row == *"fork_of=$base" && $row == *"$SAIREN_AGENT_ID"* ]]
   [[ $mode == '' && $row == *mode=live* || $mode && $row == *mode=snapshot* ]]
   for each in "$base" "$a" "$b" "$c"; do
     m.vfs run "$each" bash -euc "$verify"
@@ -85,9 +85,9 @@ for mode in '' --snapshot --source; do
   fork "$a"; d=$child
   destroy "$base"
   destroy "$a"
-  [[ ! -e /tmp/cinnamon-vfs.$base/registry.json && ! -e /tmp/cinnamon-vfs.$base/work ]]
+  [[ ! -e /tmp/sairen-vfs.$base/registry.json && ! -e /tmp/sairen-vfs.$base/work ]]
   reject m.vfs run "$base" true
-  reject m.vfs run "/tmp/cinnamon-vfs.$base" true
+  reject m.vfs run "/tmp/sairen-vfs.$base" true
   m.vfs run "$c" bash -euc "$verify"
   m.vfs run "$d" bash -euc '[[ $(cat only) == a && $(cat victim) == back && $(tail -1 file) == last ]]'
   # The last fork takes the shared states with it, even when both go at once.
@@ -110,7 +110,7 @@ sed -i s/one/first/ file
 [[ $(changes "$child") == $'A\tadded\nD\tvictim\nM\tfile' ]]
 out=$(m.vfs diff "$child" -p)
 [[ $out == *-three* && $out == *+THREE* && $out == *+last* && $out != *first* ]]
-CINNAMON_VFS_ID=other reject m.vfs merge "$child" file
+SAIREN_VFS_ID=other reject m.vfs merge "$child" file
 m.vfs merge "$child" --apply file added victim >/dev/null
 [[ $(cat file) == $'first\ntwo\nTHREE\nfour\nlast' && $(cat added) == inherited && ! -e victim ]]
 destroy "$child"; gone "$id" "$child"
@@ -121,7 +121,7 @@ rm added
 # An unedited live layer has nothing to share.
 create
 fork "$id"
-[[ -s /tmp/cinnamon-vfs.$id/baseline && /tmp/cinnamon-vfs.$id/baseline -ef /tmp/cinnamon-vfs.$child/baseline ]]
+[[ -s /tmp/sairen-vfs.$id/baseline && /tmp/sairen-vfs.$id/baseline -ef /tmp/sairen-vfs.$child/baseline ]]
 destroy "$id"; gone "$id"
 echo host > sub/keep
 [[ $(m.vfs run "$child" cat sub/keep) == host ]]
@@ -152,7 +152,7 @@ m.vfs rollback "$id" second >/dev/null
 m.vfs rollback "$id" start >/dev/null
 [[ -z $(m.vfs diff "$id") && $(m.vfs run "$id" stat -c %a .) != 711 ]]
 m.vfs run "$child" bash -euc "$verify [[ -e extra ]]"
-[[ $(find "/tmp/cinnamon-vfs.$id" -mindepth 1 -maxdepth 1 -name 'upper*' | wc -l) == 4 ]]
+[[ $(find "/tmp/sairen-vfs.$id" -mindepth 1 -maxdepth 1 -name 'upper*' | wc -l) == 4 ]]
 reject m.vfs rollback "$id" absent; grep -q UnknownCheckpoint "$suite/error"
 reject m.vfs checkpoint "$id" second; grep -q CheckpointExists "$suite/error"
 for bad in start; do reject m.vfs checkpoint "$id" "$bad"; done
@@ -162,21 +162,21 @@ done
 reject m.vfs fork "$id" extra
 reject m.vfs checkpoint "$id" a b
 # A command killed before the commit point leaves only an unused directory.
-mkdir "/tmp/cinnamon-vfs.$id/upper.9"
-echo junk > "/tmp/cinnamon-vfs.$id/registry.json.new"
+mkdir "/tmp/sairen-vfs.$id/upper.9"
+echo junk > "/tmp/sairen-vfs.$id/registry.json.new"
 for ((n = 0; n < 6; n++)); do m.vfs run "$id" touch "crash$n"; m.vfs checkpoint "$id" >/dev/null; done
 [[ $(m.vfs run "$id" bash -c 'echo crash*') == 'crash0 crash1 crash2 crash3 crash4 crash5' ]]
 
 # Busy layers refuse, from inside and outside the mount.
 m.vfs run "$id" bash -euc '
-  __cinnamon_exe=$1; source "$2/src/tools/vfs.bash"
+  __sairen_exe=$1; source "$2/src/tools/vfs.bash"
   for action in fork checkpoint rollback; do
     if m.vfs "$action" "$3" 2>/dev/null; then exit 1; fi
   done
   m.vfs checkpoints "$3" >/dev/null
-' busy "$__cinnamon_exe" "$repo" "$id"
+' busy "$__sairen_exe" "$repo" "$id"
 (
-  exec {lock}<"/tmp/cinnamon-vfs.$id"
+  exec {lock}<"/tmp/sairen-vfs.$id"
   flock -n "$lock"
   for action in fork checkpoint rollback destroy; do
     reject m.vfs "$action" "$id"; grep -q busy "$suite/error"
@@ -188,9 +188,9 @@ destroy "$id"; destroy "$child"; gone "$id" "$child"
 create
 m.vfs run "$id" touch shared
 fork "$id"
-mv "/tmp/cinnamon-vfs.$id/upper" "$suite/upper"
+mv "/tmp/sairen-vfs.$id/upper" "$suite/upper"
 reject m.vfs run "$child" true; grep -q MissingSavedState "$suite/error"
-mv "$suite/upper" "/tmp/cinnamon-vfs.$id/upper"
+mv "$suite/upper" "/tmp/sairen-vfs.$id/upper"
 destroy "$child"; destroy "$id"; gone "$id" "$child"
 
 # The deepest allowed stack still mounts; one more saved state is refused.
@@ -206,7 +206,7 @@ destroy "$id"; gone "$id"
 # A fork made inside another layer reads that layer.
 create
 m.vfs run "$id" bash -euc '
-  __cinnamon_exe=$1; source "$2/src/tools/vfs.bash"
+  __sairen_exe=$1; source "$2/src/tools/vfs.bash"
   echo outer > file
   id=$(m.vfs create --snapshot)
   m.vfs run "$id" bash -c "echo inner > file"
@@ -214,8 +214,8 @@ m.vfs run "$id" bash -euc '
   [[ $(m.vfs run "$child" cat file) == inner ]]
   m.vfs merge "$child" --apply file >/dev/null
   m.vfs destroy "$child"
-  [[ $(cat file) == inner && ! -e /tmp/cinnamon-vfs.$id ]]
-' nested "$__cinnamon_exe" "$repo"
+  [[ $(cat file) == inner && ! -e /tmp/sairen-vfs.$id ]]
+' nested "$__sairen_exe" "$repo"
 destroy "$id"
 
 # File policies.
@@ -262,8 +262,8 @@ for mode in '' --snapshot; do
   [[ $(m.vfs diff "$id") == $'M\tfile' ]]
   # A nested layer of the same project keeps the policy.
   m.vfs run "$id" bash -euc '
-    __cinnamon_exe=$1; source "$2/src/tools/vfs.bash"; source "$2/src/tools/workspace.bash"
-    out=$(__cinnamon_workspace vfs bash -c "cat keys/token docs/deep/page 2>/dev/null")  || :
+    __sairen_exe=$1; source "$2/src/tools/vfs.bash"; source "$2/src/tools/workspace.bash"
+    out=$(__sairen_workspace vfs bash -c "cat keys/token docs/deep/page 2>/dev/null")  || :
     [[ $out == doc ]]
     # A captured baseline includes what this view hides, and hides it again.
     for mode in --snapshot --source; do
@@ -272,7 +272,7 @@ for mode in '' --snapshot; do
       [[ $(m.vfs run "$child" cat docs/deep/page) == doc && -z $(m.vfs diff "$child") ]]
       m.vfs destroy "$child"
     done
-  ' nested "$__cinnamon_exe" "$repo"
+  ' nested "$__sairen_exe" "$repo"
   destroy "$id"
   gone "$id"
 done
@@ -282,7 +282,7 @@ reject m.vfs run "$id" true; grep -q 'more than 256' "$suite/error"
 destroy "$id"
 
 # The standalone binary shares the same layers.
-tool=${__cinnamon_exe%/*}/cinnamon-vfs
+tool=${__sairen_exe%/*}/sairen-vfs
 if [[ -x $tool ]]; then
   create
   "$tool" run "$id" touch marker
@@ -297,7 +297,7 @@ create
 m.vfs run "$id" bash -c 'head -c 50M /dev/zero > big'
 for ((n = 0; n < 20; n++)); do
   fork "$id"
-  [[ $(du -sk "/tmp/cinnamon-vfs.$child" | cut -f1) -lt 100 ]]
+  [[ $(du -sk "/tmp/sairen-vfs.$child" | cut -f1) -lt 100 ]]
 done
 [[ $(m.vfs run "$child" stat -c %s big) == 52428800 ]]
 # A daemon that closed the lock still writes to the layer, so nothing freezes.
@@ -310,7 +310,7 @@ open("pid", "w").write("x")'
 for action in checkpoint fork rollback; do
   reject m.vfs "$action" "$id"; grep -q 'still used by process' "$suite/error"
 done
-grep -lsE "upperdir=[^ ,]*cinnamon-vfs\.$id/" /proc/[0-9]*/mountinfo | cut -d/ -f3 | xargs -r kill 2>/dev/null || :
+grep -lsE "upperdir=[^ ,]*sairen-vfs\.$id/" /proc/[0-9]*/mountinfo | cut -d/ -f3 | xargs -r kill 2>/dev/null || :
 for ((n = 0; n < 50; n++)); do m.vfs checkpoint "$id" idle 2>/dev/null && break; sleep 0.1; done
 [[ $(m.vfs checkpoints "$id") == *'idle '*current ]]
 
@@ -318,9 +318,9 @@ for ((n = 0; n < 50; n++)); do m.vfs checkpoint "$id" idle 2>/dev/null && break;
 create; open=$id
 create --deny sub/keep
 m.vfs run "$id" true
-export CINNAMON_VFS_ID=$id
+export SAIREN_VFS_ID=$id
 reject m.vfs run "$open" cat sub/keep; grep -q WeakerPolicyThanParent "$suite/error"
-unset CINNAMON_VFS_ID
+unset SAIREN_VFS_ID
 for glob in '*.{pem,key}' 'conf/{a,b}.pem' '**.pem'; do
   reject m.vfs create --deny "$glob"; grep -q UnsupportedGlob "$suite/error"
 done

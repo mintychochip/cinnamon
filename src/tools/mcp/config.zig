@@ -68,7 +68,7 @@ pub fn load(arena: Allocator, io: Io, env: *const Env, cwd: Str, trust: ?rules.T
         if (trust != null and trust.?.allows(trust.?.ctx, dir)) {
             if (try read(arena, io, path)) |text| _ = try l.add(text, path, dir, true);
         } else if (Io.Dir.cwd().access(io, path, .{})) |_| {
-            try l.problem("{s} is ignored because its folder isn't trusted; run cmn settings trust add there to use it", .{path});
+            try l.problem("{s} is ignored because its folder isn't trusted; run srn settings trust add there to use it", .{path});
         } else |_| {}
         if (dir.len <= root.len) break;
         dir = std.fs.path.dirname(dir) orelse break;

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
 const linux = @import("platform").linux;
 const posix = @import("platform").posix;
 
@@ -46,6 +47,10 @@ const max_removed = 16;
 const max_added = 24;
 /// A longer write shows this many lines from each end, around a gap.
 const write_edge = 3;
+/// Context lines kept beside internal unchanged gaps in a multi-hunk edit.
+const context_lines = 1;
+/// Max edit distance for Myers diffing before falling back to a flat block.
+const max_diff_d = 128;
 /// Lines of a write worth keeping to unfold later.
 const max_whole = 2000;
 /// The largest written file read back to show a report in full.
@@ -100,15 +105,127 @@ fn appendLines(out: *std.ArrayList(u8), arena: Allocator, sign: u8, lines: []con
     }
 }
 
+const Op = enum { keep, del, ins };
+
+/// Bounded Myers O(ND) diff on line slices. Returns null when the slices
+/// exceed the distance or size budget so callers fall back to a flat block.
+fn myersDiff(arena: Allocator, old: []const []const u8, new: []const []const u8) !?[]const Op {
+    const n = old.len;
+    const m = new.len;
+    if (n + m > 4096) return null;
+    const old_h = try arena.alloc(u64, n);
+    for (old, 0..) |s, i| old_h[i] = std.hash.Wyhash.hash(0, s);
+    const new_h = try arena.alloc(u64, m);
+    for (new, 0..) |s, i| new_h[i] = std.hash.Wyhash.hash(0, s);
+
+    const max_d: usize = @min(@as(usize, max_diff_d), n + m);
+    const off: isize = @intCast(max_d);
+    const v = try arena.alloc(isize, 2 * max_d + 1);
+    @memset(v, 0);
+
+    var trace: std.ArrayList([]const isize) = .empty;
+    var found: ?usize = null;
+    outer: for (0..max_d + 1) |d| {
+        const di: isize = @intCast(d);
+        const snap_start: usize = @intCast(off - di);
+        const snap_len = 2 * d + 1;
+        const snap = try arena.alloc(isize, snap_len);
+        @memcpy(snap, v[snap_start .. snap_start + snap_len]);
+        try trace.append(arena, snap);
+
+        var k: isize = -di;
+        while (k <= di) : (k += 2) {
+            const idx: usize = @intCast(k + off);
+            var x: isize = if (k == -di or (k != di and v[idx - 1] < v[idx + 1]))
+                v[idx + 1]
+            else
+                v[idx - 1] + 1;
+            var y: isize = x - k;
+            while (x >= 0 and y >= 0 and @as(usize, @intCast(x)) < n and @as(usize, @intCast(y)) < m) {
+                const ux: usize = @intCast(x);
+                const uy: usize = @intCast(y);
+                if (old_h[ux] != new_h[uy] or !std.mem.eql(u8, old[ux], new[uy])) break;
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if (@as(usize, @intCast(x)) >= n and @as(usize, @intCast(y)) >= m) {
+                found = d;
+                break :outer;
+            }
+        }
+    }
+    const final_d = found orelse return null;
+
+    var ops: std.ArrayList(Op) = .empty;
+    var x: isize = @intCast(n);
+    var y: isize = @intCast(m);
+    var d = final_d;
+    while (true) {
+        const di: isize = @intCast(d);
+        const prev = trace.items[d];
+        const k: isize = x - y;
+        if (d > 0) {
+            const down = k == -di or (k != di and prev[@intCast(k - 1 + di)] < prev[@intCast(k + 1 + di)]);
+            const prev_k: isize = if (down) k + 1 else k - 1;
+            const prev_x: isize = prev[@intCast(prev_k + di)];
+            const prev_y: isize = prev_x - prev_k;
+            while (x > prev_x and y > prev_y) {
+                try ops.append(arena, .keep);
+                x -= 1;
+                y -= 1;
+            }
+            if (x == prev_x) {
+                try ops.append(arena, .ins);
+                y -= 1;
+            } else {
+                try ops.append(arena, .del);
+                x -= 1;
+            }
+            d -= 1;
+        } else {
+            while (x > 0 and y > 0) {
+                try ops.append(arena, .keep);
+                x -= 1;
+                y -= 1;
+            }
+            break;
+        }
+    }
+    std.mem.reverse(Op, ops.items);
+    return ops.items;
+}
+
+const PendingRow = struct {
+    sign: u8,
+    text: []const u8,
+    gap: usize = 0,
+};
+
+fn appendPending(out: *std.ArrayList(u8), arena: Allocator, row: PendingRow) !usize {
+    const from = out.items.len;
+    if (row.sign == '@') {
+        try out.print(arena, "\t@{d}", .{row.gap});
+    } else {
+        try out.appendSlice(arena, &.{ '\t', row.sign });
+        try appendField(out, arena, row.text, max_line);
+    }
+    return from;
+}
+
 /// kind, pid, depth, line, end, path, removed, added, then signed lines.
 pub fn encode(arena: Allocator, change: Change, depth: u8) ![]const u8 {
     var old: []const []const u8 = &.{};
     var new: []const []const u8 = &.{};
     var line = change.line;
+    var ops: ?[]const Op = null;
+    var removed_count: usize = 0;
+    var added_count: usize = 0;
     switch (change.kind) {
         .read => {},
         .write => if (change.new.len > 0) {
             new = try split(arena, if (std.mem.endsWith(u8, change.new, "\n")) change.new[0 .. change.new.len - 1] else change.new);
+            added_count = new.len;
         },
         .edit => {
             old = try split(arena, change.old);
@@ -123,12 +240,85 @@ pub fn encode(arena: Allocator, change: Change, depth: u8) ![]const u8 {
                 old = old[0 .. old.len - 1];
                 new = new[0 .. new.len - 1];
             }
+            if (old.len > 0 and new.len > 0) {
+                ops = try myersDiff(arena, old, new);
+            }
+            if (ops) |script| {
+                for (script) |op| switch (op) {
+                    .keep => {},
+                    .del => removed_count += 1,
+                    .ins => added_count += 1,
+                };
+            } else {
+                removed_count = old.len;
+                added_count = new.len;
+            }
         },
     }
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "{t}\t{d}\t{d}\t{d}\t{d}\t", .{ change.kind, linux.getpid(), depth, line, change.end });
     try appendField(&out, arena, change.path, 300);
-    try out.print(arena, "\t{d}\t{d}", .{ old.len, new.len });
+    try out.print(arena, "\t{d}\t{d}", .{ removed_count, added_count });
+    if (change.kind == .edit) if (ops) |script| {
+        // Emit minimal hunks with context around internal unchanged gaps.
+        // Buffer context/gap rows so truncation never leaves dangling markers.
+        var pending: std.ArrayList(PendingRow) = .empty;
+        var oi: usize = 0;
+        var ni: usize = 0;
+        var shown_del: usize = 0;
+        var shown_add: usize = 0;
+        var idx: usize = 0;
+        while (idx < script.len) {
+            if (script[idx] == .keep) {
+                const start = idx;
+                while (idx < script.len and script[idx] == .keep) : (idx += 1) {}
+                const run = idx - start;
+                if (run <= 2 * context_lines + 1) {
+                    for (0..run) |k| {
+                        try pending.append(arena, .{ .sign = ' ', .text = old[oi + k] });
+                    }
+                } else {
+                    for (0..context_lines) |k| {
+                        try pending.append(arena, .{ .sign = ' ', .text = old[oi + k] });
+                    }
+                    try pending.append(arena, .{ .sign = '@', .text = "", .gap = run - 2 * context_lines });
+                    for (run - context_lines..run) |k| {
+                        try pending.append(arena, .{ .sign = ' ', .text = old[oi + k] });
+                    }
+                }
+                oi += run;
+                ni += run;
+                continue;
+            }
+            const op = script[idx];
+            idx += 1;
+            const text = if (op == .del) old[oi] else new[ni];
+            if (op == .del) oi += 1 else ni += 1;
+            if (op == .del and shown_del >= max_removed) continue;
+            if (op == .ins and shown_add >= max_added) continue;
+            if (shown_del >= max_removed and shown_add >= max_added) break;
+            const checkpoint = out.items.len;
+            var fits = true;
+            for (pending.items) |row| {
+                _ = try appendPending(&out, arena, row);
+                if (out.items.len > max_report) {
+                    fits = false;
+                    break;
+                }
+            }
+            if (fits) {
+                _ = try appendPending(&out, arena, .{ .sign = if (op == .del) '-' else '+', .text = text });
+                if (out.items.len > max_report) fits = false;
+            }
+            if (!fits) {
+                out.shrinkRetainingCapacity(checkpoint);
+                break;
+            }
+            pending.clearRetainingCapacity();
+            if (op == .del) shown_del += 1 else shown_add += 1;
+        }
+        return out.items;
+    };
     try appendLines(&out, arena, '-', old[0..@min(old.len, max_removed)], max_report / 2);
     // A gap that hid a single line would take the row it saved.
     if (change.kind == .write and new.len > 2 * write_edge + 1) {
@@ -160,7 +350,7 @@ pub fn hunk(arena: Allocator, path: []const u8, line: usize, old: []const []cons
 /// `seen` report still goes out at any depth, since each agent follows
 /// its own reads and the parent ignores a depth that isn't its own.
 pub fn send(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, change: Change) void {
-    const depth = std.fmt.parseInt(u8, env.get("CINNAMON_AGENT_DEPTH") orelse "0", 10) catch 0;
+    const depth = std.fmt.parseInt(u8, env.get("SAIREN_AGENT_DEPTH") orelse "0", 10) catch 0;
     if (@import("../core/seen.zig").report(arena, io, change, depth) catch null) |line| sendLine(arena, line);
     if (depth > 0 and change.kind == .read) return;
     sendLine(arena, encode(arena, change, depth) catch return);
@@ -175,6 +365,9 @@ pub fn send(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, c
 
 /// One report on the script's progress pipe, or nothing if it isn't there.
 pub fn sendLine(arena: Allocator, report: []const u8) void {
+    // Unit tests run inside Sairen can inherit the parent script's pipe.
+    // Their fixture edits aren't changes made by the running agent.
+    if (@import("builtin").is_test) return;
     // The script may have pointed fd 3 at a file of its own.
     const get_pipe_size = 1032;
     if (posix.errno(linux.fcntl(3, get_pipe_size, 0)) != .SUCCESS) return;
@@ -219,6 +412,12 @@ pub const Report = struct {
             switch (row[0]) {
                 '-' => minus += 1,
                 '+' => plus += 1,
+                ' ' => if (kind != .edit) return null,
+                '@' => {
+                    if (kind != .edit) return null;
+                    const skip = std.fmt.parseInt(u32, row[1..], 10) catch return null;
+                    if (skip == 0) return null;
+                },
                 else => return null,
             }
         }
@@ -278,7 +477,12 @@ pub const Report = struct {
 
     /// Changed lines the report leaves out.
     pub fn hidden(r: *const Report) usize {
-        return r.removed + r.added - r.count();
+        var shown: usize = 0;
+        var it = r.iterator();
+        while (it.next()) |row| {
+            if (row.len > 0 and (row[0] == '-' or row[0] == '+')) shown += 1;
+        }
+        return (r.removed + r.added) -| shown;
     }
 
     /// How many shown lines come before the hidden ones: a write's lines
@@ -327,8 +531,78 @@ test "an edit reports only the lines that changed, bounded and parseable" {
     for (tabs, 0..) |*c, i| c.* = if (i % 500 == 499) '\n' else '\t';
     try testing.expectEqual(6, Report.parse(try encode(a, .{ .kind = .write, .path = "a", .new = tabs }, 0)).?.count());
 
-    for ([_][]const u8{ "", "edit\t1", "edit\t1\t9\t1\t0\tp\t0\t0", "edit\t1\t0\t1\t0\tp\t0\t0\t+x", "edit\t1\t0\t1\t0\tp\t1\t1\t?x" }) |bad|
+    for ([_][]const u8{ "", "edit\t1", "edit\t1\t9\t1\t0\tp\t0\t0", "edit\t1\t0\t1\t0\tp\t0\t0\t+x", "edit\t1\t0\t1\t0\tp\t1\t1\t?x", "edit\t1\t0\t1\t0\tp\t0\t0\t@0", "write\t1\t0\t1\t0\tp\t0\t1\t ctx", "write\t1\t0\t1\t0\tp\t0\t1\t@2" }) |bad|
         try testing.expect(Report.parse(bad) == null);
+}
+
+test "a multi-hunk edit reports only real changes with context and gap markers" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Two small edits separated by 5 unchanged lines collapse the middle into @3.
+    const before = "old1\nkeep1\nkeep2\nkeep3\nkeep4\nkeep5\nold2\n";
+    const after = "new1\nkeep1\nkeep2\nkeep3\nkeep4\nkeep5\nnew2\n";
+    const report = Report.parse(try encode(a, .{ .kind = .edit, .path = "a.zig", .line = 10, .old = before, .new = after }, 0)).?;
+    try testing.expectEqual(@as(usize, 2), report.removed);
+    try testing.expectEqual(@as(usize, 2), report.added);
+    try testing.expectEqual(@as(usize, 0), report.hidden());
+    try testing.expectEqualStrings("-old1\t+new1\t keep1\t@3\t keep5\t-old2\t+new2", report.lines);
+
+    // Two small edits separated by 2 unchanged lines keep them inline (no gap line).
+    const before_close = "a1\nc1\nc2\na2\n";
+    const after_close = "b1\nc1\nc2\nb2\n";
+    const close = Report.parse(try encode(a, .{ .kind = .edit, .path = "a.zig", .line = 1, .old = before_close, .new = after_close }, 0)).?;
+    try testing.expectEqual(@as(usize, 2), close.removed);
+    try testing.expectEqual(@as(usize, 2), close.added);
+    try testing.expectEqualStrings("-a1\t+b1\t c1\t c2\t-a2\t+b2", close.lines);
+
+    // Shifted wrapper edit (like the instance_container screenshot) finds exact minimal diff.
+    const wrap_before =
+        \\    self.chunks_lock.unlock(self.base.io);
+        \\    _ = try put;
+        \\    self.chunk_grid[idx] = chunk;
+        \\    chunk.finishTickable();
+        \\    /// gen
+        \\    pub fn generator() void {}
+        \\    return self.generator_;
+        \\    /// end
+    ;
+    const wrap_after =
+        \\    if (put) |_| {
+        \\        self.chunk_grid[idx] = chunk;
+        \\    } else |_| {}
+        \\    self.chunks_lock.unlock(self.base.io);
+        \\    _ = try put;
+        \\    chunk.finishTickable();
+        \\    /// gen
+        \\    pub fn generator() void {}
+        \\    return self.generator_;
+        \\    /// end2
+    ;
+    const wrapped = Report.parse(try encode(a, .{ .kind = .edit, .path = "src/instance/instance_container.zig", .line = 402, .old = wrap_before, .new = wrap_after }, 0)).?;
+    try testing.expectEqual(@as(usize, 2), wrapped.removed);
+    try testing.expectEqual(@as(usize, 4), wrapped.added);
+    try testing.expectEqual(@as(usize, 0), wrapped.hidden());
+    try testing.expect(std.mem.find(u8, wrapped.lines, "@2") != null);
+    try testing.expect(std.mem.find(u8, wrapped.lines, "pub fn generator") == null);
+
+    // Large >128-line edits must not overflow `max_d`.
+    var big_old: std.ArrayList(u8) = .empty;
+    var big_new: std.ArrayList(u8) = .empty;
+    try big_old.appendSlice(a, "old_head\n");
+    try big_new.appendSlice(a, "new_head\n");
+    for (0..180) |i| {
+        try big_old.print(a, "keep {d}\n", .{i});
+        try big_new.print(a, "keep {d}\n", .{i});
+    }
+    try big_old.appendSlice(a, "old_tail\n");
+    try big_new.appendSlice(a, "new_tail\n");
+    const big = Report.parse(try encode(a, .{ .kind = .edit, .path = "big.zig", .line = 402, .old = big_old.items, .new = big_new.items }, 0)).?;
+    try testing.expectEqual(@as(usize, 2), big.removed);
+    try testing.expectEqual(@as(usize, 2), big.added);
+    try testing.expect(std.mem.find(u8, big.lines, "@178") != null);
 }
 
 test "a diff's hunk shows how it begins and unfolds to all of it" {

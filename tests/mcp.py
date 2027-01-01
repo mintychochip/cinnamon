@@ -112,7 +112,7 @@ def stdio(mode):
             time.sleep(0.2)
             return say({"id": id, "result": {"content": [{"type": "text", "text": json.dumps(state["replies"])}]}})
         if name == "where":
-            return say({"id": id, "result": {"content": [{"type": "text", "text": f"{os.getcwd()} {os.environ.get('GREETING')} {os.environ.get('CINNAMON_AGENT_ID')}"}]}})
+            return say({"id": id, "result": {"content": [{"type": "text", "text": f"{os.getcwd()} {os.environ.get('GREETING')} {os.environ.get('SAIREN_AGENT_ID')}"}]}})
         if name == "rpc_error":
             return say({"id": id, "error": {"code": -32602, "message": "text is required"}})
         say({"id": id, "result": answer(name, args, state)})
@@ -280,10 +280,10 @@ def serve(handler):
     return f"http://127.0.0.1:{server.server_port}"
 
 
-CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cinnamon").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
 model, web = serve(Provider), serve(Web)
 
-with tempfile.TemporaryDirectory(prefix="cinnamon-mcp-") as tmp:
+with tempfile.TemporaryDirectory(prefix="sairen-mcp-") as tmp:
     tmp = Path(tmp).resolve()
     project, cfg, state = tmp / "project", tmp / "config", tmp / "state"
     for d in (project / "sub", cfg):
@@ -299,18 +299,18 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-mcp-") as tmp:
         (cfg / "settings.json").chmod(0o600)
 
     settings()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CINNAMON_")}
-    env.update(HOME=str(tmp), CINNAMON_CONFIG_DIR=str(cfg), XDG_STATE_HOME=str(state), XDG_CONFIG_HOME=str(tmp / "xdg"), MOCK_LOG=str(log), WEB_AUTH="sesame-1234567")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SAIREN_")}
+    env.update(HOME=str(tmp), SAIREN_CONFIG_DIR=str(cfg), XDG_STATE_HOME=str(state), XDG_CONFIG_HOME=str(tmp / "xdg"), MOCK_LOG=str(log), WEB_AUTH="sesame-1234567")
 
     def cli(*args, code=0):
-        r = subprocess.run([CINNAMON, "mcp", *args], cwd=project, env=env, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-        check(f"cmn mcp {' '.join(args)[:50]} exits {code}", r.returncode == code, r)
+        r = subprocess.run([SAIREN, "mcp", *args], cwd=project, env=env, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        check(f"srn mcp {' '.join(args)[:50]} exits {code}", r.returncode == code, r)
         return r.stdout + r.stderr
 
     def ask(*tools, cwd=project, args=()):
         """What the model is told after each call."""
         calls[:], requests[:] = tools, []
-        r = subprocess.run([CINNAMON, "-p", *args, "go"], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([SAIREN, "-p", *args, "go"], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
         assert r.returncode == 0 and len(requests) == len(tools) + 1, (r, len(requests))
         return [m["content"] for m in requests[-1]["messages"] if m["role"] == "tool"]
 
@@ -404,7 +404,7 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-mcp-") as tmp:
     out = run("m.mcp mock echo_text <<'JSON'\n{\n  \"text\": \"a'b $HOME\\né\",\n  \"times\": 12\n}\nJSON")
     check("arguments arrive as written", '{"text": "a\'b $HOME\\né", "times": 12}' in out, out)
     out = run("m.mcp mock where", )
-    check("env fills in and cinnamon's own stays out", f"{project} hi None" in out, out)
+    check("env fills in and sairen's own stays out", f"{project} hi None" in out, out)
     out = run("m.mcp mock picture")
     paths = [w for w in out.split() if w.startswith(str(state))]
     check("images and binaries are files", "here\n[image saved: " in out and Path(paths[0]).read_bytes() == PNG and Path(paths[1]).read_bytes() == b"\0\1\2" and paths[1].endswith(".bin"), out)
@@ -464,7 +464,7 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-mcp-") as tmp:
     out = run("m.mcp mock count; trap - EXIT; kill -9 $$")
     check("nor does a killed shell", not leftovers(), leftovers(0))
     calls[:] = [("execute", {"script": "m.mcp stubborn count; m.mcp web count; touch started; m.mcp stubborn slow '{\"s\":60}'"})]
-    p = subprocess.Popen([CINNAMON, "-p", "go"], cwd=project, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    p = subprocess.Popen([SAIREN, "-p", "go"], cwd=project, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     for _ in range(200):
         if (project / "started").exists():
             break
@@ -476,7 +476,7 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-mcp-") as tmp:
 
     # A subagent's script isn't in a process group of its own.
     calls[:], requests[:] = [("execute", {"script": "m.agent --shared child 2>&1 || true"}), ("execute", {"script": "m.mcp stubborn count; sleep 60", "timeout": 3})], []
-    r = subprocess.run([CINNAMON, "-p", "go"], cwd=project, env=env, capture_output=True, text=True, timeout=60)
+    r = subprocess.run([SAIREN, "-p", "go"], cwd=project, env=env, capture_output=True, text=True, timeout=60)
     check("a subagent's timeout cleans up too", "timed out after 3s" in json.dumps(requests) and "count 1" in json.dumps(requests) and not leftovers(), (requests[-1], leftovers(0)))
 
     # Hostile output.
@@ -534,7 +534,7 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-mcp-") as tmp:
 
     # The socket is only for this sandbox, though its name is public.
     probe = tmp / "probe.py"
-    probe.write_text("import socket, re\nfor name in sorted(set(re.findall(r'@(cinnamon-mcp-\\w+)', open('/proc/net/unix').read()))):\n"
+    probe.write_text("import socket, re\nfor name in sorted(set(re.findall(r'@(sairen-mcp-\\w+)', open('/proc/net/unix').read()))):\n"
                      "    s = socket.socket(socket.AF_UNIX); s.settimeout(3)\n    try:\n        s.connect('\\0' + name); s.sendall(b'\\x07\\0\\0\\0session'); print('got', s.recv(9))\n    except OSError as e: print('no', e)\n")
     if subprocess.run(["unshare", "-U", "--map-current-user", "true"], capture_output=True).returncode == 0:
         out = run(f"m.mcp mock count; echo inside; python3 {probe}; echo outside; unshare -U --map-current-user python3 {probe}; m.mcp mock count")
@@ -561,7 +561,7 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-mcp-") as tmp:
     calls[:] = []
     out = ask(("execute", {"script": "m.mcp local where"}), cwd=project / "sub")[0]
     check("from a subfolder they run where the file is", f"{project} None" in out, out)
-    check("tools off means no line", not (requests.clear(), subprocess.run([CINNAMON, "-p", "--no-tools", "go"], cwd=project, env=env, capture_output=True, timeout=30), "m.mcp" in json.dumps(requests))[2])
+    check("tools off means no line", not (requests.clear(), subprocess.run([SAIREN, "-p", "--no-tools", "go"], cwd=project, env=env, capture_output=True, timeout=30), "m.mcp" in json.dumps(requests))[2])
 
     cli("remove", "mock")
     left = json.loads((cfg / "mcp.json").read_text())

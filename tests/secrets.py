@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pexpect
 
-CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cinnamon").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
 KEY = "sk-ant-api03-Ab12Cd34Ef56Gh78Ij90Kl"  # made up
 TYPED = "ghp_Zz98Yy76Xx54Ww32Vv10UuTt98Ss76Rr54Qq"  # made up
 requests, scripts = [], []
@@ -52,7 +52,7 @@ def check(name, ok, detail=""):
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
-with tempfile.TemporaryDirectory(prefix="cinnamon-secrets-") as tmp:
+with tempfile.TemporaryDirectory(prefix="sairen-secrets-") as tmp:
     tmp = Path(tmp).resolve()
     project, config, state = tmp / "project", tmp / "config", tmp / "state"
     project.mkdir()
@@ -62,9 +62,9 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-secrets-") as tmp:
         "base_url": f"http://127.0.0.1:{server.server_port}/v1", "model": "m", "decider": "off", "notify": False,
         "christmas": "off", "isolation": "shared", "trusted_folders": {str(project): True}}))
     settings.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "SECRET_"))}
-    env.update(HOME=str(tmp), CINNAMON_CONFIG_DIR=str(config), XDG_STATE_HOME=str(state), TERM="xterm-256color", CINNAMON_CLASSIFY="off")
-    chat = pexpect.spawn(CINNAMON, cwd=str(project), env=env, dimensions=(40, 100), timeout=15)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SAIREN_", "SECRET_"))}
+    env.update(HOME=str(tmp), SAIREN_CONFIG_DIR=str(config), XDG_STATE_HOME=str(state), TERM="xterm-256color", SAIREN_CLASSIFY="off")
+    chat = pexpect.spawn(SAIREN, cwd=str(project), env=env, dimensions=(40, 100), timeout=15)
     screen = b""
 
     def settle(seconds):

@@ -6,7 +6,7 @@ const Io = std.Io;
 const linux = @import("platform").linux;
 const Str = []const u8;
 const Env = std.process.Environ.Map;
-pub const prefix = "cinnamon-vfs.";
+pub const prefix = "sairen-vfs.";
 pub const registry = "registry.json";
 const limit = 64 * 1024;
 const eql = std.mem.eql;
@@ -123,7 +123,7 @@ fn execute(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, a
     if (cmd == .list) return listLayers(io, tmp, out);
     const creating = cmd == .register or cmd == .snapshot;
     // A nested layer of the same project keeps its parent's policy.
-    const inherited = if (!creating) null else if (layer(arena, io, tmp, env.get("CINNAMON_VFS_ID") orelse "", null)) |parent|
+    const inherited = if (!creating) null else if (layer(arena, io, tmp, env.get("SAIREN_VFS_ID") orelse "", null)) |parent|
         (if (eql(u8, parent.root, args[2])) parent.policy else null)
     else |_|
         null;
@@ -134,8 +134,8 @@ fn execute(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, a
         .id = args[1],
         .root = args[2],
         .created_ms = Io.Clock.real.now(io).toMilliseconds(),
-        .owner = env.get("CINNAMON_AGENT_ID") orelse "",
-        .parent = env.get("CINNAMON_VFS_ID") orelse "",
+        .owner = env.get("SAIREN_AGENT_ID") orelse "",
+        .parent = env.get("SAIREN_VFS_ID") orelse "",
     } else null);
     const name = if (args.len == 3) args[2] else null;
     switch (cmd) {
@@ -152,12 +152,12 @@ fn execute(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, a
         .stack => {
             // The nested mount reads the parent's unmasked view, so a layer
             // made without the parent's policy must not reopen inside it.
-            if (layer(arena, io, tmp, env.get("CINNAMON_VFS_ID") orelse "", null)) |parent| {
+            if (layer(arena, io, tmp, env.get("SAIREN_VFS_ID") orelse "", null)) |parent| {
                 if (eql(u8, parent.root, rec.root) and !forks.keepsPolicy(rec.policy, parent.policy)) return error.WeakerPolicyThanParent;
             } else |_| {}
             try forks.printStack(out, rec);
         },
-        .fork => try out.print("{s}\n", .{try forks.fork(arena, io, tmp, rec, env.get("CINNAMON_AGENT_ID") orelse "")}),
+        .fork => try out.print("{s}\n", .{try forks.fork(arena, io, tmp, rec, env.get("SAIREN_AGENT_ID") orelse "")}),
         .checkpoint => try out.print("{s}\n", .{try forks.checkpoint(arena, io, tmp, rec, name)}),
         .checkpoints => try forks.printCheckpoints(out, rec),
         .rollback => {
@@ -166,7 +166,7 @@ fn execute(arena: std.mem.Allocator, io: Io, env: *const Env, out: *Io.Writer, a
         },
         .release => {
             // Every way to destroy a layer comes through here.
-            try @import("vfs_review.zig").recover(arena, io, tmp, rec, env.get("CINNAMON_VFS_ID") orelse "");
+            try @import("vfs_review.zig").recover(arena, io, tmp, rec, env.get("SAIREN_VFS_ID") orelse "");
             try forks.release(arena, io, tmp, out, rec);
         },
     }

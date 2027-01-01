@@ -18,6 +18,23 @@ def fixture(action):
         obj.name = 'TargetObject'
         obj.data.name = 'Target'
         obj['marker'] = 42
+        # Local duplicate, animated object and material graph belong to the
+        # template. Their dependent evaluated results must survive both patches.
+        shared = bpy.data.objects.new('Shared', obj.data)
+        bpy.context.collection.objects.link(shared)
+        shared.location.x = -3
+        for frame, height in ((1, 0), (11, 4)):
+            obj.location.z = height
+            obj.keyframe_insert(data_path='location', frame=frame)
+        material = bpy.data.materials.new('Glaze')
+        material.use_nodes = True
+        nodes = material.node_tree.nodes
+        value = nodes.new('ShaderNodeValue')
+        value.name = 'Gloss control'
+        value.outputs[0].default_value = .375
+        material.node_tree.links.new(value.outputs[0], nodes['Principled BSDF'].inputs['Roughness'])
+        obj.data.materials.append(material)
+        bpy.context.scene.frame_set(1)
         for item in obj.data.uv_layers.active.data:
             item.uv = (0, 0)
         for name, compressed in [('plain', False), ('packed', True)]:
@@ -31,6 +48,22 @@ def fixture(action):
             bpy.ops.wm.open_mainfile(filepath=str(Path(path).resolve()), use_scripts=False)
             obj = bpy.data.objects['TargetObject']
             assert obj.data.name == 'Target' and obj['marker'] == 42
+            shared = bpy.data.objects['Shared']
+            assert shared.data == obj.data and obj.data.users == 2
+            material, = shared.data.materials
+            assert material.name == 'Glaze'
+            socket = material.node_tree.nodes['Principled BSDF'].inputs['Roughness']
+            link, = socket.links
+            assert link.from_node.name == 'Gloss control' and link.from_socket.default_value == .375
+            for frame, height in ((11, 4), (1, 0), (6, 2)):
+                bpy.context.scene.frame_set(frame)
+                graph = bpy.context.evaluated_depsgraph_get()
+                for item, x, z in ((obj, 3, height), (shared, 0, 0)):
+                    evaluated = item.evaluated_get(graph)
+                    points = [evaluated.matrix_world @ v.co for v in evaluated.data.vertices]
+                    assert min(p.x for p in points) == x
+                    assert abs(min(p.z for p in points) - z) < 1e-5
+                    assert abs(max(p.z for p in points) - (6 + z)) < 1e-5
             assert sorted(tuple(v.co) for v in obj.data.vertices) == [
                 (x, y, z) for x in (3, 7) for y in (-3, -1) for z in (0, 6)]
             assert [tuple(item.uv) for item in obj.data.uv_layers.active.data] == [

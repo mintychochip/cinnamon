@@ -31,14 +31,14 @@ pub const Started = struct { awake: Io.Timestamp, wall_ms: i64 };
 
 pub fn init(io: Io, env: *const std.process.Environ.Map, subagent: bool) ?Trace {
     // On by default while the v1 format settles; only an explicit 0 opts out.
-    if (std.mem.eql(u8, env.get("CINNAMON_TRACE") orelse "", "0")) return null;
+    if (std.mem.eql(u8, env.get("SAIREN_TRACE") orelse "", "0")) return null;
     var id: [16]u8 = undefined;
     io.random(&id);
     return .{
         .env = env,
         .agent_id = std.fmt.bytesToHex(id, .lower),
-        .root = if (subagent) env.get("CINNAMON_TRACE_RUN") else null,
-        .parent = if (subagent) env.get("CINNAMON_TRACE_PARENT") else null,
+        .root = if (subagent) env.get("SAIREN_TRACE_RUN") else null,
+        .parent = if (subagent) env.get("SAIREN_TRACE_PARENT") else null,
     };
 }
 
@@ -48,7 +48,7 @@ pub fn beginTask(t: *Trace, io: Io, trigger: []const u8, continuing: bool) void 
     t.task_active = true;
     if (t.root != null) {
         t.trigger = "delegate";
-        if (t.env.get("CINNAMON_TASK_ID")) |id| if (id.len == 32) {
+        if (t.env.get("SAIREN_TASK_ID")) |id| if (id.len == 32) {
             @memcpy(&t.task_id, id);
             return;
         };
@@ -71,7 +71,7 @@ fn identity(t: *const Trace, io: Io, w: *Io.Writer) !void {
         try json.field(w, "trigger", t.trigger);
         try w.print(",\"turn\":{d}", .{t.turn});
     }
-    if (t.env.get("CINNAMON_VFS_ID")) |id| try json.field(w, "workspace_id", id);
+    if (t.env.get("SAIREN_VFS_ID")) |id| try json.field(w, "workspace_id", id);
     // Lets a report find the runs of one project. An editor can move the
     // process between sessions, so ask each time.
     var cwd: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -102,8 +102,8 @@ pub fn spanId(t: *const Trace, arena: std.mem.Allocator) !?[]const u8 {
 pub fn statePath(arena: std.mem.Allocator, env: *const std.process.Environ.Map, comptime subdir: []const u8) ![]const u8 {
     const state = env.get("XDG_STATE_HOME") orelse "";
     const home = env.get("HOME") orelse "";
-    if (std.fs.path.isAbsolute(state)) return std.mem.concat(arena, u8, &.{ state, "/cinnamon/" ++ subdir });
-    if (std.fs.path.isAbsolute(home)) return std.mem.concat(arena, u8, &.{ home, "/.local/state/cinnamon/" ++ subdir });
+    if (std.fs.path.isAbsolute(state)) return std.mem.concat(arena, u8, &.{ state, "/sairen/" ++ subdir });
+    if (std.fs.path.isAbsolute(home)) return std.mem.concat(arena, u8, &.{ home, "/.local/state/sairen/" ++ subdir });
     return error.NoStateDirectory;
 }
 

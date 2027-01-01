@@ -3,7 +3,7 @@
 //! Each command gets its own Bubblewrap mount, process and IPC namespace,
 //! where only the project and a private /tmp can be written. The boundary is
 //! the kernel's, so a child can't leave it or turn it off, and a nested
-//! cinnamon simply runs inside its parent's. The agent itself stays outside:
+//! sairen simply runs inside its parent's. The agent itself stays outside:
 //! anything it does on the project's behalf has to be safe against files a
 //! command planted there, or be refused while this is on.
 
@@ -24,7 +24,7 @@ pub const Network = enum { on, off };
 
 /// How scripts reach this binary: its /proc/PID/exe isn't visible in there.
 /// A read-only mount, because a descriptor would let them change its mode.
-pub const exe_path = "/run/cinnamon-exe";
+pub const exe_path = "/run/sairen-exe";
 /// The progress pipe, while stderr carries Bubblewrap's own errors.
 const progress_fd = 250;
 /// The first thing a script does is say that it runs at all.
@@ -34,9 +34,9 @@ pub const started = "sandbox-started";
 pub const max_tries = 20;
 
 /// Only root can create this outside, and /run is private inside.
-const marker = "/run/cinnamon-sandbox";
+const marker = "/run/sairen-sandbox";
 /// The project without the mounts that protect parts of it, for m.vfs.
-const plain_root = "/run/cinnamon-project";
+const plain_root = "/run/sairen-project";
 const max_proc_net = 16 * 1024 * 1024;
 const max_git_output = 256 * 1024 * 1024;
 const max_repositories = 256;
@@ -50,7 +50,7 @@ const mcp_files = "mcp-files";
 
 /// Set in the process that wraps commands.
 pub var active: ?*Box = null;
-/// Set there and in every cinnamon running inside.
+/// Set there and in every sairen running inside.
 pub var network: ?Network = null;
 /// What this launch's flags said, for a process that takes over from it.
 pub var asked: struct { on: ?bool = null, network: ?Network = null } = .{};
@@ -423,8 +423,8 @@ const Guard = struct {
             var end = g.root.len + 1;
             while (std.mem.findScalarPos(u8, path, end, '/')) |at| : (end = at + 1)
                 for (pins) |other| if (std.mem.eql(u8, other, path[0..at])) continue :next;
-            const what = kind(io, path) orelse return refuse(arena, "{s} is gone, so commands could put their own in its place; restore it, or restart cinnamon", .{path});
-            if (what != .file and what != .directory) return refuse(arena, "{s} is no longer a file or directory, so it can't be protected; restore it, or restart cinnamon", .{path});
+            const what = kind(io, path) orelse return refuse(arena, "{s} is gone, so commands could put their own in its place; restore it, or restart sairen", .{path});
+            if (what != .file and what != .directory) return refuse(arena, "{s} is no longer a file or directory, so it can't be protected; restore it, or restart sairen", .{path});
             end = g.root.len + 1;
             while (std.mem.findScalarPos(u8, path, end, '/')) |at| : (end = at + 1) try held.put(arena, path[0..at], {});
             try read_only.appendSlice(arena, &.{ "--ro-bind", path, path });
@@ -516,7 +516,7 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
             break;
         }
     }
-    const base = try std.fmt.allocPrint(arena, "/tmp/cinnamon-sandbox-{d}", .{linux.getuid()});
+    const base = try std.fmt.allocPrint(arena, "/tmp/sairen-sandbox-{d}", .{linux.getuid()});
     for ([_]Str{ "/", "/tmp", "/var/tmp", "/dev/shm", "/run", "/home" }) |shared| if (std.mem.eql(u8, root, shared))
         return refuse(arena, "{s} is shared with other programs; start in a project directory", .{root});
     if (home.len > 0 and within(home, root)) return refuse(arena, "{s} holds your home directory; start in a project directory", .{root});
@@ -533,7 +533,7 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
     const settings = try std.fs.path.resolve(arena, &.{ cwd, configured });
     if (within(settings, root)) try Io.Dir.cwd().createDirPath(io, settings);
     const settings_real = real(arena, io, settings) orelse settings;
-    if (within(root, settings_real)) return refuse(arena, "the project is inside cinnamon's settings directory, which stays read-only", .{});
+    if (within(root, settings_real)) return refuse(arena, "the project is inside sairen's settings directory, which stays read-only", .{});
     if (within(settings_real, root)) {
         if (!std.mem.eql(u8, settings, settings_real) and within(settings, root)) return refuse(arena, "{s} goes through a symbolic link in the project", .{settings});
         try guard.pin(arena, settings_real);
@@ -541,7 +541,7 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
     for ([_]Str{ "auth.json", "settings.json", "secrets.env" }) |name| {
         const file = real(arena, io, try std.fs.path.join(arena, &.{ settings_real, name })) orelse continue;
         if (within(file, root) and !within(file, settings_real))
-            return refuse(arena, "cinnamon's {s} is a link into the project, where commands could change it", .{name});
+            return refuse(arena, "sairen's {s} is a link into the project, where commands could change it", .{name});
     }
 
     // -- Git: hooks and config name programs that run outside later --
@@ -557,7 +557,7 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
         const state = try std.fs.path.resolve(arena, &.{path});
         try Io.Dir.cwd().createDirPath(io, state);
         const state_real = real(arena, io, state) orelse state;
-        if (within(root, state_real)) return refuse(arena, "the project is inside cinnamon's state directory", .{});
+        if (within(root, state_real)) return refuse(arena, "the project is inside sairen's state directory", .{});
         if (within(state_real, root)) {
             if (!std.mem.eql(u8, state, state_real)) return refuse(arena, "{s} goes through a symbolic link in the project", .{state});
             try guard.pin(arena, state_real);
@@ -612,7 +612,7 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
         if (within(root, dir_real)) return refuse(arena, "the project is inside XDG_RUNTIME_DIR", .{});
         if (!within(dir_real, "/run") and !within(dir_real, "/tmp")) login = dir_real;
     };
-    try out.appendSlice(arena, &.{ "--ro-bind", root, plain_root, "--setenv", "CINNAMON_SANDBOX_ROOT", root });
+    try out.appendSlice(arena, &.{ "--ro-bind", root, plain_root, "--setenv", "SAIREN_SANDBOX_ROOT", root });
     try out.appendSlice(arena, &.{ "--bind", root, root });
     box.argv = out.items;
     out = .empty;
@@ -681,9 +681,9 @@ pub fn report(io: Io) void {
     if (!box.ran) return;
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
-    if (!box.quick) if (search(box, arena.allocator(), io, true) catch null) |why| std.debug.print("cinnamon: {s}, so check for new ones yourself before you use git there\n", .{why});
+    if (!box.quick) if (search(box, arena.allocator(), io, true) catch null) |why| std.debug.print("sairen: {s}, so check for new ones yourself before you use git there\n", .{why});
     for (box.fresh.items) |path| if (kind(io, path) != null)
-        std.debug.print("cinnamon: {s} is a Git repository that appeared while sandboxed commands ran. Git and tools that use it can run programs its configuration and hooks name, so check those first.\n", .{clean(arena.allocator(), path, 4096) catch return});
+        std.debug.print("sairen: {s} is a Git repository that appeared while sandboxed commands ran. Git and tools that use it can run programs its configuration and hooks name, so check those first.\n", .{clean(arena.allocator(), path, 4096) catch return});
 }
 
 /// Adds repositories that weren't there before to `fresh`.
@@ -788,10 +788,10 @@ fn wrapBox(box: *Box, arena: Allocator, io: Io, totals: Str, argv: []const Str) 
     var out: std.ArrayList(Str) = .empty;
     // This binary first, to close what bwrap would pass on. It becomes bwrap,
     // so signals and exit codes work as they do for the command itself.
-    try out.appendSlice(arena, &.{ "/proc/self/exe", "--cinnamon-tool", "sandbox-run", @tagName(network.?) });
+    try out.appendSlice(arena, &.{ "/proc/self/exe", "--sairen-tool", "sandbox-run", @tagName(network.?) });
     try out.appendSlice(arena, box.argv);
     // The command line that says so and runs nothing.
-    if (try box.guard.mount(arena, io, &out)) |text| return arena.dupe(Str, &.{ "/proc/self/exe", "--cinnamon-tool", "sandbox-run", "refused", text });
+    if (try box.guard.mount(arena, io, &out)) |text| return arena.dupe(Str, &.{ "/proc/self/exe", "--sairen-tool", "sandbox-run", "refused", text });
     try out.appendSlice(arena, &.{ "--ro-bind", try ownExe(box, arena, io), exe_path });
     try out.appendSlice(arena, box.tail);
     // Only this run's, and in /run, where no earlier script or other session
@@ -876,7 +876,7 @@ pub fn settle(arena: Allocator, io: Io) !void {
     };
 }
 
-/// `--cinnamon-tool sandbox-run NETWORK BWRAP...`: the last step outside.
+/// `--sairen-tool sandbox-run NETWORK BWRAP...`: the last step outside.
 pub fn launch(io: Io, err: *Io.Writer, args: []const Str) !u8 {
     if (platform.is_macos) return 126;
     const why = if (args.len == 2 and std.mem.eql(u8, args[0], "refused")) args[1] else prepare(args) orelse replaced: {
@@ -895,7 +895,7 @@ fn prepare(args: []const Str) ?Str {
             return linux.errno(rc) != .SUCCESS;
         }
     }.failed;
-    // Whatever the shell that started cinnamon had open stops here.
+    // Whatever the shell that started sairen had open stops here.
     if (failed(linux.close_range(3, std.math.maxInt(i32), .{ .CLOEXEC = true, .UNSHARE = false }))) return "can't close inherited files (needs Linux 5.11)";
     // Bubblewrap's errors belong in the result; stderr is the progress pipe.
     if (failed(linux.dup3(2, progress_fd, 0)) or failed(linux.dup3(1, 2, 0))) return "can't set up its output";
@@ -919,25 +919,25 @@ fn prepare(args: []const Str) ?Str {
 /// repository. A layer from m.vfs has a writable copy, which this leaves alone.
 pub const git_function =
     \\git() {
-    \\  local __cinnamon_git=0 __cinnamon_dir
-    \\  command git "$@" || __cinnamon_git=$?
-    \\  if (( __cinnamon_git )); then
-    \\    local -a __cinnamon_at=()
+    \\  local __sairen_git=0 __sairen_dir
+    \\  command git "$@" || __sairen_git=$?
+    \\  if (( __sairen_git )); then
+    \\    local -a __sairen_at=()
     \\    while [[ ${1-} == -* ]]; do
     \\      case $1 in
-    \\        -C|-c|--git-dir|--work-tree|--namespace|--config-env) __cinnamon_at+=("$1" "${2-}"); shift ;;
-    \\        *) __cinnamon_at+=("$1") ;;
+    \\        -C|-c|--git-dir|--work-tree|--namespace|--config-env) __sairen_at+=("$1" "${2-}"); shift ;;
+    \\        *) __sairen_at+=("$1") ;;
     \\      esac
     \\      if (( $# )); then shift; fi
     \\    done
     \\    case ${1-} in
     \\      add|am|branch|checkout|cherry-pick|commit|config|fetch|gc|merge|mv|notes|pull|rebase|remote|reset|restore|revert|rm|stash|submodule|switch|tag|update-index|update-ref|worktree)
-    \\        if __cinnamon_dir=$(command git "${__cinnamon_at[@]}" rev-parse --absolute-git-dir 2>/dev/null) && [[ ! -w $__cinnamon_dir ]]; then
+    \\        if __sairen_dir=$(command git "${__sairen_at[@]}" rev-parse --absolute-git-dir 2>/dev/null) && [[ ! -w $__sairen_dir ]]; then
     \\          printf 'The sandbox keeps this Git repository read-only. Commits and other changes to it have to be made outside the sandbox.\n' >&2
     \\        fi ;;
     \\    esac
     \\  fi
-    \\  return "$__cinnamon_git"
+    \\  return "$__sairen_git"
     \\}
     \\
 ;
@@ -946,17 +946,17 @@ pub const git_function =
 /// is clear. The kernel stops them either way.
 pub fn functions(net: Network) Str {
     const local =
-        \\__cinnamon_off() { printf 'error: %s is off in the sandbox: %s\n' "$1" "$2" >&2; return 1; }
-        \\m.term() { __cinnamon_off m.term 'nothing may outlive the script. Run the command in this script instead'; }
-        \\m.browser() { __cinnamon_off m.browser 'the browser runs outside it with the logins of the user'; }
-        \\m.inbox() { __cinnamon_off m.inbox 'other agents may run outside it'; }
-        \\__cinnamon_delegate_job() { __cinnamon_off 'm.agent --async' 'nothing may outlive the script. Use m.agent without it, several at once in m.parallel'; }
+        \\__sairen_off() { printf 'error: %s is off in the sandbox: %s\n' "$1" "$2" >&2; return 1; }
+        \\m.term() { __sairen_off m.term 'nothing may outlive the script. Run the command in this script instead'; }
+        \\m.browser() { __sairen_off m.browser 'the browser runs outside it with the logins of the user'; }
+        \\m.inbox() { __sairen_off m.inbox 'other agents may run outside it'; }
+        \\__sairen_delegate_job() { __sairen_off 'm.agent --async' 'nothing may outlive the script. Use m.agent without it, several at once in m.parallel'; }
         \\
     ;
     const offline =
-        \\m.agent() { __cinnamon_off m.agent 'a subagent needs its provider and the network is off'; }
-        \\m.batch() { __cinnamon_off m.batch 'subagents need their provider and the network is off'; }
-        \\m.web_search() { __cinnamon_off m.web_search 'the network is off'; }
+        \\m.agent() { __sairen_off m.agent 'a subagent needs its provider and the network is off'; }
+        \\m.batch() { __sairen_off m.batch 'subagents need their provider and the network is off'; }
+        \\m.web_search() { __sairen_off m.web_search 'the network is off'; }
         \\
     ;
     return if (net == .off) local ++ offline else local;
@@ -971,13 +971,13 @@ pub fn prompt(net: Network) Str {
 }
 
 test "paths a command could have written" {
-    var box: Box = .{ .arena = std.testing.allocator, .root = "/home/a/project", .tmp = "/tmp/cinnamon-sandbox-1/x/tmp", .argv = &.{}, .socket_dirs = &.{} };
+    var box: Box = .{ .arena = std.testing.allocator, .root = "/home/a/project", .tmp = "/tmp/sairen-sandbox-1/x/tmp", .argv = &.{}, .socket_dirs = &.{} };
     active = &box;
     defer active = null;
-    try std.testing.expect(writable("/home/a/project/zig-out/bin/cmn"));
-    try std.testing.expect(!writable("/home/a/project-2/cmn"));
+    try std.testing.expect(writable("/home/a/project/zig-out/bin/srn"));
+    try std.testing.expect(!writable("/home/a/project-2/srn"));
     var buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("/tmp/cinnamon-sandbox-1/x/tmp/a", hostPath("/tmp/a", &buf));
+    try std.testing.expectEqualStrings("/tmp/sairen-sandbox-1/x/tmp/a", hostPath("/tmp/a", &buf));
     try std.testing.expectEqualStrings("/home/a/project/a", hostPath("/home/a/project/a", &buf));
     try std.testing.expectEqualStrings("/tmpfile", hostPath("/tmpfile", &buf));
 }

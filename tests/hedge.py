@@ -7,7 +7,7 @@ Timings keep a full second between the threshold and anything scheduled
 around it, and a stalled model waits for its socket to close rather than
 for a clock, so a loaded host shouldn't make this flaky.
 
-Usage: python3 tests/hedge.py [path-to-cinnamon]
+Usage: python3 tests/hedge.py [path-to-sairen]
 """
 import fcntl
 import json
@@ -27,7 +27,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cinnamon").resolve(strict=True))
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve(strict=True))
 passed = 0
 THRESHOLD = 1.0  # seconds, as saved in the settings below
 
@@ -156,24 +156,24 @@ server.daemon_threads = True
 server.handle_error = lambda *args: None
 threading.Thread(target=server.serve_forever, daemon=True).start()
 url = f"http://127.0.0.1:{server.server_port}/v1"
-tmp = Path(tempfile.mkdtemp(prefix="cinnamon-hedge-test-")).resolve()
+tmp = Path(tempfile.mkdtemp(prefix="sairen-hedge-test-")).resolve()
 work = tmp / "work"
 work.mkdir()
-env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "GIT_", "XDG_")) and "API_KEY" not in k}
+env = {k: v for k, v in os.environ.items() if not k.startswith(("SAIREN_", "GIT_", "XDG_")) and "API_KEY" not in k}
 env.update(HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"),
-           XDG_RUNTIME_DIR=str(tmp / "runtime"), TMUX_TMPDIR=str(tmp), CINNAMON_TRACE="0",
-           CINNAMON_RETRIES="0", CINNAMON_DECIDER="off", CINNAMON_CLASSIFY="off", TERM="xterm-256color",
+           XDG_RUNTIME_DIR=str(tmp / "runtime"), TMUX_TMPDIR=str(tmp), SAIREN_TRACE="0",
+           SAIREN_RETRIES="0", SAIREN_DECIDER="off", SAIREN_CLASSIFY="off", TERM="xterm-256color",
            OPENROUTER_API_KEY="mock-key")
 custom = ["--base-url", url, "--model", "mock-1"]
 
 
 def run(*args, select=custom, timeout=60):
-    return subprocess.run([CINNAMON, *select, *args], cwd=work, env=env, text=True,
+    return subprocess.run([SAIREN, *select, *args], cwd=work, env=env, text=True,
                           capture_output=True, timeout=timeout, input="")
 
 
 def settings(*args):
-    return subprocess.run([CINNAMON, "settings", *args], cwd=work, env=env, text=True, capture_output=True)
+    return subprocess.run([SAIREN, "settings", *args], cwd=work, env=env, text=True, capture_output=True)
 
 
 def settled():
@@ -262,7 +262,7 @@ try:
             return
         seen["mock-1"] += 1
         if seen["mock-1"] == 1:
-            wait_gone(h, "mock-1")  # stalled until cinnamon closes it
+            wait_gone(h, "mock-1")  # stalled until sairen closes it
         else:
             h.sse(reply("finished", 700))
 
@@ -411,7 +411,7 @@ try:
 
     # Ctrl-C stops both requests, not just the one in this process.
     Mock.reset(lambda body, h: wait_gone(h, body["model"]))
-    proc = subprocess.Popen([CINNAMON, *custom, "-p", "x"], cwd=work, env=env, text=True,
+    proc = subprocess.Popen([SAIREN, *custom, "-p", "x"], cwd=work, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
     end = time.time() + 20
     while len(Mock.requests) < 2 and time.time() < end:
@@ -428,7 +428,7 @@ try:
     # credential lock stands in for a slow token server, the way
     # tests/signin.py does it: resolving the fallback in the request
     # would wait here, past the primary's own answer and the timeout.
-    config_dir = tmp / "config" / "cinnamon"
+    config_dir = tmp / "config" / "sairen"
     config_dir.mkdir(parents=True, exist_ok=True)
 
     def save_claude(access, expires):
@@ -496,7 +496,7 @@ try:
 
     class Client:
         def __init__(self):
-            self.p = subprocess.Popen([CINNAMON, "acp", *custom], cwd=work, env=env, text=True,
+            self.p = subprocess.Popen([SAIREN, "acp", *custom], cwd=work, env=env, text=True,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.next = 0
             self.call("initialize", protocolVersion=1)
@@ -512,7 +512,7 @@ try:
                 if m.get("id") == self.next and "method" not in m:
                     return m, said
                 said += line
-            raise AssertionError("cmn acp ended")
+            raise AssertionError("srn acp ended")
 
     Mock.reset(lambda body, h: h.sse(reply("editor answer")) if body["model"] == "fast-1" else wait_gone(h, "mock-1"))
     c = Client()
@@ -523,12 +523,12 @@ try:
           and "custom/fast-1 answered first" in said and settled() == ["mock-1"], (said, Mock.gone))
 
     # The terminal, where the composer shares every wait with the socket.
-    subprocess.run([CINNAMON, "settings", "trust", "add"], cwd=work, env=env, check=True, capture_output=True)
+    subprocess.run([SAIREN, "settings", "trust", "add"], cwd=work, env=env, check=True, capture_output=True)
     Mock.reset(lambda body, h: h.sse(reply("terminal answer")) if body["model"] == "fast-1" else wait_gone(h, "mock-1"))
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(work)
-        os.execve(CINNAMON, [CINNAMON, *custom], env)
+        os.execve(SAIREN, [SAIREN, *custom], env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
     screen = ""
 
@@ -558,6 +558,6 @@ try:
 
     print(f"{passed} checks passed")
 finally:
-    subprocess.run(["tmux", "-L", "cinnamon", "kill-server"], env=env, stderr=subprocess.DEVNULL)
+    subprocess.run(["tmux", "-L", "sairen", "kill-server"], env=env, stderr=subprocess.DEVNULL)
     server.shutdown()
     shutil.rmtree(tmp, ignore_errors=True)

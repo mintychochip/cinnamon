@@ -1,4 +1,4 @@
-//! `cmn browser install`: one password prompt, no developer mode.
+//! `srn browser install`: one password prompt, no developer mode.
 //!
 //! Chrome on Linux ignores --load-extension and per-user registration, but
 //! installs a packed extension named in its system folder. The browser packs
@@ -27,7 +27,7 @@ const browsers = [_]Browser{
     .{ .name = "Chromium", .binaries = &.{ "chromium", "chromium-browser" }, .system = "/usr/share/chromium/extensions", .profile = "chromium" },
     .{ .name = "Brave", .binaries = &.{ "brave-browser", "brave" }, .system = "/usr/share/chromium/extensions", .profile = "BraveSoftware/Brave-Browser" },
 };
-const host_name = "dev.cinnamon.browser";
+const host_name = "dev.sairen.browser";
 
 const Install = struct {
     arena: Allocator,
@@ -38,7 +38,7 @@ const Install = struct {
     dir: []const u8,
 
     fn problem(s: Install, comptime fmt: []const u8, args: anytype) !u8 {
-        try s.err.print("cinnamon: " ++ fmt ++ "\n", args);
+        try s.err.print("sairen: " ++ fmt ++ "\n", args);
         try s.err.flush();
         return 1;
     }
@@ -75,7 +75,7 @@ const Install = struct {
     /// Runs one short script as root, through the desktop's password prompt.
     fn asRoot(s: Install, script: []const u8, args: []const []const u8) !bool {
         try s.out.flush();
-        const argv = try std.mem.concat(s.arena, []const u8, &.{ &.{ "pkexec", "/bin/sh", "-c", script, "cinnamon" }, args });
+        const argv = try std.mem.concat(s.arena, []const u8, &.{ &.{ "pkexec", "/bin/sh", "-c", script, "sairen" }, args });
         var child = std.process.spawn(s.io, .{ .argv = argv }) catch return false;
         return (try child.wait(s.io)).success();
     }
@@ -131,11 +131,11 @@ const Install = struct {
         var link: [std.fs.max_path_bytes]u8 = undefined;
         const exe = link[0..try Io.Dir.cwd().readLink(s.io, "/proc/self/exe", &link)];
         const launcher = try s.at("host.sh");
-        try config.save(s.io, launcher, try std.fmt.allocPrint(s.arena, "#!/bin/sh\nexec {s} --cinnamon-browser-host {s}\n", .{ try quoted(s.arena, exe), try quoted(s.arena, s.dir) }));
+        try config.save(s.io, launcher, try std.fmt.allocPrint(s.arena, "#!/bin/sh\nexec {s} --sairen-browser-host {s}\n", .{ try quoted(s.arena, exe), try quoted(s.arena, s.dir) }));
         try Io.Dir.cwd().setFilePermissions(s.io, launcher, @fromBackingInt(@as(std.posix.mode_t, 0o700)), .{});
         const manifest = try std.json.Stringify.valueAlloc(s.arena, .{
             .name = host_name,
-            .description = "Connects cinnamon to this browser",
+            .description = "Connects sairen to this browser",
             .path = launcher,
             .type = "stdio",
             .allowed_origins = [_][]const u8{try std.fmt.allocPrint(s.arena, "chrome-extension://{s}/", .{id})},
@@ -156,11 +156,11 @@ const Install = struct {
         if (targets.items.len > 1) {
             try s.out.writeAll("Registering the extension needs your password once.\n");
             if (!try s.asRoot("umask 022; entry=$1; shift; for f; do mkdir -p \"${f%/*}\" && printf %s \"$entry\" >\"$f\" || exit 1; done", targets.items))
-                return s.problem("the extension wasn't registered; run cmn browser install again to retry", .{});
+                return s.problem("the extension wasn't registered; run srn browser install again to retry", .{});
         }
         try config.save(s.io, try s.at("id"), id);
         for (found.items) |b| try s.out.print("Installed for {s}.\n", .{b.name});
-        try s.out.writeAll("Restart the browser if it's open, then start a new cinnamon session.\ncinnamon drives only tabs it opens, plus any you share with its toolbar button.\n");
+        try s.out.writeAll("Restart the browser if it's open, then start a new sairen session.\nsairen drives only tabs it opens, plus any you share with its toolbar button.\n");
         try s.out.flush();
         return 0;
     }
@@ -173,7 +173,7 @@ const Install = struct {
             if (try s.read(target) != null) try targets.append(s.arena, target);
         }
         if (targets.items.len > 0 and !try s.asRoot("rm -f -- \"$@\"", targets.items))
-            return s.problem("the extension is still registered; run cmn browser uninstall again to retry", .{});
+            return s.problem("the extension is still registered; run srn browser uninstall again to retry", .{});
         for (browsers) |b| Io.Dir.cwd().deleteFile(s.io, try s.hostManifest(b)) catch {};
         try Io.Dir.cwd().deleteTree(s.io, s.dir);
         try s.out.writeAll("Removed. The browser drops the extension when it next starts.\n");
@@ -210,10 +210,10 @@ pub fn installed(arena: Allocator, io: Io, env: *const std.process.Environ.Map) 
 
 pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, verb: []const u8) !u8 {
     const s: Install = .{ .arena = arena, .io = io, .env = env, .out = out, .err = err, .dir = try Trace.statePath(arena, env, "browser") };
-    if (@import("platform").is_macos) return s.problem("driving a browser needs Linux for now; cmn browser is unavailable on macOS", .{});
+    if (@import("platform").is_macos) return s.problem("driving a browser needs Linux for now; srn browser is unavailable on macOS", .{});
     if (std.mem.eql(u8, verb, "install")) return s.install();
     if (std.mem.eql(u8, verb, "uninstall")) return s.uninstall();
-    return s.problem("usage: cmn browser install | uninstall", .{});
+    return s.problem("usage: srn browser install | uninstall", .{});
 }
 
 test "a packed extension's ID is read from its header" {

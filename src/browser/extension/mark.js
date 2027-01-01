@@ -1,14 +1,14 @@
-// Shows on the page itself that cinnamon has the tab. Like page.js it runs
+// Shows on the page itself that sairen has the tab. Like page.js it runs
 // in an isolated world. It hangs off <html> in a closed shadow root and
 // takes no pointer events, so reads, name lookups and clicks never meet it.
 // `state` is busy, idle, hide (for a screenshot) or off.
-function cinnamonMark(state, label, x, y) {
+function sairenMark(state, label, x, y) {
   const LAPSE = 5000, SLOW = 5000;
-  let mark = globalThis.cinnamonMarked;
+  let mark = globalThis.sairenMarked;
   const remove = () => {
     clearInterval(mark?.timer);
-    document.querySelectorAll('cinnamon-control').forEach(el => el.remove());
-    globalThis.cinnamonMarked = undefined;
+    document.querySelectorAll('sairen-control').forEach(el => el.remove());
+    globalThis.sairenMarked = undefined;
   };
   if (state === 'off') return remove();
   if (!mark?.host.isConnected) {
@@ -16,7 +16,7 @@ function cinnamonMark(state, label, x, y) {
     // element, so a page gets to finish loading first, within reason.
     if (state === 'hide' || !document.documentElement || (document.readyState !== 'complete' && performance.now() < SLOW)) return;
     remove();
-    const host = document.createElement('cinnamon-control');
+    const host = document.createElement('sairen-control');
     host.setAttribute('aria-hidden', 'true');
     const root = host.attachShadow({ mode: 'closed' });
     // A constructed sheet works under pages whose policy forbids <style>.
@@ -43,7 +43,7 @@ function cinnamonMark(state, label, x, y) {
     body.append(part('glow'), part('edge'), pill);
     root.append(body);
     document.documentElement.append(host);
-    mark = globalThis.cinnamonMarked = { host, body, pill };
+    mark = globalThis.sairenMarked = { host, body, pill };
     // Cancel in the debugging bar cuts the extension off before it can
     // tidy up. A mark nobody renews takes itself down.
     mark.timer = setInterval(() => { if (Date.now() - mark.seen > LAPSE) remove(); }, 1000);
@@ -59,7 +59,7 @@ function cinnamonMark(state, label, x, y) {
   mark.modal = modal;
   if (!mark.host.matches(':popover-open')) mark.host.showPopover();
   mark.body.className = `body ${state}`;
-  const text = state === 'busy' ? `Cinnamon is controlling this tab: ${label}` : 'Cinnamon has control of this tab: waiting';
+  const text = state === 'busy' ? `Sairen is controlling this tab: ${label}` : 'Sairen has control of this tab: waiting';
   if (mark.pill.textContent !== text) mark.pill.textContent = text;
   if (x === undefined || x === null) return;
   const ring = document.createElement('div');

@@ -2,17 +2,17 @@
 # Run from a checkout or pipe to sh. Keep the entry point last for piped installs.
 set -eu
 
-die() { echo "cinnamon: $*" >&2; exit 1; }
+die() { echo "sairen: $*" >&2; exit 1; }
 
-install_cinnamon() {
-    bin=${CINNAMON_INSTALL_DIR:-"$HOME/.local/bin"}
-    case $bin in /*) ;; *) die 'CINNAMON_INSTALL_DIR must be absolute' ;; esac
+install_sairen() {
+    bin=${SAIREN_INSTALL_DIR:-"$HOME/.local/bin"}
+    case $bin in /*) ;; *) die 'SAIREN_INSTALL_DIR must be absolute' ;; esac
     if [ "${1:-}" = --update ]; then
         shift
-        [ -x "$bin/cmn" ] || die "No installation in $bin. Run install.sh first."
+        [ -x "$bin/srn" ] || die "No installation in $bin. Run install.sh first."
     fi
     [ "$#" -le 1 ] || die 'Usage: install.sh [vX.Y.Z]'
-    base=https://github.com/mintychochip/cinnamon/releases
+    base=https://github.com/mintychochip/sairen/releases
     case ${1:-latest} in
         latest) url=$base/latest/download ;;
         *[!a-zA-Z0-9._-]*) die 'Invalid release tag' ;;
@@ -20,8 +20,8 @@ install_cinnamon() {
         *) die 'Expected a release tag such as v0.0.1' ;;
     esac
     case $(uname -s) in
-        Linux) os=linux; files='cinnamon-vfs cinnamon cmn' ;;
-        Darwin) os=macos; files='cinnamon cmn' ;;
+        Linux) os=linux; files='sairen-vfs sairen srn' ;;
+        Darwin) os=macos; files='sairen srn' ;;
         *) die 'Unsupported operating system' ;;
     esac
     case $(uname -m) in
@@ -29,15 +29,15 @@ install_cinnamon() {
         aarch64|arm64) arch=arm64 ;;
         *) die 'Unsupported CPU architecture' ;;
     esac
-    archive=cinnamon-$os-$arch.tar.gz
+    archive=sairen-$os-$arch.tar.gz
     mkdir -p "$bin"
     for file in $files; do
         [ ! -d "$bin/$file" ] || die "$bin/$file is a directory"
         if [ -e "$bin/$file" ] || [ -L "$bin/$file" ]; then
-            [ "$(readlink "$bin/cmn" || :)" = cinnamon ] || die "Refusing to replace an unmanaged $bin/$file"
+            [ "$(readlink "$bin/srn" || :)" = sairen ] || die "Refusing to replace an unmanaged $bin/$file"
         fi
     done
-    tmp=$(mktemp -d "$bin/.cinnamon.XXXXXXXX")
+    tmp=$(mktemp -d "$bin/.sairen.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     cd "$tmp"
@@ -55,11 +55,11 @@ install_cinnamon() {
     for file in $files; do
         [ -x "$file" ] || die "Missing executable: $file"
     done
-    [ "$(readlink cmn)" = cinnamon ] || die 'Unexpected cmn link'
-    ./cmn --version
+    [ "$(readlink srn)" = sairen ] || die 'Unexpected srn link'
+    ./srn --version
     for file in $files; do mv -f "$file" "$bin/$file"; done
     echo "Installed in $bin"
-    case :$PATH: in *:"$bin":*) ;; *) echo "Add $bin to your PATH to run cmn." ;; esac
+    case :$PATH: in *:"$bin":*) ;; *) echo "Add $bin to your PATH to run srn." ;; esac
 }
 
-install_cinnamon "$@"
+install_sairen "$@"

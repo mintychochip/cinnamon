@@ -47,7 +47,7 @@ PROJECT = {
 }
 WRITE = [('write', {'path': 'api.py', 'content': f'import time\n\n{AGAIN}'})]
 EDIT = [('edit', {'path': 'client.py', 'old': '# end', 'new': AGAIN.rstrip('\n')})]
-FULL = '\\n[cinnamon: Similar existing code: "net/retry.py":3 with_retry, used in "billing.py", tested in "tests/test_retry.py". Reuse it if it fits.]'
+FULL = '\\n[sairen: Similar existing code: "net/retry.py":3 with_retry, used in "billing.py", tested in "tests/test_retry.py". Reuse it if it fits.]'
 
 # name, files, script, expected text or None, use Git
 CASES = [
@@ -70,7 +70,7 @@ def git(root, *args):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     with HTTPServer(('127.0.0.1', 0), Recorder) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         server.report = 'Done.'
@@ -83,8 +83,8 @@ def main():
                 if in_git:
                     git(root, 'init', '-q')
                     git(root, 'add', '.')
-                env = dict(HOME=home, CINNAMON_CONFIG_DIR=home, XDG_STATE_HOME=home, XDG_RUNTIME_DIR=home,
-                           PATH=os.environ['PATH'], CINNAMON_DECIDER='off')
+                env = dict(HOME=home, SAIREN_CONFIG_DIR=home, XDG_STATE_HOME=home, XDG_RUNTIME_DIR=home,
+                           PATH=os.environ['PATH'], SAIREN_DECIDER='off')
                 env.update(prepare(root))
                 server.calls, server.bodies, server.script = 0, [], script
                 began = time.monotonic()
@@ -104,7 +104,7 @@ def main():
                 text, _, _ = ask(name, files, script, in_git)
                 assert text.count(NOTE) == (wanted is not None), (name, text)
                 if wanted:
-                    assert wanted.replace('\\n[cinnamon', '\n[cinnamon') in text, (name, text)
+                    assert wanted.replace('\\n[sairen', '\n[sairen') in text, (name, text)
                 print('ok', name)
 
             # A repository's settings can name a program for Git to run.

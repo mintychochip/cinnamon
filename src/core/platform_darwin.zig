@@ -565,7 +565,7 @@ pub fn stash(io: std.Io, data: []const u8) !c.fd_t {
     var id: [8]u8 = undefined;
     io.random(&id);
     var buf: [32]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&buf, "/cinnamon-{s}", .{std.fmt.bytesToHex(id, .lower)}, 0) catch unreachable;
+    const name = std.fmt.bufPrintSentinel(&buf, "/sairen-{s}", .{std.fmt.bytesToHex(id, .lower)}, 0) catch unreachable;
     const RDWR_CREAT_EXCL = 0x2 | 0x200 | 0x800;
     const fd = c.shm_open(name, RDWR_CREAT_EXCL, @as(c_uint, 0o600));
     if (fd == -1) return error.SystemResources;
@@ -615,14 +615,14 @@ pub fn ownExe() []const u8 {
     if (exe_len == 0) {
         var raw: [std.fs.max_path_bytes]u8 = undefined;
         var size: u32 = raw.len;
-        if (c._NSGetExecutablePath(&raw, &size) != 0) return "cinnamon";
+        if (c._NSGetExecutablePath(&raw, &size) != 0) return "sairen";
         raw[raw.len - 1] = 0;
         const text: [*:0]const u8 = @ptrCast(&raw);
         if (realpath(text, &exe_buf) == null) {
             const plain = std.mem.span(text);
             @memcpy(exe_buf[0..plain.len], plain);
             exe_len = plain.len;
-        } else exe_len = std.mem.findScalar(u8, &exe_buf, 0) orelse return "cinnamon";
+        } else exe_len = std.mem.findScalar(u8, &exe_buf, 0) orelse return "sairen";
     }
     return exe_buf[0..exe_len];
 }

@@ -1,6 +1,6 @@
 //! Inference modes: the cheaper or faster ways a provider will run the
 //! same model. Providers name and request them differently, so one table
-//! maps cinnamon's names to each provider's documented request.
+//! maps sairen's names to each provider's documented request.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -96,7 +96,7 @@ const no_mode = "no documented mode";
 /// providers' own documentation.
 pub const table = [_]Row{
     .{ .id = "claude", .modes = &.{.{ .name = "fast", .via = .speed }}, .note = "select Claude models; the plan must allow it" },
-    .{ .id = "chatgpt", .fast_is_priority = true, .modes = &.{ tier("flex"), tier("priority"), mappedTier("fast", "priority"), tier("ultrafast") }, .note = "depends on model and plan" },
+    .{ .id = "chatgpt", .fast_is_priority = true, .modes = &.{ mappedTier("standard", "default"), tier("flex"), tier("priority"), mappedTier("fast", "priority"), tier("ultrafast") }, .note = "Astra defaults to standard; depends on model and plan" },
     .{ .id = "copilot", .note = no_mode },
     .{ .id = "muse-code", .note = no_mode },
     .{ .id = "antigravity", .note = no_mode },
@@ -119,6 +119,7 @@ pub const table = [_]Row{
         .{ .name = "fast", .via = .{ .router = "-fast" } },
         .{ .name = "ultrafast", .via = .{ .router = "-ultrafast" } },
     }, .note = "select models; spot needs account tier 3" },
+    .{ .id = "fireworks-nexus", .note = "use auto or a Nexus model alias" },
     .{ .id = "nvidia", .note = no_mode },
     .{ .id = "huggingface", .modes = &.{suffix("fast", ":fastest")}, .note = "routes to the highest-throughput provider" },
     .{ .id = "moonshot", .modes = &.{suffix("fast", "-highspeed")}, .note = "select models" },
@@ -187,6 +188,13 @@ fn lookup(id: []const u8, anthropic: bool, mode: Mode) ?Via {
     return entry.via;
 }
 
+/// An omitted mode should not inherit a premium account tier on Astra.
+/// Explicit `none` still delegates the decision to the provider.
+pub fn defaultFor(id: []const u8, model: []const u8) Mode {
+    if ((eql(id, "chatgpt") or eql(id, "openai")) and std.mem.endsWith(u8, model, "-astra")) return .standard;
+    return .none;
+}
+
 /// Standard always works: without a name for it, it's the absence of one.
 pub fn supports(id: []const u8, anthropic: bool, mode: Mode) bool {
     return mode == .none or mode == .standard or lookup(id, anthropic, mode) != null;
@@ -200,7 +208,7 @@ pub fn plan(arena: Allocator, id: []const u8, anthropic: bool, model: []const u8
         .tier => |value| return .{
             .model = model,
             .fields = try std.fmt.allocPrint(arena, ",\"service_tier\":\"{s}\"", .{value}),
-            .expect = if (eql(mode.name(), "auto") or mode == .standard) null else value,
+            .expect = if (eql(mode.name(), "auto") or (mode == .standard and !eql(value, "default"))) null else value,
         },
         .gateway => |value| return .{
             .model = model,
@@ -241,20 +249,21 @@ pub fn fits(arena: Allocator, id: []const u8, anthropic: bool, model: []const u8
     return true;
 }
 
-/// `cmn modes [provider]`.
+/// `srn modes [provider]`.
 pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8) !void {
     try w.print("{s:<14} {s:<48} {s}\n", .{ "provider", "modes", "notes" });
     for (&table) |*r| {
         if (only) |id| if (!eql(id, r.id)) continue;
         try w.print("{s:<14} {s:<48} {s}\n", .{ r.id, try list(arena, r.id, false), r.note });
     }
-    try w.writeAll("\nUse one with --mode, CINNAMON_MODE, /mode, or cmn settings set mode.\n");
+    try w.writeAll("\nUse one with --mode, SAIREN_MODE, /mode, or srn settings set mode.\n");
     try w.flush();
 }
 
 /// A speed option, a model suffix and a priority tier are not interchangeable.
 pub fn matches(id: []const u8, expect: []const u8, served: []const u8) bool {
     if (eql(expect, served)) return true;
+    if (eql(expect, "default") and eql(served, "standard")) return true;
     const provider = row(id) orelse return false;
     return provider.fast_is_priority and isPriority(expect) and isPriority(served);
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """An expired sign-in renews behind the composer instead of before it.
 
-Usage: python3 tests/signin.py [path-to-cinnamon]
+Usage: python3 tests/signin.py [path-to-sairen]
 
 Holding the credential lock stands in for a slow token server: whoever wants
 to renew has to wait for it, and nothing here reaches a real provider.
@@ -22,8 +22,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cinnamon").resolve())
-tmp = Path(tempfile.mkdtemp(prefix="cinnamon-signin-"))
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
+tmp = Path(tempfile.mkdtemp(prefix="sairen-signin-"))
 config = tmp / "config"
 config.mkdir()
 requests = []
@@ -63,8 +63,8 @@ server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
 url = f"http://127.0.0.1:{server.server_port}/v1"
-env = {k: v for k, v in os.environ.items() if "API_KEY" not in k and not k.startswith("CINNAMON_")}
-env.update(TERM="xterm-256color", CINNAMON_CONFIG_DIR=str(config), CINNAMON_CHRISTMAS="0", CINNAMON_WPM="0", CINNAMON_CLASSIFY="off",
+env = {k: v for k, v in os.environ.items() if "API_KEY" not in k and not k.startswith("SAIREN_")}
+env.update(TERM="xterm-256color", SAIREN_CONFIG_DIR=str(config), SAIREN_CHRISTMAS="0", SAIREN_WPM="0", SAIREN_CLASSIFY="off",
            XDG_STATE_HOME=str(tmp / "state"), XDG_RUNTIME_DIR=str(tmp / "runtime"))
 
 
@@ -94,7 +94,7 @@ class Session:
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
         self.started = time.monotonic()
-        self.proc = subprocess.Popen([CINNAMON, *args], cwd=tmp, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=claim)
+        self.proc = subprocess.Popen([SAIREN, *args], cwd=tmp, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=claim)
         os.close(slave)
         self.buf = b""
 
@@ -119,12 +119,12 @@ class Session:
 
 
 try:
-    subprocess.run([CINNAMON, "settings", "trust", "add"], cwd=tmp, env=env, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([SAIREN, "settings", "trust", "add"], cwd=tmp, env=env, check=True, stdout=subprocess.DEVNULL)
     later = int(time.time()) + 3600
 
     save("old", 1)
     s = Session()
-    s.until("Ask cinnamon")
+    s.until("Ask sairen")
     check("the composer opens while the sign-in is still being renewed", time.monotonic() - s.started < 3)
     s.send("first\r")
     s.until("Renewing sign-in")
@@ -168,7 +168,7 @@ try:
 
     save("old", 1)
     s = Session()
-    s.until("Ask cinnamon")
+    s.until("Ask sairen")
     check("quitting doesn't wait for the renewal", s.exit() == 0)
     s.release()
 finally:

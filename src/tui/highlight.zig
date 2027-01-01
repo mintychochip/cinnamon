@@ -606,7 +606,7 @@ const extensions = set("odin hpp hh cxx m mm v d nim jl erl hrl clj cljs ml mli 
     "json jsonl yaml yml toml ini cfg conf env lock xml html css scss svg png jpg jpeg gif pdf md mdx txt log csv tsv diff patch mmd proto tf cmake gradle");
 const programs = set("git gh zig cargo rustc go python python3 pip uv node npm npx pnpm yarn bun deno make cmake docker kubectl brew apt " ++
     "ls cd cat cp mv rm mkdir touch chmod chown ln grep rg sed awk find xargs head tail sort wc diff tar curl wget ssh scp rsync " ++
-    "sudo export source echo printf kill bash sh zsh systemctl journalctl pytest ruff jq tmux cinnamon");
+    "sudo export source echo printf kill bash sh zsh systemctl journalctl pytest ruff jq tmux sairen");
 fn styleOf(lang: Lang, text: []const u8, wanted: []const u8) !Style {
     var tokens: Tokens = .{ .text = text, .lang = lang };
     var covered: usize = 0;

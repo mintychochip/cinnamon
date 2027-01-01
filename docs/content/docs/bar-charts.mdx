@@ -1,0 +1,35 @@
+---
+title: "Bar charts"
+description: "How Sairen renders inline chart code fences as horizontal bar charts with optional noise and baseline comparisons."
+---
+
+<a id="bar-charts" className="command-anchor" />
+
+A `chart` code fence in a reply renders as horizontal bars. The model is instructed to use one when you ask for metric results or compare measurements, and `/autoresearch` requests one per metric after each kept change or saved frontier version:
+
+````markdown
+```chart
+title: Parse time
+unit: ms
+better: lower
+baseline: 142.0 ±3.1
+simd scan: 98.2 ±1.5 kept
+arena reuse: 141.0 dropped
+```
+````
+
+## Format and options
+
+| Line | Required | Description |
+| --- | --- | --- |
+| `title: TEXT` | No | Heading displayed above the chart. |
+| `unit: TEXT` | No | Shared unit for all bars. |
+| `better: lower` / `higher` | No | Treats the first bar as the baseline and colours subsequent bars by change from it. |
+| `label: value [±noise] [note]` | Yes | One bar, with optional uncertainty and a short note (up to 40 bars per chart). |
+
+## Rendering rules
+
+- With `better:` set, the first bar is the baseline and later bars show their change from it: **green** for better, **red** for worse, and **dim** when the change falls within the larger of the two noises.
+- Bars start at zero, and all bars share one unit.
+- Narrow terminals drop notes first, then change percentages.
+- If a chart still does not fit, or fails to parse, it stays as raw source. Headless output also keeps the source.

@@ -1,14 +1,15 @@
-//! `cmn login`, `logout`, `providers` and `models`.
+//! `srn login`, `logout`, `providers` and `models`.
 
 const std = @import("std");
 const Io = std.Io;
+
+const Settings = @import("../config/settings.zig").Settings;
+const antigravity = @import("../provider/antigravity.zig");
 const auth = @import("../provider/auth.zig");
 const Auth = auth.Auth;
 const muse = @import("../provider/muse.zig");
-const antigravity = @import("../provider/antigravity.zig");
-const vibe_acp = @import("../provider/vibe_acp.zig");
 const thinking = @import("../provider/thinking.zig");
-const Settings = @import("../config/settings.zig").Settings;
+const vibe_acp = @import("../provider/vibe_acp.zig");
 
 pub const Ui = struct {
     out: *Io.Writer,
@@ -66,6 +67,8 @@ pub const Options = struct {
     /// Internal: each model followed by the thinking levels its
     /// catalog publishes, for the picker.
     levels: bool = false,
+    /// Internal: list only decision (System One) models from the catalog.
+    decision: bool = false,
 };
 
 pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Settings) !u8 {
@@ -76,13 +79,13 @@ pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Set
         defer lock.close(a.io);
         try a.store.load(a.arena, a.io);
         if (!a.store.remove(id)) {
-            try ui.err.print("cinnamon: no saved sign-in for {s}\n", .{id});
+            try ui.err.print("sairen: no saved sign-in for {s}\n", .{id});
             try ui.err.flush();
             return 1;
         }
         try a.store.save(a.arena, a.io);
         saved.forgetProvider(id) catch {
-            try ui.err.print("cinnamon: signed out of {s}, but settings couldn't be updated: {s}\n", .{ id, saved.message });
+            try ui.err.print("sairen: signed out of {s}, but settings couldn't be updated: {s}\n", .{ id, saved.message });
             try ui.err.flush();
             return 1;
         };
@@ -95,7 +98,7 @@ pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Set
 }
 
 fn usage(ui: *Ui, text: []const u8) !u8 {
-    try ui.err.print("cinnamon: {s}\nTry cmn --help.\n", .{text});
+    try ui.err.print("sairen: {s}\nTry srn --help.\n", .{text});
     try ui.err.flush();
     return 2;
 }
@@ -134,8 +137,8 @@ fn providers(a: *Auth, ui: *Ui, saved: *const Settings) !u8 {
     }
     try ui.out.print("\n* selected. Credentials: {s}\n", .{a.store.path});
     if (saved.customEndpoint())
-        try ui.out.writeAll("A custom endpoint is selected; see cmn settings.\n");
-    try ui.out.writeAll("Sign in with cmn login <provider>.\n");
+        try ui.out.writeAll("A custom endpoint is selected; see srn settings.\n");
+    try ui.out.writeAll("Sign in with srn login <provider>.\n");
     try ui.out.flush();
     return 0;
 }
@@ -152,7 +155,7 @@ fn pick(a: *Auth, ui: *Ui) !?*const auth.Definition {
 fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
     const def: *const auth.Definition = if (options.id) |id|
         auth.find(id) orelse {
-            try ui.err.print("cinnamon: unknown provider \"{s}\"; run cmn providers\n", .{id});
+            try ui.err.print("sairen: unknown provider \"{s}\"; run srn providers\n", .{id});
             try ui.err.flush();
             return 2;
         }
@@ -173,21 +176,21 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
             });
         },
         .muse_code => {
-            if (wants_key) return usage(ui, "muse-code uses your Meta account; for an API key, use cmn login muse");
+            if (wants_key) return usage(ui, "muse-code uses your Meta account; for an API key, use srn login muse");
             if (!try museSignedIn(a)) {
                 if (!try muse.login(a.io) or !try museSignedIn(a)) return a.fail("Muse Code isn't signed in", .{});
             }
             credential = .{ .type = "muse" };
         },
         .antigravity => {
-            if (wants_key) return usage(ui, "antigravity uses your Google account; for an API key, use cmn login google");
+            if (wants_key) return usage(ui, "antigravity uses your Google account; for an API key, use srn login google");
             if (!try agySignedIn(a)) {
                 if (!try antigravity.login(a.io, options.manual) or !try agySignedIn(a)) return a.fail("Antigravity isn't signed in", .{});
             }
             credential = .{ .type = "agy" };
         },
         .mistral_vibe => {
-            if (wants_key) return usage(ui, "mistral-vibe uses your Mistral Vibe CLI login; for an API key, use cmn login mistral");
+            if (wants_key) return usage(ui, "mistral-vibe uses your Mistral Vibe CLI login; for an API key, use srn login mistral");
             if (!vibe_acp.probe(a.gpa, a.arena, a.io, a.env)) {
                 if (!try vibe_acp.login(a.io) or !vibe_acp.probe(a.gpa, a.arena, a.io, a.env))
                     return a.fail(vibe_acp.not_installed, .{});
@@ -220,7 +223,7 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
     // The claim below has to be true on the next run, so settings move
     // with the sign-in: a saved endpoint and its model don't outrank it.
     saved.selectProvider(def.id) catch {
-        try ui.err.print("cinnamon: signed in to {s}, but settings couldn't select it: {s}\n", .{ def.name, saved.message });
+        try ui.err.print("sairen: signed in to {s}, but settings couldn't select it: {s}\n", .{ def.name, saved.message });
         try ui.err.flush();
         return 1;
     };
@@ -294,7 +297,7 @@ fn readKey(a: *Auth, ui: *Ui, options: Options, def: *const auth.Definition) ![]
 fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
     const cfg = if (options.id) |id| cfg: {
         const def = auth.find(id) orelse {
-            try ui.err.print("cinnamon: unknown provider \"{s}\"\n", .{id});
+            try ui.err.print("sairen: unknown provider \"{s}\"\n", .{id});
             try ui.err.flush();
             return 2;
         };
@@ -305,17 +308,30 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
     if (std.mem.eql(u8, cfg.id, antigravity.id)) return agyModels(a, ui, options.levels);
     if (std.mem.eql(u8, cfg.id, vibe_acp.id)) return vibeModels(a, ui, options.levels);
     const value = try a.fetchJson(cfg.models_url, .{ .headers = cfg.headers, .user_agent = cfg.user_agent });
+    // Nexus Auto is a routing choice, not necessarily in the model list.
+    const nexus = std.mem.eql(u8, cfg.id, "fireworks-nexus") and !options.decision;
     var count: usize = 0;
+    if (nexus) {
+        try ui.out.writeAll(if (options.levels) "auto\t\n" else "auto\n");
+        count += 1;
+    }
     if (value == .object) {
         for ([_][]const u8{ "data", "models" }) |field| {
             const list = value.object.get(field) orelse continue;
             if (list != .array) continue;
             for (list.array.items) |item| {
                 const id = auth.getString(item, "id") orelse auth.getString(item, "slug") orelse auth.getString(item, "name") orelse continue;
+                if (nexus and std.mem.eql(u8, id, "auto")) continue;
                 // Go's catalog also lists decision and embedding models,
                 // and it says which is which. Neither can hold a
-                // conversation, so neither belongs in a model picker.
-                if (std.mem.eql(u8, cfg.id, "opencode-go")) if (auth.getString(item, "type")) |kind| {
+                // conversation, so neither belongs in the LLM picker;
+                // `--sairen-decision` asks for the decision ones instead.
+                const is_go = std.mem.eql(u8, cfg.id, "opencode-go");
+                if (options.decision) {
+                    if (!is_go) continue;
+                    const kind = auth.getString(item, "type") orelse continue;
+                    if (!std.mem.eql(u8, kind, "decision")) continue;
+                } else if (is_go) if (auth.getString(item, "type")) |kind| {
                     if (!std.mem.eql(u8, kind, "chat")) continue;
                 };
                 if (options.levels) {
@@ -328,7 +344,8 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
     }
     try ui.out.flush();
     if (count == 0) {
-        try ui.err.print("cinnamon: {s} listed no models\n", .{cfg.models_url});
+        if (options.decision) return 0;
+        try ui.err.print("sairen: {s} listed no models\n", .{cfg.models_url});
         try ui.err.flush();
         return 1;
     }

@@ -39,7 +39,7 @@ pub fn install() void {
     };
     for (fatal, &before) |sig, *old| {
         posix.sigaction(sig, &crash, old);
-        // Whoever started cinnamon can have a signal ignored, as shells do
+        // Whoever started sairen can have a signal ignored, as shells do
         // with QUIT for background jobs, and then it isn't fatal.
         if (old.handler.handler == posix.SIG.IGN) posix.sigaction(sig, old, null);
     }

@@ -59,7 +59,16 @@ const Op = enum {
     mesh,
     import,
     transform,
+    apply_transform,
+    clear_transform,
+    join,
+    origin,
+    remove,
+    separate,
+    convert,
+    make_single_user,
     parent,
+    parent_clear,
     keyframe,
     constraint,
     fcurve,
@@ -102,8 +111,8 @@ fn checkOptions(op: Op, raw: Value) !void {
         .cylinder => &.{ "radius", "depth", "segments" },
         .cone => &.{ "radius", "radius2", "depth", "segments" },
         .torus => &.{ "radius", "minor_radius", "segments", "rings" },
-        .extrude => &.{ "face", "distance" },
-        .inset => &.{ "face", "distance", "even" },
+        .extrude => &.{ "face", "faces", "region", "distance" },
+        .inset => &.{ "face", "faces", "region", "distance", "even" },
         .bevel => &.{"distance"},
         .subdivide => &.{},
         .merge => &.{"vertices"},
@@ -112,8 +121,16 @@ fn checkOptions(op: Op, raw: Value) !void {
         .mirror => &.{"axis"},
         .weld => &.{"distance"},
         .solidify => &.{"thickness"},
-        .triangulate => &.{ "quad_method", "min_vertices" },
+        .triangulate => &.{ "quad_method", "ngon_method", "min_vertices" },
         .subdivision => &.{"levels"},
+        .apply_transform, .clear_transform => &.{ "location", "rotation", "scale" },
+        .join => &.{"objects"},
+        .origin => &.{ "mode", "point" },
+        .remove => &.{},
+        .convert => &.{} ,
+        .make_single_user => &.{},
+        .parent_clear => &.{"mode"},
+        .separate => &.{"ids"},
         else => return,
     };
     for (raw.object.keys()) |key| {
@@ -142,6 +159,18 @@ const Step = struct {
         shrinkwrap: struct { target: *Object, options: shrinkwrap.Options },
         instances: *Object,
     },
+};
+const OriginOptions = struct {
+    mode: enum { geometry, geometry_to_origin, surface_mass, volume_mass, cursor },
+    point: ?Vec = null,
+};
+const ParentClearOptions = struct {
+    mode: enum { clear, keep_transform, clear_inverse },
+};
+const ApplyOptions = struct {
+    location: bool = true,
+    rotation: bool = true,
+    scale: bool = true,
 };
 const Patch = struct {
     location: ?Vec = null,
@@ -344,6 +373,552 @@ pub const Scene = struct {
         try material.validate();
     }
 
+    /// Bake selected transform components into the authored mesh (and
+    /// shape keys), resetting them on the object. Direct children keep
+    /// their world placement through an adjusted local matrix.
+    fn applyTransform(self: *Scene, obj: *Object, opts: ApplyOptions) !void {
+        const a = self.arena;
+        if (obj.transform.matrix != null) return error.MixedTransform;
+        if (obj.keys.items.len != 0 or obj.strips != null or obj.drivers.items.len != 0 or obj.constraints.items.len != 0)
+            return error.AnimatedTransform;
+        if (obj.body != null) return error.ConflictingBodyTransform;
+        var it = self.objects.valueIterator();
+        while (it.next()) |entry| {
+            if (entry.* != obj and entry.*.data == obj.data) return error.SharedData;
+        }
+        var next = obj.transform;
+        if (opts.location) next.location = .{ 0, 0, 0 };
+        if (opts.rotation) {
+            next.rotation = .{ 0, 0, 0 };
+            next.quaternion = null;
+        }
+        if (opts.scale) next.scale = .{ 1, 1, 1 };
+        const old = try tr.local(obj.transform);
+        const new = try tr.local(next);
+        const delta = tr.mul(try tr.inverse(new), old);
+        // Children are compensated before the parent basis changes.
+        it = self.objects.valueIterator();
+        while (it.next()) |entry| {
+            const child = entry.*;
+            if (child.parent != obj) continue;
+            if (child.keys.items.len != 0 or child.strips != null or child.drivers.items.len != 0 or child.constraints.items.len != 0)
+                return error.AnimatedTransform;
+            const compensated = tr.mul(tr.mul(try tr.inverse(new), old), try tr.local(child.transform));
+            child.transform = .{ .matrix = compensated };
+            child.world_cache = null;
+            child.cached = null;
+        }
+        obj.data.base = try tr.transformed(a, obj.data.base, delta);
+        for (obj.data.shapes.items) |*shape| {
+            const verts = try a.alloc(Vec, shape.vertices.len);
+            for (verts, shape.vertices) |*dst, src| dst.* = tr.point(delta, src);
+            shape.vertices = verts;
+        }
+        obj.transform = next;
+        obj.world_cache = null;
+        obj.cached = null;
+    }
+
+    /// Reset selected transform components to identity without touching
+    /// the authored mesh; children follow the new world placement.
+    /// Keyed channels still override the cleared basis when sampled.
+    fn clearTransform(self: *Scene, obj: *Object, opts: ApplyOptions) !void {
+        if (obj.transform.matrix != null) return error.MixedTransform;
+        if (obj.body != null) return error.ConflictingBodyTransform;
+        if (opts.location) obj.transform.location = .{ 0, 0, 0 };
+        if (opts.rotation) {
+            obj.transform.rotation = .{ 0, 0, 0 };
+            if (obj.transform.quaternion != null) obj.transform.quaternion = .{ 1, 0, 0, 0 };
+        }
+        if (opts.scale) obj.transform.scale = .{ 1, 1, 1 };
+        _ = try tr.local(obj.transform);
+        self.invalidateWorlds(obj);
+    }
+
+    /// Join other objects' authored meshes into the target at frame 1,
+    /// in listed order, then remove them. Their evaluation steps are
+    /// discarded with them (Blender does not apply them); the target's
+    /// steps stay. Attributes union by name and domain with zero fill.
+    fn join(self: *Scene, target: *Object, ids: []const Id) !void {
+        const a = self.arena;
+        if (ids.len == 0) return error.InvalidSelection;
+        var others: std.ArrayList(*Object) = .empty;
+        for (ids) |id| {
+            const obj = try self.get(id);
+            if (obj == target) return error.InvalidSelection;
+            for (others.items) |seen| if (seen == obj) return error.InvalidSelection;
+            try others.append(a, obj);
+        }
+        const joined = others.items;
+        for (joined) |obj| {
+            if (obj.body != null or target.body != null) return error.ConflictingBodyTransform;
+            if (obj.data.shapes.items.len != 0 or target.data.shapes.items.len != 0) return error.JoinShapeKeys;
+            if (!std.meta.eql(obj.surface, target.surface)) return error.JoinMaterialMismatch;
+        }
+        // Nothing that stays may reference an object being removed.
+        var it = self.objects.valueIterator();
+        while (it.next()) |entry| {
+            const obj = entry.*;
+            var stays = obj == target;
+            for (joined) |other| if (obj == other) {
+                stays = false;
+            };
+            if (!stays and obj != target) {
+                var is_joined = false;
+                for (joined) |other| if (obj == other) {
+                    is_joined = true;
+                };
+                if (!is_joined) stays = true;
+            }
+            if (!stays) continue;
+            for (joined) |other| {
+                if (obj.parent == other) return error.JoinReferenced;
+                for (obj.constraints.items) |c| if (c.target == other) return error.JoinReferenced;
+                for (obj.steps.items) |step| {
+                    const refs = switch (step.action) {
+                        .boolean => |params| params.other == other,
+                        .shrinkwrap => |params| params.target == other,
+                        .instances => |points| points == other,
+                        else => false,
+                    };
+                    if (refs) return error.JoinReferenced;
+                }
+            }
+        }
+        const parts = try a.alloc(Mesh, joined.len + 1);
+        parts[0] = target.data.base;
+        const target_world = try target.world(1);
+        const inverse = try tr.inverse(target_world);
+        for (joined, parts[1..]) |obj, *part| {
+            part.* = try tr.transformed(a, obj.data.base, tr.mul(inverse, try obj.world(1)));
+        }
+        var vertex_count: usize = 0;
+        var face_count: usize = 0;
+        var corner_count: usize = 0;
+        var edge_count: usize = 0;
+        var any_uv = false;
+        for (parts) |part| {
+            vertex_count += part.vertices.len;
+            face_count += part.faces.len;
+            edge_count += part.edges.len;
+            for (part.faces) |f| corner_count += f.len;
+            any_uv = any_uv or part.uvs != null;
+        }
+        const vertices = try a.alloc(Vec, vertex_count);
+        const faces = try a.alloc(mesh.Face, face_count);
+        const edges = try a.alloc(mesh.Edge, edge_count);
+        const uvs = if (any_uv) try a.alloc(mesh.UV, corner_count) else null;
+        if (uvs) |values| for (values) |*v| {
+            v.* = .{ 0, 0 };
+        };
+        const Accum = struct { name: []const u8, domain: @TypeOf(@as(mesh.Attribute, undefined).domain), values: []f64 };
+        var names: std.ArrayList(Accum) = .empty;
+        for (parts) |part| if (part.attributes) |attrs| for (attrs) |attr| {
+            var found = false;
+            for (names.items) |old| if (old.domain == attr.domain and std.mem.eql(u8, old.name, attr.name)) {
+                found = true;
+            };
+            if (!found) {
+                const values = try a.alloc(f64, switch (attr.domain) {
+                    .point => vertex_count,
+                    .face => face_count,
+                    .corner => corner_count,
+                });
+                @memset(values, 0);
+                try names.append(a, .{ .name = attr.name, .domain = attr.domain, .values = values });
+            }
+        };
+        var vo: usize = 0;
+        var fo: usize = 0;
+        var co: usize = 0;
+        var eo: usize = 0;
+        for (parts) |part| {
+            @memcpy(vertices[vo..][0..part.vertices.len], part.vertices);
+            for (part.faces, 0..) |f, fi| {
+                const out = try a.alloc(u32, f.len);
+                for (f, out) |old, *new| new.* = old + @as(u32, @intCast(vo));
+                faces[fo + fi] = out;
+            }
+            for (part.edges, 0..) |e, ei| edges[eo + ei] = .{ e[0] + @as(u32, @intCast(vo)), e[1] + @as(u32, @intCast(vo)) };
+            var part_corners: usize = 0;
+            for (part.faces) |f| part_corners += f.len;
+            if (uvs != null and part.uvs != null) @memcpy(uvs.?[co..][0..part_corners], part.uvs.?);
+            if (part.attributes) |attrs| for (attrs) |attr| {
+                for (names.items) |*out| {
+                    if (out.domain != attr.domain or !std.mem.eql(u8, out.name, attr.name)) continue;
+                    const offset = switch (attr.domain) {
+                        .point => vo,
+                        .face => fo,
+                        .corner => co,
+                    };
+                    @memcpy(out.values[offset..][0..attr.values.len], attr.values);
+                }
+            };
+            vo += part.vertices.len;
+            fo += part.faces.len;
+            co += part_corners;
+            eo += part.edges.len;
+        }
+        var merged: Mesh = .{ .vertices = vertices, .faces = faces, .edges = edges, .uvs = uvs };
+        if (names.items.len != 0) {
+            const attrs = try a.alloc(mesh.Attribute, names.items.len);
+            for (names.items, attrs) |accum, *attr| attr.* = .{ .name = accum.name, .domain = accum.domain, .values = accum.values };
+            merged.attributes = attrs;
+        }
+        merged = try mesh.validate(a, merged);
+        // Detach if another object shares the target data block.
+        it = self.objects.valueIterator();
+        var shared = false;
+        while (it.next()) |entry| {
+            if (entry.* != target and entry.*.data == target.data) shared = true;
+        }
+        if (shared) {
+            const fresh = try a.create(Data);
+            fresh.* = .{ .base = merged };
+            target.data = fresh;
+        } else target.data.base = merged;
+        target.cached = null;
+        for (ids) |id| {
+            _ = self.objects.remove(id);
+            for (self.order.items, 0..) |name, i| if (std.mem.eql(u8, name, id)) {
+                _ = self.order.orderedRemove(i);
+                break;
+            };
+        }
+        var keys: std.ArrayList(Id) = .empty;
+        var key_it = self.collections.keyIterator();
+        while (key_it.next()) |key| try keys.append(a, key.*);
+        for (keys.items) |name| {
+            const members = self.collections.get(name).?;
+            var kept: std.ArrayList(Id) = .empty;
+            for (members) |member| {
+                var removed = false;
+                for (ids) |id| if (std.mem.eql(u8, member, id)) {
+                    removed = true;
+                };
+                if (!removed) try kept.append(a, member);
+            }
+            try self.collections.put(a, name, kept.items);
+        }
+    }
+
+    fn centerOf(m: Mesh, mode: @TypeOf(@as(OriginOptions, undefined).mode)) !Vec {
+        switch (mode) {
+            .geometry, .geometry_to_origin => {
+                var sum: Vec = .{ 0, 0, 0 };
+                for (m.vertices) |v| for (0..3) |j| {
+                    sum[j] += v[j];
+                };
+                const n: f64 = @floatFromInt(m.vertices.len);
+                return .{ sum[0] / n, sum[1] / n, sum[2] / n };
+            },
+            .surface_mass, .volume_mass => {
+                var total: f64 = 0;
+                var accum: Vec = .{ 0, 0, 0 };
+                for (m.faces) |f| {
+                    if (f.len < 3) continue;
+                    const a = m.vertices[f[0]];
+                    for (1..f.len - 1) |i| {
+                        const b = m.vertices[f[i]];
+                        const c = m.vertices[f[i + 1]];
+                        const u = [3]f64{ b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+                        const v = [3]f64{ c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+                        const cr = [3]f64{ u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0] };
+                        if (mode == .surface_mass) {
+                            const area = 0.5 * @sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+                            total += area;
+                            for (0..3) |j| accum[j] += area * (a[j] + b[j] + c[j]) / 3;
+                        } else {
+                            const vol = (a[0] * (b[1] * c[2] - b[2] * c[1]) +
+                                a[1] * (b[2] * c[0] - b[0] * c[2]) +
+                                a[2] * (b[0] * c[1] - b[1] * c[0])) / 6;
+                            total += vol;
+                            for (0..3) |j| accum[j] += vol * (a[j] + b[j] + c[j]) / 4;
+                        }
+                    }
+                }
+                if (total == 0) return if (mode == .surface_mass) error.ZeroArea else error.ZeroVolume;
+                return .{ accum[0] / total, accum[1] / total, accum[2] / total };
+            },
+            .cursor => unreachable,
+        }
+    }
+
+    fn invalidateWorlds(self: *Scene, root: *Object) void {
+        var it = self.objects.valueIterator();
+        while (it.next()) |entry| {
+            var cursor: ?*Object = entry.*;
+            while (cursor) |o| : (cursor = o.parent) {
+                if (o == root) {
+                    entry.*.world_cache = null;
+                    entry.*.cached = null;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn parentClear(self: *Scene, obj: *Object, opts: ParentClearOptions) !void {
+        // No parent: every mode is a no-op. This transform model has
+        // no parent-inverse slot (direct parenting composes the
+        // parent's world with the authored local transform), so
+        // clearing the inverse is also a no-op that keeps the parent.
+        if (obj.parent == null or opts.mode == .clear_inverse) return;
+        if (opts.mode == .keep_transform) {
+            if (obj.body != null) return error.ConflictingBodyTransform;
+            if (obj.keys.items.len != 0 or obj.strips != null or obj.drivers.items.len != 0 or obj.constraints.items.len != 0)
+                return error.AnimatedTransform;
+            obj.transform = try tr.decompose(try obj.world(1), obj.transform);
+        }
+        obj.parent = null;
+        self.invalidateWorlds(obj);
+    }
+
+    /// Give the object its own copy of shared mesh data; a sole user
+    /// is left untouched. Only the authored mesh (base and shape
+    /// keys) is unlinked, matching the reference's obdata category.
+    fn makeSingleUser(self: *Scene, obj: *Object) !void {
+        var it = self.objects.valueIterator();
+        while (it.next()) |entry| {
+            if (entry.* != obj and entry.*.data == obj.data) break;
+        } else return;
+        const fresh = try self.arena.create(Data);
+        fresh.* = .{ .base = obj.data.base, .shapes = try obj.data.shapes.clone(self.arena) };
+        obj.data = fresh;
+    }
+
+    fn setOrigin(self: *Scene, obj: *Object, opts: OriginOptions) !void {
+        const a = self.arena;
+        if (obj.transform.matrix != null) return error.MixedTransform;
+        if (obj.keys.items.len != 0 or obj.strips != null or obj.drivers.items.len != 0 or obj.constraints.items.len != 0)
+            return error.AnimatedTransform;
+        if (obj.body != null) return error.ConflictingBodyTransform;
+        if (opts.mode != .cursor and obj.data.base.vertices.len == 0) return;
+        const center = if (opts.mode == .cursor)
+            (opts.point orelse return error.MissingPoint)
+        else
+            try centerOf(obj.data.base, opts.mode);
+        // Detach shared data before rewriting the base mesh.
+        var shared_it = self.objects.valueIterator();
+        var shared = false;
+        while (shared_it.next()) |entry| if (entry.* != obj and entry.*.data == obj.data) {
+            shared = true;
+        };
+        if (shared) {
+            const fresh = try a.create(Data);
+            fresh.* = .{ .base = obj.data.base, .shapes = try obj.data.shapes.clone(a) };
+            obj.data = fresh;
+        }
+        if (opts.mode == .geometry_to_origin) {
+            const shift = try tr.local(.{ .location = .{ -center[0], -center[1], -center[2] } });
+            obj.data.base = try tr.transformed(a, obj.data.base, shift);
+            for (obj.data.shapes.items) |*shape| {
+                const verts = try a.alloc(Vec, shape.vertices.len);
+                for (verts, shape.vertices) |*dst, src| dst.* = tr.point(shift, src);
+                shape.vertices = verts;
+            }
+            obj.cached = null;
+            return;
+        }
+        const goal = if (opts.mode == .cursor) center else tr.point(try obj.world(1), center);
+        const parent_world = if (obj.parent) |p| try p.world(1) else try tr.local(.{});
+        var next = obj.transform;
+        next.location = tr.point(try tr.inverse(parent_world), goal);
+        const old = try tr.local(obj.transform);
+        const new = try tr.local(next);
+        const delta = tr.mul(try tr.inverse(new), old);
+        var it = self.objects.valueIterator();
+        while (it.next()) |entry| {
+            const child = entry.*;
+            if (child.parent != obj) continue;
+            if (child.keys.items.len != 0 or child.strips != null or child.drivers.items.len != 0 or child.constraints.items.len != 0)
+                return error.AnimatedTransform;
+            child.transform = .{ .matrix = tr.mul(delta, try tr.local(child.transform)) };
+            child.world_cache = null;
+            child.cached = null;
+        }
+        obj.data.base = try tr.transformed(a, obj.data.base, delta);
+        for (obj.data.shapes.items) |*shape| {
+            const verts = try a.alloc(Vec, shape.vertices.len);
+            for (verts, shape.vertices) |*dst, src| dst.* = tr.point(delta, src);
+            shape.vertices = verts;
+        }
+        obj.transform = next;
+        obj.world_cache = null;
+        obj.cached = null;
+    }
+
+    fn eraseObjects(self: *Scene, ids: []const Id) !void {
+        const a = self.arena;
+        for (ids) |id| {
+            _ = self.objects.remove(id);
+            for (self.order.items, 0..) |name, i| if (std.mem.eql(u8, name, id)) {
+                _ = self.order.orderedRemove(i);
+                break;
+            };
+        }
+        var keys: std.ArrayList(Id) = .empty;
+        var key_it = self.collections.keyIterator();
+        while (key_it.next()) |key| try keys.append(a, key.*);
+        for (keys.items) |name| {
+            const members = self.collections.get(name).?;
+            var kept: std.ArrayList(Id) = .empty;
+            for (members) |member| {
+                var removed = false;
+                for (ids) |id| if (std.mem.eql(u8, member, id)) {
+                    removed = true;
+                };
+                if (!removed) try kept.append(a, member);
+            }
+            try self.collections.put(a, name, kept.items);
+        }
+    }
+
+    fn removeObject(self: *Scene, id: Id, obj: *Object) !void {
+        var it = self.objects.valueIterator();
+        while (it.next()) |entry| {
+            const other = entry.*;
+            if (other == obj) continue;
+            for (other.constraints.items) |c| if (c.target == obj) return error.ObjectReferenced;
+            for (other.steps.items) |step| {
+                const refs = switch (step.action) {
+                    .boolean => |params| params.other == obj,
+                    .shrinkwrap => |params| params.target == obj,
+                    .instances => |points| points == obj,
+                    else => false,
+                };
+                if (refs) return error.ObjectReferenced;
+            }
+        }
+        // Like Blender's delete, children become roots and keep their
+        // authored local transform (their world placement changes).
+        it = self.objects.valueIterator();
+        while (it.next()) |entry| {
+            const child = entry.*;
+            if (child.parent != obj) continue;
+            child.parent = null;
+            child.world_cache = null;
+            child.cached = null;
+        }
+        try self.eraseObjects(&.{id});
+    }
+
+    fn separate(self: *Scene, id: Id, obj: *Object, ids: []const Id) !void {
+        const a = self.arena;
+        if (obj.data.shapes.items.len != 0) return error.SeparateShapeKeys;
+        if (obj.body != null) return error.ConflictingBodyTransform;
+        const base = try mesh.validate(a, obj.data.base);
+        const none = std.math.maxInt(u32);
+        const parent = try a.alloc(u32, base.vertices.len);
+        for (parent, 0..) |*p, i| p.* = @intCast(i);
+        const find = struct {
+            fn root(parents: []u32, x: u32) u32 {
+                var r = x;
+                while (parents[r] != r) r = parents[r];
+                var c = x;
+                while (parents[c] != r) {
+                    const next = parents[c];
+                    parents[c] = r;
+                    c = next;
+                }
+                return r;
+            }
+        }.root;
+        for (base.edges) |e| {
+            const ra = find(parent, e[0]);
+            const rb = find(parent, e[1]);
+            if (ra != rb) parent[@max(ra, rb)] = @min(ra, rb);
+        }
+        var roots: std.ArrayList(u32) = .empty;
+        for (0..base.vertices.len) |i| {
+            const r = find(parent, @intCast(i));
+            if (std.mem.indexOfScalar(u32, roots.items, r) == null) try roots.append(a, r);
+        }
+        std.mem.sort(u32, roots.items, {}, std.sort.asc(u32));
+        if (ids.len + 1 != roots.items.len) return error.PartCountMismatch;
+        if (roots.items.len == 1) return;
+        const offsets = try a.alloc(u32, base.faces.len + 1);
+        offsets[0] = 0;
+        for (base.faces, 0..) |f, i| offsets[i + 1] = offsets[i] + @as(u32, @intCast(f.len));
+        const parts = try a.alloc(Mesh, roots.items.len);
+        for (roots.items, parts) |root, *part| {
+            const remap = try a.alloc(u32, base.vertices.len);
+            @memset(remap, none);
+            var verts: std.ArrayList(Vec) = .empty;
+            for (base.vertices, 0..) |v, i| if (find(parent, @intCast(i)) == root) {
+                remap[i] = @intCast(verts.items.len);
+                try verts.append(a, v);
+            };
+            var faces: std.ArrayList(mesh.Face) = .empty;
+            var corners: std.ArrayList(u32) = .empty;
+            const Attrs = struct { point: ?usize = null };
+            _ = Attrs;
+            for (base.faces, 0..) |f, fi| {
+                if (find(parent, f[0]) != root) continue;
+                const out = try a.alloc(u32, f.len);
+                for (f, out) |old, *new| new.* = remap[old];
+                try faces.append(a, out);
+                for (0..f.len) |j| try corners.append(a, offsets[fi] + @as(u32, @intCast(j)));
+            }
+            var edges: std.ArrayList(mesh.Edge) = .empty;
+            for (base.edges) |e| if (find(parent, e[0]) == root) {
+                try edges.append(a, .{ remap[e[0]], remap[e[1]] });
+            };
+            var out_mesh: Mesh = .{ .vertices = verts.items, .faces = faces.items, .edges = edges.items };
+            if (base.uvs) |uvs| {
+                const values = try a.alloc(mesh.UV, corners.items.len);
+                for (corners.items, values) |src, *dst| dst.* = uvs[src];
+                out_mesh.uvs = values;
+            }
+            if (base.attributes) |attrs| {
+                const out_attrs = try a.alloc(mesh.Attribute, attrs.len);
+                for (attrs, out_attrs) |attr, *out| {
+                    const values = try a.alloc(f64, switch (attr.domain) {
+                        .point => verts.items.len,
+                        .face => faces.items.len,
+                        .corner => corners.items.len,
+                    });
+                    switch (attr.domain) {
+                        .point => for (base.vertices, 0..) |_, i| if (remap[i] != none) {
+                            values[remap[i]] = attr.values[i];
+                        },
+                        .face => {
+                            var slot: usize = 0;
+                            for (base.faces, 0..) |f, fi| if (find(parent, f[0]) == root) {
+                                values[slot] = attr.values[fi];
+                                slot += 1;
+                            };
+                        },
+                        .corner => for (corners.items, values) |src, *dst| {
+                            dst.* = attr.values[src];
+                        },
+                    }
+                    out.* = .{ .name = attr.name, .domain = attr.domain, .values = values };
+                }
+                out_mesh.attributes = out_attrs;
+            }
+            part.* = try mesh.validate(a, out_mesh);
+        }
+        // Detach shared data, then hand each extra part a duplicated object.
+        var shared_it = self.objects.valueIterator();
+        var shared = false;
+        while (shared_it.next()) |entry| if (entry.* != obj and entry.*.data == obj.data) {
+            shared = true;
+        };
+        if (shared) {
+            const fresh = try a.create(Data);
+            fresh.* = .{ .base = parts[0] };
+            obj.data = fresh;
+        } else obj.data.base = parts[0];
+        obj.cached = null;
+        for (ids, parts[1..]) |new_id, part| {
+            try self.duplicate(new_id, id, false);
+            const copy = try self.get(new_id);
+            copy.data.base = part;
+            copy.cached = null;
+        }
+    }
+
     fn duplicate(self: *Scene, id: Id, source: Id, linked: bool) !void {
         const original = try self.get(source);
         try self.add(id, original.data.base);
@@ -472,7 +1047,46 @@ pub const Scene = struct {
                     try formats.decode(a, fmt.?, bytes);
                 try self.add(id, decoded);
             },
+            .join => {
+                const opts = try decode(struct { objects: []const Id }, a, body);
+                try self.join(try self.get(id), opts.objects);
+            },
+            .origin => {
+                const opts = try decode(OriginOptions, a, body);
+                try self.setOrigin(try self.get(id), opts);
+            },
+            .remove => {
+                _ = try decode(struct {}, a, body);
+                try self.removeObject(id, try self.get(id));
+            },
+            .separate => {
+                const opts = try decode(struct { ids: []const Id = &.{} }, a, body);
+                try self.separate(id, try self.get(id), opts.ids);
+            },
+            .convert => {
+                _ = try decode(struct {}, a, body);
+                const obj = try self.get(id);
+                if (obj.body != null) return error.ConflictingBodyTransform;
+                const baked = try obj.evaluated(self, 1, 0);
+                const fresh = try a.create(Data);
+                fresh.* = .{ .base = baked };
+                obj.data = fresh;
+                obj.steps.clearRetainingCapacity();
+                obj.cached = null;
+            },
+            .make_single_user => {
+                _ = try decode(struct {}, a, body);
+                try self.makeSingleUser(try self.get(id));
+            },
             .transform => try (try self.get(id)).patch(try decode(Patch, a, body)),
+            .apply_transform => {
+                const opts = try decode(ApplyOptions, a, body);
+                try self.applyTransform(try self.get(id), opts);
+            },
+            .clear_transform => {
+                const opts = try decode(ApplyOptions, a, body);
+                try self.clearTransform(try self.get(id), opts);
+            },
             .keyframe => {
                 const obj = try self.get(id);
                 if (obj.transform.matrix != null) return error.MixedTransform;
@@ -531,6 +1145,10 @@ pub const Scene = struct {
                 const obj = try self.get(id);
                 obj.color = args.color;
                 obj.surface = args.surface;
+            },
+            .parent_clear => {
+                const opts = try decode(ParentClearOptions, a, body);
+                try self.parentClear(try self.get(id), opts);
             },
             .parent => {
                 const args = try decode(struct { parent: Id }, a, body);

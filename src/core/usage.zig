@@ -1,4 +1,4 @@
-//! Provider-reported token counts and the `cmn usage` report.
+//! Provider-reported token counts and the `srn usage` report.
 //!
 //! Input includes cache reads and writes, and output includes reasoning
 //! where the provider reports those subsets. A missing count stays null:
@@ -276,7 +276,7 @@ fn runInner(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.
         readDir(gpa, arena, io, dir, now, &report) catch |e| switch (e) {
             error.OutOfMemory => return e,
             else => {
-                try err.print("{s}cinnamon: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
+                try err.print("{s}sairen: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
                 try err.flush();
                 return 1;
             },
@@ -284,7 +284,7 @@ fn runInner(gpa: Allocator, arena: Allocator, io: Io, out: *Io.Writer, err: *Io.
     } else |e| switch (e) {
         error.FileNotFound => {},
         else => {
-            try err.print("{s}cinnamon: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
+            try err.print("{s}sairen: usage history couldn't be read ({t}): {s}\n", .{ indent, e, path });
             try err.flush();
             return 1;
         },
@@ -376,17 +376,17 @@ fn writeText(arena: Allocator, w: *Io.Writer, path: []const u8, report: *const R
         try w.writeAll(
             \\No usage recorded yet.
             \\
-            \\cinnamon records provider-reported token counts after completed model
+            \\sairen records provider-reported token counts after completed model
             \\responses. Complete a model response first; earlier work isn't
             \\backfilled, and
-            \\CINNAMON_TRACE=0 or trace off in settings disables recording.
+            \\SAIREN_TRACE=0 or trace off in settings disables recording.
             \\
         );
         try notes(arena, w, path, report, false);
         return;
     }
 
-    try w.writeAll("Token usage recorded by cinnamon\n\n");
+    try w.writeAll("Token usage recorded by sairen\n\n");
     try table(arena, w, "", &.{
         .{ .label = "last 24 hours", .all = &report.last_day },
         .{ .label = "last 7 days", .all = &report.last_week },
@@ -524,7 +524,7 @@ pub fn writePlansLive(arena: Allocator, w: *Io.Writer, list: []const plans.Plan,
     return writePlansInner(arena, w, list, now_ms, true, pending);
 }
 
-/// Plain-text plan limits for `cmn usage --plans` (no transcript ink bytes).
+/// Plain-text plan limits for `srn usage --plans` (no transcript ink bytes).
 pub fn writePlansText(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64) !void {
     return writePlansInner(arena, w, list, now_ms, false, null);
 }
@@ -926,7 +926,7 @@ fn notes(arena: Allocator, w: *Io.Writer, path: []const u8, report: *const Repor
         try w.print("Skipped {d} incomplete or malformed record(s).\n", .{report.skipped});
     if (report.unreadable > 0)
         try w.print("Couldn't read {d} usage file(s).\n", .{report.unreadable});
-    try w.print("Local history: {s}\nThis is cinnamon's recorded token use, not a provider's remaining quota.\n", .{try clean(arena, path)});
+    try w.print("Local history: {s}\nThis is sairen's recorded token use, not a provider's remaining quota.\n", .{try clean(arena, path)});
 }
 
 fn table(arena: Allocator, w: *Io.Writer, label_header: []const u8, rows: []const Row) !void {

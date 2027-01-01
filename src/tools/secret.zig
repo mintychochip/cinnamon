@@ -15,7 +15,7 @@ const max_value = 64 * 1024;
 const max_line = 2048;
 pub const usage = "m.secret search WORD... | m.secret save NAME[=SOURCE] [--to ENVFILE] [--replace] | m.secret run NAME[=SOURCE]... -- COMMAND [ARG ...] | m.secret list";
 /// How a key saved by `m.secret` is filed in the desktop keyring.
-const service = "cinnamon";
+const service = "sairen";
 
 const Fetch = struct {
     arena: Allocator,
@@ -50,7 +50,7 @@ const Fetch = struct {
 
     fn folders(f: Fetch) ![]const Str {
         const cwd = try std.process.currentPathAlloc(f.io, f.arena);
-        const first = f.env.get("CINNAMON_AGENT_CWD") orelse cwd;
+        const first = f.env.get("SAIREN_AGENT_CWD") orelse cwd;
         return if (std.mem.eql(u8, cwd, first)) try f.arena.dupe(Str, &.{cwd}) else try f.arena.dupe(Str, &.{ cwd, first });
     }
 
@@ -120,7 +120,7 @@ const Fetch = struct {
     /// Without the agent's pipe nothing would hide the values, so the
     /// command doesn't run. A script may have pointed fd 3 at a file.
     fn report(f: Fetch, lines: Str) !void {
-        const refused = "m.secret can't reach cinnamon to hide the values, so it did nothing; use it directly in a script, with fd 3 untouched";
+        const refused = "m.secret can't reach sairen to hide the values, so it did nothing; use it directly in a script, with fd 3 untouched";
         const pipe: Io.File = .{ .handle = 3, .flags = .{ .nonblocking = false } };
         const stat = pipe.stat(f.io) catch return f.fail(refused, .{});
         if (stat.kind != .named_pipe) return f.fail(refused, .{});
@@ -349,7 +349,7 @@ const Fetch = struct {
     /// Into the desktop keyring, and read back to be sure. A locked one asks
     /// the user, for up to 30 seconds.
     fn keep(f: Fetch, name: Str, text: Str) !bool {
-        const label = try std.fmt.allocPrint(f.arena, "--label=Cinnamon: {s}", .{name});
+        const label = try std.fmt.allocPrint(f.arena, "--label=Sairen: {s}", .{name});
         var child = std.process.spawn(f.io, .{
             .argv = &.{ "timeout", "30", "secret-tool", "store", label, "service", service, "name", name },
             .environ_map = f.env,

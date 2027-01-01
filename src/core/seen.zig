@@ -1,10 +1,10 @@
-//! Files the model read through cinnamon's own tools, and what changed
+//! Files the model read through sairen's own tools, and what changed
 //! in them since. Another agent or an editor can move a file under the
 //! model; the next request it was going to make anyway then carries a
 //! diff of the lines it read, rather than spending a turn rereading.
 //!
 //! Only native reads (and a whole file the model wrote) start tracking,
-//! because a `cat` inside a script isn't something cinnamon can honestly
+//! because a `cat` inside a script isn't something sairen can honestly
 //! claim to know about. The worker that ran the tool reports a digest of
 //! the file as it then was, and the agent keeps a baseline only when the
 //! bytes it reads back match that digest: scripts can write to the
@@ -305,7 +305,7 @@ pub fn note(s: *Seen, arena: Allocator, cwd: Str) !?Str {
     const found = if (s.entries.items.len == 0) "" else try s.collect(arena, cwd);
     if (s.pending.items.len == 0 and found.len == 0) return null;
     const text = try std.mem.concat(arena, u8, &.{
-        "[cinnamon: files changed on disk since you read them. Trust this over what you read earlier; a diff below covers only the lines you read, with a little context.]\n",
+        "[sairen: files changed on disk since you read them. Trust this over what you read earlier; a diff below covers only the lines you read, with a little context.]\n",
         s.pending.items,
         found,
     });

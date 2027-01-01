@@ -14,12 +14,12 @@ from goal_evidence import Chat
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
-    with tempfile.TemporaryDirectory(prefix='cinnamon-goal-resume-') as root:
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+    with tempfile.TemporaryDirectory(prefix='sairen-goal-resume-') as root:
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith('CINNAMON_') and 'API_KEY' not in k and k != 'HF_TOKEN'}
-        env.update(CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   CINNAMON_GOAL_REVIEW='evidence', CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off',
+               if not k.startswith('SAIREN_') and 'API_KEY' not in k and k != 'HF_TOKEN'}
+        env.update(SAIREN_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+                   SAIREN_GOAL_REVIEW='evidence', SAIREN_DECIDER='off', SAIREN_CLASSIFY='off',
                    TERM='xterm-256color')
         server = HTTPServer(('127.0.0.1', 0), Chat)
         server.calls = 0
@@ -33,7 +33,7 @@ def main():
                            check=True, stdout=subprocess.DEVNULL)
             with pexpect.spawn(binary, subprocess_args, env=env, cwd=root,
                                dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask cinnamon')
+                proc.expect_exact('Ask sairen')
                 proc.delaybeforesend = None
                 proc.send('/goal Verify addition; Verify subtraction\r')
                 proc.expect_exact('Goal paused: evidence')
@@ -45,10 +45,10 @@ def main():
                 proc.send('/exit\r')
                 proc.expect(pexpect.EOF)
 
-            del env['CINNAMON_GOAL_REVIEW']
+            del env['SAIREN_GOAL_REVIEW']
             with pexpect.spawn(binary, ['--continue'], env=env, cwd=root,
                                dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask cinnamon')
+                proc.expect_exact('Ask sairen')
                 proc.delaybeforesend = None
                 proc.send('/goal\r')
                 proc.expect_exact('goal1 [stale]')
@@ -56,7 +56,7 @@ def main():
                 if server.calls != 2:
                     raise AssertionError(f'continue unexpectedly made chat calls: {server.calls}')
                 proc.send('/new\r')
-                proc.expect_exact('Ask cinnamon')
+                proc.expect_exact('Ask sairen')
                 proc.send('/goal\r')
                 proc.expect_exact('No goal.')
                 proc.send('/resume\r')
@@ -80,7 +80,7 @@ def main():
 
             with pexpect.spawn(binary, ['--continue'], env=env, cwd=root,
                                dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask cinnamon')
+                proc.expect_exact('Ask sairen')
                 proc.delaybeforesend = None
                 proc.send('/goal\r')
                 proc.expect_exact('No goal.')

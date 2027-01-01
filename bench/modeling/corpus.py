@@ -1,6 +1,6 @@
 """Offline smoke checks for trusted local models; not a sandbox or fidelity test.
 
-Example: python3 bench/modeling/corpus.py --binary zig-out/bin/cinnamon \
+Example: python3 bench/modeling/corpus.py --binary zig-out/bin/sairen \
     --clips --roundtrip ./fixtures
 
 IDs are 1-based in argument order, then sorted depth-first directory order.
@@ -216,7 +216,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--binary', required=True, help='local Cinnamon executable')
+    parser.add_argument('--binary', required=True, help='local Sairen executable')
     parser.add_argument('--limit', type=int, default=64, help='reject over this many models (default 64)')
     parser.add_argument('--depth', type=int, default=4, help='nested directories to visit (default 4)')
     parser.add_argument('--timeout', type=int, default=30, help='seconds per invocation (default 30)')

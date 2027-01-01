@@ -5,7 +5,7 @@ const std = @import("std");
 const tui = @import("tui");
 
 const christmas = [_]tui.Span{
-    .{ .text = "✦ Cinnamon", .style = .{ .fg = tui.colors.festive_green, .bold = true } },
+    .{ .text = "✦ Sairen", .style = .{ .fg = tui.colors.festive_green, .bold = true } },
     .{ .text = "  Merry Christmas", .style = .{ .fg = tui.colors.chart_red, .bold = true } },
 };
 
@@ -223,7 +223,7 @@ pub fn welcome(view: tui.View) !void {
             try fir(view.sub(x + width + 3, y, 7, 5));
         }
     } else {
-        const name = "✦ Cinnamon";
+        const name = "✦ Sairen";
         const x = (view.cols -| tui.textWidth(name)) / 2;
         try clear(view, x, y, tui.textWidth(name));
         _ = try view.text(x, y, name, .{ .fg = tui.colors.festive_green, .bold = true });
@@ -267,7 +267,7 @@ test "Christmas welcome fits its art to the pane" {
     defer canvas.deinit();
     for (wordmark) |line| try testing.expectEqual(tui.textWidth(wordmark[0]), tui.textWidth(line));
     for (small_wordmark) |line| try testing.expectEqual(tui.textWidth(small_wordmark[0]), tui.textWidth(line));
-    const text = "✦ Cinnamon";
+    const text = "✦ Sairen";
     for ([_]struct { cols: usize, rows: usize, y: usize, mark: usize, name: []const u8, village: bool }{
         .{ .cols = 1100, .rows = 40, .y = 10, .mark = 7, .name = wordmark[0], .village = true },
         .{ .cols = 104, .rows = 40, .y = 10, .mark = 7, .name = wordmark[0], .village = true },

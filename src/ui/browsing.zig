@@ -156,7 +156,7 @@ fn withoutValues(arena: Allocator, text: []const u8) ![]const u8 {
 }
 
 fn report(arena: Allocator, env: *const std.process.Environ.Map, fields: []const []const u8) void {
-    const depth = std.fmt.parseInt(u8, env.get("CINNAMON_AGENT_DEPTH") orelse "0", 10) catch 0;
+    const depth = std.fmt.parseInt(u8, env.get("SAIREN_AGENT_DEPTH") orelse "0", 10) catch 0;
     var out: std.ArrayList(u8) = .empty;
     out.print(arena, "browser\t{d}\t{d}", .{ linux.getpid(), depth }) catch return;
     for (fields) |field| {

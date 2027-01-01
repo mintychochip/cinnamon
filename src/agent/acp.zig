@@ -1,46 +1,48 @@
-//! `cmn acp`: an agent another program drives over the Agent Client
+//! `srn acp`: an agent another program drives over the Agent Client
 //! Protocol, such as Paseo or Zed. JSON-RPC, one message per line, on stdin
 //! and stdout. One process holds one conversation at a time.
 //!
-//! cinnamon is single-threaded and a turn blocks, so a forked child reads
+//! sairen is single-threaded and a turn blocks, so a forked child reads
 //! stdin. It signals a cancel before passing the line on: by the time the
 //! line is read here the signal has landed, so a cancel can neither be lost
 //! nor hit a later turn.
 
 const std = @import("std");
-const linux = @import("platform").linux;
-const posix = @import("platform").posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Writer = Io.Writer;
 const Value = std.json.Value;
-const auth = @import("../provider/auth.zig");
-const thinking = @import("../provider/thinking.zig");
-const compaction = @import("compact.zig");
-const goal_mod = @import("goal.zig");
-const interactive = @import("../ui/interactive.zig");
-const sandbox = @import("../tools/sandbox.zig");
-const modes = @import("../provider/modes.zig");
-const tools = @import("../tools/tools.zig");
+
+const linux = @import("platform").linux;
+const posix = @import("platform").posix;
 const tui = @import("tui");
-const undo = @import("../ui/undo.zig");
-const usage_mod = @import("../core/usage.zig");
-const plans = @import("../provider/plans.zig");
-const ask = @import("../ui/ask.zig");
-const change = @import("../tools/change.zig");
+
 const config_file = @import("../config/config.zig");
-const image = @import("../ui/image.zig");
+const plugins = @import("../config/plugins.zig");
+const Job = @import("../config/settings_job.zig").Job;
 const interrupt = @import("../core/interrupt.zig");
 const json = @import("../core/json.zig");
+const Trace = @import("../core/trace.zig");
+const usage_mod = @import("../core/usage.zig");
+const auth = @import("../provider/auth.zig");
+const modes = @import("../provider/modes.zig");
+const plans = @import("../provider/plans.zig");
+const thinking = @import("../provider/thinking.zig");
+const change = @import("../tools/change.zig");
+const sandbox = @import("../tools/sandbox.zig");
+const tools = @import("../tools/tools.zig");
+const ask = @import("../ui/ask.zig");
+const image = @import("../ui/image.zig");
+const interactive = @import("../ui/interactive.zig");
 const model_name = @import("../ui/model_name.zig");
-const orientation = @import("orientation.zig");
-const plugins = @import("../config/plugins.zig");
+const output = @import("../ui/output.zig");
 const reload = @import("../ui/reload.zig");
 const sessions = @import("../ui/sessions.zig");
+const undo = @import("../ui/undo.zig");
 const Agent = @import("agent.zig").Agent;
-const Job = @import("../config/settings_job.zig").Job;
-const output = @import("../ui/output.zig");
-const Trace = @import("../core/trace.zig");
+const compaction = @import("compact.zig");
+const goal_mod = @import("goal.zig");
+const orientation = @import("orientation.zig");
 
 const max_line = 64 * 1024 * 1024;
 const catalog_fresh_ms = 10 * std.time.ms_per_min;
@@ -136,7 +138,7 @@ fn stops(line: []const u8) bool {
     return isStop(head.method);
 }
 
-const ask_dir = "/tmp/cinnamon-ask-";
+const ask_dir = "/tmp/sairen-ask-";
 
 /// The answer to a question goes straight to the script waiting for it.
 /// The request's id names the script's reply path, so nothing is kept here.
@@ -300,7 +302,7 @@ pub const Server = struct {
             s.agent.newConversation();
             s.store.reset();
             try s.reply(id, "{}");
-        } else try s.fail(id, code.method, "cinnamon doesn't support that method");
+        } else try s.fail(id, code.method, "sairen doesn't support that method");
         return true;
     }
 
@@ -309,7 +311,7 @@ pub const Server = struct {
         try s.w.writeAll("{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true," ++
             "\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true}," ++
             "\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{\"close\":{}}}," ++
-            "\"agentInfo\":{\"name\":\"cinnamon\",\"title\":\"Cinnamon\"");
+            "\"agentInfo\":{\"name\":\"sairen\",\"title\":\"Sairen\"");
         try json.field(s.w, "version", s.version);
         try s.w.writeAll("},\"authMethods\":[]}");
         try s.close();
@@ -382,7 +384,7 @@ pub const Server = struct {
         s.fresh();
         const state = s.store.openForSwitch(arena, s.arena, wanted[0..@sizeOf(sessions.Id)].*) catch |err| return switch (err) {
             error.OutOfMemory => err,
-            error.InUse => s.fail(id, code.internal, "that session is open in another cinnamon"),
+            error.InUse => s.fail(id, code.internal, "that session is open in another sairen"),
             error.FileNotFound => s.fail(id, code.missing, "that session was never saved, or was cleaned up after 30 days"),
             else => s.fail(id, code.internal, "that session can't be read, or belongs to another directory"),
         };
@@ -527,7 +529,7 @@ pub const Server = struct {
         try s.pursue();
     }
 
-    /// Turns cinnamon starts by itself, until the goal is settled. They all
+    /// Turns sairen starts by itself, until the goal is settled. They all
     /// belong to the prompt that set it off, so a cancel pauses the goal.
     fn pursue(s: *Server) !void {
         while (s.goal.state == .active) {
@@ -561,7 +563,7 @@ pub const Server = struct {
         const tools_before = agent.tool_calls;
         if (origin == .goal and s.goal.turns > 1)
             try agent.out.emit(.{ .notice = try std.fmt.allocPrint(arena, "{s}: turn {d}", .{ s.goal.kind.title(), s.goal.turns }) });
-        const prompt_text = if (origin == .user) try s.goal.chat(arena, s.env, text) else text;
+        const prompt_text = if (origin == .user) try s.goal.userPrompt(arena, s.io, s.env, text) else text;
         var verification: @import("../core/completion.zig") = .{};
         if (origin == .verify) {
             agent.verification = &verification;
@@ -616,7 +618,7 @@ pub const Server = struct {
                 agent.newConversation();
                 s.goal.clear();
                 agent.out.clearTodo();
-                try s.say(if (kept) "Started fresh. The earlier conversation is saved: run cinnamon here and use /resume." else "Started fresh.");
+                try s.say(if (kept) "Started fresh. The earlier conversation is saved: run sairen here and use /resume." else "Started fresh.");
             },
             .diff => try s.showRows(arena, try s.history.?.diff(arena)),
             .undo => {
@@ -686,6 +688,11 @@ pub const Server = struct {
                 }) catch |err| return err;
                 try s.sayf(arena, "Mode: {s}", .{agent.config.mode.name()});
             },
+            .btw => {
+                if (args.len == 0) return s.say("Usage: /btw QUESTION");
+                const answer = try @import("../ui/btw.zig").askSync(arena, s.gpa, s.io, s.env, s.agent, @import("../ui/reload.zig").pin(&agent.config), args);
+                try s.say(answer);
+            },
             .context => try s.showContext(arena),
             .usage => try s.showUsage(arena),
             .extensions => {
@@ -705,11 +712,11 @@ pub const Server = struct {
                 try text.appendSlice(arena, "- `!command` Run a command yourself and share its output with the model\n- `.` Continue\n");
                 try s.say(text.items);
             },
-            .review => try s.say("Review subagent layers from a terminal: run cinnamon in this directory and use /review."),
-            .@"resume" => try s.say("Each saved conversation is its own agent here. To reopen one from the terminal, run cinnamon in this directory and use /resume."),
-            .login => try s.say("Sign in from a terminal on this machine with `cmn login`. New agents use it right away."),
-            .settings => try s.say("Change settings from a terminal on this machine: `cmn settings`, or /settings inside cinnamon. New agents pick them up."),
-            .reload => try s.say("Reload the agent from your client to restart it on the installed cinnamon."),
+            .review => try s.say("Review subagent layers from a terminal: run sairen in this directory and use /review."),
+            .@"resume" => try s.say("Each saved conversation is its own agent here. To reopen one from the terminal, run sairen in this directory and use /resume."),
+            .login => try s.say("Sign in from a terminal on this machine with `srn login`. New agents use it right away."),
+            .settings => try s.say("Change settings from a terminal on this machine: `srn settings`, or /settings inside sairen. New agents pick them up."),
+            .reload => try s.say("Reload the agent from your client to restart it on the installed sairen."),
             .clear, .pin, .unpin, .modeling, .wpm, .christmas, .pet => try s.sayf(arena, "/{t} changes the terminal's screen, so it does nothing here.", .{c}),
             .exit => try s.say("Archive or stop the agent from your client."),
         }
@@ -734,7 +741,7 @@ pub const Server = struct {
                 .none => try s.sayf(arena, "Nothing running. /{t} followed by what you want starts it.", .{kind}),
                 else => {
                     const checks = if (goal.checks) |*list| try list.summary(arena) else "";
-                    try s.sayf(arena, "{s} {t}: {s}{s}{s}", .{ title, goal.state, goal.objective, checks, if (s.agent.budget) |b| b.goalStatus(goal) else "" });
+                    try s.sayf(arena, "{s} {t}: {s}{s}{s}{s}{s}", .{ title, goal.state, goal.objective, goal.updates, try goal.policy.status(arena), checks, if (s.agent.budget) |b| b.goalStatus(goal) else "" });
                 },
             },
             .pause => {
@@ -807,7 +814,7 @@ pub const Server = struct {
         try s.say(text.items);
     }
 
-    /// Asks the user something cinnamon itself needs to know, between turns.
+    /// Asks the user something sairen itself needs to know, between turns.
     fn confirm(s: *Server, title: []const u8, detail: []const u8, yes: []const u8, no: []const u8) !bool {
         s.confirms += 1;
         const w = s.w;
@@ -858,7 +865,7 @@ pub const Server = struct {
         try s.updated();
     }
 
-    /// Something cinnamon says itself; the model never sees it.
+    /// Something sairen says itself; the model never sees it.
     fn say(s: *Server, text: []const u8) !void {
         try s.chunk("agent_message_chunk", text);
     }
@@ -1055,7 +1062,7 @@ pub const Server = struct {
             s.models = try parseModels(s.arena, text);
         } else |_| {};
         if (s.models.len > 0 and age >= 0 and age < catalog_fresh_ms) return;
-        s.catalog = Job.start(s.gpa, s.io, s.env, &.{"--cinnamon-catalog"}) catch return;
+        s.catalog = Job.start(s.gpa, s.io, s.env, &.{"--sairen-catalog"}) catch return;
         s.catalog.?.closeInput(s.io);
         if (s.models.len > 0) return;
         const deadline = now + catalog_wait_ms;
@@ -1105,7 +1112,7 @@ pub const Server = struct {
         var line: Writer.Allocating = .init(s.gpa);
         defer line.deinit();
         try std.json.Stringify.value(auth.WindowQuery.from(s.agent.config), .{}, &line.writer);
-        s.window_job = try Job.start(s.gpa, s.io, s.env, &.{"--cinnamon-window"});
+        s.window_job = try Job.start(s.gpa, s.io, s.env, &.{"--sairen-window"});
         try s.window_job.?.answer(s.io, line.written());
     }
 
@@ -1312,6 +1319,17 @@ pub const Server = struct {
         var i: usize = 0;
         while (rows.next()) |row| : (i += 1) {
             if (i == gap and full.hidden() > 0) new.print(a, "… {d} more lines\n", .{full.hidden()}) catch return error.WriteFailed;
+            if (row[0] == '@') {
+                const skip = std.fmt.parseInt(u32, row[1..], 10) catch 0;
+                old.print(a, "… {d} unchanged lines\n", .{skip}) catch return error.WriteFailed;
+                new.print(a, "… {d} unchanged lines\n", .{skip}) catch return error.WriteFailed;
+                continue;
+            }
+            if (row[0] == ' ') {
+                old.print(a, "{s}\n", .{row[1..]}) catch return error.WriteFailed;
+                new.print(a, "{s}\n", .{row[1..]}) catch return error.WriteFailed;
+                continue;
+            }
             const side = if (row[0] == '-') &old else &new;
             side.print(a, "{s}\n", .{row[1..]}) catch return error.WriteFailed;
         }
@@ -1527,21 +1545,26 @@ fn plainSpans(arena: Allocator, spans: []const tui.Span) ![]const u8 {
 
 fn parseModels(arena: Allocator, text: []const u8) ![]const Model {
     var found: std.ArrayList(Model) = .empty;
+    // The catalog prints its kept copy before the fresh lines, so a model
+    // can arrive twice; the first line for it wins, as in the picker.
+    var seen: std.StringHashMap(void) = .init(arena);
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
         var fields = std.mem.splitScalar(u8, line, '\t');
         const provider = fields.first();
         const name = fields.next() orelse continue;
         if (provider.len == 0 or name.len == 0) continue;
+        if (seen.contains(line[0 .. provider.len + 1 + name.len])) continue;
+        try seen.put(line[0 .. provider.len + 1 + name.len], {});
         try found.append(arena, .{ .provider = provider, .name = name, .levels = try thinking.decode(arena, fields.next() orelse "") });
     }
     return found.items;
 }
 
-/// A saved prompt without what cinnamon put around it.
+/// A saved prompt without what sairen put around it.
 fn asTyped(text: []const u8) []const u8 {
     if (std.mem.startsWith(u8, text, compaction.context_mark)) return "";
-    return text[0 .. std.mem.find(u8, text, "\n\n[cinnamon: ") orelse text.len];
+    return text[0 .. std.mem.find(u8, text, "\n\n[sairen: ") orelse text.len];
 }
 
 fn plain(arena: Allocator, content: ?Value) ![]const u8 {
@@ -1590,7 +1613,7 @@ test "only an answer to a question is taken from the client" {
 test "catalog lines keep each model's levels" {
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
-    const found = try parseModels(state.allocator(), "claude\topus\tlow,high\nnvidia\ta/b\t\nx\ty\t-\nbroken\n");
+    const found = try parseModels(state.allocator(), "claude\topus\tlow,high\nnvidia\ta/b\t\nx\ty\t-\nbroken\nclaude\topus\tmax\n");
     try std.testing.expectEqual(3, found.len);
     try std.testing.expectEqual(2, found[0].levels.?.len);
     try std.testing.expectEqualStrings("a/b", found[1].name);

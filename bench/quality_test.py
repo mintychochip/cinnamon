@@ -27,10 +27,10 @@ def _stub(path: Path, changes: dict, exit_code: int = 0) -> Path:
     path.write_text(f'''#!{sys.executable}
 import json, os
 from pathlib import Path
-assert os.environ["CINNAMON_HARNESS"] == "a"
+assert os.environ["SAIREN_HARNESS"] == "a"
 for name, content in json.loads({json.dumps(changes)!r}).items():
     Path(name).write_text(content)
-stats = Path(os.environ["CINNAMON_STATS_DIR"]); stats.mkdir(parents=True)
+stats = Path(os.environ["SAIREN_STATS_DIR"]); stats.mkdir(parents=True)
 (stats / "root.json").write_text(json.dumps(dict(depth=0, model_requests=1, tool_calls=0,
     execute_calls=0, search_calls=0, tool_failures=0)))
 raise SystemExit({exit_code})
@@ -137,11 +137,11 @@ def _review(ab, quality, quality_tasks, root: Path) -> None:
     flawed, reference = quality_tasks.FLAWED[task.name][0], quality_tasks.REFERENCES[task.name]
     old, new = _stub(root / "old", flawed), _stub(root / "new", reference)
     config = ab.Config(old, root / "out", repeats=3, timeout=10, candidate="binary",
-                       candidate_cinnamon=new)
+                       candidate_sairen=new)
     result = ab.experiment(config, (task,), announce=lambda *_: None)
     assert result["summary"]["gate_passed"], result["summary"]
-    assert result["candidate_cinnamon"] == str(new)
-    assert result["candidate_cinnamon_sha256"] != result["cinnamon_sha256"]
+    assert result["candidate_sairen"] == str(new)
+    assert result["candidate_sairen_sha256"] != result["sairen_sha256"]
     compared = result["summary"]["quality"]["by_task"][task.name]
     assert compared["unexpected_files"] == {"pairs": 3, "median": -3, "candidate_lower": 3, "candidate_higher": 0}
     assert compared["lines_removed"]["median"] < 0 and compared["existing_tests_altered"]["median"] == -1
@@ -231,16 +231,16 @@ def _review(ab, quality, quality_tasks, root: Path) -> None:
     assert "incomplete" in _raises(quality.export_review, results, root / "missing")
     assert not (root / "missing").exists()
 
-    planned = cli("--tasks", "quality", "--cinnamon", old, "--candidate-cinnamon", new, "--repeats", 1, "--dry-run")
+    planned = cli("--tasks", "quality", "--sairen", old, "--candidate-sairen", new, "--repeats", 1, "--dry-run")
     assert planned.count("arm binary") == planned.count("arm a") == 4 and str(new) in planned
-    assert "needs --candidate-cinnamon" in cli("--candidate", "binary", "--dry-run", code=2)
-    assert "one change at a time" in cli("--candidate", "explore", "--candidate-cinnamon", new, "--dry-run", code=2)
+    assert "needs --candidate-sairen" in cli("--candidate", "binary", "--dry-run", code=2)
+    assert "one change at a time" in cli("--candidate", "explore", "--candidate-sairen", new, "--dry-run", code=2)
     default = cli("--dry-run", "--repeats", 1)
     assert default.count("arm b\n") == 4 and "quality-" not in default
 
 
 def run(ab) -> None:
-    with tempfile.TemporaryDirectory(prefix="cinnamon-quality-self-test-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="sairen-quality-self-test-") as tmp:
         root = Path(tmp)
         for step, args in ((_metrics, (ab.quality,)), (_tasks, (ab, ab.quality, ab.quality_tasks)),
                            (_review, (ab, ab.quality, ab.quality_tasks))):

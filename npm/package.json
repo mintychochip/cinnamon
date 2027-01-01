@@ -1,20 +1,20 @@
 {
-  "name": "cinnamon-agent",
+  "name": "sairen-agent",
   "version": "0.0.0",
   "description": "A fast coding agent for your terminal",
-  "homepage": "https://github.com/mintychochip/cinnamon#readme",
+  "homepage": "https://github.com/mintychochip/sairen#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mintychochip/cinnamon.git"
+    "url": "git+https://github.com/mintychochip/sairen.git"
   },
-  "bugs": "https://github.com/mintychochip/cinnamon/issues",
+  "bugs": "https://github.com/mintychochip/sairen/issues",
   "license": "MIT",
   "keywords": ["cli", "coding-agent", "ai", "terminal"],
   "bin": {
-    "cmn": "cmn.sh",
-    "cinnamon": "cmn.sh"
+    "srn": "srn.sh",
+    "sairen": "srn.sh"
   },
-  "files": ["cmn.sh", "vendor", "THIRD_PARTY_NOTICES.md"],
+  "files": ["srn.sh", "vendor", "THIRD_PARTY_NOTICES.md"],
   "os": ["linux"],
   "cpu": ["x64", "arm64"]
 }

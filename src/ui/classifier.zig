@@ -1,4 +1,4 @@
-//! A separate headless `cinnamon --serve` loop that classifies `execute`
+//! A separate headless `sairen --serve` loop that classifies `execute`
 //! calls as they start and summarizes what happened when they finish.
 //!
 //! All communication runs over non-blocking JSONL pipes polled alongside
@@ -11,8 +11,84 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Writer = std.Io.Writer;
 const json = @import("../core/json.zig");
+const auth = @import("../provider/auth.zig");
+const config_file = @import("../config/config.zig");
 
 pub const Phase = enum { start, end };
+
+pub const Fallback = struct {
+    provider: []const u8,
+    model: []const u8,
+};
+
+/// Direct providers tried in order when the active session runs inside a
+/// client-only harness (`antigravity`, `muse-code`, `mistral-vibe`) and no
+/// explicit `classify-provider` is set. `opencode-go` comes first, matching
+/// `tools/decide.zig`, followed by fast/cheap inference providers. Heavy
+/// subscription plans (`claude`, `chatgpt`, `copilot`) are omitted so
+/// classification never spends their quota silently.
+const fallback_providers = [_][]const u8{
+    "opencode-go",
+    "groq",
+    "cerebras",
+    "sambanova",
+    "deepseek",
+    "google",
+    "mistral",
+    "openai",
+    "minimax",
+    "zai",
+    "together",
+    "fireworks",
+    "openrouter",
+    "inception",
+    "baseten",
+    "deepinfra",
+    "novita",
+    "siliconflow",
+    "nvidia",
+    "moonshot",
+    "ollama-cloud",
+    "ovhcloud",
+    "scaleway",
+    "venice",
+    "vercel",
+    "huggingface",
+};
+
+/// Picks the first signed-in direct `.chat` provider from `fallback_providers`,
+/// loading `auth.json` at most once.
+pub fn defaultFallback(io: Io, env: *const std.process.Environ.Map) ?Fallback {
+    var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer tmp.deinit();
+    const arena = tmp.allocator();
+    var store: ?auth.Store = null;
+    var loaded = false;
+    for (fallback_providers) |id| {
+        const def = auth.find(id) orelse continue;
+        if (def.kind == .local or def.protocol != .chat) continue;
+        if (def.env_key) |name| {
+            if (env.get(name)) |value| if (value.len > 0) {
+                return .{ .provider = def.id, .model = def.default_model orelse "" };
+            };
+        }
+        if (!loaded) {
+            loaded = true;
+            if (config_file.path(arena, env, "auth.json")) |path| {
+                var s: auth.Store = .{ .path = path };
+                if (s.load(arena, io)) |_| store = s else |_| {}
+            } else |_| {}
+        }
+        if (store) |*s| {
+            if (s.get(id)) |cred| {
+                if (cred.key != null or cred.access != null) {
+                    return .{ .provider = def.id, .model = def.default_model orelse "" };
+                }
+            }
+        }
+    }
+    return null;
+}
 
 pub const Result = struct {
     id: u64,
@@ -28,15 +104,18 @@ pub const Config = struct {
     model: []const u8 = "",
     /// Set by tests to drive a mock JSONL server instead of `ownExe()`.
     command: ?[]const []const u8 = null,
+    /// Optional hook to pick a direct provider when the active session is
+    /// client-only and no `classify-provider` is configured.
+    fallback: ?*const fn (Io, *const std.process.Environ.Map) ?Fallback = defaultFallback,
 
     pub fn fromEnv(env: *const std.process.Environ.Map) Config {
         return fromSettings(true, "", "", env);
     }
 
     pub fn fromSettings(saved_on: bool, saved_provider: []const u8, saved_model: []const u8, env: *const std.process.Environ.Map) Config {
-        const flag = env.get("CINNAMON_CLASSIFY") orelse "";
-        const env_provider = env.get("CINNAMON_CLASSIFY_PROVIDER") orelse "";
-        const env_model = env.get("CINNAMON_CLASSIFY_MODEL") orelse "";
+        const flag = env.get("SAIREN_CLASSIFY") orelse "";
+        const env_provider = env.get("SAIREN_CLASSIFY_PROVIDER") orelse "";
+        const env_model = env.get("SAIREN_CLASSIFY_MODEL") orelse "";
         const off = std.mem.eql(u8, flag, "0") or std.ascii.eqlIgnoreCase(flag, "off") or std.ascii.eqlIgnoreCase(flag, "false");
         const on = std.mem.eql(u8, flag, "1") or std.ascii.eqlIgnoreCase(flag, "on") or std.ascii.eqlIgnoreCase(flag, "true");
         return .{
@@ -80,6 +159,8 @@ pub const Classifier = struct {
     /// protocol reaches the classifier child too.
     active_base: []const u8 = "",
     active_protocol: []const u8 = "",
+    fallback_checked: bool = false,
+    fallback_value: ?Fallback = null,
     child: ?std.process.Child = null,
     spawn_provider: std.ArrayList(u8) = .empty,
     spawn_model: std.ArrayList(u8) = .empty,
@@ -148,8 +229,18 @@ pub const Classifier = struct {
     }
 
     pub fn setActiveModel(c: *Classifier, provider: []const u8, model: []const u8) void {
+        const changed = !std.mem.eql(u8, c.active_provider, provider);
         c.active_provider = provider;
         c.active_model = model;
+        if (changed) {
+            c.fallback_checked = false;
+            c.fallback_value = null;
+            if (c.disabled and c.failures == 0) {
+                c.disabled = false;
+                c.warning = null;
+                c.warning_sent = false;
+            }
+        }
     }
 
     pub fn setActiveEndpoint(c: *Classifier, base_url: []const u8, protocol: []const u8) void {
@@ -173,6 +264,8 @@ pub const Classifier = struct {
         c.failures = 0;
         c.warning = null;
         c.warning_sent = false;
+        c.fallback_checked = false;
+        c.fallback_value = null;
         if (!c.config.enabled and c.inflight == null) c.stopChild();
     }
 
@@ -240,20 +333,52 @@ pub const Classifier = struct {
         c.pumpSend();
     }
 
-    fn desiredProvider(c: *const Classifier) []const u8 {
-        if (c.config.provider.len > 0) return c.config.provider;
-        return c.active_provider;
-    }
+    const Target = struct {
+        provider: []const u8,
+        model: []const u8,
+        use_active_endpoint: bool,
+        client_only: bool = false,
+    };
 
-    fn desiredModel(c: *const Classifier) []const u8 {
-        if (c.config.model.len > 0) return c.config.model;
-        return c.active_model;
+    fn resolveTarget(c: *Classifier) Target {
+        if (c.config.provider.len > 0) {
+            return .{
+                .provider = c.config.provider,
+                .model = c.config.model,
+                .use_active_endpoint = false,
+                .client_only = isClientOnlyProvider(c.config.provider),
+            };
+        }
+        if (isClientOnlyProvider(c.active_provider)) {
+            if (!c.fallback_checked) {
+                c.fallback_checked = true;
+                c.fallback_value = if (c.config.fallback) |pick| pick(c.io, c.env) else null;
+            }
+            if (c.fallback_value) |fb| {
+                return .{
+                    .provider = fb.provider,
+                    .model = if (c.config.model.len > 0) c.config.model else fb.model,
+                    .use_active_endpoint = false,
+                };
+            }
+            return .{
+                .provider = c.active_provider,
+                .model = c.config.model,
+                .use_active_endpoint = false,
+                .client_only = true,
+            };
+        }
+        return .{
+            .provider = c.active_provider,
+            .model = if (c.config.model.len > 0) c.config.model else c.active_model,
+            .use_active_endpoint = true,
+        };
     }
 
     /// The `--serve` argv for one classifier child. A session on a custom
     /// endpoint passes its base URL and protocol, since `--provider custom`
     /// is not a catalog id the child could resolve.
-    fn childArgs(c: *Classifier, provider: []const u8, model: []const u8, buf: *[16][]const u8) []const []const u8 {
+    fn childArgs(c: *Classifier, provider: []const u8, model: []const u8, use_active_endpoint: bool, buf: *[16][]const u8) []const []const u8 {
         var n: usize = 0;
         buf[n] = @import("platform").ownExe();
         n += 1;
@@ -263,7 +388,7 @@ pub const Classifier = struct {
         n += 1;
         buf[n] = "--max-tokens";
         n += 1;
-        buf[n] = "96";
+        buf[n] = "256";
         n += 1;
         if (provider.len > 0 and !std.mem.eql(u8, provider, "custom")) {
             buf[n] = "--provider";
@@ -272,8 +397,9 @@ pub const Classifier = struct {
             n += 1;
         }
         // A session launched with --base-url (or a saved custom endpoint)
-        // keeps its endpoint in the child; classify-provider overrides it.
-        if (c.config.provider.len == 0 and c.active_base.len > 0) {
+        // keeps its endpoint in the child; classify-provider or a fallback
+        // provider replaces it.
+        if (use_active_endpoint and c.active_base.len > 0) {
             buf[n] = "--base-url";
             n += 1;
             buf[n] = c.active_base;
@@ -296,13 +422,20 @@ pub const Classifier = struct {
 
     fn ensureChild(c: *Classifier) bool {
         if (!c.active()) return false;
-        const want_provider = c.desiredProvider();
-        const want_model = c.desiredModel();
-        if (c.config.command == null and isClientOnlyProvider(want_provider)) {
+        const target = if (c.config.command == null) c.resolveTarget() else Target{
+            .provider = c.config.provider,
+            .model = c.config.model,
+            .use_active_endpoint = false,
+        };
+        if (c.config.command == null and target.client_only) {
             c.disabled = true;
-            c.warning = "classify: this provider can't run headless without tools; set cmn settings set classify-provider <id> (and classify-model)";
+            c.warning = "classify: this provider can't run headless without tools; set srn settings set classify-provider <id> (and classify-model)";
             return false;
         }
+        const want_provider = target.provider;
+        const want_model = target.model;
+        const want_base = if (target.use_active_endpoint) c.active_base else "";
+        const want_protocol = if (target.use_active_endpoint) c.active_protocol else "";
         if (c.child != null) {
             // Restart only between requests when the user switched models
             // or the session's endpoint moved.
@@ -310,8 +443,8 @@ pub const Classifier = struct {
                 c.config.command == null and
                 (!std.mem.eql(u8, c.spawn_provider.items, want_provider) or
                     !std.mem.eql(u8, c.spawn_model.items, want_model) or
-                    !std.mem.eql(u8, c.spawn_base.items, c.active_base) or
-                    !std.mem.eql(u8, c.spawn_protocol.items, c.active_protocol)))
+                    !std.mem.eql(u8, c.spawn_base.items, want_base) or
+                    !std.mem.eql(u8, c.spawn_protocol.items, want_protocol)))
             {
                 c.stopChild();
             } else return true;
@@ -319,11 +452,11 @@ pub const Classifier = struct {
 
         var child_env = c.env.clone(c.gpa) catch return false;
         defer child_env.deinit();
-        child_env.put("CINNAMON_TRACE", "0") catch {};
-        child_env.put("CINNAMON_CLASSIFY", "0") catch {};
+        child_env.put("SAIREN_TRACE", "0") catch {};
+        child_env.put("SAIREN_CLASSIFY", "0") catch {};
 
         var argv_buf: [16][]const u8 = undefined;
-        const argv: []const []const u8 = if (c.config.command) |cmd| cmd else childArgs(c, want_provider, want_model, &argv_buf);
+        const argv: []const []const u8 = if (c.config.command) |cmd| cmd else childArgs(c, want_provider, want_model, target.use_active_endpoint, &argv_buf);
 
         c.child = std.process.spawn(c.io, .{
             .argv = argv,
@@ -346,9 +479,9 @@ pub const Classifier = struct {
         c.spawn_model.clearRetainingCapacity();
         c.spawn_model.appendSlice(c.gpa, want_model) catch {};
         c.spawn_base.clearRetainingCapacity();
-        c.spawn_base.appendSlice(c.gpa, c.active_base) catch {};
+        c.spawn_base.appendSlice(c.gpa, want_base) catch {};
         c.spawn_protocol.clearRetainingCapacity();
-        c.spawn_protocol.appendSlice(c.gpa, c.active_protocol) catch {};
+        c.spawn_protocol.appendSlice(c.gpa, want_protocol) catch {};
         return true;
     }
 
@@ -565,34 +698,183 @@ pub const ParsedReply = struct {
     outcome: []const u8 = "",
 };
 
-/// Parses strict JSON, markdown-fenced JSON, or a bare short line.
+/// Parses strict JSON, markdown-fenced JSON, complete fields from a
+/// truncated/malformed JSON object, or a bare short non-JSON line.
+/// Never leaks raw JSON fragments or fences into `label`.
 pub fn parseReply(arena: Allocator, text: []const u8) ParsedReply {
     var body = std.mem.trim(u8, text, " \t\r\n");
+    var fenced = false;
     if (std.mem.startsWith(u8, body, "```")) {
+        fenced = true;
         if (std.mem.findScalar(u8, body, '\n')) |nl| {
             body = body[nl + 1 ..];
             if (std.mem.findLast(u8, body, "```")) |close| {
-                body = std.mem.trim(u8, body[0..close], " \t\r\n");
+                body = body[0..close];
             }
+            body = std.mem.trim(u8, body, " \t\r\n");
+        } else {
+            return .{};
         }
     }
+    if (body.len == 0) return .{};
     const Reply = struct {
         label: ?[]const u8 = null,
         outcome: ?[]const u8 = null,
     };
-    if (std.mem.findScalar(u8, body, '{')) |start| {
-        if (std.mem.findScalarLast(u8, body, '}')) |end| {
-            if (end >= start) {
-                if (std.json.parseFromSliceLeaky(Reply, arena, body[start .. end + 1], .{ .ignore_unknown_fields = true })) |r| {
-                    return .{
-                        .label = sanitize(arena, r.label orelse "", max_label_bytes),
-                        .outcome = sanitize(arena, r.outcome orelse "", max_outcome_bytes),
-                    };
-                } else |_| {}
+    var search_from: usize = 0;
+    while (std.mem.findScalarPos(u8, body, search_from, '{')) |start| {
+        if (findJsonObjectEnd(body, start)) |end| {
+            if (std.json.parseFromSliceLeaky(Reply, arena, body[start .. end + 1], .{ .ignore_unknown_fields = true })) |r| {
+                return .{
+                    .label = sanitize(arena, r.label orelse "", max_label_bytes),
+                    .outcome = sanitize(arena, r.outcome orelse "", max_outcome_bytes),
+                };
+            } else |_| {}
+        }
+        const partial = parsePartialObject(arena, body[start..]);
+        if (partial.label.len > 0 or partial.outcome.len > 0) return partial;
+        search_from = start + 1;
+    }
+    if (fenced or looksLikeJson(body)) return .{};
+    return .{ .label = sanitize(arena, body, max_label_bytes) };
+}
+
+fn looksLikeJson(body: []const u8) bool {
+    if (body.len == 0) return true;
+    switch (body[0]) {
+        '{', '}', '[', ']' => return true,
+        else => {},
+    }
+    return std.mem.findScalar(u8, body, '{') != null or
+        std.mem.find(u8, body, "\"label\"") != null or
+        std.mem.find(u8, body, "\"outcome\"") != null;
+}
+
+/// Finds the index of the `}` matching the `{` at `start`, ignoring braces
+/// inside JSON strings. Returns null if the object is truncated or unbalanced.
+fn findJsonObjectEnd(s: []const u8, start: usize) ?usize {
+    if (start >= s.len or s[start] != '{') return null;
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_string = false;
             }
+            continue;
+        }
+        switch (ch) {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if (depth == 0) return i;
+            },
+            else => {},
         }
     }
-    return .{ .label = sanitize(arena, body, max_label_bytes) };
+    return null;
+}
+
+/// Recovers complete `"label"` and `"outcome"` string fields from a
+/// truncated or slightly malformed JSON object. Unclosed string values are
+/// dropped so cut-off fragments never reach the UI.
+fn parsePartialObject(arena: Allocator, s: []const u8) ParsedReply {
+    var out: ParsedReply = .{};
+    var i: usize = 0;
+    while (i < s.len and s[i] != '{') : (i += 1) {}
+    if (i >= s.len) return out;
+    i += 1;
+    while (i < s.len) {
+        skipJsonWs(s, &i);
+        if (i >= s.len or s[i] == '}') break;
+        if (s[i] != '"') break;
+        const key_end = jsonStringEnd(s, i) orelse break;
+        const key = std.json.parseFromSliceLeaky([]const u8, arena, s[i..key_end], .{}) catch break;
+        i = key_end;
+        skipJsonWs(s, &i);
+        if (i >= s.len or s[i] != ':') break;
+        i += 1;
+        skipJsonWs(s, &i);
+        if (i >= s.len) break;
+        if (s[i] == '"') {
+            const val_end = jsonStringEnd(s, i) orelse break;
+            var after = val_end;
+            skipJsonWs(s, &after);
+            // Reject unescaped quotes inside malformed strings (e.g. "Run "foo"").
+            if (after < s.len and s[after] != ',' and s[after] != '}') break;
+            if (std.json.parseFromSliceLeaky([]const u8, arena, s[i..val_end], .{})) |val| {
+                if (std.mem.eql(u8, key, "label")) {
+                    out.label = sanitize(arena, val, max_label_bytes);
+                } else if (std.mem.eql(u8, key, "outcome")) {
+                    out.outcome = sanitize(arena, val, max_outcome_bytes);
+                }
+            } else |_| {}
+            i = after;
+        } else {
+            if (!skipJsonValue(s, &i)) break;
+            skipJsonWs(s, &i);
+        }
+        if (i < s.len and s[i] == ',') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    return out;
+}
+
+fn skipJsonWs(s: []const u8, i: *usize) void {
+    while (i.* < s.len and std.mem.findScalar(u8, " \t\r\n", s[i.*]) != null) : (i.* += 1) {}
+}
+
+/// Returns the index just past the closing `"` of the JSON string starting at
+/// `start`, or null if truncated.
+fn jsonStringEnd(s: []const u8, start: usize) ?usize {
+    if (start >= s.len or s[start] != '"') return null;
+    var i = start + 1;
+    var escaped = false;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (escaped) {
+            escaped = false;
+        } else if (ch == '\\') {
+            escaped = true;
+        } else if (ch == '"') {
+            return i + 1;
+        } else if (ch < 0x20) {
+            return null;
+        }
+    }
+    return null;
+}
+
+fn skipJsonValue(s: []const u8, i: *usize) bool {
+    var depth: usize = 0;
+    while (i.* < s.len) {
+        switch (s[i.*]) {
+            '"' => {
+                i.* = jsonStringEnd(s, i.*) orelse return false;
+                continue;
+            },
+            '{', '[' => depth += 1,
+            '}', ']' => {
+                if (depth == 0) return true;
+                depth -= 1;
+            },
+            ',' => if (depth == 0) return true,
+            else => {},
+        }
+        i.* += 1;
+    }
+    return false;
 }
 
 fn sanitize(arena: Allocator, raw: []const u8, max_bytes: usize) []const u8 {
@@ -674,6 +956,50 @@ test "parseReply handles strict JSON, fenced JSON, ANSI, and bare text" {
     try testing.expectEqualStrings("", bare.outcome);
 }
 
+test "parseReply never leaks truncated or malformed JSON fragments as labels" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Truncated mid-object or mid-label: drop instead of displaying raw JSON.
+    for ([_][]const u8{
+        "{\"",
+        "{\"label\":\"Inspect stamina and adapter",
+        "{\"label\":\"Read field adapter lifecycle secti",
+        "{\"label\":\"Inspecting damage and teleport cod",
+        "```json\n{\"label\":\"Inspect stamina",
+        "```json",
+        "Here you go: {\"label\":\"Half",
+        "{\"label\":\"Run \"foo\" tests\"}",
+        "\"label\": \"orphan",
+        "[]",
+        "",
+    }) |bad| {
+        const parsed = parseReply(a, bad);
+        try testing.expectEqualStrings("", parsed.label);
+        try testing.expectEqualStrings("", parsed.outcome);
+    }
+
+    // Complete label preserved when outcome is cut off.
+    const cut_outcome = parseReply(a, "{\"label\":\"Inspect stamina\",\"outcome\":\"found 2");
+    try testing.expectEqualStrings("Inspect stamina", cut_outcome.label);
+    try testing.expectEqualStrings("", cut_outcome.outcome);
+
+    // Missing closing brace or trailing comma still recovers complete fields.
+    const no_brace = parseReply(a, "{\"label\":\"Sync scene3d tests\",\"outcome\":\"build.zig fmt passed\"");
+    try testing.expectEqualStrings("Sync scene3d tests", no_brace.label);
+    try testing.expectEqualStrings("build.zig fmt passed", no_brace.outcome);
+
+    const trailing_comma = parseReply(a, "{\"label\":\"Run unit tests\",}");
+    try testing.expectEqualStrings("Run unit tests", trailing_comma.label);
+    try testing.expectEqualStrings("", trailing_comma.outcome);
+
+    // Balanced object matching skips trailing braces in surrounding prose.
+    const wrapped = parseReply(a, "Result: {\"label\":\"Parse {config}\",\"outcome\":\"ok\"} (note: {x})");
+    try testing.expectEqualStrings("Parse {config}", wrapped.label);
+    try testing.expectEqualStrings("ok", wrapped.outcome);
+}
+
 test "extractScript unwraps JSON execute arguments" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -728,7 +1054,9 @@ test "a custom endpoint reaches the classifier child instead of an unknown provi
     c.setActiveModel("custom", "mock-1");
     c.setActiveEndpoint("http://127.0.0.1:9/v1", "anthropic");
     var buf: [16][]const u8 = undefined;
-    const args = c.childArgs("custom", "mock-1", &buf);
+    const custom = c.resolveTarget();
+    try testing.expect(custom.use_active_endpoint);
+    const args = c.childArgs(custom.provider, custom.model, custom.use_active_endpoint, &buf);
     try testing.expect(argAfter(args, "--provider") == null);
     try testing.expectEqualStrings("http://127.0.0.1:9/v1", argAfter(args, "--base-url").?);
     try testing.expectEqualStrings("anthropic", argAfter(args, "--protocol").?);
@@ -736,20 +1064,99 @@ test "a custom endpoint reaches the classifier child instead of an unknown provi
     // A catalog session still names its provider, plus its resolved base.
     c.setActiveModel("claude", "claude-sonnet-5-6");
     c.setActiveEndpoint("https://api.anthropic.com/v1", "anthropic");
-    const catalog = c.childArgs("claude", "claude-sonnet-5-6", &buf);
+    const catalog_t = c.resolveTarget();
+    const catalog = c.childArgs(catalog_t.provider, catalog_t.model, catalog_t.use_active_endpoint, &buf);
     try testing.expectEqualStrings("claude", argAfter(catalog, "--provider").?);
     try testing.expectEqualStrings("https://api.anthropic.com/v1", argAfter(catalog, "--base-url").?);
-    // An explicit classify-provider replaces the session's endpoint.
+    // An explicit classify-provider replaces the session's endpoint and model.
     c.config.provider = "groq";
-    const chosen = c.childArgs("groq", "fast-m", &buf);
+    const chosen_t = c.resolveTarget();
+    try testing.expect(!chosen_t.use_active_endpoint);
+    try testing.expectEqualStrings("", chosen_t.model);
+    const chosen = c.childArgs(chosen_t.provider, chosen_t.model, chosen_t.use_active_endpoint, &buf);
     try testing.expectEqualStrings("groq", argAfter(chosen, "--provider").?);
     try testing.expect(argAfter(chosen, "--base-url") == null);
+    try testing.expect(argAfter(chosen, "--model") == null);
+}
+
+fn stubFallback(_: Io, _: *const std.process.Environ.Map) ?Fallback {
+    return .{ .provider = "opencode-go", .model = "glm-5.3-flash" };
+}
+
+test "client-only session falls back to a signed-in direct provider without leaking model or endpoint" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .fallback = stubFallback });
+    defer c.deinit();
+    c.setActiveModel("antigravity", "gemini-helium");
+    c.setActiveEndpoint("https://example.invalid/v1", "chat");
+
+    const t = c.resolveTarget();
+    try testing.expect(!t.client_only);
+    try testing.expect(!t.use_active_endpoint);
+    try testing.expectEqualStrings("opencode-go", t.provider);
+    try testing.expectEqualStrings("glm-5.3-flash", t.model);
+
+    var buf: [16][]const u8 = undefined;
+    const args = c.childArgs(t.provider, t.model, t.use_active_endpoint, &buf);
+    try testing.expectEqualStrings("opencode-go", argAfter(args, "--provider").?);
+    try testing.expectEqualStrings("glm-5.3-flash", argAfter(args, "--model").?);
+    try testing.expect(argAfter(args, "--base-url") == null);
+
+    // An explicit client-only classify-provider is never overridden by fallback.
+    c.config.provider = "antigravity";
+    const explicit = c.resolveTarget();
+    try testing.expect(explicit.client_only);
+}
+
+test "switching off a disabled client-only provider re-enables classifier" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .fallback = null });
+    defer c.deinit();
+    c.setActiveModel("antigravity", "gemini-helium");
+    c.enqueueStart(c.allocId(), "ls", "{\"CommandLine\":\"ls\"}");
+    try testing.expect(c.disabled);
+    try testing.expect(c.takeWarning() != null);
+
+    c.setActiveModel("opencode-go", "glm-5.3-flash");
+    try testing.expect(!c.disabled);
+    try testing.expect(c.active());
+    try testing.expect(c.takeWarning() == null);
+}
+
+test "defaultFallback picks opencode-go and skips heavy plan and client-only providers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const xdg = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(xdg);
+    try tmp.dir.createDirPath(testing.io, "sairen");
+
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", xdg);
+
+    // Only client-only and heavy plan providers signed in -> no auto fallback.
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "sairen/auth.json",
+        .data = "{\"default\":\"antigravity\",\"providers\":{\"antigravity\":{\"type\":\"oauth\",\"access\":\"a\"},\"claude\":{\"type\":\"oauth\",\"access\":\"c\"},\"chatgpt\":{\"type\":\"oauth\",\"access\":\"g\"}}}",
+    });
+    try testing.expect(defaultFallback(testing.io, &env) == null);
+
+    // Adding opencode-go enables automatic fallback to glm-5.3-flash.
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "sairen/auth.json",
+        .data = "{\"default\":\"antigravity\",\"providers\":{\"antigravity\":{\"type\":\"oauth\",\"access\":\"a\"},\"opencode-go\":{\"type\":\"api_key\",\"key\":\"k\"}}}",
+    });
+    const fb = defaultFallback(testing.io, &env).?;
+    try testing.expectEqualStrings("opencode-go", fb.provider);
+    try testing.expectEqualStrings("glm-5.3-flash", fb.model);
 }
 
 test "classifier warns once with the child's words after repeated failures" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
-    const mock = [_][]const u8{ "/bin/sh", "-c", "echo 'not signed in to claude: run cmn login claude' >&2; exit 1" };
+    const mock = [_][]const u8{ "/bin/sh", "-c", "echo 'not signed in to claude: run srn login claude' >&2; exit 1" };
     var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .command = &mock });
     defer c.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -812,12 +1219,12 @@ test "Config.fromSettings respects saved values and env overrides" {
     try testing.expectEqualStrings("groq", saved_on.provider);
     try testing.expectEqualStrings("fast-m", saved_on.model);
 
-    try env.put("CINNAMON_CLASSIFY", "0");
+    try env.put("SAIREN_CLASSIFY", "0");
     const env_off = Config.fromSettings(true, "groq", "fast-m", &env);
     try testing.expect(!env_off.enabled);
 
-    _ = env.swapRemove("CINNAMON_CLASSIFY");
-    try env.put("CINNAMON_CLASSIFY_MODEL", "override-m");
+    _ = env.swapRemove("SAIREN_CLASSIFY");
+    try env.put("SAIREN_CLASSIFY_MODEL", "override-m");
     const env_model = Config.fromSettings(false, "", "", &env);
     try testing.expect(env_model.enabled);
     try testing.expectEqualStrings("override-m", env_model.model);

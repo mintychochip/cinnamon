@@ -2,20 +2,20 @@
 # directory in a nested layer, so the parent also offers a view without them.
 # The nested layer inherits the policy and applies it to itself. The sandbox
 # protects paths in the project the same way and offers a read-only view.
-__cinnamon_vfs_lower() {
-  local parent=/tmp/cinnamon-vfs.${CINNAMON_VFS_ID-} parent_root=
+__sairen_vfs_lower() {
+  local parent=/tmp/sairen-vfs.${SAIREN_VFS_ID-} parent_root=
   lower=$root
-  if [[ ${CINNAMON_VFS_ID-} && -d $parent/plain ]] &&
+  if [[ ${SAIREN_VFS_ID-} && -d $parent/plain ]] &&
      IFS= read -r -d '' parent_root <"$parent/root" && [[ $parent_root == "$root" ]]; then
     lower=$parent/plain
-  elif [[ ${CINNAMON_SANDBOX_ROOT-} && $root/ == "$CINNAMON_SANDBOX_ROOT"/* ]]; then
-    lower=/run/cinnamon-project${root#"$CINNAMON_SANDBOX_ROOT"}
+  elif [[ ${SAIREN_SANDBOX_ROOT-} && $root/ == "$SAIREN_SANDBOX_ROOT"/* ]]; then
+    lower=/run/sairen-project${root#"$SAIREN_SANDBOX_ROOT"}
   fi
 }
 
 # Only the project gets a new mount. Preserve the host paths, devices,
 # process group, stdin and progress fd used by the rest of the harness.
-__cinnamon_mount_view() {
+__sairen_mount_view() {
   local layer=$1 root=$2 cwd=$3 status=0
   shift 3
   local lower policy_prog i
@@ -24,10 +24,10 @@ __cinnamon_mount_view() {
     lower=${vfs_base:-$layer/base}
     binds+=(--ro-bind "$lower" "$lower")
   else
-    __cinnamon_vfs_lower
+    __sairen_vfs_lower
     # The sandbox covers sockets there, and the kernel then refuses it as a
     # lower directory.
-    if [[ $lower == /run/cinnamon-project* ]] && command grep -qF " $lower/" /proc/self/mountinfo; then
+    if [[ $lower == /run/sairen-project* ]] && command grep -qF " $lower/" /proc/self/mountinfo; then
       printf 'm.vfs: a program outside the sandbox has a socket in the project, so live layers are off; use --source or --snapshot\n' >&2
       return 1
     fi
@@ -46,15 +46,15 @@ __cinnamon_mount_view() {
     cwd=$layer
   fi
   if [[ ${vfs_policy-} && ${action-} != diff && ${action-} != merge ]]; then
-    __cinnamon_vfs_policy_source
+    __sairen_vfs_policy_source
     set -- python3 -I -c "$policy_prog" run "$layer" "$root" "$cwd" "$@"
   fi
   # In the layer that view would show the parent's files and skip a policy.
   # Clearing its name makes nested layers start from this one instead.
-  if [[ ${CINNAMON_SANDBOX_ROOT-} ]]; then cover=(--tmpfs /run/cinnamon-project); fi
+  if [[ ${SAIREN_SANDBOX_ROOT-} ]]; then cover=(--tmpfs /run/sairen-project); fi
   # Bubblewrap stacks from the bottom up; the registry lists the newest first.
   for ((i=${#vfs_lowers[@]}-1; i>=0; i--)); do sources+=(--overlay-src "${vfs_lowers[i]}"); done
-  CINNAMON_SANDBOX_ROOT= CINNAMON_VFS_ID=${layer##*.} command bwrap --die-with-parent --dev-bind / / "${binds[@]}" \
+  SAIREN_SANDBOX_ROOT= SAIREN_VFS_ID=${layer##*.} command bwrap --die-with-parent --dev-bind / / "${binds[@]}" \
     --overlay-src "$lower" "${sources[@]}" --overlay "${vfs_upper:-$layer/upper}" "$layer/work" "$root" "${cover[@]}" \
     --chdir "$cwd" -- "$@" || status=$?
   # OverlayFS creates a mode-000 internal work directory. Make it removable
@@ -67,7 +67,7 @@ __cinnamon_mount_view() {
 
 # One matcher serves every check, so a path cannot pass one and fail another.
 # Python replaces itself with Bubblewrap; the caller's stdin stays untouched.
-__cinnamon_vfs_policy_source() {
+__sairen_vfs_policy_source() {
   IFS= read -r -d '' policy_prog <<'PY' || :
 import fnmatch, json, os, subprocess, sys
 
@@ -194,7 +194,7 @@ PY
 
 # Keep the directory descriptor locked in the caller's subshell through
 # unmount or removal. A crash releases the lock without leaving a busy flag.
-__cinnamon_vfs_lock() {
+__sairen_vfs_lock() {
   exec {lock}<"$layer" || return 1
   command flock -n "$lock" || {
     printf 'm.vfs: workspace %s is busy or cannot be locked\n' "${layer##*.}" >&2
@@ -204,9 +204,9 @@ __cinnamon_vfs_lock() {
 
 # The registry's view of one locked layer: mode, policy marker and the
 # overlay stack, in the caller's variables.
-__cinnamon_vfs_stack() {
+__sairen_vfs_stack() {
   local out
-  out=$("$__cinnamon_exe" --cinnamon-tool vfs stack "$id") || return 1
+  out=$("$__sairen_exe" --sairen-tool vfs stack "$id") || return 1
   mapfile -t vfs_lowers <<<"$out"
   view=${vfs_lowers[0]} vfs_policy=${vfs_lowers[1]#-} vfs_upper=${vfs_lowers[2]} vfs_base=${vfs_lowers[3]}
   vfs_lowers=("${vfs_lowers[@]:4}")
@@ -214,9 +214,9 @@ __cinnamon_vfs_stack() {
 
 # Full copies are opt-in. Refuse large trees before consuming /tmp, including
 # ignored caches and local Git objects. Keep symlinks as links, not targets.
-__cinnamon_vfs_capture() {
+__sairen_vfs_capture() {
   local lower
-  __cinnamon_vfs_lower
+  __sairen_vfs_lower
   if [[ $view == source ]]; then
     # Stream names, never Git blobs. Extra excludes apply only to untracked
     # paths. A tracked directory may now be a link outside the work tree.
@@ -226,7 +226,7 @@ __cinnamon_vfs_capture() {
       git ls-files -z --cached --others --deduplicate --exclude-standard \
         -x '.zig-cache/' -x 'zig-out/' -x 'zig-pkg/' -x 'node_modules/' \
         -x '__pycache__/' -x '.cache/' -x 'target/' -x 'build/' -x 'dist/' |
-        "$__cinnamon_exe" --cinnamon-tool vfs source "$layer/base"
+        "$__sairen_exe" --sairen-tool vfs source "$layer/base"
     ) || return 1
     view=snapshot
     return 0
@@ -241,7 +241,7 @@ __cinnamon_vfs_capture() {
   command cp -a --reflink=auto -- "$lower" "$layer/base"
 }
 
-__cinnamon_vfs_remove() {
+__sairen_vfs_remove() {
   local path=${1:-$layer}
   # Restoring restrictive source directory modes can prevent recursive removal.
   if [[ -f $path/base.readonly ]]; then
@@ -253,19 +253,19 @@ __cinnamon_vfs_remove() {
   rm -rf --one-file-system -- "$path"
 }
 
-__cinnamon_vfs_create() {
+__sairen_vfs_create() {
   local registration=register
   if [[ $view == snapshot || $view == source ]]; then registration=snapshot; fi
   if [[ $root != /* || $root == / || $root == /tmp ]]; then
     printf 'm.vfs: cannot overlay %q\n' "$root" >&2
     return 1
   fi
-  layer=$(mktemp -d /tmp/cinnamon-vfs.XXXXXXXXXX) || return 1
-  if ! __cinnamon_vfs_lock || ! mkdir "$layer/upper" "$layer/work" ||
+  layer=$(mktemp -d /tmp/sairen-vfs.XXXXXXXXXX) || return 1
+  if ! __sairen_vfs_lock || ! mkdir "$layer/upper" "$layer/work" ||
      ! printf '%s\0' "$root" > "$layer/root" ||
-     ! __cinnamon_vfs_capture ||
-     ! vfs_policy=$("$__cinnamon_exe" --cinnamon-tool vfs "$registration" "${layer##*.}" "$root" "${policies[@]+"${policies[@]}"}"); then
-    __cinnamon_vfs_remove
+     ! __sairen_vfs_capture ||
+     ! vfs_policy=$("$__sairen_exe" --sairen-tool vfs "$registration" "${layer##*.}" "$root" "${policies[@]+"${policies[@]}"}"); then
+    __sairen_vfs_remove
     return 1
   fi
 }
@@ -273,7 +273,7 @@ __cinnamon_vfs_create() {
 # The three-way merge helpers: merge, queue and /review all run these, so
 # a file can't pass one and fail another. vfs_review.zig also lifts this
 # heredoc out by name, which is why its spelling stays exact.
-__cinnamon_vfs_merge_source() {
+__sairen_vfs_merge_source() {
   IFS= read -r -d '' merge_lib <<'PY' || :
 import contextlib, json, os, secrets, stat, subprocess, sys, tempfile
 
@@ -458,7 +458,7 @@ def apply_selection(chosen, write, say, note=None, progress=False, conflict='fai
                 if data is None:
                     staged.append((path, fd, name, original, None))
                     continue
-                tmp = '.cinnamon-merge-' + secrets.token_hex(12)
+                tmp = '.sairen-merge-' + secrets.token_hex(12)
                 out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
                 cleanup.callback(discard, fd, tmp)
                 with os.fdopen(out, 'wb') as f:
@@ -484,12 +484,12 @@ def apply_selection(chosen, write, say, note=None, progress=False, conflict='fai
                 else:
                     os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
                     say('merged', path)
-                # Native progress channel only. A standalone cinnamon-vfs
+                # Native progress channel only. A standalone sairen-vfs
                 # invocation may also have fd 3 open; never write to an
                 # unrelated descriptor.
-                if (progress and os.environ.get('CINNAMON_AGENT_CWD') and
+                if (progress and os.environ.get('SAIREN_AGENT_CWD') and
                         not any(c in path for c in '\r\n\t')):
-                    rel = path if os.environ['CINNAMON_AGENT_CWD'] == root else root + '/' + path
+                    rel = path if os.environ['SAIREN_AGENT_CWD'] == root else root + '/' + path
                     event = b'merged\t' + os.fsencode(rel) + b'\n'
                     with contextlib.suppress(OSError):
                         if len(event) < 3500 and stat.S_ISFIFO(os.fstat(3).st_mode):
@@ -504,7 +504,7 @@ PY
 # into the scratch tree. Exit 3 is a conflict and 4 a policy refusal, which
 # is how the caller tells both from a broken check. The files a step first
 # touches are copied aside, so the combined diff needs no second full copy.
-__cinnamon_vfs_queue_source() {
+__sairen_vfs_queue_source() {
   IFS= read -r -d '' queue_main <<'PY' || :
 actual, scratch, policy_prog, conflict = paths
 try:
@@ -583,7 +583,7 @@ PY
 
 # A failed queue keeps its scratch, because the tree that failed is the
 # evidence; a passing one removes it and prints the diff instead.
-__cinnamon_vfs_queue_kept() {
+__sairen_vfs_queue_kept() {
   printf 'm.vfs queue: parent untouched; scratch kept at %s/tree (%s); delete it with rm -rf %s\n' \
     "$scratch" "$1" "$scratch"
 }
@@ -593,7 +593,7 @@ __cinnamon_vfs_queue_kept() {
 # --apply: it answers "does this order work, and if not, whose fault is it"
 # in one call, where merging by hand spends a turn per layer to learn less.
 # Nothing here writes the parent, and nothing merges automatically.
-__cinnamon_vfs_queue() {
+__sairen_vfs_queue() {
   local root= layer lock id view=live action=merge merged scratch verify= mode=snapshot conflict=fail final_only=0
   local chosen= step status applied bin policy_prog= queue_policy= parent_id layer_root folder path
   local merge_lib queue_main vfs_upper= vfs_base= vfs_policy=
@@ -627,7 +627,7 @@ __cinnamon_vfs_queue() {
       -*)
         printf '%s\n' "$usage" >&2; return 2 ;;
       *)
-        id=${1#/tmp/cinnamon-vfs.}
+        id=${1#/tmp/sairen-vfs.}
         if [[ ! $id =~ ^[a-zA-Z0-9]{10}$ ]]; then
           printf 'm.vfs queue: %q is not a layer ID; quote --verify COMMAND as one argument\n' "$1" >&2
           return 2
@@ -645,10 +645,10 @@ __cinnamon_vfs_queue() {
   # busy third layer doesn't cost two verifies first. Locks are held only
   # while a layer is read, here and in its step, never across a verify.
   for id in "${ids[@]}"; do
-    layer=/tmp/cinnamon-vfs.$id
+    layer=/tmp/sairen-vfs.$id
     [[ -d $layer && -O $layer && ! -L $layer ]] || { printf 'm.vfs: unknown workspace %s\n' "$id" >&2; return 1; }
-    __cinnamon_vfs_lock || return 1
-    if ! __cinnamon_vfs_stack ||
+    __sairen_vfs_lock || return 1
+    if ! __sairen_vfs_stack ||
        ! IFS= read -r -d '' layer_root <"$layer/root" ||
        ! parent_id=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("parent",""))' "$layer/registry.json"); then
       exec {lock}<&-; return 1
@@ -658,7 +658,7 @@ __cinnamon_vfs_queue() {
       printf 'm.vfs queue: layer %s is live; queue supports only --snapshot or --source layers, like merge\n' "$id" >&2
       return 1
     fi
-    if [[ $parent_id != "${CINNAMON_VFS_ID-}" ]]; then
+    if [[ $parent_id != "${SAIREN_VFS_ID-}" ]]; then
       printf 'm.vfs queue: layer %s was made in another workspace; run queue in its original parent\n' "$id" >&2
       return 1
     fi
@@ -673,42 +673,42 @@ __cinnamon_vfs_queue() {
     printf 'm.vfs queue: --source needs the layers to come from a Git working tree; use --snapshot\n' >&2
     return 1
   fi
-  scratch=$(mktemp -d /tmp/cinnamon-queue.XXXXXXXXXX) || return 1
+  scratch=$(mktemp -d /tmp/sairen-queue.XXXXXXXXXX) || return 1
   layer=$scratch view=$mode
-  if ! __cinnamon_vfs_capture; then
-    __cinnamon_vfs_remove "$scratch"
+  if ! __sairen_vfs_capture; then
+    __sairen_vfs_remove "$scratch"
     printf 'm.vfs queue: could not copy the current parent, so the scratch was removed; --source copies a Git tree without its caches\n' >&2
     return 1
   fi
   if ! mv -- "$scratch/base" "$scratch/tree" || ! mkdir "$scratch/a" "$scratch/b"; then
-    __cinnamon_vfs_remove "$scratch"; return 1
+    __sairen_vfs_remove "$scratch"; return 1
   fi
   rm -f -- "$scratch/base.readonly"
   # The scratch came from the parent's plain view, so a verify run inside a
   # policy workspace gets that workspace's policy back. A child's own
   # policy only refuses its changes, as it does for merge.
-  if [[ ${CINNAMON_VFS_ID-} =~ ^[a-zA-Z0-9]{10}$ && -f /tmp/cinnamon-vfs.$CINNAMON_VFS_ID/registry.json ]]; then
+  if [[ ${SAIREN_VFS_ID-} =~ ^[a-zA-Z0-9]{10}$ && -f /tmp/sairen-vfs.$SAIREN_VFS_ID/registry.json ]]; then
     queue_policy=$(python3 -I -c '
 import json, sys
 record = json.load(open(sys.argv[1]))
 if record.get("root") == sys.argv[2] and record.get("policy"):
     json.dump({"policy": record["policy"]}, open(sys.argv[3], "w"))
-    print("policy")' "/tmp/cinnamon-vfs.$CINNAMON_VFS_ID/registry.json" "$root" "$scratch/registry.json") || queue_policy=
+    print("policy")' "/tmp/sairen-vfs.$SAIREN_VFS_ID/registry.json" "$root" "$scratch/registry.json") || queue_policy=
   fi
   # Pin the executable: a new user namespace may not follow /proc/PID/exe.
-  exec {bin}<"$__cinnamon_exe" || { __cinnamon_vfs_remove "$scratch"; return 1; }
-  __cinnamon_vfs_merge_source
-  __cinnamon_vfs_queue_source
+  exec {bin}<"$__sairen_exe" || { __sairen_vfs_remove "$scratch"; return 1; }
+  __sairen_vfs_merge_source
+  __sairen_vfs_queue_source
   for ((step = 0; step < ${#ids[@]}; step++)); do
-    id=${ids[step]} layer=/tmp/cinnamon-vfs.$id policy_prog=
-    if ! __cinnamon_vfs_lock; then __cinnamon_vfs_queue_kept "without $id"; return 1; fi
-    if ! __cinnamon_vfs_stack || ! merged=$(mktemp -d "$layer/merged.XXXXXXXX"); then
-      exec {lock}<&-; __cinnamon_vfs_queue_kept "without $id"; return 1
+    id=${ids[step]} layer=/tmp/sairen-vfs.$id policy_prog=
+    if ! __sairen_vfs_lock; then __sairen_vfs_queue_kept "without $id"; return 1; fi
+    if ! __sairen_vfs_stack || ! merged=$(mktemp -d "$layer/merged.XXXXXXXX"); then
+      exec {lock}<&-; __sairen_vfs_queue_kept "without $id"; return 1
     fi
-    if [[ $vfs_policy ]]; then __cinnamon_vfs_policy_source; fi
+    if [[ $vfs_policy ]]; then __sairen_vfs_policy_source; fi
     status=0
-    __cinnamon_mount_view "$layer" "$root" "$root" python3 -I -c "$merge_lib$queue_main" \
-      "$scratch/tree" "$vfs_base" "$merged" "${CINNAMON_VFS_ID-}" "$root" "$scratch" "$policy_prog" "$conflict" \
+    __sairen_mount_view "$layer" "$root" "$root" python3 -I -c "$merge_lib$queue_main" \
+      "$scratch/tree" "$vfs_base" "$merged" "${SAIREN_VFS_ID-}" "$root" "$scratch" "$policy_prog" "$conflict" \
       </dev/null >"$scratch/step.log" 2>"$scratch/step.err" || status=$?
     rmdir -- "$merged"
     exec {lock}<&-
@@ -722,37 +722,37 @@ if record.get("root") == sys.argv[2] and record.get("policy"):
         *) printf 'm.vfs queue: layer %s (step %d/%d) could not be applied, so verify did not run for it; merge supports regular text edits, adds and deletes within existing directories\n' "$id" "$((step + 1))" "${#ids[@]}" ;;
       esac
       cat "$scratch/step.err"
-      __cinnamon_vfs_queue_kept "without $id"
+      __sairen_vfs_queue_kept "without $id"
       return 1
     fi
     applied=$(<"$scratch/step.log")
-    if [[ ! $applied =~ ^[0-9]+$ ]]; then __cinnamon_vfs_queue_kept "including $id"; return 1; fi
+    if [[ ! $applied =~ ^[0-9]+$ ]]; then __sairen_vfs_queue_kept "including $id"; return 1; fi
     printf 'step %d/%d %s: applied %s file%s\n' "$((step + 1))" "${#ids[@]}" "$id" "$applied" \
       "$([[ $applied == 1 ]] || echo s)"
     if (( final_only && step + 1 < ${#ids[@]} )); then continue; fi
     # Verify sees the scratch at the project's own path, on a throwaway
     # overlay, so what it builds or rewrites never reaches the next layer
     # or the diff. supervise means no daemon outlives it either.
-    if ! mkdir "$scratch/upper" "$scratch/work"; then __cinnamon_vfs_queue_kept "including $id"; return 1; fi
-    inner=("/proc/self/fd/$bin" --cinnamon-tool vfs supervise "$scratch/late" 0 "$root" bash -c "$verify")
+    if ! mkdir "$scratch/upper" "$scratch/work"; then __sairen_vfs_queue_kept "including $id"; return 1; fi
+    inner=("/proc/self/fd/$bin" --sairen-tool vfs supervise "$scratch/late" 0 "$root" bash -c "$verify")
     if [[ $queue_policy ]]; then
-      __cinnamon_vfs_policy_source
+      __sairen_vfs_policy_source
       inner=(python3 -I -c "$policy_prog" run "$scratch" "$root" "$root" "${inner[@]}")
     fi
     cover=()
-    if [[ ${CINNAMON_SANDBOX_ROOT-} ]]; then cover=(--tmpfs /run/cinnamon-project); fi
-    CINNAMON_SANDBOX_ROOT= CINNAMON_VFS_ID= command bwrap --die-with-parent --dev-bind / / \
+    if [[ ${SAIREN_SANDBOX_ROOT-} ]]; then cover=(--tmpfs /run/sairen-project); fi
+    SAIREN_SANDBOX_ROOT= SAIREN_VFS_ID= command bwrap --die-with-parent --dev-bind / / \
       --overlay-src "$scratch/tree" --overlay "$scratch/upper" "$scratch/work" "$root" "${cover[@]}" \
       --chdir "$root" -- "${inner[@]}" </dev/null 2>&1 3>&- | tail -c 16384 >"$scratch/verify.log"
     status=${PIPESTATUS[0]}
     if [[ -d $scratch/work/work && ! -L $scratch/work/work ]]; then chmod u+rwx "$scratch/work/work" || :; fi
-    __cinnamon_vfs_remove "$scratch/upper" || :; __cinnamon_vfs_remove "$scratch/work" || :
+    __sairen_vfs_remove "$scratch/upper" || :; __sairen_vfs_remove "$scratch/work" || :
     if (( status )); then
       printf 'm.vfs queue: layer %s (step %d/%d) broke verify (exit %d)' "$id" "$((step + 1))" "${#ids[@]}" "$status"
       if (( step + 1 < ${#ids[@]} )); then printf '; later layers were not tried'; fi
       printf '\n'
       if [[ -s $scratch/verify.log ]]; then cat "$scratch/verify.log"; printf '\n'; fi
-      __cinnamon_vfs_queue_kept "including $id"
+      __sairen_vfs_queue_kept "including $id"
       return 1
     fi
     printf 'step %d/%d %s: verify passed\n' "$((step + 1))" "${#ids[@]}" "$id"
@@ -764,7 +764,7 @@ if record.get("root") == sys.argv[2] and record.get("policy"):
       [[ -f $scratch/tree/$path && ! -L $scratch/tree/$path ]] || continue
       folder=${path%/*}
       if [[ $folder != "$path" ]]; then mkdir -p -- "$scratch/b/$folder"; fi
-      command cp -p -- "$scratch/tree/$path" "$scratch/b/$path" || { __cinnamon_vfs_queue_kept "with every layer"; return 1; }
+      command cp -p -- "$scratch/tree/$path" "$scratch/b/$path" || { __sairen_vfs_queue_kept "with every layer"; return 1; }
     done <"$scratch/touched"
   fi
   status=0
@@ -776,7 +776,7 @@ if record.get("root") == sys.argv[2] and record.get("policy"):
   ) >"$scratch/combined.diff" || status=$?
   if (( status > 1 )); then
     printf 'm.vfs queue: every layer passed, but git diff failed\n' >&2
-    __cinnamon_vfs_queue_kept "with every layer"
+    __sairen_vfs_queue_kept "with every layer"
     return 1
   fi
   printf 'm.vfs queue: all %d layer%s passed in this order; parent untouched, nothing merged\n' \
@@ -787,7 +787,7 @@ if record.get("root") == sys.argv[2] and record.get("policy"):
   else
     printf 'combined diff: no changes\n'
   fi
-  __cinnamon_vfs_remove "$scratch" || {
+  __sairen_vfs_remove "$scratch" || {
     printf 'm.vfs queue: scratch could not be removed from %s\n' "$scratch" >&2
     return 1
   }
@@ -802,7 +802,7 @@ m.vfs() (
   local conflict=fail
   local usage='usage: m.vfs create [--snapshot|--source] [--read-only GLOB] [--deny GLOB] | list | inspect ID | [run] [--atomic [--keep]] ID COMMAND... | diff ID [-p] | merge ID [--apply] [--conflict fail|ours|theirs] PATH... | queue [--snapshot|--source] [--conflict fail|ours|theirs] [--final-only] ID... --verify COMMAND | fork ID | checkpoint ID [NAME] | checkpoints ID | rollback ID [NAME] | destroy ID'
   case ${1-} in
-    list|inspect|checkpoints) "$__cinnamon_exe" --cinnamon-tool vfs "$@"; return ;;
+    list|inspect|checkpoints) "$__sairen_exe" --sairen-tool vfs "$@"; return ;;
     create)
       while (( $# > 1 )); do
         if [[ $2 == --snapshot || $2 == --source ]] && [[ $view == live ]]; then
@@ -821,13 +821,13 @@ m.vfs() (
         fi
         root=$(pwd -P) || return 1
       fi
-      __cinnamon_vfs_create || return 1
+      __sairen_vfs_create || return 1
       printf '%s\n' "${layer##*.}"
       return ;;
     diff|merge|destroy|run|fork|checkpoint|rollback) action=$1; shift ;;
-    queue) shift; __cinnamon_vfs_queue "$@"; return ;;
+    queue) shift; __sairen_vfs_queue "$@"; return ;;
     # Only `/review` loads its half; see vfs_review.bash.
-    review) if declare -F __cinnamon_vfs_review_source >/dev/null; then action=merge review=1; shift; fi ;;
+    review) if declare -F __sairen_vfs_review_source >/dev/null; then action=merge review=1; shift; fi ;;
   esac
   if [[ $action == run ]]; then
     while (( $# )); do
@@ -844,7 +844,7 @@ m.vfs() (
       esac
     done
   fi
-  id=${1-}; id=${id#/tmp/cinnamon-vfs.}
+  id=${1-}; id=${id#/tmp/sairen-vfs.}
   if [[ $action == diff && $# != 1 && ! ( $# == 2 && $2 == -p ) ]] ||
      [[ $action == merge && ( $# -lt 2 || ( $# == 2 && $2 == --apply ) ) ]] ||
      [[ ! $id =~ ^[a-zA-Z0-9]{10}$ ]] ||
@@ -882,13 +882,13 @@ m.vfs() (
     fi
     set -- "$id" "$@"
   fi
-  layer=/tmp/cinnamon-vfs.$id
+  layer=/tmp/sairen-vfs.$id
   [[ -d $layer && -O $layer && ! -L $layer ]] || { printf 'm.vfs: unknown workspace %s\n' "$id" >&2; return 1; }
-  __cinnamon_vfs_lock || return 1
+  __sairen_vfs_lock || return 1
   if [[ $action == fork || $action == checkpoint || $action == rollback ]] || (( atomic )); then
     # A daemon can close the lock's descriptor and outlive run. It would keep
     # writing to a directory that is about to be frozen or discarded.
-    out=$(command grep -lsE "upperdir=[^ ,]*cinnamon-vfs\\.$id/" /proc/[0-9]*/mountinfo) || :
+    out=$(command grep -lsE "upperdir=[^ ,]*sairen-vfs\\.$id/" /proc/[0-9]*/mountinfo) || :
     if [[ $out ]]; then
       out=${out//\/proc\//}; out=${out//\/mountinfo/}
       printf 'm.vfs: workspace %s is still used by process %s\n' "$id" "${out//$'\n'/, }" >&2
@@ -897,26 +897,26 @@ m.vfs() (
   fi
   if [[ $action == fork || $action == checkpoint ]]; then
     shift
-    "$__cinnamon_exe" --cinnamon-tool vfs "$action" "$id" "$@"
+    "$__sairen_exe" --sairen-tool vfs "$action" "$id" "$@"
     return
   fi
   if [[ $action == rollback ]]; then
     shift
-    out=$("$__cinnamon_exe" --cinnamon-tool vfs rollback "$id" "$@") || return 1
+    out=$("$__sairen_exe" --sairen-tool vfs rollback "$id" "$@") || return 1
     # The registry already points at a fresh directory.
-    __cinnamon_vfs_remove "${out%%$'\n'*}" || return 1
+    __sairen_vfs_remove "${out%%$'\n'*}" || return 1
     printf '%s\n' "${out#*$'\n'}"
     return
   fi
   # Older, unregistered layers can still be reviewed by full path only.
   if [[ $action != run || $1 != "$layer" || -e $layer/registry.json || -e $layer/base ]] || (( atomic )); then
-    __cinnamon_vfs_stack || return 1
+    __sairen_vfs_stack || return 1
   fi
   if [[ $action == destroy ]]; then
     # Forks may still read this layer; the registry says what can go.
-    out=$("$__cinnamon_exe" --cinnamon-tool vfs release "$id") || return 1
+    out=$("$__sairen_exe" --sairen-tool vfs release "$id") || return 1
     while IFS= read -r path; do
-      __cinnamon_vfs_remove "$path" || return 1
+      __sairen_vfs_remove "$path" || return 1
     done <<<"$out"
     return
   fi
@@ -930,12 +930,12 @@ m.vfs() (
     fi
     local merged status=0 policy_prog= merge_lib merge_main
     if [[ $vfs_policy ]]; then
-      __cinnamon_vfs_policy_source
+      __sairen_vfs_policy_source
       [[ $review ]] || python3 -I -c "$policy_prog" check "$layer" "$@" || return 1
     fi
-    __cinnamon_vfs_merge_source
+    __sairen_vfs_merge_source
     if [[ $review ]]; then
-      __cinnamon_vfs_review_source
+      __sairen_vfs_review_source
       # Left by a reader that was closed early; the lock says it's over.
       rmdir -- "$layer"/merged.* 2>/dev/null || :
       set -- "$@" "$policy_prog" "$vfs_upper" "${vfs_lowers[@]}"
@@ -961,21 +961,21 @@ except (OSError, ValueError) as e:
 PY
     fi
     merged=$(mktemp -d "$layer/merged.XXXXXXXX") || return 1
-    __cinnamon_mount_view "$layer" "$root" "$root" python3 -I -c "$merge_lib$merge_main" "$root" "$vfs_base" "$merged" "${CINNAMON_VFS_ID-}" "$@" || status=$?
+    __sairen_mount_view "$layer" "$root" "$root" python3 -I -c "$merge_lib$merge_main" "$root" "$vfs_base" "$merged" "${SAIREN_VFS_ID-}" "$@" || status=$?
     rmdir -- "$merged" || return 1
     return "$status"
   fi
   if [[ $action == diff && $vfs_policy ]]; then
     local policy_prog
-    __cinnamon_vfs_policy_source
-    __cinnamon_mount_view "$layer" "$root" "$root" python3 -I -c "$policy_prog" diff "$layer" "$@" |
+    __sairen_vfs_policy_source
+    __sairen_mount_view "$layer" "$root" "$root" python3 -I -c "$policy_prog" diff "$layer" "$@" |
       command sed -E $'s/^([ADMT]\t"?)[ab]\\//\\1/'
     return
   fi
   if [[ $action == diff ]]; then
     # Normalize Git's differences-found exit code *inside* the namespace,
     # never converting a failed Bubblewrap launch into an empty diff.
-    __cinnamon_mount_view "$layer" "$root" "$root" bash -c '
+    __sairen_mount_view "$layer" "$root" "$root" bash -c '
       unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX
       export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
       format=--name-status
@@ -986,21 +986,21 @@ PY
   fi
   if (( atomic )); then
     local ckpt status=0 busy
-    ckpt=$("$__cinnamon_exe" --cinnamon-tool vfs checkpoint "$id") || return 1
-    __cinnamon_vfs_stack || return 1
-    __cinnamon_mount_view "$layer" "$root" "$root" "$@" || status=$?
+    ckpt=$("$__sairen_exe" --sairen-tool vfs checkpoint "$id") || return 1
+    __sairen_vfs_stack || return 1
+    __sairen_mount_view "$layer" "$root" "$root" "$@" || status=$?
     if (( status )); then
       if (( keep )); then
         printf 'm.vfs run --atomic: command failed (exit %d); kept edits on %s (checkpoint %s; inspect with m.vfs diff %s or restore with m.vfs rollback %s %s)\n' \
           "$status" "$id" "$ckpt" "$id" "$id" "$ckpt" >&2
       else
-        busy=$(command grep -lsE "upperdir=[^ ,]*cinnamon-vfs\\.$id/" /proc/[0-9]*/mountinfo) || :
+        busy=$(command grep -lsE "upperdir=[^ ,]*sairen-vfs\\.$id/" /proc/[0-9]*/mountinfo) || :
         if [[ $busy ]]; then
           busy=${busy//\/proc\//}; busy=${busy//\/mountinfo/}
           printf 'm.vfs run --atomic: command failed (exit %d); workspace %s is still used by process %s; kept edits (checkpoint %s)\n' \
             "$status" "$id" "${busy//$'\n'/, }" "$ckpt" >&2
-        elif out=$("$__cinnamon_exe" --cinnamon-tool vfs rollback "$id" "$ckpt"); then
-          __cinnamon_vfs_remove "${out%%$'\n'*}" || :
+        elif out=$("$__sairen_exe" --sairen-tool vfs rollback "$id" "$ckpt"); then
+          __sairen_vfs_remove "${out%%$'\n'*}" || :
           printf 'm.vfs run --atomic: command failed (exit %d); rolled back %s to checkpoint %s\n' \
             "$status" "$id" "$ckpt" >&2
         else
@@ -1011,10 +1011,10 @@ PY
     fi
     return "$status"
   fi
-  __cinnamon_mount_view "$layer" "$root" "$root" "$@"
+  __sairen_mount_view "$layer" "$root" "$root" "$@"
 )
 
-__cinnamon_vfs() {
+__sairen_vfs() {
   local root=$1 layer lock cwd changed status=0 action=run view=live vfs_upper= vfs_base= vfs_policy=
   local -a vfs_lowers=() policies=()
   if [[ ${mode-} == snapshot || ${mode-} == source ]]; then view=$mode; fi
@@ -1032,20 +1032,20 @@ __cinnamon_vfs() {
     printf 'm.agent: cannot overlay this workspace: %q\n' "$root" >&2
     return 1
   fi
-  __cinnamon_vfs_create || return 1
-  __cinnamon_mount_view "$layer" "$root" "$cwd" "$@" || status=$?
+  __sairen_vfs_create || return 1
+  __sairen_mount_view "$layer" "$root" "$cwd" "$@" || status=$?
   if changed=$(command find "$layer/upper" -mindepth 1 -print -quit) && [[ -z $changed ]]; then
-    __cinnamon_vfs_remove || return 1
-    if [[ ${__cinnamon_deliverable-} == patch && $status == 0 ]]; then
-      __cinnamon_patch empty || status=$?
+    __sairen_vfs_remove || return 1
+    if [[ ${__sairen_deliverable-} == patch && $status == 0 ]]; then
+      __sairen_patch empty || status=$?
     fi
   else
-    if [[ ${__cinnamon_batch_id_file-} ]]; then printf "%s\n" "${layer##*.}" >"$__cinnamon_batch_id_file" || return 1; fi
+    if [[ ${__sairen_batch_id_file-} ]]; then printf "%s\n" "${layer##*.}" >"$__sairen_batch_id_file" || return 1; fi
     printf '\n[m.agent kept VFS: %s; review with m.vfs %s COMMAND; not merged]\n' "$layer" "${layer##*.}"
-    if [[ ${__cinnamon_deliverable-} == patch && $status == 0 ]]; then
+    if [[ ${__sairen_deliverable-} == patch && $status == 0 ]]; then
       # m.vfs diff reacquires the same workspace lock.
       exec {lock}<&- || return 1
-      __cinnamon_patch vfs "${layer##*.}" || status=$?
+      __sairen_patch vfs "${layer##*.}" || status=$?
     fi
   fi
   return "$status"

@@ -1,4 +1,4 @@
-# Cinnamon
+# Sairen
 
 ## Latency first
 
@@ -72,7 +72,7 @@ tests only
 Start a Zig change with `zig build test`, which runs the unit tests for the
 program, the TUI library, the platform module and the model radar. That
 step doesn't install the binary, so run `zig build` before the integration
-tests, most of which default to `zig-out/bin/cinnamon`. Below, a bare `mcp.py`
+tests, most of which default to `zig-out/bin/sairen`. Below, a bare `mcp.py`
 means `python3 tests/mcp.py`; pick the rows the change touches, since a
 docs-only change needs just the last one.
 
@@ -115,15 +115,15 @@ docs-only change needs just the last one.
   `node tests/browser_tree.js`. The comparison in `zig build test-browser-ab`
   stays opt-in, because it needs Playwright and an idle host to mean
   anything about latency.
-- Docs, a slash command or the CLI help: `zig run docs/build.zig -- --check`
-  from the repo root, which writes nothing and fails on broken links,
-  undocumented slash commands and sections missing from the sidebar.
-  `zig build docs` builds the site into `zig-out/docs` when you've got
-  something to look at.
+- Docs, a slash command or the CLI help: `npm --prefix docs run check`
+  from the repo root, which writes nothing and fails on stale generated
+  references, legacy links and undocumented slash commands. Run
+  `npm --prefix docs run types:check`, then `zig build docs` to build the
+  Fumadocs site into `zig-out/docs`, and `python3 tests/docs.py` for the
+  browser smoke test. The first local setup needs `npm --prefix docs ci`.
 
 Two rules sit underneath all of it. Tests never call a model or a real
 network service, so mock the provider, the server or the log, and leave live
 models to the experiments in `bench/`. New documentation isn't finished
-when the Markdown lands either, since each page, usually a `##`
-section of a `docs/*.md` file, needs its heading added to `nav` in
-`docs/build.zig`, which is also where a renamed section has to be renamed.
+when the MDX lands either: each page in `docs/content/docs/` needs an entry
+in that directory's `meta.json`, and a renamed page needs its links updated.

@@ -15,7 +15,7 @@ import pexpect
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bench'))
 from goal_evidence import Chat
 
-NOTE = '[cinnamon: language server:'
+NOTE = '[sairen: language server:'
 # A word like BADx is an error, and `mode` in the project says how to answer.
 SERVER = r'''#!/usr/bin/env python3
 import json, os, re, sys, threading, time
@@ -143,15 +143,15 @@ def session(server, binary, steps, *flags):
         (root / 'b.ts').write_text('fine\n')
         (root / 'mode').write_text('on')
         server.steps, server.calls, server.bodies, server.waits = steps, 0, [], []
-        env = dict(HOME=home, CINNAMON_CONFIG_DIR=home, XDG_STATE_HOME=home, XDG_RUNTIME_DIR=home, TERM='xterm-256color',
-                   PATH=f"{bin_}:{os.environ['PATH']}", CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off')
+        env = dict(HOME=home, SAIREN_CONFIG_DIR=home, XDG_STATE_HOME=home, XDG_RUNTIME_DIR=home, TERM='xterm-256color',
+                   PATH=f"{bin_}:{os.environ['PATH']}", SAIREN_DECIDER='off', SAIREN_CLASSIFY='off')
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1', *flags]
         if '-p' in flags:
             subprocess.run([binary, *args, 'go'], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL, timeout=30)
         else:
             with pexpect.spawn(binary, args, env=env, cwd=str(root), dimensions=(40, 160), encoding='utf8', timeout=20) as chat:
-                chat.expect_exact('Ask cinnamon')
+                chat.expect_exact('Ask sairen')
                 chat.send('go\r')
                 chat.expect_exact('All-finished.')
                 chat.send('/exit\r')
@@ -175,7 +175,7 @@ def session(server, binary, steps, *flags):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     with HTTPServer(('127.0.0.1', 0), Model) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:

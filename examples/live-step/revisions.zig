@@ -75,8 +75,8 @@ fn step(a: Allocator, bodies: []const Body) ![]const u8 {
     try s.text.appendSlice(a,
         \\ISO-10303-21;
         \\HEADER;
-        \\FILE_DESCRIPTION(('Cinnamon live STEP demo'),'2;1');
-        \\FILE_NAME('demo.step','2025-01-01T00:00:00',(''),(''),'Cinnamon','Cinnamon','');
+        \\FILE_DESCRIPTION(('Sairen live STEP demo'),'2;1');
+        \\FILE_NAME('demo.step','2025-01-01T00:00:00',(''),(''),'Sairen','Sairen','');
         \\FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
         \\ENDSEC;
         \\DATA;

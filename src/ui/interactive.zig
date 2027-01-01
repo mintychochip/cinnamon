@@ -1,39 +1,44 @@
-//! Interactive cinnamon session: local commands and agent turns.
+//! Interactive sairen session: local commands and agent turns.
 
 const std = @import("std");
-const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
-const tui = @import("tui");
-const marker_margin = @import("output.zig").marker_margin;
 const Writer = std.Io.Writer;
-const interrupt = @import("../core/interrupt.zig");
-const tools = @import("../tools/tools.zig");
-const reload = @import("reload.zig");
-const sandbox = @import("../tools/sandbox.zig");
-const sessions = @import("sessions.zig");
-const undo_mod = @import("undo.zig");
-const Review = @import("review.zig").Review;
-const Project = @import("project.zig").Project;
-const modes = @import("../provider/modes.zig");
-const thinking = @import("../provider/thinking.zig");
+
+const linux = @import("platform").linux;
+const tui = @import("tui");
+
+const Agent = @import("../agent/agent.zig").Agent;
 const goal_mod = @import("../agent/goal.zig");
 const Goal = goal_mod.Goal;
 const inbox = @import("../agent/inbox.zig");
-const Agent = @import("../agent/agent.zig").Agent;
-const Auth = @import("../provider/auth.zig").Auth;
 const Settings = @import("../config/settings.zig").Settings;
-const SettingsOverlay = @import("settings_overlay.zig").Overlay;
-const theme = @import("theme.zig");
+const Job = @import("../config/settings_job.zig").Job;
+const interrupt = @import("../core/interrupt.zig");
 const usage = @import("../core/usage.zig");
+const Auth = @import("../provider/auth.zig").Auth;
+const modes = @import("../provider/modes.zig");
 const plans = @import("../provider/plans.zig");
-const notify = @import("notify.zig");
-const secrets = @import("secrets.zig");
+const thinking = @import("../provider/thinking.zig");
+const sandbox = @import("../tools/sandbox.zig");
+const tools = @import("../tools/tools.zig");
+const celestial = @import("celestial.zig");
+const classifier_mod = @import("classifier.zig");
 const image = @import("image.zig");
 const logos = @import("logos.zig");
-const celestial = @import("celestial.zig");
+const marker_margin = @import("output.zig").marker_margin;
 const model_name = @import("model_name.zig");
-const Job = @import("../config/settings_job.zig").Job;
-const classifier_mod = @import("classifier.zig");
+const notify = @import("notify.zig");
+const Project = @import("project.zig").Project;
+const reload = @import("reload.zig");
+const Review = @import("review.zig").Review;
+const secrets = @import("secrets.zig");
+const btw_mod = @import("btw.zig");
+const sessions = @import("sessions.zig");
+const SettingsOverlay = @import("settings_overlay.zig").Overlay;
+const theme = @import("theme.zig");
+const Typing = @import("typing.zig");
+const undo_mod = @import("undo.zig");
+
 const window_job_ms = 10_000;
 const window_wait_ms = 1500; // how long a command holds up for the answer
 const window_poll_ms = 10;
@@ -43,8 +48,7 @@ const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = 
 const command_style: tui.Style = .{ .fg = tui.colors.command };
 const dim: tui.Style = .{ .dim = true };
 
-const Typing = @import("typing.zig");
-pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, modeling, model, mode, wpm, thinking, context, usage, login, settings, extensions, christmas, pet, reload, help, exit };
+pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, modeling, model, mode, wpm, thinking, context, usage, btw, login, settings, extensions, christmas, pet, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .@"resume", .description = "Reopen a saved conversation" },
@@ -69,6 +73,7 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .thinking, .description = "Show or switch thinking level (Shift-Tab)" },
     .{ .action = .context, .description = "Show what fills the context window" },
     .{ .action = .usage, .description = "Show plan limits" },
+    .{ .action = .btw, .description = "Ask a side agent a quick question in a panel" },
     .{ .action = .login, .description = "Sign in to a provider" },
     .{ .action = .settings, .description = "Logins, theme and token stats" },
     .{ .action = .extensions, .description = "List loaded plugins, tools, commands and errors" },
@@ -76,7 +81,7 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .pet, .description = "Show or hide the pixel pet" },
     .{ .action = .reload, .description = "Restart into the build on disk" },
     .{ .action = .help, .description = "List commands" },
-    .{ .action = .exit, .description = "Exit cinnamon (also /quit)" },
+    .{ .action = .exit, .description = "Exit sairen (also /quit)" },
 };
 
 const choices = blk: {
@@ -85,7 +90,7 @@ const choices = blk: {
     for (commands, 0..) |cmd, i| {
         items[i] = .{ .text = "/" ++ @tagName(cmd.action), .description = cmd.description };
     }
-    items[commands.len] = .{ .text = "/quit", .description = "Exit cinnamon" };
+    items[commands.len] = .{ .text = "/quit", .description = "Exit sairen" };
     break :blk items;
 };
 
@@ -136,7 +141,7 @@ pub const CommandInput = union(enum) { known: Command, unknown: []const u8 };
 /// Reserve command-shaped names on a single line, including typos, so an
 /// unknown command doesn't cost a model turn. Paths with another slash or
 /// an extension and pasted blocks containing commands are still prompts;
-/// only `/goal` and `/autoresearch` take text that may run over several lines.
+/// only `/goal`, `/autoresearch` and `/btw` take text that may run over several lines.
 pub fn command(text: []const u8) ?CommandInput {
     const rest = if (std.mem.startsWith(u8, text, "./"))
         text[2..]
@@ -145,7 +150,7 @@ pub fn command(text: []const u8) ?CommandInput {
     else
         return null;
     const name = rest[0 .. std.mem.findAny(u8, rest, " \t\n") orelse rest.len];
-    if (std.mem.findScalar(u8, rest, '\n') != null and !std.mem.eql(u8, name, "goal") and !std.mem.eql(u8, name, "autoresearch")) return null;
+    if (std.mem.findScalar(u8, rest, '\n') != null and !std.mem.eql(u8, name, "goal") and !std.mem.eql(u8, name, "autoresearch") and !std.mem.eql(u8, name, "btw")) return null;
     if (name.len == 0 or !std.ascii.isAlphabetic(name[0])) return null;
     for (name[1..]) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return null;
@@ -434,6 +439,25 @@ test "provider Auto settles from echoed effort first, then streamed reasoning" {
     try std.testing.expectEqual(@as(?thinking.Level, .on), settledLevel(&.{ .off, .on }, null, 100000, 0));
 }
 
+/// What Shift-Tab and `/thinking LEVEL` leave behind. A provider that
+/// keys its cache on the whole request loses it to a level chosen
+/// mid-session, and the switch is the one moment that cost is worth a
+/// word; a run already in flight says when the level lands instead.
+fn switchNotice(buf: []u8, level: thinking.Level, next_turn: bool, clears: bool) []const u8 {
+    return std.fmt.bufPrint(buf, "Thinking: {t}{s} · {s}", .{
+        level,
+        if (next_turn) "" else " from the next turn",
+        if (clears) "discards the cached prompt · Shift-Tab cycles" else "Shift-Tab cycles, /model saves it",
+    }) catch "Thinking changed";
+}
+
+test "the thinking notice mentions the cache only where a switch costs one" {
+    var buf: [192]u8 = undefined;
+    try std.testing.expectEqualStrings("Thinking: high · Shift-Tab cycles, /model saves it", switchNotice(&buf, .high, true, false));
+    try std.testing.expectEqualStrings("Thinking: high · discards the cached prompt · Shift-Tab cycles", switchNotice(&buf, .high, true, true));
+    try std.testing.expectEqualStrings("Thinking: auto from the next turn · discards the cached prompt · Shift-Tab cycles", switchNotice(&buf, .auto, false, true));
+}
+
 /// Warms the shared plan-limit cache in the background when a session opens
 /// so `/usage` usually reads fresh data instantly without waiting on providers.
 const PlanWarm = struct {
@@ -483,6 +507,42 @@ const PlanWarm = struct {
     }
 };
 
+/// Warms the kept model catalog in the background when a session opens,
+/// so the first `/model` answers from it instead of waiting on every
+/// provider. The child writes the cache itself and exits at once when it
+/// is still fresh; asking also renews expiring sign-ins along the way.
+const CatalogWarm = struct {
+    gpa: Allocator,
+    io: std.Io,
+    job: ?Job = null,
+
+    fn start(self: *CatalogWarm, connection: *Connection) void {
+        if (self.job != null) return;
+        self.job = Job.start(self.gpa, self.io, connection.auth.env, &.{"--sairen-catalog"}) catch return;
+        self.job.?.closeInput(self.io);
+    }
+
+    fn tick(self: *CatalogWarm) void {
+        const job = &(self.job orelse return);
+        const done = job.poll(self.gpa, self.io) catch {
+            job.deinit(self.gpa, self.io);
+            self.job = null;
+            return;
+        };
+        if (done != null) {
+            job.deinit(self.gpa, self.io);
+            self.job = null;
+        }
+    }
+
+    /// Not killed: it may be renewing a sign-in, and letting it finish is
+    /// also what lands the kept catalog for the next session.
+    fn deinit(self: *CatalogWarm) void {
+        if (self.job) |*job| job.abandon(self.gpa, self.io);
+        self.job = null;
+    }
+};
+
 fn sameIds(a: []const []const u8, b: []const []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
@@ -492,11 +552,13 @@ fn sameIds(a: []const []const u8, b: []const []const u8) bool {
 const BackgroundTasks = struct {
     history: *undo_mod.History,
     plans: *PlanWarm,
+    catalog: *CatalogWarm,
 
     fn tick(ctx: *anyopaque) void {
         const self: *BackgroundTasks = @ptrCast(@alignCast(ctx));
         undo_mod.History.tick(self.history);
         self.plans.tick();
+        self.catalog.tick();
     }
 };
 
@@ -730,7 +792,7 @@ const InfoPanel = struct {
     }
 };
 
-const help_notes = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping wins and saving tradeoff versions.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while cinnamon works.\n  /model, /login and /settings open over the composer, even while cinnamon works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While cinnamon works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.";
+const help_notes = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping wins and saving tradeoff versions.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while sairen works.\n  /model, /login and /settings open over the composer, even while sairen works.\n  /btw QUESTION asks a side agent about this session, in a panel.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While sairen works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.";
 
 const ModalRouter = struct {
     settings: tui.Modal,
@@ -745,6 +807,7 @@ const ModalRouter = struct {
     undo: *undo_mod.Confirm,
     review: *Review,
     info: *InfoPanel,
+    side: *btw_mod.Panel,
     plans: *PlanWarm,
 
     fn modal(self: *ModalRouter) tui.Modal {
@@ -762,6 +825,7 @@ const ModalRouter = struct {
         undo: *undo_mod.Confirm,
         review: *Review,
         info: *InfoPanel,
+        btw: *btw_mod.Panel,
         question: *@import("ask.zig").Queue,
     };
 
@@ -770,6 +834,7 @@ const ModalRouter = struct {
         if (self.picker.open) return .{ .picker = self.picker };
         if (self.undo.open) return .{ .undo = self.undo };
         if (self.review.open) return .{ .review = self.review };
+        if (self.side.open) return .{ .btw = self.side };
         if (self.info.open) return .{ .info = self.info };
         if (self.out.questions.active()) return .{ .question = &self.out.questions };
         return null;
@@ -789,12 +854,26 @@ const ModalRouter = struct {
     fn polling(ctx: *anyopaque) bool {
         const self = cast(ctx);
         const s = self.settings;
-        return s.polling(s.ctx) or self.review.polling() or self.info.polling();
+        return s.polling(s.ctx) or self.review.polling() or self.info.polling() or self.side.polling();
     }
 
     fn claimInfo(self: *ModalRouter, trimmed: []const u8) !bool {
         const input = command(trimmed) orelse return false;
         if (input != .known) return false;
+        // `/btw` takes the rest of the line as its question, and opens as a
+        // panel whether or not a turn is running.
+        if (input.known == .btw) {
+            const name_end = std.mem.findAny(u8, trimmed, " \t\n") orelse trimmed.len;
+            const question = std.mem.trim(u8, trimmed[name_end..], " \t\n");
+            try self.side.ask(
+                self.agent,
+                self.connection.auth.env,
+                if (self.connection.problem == null) reload.pin(&self.agent.config) else self.connection.kept,
+                self.connection.label,
+                question,
+            );
+            return true;
+        }
         // Only usage is always a panel. Other idle reports stay in the transcript.
         if (self.ed.accept == null and input.known != .usage) return false;
         if (std.mem.findAny(u8, trimmed, " \t") != null) return false;
@@ -855,6 +934,9 @@ const ModalRouter = struct {
             }
         }
         if (try self.claimInfo(trimmed)) return true;
+        // A deferred renewal can fail after the overlay was initialized.
+        // A reconnect should close the picker just like a signed-out start.
+        self.overlay.signed_out = self.connection.problem != null;
         self.overlay.active_label = self.connection.label;
         const before = theme.current();
         const previous = self.overlay.saved.christmas;
@@ -935,6 +1017,7 @@ const ModalRouter = struct {
                 if (review.chosen) self.ed.term.woken = true;
             },
             .info => |info| info.handle(ev),
+            .btw => |side| side.handle(ev),
             .question => |question| try question.handle(ev),
         }
     }
@@ -1015,7 +1098,7 @@ pub const Connection = struct {
     kept: ?Auth.Choice = null,
 
     fn startRenewal(c: *Connection, gpa: Allocator, agent: *Agent) void {
-        c.renewal = Job.start(gpa, agent.io, c.auth.env, &.{ "--cinnamon-renew", agent.config.id }) catch return;
+        c.renewal = Job.start(gpa, agent.io, c.auth.env, &.{ "--sairen-renew", agent.config.id }) catch return;
         c.renewal.?.closeInput(agent.io);
     }
 
@@ -1196,7 +1279,7 @@ pub const Connection = struct {
         var line: Writer.Allocating = .init(gpa);
         defer line.deinit();
         try std.json.Stringify.value(@import("../provider/auth.zig").WindowQuery.from(agent.config), .{}, &line.writer);
-        var job = try Job.start(gpa, agent.io, c.auth.env, &.{"--cinnamon-window"});
+        var job = try Job.start(gpa, agent.io, c.auth.env, &.{"--sairen-window"});
         errdefer job.deinit(gpa, agent.io);
         try job.answer(agent.io, line.written());
         return job;
@@ -1351,17 +1434,22 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer agent.before_tools = null;
     var plan_warm: PlanWarm = .{ .gpa = gpa, .io = agent.io };
     defer plan_warm.deinit();
-    var background: BackgroundTasks = .{ .history = &history, .plans = &plan_warm };
+    var catalog_warm: CatalogWarm = .{ .gpa = gpa, .io = agent.io };
+    defer catalog_warm.deinit();
+    var background: BackgroundTasks = .{ .history = &history, .plans = &plan_warm, .catalog = &catalog_warm };
     agent.out.background = .{ .ctx = &background, .run = BackgroundTasks.tick };
     defer agent.out.background = null;
     history.begin();
     plan_warm.start(connection, agent);
+    catalog_warm.start(connection);
     var layers: Review = .init(gpa, agent.io, connection.auth.env);
     defer layers.deinit();
     if (agent.inbox) |box| layers.me = box.id;
     var info: InfoPanel = .init(gpa);
     defer info.deinit();
-    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .goal = &goal, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers, .info = &info, .plans = &plan_warm };
+    var side_panel: btw_mod.Panel = .init(gpa);
+    defer side_panel.deinit();
+    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .goal = &goal, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers, .info = &info, .side = &side_panel, .plans = &plan_warm };
     ed.modal = router.modal();
     var thinking_cycle: ThinkingCycle = .{ .connection = connection, .agent = agent, .ed = &ed, .footer = &footer };
     ed.cycle = .{ .ctx = &thinking_cycle, .run = ThinkingCycle.run };
@@ -1393,7 +1481,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer project_arena.deinit();
     var project = try Project.init(project_arena.allocator(), agent.io, connection.auth.env.get("HOME"));
     ed.chrome = .{
-        .placeholder = "Ask cinnamon…",
+        .placeholder = "Ask sairen…",
         .project = project.path,
         .branch = project.branch(),
         .border_style = .{ .fg = tui.colors.accent },
@@ -1410,14 +1498,14 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         ed.term.options.background = true;
         agent.out.background_color = &ed.term.background;
     }
-    agent.out.tty.typing.wpm = Typing.parse(connection.auth.env.get("CINNAMON_WPM") orelse "") orelse Typing.default_wpm;
+    agent.out.tty.typing.wpm = Typing.parse(connection.auth.env.get("SAIREN_WPM") orelse "") orelse Typing.default_wpm;
     ed.transcript = agent.out.transcript();
     ed.splash = agent.out.splash();
     ed.idle_panel = agent.out.idlePanel();
     agent.out.pin_io = agent.io;
     // Writes unfold on a click. Costs the terminal's wheel and selection
     // until one of them is used, so it can be turned off.
-    if (!std.mem.eql(u8, connection.auth.env.get("CINNAMON_MOUSE") orelse "", "0")) {
+    if (!std.mem.eql(u8, connection.auth.env.get("SAIREN_MOUSE") orelse "", "0")) {
         ed.mouse(true);
         agent.out.io = agent.io;
     }
@@ -1679,6 +1767,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (input.known == .settings or input.known == .login or input.known == .model) {
                 // The editor normally claims these at Enter, before they can
                 // reach scrollback. This keeps any other route an overlay.
+                settings.signed_out = connection.problem != null;
                 settings.active_label = connection.label;
                 try settings.openText(text);
                 cleared = true;
@@ -1777,12 +1866,13 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     var arena: std.heap.ArenaAllocator = .init(gpa);
                     defer arena.deinit();
                     const details = if (show and goal.checks != null) try goal.checks.?.summary(arena.allocator()) else "";
-                    try printer.commit(&.{ .{ .text = note, .style = dim }, .{ .text = if (show) goal.objective else "" }, .{ .text = details }, .{ .text = if (show) if (agent.budget) |b| b.goalStatus(&goal) else "" else "", .style = dim } }, .words);
+                    const clarified = if (show) try goal.clarificationStatus(arena.allocator()) else "";
+                    try printer.commit(&.{ .{ .text = note, .style = dim }, .{ .text = if (show) goal.objective else "" }, .{ .text = if (show) goal.updates else "" }, .{ .text = clarified, .style = dim }, .{ .text = if (show) try goal.policy.status(arena.allocator()) else "", .style = dim }, .{ .text = details }, .{ .text = if (show) if (agent.budget) |b| b.goalStatus(&goal) else "" else "", .style = dim } }, .words);
                 }
             } else if (std.mem.findAny(u8, text, " \t") != null) {
                 try printer.commit(&.{ .{ .text = "  Usage: /" }, .{ .text = @tagName(input.known) } }, .none);
             } else switch (input.known) {
-                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .verify, .autoresearch, .pin, .unpin, .modeling => unreachable,
+                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .verify, .autoresearch, .pin, .unpin, .modeling, .btw => unreachable,
                 .@"resume" => if (picker.show(store)) |any| {
                     if (!any) try printer.commit(&.{.{ .text = "  No other saved conversations from this directory.", .style = dim }}, .words);
                 } else |err| {
@@ -2388,10 +2478,8 @@ const ThinkingCycle = struct {
         c.choice.thinking = level;
         c.label = labelLevel(c.auth.arena, &self.agent.config, level) catch c.label;
         self.footer.apply(self.ed, c, self.agent) catch {};
-        return std.fmt.bufPrint(&self.notice_buf, "Thinking: {t}{s} · Shift-Tab cycles, /model saves it", .{
-            level,
-            if (now) "" else " from the next turn",
-        }) catch "Thinking changed";
+        const config = &self.agent.config;
+        return switchNotice(&self.notice_buf, level, now, thinking.clearsCache(config.id, config.wire(), config.chosenModel()));
     }
 };
 
@@ -2424,7 +2512,12 @@ fn switchThinking(c: *Connection, agent: *Agent, saved: *Settings, printer: *Pri
     _ = try agent.setThinking(next);
     c.choice.thinking = next.thinking;
     c.label = try labelLevel(arena, &agent.config, next.thinking);
-    try printer.commit(&.{ .{ .text = "  " }, .{ .text = c.label } }, .none);
+    const clears = thinking.clearsCache(config.id, config.wire(), config.chosenModel());
+    const note = try std.fmt.allocPrint(arena, "  {s}{s}", .{
+        c.label,
+        if (clears) " · discards the cached prompt" else "",
+    });
+    try printer.commit(&.{.{ .text = note }}, .none);
 }
 
 /// `/mode` reports, `/mode NAME` switches this session from the next
@@ -2484,7 +2577,7 @@ fn runShell(gpa: Allocator, agent: *Agent, ed: *tui.Editor, history: *undo_mod.H
     try agent.out.endCommand(result.text);
 }
 
-/// One turn cinnamon starts by itself. Images in the goal go along until a
+/// One turn sairen starts by itself. Images in the goal go along until a
 /// request carrying them works, not again with every turn.
 fn goalTurn(gpa: Allocator, agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.History) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -2536,7 +2629,7 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.His
     var prompt_storage = std.heap.ArenaAllocator.init(agent.gpa);
     defer prompt_storage.deinit();
     const prompt_text = if (origin == .user and agent.review_env != null)
-        try goal.chat(prompt_storage.allocator(), agent.review_env.?, text)
+        try goal.userPrompt(prompt_storage.allocator(), agent.io, agent.review_env.?, text)
     else
         text;
     var verification: @import("../core/completion.zig") = .{};
@@ -2610,6 +2703,8 @@ test "slash commands reserve command-shaped single-line names" {
     try testing.expectEqual(Command.mode, command("/mode flex").?.known);
     try testing.expectEqual(Command.context, command("./context").?.known);
     try testing.expectEqual(Command.usage, command("/usage").?.known);
+    try testing.expectEqual(Command.btw, command("/btw what changed?").?.known);
+    try testing.expectEqual(Command.btw, command("./btw why\nand how").?.known);
     try testing.expectEqual(Command.usage, command("./usage --json").?.known);
     try testing.expectEqual(Command.login, command("/login").?.known);
     try testing.expectEqual(Command.login, command("./login groq").?.known);

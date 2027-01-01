@@ -41,8 +41,8 @@ Keep the goal open until **all** of the following are demonstrated:
 
 ## Current implementation and next step
 
-**Checkpoint: first usable modeling CLI demonstrated; 0 of 5 final criteria
-fully verified.** The test harness rejects deliberately corrupted results.
+**Checkpoint: isolated native replay demonstrated for six jobs; full parity
+remains open.** The test harness rejects deliberately corrupted results.
 Workstream 2's release example passed: `python3 tests/scene3d/workflow.py zig-out/bin/scene3d --live`
 checked an array/weld stack, linked source geometry and per-corner UVs against
 Blender after OBJ, glTF and GLB re-import. That verifies this workflow, not
@@ -58,18 +58,113 @@ all of modeling. None of the seven workstreams has full parity evidence.
   render. Silhouette tests do not establish shading parity. The native physics
   profiles are approximations, not Blender bake/reload comparisons.
 - **Production workflows:** geometry interchange works for tested formats.
-  `.blend` supports mesh import and template edits, not full project reopening.
+  Blender reopens patched plain and compressed-input templates with a shared
+  mesh, animated transform and shader link intact. The test checks evaluated
+  points at frames 11, 1 and 6. Zig does not yet reconstruct or author these
+  relationships; `.blend` still requires a topology-matched template.
 
 The Blender 5.0.1 `a3db93c5b259` inventory snapshot links partial comparisons
-for 26 of 2,441 operators, 15 of 83 modifiers, 6 of 29 constraints, 5 of 525
-nodes and 0 of 60 sockets. Unmapped entries are not necessarily missing
-features. These counts measure test evidence, not percent completion.
+for 61 of 2,441 operators, 20 of 83 modifiers, 9 of 29 constraints, 11 of 525
+nodes and 1 of 60 sockets. A link can be indirect (for example, a geometry
+socket contributes to evaluated mesh output). These are evidence counts, not
+percent completion. Of 161 mesh operators, 123 have no mapped comparison.
+The parity report now classifies unprobed entries against the plan's
+boundaries: 852 of 2,380 unmapped operators and 2 node types are documented
+out of scope (window/UI, selection-only, view navigation, session state,
+modal transforms, scripting and layout-only entries, each with its
+rationale in the report), leaving 1,528 operators in scope and unprobed.
+Library linking, file interchange and render-visibility operators stay in
+scope.
 
-**Next:** extend `tests/scene3d/parity.py` beyond its partial-probe map. Start
-with mesh operators and modifiers: record context, parameter partitions,
-comparison scope and unresolved gaps. Use that inventory to select missing
-cases, then follow the reference-first workflow below. Report milestone
-progress separately from overall completion.
+The new frozen and live probes cover nine edit-mode operations, linked and
+detached copies after reparenting, six constrained matrices, four quad split
+methods, and screw/build/mask/edge-split stacks. The surface probe exposed
+reversed winding on an eight-step screw; the fix is checked on a closed tube
+and a rising helix. Separate Blender ray queries compare raster mask, object
+index, unlit color, world normals and axial depth on two transformed cubes.
+These are pixel-center geometry checks, not rendered Cycles shading passes.
+
+The n-gon probe compares clip and beauty splits of a convex pentagon, a
+concave dart and an L hexagon (plus a quad and `min_vertices` cutoffs)
+against frozen and live Blender captures, with corner UVs attached to each
+oriented triangle loop. Non-planar faces and faces over 4096 corners stay
+rejected, and beauty tie-breaking beyond the Delaunay criterion is unprobed.
+
+The edit-layers probe compares those same five edits on meshes carrying a
+UV layer plus point, face and corner scalar attributes, frozen and live,
+under a vertex bijection with corner data attached to each oriented loop.
+The edit-select probe adds individual multi-face extrude and inset on
+adjacent cube faces and disjoint quads; an extrude wall's face and corner
+data follow the earliest face around its source edge, as BMesh emits them.
+Region extrude (`region:true`) shares cap vertices where the selected
+faces' offset planes cross and walls only the region boundary; region
+inset offsets only boundary edges, so inner faces share vertices on
+internal edges. The probes cover adjacent cube faces, a coplanar slab and
+a single face with layers. Bevel now interpolates layers with mean-value
+coordinates inside each output face's source face (caps use their own
+face; walls and vertex fans use the earliest face around the edge or
+vertex), matching Blender on a cube and a stretched brick. Uneven region
+inset, multi-segment bevel, the extrude operator's shrink/fatten
+attribute extrapolation, and selection state beyond explicit component
+lists remain unimplemented or unprobed.
+
+Topology modes `vert_connect`, `dissolve_verts`, `dissolve_faces`,
+`beautify`, `dissolve_limited`, `smooth`, `edge_rotate`, `edge_split`,
+`bridge_loops` and `edge_face_add` join the mesh-edit probes (62 live
+comparisons): connecting two vertices splits their shared face
+along the diagonal, dissolving a vertex or face region merges incident
+faces into their union boundary, beautify applies Delaunay edge flips,
+limited dissolve merges angle-connected regions then removes straight
+boundary vertices, and smooth runs simultaneous Laplacian passes toward
+edge-neighbor means per enabled axis, edge rotation shifts both endpoints
+along the union boundary of the edge's faces, and edge split duplicates
+only vertices whose corner fan partitions at the selected edges.
+`bridge_loops` expands two seed edges to their boundary or wire loops and
+bridges equal-length loops with quads: closed-loop pairing follows the
+probed rule (flip each walk so its polygon normal faces the other loop,
+minimize total squared spoke length, wind quads flipped only when neither
+walk flipped, and a nonzero `twist_offset` t rotates the pairing t + 1
+steps, so -1 is a no-op); open wire paths pair in the nearer end-to-end
+orientation. Corner and face data come from the face incident to each
+loop segment. Unequal loop counts (Blender triangulates those),
+`number_cuts`, profile/interpolation options and multi-loop chains stay
+out of scope with an error, concentric coplanar loops (zero inter-loop
+axis) are unprobed, and rotation alignment is verified only when each
+seed is its loop's first authored edge, matching the oracle probes.
+`edge_face_add` creates one face per selected edge component (simple
+cycle or open path of at least two edges; single edges are ignored and
+a cycle that already is a face is skipped): the walk starts at the
+seed edge's first-created vertex and leaves via the other selected edge
+there, face data comes from the seed edge's incident face, and corners
+copy the loop at their vertex in the outgoing segment's face (the last
+vertex uses its incoming segment). Branching selections, vertices-only
+creation and layer donors for faceless wire loops stay out of scope;
+Blender's winding for one symmetric non-planar wire loop flipped
+chaotically under translation in probes and is not modeled (the
+asymmetric case matches).
+
+Object-level cases now cover `apply_transform` (all and per-component,
+with children compensated), `join`, `origin` (median, bounds, cursor and
+volume-mass centers, plus moving the origin onto the geometry), object
+removal with Blender's child-clearing semantics, `separate` by loose
+parts, `convert`, which bakes the evaluated frame-1 mesh into a fresh
+data block and clears steps and shape keys, and `parent_clear` in its
+clear, keep-transform and clear-inverse modes. Keep-transform decomposes
+the frame-1 world matrix into signed column-length scales and a
+largest-branch quaternion (euler objects read angles back through the
+unnormalized quaternion matrix, as the reference stores them), matching
+Blender on uniform, reflected and sheared parents and a quaternion
+child; this model has no parent-inverse slot, so clear-inverse is a
+no-op that keeps the parent. `make_single_user` unlinks shared mesh
+data (shape keys included) before a diverging edit. The volume center of
+zero-volume meshes stays out of scope with an error: Blender's fallback
+center there is unreproduced.
+
+**Next:** classify more of the unprobed inventory, starting with the
+mesh-operator families around the probed edits. Keep the
+unprobed inventory, untested parameter ranges, absent project writer and
+simulation bake/reload gaps open. The upstream asset corpus has not been
+imported or licensed for redistribution.
 
 ## Baseline and boundaries
 
@@ -155,25 +250,67 @@ Coordinates are right-handed, Z-up. Indices start at zero.
   `rotation` in radians or WXYZ `quaternion`. Alternatively supply a static
   affine `matrix` (four rows, column-vector convention) instead of TRS.
   `parent` takes `parent` ID and retains the local transform. Cycles fail.
+  `parent_clear` takes `mode` of `clear` (detach, keeping the local
+  transform), `keep_transform` (detach, decomposing the frame-1 world
+  matrix into location, signed column-length scales and rotation; shear
+  is dropped, animated and rigid-body objects are rejected) or
+  `clear_inverse` (a no-op here: no parent-inverse slot exists to reset,
+  and the parent is kept). Clearing a parentless object is a no-op.
+  `make_single_user` gives the object its own copy of mesh data it shares
+  with another object, shape keys included; a sole user is unchanged, and
+  the reference's other single-user categories are not modeled.
+  `join` merges the listed objects' authored meshes into the target in
+  order (their modifiers are discarded, the target's stay), unioning
+  attributes with zero fill, and removes them; shape keys, mismatched
+  materials and objects still referenced by parents, constraints or
+  geometry steps are rejected.
+  `apply_transform` bakes the `location`/`rotation`/`scale` components named
+  true (all by default) into the authored mesh and shape keys and resets
+  them; direct children keep their world placement through an adjusted
+  local matrix. Matrix-basis, animated or constrained objects and shared
+  (linked) mesh data are rejected. `clear_transform` resets the named
+  components (all by default) to identity without touching the mesh, and
+  children follow the new placement; matrix-basis and rigid-body objects
+  are rejected, and delta transforms are not modeled. `origin` moves the origin to the vertex
+  mean, surface or volume center, or an explicit `point`, or shifts the
+  geometry to the origin instead; `remove` deletes an unreferenced object
+  (children become roots with their authored transform); `separate` splits
+  loose parts into the listed new object IDs in component order.
 - **Time:** `keyframe` takes an integer `frame` and at least one TRS channel.
   Unsorted sparse keys interpolate independently (linear, quaternion SLERP),
   holding endpoints. The last value for a channel at a duplicate frame wins.
   Use one rotation representation per track. `interpolation` on each starting
   key may be `linear`, `smooth` or `constant`. See animation profiles below.
-- **Editing:** `extrude` and `inset` take a planar `face` (0) and `distance`
+- **Editing:** `extrude` and `inset` take a planar `face` (0) or a `faces`
+  list applied per face in order (individual semantics), plus `distance`.
+  Both also accept `region:true`: extrude shares caps and walls only the
+  region boundary, inset offsets only boundary edges so inner faces share
+  vertices on internal edges. Region inset requires `even` offset.
   (0.1). Inset requires convexity; `even` defaults to true (edge distance),
   false uses distance along the corner bisector. `bevel` offsets all edges by
   `distance` on closed convex solids, one segment. `subdivide` splits edges
   once. `merge` joins selected `vertices` at their centroid; `delete` takes
   `faces` or `vertices`. Edits affect the source even if listed after a
-  modifier. Edits reject loose edges and authored UV/attribute layers.
+  modifier. Edits reject loose edges. All six edits preserve UVs and scalar
+  point/face/corner attributes: new cap and wall corners copy their source
+  corner, subdivision midpoints and face centers average theirs, a merge
+  keeps the first listed vertex's point values, and bevel interpolates
+  with mean-value coordinates inside each output face's source face.
 - **Evaluation:** modifiers apply in declaration order. `mirror` takes `axis`
   (X, Y or Z; no weld). `array` takes `count` (2, up to 10,000) and constant
   `offset` ([2,0,0]). `weld` merges nearby vertices in the evaluated stack
   using `distance` (0.001). Unlike `topology` mode `weld`, this can join array
   or mirror copies without editing the linked source. It uses the same greedy
   clustering and layer restrictions as the [topology edit](tests/scene3d/profiles/topology.md),
-  not Blender's connected-only mode. `solidify` takes signed `thickness` (0.1). `subdivision`
+  not Blender's connected-only mode. `triangulate` splits convex quads in the
+  evaluated stack. Use `quad_method` of `fixed` (default), `fixed_alternate`,
+  `shortest_diagonal` or `longest_diagonal` and `min_vertices` (default 4).
+  Smaller faces and loose edges pass through. Larger planar faces use
+  `ngon_method` of `beauty` (default, Delaunay flips after ear clipping) or
+  `clip` (ear clipping alone), up to 4096 corners per face; non-planar and
+  self-intersecting faces are rejected. See the [UV seam example](tests/scene3d/profiles/triangulate.json)
+  and the [n-gon example](tests/scene3d/profiles/ngon.json). Beauty for quads is not implemented.
+  `solidify` takes signed `thickness` (0.1). `subdivision`
   takes Catmull-Clark `levels` (1, up to 6), without limit projection.
   `boolean` takes `other` ID and `mode` (`union`, `difference`, `intersection`);
   use outward closed solids with convex planar faces, no UVs or attributes.
@@ -278,6 +415,10 @@ shading parity; they reject a deliberately shifted mask.
 
 ```sh
 python3 tests/scene3d/suite.py --self-test
+# Linux, with Bubblewrap. Python drives the comparison outside each namespace.
+# Inside: only a static CLI, a read-only case and a writable output directory.
+zig build scene3d
+python3 tests/scene3d/runtime.py zig-out/bin/scene3d
 # Stage two independent captures per case for review; never auto-update fixtures.
 python3 tests/scene3d/freeze.py
 # Discover the public API without calling the enumerated operators.
@@ -286,8 +427,13 @@ blender -b --factory-startup --offline-mode --disable-autoexec --python-exit-cod
 ```
 
 `zig build scene3d-parity` depends on the live suite and writes
-`zig-out/scene3d/parity.json`. The inventory comes from the pinned binary.
-Each entry links to a limited comparison or is marked unmapped. An operation
+`zig-out/scene3d/parity.json`. The v2 report records the tested binary digest,
+reference build, local workstreams, case digests, replay commands and gaps.
+`families.*.entries` contains public writable RNA parameter bounds and static
+choices. Follow `probes` to discrete input samples and inspections. Bounds
+are not a claim of supported values. Running `parity.py` by itself produces
+metadata only, not pass evidence. Each entry links to a limited comparison
+or is marked unmapped. An operation
 being listed, or even having one passing comparison, does not imply complete
 behavior. The local profile checks exercise algorithms, file integrity and
 invariants; the live differential checks are explicitly identified in output.

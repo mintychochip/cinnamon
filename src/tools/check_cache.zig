@@ -9,7 +9,7 @@
 //! count by name rather than by contents, because hashing a build cache
 //! would cost more than the check and the check itself rewrites it, and
 //! files outside the tree, the clock and the network aren't inputs here.
-//! A check that depends on those belongs behind CINNAMON_NO_CHECK_CACHE.
+//! A check that depends on those belongs behind SAIREN_NO_CHECK_CACHE.
 //! Within the tree the stance is stricter: the command, its executable,
 //! the environment, HEAD, the index, the refs and configuration, and the
 //! contents of every changed, untracked and individually ignored file
@@ -21,7 +21,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Str = []const u8;
 
-pub const bypass = "CINNAMON_NO_CHECK_CACHE";
+pub const bypass = "SAIREN_NO_CHECK_CACHE";
 
 const max_files = 16_384;
 const max_content = 256 * 1024 * 1024;
@@ -34,7 +34,7 @@ const budget_ms = 10_000;
 /// counts by identity instead: where it is, and when it last changed.
 const small_executable = 4 * 1024 * 1024;
 
-/// Variables cinnamon itself churns, plus the bypass. Trace and agent
+/// Variables sairen itself churns, plus the bypass. Trace and agent
 /// identities change on every script, so keeping them would mean the
 /// cache never hits at all; where the work is isolated (the workspace
 /// and sandbox variables) stays in, because that does change what a
@@ -42,11 +42,11 @@ const small_executable = 4 * 1024 * 1024;
 const volatile_env = [_]Str{
     "_",
     bypass,
-    "CINNAMON_TRACE_RUN",
-    "CINNAMON_TRACE_PARENT",
-    "CINNAMON_TASK_ID",
-    "CINNAMON_AGENT_ID",
-    "CINNAMON_SPENDING",
+    "SAIREN_TRACE_RUN",
+    "SAIREN_TRACE_PARENT",
+    "SAIREN_TASK_ID",
+    "SAIREN_AGENT_ID",
+    "SAIREN_SPENDING",
 };
 
 const Hasher = struct {
@@ -224,7 +224,7 @@ fn key(f: *Fingerprint, cache: Str, executable: Str, umask: Str, argv: []const S
     const arena = f.arena;
     const io = f.io;
     var h: Hasher = .{};
-    h.field("version", "cinnamon check cache 1");
+    h.field("version", "sairen check cache 1");
     h.field("os", @tagName(builtin.os.tag));
     h.field("cpu", @tagName(builtin.cpu.arch));
     h.field("umask", umask);
@@ -367,10 +367,10 @@ fn tree(f: *Fingerprint, h: *Hasher, cache: Str, cwd: Str) ![64]u8 {
 /// can't leave a pass for work outside the sandbox to trust.
 fn cachePath(arena: Allocator, env: *const std.process.Environ.Map) !Str {
     if (env.get("XDG_CACHE_HOME")) |dir| if (std.fs.path.isAbsolute(dir))
-        return std.fs.path.join(arena, &.{ dir, "cinnamon", "checks" });
+        return std.fs.path.join(arena, &.{ dir, "sairen", "checks" });
     const home = env.get("HOME") orelse return error.NoCache;
     if (!std.fs.path.isAbsolute(home)) return error.NoCache;
-    return std.fs.path.join(arena, &.{ home, ".cache", "cinnamon", "checks" });
+    return std.fs.path.join(arena, &.{ home, ".cache", "sairen", "checks" });
 }
 
 fn openCache(io: Io, path: Str, create: bool) !?Io.Dir {

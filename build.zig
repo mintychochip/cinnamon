@@ -22,46 +22,42 @@ pub fn build(b: *std.Build) void {
         .strip = optimize != .debug,
         .single_threaded = true,
     });
-    const exe = b.addExecutable(.{ .name = "cinnamon", .root_module = mod });
+    const exe = b.addExecutable(.{ .name = "sairen", .root_module = mod });
     const installed = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&installed.step);
     // The name people type.
-    const short = b.addSystemCommand(&.{ "ln", "-sfn", "cinnamon", "cmn" });
+    const short = b.addSystemCommand(&.{ "ln", "-sfn", "sairen", "srn" });
     short.setCwd(.{ .relative = .{ .base = .install_prefix, .sub_path = "bin" } });
     short.step.dependOn(&installed.step);
     b.getInstallStep().dependOn(&short.step);
 
     // Bubblewrap and OverlayFS are Linux's.
     if (target.result.os.tag == .linux) {
-        const vfs_mod = b.createModule(.{ .root_source_file = b.path("src/cinnamon_vfs.zig"), .imports = imports, .target = target, .optimize = optimize });
-        const vfs_exe = b.addExecutable(.{ .name = "cinnamon-vfs", .root_module = vfs_mod });
+        const vfs_mod = b.createModule(.{ .root_source_file = b.path("src/sairen_vfs.zig"), .imports = imports, .target = target, .optimize = optimize });
+        const vfs_exe = b.addExecutable(.{ .name = "sairen-vfs", .root_module = vfs_mod });
         b.installArtifact(vfs_exe);
     }
 
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
-    b.step("run", "Run cinnamon").dependOn(&run.step);
+    b.step("run", "Run sairen").dependOn(&run.step);
 
     // Explicit opt-in: browser tests need local Chromium, not the Zig toolchain alone.
-    const browser_suite = b.addSystemCommand(&.{ "python3", "-B", "-m", "cinnamon_e2e.suite" });
+    const browser_suite = b.addSystemCommand(&.{ "python3", "-B", "-m", "sairen_e2e.suite" });
     browser_suite.setCwd(b.path("tests"));
     b.step("test-browser", "Run trusted Chromium E2E workflows").dependOn(&browser_suite.step);
 
-    const browser_ab = b.addSystemCommand(&.{ "python3", "-B", "-m", "cinnamon_e2e.benchmark", "--min-speedup", "1.3" });
+    const browser_ab = b.addSystemCommand(&.{ "python3", "-B", "-m", "sairen_e2e.benchmark", "--min-speedup", "1.3" });
     browser_ab.setCwd(b.path("tests"));
     b.step("test-browser-ab", "Check trusted E2E latency against Playwright").dependOn(&browser_ab.step);
 
-    const docs = b.addRunArtifact(b.addExecutable(.{
-        .name = "docs",
-        .root_module = b.createModule(.{ .root_source_file = b.path("docs/build.zig"), .target = b.graph.host }),
-    }));
+    const docs = b.addSystemCommand(&.{ "npm", "--prefix", "docs", "run", "build" });
     docs.setCwd(b.path("."));
-    docs.addPassthruArgs();
     docs.has_side_effects = true;
-    b.step("docs", "Build the docs site into zig-out/docs").dependOn(&docs.step);
+    b.step("docs", "Build the Fumadocs site into zig-out/docs").dependOn(&docs.step);
 
     const tests = b.addTest(.{
-        .name = "cinnamon-test",
+        .name = "sairen-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .imports = imports,
@@ -90,7 +86,7 @@ pub fn build(b: *std.Build) void {
             step.dependOn(&check.step);
         }
         if (live) {
-            inline for (.{ "silhouette", "deform", "blend_roundtrip", "usda", "ply", "constraints", "linked", "mesh_edits" }) |name| {
+            inline for (.{ "silhouette", "visibility", "deform", "blend_roundtrip", "usda", "ply", "constraints", "linked", "mesh_edits" }) |name| {
                 const check = b.addSystemCommand(&.{ "python3", "-B", "tests/scene3d/" ++ name ++ ".py" });
                 check.addArtifactArg(scene);
                 step.dependOn(&check.step);
@@ -131,8 +127,8 @@ fn addMacosCheck(b: *std.Build) void {
             .optimize = .debug,
             .single_threaded = true,
         });
-        step.dependOn(&b.addExecutable(.{ .name = "cinnamon", .root_module = root }).step);
-        for ([_]*std.Build.Module{ root, tui, platform }, [_][]const u8{ "cinnamon-test", "tui-test", "platform-test" }) |module, name|
+        step.dependOn(&b.addExecutable(.{ .name = "sairen", .root_module = root }).step);
+        for ([_]*std.Build.Module{ root, tui, platform }, [_][]const u8{ "sairen-test", "tui-test", "platform-test" }) |module, name|
             step.dependOn(&b.addTest(.{ .name = name, .root_module = module }).step);
     }
 }

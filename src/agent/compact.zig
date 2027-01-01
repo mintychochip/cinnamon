@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 /// Recent turns kept as they were, at most.
 const max_tail = 48 * 1024;
@@ -74,15 +75,15 @@ const opening_lead = "[The earlier conversation was compacted to save context.";
 const request_lead = "\n\n[The latest request before this point, word for word]\n\n";
 const working_note = "\n\n[You were in the middle of this work. Continue it from the next step.]";
 
-/// Starts every user message that cinnamon adds on its own, such as `!command`
+/// Starts every user message that sairen adds on its own, such as `!command`
 /// output or another agent's message. Providers have no role for those, and
 /// without a mark they'd read as the user's latest request.
-pub const context_mark = "[Context added by cinnamon]\n\n";
+pub const context_mark = "[Context added by sairen]\n\n";
 
-/// Starts the acceptance criteria cinnamon puts after a prompt while it follows
+/// Starts the acceptance criteria sairen puts after a prompt while it follows
 /// an objective. They go along with every prompt, so a carried request
 /// leaves them out rather than keep an old state of the checks.
-pub const criteria_lead = "\n\n[cinnamon: Original acceptance criteria, for context only.";
+pub const criteria_lead = "\n\n[sairen: Original acceptance criteria, for context only.";
 
 pub fn opening(arena: Allocator, summary: []const u8, request: []const u8, working: bool) ![]const u8 {
     return std.mem.concat(arena, u8, &.{
@@ -166,6 +167,12 @@ const carried_call = 2 * 1024;
 /// The history of any protocol as plain text, for a model that can't read
 /// it as written. Reasoning, images and system items stay behind.
 pub fn transcript(arena: Allocator, history: []const u8) ![]const u8 {
+    return transcriptWith(arena, history, carried_lead, carried_head, carried_tail);
+}
+
+/// `transcript` with another lead and other bounds, for a reader that needs
+/// the conversation rather than the model switch that carried it.
+pub fn transcriptWith(arena: Allocator, history: []const u8, lead: []const u8, head: usize, tail: usize) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var it: Items = .{ .text = history };
     while (it.next()) |item| {
@@ -214,14 +221,14 @@ pub fn transcript(arena: Allocator, history: []const u8) ![]const u8 {
         }
     }
     var body: []const u8 = out.items;
-    if (body.len > carried_head + carried_tail) {
-        var head: usize = carried_head;
-        var tail = body.len - carried_tail;
-        while (body[head] & 0xc0 == 0x80) head -= 1;
-        while (body[tail] & 0xc0 == 0x80) tail += 1;
-        body = try std.mem.concat(arena, u8, &.{ body[0..head], "\n\n[The middle of the conversation was left out.]\n\n", body[tail..] });
+    if (body.len > head + tail) {
+        var start: usize = head;
+        var end = body.len - tail;
+        while (body[start] & 0xc0 == 0x80) start -= 1;
+        while (body[end] & 0xc0 == 0x80) end += 1;
+        body = try std.mem.concat(arena, u8, &.{ body[0..start], "\n\n[The middle of the conversation was left out.]\n\n", body[end..] });
     }
-    return std.mem.concat(arena, u8, &.{ carried_lead, body });
+    return std.mem.concat(arena, u8, &.{ lead, body });
 }
 
 fn textOf(object: std.json.ObjectMap, name: []const u8) []const u8 {
@@ -324,7 +331,7 @@ fn userText(arena: Allocator, item: []const u8) !?[]const u8 {
 
 /// Opens the message that carries `read`'s pictures where a tool result can't.
 /// It is nobody's request, and it goes with the results it follows.
-pub const image_note = "[cinnamon: the pictures returned by read]";
+pub const image_note = "[sairen: the pictures returned by read]";
 const image_item = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" ++ image_note;
 const dropped_image = " [picture dropped to save room; read it again if needed]";
 
@@ -347,8 +354,6 @@ fn dropPicture(arena: Allocator, value: *std.json.Value) !bool {
     value.* = .{ .string = try std.mem.concat(arena, u8, &.{ text, dropped_image }) };
     return true;
 }
-
-const testing = std.testing;
 
 /// Consecutive results belong to one parallel batch. Match only the
 /// envelopes written by Agent.toolResults, never text inside a message.
@@ -509,7 +514,7 @@ test "a request too long to carry keeps its start and end" {
     try testing.expect(std.mem.startsWith(u8, short, "start 界") and std.mem.endsWith(u8, short, "界 end"));
 }
 
-test "the user's request survives any number of compactions and whatever cinnamon adds" {
+test "the user's request survives any number of compactions and whatever sairen adds" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

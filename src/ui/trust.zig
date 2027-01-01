@@ -39,7 +39,7 @@ pub fn confirm(gpa: std.mem.Allocator, out: *std.Io.Writer, cwd: []const u8) !bo
 fn draw(view: tui.View, path: []const u8, trust: bool) !bool {
     const width = @min(view.cols -| 1, 68);
     const cols = width -| 6;
-    const warning = "cinnamon can read and edit files and run commands without asking for permission.";
+    const warning = "sairen can read and edit files and run commands without asking for permission.";
     const path_rows = tui.measureSpans(cols, &.{.{ .text = path }}, .{ .wrap = .cells });
     const warning_rows = tui.measureSpans(cols, &.{.{ .text = warning }}, .{});
     const height = 11 + path_rows + warning_rows;
@@ -49,7 +49,7 @@ fn draw(view: tui.View, path: []const u8, trust: bool) !bool {
         return false;
     }
     const screen: tui.Rect = .{ .cols = view.cols, .rows = view.rows };
-    const panel: tui.Panel = .{ .title = "cinnamon", .border = .rounded, .style = .{ .fg = tui.colors.accent } };
+    const panel: tui.Panel = .{ .title = "sairen", .border = .rounded, .style = .{ .fg = tui.colors.accent } };
     const inner = try panel.draw(screen.centered(width, height).view(view));
     const body = inner.sub(2, 1, cols, inner.rows - 2);
     _ = try body.text(0, 0, "Do you trust this folder?", .{ .bold = true });

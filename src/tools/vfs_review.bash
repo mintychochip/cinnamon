@@ -5,13 +5,13 @@
 # them. It shares the merge helpers, which come right before this program, and
 # `recover_lib` comes between. vfs_review.zig runs that half before a layer is
 # destroyed, by whatever means.
-__cinnamon_vfs_review_source() {
+__sairen_vfs_review_source() {
   local recover_lib
   IFS= read -r -d '' recover_lib <<'PY' || :
 import ctypes, errno, fcntl, hashlib, re
 
 JOURNAL, RESCUED, DAMAGED = 'staging', 'rescued', 'damaged'
-STAGED, KEPT = '.cinnamon-merge-', '.cinnamon-kept-'
+STAGED, KEPT = '.sairen-merge-', '.sairen-kept-'
 NOREPLACE, EXCHANGE = 1, 2
 FIELDS = {'folder', 'tmp', 'name', 'old', 'new'}
 unfinished = []    # what the journal has to keep
@@ -174,7 +174,7 @@ def recover(inside_layer):
     """Before the layer goes, and its notes with it. The caller has its lock."""
     if parent != inside_layer:
         # Its paths mean something else out here.
-        if os.path.lexists(JOURNAL) and (not parent or os.path.isdir('/tmp/cinnamon-vfs.' + parent)):
+        if os.path.lexists(JOURNAL) and (not parent or os.path.isdir('/tmp/sairen-vfs.' + parent)):
             sys.exit('m.vfs: a review of this layer was cut short %s; destroy it there' % (
                 'inside layer ' + parent if parent else 'outside this one'))
         return
@@ -201,7 +201,7 @@ MAX_FILE = 64 << 20    # held in memory; anything larger is copied by hand
 MAX_TEXT = 3 << 20     # of diff in one reply
 MAX_HUNKS, MAX_HUNK, MAX_LINE, MAX_FILES = 2000, 4000, 600, 5000
 UNDO_NEW = 10 << 20    # `max_new` in core/snapshot.zig
-TAKE_SECONDS = 90      # then the rest is left, before cinnamon gives up
+TAKE_SECONDS = 90      # then the rest is left, before sairen gives up
 CLOCK_SLACK = 1000000  # ns between two readings of one clock
 CLEAN = dict(PATH=os.environ['PATH'], GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1', LC_ALL='C')
 out = sys.stdout.buffer
@@ -328,7 +328,7 @@ class Baseline:
             with open('baseline', 'rb') as f:
                 data = f.read()
         except FileNotFoundError:
-            self.why = "this live layer has no record of the files it started from; an older cinnamon made it"
+            self.why = "this live layer has no record of the files it started from; an older sairen made it"
             return
         try:
             text, digest = data[:-32], data[-32:]
@@ -337,7 +337,7 @@ class Baseline:
                 raise ValueError
             head = json.loads(line)
             if head['version'] == 1:
-                self.why = "an older cinnamon made this live layer, without a sound record of the files it started from"
+                self.why = "an older sairen made this live layer, without a sound record of the files it started from"
                 return
             if head['version'] != 2 or head['root'] != root or not head['boot']:
                 raise ValueError
@@ -822,7 +822,7 @@ stopping = []
 
 
 def take():
-    # Sent when cinnamon runs out of patience; the file at hand is finished.
+    # Sent when sairen runs out of patience; the file at hand is finished.
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
     # Someone opening a file during its last look only has to wait for it.
     signal.signal(signal.SIGIO, signal.SIG_IGN)
@@ -908,9 +908,9 @@ PY
 
 # Read-only metadata for `/review`'s checkpoints and layer-info panel. Prints
 # NUL-separated records (a tag letter and a value), ending with 'E'.
-__cinnamon_vfs_review_info() {
-  local id=${1#/tmp/cinnamon-vfs.}
-  local layer=/tmp/cinnamon-vfs.$id
+__sairen_vfs_review_info() {
+  local id=${1#/tmp/sairen-vfs.}
+  local layer=/tmp/sairen-vfs.$id
   local ckpts stack name ts cur i
   local -a slines=()
   if [[ ! $id =~ ^[a-zA-Z0-9]{10}$ ]]; then
@@ -921,8 +921,8 @@ __cinnamon_vfs_review_info() {
     printf 'm.vfs: unknown workspace %s\n' "$id" >&2
     return 1
   }
-  ckpts=$("$__cinnamon_exe" --cinnamon-tool vfs checkpoints "$id") || return 1
-  stack=$("$__cinnamon_exe" --cinnamon-tool vfs stack "$id") || return 1
+  ckpts=$("$__sairen_exe" --sairen-tool vfs checkpoints "$id") || return 1
+  stack=$("$__sairen_exe" --sairen-tool vfs stack "$id") || return 1
   mapfile -t slines <<<"$stack"
   printf 'M%s\0' "${slines[0]-}"
   if (( ${#slines[@]} > 2 )); then printf 'U%s\0' "${slines[2]}"; fi

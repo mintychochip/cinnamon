@@ -7,12 +7,12 @@ const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const files_mod = @import("../core/model_file.zig");
 pub const usage =
-    \\cmn modeling tree|check|validate|ring PATH | build JOB NEW_DIR
-    \\       cmn modeling band INNER_DIAMETER WALL WIDTH NEW.step | verify PATH SPEC.json
-    \\       cmn modeling diff BEFORE AFTER [NEW.ppm] | dimensions PATH NEW.ppm
-    \\       cmn modeling section PATH x|y|z [AT] NEW.ppm | slice PATH x|y|z [AT]
-    \\       cmn modeling export PATH NEW.obj|NEW.stl|NEW.gltf|NEW.glb|NEW.usda [pose]
-    \\       cmn modeling inspect PATH [pose] | render PATH NEW.ppm [pose]
+    \\srn modeling tree|check|validate|ring PATH | build JOB NEW_DIR
+    \\       srn modeling band INNER_DIAMETER WALL WIDTH NEW.step | verify PATH SPEC.json
+    \\       srn modeling diff BEFORE AFTER [NEW.ppm] | dimensions PATH NEW.ppm
+    \\       srn modeling section PATH x|y|z [AT] NEW.ppm | slice PATH x|y|z [AT]
+    \\       srn modeling export PATH NEW.obj|NEW.stl|NEW.gltf|NEW.glb|NEW.usda [pose]
+    \\       srn modeling inspect PATH [pose] | render PATH NEW.ppm [pose]
     \\         pose: [--select NAME] [--clip NAME --time SECONDS] [--texture RELATIVE_FILE]
     \\         pose edits: [--move X,Y,Z] [--rotate X,Y,Z] [--scale X,Y,Z] [--explode FACTOR]
     \\         render only: [--mode solid|wireframe|xray|uv|material] [--view iso|auto|front|right|top|quad]

@@ -2,6 +2,7 @@
 //! need one sent because their own default cuts a long script short.
 
 const std = @import("std");
+
 const auth = @import("auth.zig");
 
 pub const Field = enum { max_tokens, max_completion_tokens, max_output_tokens };
@@ -45,6 +46,7 @@ pub const table = [_]Row{
     .{ .id = "cerebras", .note = "defaults to about 16K; a cap is reserved from the rate limit" },
     .{ .id = "together", .field = .max_tokens, .note = "documented as unlimited" },
     .{ .id = "fireworks", .cap = roomy, .note = "defaults to 2048" },
+    .{ .id = "fireworks-nexus", .cap = roomy, .note = "same Fireworks chat endpoint" },
     .{ .id = "nvidia", .field = .max_tokens, .cap = roomy, .note = "defaults from 512 to 16384 by model" },
     .{ .id = "huggingface", .field = .max_tokens, .note = "the upstream default applies" },
     .{ .id = "moonshot", .note = "defaults to 131072" },

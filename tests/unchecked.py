@@ -41,7 +41,7 @@ class Recorder(Chat):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     with HTTPServer(('127.0.0.1', 0), Recorder) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         server.report = 'Done.'
@@ -49,8 +49,8 @@ def main():
             for name, script, wanted in CASES:
                 with tempfile.TemporaryDirectory() as root:
                     # TemporaryDirectory is under /tmp, but edits use relative paths.
-                    env = dict(HOME=root, CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                               PATH=os.environ['PATH'], CINNAMON_DECIDER='off')
+                    env = dict(HOME=root, SAIREN_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+                               PATH=os.environ['PATH'], SAIREN_DECIDER='off')
                     server.calls, server.bodies, server.script = 0, [], script
                     run = subprocess.run([binary, '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
                                           '--model', 'mock-1', '-p', 'go'], env=env, cwd=root,

@@ -36,7 +36,7 @@ FILE_CASES = [
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     errors = []
     with HTTPServer(('127.0.0.1', 0), Chat) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="590" viewBox="0 0 760 590" role="img" aria-labelledby="title desc">
+  <title id="title">The agent request and tool loop</title>
+  <desc id="desc">A prompt is appended to conversation history and streamed to the provider. Text becomes the final answer when there are no calls. Otherwise each call runs, its result is appended, and the updated history returns to the provider.</desc>
+  <style>
+    :root { color-scheme: light dark; }
+    .box { fill: light-dark(#f1f1ed, #1e2022); stroke: light-dark(#c9c9c2, #42464b); stroke-width: 1.5; }
+    .core { fill: light-dark(#e4f1ef, #193234); stroke: light-dark(#0b6e75, #5cc4cc); stroke-width: 1.5; }
+    .decision { fill: light-dark(#f5edda, #342f20); stroke: light-dark(#a77b20, #d0a44b); stroke-width: 1.5; }
+    .label { fill: light-dark(#1c1d1f, #e7e7e4); font: 600 16px system-ui, sans-serif; text-anchor: middle; }
+    .small { fill: light-dark(#5d6067, #a2a6ad); font: 13px system-ui, sans-serif; text-anchor: middle; }
+    .branch { fill: light-dark(#5d6067, #a2a6ad); font: 600 13px system-ui, sans-serif; }
+    .line { fill: none; stroke: light-dark(#7b7e83, #73777d); stroke-width: 1.7; marker-end: url(#arrow); }
+    .arrow { fill: light-dark(#7b7e83, #73777d); }
+  </style>
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M 0 0 L 10 5 L 0 10 z"/></marker></defs>
+
+  <rect class="box" x="250" y="24" width="260" height="58" rx="9"/>
+  <text class="label" x="380" y="59">User prompt or queued input</text>
+  <path class="line" d="M380 82 V112"/>
+  <rect class="box" x="250" y="114" width="260" height="66" rx="9"/>
+  <text class="label" x="380" y="142">Append to history</text>
+  <text class="small" x="380" y="164">Context, mail and file-change notes</text>
+  <path class="line" d="M380 180 V210"/>
+  <rect class="core" x="250" y="212" width="260" height="66" rx="9"/>
+  <text class="label" x="380" y="240">Stream a model reply</text>
+  <text class="small" x="380" y="262">provider.stream → text, reasoning, calls</text>
+
+  <path class="line" d="M380 278 V306"/>
+  <path class="decision" d="M380 306 L500 366 L380 426 L260 366 Z"/>
+  <text class="label" x="380" y="361">Tool calls</text>
+  <text class="label" x="380" y="382">in the reply?</text>
+
+  <path class="line" d="M500 366 H610"/>
+  <text class="branch" x="528" y="352">No</text>
+  <rect class="box" x="612" y="334" width="128" height="64" rx="9"/>
+  <text class="label" x="676" y="361">Finish turn</text>
+  <text class="small" x="676" y="382">show answer</text>
+
+  <path class="line" d="M380 426 V456"/>
+  <text class="branch" x="392" y="446">Yes</text>
+  <rect class="core" x="250" y="458" width="260" height="58" rx="9"/>
+  <text class="label" x="380" y="484">Parse and run each call</text>
+  <text class="small" x="380" y="504">Emit start, end and evidence events</text>
+  <rect class="box" x="250" y="536" width="260" height="42" rx="9"/>
+  <text class="small" x="380" y="562">Append every result, then request again</text>
+  <path class="line" d="M380 516 V534"/>
+  <path class="line" d="M250 557 H100 V245 H248"/>
+</svg>

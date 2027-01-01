@@ -395,7 +395,7 @@ pub fn collect(d: *Diagnostics, arena: Allocator, new: *std.ArrayList(Found), no
 pub fn note(arena: Allocator, root: Str, new: []const Found, now: []const Found) !?Str {
     if (new.len + now.len == 0) return null;
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, "\n[cinnamon: language server:");
+    try out.appendSlice(arena, "\n[sairen: language server:");
     var room: usize = max_shown;
     for ([_][]const Found{ new, now }, [_]bool{ true, false }) |list, is_new| {
         if (list.len == 0) continue;
@@ -450,7 +450,7 @@ test "only errors the file didn't have are new, wherever its lines moved" {
     // The same message on a line above the old one.
     try d.sending(doc, "new()\nold()\nx\n", .{}, .edit, 1);
     try d.say(a, "/p/a b.ts", 2, &.{ .{ 1, "bad" }, .{ 2, "bad" } });
-    try testing.expectEqualStrings("\n[cinnamon: language server: 1 new error: \"a b.ts\":1 \"bad\"]", try d.told(a, doc.path));
+    try testing.expectEqualStrings("\n[sairen: language server: 1 new error: \"a b.ts\":1 \"bad\"]", try d.told(a, doc.path));
     // Editing the line an old error is on doesn't make it new.
     try d.sending(doc, "newer()\nold()\nx\n", .{}, .edit, 2);
     try d.say(a, "/p/a b.ts", 3, &.{ .{ 1, "bad" }, .{ 2, "bad" } });
@@ -487,7 +487,7 @@ test "answers about older text or an older project are never shown" {
     try testing.expectEqualStrings("", try d.told(a, doc.path));
     try d.sending(doc, "2", .{}, .again, 3);
     try d.say(a, doc.path, 3, &.{ .{ 1, "old" }, .{ 1, "new" } });
-    try testing.expectEqualStrings("\n[cinnamon: language server: 1 new error: \"a.ts\":1 \"new\"]", try d.told(a, doc.path));
+    try testing.expectEqualStrings("\n[sairen: language server: 1 new error: \"a.ts\":1 \"new\"]", try d.told(a, doc.path));
     // Without versions, an answer after two quick changes could be to either.
     try d.sending(other, "4", .{}, .edit, 4);
     try d.say(a, other.path, null, &.{.{ 1, "which" }});

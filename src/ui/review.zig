@@ -8,18 +8,21 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Env = std.process.Environ.Map;
+const testing = std.testing;
+
 const platform = @import("platform");
-const sandbox = @import("../tools/sandbox.zig");
 const linux = platform.linux;
 const posix = platform.posix;
 const tui = @import("tui");
+
+const Job = @import("../config/settings_job.zig").Job;
+const sandbox = @import("../tools/sandbox.zig");
 const vfs = @import("../tools/vfs.zig");
 const line_diff = @import("line_diff.zig");
-const theme = @import("theme.zig");
-const Job = @import("../config/settings_job.zig").Job;
 const Row = @import("undo.zig").Row;
+const theme = @import("theme.zig");
 
-const Env = std.process.Environ.Map;
 const Str = []const u8;
 
 const max_reading = 4;
@@ -325,7 +328,7 @@ fn layerMeta(a: Allocator, l: Layer) !Str {
     return buf.items;
 }
 
-/// Short display name for a frozen lower path like `/tmp/cinnamon-vfs.ID/upper.1`.
+/// Short display name for a frozen lower path like `/tmp/sairen-vfs.ID/upper.1`.
 fn shortLower(path: Str) Str {
     return std.mem.cutPrefix(u8, path, "/tmp/" ++ vfs.prefix) orelse path;
 }
@@ -456,7 +459,7 @@ pub const Review = struct {
         const a = r.arena.allocator();
         r.root = try r.project(a);
         r.now_ms = Io.Clock.real.now(r.io).toMilliseconds();
-        const inside = r.env.get("CINNAMON_VFS_ID") orelse "";
+        const inside = r.env.get("SAIREN_VFS_ID") orelse "";
         const tmp = try Io.Dir.openDirAbsolute(r.io, "/tmp", .{ .iterate = true, .follow_symlinks = false });
         defer tmp.close(r.io);
         var found: std.ArrayList(Layer) = .empty;
@@ -494,11 +497,11 @@ pub const Review = struct {
     }
 
     fn start(r: *Review, id: Str, what: Str) !Job {
-        return Job.start(r.gpa, r.io, r.env, &.{ "--cinnamon-tool", "vfs-review", id, what });
+        return Job.start(r.gpa, r.io, r.env, &.{ "--sairen-tool", "vfs-review", id, what });
     }
 
     fn startArg(r: *Review, id: Str, what: Str, arg: ?Str) !Job {
-        if (arg) |val| return Job.start(r.gpa, r.io, r.env, &.{ "--cinnamon-tool", "vfs-review", id, what, val });
+        if (arg) |val| return Job.start(r.gpa, r.io, r.env, &.{ "--sairen-tool", "vfs-review", id, what, val });
         return r.start(id, what);
     }
 
@@ -800,7 +803,7 @@ pub const Review = struct {
             .{ c.ignored, "ignored by Git" },
             .{ c.more, "past the limit" },
         }) |x| if (!std.mem.eql(u8, x[0], "0"))
-            try out.append(a, .{ .kind = .head, .text = try std.fmt.allocPrint(a, "Not shown: {s} {s}. cinnamon-vfs diff {s}", .{ try clean(a, x[0], false), x[1], id }) });
+            try out.append(a, .{ .kind = .head, .text = try std.fmt.allocPrint(a, "Not shown: {s} {s}. sairen-vfs diff {s}", .{ try clean(a, x[0], false), x[1], id }) });
         r.lines = out.items;
     }
 
@@ -1561,8 +1564,6 @@ pub fn message(a: Allocator, text: Str) ![]const Row {
     return a.dupe(Row, &.{.{ .line = spans }});
 }
 
-const testing = std.testing;
-
 const sample = "FMhtok1\x00ppath/a\x00H" ++ "o1 3 1 3\x00L one\n-two\n+2\n three\x00Hc20 1 20 1\x00L-x\n+y\x00Ho40 1 40 0\x00L-\x1b[2Jz\u{202e}\xff\x00t9\x00" ++
     "FAwtok2\x00pn\x1b]0;x\x07ew\x00H" ++ "o1 0 1 1\x00L+hi\x00FMn0\x00plink\x00nsymbolic link\x00I2\x00D0\x00X0\x00E\x00";
 
@@ -1697,8 +1698,8 @@ test "clicks move and tick, the wheel scrolls, and busy layers stay shut" {
     try testing.expect(!r.open);
 }
 
-const sample_info = "Msnapshot\x00U/tmp/cinnamon-vfs.A1b2C3d4E5/upper.1\x00B/tmp/cinnamon-vfs.Z9y8X7w6V5/base\x00" ++
-    "S/tmp/cinnamon-vfs.Z9y8X7w6V5/upper\x00Acp1\x00Cstart 1000 0\x00Ccp1 2000 1\x00Pparent1234\x00FZ9y8X7w6V5\x00" ++
+const sample_info = "Msnapshot\x00U/tmp/sairen-vfs.A1b2C3d4E5/upper.1\x00B/tmp/sairen-vfs.Z9y8X7w6V5/base\x00" ++
+    "S/tmp/sairen-vfs.Z9y8X7w6V5/upper\x00Acp1\x00Cstart 1000 0\x00Ccp1 2000 1\x00Pparent1234\x00FZ9y8X7w6V5\x00" ++
     "Rdocs/**\x00D.env\x00E\x00";
 
 test "info records parse and reject malformed input" {

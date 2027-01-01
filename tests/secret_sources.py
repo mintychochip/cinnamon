@@ -10,7 +10,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cinnamon").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
 # All made up.
 KEYS = dict(env="Zq81mNb72LpXc93Vt", nested="Hy64gTr53WsEd42Rf", vault="Ku97jMn86BvCx75Zl", shell="Pw31oIu20YtRe19Qa", ring="Fd58sAz47XqWe36Rt",
             saved="Bn29vCx48ZaQw73Se", second="Mk65lOp12IuYt98Gh")
@@ -64,7 +64,7 @@ def check(name, ok, detail=""):
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
-with tempfile.TemporaryDirectory(prefix="cinnamon-sources-") as tmp:
+with tempfile.TemporaryDirectory(prefix="sairen-sources-") as tmp:
     tmp = Path(tmp).resolve()
     project, config, state, tools = (tmp / n for n in ("project", "config", "state", "bin"))
     for d in (project / "api", config, tools):
@@ -90,8 +90,8 @@ with tempfile.TemporaryDirectory(prefix="cinnamon-sources-") as tmp:
 case $verb in store) [ ! -e ../noring ] || exit 1; shift; cat > "$*" ;; lookup) cat "$*" ;; esac""")):
         (tools / name).write_text(f"#!/bin/sh\n{text}\n")
         (tools / name).chmod(0o755)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "SECRET_"))}
-    env.update(HOME=str(tmp), CINNAMON_CONFIG_DIR=str(config), XDG_STATE_HOME=str(state), SHELL_TOKEN=KEYS["shell"],
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SAIREN_", "SECRET_"))}
+    env.update(HOME=str(tmp), SAIREN_CONFIG_DIR=str(config), XDG_STATE_HOME=str(state), SHELL_TOKEN=KEYS["shell"],
                PATH=f"{tools}:{env['PATH']}")
 
     def run(text):
@@ -99,7 +99,7 @@ case $verb in store) [ ! -e ../noring ] || exit 1; shift; cat > "$*" ;; lookup) 
         global script
         script = text
         requests.clear()
-        r = subprocess.run([CINNAMON, "-p", "go"], cwd=project, env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([SAIREN, "-p", "go"], cwd=project, env=env, capture_output=True, text=True, timeout=60)
         assert r.returncode == 0 and len(requests) >= 2, r.stderr
         seen = json.dumps(requests) + r.stdout + r.stderr + "".join(
             p.read_text(errors="replace") for p in state.rglob("*") if p.is_file())
@@ -164,7 +164,7 @@ case $verb in store) [ ! -e ../noring ] || exit 1; shift; cat > "$*" ;; lookup) 
     out = run("m.secret save MINE=env:SECRET_7F3A2C; m.secret search mine; m.secret run MINE -- bash -c 'printf %s $MINE > got'")
     own = config / "secrets.env"
     check("save puts a value in the keyring and a pointer in the file", "in the user's keyring" in out and saved("got") == KEYS["saved"]
-          and "MINE=keyring:service=cinnamon,name=MINE\n" in own.read_text() and KEYS["saved"] not in own.read_text()
+          and "MINE=keyring:service=sairen,name=MINE\n" in own.read_text() and KEYS["saved"] not in own.read_text()
           and own.stat().st_mode & 0o777 == 0o600 and "RING_TOKEN=" in own.read_text(), out)
     env["OTHER"] = KEYS["second"]
     out = run("m.secret save MINE=env:OTHER || echo kept; m.secret run MINE -- bash -c 'printf %s $MINE > got'")

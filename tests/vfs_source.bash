@@ -2,12 +2,12 @@
 # Linux integration test; requires git and Bubblewrap with overlay.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-__cinnamon_exe=$(realpath -e -- "${1:-zig-out/bin/cinnamon}")
+__sairen_exe=$(realpath -e -- "${1:-zig-out/bin/sairen}")
 source src/tools/vfs.bash
 source src/tools/workspace.bash
 source src/tools/delegate.bash
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX CINNAMON_VFS_ID
-suite=$(mktemp -d /tmp/cinnamon-source.XXXXXXXXXX)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX SAIREN_VFS_ID
+suite=$(mktemp -d /tmp/sairen-source.XXXXXXXXXX)
 id=
 cleanup() {
   if [[ $id ]]; then m.vfs destroy "$id" || :; fi
@@ -22,7 +22,7 @@ reject() {
 }
 reject m.vfs create --source
 grep -q 'Git working tree' err
-reject __cinnamon_workspace source true
+reject __sairen_workspace source true
 mkdir 'my project' outside
 echo private > outside/secret
 cd 'my project'
@@ -50,7 +50,7 @@ reject m.vfs create --snapshot
 grep -q '512 MiB' err
 id=$(cd 'sub dir'; m.vfs create --source)
 [[ $(m.vfs inspect "$id") == *'"snapshot": true'* ]]
-base=/tmp/cinnamon-vfs.$id/base
+base=/tmp/sairen-vfs.$id/base
 [[ ! -e $base/.git && ! -e $base/gone && ! -e $base/ignored ]]
 [[ -f $base/.zig-cache/keep && ! -e $base/.zig-cache/huge ]]
 [[ $(readlink "$base/old") == ../outside && $(readlink "$base/dangling") == nowhere ]]
@@ -69,8 +69,8 @@ m.vfs run "$id" bash -c 'echo changed > tracked'
 m.vfs destroy "$id"
 id=
 # Exercise m.agent's option parsing and workspace launch without a provider.
-__cinnamon_depth=0 __cinnamon_max_depth=1
-__cinnamon_agent_args=()
-__cinnamon_delegate() { __cinnamon_workspace "$1" bash -ec 'test ! -e ../.git; cat ../tracked'; }
+__sairen_depth=0 __sairen_max_depth=1
+__sairen_agent_args=()
+__sairen_delegate() { __sairen_workspace "$1" bash -ec 'test ! -e ../.git; cat ../tracked'; }
 cd 'sub dir'
 [[ $(m.agent --source task) == later ]]

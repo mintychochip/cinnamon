@@ -2,10 +2,10 @@
 # Linux integration test; requires Bubblewrap overlay, Python 3 and git.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
-__cinnamon_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/cinnamon}")
+__sairen_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/sairen}")
 source "$repo/src/tools/vfs.bash"
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX CINNAMON_VFS_ID
-suite=$(mktemp -d /tmp/cinnamon-queue-test.XXXXXXXXXX)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX SAIREN_VFS_ID
+suite=$(mktemp -d /tmp/sairen-queue-test.XXXXXXXXXX)
 ids=() scratches=()
 cleanup() {
   local id scratch
@@ -111,7 +111,7 @@ if out=$(m.vfs queue "$good1" "$live" --verify "$verify" 2>&1); then
 fi
 [[ $out == *"$live"* && $out == *'--snapshot or --source'* && $(runs) == 0 ]]
 (
-  exec {lock}<"/tmp/cinnamon-vfs.$good2"
+  exec {lock}<"/tmp/sairen-vfs.$good2"
   flock -n "$lock"
   if out=$(m.vfs queue "$good1" "$good2" --verify "$verify" 2>&1); then
     fail "queue accepted a busy layer: $out"
@@ -146,7 +146,7 @@ parent_intact
 # verify doesn't get the denied file back through the scratch copy.
 outer=$(m.vfs create --snapshot --deny denied.txt); ids+=("$outer")
 out=$(m.vfs run "$outer" bash -uo pipefail -c '
-  __cinnamon_exe=$2
+  __sairen_exe=$2
   source "$1/src/tools/vfs.bash"
   n=$(m.vfs create --snapshot) || exit 1
   m.vfs run "$n" bash -c "echo nested > a.txt" || exit 1
@@ -154,12 +154,12 @@ out=$(m.vfs run "$outer" bash -uo pipefail -c '
   status=$?
   m.vfs destroy "$n"
   exit $status
-' queue "$repo" "$__cinnamon_exe")
+' queue "$repo" "$__sairen_exe")
 [[ $out == *'+nested'* && $out != *denied-content* ]]
 parent_intact
 
 # The standalone binary carries the same verb.
-out=$("$(dirname "$__cinnamon_exe")/cinnamon-vfs" queue "$good1" --verify true)
+out=$("$(dirname "$__sairen_exe")/sairen-vfs" queue "$good1" --verify true)
 [[ $out == *'+good-a'* && $out == *'scratch removed'* ]]
 parent_intact
 echo 'ok vfs queue order, verify failure, conflict, policy, live, lock, unsupported, fork, source, nested policy and standalone'

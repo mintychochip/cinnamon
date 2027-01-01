@@ -48,7 +48,7 @@ pub fn connect(gpa: Allocator, arena: Allocator, io: Io, env: *const Env, owner:
     // This relies on abstract sockets, namespaces and a subreaper.
     if (platform.is_macos) return error.Unsupported;
     var address: linux.sockaddr.un = .{ .path = @splat(0) };
-    const name = try std.fmt.bufPrint(address.path[1..], "cinnamon-mcp-{s}", .{try key(arena, io, owner, server)});
+    const name = try std.fmt.bufPrint(address.path[1..], "sairen-mcp-{s}", .{try key(arena, io, owner, server)});
     const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
     const deadline = @min(nowMs() + connect_ms, until);
     while (nowMs() < deadline) {

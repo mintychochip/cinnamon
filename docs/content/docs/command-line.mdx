@@ -1,0 +1,97 @@
+---
+title: "Command line"
+description: "Command-line flags, subcommands and exit status."
+---
+
+<a id="command-line" className="command-anchor" />
+
+`usage: srn [options] [prompt...]`
+
+### Commands
+
+- `srn login [provider] [--manual] [--model NAME]  (--manual prints URL without opening browser)`
+- `srn login <provider> --api-key - | --api-key-env VAR`
+- `srn logout <provider> | providers | models [provider]`
+- `srn usage [--tokens] [--plans] [--json]`
+- `srn trace analyze [--last N] [--json]`
+- `srn trace list [--all] [--last N] [--json]`
+- `srn trace replay [RUN] [--full] [--json]`
+- `srn trace capture [--redact] [--raw] [--out PATH] <RUN|PATH>`
+- `srn modes [provider] | thinking [provider]`
+- `srn extensions | plugins`
+- `srn acp [--provider ID] [--model NAME] [--thinking LEVEL]`
+- `srn watch [--no-open]`
+- `srn browser install | uninstall`
+- `srn lsp [install [language...]]`
+- `srn lsp rename [--apply] PATH LINE COLUMN NEW_NAME`
+- `srn mcp [list [SERVER]] | remove NAME`
+- `srn mcp add NAME [options] URL | -- COMMAND [ARG...]`
+- `srn modeling tree|check|validate|ring PATH | build JOB NEW_DIR`
+- `srn modeling band INNER_DIAMETER WALL WIDTH NEW.step | verify PATH SPEC.json`
+- `srn modeling diff BEFORE AFTER [NEW.ppm] | dimensions PATH NEW.ppm`
+- `srn modeling section PATH x|y|z [AT] NEW.ppm | slice PATH x|y|z [AT]`
+- `srn modeling export PATH NEW.obj|NEW.stl|NEW.gltf|NEW.glb|NEW.usda [pose]`
+- `srn modeling inspect PATH [pose] | render PATH NEW.ppm [pose]`
+- `pose: [--select NAME] [--clip NAME --time SECONDS] [--texture RELATIVE_FILE]`
+- `pose edits: [--move X,Y,Z] [--rotate X,Y,Z] [--scale X,Y,Z] [--explode FACTOR]`
+- `render only: [--mode solid|wireframe|xray|uv|material] [--view iso|auto|front|right|top|quad]`
+- `srn terminal [name]`
+- `srn inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]`
+- `srn settings [list] | get <key> | set <key> <value> | unset <key>`
+- `srn settings trust [list|add|remove]`
+- `srn settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>`
+
+### Exit status
+
+Opens an interactive session, or answers one prompt and exits when -p or
+--json is given or when stdin or stdout is not a terminal.
+
+### Options
+
+- `-c, --continue` reopen the last conversation from this directory
+- `-p, --print` answer on stdout, tool activity on stderr
+- `--json` one JSON event per line on stdout
+- `--no-tools` disable all tools and AGENTS.md context (single turn)
+- `--system-file PATH` replace the system prompt from PATH (implies --no-tools)
+- `--sandbox` commands can write only in the project and a private /tmp, and Git repositories are read-only: commit outside it; new files and repositories they leave in the project can still run something outside it later
+- `--no-sandbox` ignore a saved sandbox setting for this run
+- `--sandbox-network` on|off network for sandboxed commands (on by default)
+- `--json-object` request JSON object output where supported
+- `--max-tokens N` cap output tokens (e.g. 4096)
+- `--limit-tokens N` stop a -p, --json or goal run after N tokens (500k, 2m)
+- `--limit-cost USD` the same in dollars, where the model's price is known
+- `--no-thinking` the same as --thinking off
+- `--serve` persistent headless JSONL mode on stdin/stdout (implies --no-tools --json)
+- `--provider ID` claude, chatgpt, copilot, groq, … (srn providers)
+- `-m, --model NAME` model to use (SAIREN_MODEL)
+- `--mode MODE` none, standard, or a provider mode (srn modes [provider], SAIREN_MODE)
+- `--thinking LEVEL` auto, off, low, medium, high, xhigh, max and the rest, as the model offers them (srn thinking)
+- `--base-url URL` custom endpoint (SAIREN_BASE_URL, key in SAIREN_API_KEY)
+- `--protocol P` chat, anthropic or responses, for a custom endpoint
+- `-V, --version` show version and exit
+- `-h, --help` show this help
+
+### Providers and tracing
+
+Run srn providers for sign-in methods and key variables. Claude,
+ChatGPT, Copilot and OpenRouter support account sign-in. Hosted providers
+have default models. For local servers, choose a model; keys are optional.
+Signing in makes a provider the default. srn settings saves provider,
+model, endpoint, protocol, isolation and tracing defaults; flags and
+environment variables win for one run, and credentials aren't settings.
+--tokens or --json shows local token history; add --plans to include limits.
+active tasks by default; use --last N to select up to 1000. Trace replay
+shows a timeline of the latest run in this directory, or of RUN from srn
+trace list, and where it lost time. --full adds scripts and their output,
+which can hold secrets. Trace capture exports a run or JSONL trace file
+as a redacted JSON fixture (pass --raw to skip redaction, --out PATH to
+write atomically).
+
+### Exit status
+
+Commands the model runs are not confirmed, and not sandboxed without
+--sandbox or srn settings set sandbox on.
+
+### Exit status
+
+exit status: 0 done, 1 failed, 2 usage, 3 spending limit, 130 interrupted

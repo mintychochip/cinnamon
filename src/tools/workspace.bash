@@ -1,6 +1,6 @@
 # The process cwd is the workspace boundary for both native tools and Bash.
 # Run in a subshell so nested launches never change the caller's cwd or env.
-__cinnamon_workspace() (
+__sairen_workspace() (
   local mode=$1 inside base prefix tree head changes status=0
   shift
   if [[ $mode == shared ]]; then "$@"; return; fi
@@ -10,13 +10,13 @@ __cinnamon_workspace() (
   local root
   if [[ $mode == source || $mode == snapshot || $mode == vfs || ( $mode == auto && $(bwrap --help 2>/dev/null) == *--overlay-src* ) ]]; then
     if root=$(git rev-parse --show-toplevel 2>/dev/null); then
-      __cinnamon_vfs "$root" "$@"; return
+      __sairen_vfs "$root" "$@"; return
     elif [[ $mode == source ]]; then
       printf "m.agent: --source requires a Git working tree\n" >&2
       return 1
     elif [[ $mode == vfs || $mode == snapshot ]]; then
       root=$(pwd -P) || return 1
-      __cinnamon_vfs "$root" "$@"; return
+      __sairen_vfs "$root" "$@"; return
     fi
   fi
 
@@ -35,7 +35,7 @@ __cinnamon_workspace() (
   fi
   prefix=$(git rev-parse --show-prefix) || return 1
   # Resolved, because /tmp is a link on macOS.
-  tree=$(mktemp -d /tmp/cinnamon-agent.XXXXXXXXXX) && tree=$(cd -- "$tree" && pwd -P) || return 1
+  tree=$(mktemp -d /tmp/sairen-agent.XXXXXXXXXX) && tree=$(cd -- "$tree" && pwd -P) || return 1
   if ! git worktree add --quiet --detach "$tree" "$base" </dev/null; then
     rmdir "$tree" 2>/dev/null || printf 'm.agent: incomplete worktree at %q\n' "$tree" >&2
     return 1
@@ -48,8 +48,8 @@ __cinnamon_workspace() (
     status=1
   fi
 
-  if [[ ${__cinnamon_deliverable-} == patch && $status == 0 ]]; then
-    __cinnamon_patch worktree "$tree" "$base" || status=$?
+  if [[ ${__sairen_deliverable-} == patch && $status == 0 ]]; then
+    __sairen_patch worktree "$tree" "$base" || status=$?
   fi
 
   # Never force removal. A clean status alone could hide a detached commit.

@@ -2,10 +2,10 @@
 # Installs the extension into a real browser and drives a page with it.
 # Nothing outside a temporary directory changes: bubblewrap covers the
 # system extension folders, and a stand-in for pkexec writes to the cover.
-# Usage: tests/browser.sh [google-chrome|chromium|brave-browser] [cinnamon]
+# Usage: tests/browser.sh [google-chrome|chromium|brave-browser] [sairen]
 set -euo pipefail
-browser=${1:-google-chrome} cinnamon=$(realpath "${2:-zig-out/bin/cinnamon}")
-if [[ -z ${CINNAMON_BROWSER_TEST-} ]]; then
+browser=${1:-google-chrome} sairen=$(realpath "${2:-zig-out/bin/sairen}")
+if [[ -z ${SAIREN_BROWSER_TEST-} ]]; then
   d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
   mkdir -p "$d"/{home,bin,chrome,chromium}
   ln -s "$(command -v "$browser")" "$d/bin/$browser"
@@ -14,14 +14,14 @@ if [[ -z ${CINNAMON_BROWSER_TEST-} ]]; then
   [[ -d /usr/share/google-chrome/extensions ]] && binds+=(--bind "$d/chrome" /usr/share/google-chrome/extensions)
   [[ -d /usr/share/chromium/extensions ]] && binds+=(--bind "$d/chromium" /usr/share/chromium/extensions)
   bwrap --dev-bind / / "${binds[@]}" --unshare-pid --proc /proc --die-with-parent \
-    env -u CINNAMON_AGENT_ID CINNAMON_BROWSER_TEST="$d" HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" XDG_STATE_HOME="$d/home/state" \
-    PATH="$d/bin:/usr/bin:/bin" bash "$0" "$browser" "$cinnamon"
+    env -u SAIREN_AGENT_ID SAIREN_BROWSER_TEST="$d" HOME="$d/home" XDG_CONFIG_HOME="$d/home/.config" XDG_STATE_HOME="$d/home/state" \
+    PATH="$d/bin:/usr/bin:/bin" bash "$0" "$browser" "$sairen"
   exit
 fi
-d=$CINNAMON_BROWSER_TEST
-b() { "$cinnamon" --cinnamon-tool browser "$@"; }
+d=$SAIREN_BROWSER_TEST
+b() { "$sairen" --sairen-tool browser "$@"; }
 has() { [[ $1 == *"$2"* ]] || { printf 'FAILED: wanted %s in:\n%s\n' "$2" "$1" >&2; exit 1; }; echo "ok $2"; }
-"$cinnamon" browser install; "$cinnamon" browser install >/dev/null
+"$sairen" browser install; "$sairen" browser install >/dev/null
 [[ $(wc -l <"$d/asked") == 1 ]] && echo 'ok one password prompt, none when nothing changed'
 mkdir "$d/www"
 cat >"$d/www/index.html" <<'H'
@@ -99,7 +99,7 @@ python3 -m http.server -d "$d/www" --bind 127.0.0.1 8931 >/dev/null 2>&1 &
 # its default profile. This one uses the host manifest install just wrote.
 case $browser in google-chrome*) p=google-chrome ;; brave*) p=BraveSoftware/Brave-Browser ;; *) p=chromium ;; esac
 mkdir "$d/profile"; ln -s "$XDG_CONFIG_HOME/$p/NativeMessagingHosts" "$d/profile/NativeMessagingHosts"
-python3 "$d/browser.py" "$(cat "$XDG_STATE_HOME/cinnamon/browser/id")" "$browser" --user-data-dir="$d/profile" --remote-debugging-pipe --enable-unsafe-extension-debugging --no-sandbox --ozone-platform=headless --ozone-override-screen-size=1600,1200 --window-size=1280,900 --no-first-run --no-default-browser-check http://127.0.0.1:8931/two.html >"$d/log" 2>&1 &
+python3 "$d/browser.py" "$(cat "$XDG_STATE_HOME/sairen/browser/id")" "$browser" --user-data-dir="$d/profile" --remote-debugging-pipe --enable-unsafe-extension-debugging --no-sandbox --ozone-platform=headless --ozone-override-screen-size=1600,1200 --window-size=1280,900 --no-first-run --no-default-browser-check http://127.0.0.1:8931/two.html >"$d/log" 2>&1 &
 driver=$!
 for _ in $(seq 60); do b tabs >/dev/null 2>&1 && break; sleep .5; done
 # The top left pixel, which is the frame's colour whenever the frame shows.
@@ -141,7 +141,7 @@ has "$(b -t 99999 read 2>&1 || true)" 'no such driven tab'
 b shot "$d/shot.png" >/dev/null; has "$(head -c 8 "$d/shot.png" | tr -d '\0')" PNG
 has "$(corner "$d/shot.png")" ffffff
 sleep 2; has "$(look 8931/)" b5541c
-[[ $(b read) != *'Cinnamon '* ]] && echo 'ok the mark stays out of read'
+[[ $(b read) != *'Sairen '* ]] && echo 'ok the mark stays out of read'
 [[ -z ${KEEP_LOOK-} ]] || { b eval 'scrollTo(0,0)' >/dev/null; b click Send >/dev/null; look 8931/ >/dev/null; cp "$d/look.png" "$KEEP_LOOK-busy.png"; sleep 4; look 8931/ >/dev/null; cp "$d/look.png" "$KEEP_LOOK-idle.png"; }
 has "$(b click 'Next page')" 'Two'; has "$(b wait 'Second page')" 'found'
 has "$(b back)" 'Shop'; has "$(b eval '1+1')" 2; has "$(b close)" closed
@@ -170,8 +170,8 @@ open(sys.argv[1], "w").write(
     f"<main><h1>Invoices</h1><table>{rows}</table></main><p id=out></p>")
 P
 b open http://127.0.0.1:8931/big.html >/dev/null
-page=$(CINNAMON_HARNESS=web_full b read); [[ ${#page} -gt 10000 ]] && echo "ok control read is the whole page (${#page} bytes)"
-has "$(CINNAMON_HARNESS=web_full b changes 2>&1 || true)" 'usage:'
+page=$(SAIREN_HARNESS=web_full b read); [[ ${#page} -gt 10000 ]] && echo "ok control read is the whole page (${#page} bytes)"
+has "$(SAIREN_HARNESS=web_full b changes 2>&1 || true)" 'usage:'
 has "$(b read full)" 'Invoice 99'
 page=$(b read 'delete invoice 42 Acme')
 has "$page" 'Invoice 42'; has "$page" 'Cookies'
@@ -211,12 +211,12 @@ prices=$(b read css=.price); has "$prices" '2 found'; has "$prices" '$34'
 [[ $prices != *'$99'* && $(b read css=.secret) != *hunter2* ]] || { echo 'FAILED: read showed something hidden'; exit 1; }
 has "$(b click css=.price 2>&1 || true)" 'matches 2 elements'
 has "$(b click 'css=[[' 2>&1 || true)" "isn't a valid CSS selector"
-has "$(b click css=cinnamon-control 2>&1 || true)" 'nothing visible'
+has "$(b click css=sairen-control 2>&1 || true)" 'nothing visible'
 has "$(b click Show more 2>&1 || true)" 'quote a name'
 has "$(b click 1 --in Tent 2>&1 || true)" 'already means one element'
 has "$(b wait css=.price 2)" 'found'; has "$(b wait css=.missing 1 2>&1 || true)" "didn't appear"
 # An agent stays in its own tab, and a page that's showing is left alone.
-as() { local id=$1; shift; CINNAMON_AGENT_ID=$id b "$@"; }
+as() { local id=$1; shift; SAIREN_AGENT_ID=$id b "$@"; }
 tab() { sed -n 's/^tab \([0-9]*\):.*/\1/p' <<<"$1"; }
 same() { [[ -n $1 && $1 == "$2" ]] || { echo "FAILED: $3 ($1, $2)"; exit 1; }; echo "ok $3"; }
 other() { [[ -n $1 && $1 != "$2" ]] || { echo "FAILED: $3 ($1, $2)"; exit 1; }; echo "ok $3"; }
@@ -243,7 +243,7 @@ has "$(as ann open http://127.0.0.1:8931/missing.html)" 'opened'; has "$(as ann 
 as ann -t "$second" close >/dev/null; same "$(tab "$(as ann open http://127.0.0.1:8931/)")" "$ann" 'a closed tab gives way to the one before'
 as hal open http://127.0.0.1:8931/two.html >/dev/null; as hal open http://127.0.0.1:8931/aim.html >/dev/null
 has "$(as hal back)" 'Two'; has "$(as hal read)" 'Second page'; has "$(as hal back 2>&1 || true)" 'no page to go back to'; as hal close >/dev/null
-# Another extension's frame shuts cinnamon out of the page, but costs no tab.
+# Another extension's frame shuts sairen out of the page, but costs no tab.
 foreign=$(tab "$(as fay open http://127.0.0.1:8931/foreign.html)"); sleep 2
 count=$(b tabs | wc -l)
 has "$(as fay read 2>&1 || true)" 'another extension'; has "$(as fay tabs)" "$foreign (current)"
@@ -266,8 +266,8 @@ same "$(tab "$(as ann open http://127.0.0.1:8931/aim.html)")" "$ann" 'a shared t
 other "$(tab "$(as cy open http://127.0.0.1:8931/aim.html)")" "$theirs" 'nor by an agent without a tab'
 has "$(b tabs)" "$theirs: Two"
 # An extension from before agents had names refuses the name, having done nothing.
-mkdir -p "$d/old/cinnamon/browser"
-python3 - "$d/old/cinnamon/browser/1.sock" "$d/old/asked" <<'P' &
+mkdir -p "$d/old/sairen/browser"
+python3 - "$d/old/sairen/browser/1.sock" "$d/old/asked" <<'P' &
 import json, socket, struct, sys
 s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen()
 while True:
@@ -280,10 +280,10 @@ while True:
     reply = json.dumps({"id": 1, "ok": ok, "text": "opened\ntab 5: Old http://a.test/" if ok else "see m.browser usage"}).encode()
     c.sendall(struct.pack("<I", len(reply)) + reply); c.close()
 P
-for _ in $(seq 50); do [[ -S $d/old/cinnamon/browser/1.sock ]] && break; sleep .1; done
+for _ in $(seq 50); do [[ -S $d/old/sairen/browser/1.sock ]] && break; sleep .1; done
 aged() { XDG_STATE_HOME="$d/old" as ann "$@"; }
-has "$(aged open http://a.test/)" 'older cinnamon extension'
+has "$(aged open http://a.test/)" 'older sairen extension'
 [[ $(grep -c '^\["open"' "$d/old/asked") == 1 ]] || { echo 'FAILED: an old extension opened twice'; exit 1; }
 [[ $(aged read) != *older* ]] && echo 'ok only open mentions an old extension'
-"$cinnamon" browser uninstall
+"$sairen" browser uninstall
 [[ -z $(ls "$d/chrome" "$d/chromium" | grep json || true) ]] && echo 'ok uninstall removes registration'

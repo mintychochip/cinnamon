@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mock language server coverage for `cmn lsp rename` (run after zig build)."""
+"""Mock language server coverage for `srn lsp rename` (run after zig build)."""
 import json
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 
-BIN = Path(os.environ.get("CINNAMON_BIN", "zig-out/bin/cinnamon")).resolve()
+BIN = Path(os.environ.get("SAIREN_BIN", "zig-out/bin/sairen")).resolve()
 SOURCE = '😀 foo\r\nfoo\r\n'.encode()
 OTHER = b'prefix foo suffix\n'
 
@@ -141,7 +141,7 @@ class RenameTest(unittest.TestCase):
         self.env = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH']}
 
     def invoke(self, mode, *args, worker=False):
-        prefix = ('--cinnamon-tool', 'rename') if worker else ('lsp', 'rename')
+        prefix = ('--sairen-tool', 'rename') if worker else ('lsp', 'rename')
         return subprocess.run([BIN, *prefix, *args], cwd=self.project,
                               env={**self.env, 'MOCK_MODE': mode}, umask=0o077,
                               timeout=15, text=True, capture_output=True)

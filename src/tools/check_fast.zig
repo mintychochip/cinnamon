@@ -503,7 +503,7 @@ fn pythonPlan(s: *Select, start: Str, changed: []const Str) !Plan {
     // beside them mean, and a subset that can't import isn't faster.
     const runner = "import sys,unittest;l=unittest.TestLoader();" ++
         "s=unittest.TestSuite(l.discover(sys.argv[1],pattern=p) for p in sys.argv[2:]);" ++
-        "n=s.countTestCases();sys.stderr.write('' if n else 'cinnamon subset: the picked files hold no test cases\\n');" ++
+        "n=s.countTestCases();sys.stderr.write('' if n else 'sairen subset: the picked files hold no test cases\\n');" ++
         "sys.exit(1 if n==0 or not unittest.TextTestRunner(verbosity=2).run(s).wasSuccessful() else 0)";
     var command: std.ArrayList(Str) = .empty;
     try command.appendSlice(a, &.{ "python3", "-c", runner, if (start.len > 0) start else "." });

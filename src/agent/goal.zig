@@ -7,15 +7,17 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const criteria_lead = @import("compact.zig").criteria_lead;
-const Job = @import("../config/settings_job.zig").Job;
-const interrupt = @import("../core/interrupt.zig");
-const Checks = @import("../core/goal_checks.zig");
-const criteria = @import("../core/criteria.zig");
-const Digest = @import("../core/artifact.zig").Digest;
-const Review = enum { off, complete, partial, unavailable, missing, local_gap };
-const Evaluation = @import("../core/completion.zig");
 
+const Job = @import("../config/settings_job.zig").Job;
+const Digest = @import("../core/artifact.zig").Digest;
+const Evaluation = @import("../core/completion.zig");
+const criteria = @import("../core/criteria.zig");
+const Checks = @import("../core/goal_checks.zig");
+const gates = @import("../core/goal_gates.zig");
+const interrupt = @import("../core/interrupt.zig");
+const criteria_lead = @import("compact.zig").criteria_lead;
+
+const Review = enum { off, complete, partial, unavailable, missing, local_gap };
 /// Turns before a goal stops to check in; `/goal resume` grants as many again.
 pub const max_turns = 50;
 /// Turns in a row without a tool call or a verdict.
@@ -23,6 +25,7 @@ const max_stalled = 2;
 const review_wait_ms = 2000;
 
 pub const Verdict = enum { done, blocked };
+pub const Clarification = enum { none, accepted, rejected, unavailable };
 
 pub const Kind = enum {
     goal,
@@ -59,6 +62,30 @@ pub fn verdict(answer: []const u8) ?Verdict {
     return null;
 }
 
+/// Extracts an optional inline self-clarification block:
+///   GOAL: DEFINE
+///   <concrete goal>
+///   END GOAL
+pub fn parseDefinition(answer: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, answer, '\n');
+    var start: ?usize = null;
+    var offset: usize = 0;
+    while (lines.next()) |raw| {
+        const line_end = offset + raw.len;
+        const next_offset = if (line_end < answer.len) line_end + 1 else line_end;
+        const trimmed = std.mem.trim(u8, raw, " \t\r*_`.");
+        if (start == null) {
+            if (std.ascii.eqlIgnoreCase(trimmed, "GOAL: DEFINE")) start = next_offset;
+        } else if (std.ascii.eqlIgnoreCase(trimmed, "END GOAL")) {
+            const body = std.mem.trim(u8, answer[start.?..offset], " \t\r\n");
+            if (body.len == 0 or body.len > 1024) return null;
+            return body;
+        }
+        offset = next_offset;
+    }
+    return null;
+}
+
 /// Restated every turn like a goal. The log and commits hold the state, so
 /// the work can be picked up from a conversation that never saw it.
 const research_rules =
@@ -92,6 +119,10 @@ const research_rules =
 /// automatic execution state. The criteria are rebuilt from the original text.
 pub const Saved = struct {
     objective: []const u8,
+    updates: []const u8 = "",
+    clarified: []const u8 = "",
+    policy: gates.Policy = .{},
+    no_ask: bool = false, // legacy snapshots
     status: [Checks.limit]Checks.Status = @splat(.missing),
     natural: bool = false,
     semantic: bool = false,
@@ -102,6 +133,12 @@ pub const Goal = struct {
     gpa: Allocator,
     /// Owned; empty when there is no goal.
     objective: []u8 = &.{},
+    // Check criteria and file targets borrow objective. Keep it stable.
+    updates: []u8 = &.{},
+    /// Owned; aligned self-clarification proposed by the model. Never replaces objective.
+    clarified: []u8 = &.{},
+    clarification: Clarification = .none,
+    policy: gates.Policy = .{},
     kind: Kind = .goal,
     /// Blocked waits for the user's next prompt, which picks it up again.
     state: enum { none, active, paused, blocked } = .none,
@@ -129,6 +166,8 @@ pub const Goal = struct {
 
     pub fn clear(g: *Goal) void {
         g.gpa.free(g.objective);
+        g.gpa.free(g.updates);
+        g.gpa.free(g.clarified);
         g.* = .{ .gpa = g.gpa };
     }
 
@@ -156,13 +195,13 @@ pub const Goal = struct {
     }
 
     pub fn enableEvidence(g: *Goal, env: *const std.process.Environ.Map) void {
-        if (g.kind == .goal and std.mem.eql(u8, env.get("CINNAMON_GOAL_REVIEW") orelse "", "evidence"))
+        if (g.kind == .goal and std.mem.eql(u8, env.get("SAIREN_GOAL_REVIEW") orelse "", "evidence"))
             g.checks = Checks.init(g.objective);
     }
 
     pub fn snapshot(g: *const Goal) ?Saved {
         const checks = if (g.checks) |*c| c else return null;
-        var saved: Saved = .{ .objective = g.objective, .natural = g.natural, .semantic = checks.semantic };
+        var saved: Saved = .{ .objective = g.objective, .updates = g.updates, .clarified = g.clarified, .policy = g.policy, .natural = g.natural, .semantic = checks.semantic };
         for (checks.items[0..checks.count], 0..) |item, i| {
             saved.status[i] = item.status;
             saved.initial[i] = item.initial;
@@ -172,7 +211,17 @@ pub const Goal = struct {
 
     pub fn restore(g: *Goal, saved: ?Saved) !void {
         const data = saved orelse return g.clear();
+        // A snapshot can borrow both slices from this same goal.
+        const updates = try g.gpa.dupe(u8, data.updates);
+        errdefer g.gpa.free(updates);
+        const clarified = try g.gpa.dupe(u8, data.clarified);
+        errdefer g.gpa.free(clarified);
         try g.set(.goal, data.objective);
+        g.updates = updates;
+        g.clarified = clarified;
+        g.clarification = if (clarified.len > 0) .accepted else .none;
+        g.policy = data.policy;
+        if (data.no_ask) g.policy.questions = true;
         g.state = .paused;
         g.natural = data.natural;
         g.checks = Checks.parse(g.objective, g.natural);
@@ -186,11 +235,16 @@ pub const Goal = struct {
         checks.invalidate();
     }
 
+    pub fn userPrompt(g: *Goal, arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, text: []const u8) ![]const u8 {
+        if (g.state == .active and !g.following) return g.steer(arena, io, env, text);
+        return g.chat(arena, env, text);
+    }
+
     /// A passive objective rides a normal request. It never substitutes the
     /// earlier objective for the latest user instruction or starts a loop.
     pub fn chat(g: *Goal, arena: Allocator, env: *const std.process.Environ.Map, text: []const u8) ![]const u8 {
         if (g.state == .none) {
-            if (!std.mem.eql(u8, env.get("CINNAMON_GOAL_REVIEW") orelse "", "evidence") or
+            if (!std.mem.eql(u8, env.get("SAIREN_GOAL_REVIEW") orelse "", "evidence") or
                 text.len > 4096 or !criteria.actionable(text)) return text;
             const parsed = Checks.parse(text, true);
             if (parsed.count == 0 or parsed.overflow) return text;
@@ -241,11 +295,25 @@ pub const Goal = struct {
         const show = g.checks != null or g.evaluation.required or g.evaluation.count > 0;
         const details = if (show) try g.evaluationSummary(arena) else "";
         defer if (show) arena.free(details);
+        const instructions = try g.policy.instructions(arena);
+        defer arena.free(instructions);
+        const clarified_note = if (g.clarified.len > 0)
+            try std.mem.concat(arena, u8, &.{ "\nClarified goal (aligned with original):\n", g.clarified })
+        else switch (g.clarification) {
+            .rejected => try arena.dupe(u8, "\nYour last GOAL: DEFINE clarification was not aligned with the original goal. Keep working against the original goal and updates."),
+            .unavailable => try arena.dupe(u8, "\nGoal clarification review was unavailable. Keep working against the original goal and updates."),
+            .none => if (!g.sent) try arena.dupe(u8, "\nAfter exploring, you may optionally state a single concrete, aligned goal definition once (no extra turn needed):\nGOAL: DEFINE\n<concrete goal>\nEND GOAL") else "",
+            .accepted => "",
+        };
+        defer if (clarified_note.len > 0) arena.free(clarified_note);
         return std.mem.concat(arena, u8, &.{
             if (g.sent) "The goal isn't marked finished. Continue with the next unfinished step." else "Goal mode is on. Work until this goal is met.",
             if (g.review == .partial or g.review == .unavailable) "\nThe last completion was not accepted. Check for omissions and briefly state the result for each requirement." else "",
             "\n\nGoal:\n",
             g.objective,
+            g.updates,
+            clarified_note,
+            instructions,
             details,
             if (g.checks != null and g.checks.?.semantic) "\nIndependent review: exercise the actual requested behavior, not just prerequisites. Briefly report the observed outcome and any gaps for each criterion. The commands and report go to a local reviewer; omit secrets." else "",
             if (g.checks == null) "\nUse m.verify LABEL COMMAND [ARGS...] for relevant checks. Reuse the same label to resolve a failure. Check after the last edit. Separate unverified claims from observed outcomes." else "",
@@ -258,6 +326,85 @@ pub const Goal = struct {
         });
     }
 
+    fn classify(g: *Goal, arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, text: []const u8) !gates.Change {
+        if (gates.local(text)) |change| return change;
+        if (text.len + g.objective.len + g.updates.len > 4095) return .{};
+        const state = try std.json.Stringify.valueAlloc(arena, .{ .goal = g.objective, .updates = g.updates, .latest = text }, .{});
+        const result = try g.decision(arena, io, env, "--sairen-goal-adjust", state);
+        return std.json.parseFromSliceLeaky(gates.Change, arena, result, .{});
+    }
+
+    pub fn steer(g: *Goal, arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, text: []const u8) ![]const u8 {
+        if (g.kind != .goal or g.state != .active or g.following) return text;
+        const change = g.classify(arena, io, env, text) catch return text;
+        if (change.empty()) return text;
+        const next = try std.mem.concat(g.gpa, u8, &.{ g.updates, if (g.updates.len == 0) "\nGoal updates (latest wins on conflicts):\n" else "\n", text });
+        g.gpa.free(g.updates);
+        g.updates = next;
+        g.policy.apply(change);
+        if (change.semantic) {
+            g.gpa.free(g.clarified);
+            g.clarified = &.{};
+            g.clarification = .none;
+            g.invalidateChecks();
+        }
+        const instructions = try g.policy.instructions(arena);
+        defer arena.free(instructions);
+        return std.mem.concat(arena, u8, &.{ text, "\n[This updates the ongoing goal. Satisfy the original goal and all updates; later corrections take precedence.", instructions, "]" });
+    }
+
+    pub fn clarificationStatus(g: *const Goal, arena: Allocator) ![]const u8 {
+        if (g.clarified.len > 0)
+            return std.mem.concat(arena, u8, &.{ "\nClarified goal (aligned):\n", g.clarified });
+        return switch (g.clarification) {
+            .rejected => "\nClarification: rejected (kept original goal)",
+            .unavailable => "\nClarification: unavailable (kept original goal)",
+            .none, .accepted => "",
+        };
+    }
+
+    /// Checks an inline GOAL: DEFINE ... END GOAL block against the original
+    /// user objective and updates using the decision worker. Never replaces
+    /// `objective` and fails closed when unavailable or misaligned.
+    pub fn tryClarify(g: *Goal, io: std.Io, env: ?*const std.process.Environ.Map, answer: []const u8) ?[]const u8 {
+        if (g.kind != .goal or g.state != .active or g.following or g.clarified.len > 0) return null;
+        const proposed = parseDefinition(answer) orelse return null;
+        const vars = env orelse {
+            g.clarification = .unavailable;
+            return "Goal clarification unavailable; keeping the original goal.";
+        };
+        var storage = std.heap.ArenaAllocator.init(g.gpa);
+        defer storage.deinit();
+        const arena = storage.allocator();
+        const state = std.json.Stringify.valueAlloc(arena, .{ .objective = g.objective, .updates = g.updates, .proposed = proposed }, .{}) catch {
+            g.clarification = .unavailable;
+            return "Goal clarification unavailable; keeping the original goal.";
+        };
+        if (state.len > 4095) {
+            g.clarification = .unavailable;
+            return "Goal clarification skipped: input too long.";
+        }
+        const result = g.decision(arena, io, vars, "--sairen-goal-clarify", state) catch {
+            g.clarification = .unavailable;
+            return "Goal clarification unavailable; keeping the original goal.";
+        };
+        if (std.mem.eql(u8, result, "aligned")) {
+            const copy = g.gpa.dupe(u8, proposed) catch {
+                g.clarification = .unavailable;
+                return "Goal clarification unavailable; keeping the original goal.";
+            };
+            g.clarified = copy;
+            g.clarification = .accepted;
+            return "Goal clarified and aligned.";
+        }
+        if (std.mem.eql(u8, result, "misaligned")) {
+            g.clarification = .rejected;
+            return "Goal clarification rejected: not aligned with the original goal.";
+        }
+        g.clarification = .unavailable;
+        return "Goal clarification unavailable; keeping the original goal.";
+    }
+
     fn say(g: *Goal, comptime fmt: []const u8, args: anytype) []const u8 {
         return std.fmt.bufPrint(&g.note, fmt, args) catch unreachable;
     }
@@ -267,7 +414,7 @@ pub const Goal = struct {
     pub fn checkCompletion(g: *Goal, io: std.Io, env: ?*const std.process.Environ.Map, answer: []const u8) void {
         g.review = .off;
         if (g.kind != .goal or g.state != .active or verdict(answer) != .done) return;
-        const report_only = if (env) |vars| std.mem.eql(u8, vars.get("CINNAMON_GOAL_REVIEW") orelse "", "1") else false;
+        const report_only = if (env) |vars| std.mem.eql(u8, vars.get("SAIREN_GOAL_REVIEW") orelse "", "1") else false;
         // Preserve the opt-in report-only comparison arm unless the user
         // explicitly requested verification for this goal.
         g.evaluation.validate(io);
@@ -283,7 +430,7 @@ pub const Goal = struct {
                 g.review = .missing;
                 return;
             }
-        } else if (!report_only) return;
+        } else if (!report_only and !g.policy.semantic) return;
         g.review = g.ask(io, vars, answer) catch .unavailable;
         // A concurrent write during model review must not inherit approval.
         if (g.review == .complete and g.evaluation.target != null) {
@@ -291,7 +438,7 @@ pub const Goal = struct {
             if (g.evaluation.gap() != null) g.review = .local_gap;
         }
         if (g.review == .complete) if (g.checks) |*checks| {
-            if (!checks.allDirect()) checks.validate(io);
+            if (!checks.allDirect() or g.policy.semantic) checks.validate(io);
             if (checks.missing() != null) g.review = .missing;
         };
     }
@@ -301,38 +448,43 @@ pub const Goal = struct {
         const end = std.mem.findScalarLast(u8, text, '\n') orelse return .partial;
         const report = std.mem.trim(u8, text[0..end], " \t\r\n");
         if (report.len == 0) return .partial;
-        if (g.checks) |*checks| if (checks.allDirect()) return .complete;
+        if (g.checks) |*checks| if (checks.allDirect() and !g.policy.semantic) return .complete;
         // One pipe write plus newline, never a clipped objective or report.
         var buf: [4095]u8 = undefined;
         var storage = std.heap.ArenaAllocator.init(g.gpa);
         defer storage.deinit();
-        const state = if (g.checks) |*checks| try checks.payload(storage.allocator(), report) else try std.fmt.bufPrint(&buf, "Original objective: {s}\nFinal report: {s}", .{ g.objective, report });
+        const state = if (g.checks) |*checks| try checks.payload(storage.allocator(), report, if (g.policy.semantic) g.updates else "") else try std.fmt.bufPrint(&buf, "Original objective: {s}{s}\nFinal report: {s}", .{ g.objective, g.updates, report });
         if (state.len > buf.len) return .unavailable;
         // A restored goal can outlive the environment that enabled it.
         // Never route expanded checks through the report-only worker.
-        var job = try Job.start(g.gpa, io, env, &.{if (g.checks != null) "--cinnamon-goal-checks" else "--cinnamon-goal-review"});
+        const result = try g.decision(storage.allocator(), io, env, if (g.checks != null) "--sairen-goal-checks" else "--sairen-goal-review", state);
+        if (std.mem.eql(u8, result, "complete")) return .complete;
+        if (std.mem.eql(u8, result, "partial")) return .partial;
+        if (g.checks) |*checks| if (checks.semantic) {
+            const split = std.mem.findScalar(u8, result, ' ') orelse return .unavailable;
+            const n = std.fmt.parseInt(usize, result[split + 1 ..], 10) catch return .unavailable;
+            if (n == 0 or n > checks.count) return .unavailable;
+            const reason = std.meta.stringToEnum(Checks.Feedback.Reason, result[0..split]) orelse return .unavailable;
+            checks.feedback = .{ .index = n, .reason = reason };
+            return .partial;
+        };
+        return .unavailable;
+    }
+
+    fn decision(g: *Goal, arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, flag: []const u8, state: []const u8) ![]const u8 {
+        if (state.len > 4095) return error.InputTooLong;
+        var job = try Job.start(g.gpa, io, env, &.{flag});
         defer job.deinit(g.gpa, io);
         try job.answer(io, state);
         const start = std.Io.Clock.awake.now(io);
         while (!interrupt.requested() and start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < review_wait_ms) {
             if (try job.poll(g.gpa, io)) |ok| {
-                if (!ok) return .unavailable;
-                if (std.mem.eql(u8, job.output.items, "complete\n")) return .complete;
-                if (std.mem.eql(u8, job.output.items, "partial\n")) return .partial;
-                if (g.checks) |*checks| if (checks.semantic) {
-                    const result = std.mem.trimEnd(u8, job.output.items, "\n");
-                    const split = std.mem.findScalar(u8, result, ' ') orelse return .unavailable;
-                    const n = std.fmt.parseInt(usize, result[split + 1 ..], 10) catch return .unavailable;
-                    if (n == 0 or n > checks.count) return .unavailable;
-                    const reason = std.meta.stringToEnum(Checks.Feedback.Reason, result[0..split]) orelse return .unavailable;
-                    checks.feedback = .{ .index = n, .reason = reason };
-                    return .partial;
-                };
-                return .unavailable;
+                if (!ok) return error.Unavailable;
+                return arena.dupe(u8, std.mem.trimEnd(u8, job.output.items, "\n"));
             }
             try io.sleep(.fromMilliseconds(5), .awake);
         }
-        return .unavailable;
+        return error.Unavailable;
     }
 
     pub fn accepts(g: *const Goal, answer: []const u8) bool {
@@ -499,7 +651,7 @@ test "a report cannot satisfy missing checks; resume preserves labels and replac
     defer g.deinit();
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
-    try env.put("CINNAMON_GOAL_REVIEW", "evidence");
+    try env.put("SAIREN_GOAL_REVIEW", "evidence");
     try g.set(.goal, "Review diff; merge safely");
     g.enableEvidence(&env);
     g.checks.?.record("goal1", 0, "diff-test");
@@ -514,6 +666,50 @@ test "a report cannot satisfy missing checks; resume preserves labels and replac
     try g.set(.goal, "different goal");
     g.enableEvidence(&env);
     try std.testing.expectEqual(@as(?usize, 1), g.checks.?.missing());
+}
+
+test "tool-only amendments preserve evidence and need no semantic verdict" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var env: std.process.Environ.Map = .init(storage.allocator());
+    var g: Goal = .{ .gpa = t.allocator };
+    defer g.deinit();
+    try g.set(.goal, "Test parser");
+    g.evaluation.required = true;
+    g.evaluation.observe("parser", 0, "");
+    _ = try g.steer(storage.allocator(), t.io, &env, "No web search; no subagents; allow web search");
+    try t.expect(g.policy.delegation and !g.policy.web_search and !g.policy.semantic);
+    try t.expect(gates.local("Explain 'no subagents'") == null);
+    const answer = "Test passed.\nGOAL: DONE";
+    g.checkCompletion(t.io, &env, answer);
+    try t.expect(g.review == .off and g.accepts(answer));
+}
+
+test "question policy survives goal turns and restore but not replacement" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    var g: Goal = .{ .gpa = t.allocator };
+    defer g.deinit();
+    try g.set(.goal, "Check parser");
+    g.enableReview();
+    _ = try g.steer(arena, t.io, &env, "Do not talk to me again!; no subagents; no web search");
+    try g.restore(g.snapshot());
+    try t.expect(g.policy.questions and g.policy.delegation and g.policy.web_search);
+    _ = try g.userPrompt(arena, t.io, &env, "You can ask me again");
+    try t.expect(g.policy.questions); // paused aside
+    g.activate();
+    const msg = try g.message(arena);
+    try t.expect(std.mem.find(u8, msg, "Do not use m.ask") != null);
+    try t.expectEqualStrings("Check parser", g.checks.?.items[0].criterion);
+    _ = try g.userPrompt(arena, t.io, &env, "You can ask me again");
+    try t.expect(!g.policy.questions and g.policy.delegation and g.policy.web_search);
+    _ = try g.steer(arena, t.io, &env, "No more questions");
+    try g.set(.goal, "Another task");
+    try t.expect(!g.policy.questions and !g.policy.delegation and !g.policy.web_search and g.updates.len == 0);
 }
 
 test "saved goal owns restored text, drops commands and never restores a pass" {
@@ -547,7 +743,7 @@ test "ordinary chat holds the original scope without automatic turns and keeps b
     const request = "Create alpha.txt and write beta.txt";
     try t.expectEqualStrings(request, try g.chat(a, &env, request));
     try t.expect(g.state == .none);
-    try env.put("CINNAMON_GOAL_REVIEW", "evidence");
+    try env.put("SAIREN_GOAL_REVIEW", "evidence");
     _ = try g.chat(a, &env, request);
     g.checks.?.capture(t.io);
     try t.expect(g.settle("All done!", false) != null and g.state == .paused);
@@ -570,4 +766,44 @@ test "ordinary chat holds the original scope without automatic turns and keeps b
     try t.expect(g.state == .paused and !g.following);
     try t.expect(g.checks.?.count == 2 and g.checks.?.items[1].initial != null);
     try t.expectEqualStrings("another prompt", try g.chat(a, &env, "another prompt"));
+}
+
+test "inline goal definition parses cleanly, persists, and resets on semantic steering" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const reply = "Explored the parser.\n**GOAL: DEFINE**\nFix empty-input panic in parse() and verify with unit tests.\n**END GOAL**\nRunning edits.";
+    try t.expectEqualStrings("Fix empty-input panic in parse() and verify with unit tests.", parseDefinition(reply).?);
+    try t.expect(parseDefinition("GOAL: DEFINE\n\nEND GOAL") == null);
+    try t.expect(parseDefinition("GOAL: DEFINE\nunterminated") == null);
+    try t.expect(parseDefinition("ordinary reply") == null);
+
+    var g: Goal = .{ .gpa = t.allocator };
+    defer g.deinit();
+    try g.set(.goal, "fix parser");
+    const first_msg = try g.message(a);
+    try t.expect(std.mem.find(u8, first_msg, "GOAL: DEFINE") != null);
+
+    // No env fails closed without overwriting objective.
+    try t.expectEqualStrings("Goal clarification unavailable; keeping the original goal.", g.tryClarify(t.io, null, reply).?);
+    try t.expectEqual(Clarification.unavailable, g.clarification);
+    try t.expectEqualStrings("fix parser", g.objective);
+    const after_unavail = try g.message(a);
+    try t.expect(std.mem.find(u8, after_unavail, "unavailable") != null);
+
+    // Restoring a saved clarified goal keeps objective intact.
+    g.enableReview();
+    g.clarified = try g.gpa.dupe(u8, "Fix empty-input panic in parse().");
+    g.clarification = .accepted;
+    const encoded = try std.json.Stringify.valueAlloc(a, g.snapshot(), .{});
+    const decoded = try std.json.parseFromSliceLeaky(Saved, a, encoded, .{});
+    try g.restore(decoded);
+    try t.expectEqualStrings("fix parser", g.objective);
+    try t.expectEqualStrings("Fix empty-input panic in parse().", g.clarified);
+    try t.expectEqual(Clarification.accepted, g.clarification);
+    const clarified_msg = try g.message(a);
+    try t.expect(std.mem.find(u8, clarified_msg, "Clarified goal (aligned with original):") != null);
+    try t.expect(std.mem.find(u8, clarified_msg, "GOAL: DEFINE") == null);
 }

@@ -1,4 +1,4 @@
-"""Generate original modeling fixtures and exercise Cinnamon's local CLI."""
+"""Generate original modeling fixtures and exercise Sairen's local CLI."""
 
 import argparse
 import formats
@@ -57,7 +57,7 @@ def step(points, faces):
     return """ISO-10303-21;
 HEADER;
 FILE_DESCRIPTION(('Faceted spacer'),'2;1');
-FILE_NAME('ring.step','2026-01-01T00:00:00',('Cinnamon'),('Cinnamon'),'benchmark','benchmark','');
+FILE_NAME('ring.step','2026-01-01T00:00:00',('Sairen'),('Sairen'),'benchmark','benchmark','');
 FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
 ENDSEC;
 DATA;
@@ -232,9 +232,9 @@ def run(binary, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, nargs='?',
-                        default=Path(__file__).resolve().parents[2] / 'zig-out/bin/cinnamon')
+                        default=Path(__file__).resolve().parents[2] / 'zig-out/bin/sairen')
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix='cinnamon-modeling-') as folder:
+    with tempfile.TemporaryDirectory(prefix='sairen-modeling-') as folder:
         run(args.binary.resolve(), Path(folder))
         formats.run(args.binary.resolve(), Path(folder), preview)
         textures.run(args.binary.resolve(), Path(folder))

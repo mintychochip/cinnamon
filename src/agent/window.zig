@@ -60,7 +60,7 @@ pub const Lookup = struct {
         query.timeout_ms = deadline_ms;
         query.parent = linux.getpid();
         try std.json.Stringify.value(query, .{}, &line.writer);
-        l.job = try Job.start(l.agent.gpa, l.agent.io, l.env, &.{"--cinnamon-window"});
+        l.job = try Job.start(l.agent.gpa, l.agent.io, l.env, &.{"--sairen-window"});
         try l.job.?.answer(l.agent.io, line.written());
     }
 };

@@ -1,12 +1,12 @@
-# Cinnamon
+# Sairen
 
-Cinnamon is a coding agent that runs in your terminal. You describe a change; it
+Sairen is a coding agent that runs in your terminal. You describe a change; it
 reads the project, edits files and runs your tests. It's written in Zig and
 works with Claude, ChatGPT, Copilot, most hosted APIs and local models.
 
-[Install Cinnamon](#install) · [Try a first session](docs/first-session.md) · [Choose a provider](docs/providers.md#providers)
+[Install Sairen](#install) · [Try a first session](docs/first-session.md) · [Choose a provider](docs/providers.md#providers)
 
-![Cinnamon fixes an off-by-one bug in a small Python project and reruns its tests](docs/recordings/fix.gif)
+![Sairen fixes an off-by-one bug in a small Python project and reruns its tests](docs/recordings/fix.gif)
 
 ## Why another one
 
@@ -14,7 +14,7 @@ Most of the time you spend waiting on a coding agent goes to round trips. It
 asks to read a file, waits, asks to edit it, waits, asks to run the tests, and
 each step is another request to the model.
 
-Cinnamon gives the model a Bash script to write instead of a menu of tools. In the
+Sairen gives the model a Bash script to write instead of a menu of tools. In the
 recording above, the fix, the test run and the diff were a single step, along
 these lines:
 
@@ -35,16 +35,16 @@ Outside Git, subagents edit your files directly by default.
 
 On Linux x64 or arm64, the installer downloads the latest release into
 `~/.local/bin`. It needs `curl`, `tar` and either `sha256sum` or `shasum`.
-Cinnamon uses Bash 4.4 or newer to run commands.
+Sairen uses Bash 4.4 or newer to run commands.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mintychochip/cinnamon/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-cmn --version
-cmn login
+srn --version
+srn login
 ```
 
-The `export` lasts for this shell. If `cmn` isn't found in a new terminal,
+The `export` lasts for this shell. If `srn` isn't found in a new terminal,
 add that line to your shell's startup file.
 
 ### Update an existing installation
@@ -52,18 +52,18 @@ add that line to your shell's startup file.
 To update a script installation, run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mintychochip/cinnamon/main/scripts/update.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/update.sh | sh
 ```
 
-Both scripts verify the archive against `SHA256SUMS`. Export `CINNAMON_INSTALL_DIR`
+Both scripts verify the archive against `SHA256SUMS`. Export `SAIREN_INSTALL_DIR`
 to use a different absolute bin directory for both commands. From a checkout,
 run `scripts/install.sh` or `scripts/update.sh`, optionally followed by a tag
 such as `v0.0.1`. For a manual install, extract the matching archive from
-[Releases](https://github.com/mintychochip/cinnamon/releases) and keep `cmn`,
-`cinnamon` and `cinnamon-vfs` together on your `PATH`.
+[Releases](https://github.com/mintychochip/sairen/releases) and keep `srn`,
+`sairen` and `sairen-vfs` together on your `PATH`.
 
-If the installer reports an unmanaged file, use `command -v cmn` to check
-which installation you're running. Choose a separate `CINNAMON_INSTALL_DIR`
+If the installer reports an unmanaged file, use `command -v srn` to check
+which installation you're running. Choose a separate `SAIREN_INSTALL_DIR`
 rather than overwriting another installation. For a source build, rebuild
 from an updated checkout instead.
 
@@ -75,53 +75,55 @@ but has never been run on a Mac.
 To build it yourself you need Linux and Zig 0.17:
 
 ```sh
-git clone https://github.com/mintychochip/cinnamon
-cd cinnamon
+git clone https://github.com/mintychochip/sairen
+cd sairen
 zig build --release=small
 export PATH="$PWD/zig-out/bin:$PATH"
-cmn login
+srn login
 ```
 
-`cmn login` lists the providers. Some use your existing account, others take an
+`srn login` lists the providers. Some use your existing account, others take an
 API key, and Ollama, LM Studio and llama.cpp need neither. See
 [Providers](docs/providers.md).
 
 ## Use
 
 Try [your first session](docs/first-session.md) in a temporary Git repository
-or run `cmn` in a project you trust. You can keep typing while it
+or run `srn` in a project you trust. You can keep typing while it
 works: Enter sends a correction into the current run, and starting a message
 with `->` saves it for afterwards. Esc stops the run. `/help` lists the commands.
 
 It also works in scripts and pipes:
 
 ```sh
-cmn -p "fix the failing test"
-git diff | cmn -p "review this"
-cmn --json "summarize src/" | jq .
+srn -p "fix the failing test"
+git diff | srn -p "review this"
+srn --json "summarize src/" | jq .
 ```
 
 Measurements come back as charts and control flow as diagrams, drawn in the
 terminal:
 
-![Cinnamon times two Python functions and charts the results](docs/recordings/chart.gif)
+![Sairen times two Python functions and charts the results](docs/recordings/chart.gif)
 
-![Cinnamon draws the branches of a checkout function as a flowchart](docs/recordings/diagram.gif)
+![Sairen draws the branches of a checkout function as a flowchart](docs/recordings/diagram.gif)
 
 All the recordings are real sessions, with model turns played at double speed.
 
 ## Before you run it
 
-**Commands run with your permissions, with no sandbox and no confirmation.** Only
-use it on projects you trust, and commit your work first. The optional
-[`--sandbox`](docs/settings.md#sandbox) limits writes to the project.
+> [!WARNING]
+> By default, commands run with your permissions, without a sandbox or
+> confirmation. Only use Sairen on projects you trust. Commit your work
+> first. Use [`--sandbox`](docs/settings.md#sandbox) to restrict writes
+> to the project and private temporary files.
 
 In a Git project, `/undo` puts back the files the last turn changed and shows you
 the list before it does. It can't take back anything else a command did.
 
 ![/undo lists the file it would restore and waits for confirmation](docs/recordings/undo.gif)
 
-Cinnamon is also young, and Linux is the only system it has been run on.
+Sairen is also young, and Linux is the only system it has been run on.
 
 ## Documentation
 
@@ -134,34 +136,62 @@ Cinnamon is also young, and Linux is the only system it has been run on.
 
 ## Development
 
+Run the unit tests, then build the binary the integration tests use:
+
 ```sh
-zig build test                 # unit tests
-zig build                      # install the binary used by the Python tests
-zig build check-macos          # cross-compile for macOS, without running it
-python3 tests/e2e.py           # the real terminal UI against a mock provider
-python3 tests/acp.py           # editor protocol
-python3 tests/headless_compact.py  # compaction in -p, --json and subagents
-python3 tests/spending.py      # token and cost limits
-python3 tests/skills.py        # skill loading; needs pexpect
-python3 tests/secrets.py       # hidden keys; needs pexpect
-python3 tests/secret_sources.py  # keys used by location
-python3 tests/lsp_rename.py    # language server renames
-python3 tests/lsp_errors.py    # errors after an edit; needs pexpect
-python3 tests/mcp.py           # MCP servers, mocked
-python3 tests/trace_replay.py  # run timelines from made-up logs
-tests/browser.sh               # real Chrome; needs bubblewrap
-zig run docs/build.zig -- --check  # broken links and undocumented commands
-zig build docs && python3 tests/docs.py  # navigation and search (Playwright, Chrome)
+zig build test
+zig build
 ```
 
+### Integration checks
+
+Pick the checks for the part you changed. For a macOS cross-compile without
+running the binaries, use `zig build check-macos`.
+
+| Area | Command |
+| --- | --- |
+| Terminal UI with a mock provider | `python3 tests/e2e.py` |
+| Editor protocol | `python3 tests/acp.py` |
+| Compaction in `-p`, `--json` and subagents | `python3 tests/headless_compact.py` |
+| Token and cost limits | `python3 tests/spending.py` |
+| Skill loading (pexpect) | `python3 tests/skills.py` |
+| Hidden keys (pexpect) | `python3 tests/secrets.py` |
+| Keys used by location | `python3 tests/secret_sources.py` |
+| Language server renames | `python3 tests/lsp_rename.py` |
+| Errors after an edit (pexpect) | `python3 tests/lsp_errors.py` |
+| Mock MCP servers | `python3 tests/mcp.py` |
+| Run timelines from mock logs | `python3 tests/trace_replay.py` |
+| Chrome with Bubblewrap | `tests/browser.sh` |
+
+### Documentation checks
+
+The site uses Fumadocs and Next.js. Install the locked Node dependencies,
+check generated references and links, then build the static site in
+`zig-out/docs`. The last command checks navigation and search with Playwright
+and Chrome.
+
+```sh
+npm --prefix docs ci
+npm --prefix docs run check
+npm --prefix docs run types:check
+zig build docs
+python3 tests/docs.py
+```
+
+Add pages to `docs/content/docs/` and list them in `meta.json` there.
+Subheadings appear in the Fumadocs outline automatically. The home page and
+command-line reference are generated from `README.md` and the Zig source;
+`docs/scripts/generate-references.py --check` keeps them current.
+
 None of these call a model. The experiments in [bench](bench/README.md) can, and
-so does `python3 docs/recordings/record.py zig-out/bin/cinnamon`, which records
+so does `python3 docs/recordings/record.py zig-out/bin/sairen`, which records
 the GIFs above from a real session (needs tmux, ffmpeg, Pillow and fontTools).
-To release, set the same version in `build.zig.zon` and `version_string` in
-`src/main.zig`, commit, and push a matching `v*` tag. Running the Release
-workflow by hand builds and packs without publishing.
-`zig build docs` builds the docs as a website in `zig-out/docs`; new pages and
-sections also need a line in `nav` in `docs/build.zig`.
+
+### Release
+
+Set the same version in `build.zig.zon` and `version_string` in `src/main.zig`,
+commit, and push a matching `v*` tag. Running the Release workflow by hand
+builds and packs without publishing.
 
 ## License
 

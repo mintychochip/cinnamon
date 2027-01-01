@@ -9,12 +9,12 @@ import tempfile
 import time
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('binary', type=Path, nargs='?', default=Path('zig-out/bin/cinnamon'))
+parser.add_argument('binary', type=Path, nargs='?', default=Path('zig-out/bin/sairen'))
 parser.add_argument('--rounds', type=int, default=9)
 parser.add_argument('--check', action='store_true', help='parity only')
 parser.add_argument("--compare-shells", action="store_true", help="compare portable workloads across installed shells")
 parser.add_argument("--shell-dir", type=Path, action="append", default=[], help="extra shell binary directory (repeatable)")
-parser.add_argument("--baseline", type=Path, help="previous cinnamon build for --compare-shells")
+parser.add_argument("--baseline", type=Path, help="previous sairen build for --compare-shells")
 parser.add_argument("--csv", type=Path, help="save comparison medians and median absolute deviations")
 args = parser.parse_args()
 if not args.compare_shells and (args.shell_dir or args.csv or args.baseline):
@@ -22,9 +22,9 @@ if not args.compare_shells and (args.shell_dir or args.csv or args.baseline):
 if args.rounds < 1:
     parser.error('--rounds must be positive')
 exe = str(args.binary.resolve())
-tool = [exe, '--cinnamon-tool']
+tool = [exe, '--sairen-tool']
 env = dict(os.environ, LC_ALL='C.UTF-8', PATH='/usr/bin:/bin')
-for key in ('BASH_ENV', 'POSIXLY_CORRECT', 'QUOTING_STYLE', 'LOCPATH', '_POSIX2_VERSION', 'CINNAMON_FAST_SHELL'):
+for key in ('BASH_ENV', 'POSIXLY_CORRECT', 'QUOTING_STYLE', 'LOCPATH', '_POSIX2_VERSION', 'SAIREN_FAST_SHELL'):
     env.pop(key, None)
 
 cases = {
@@ -62,7 +62,7 @@ shopt -s lastpipe
 
 
 def rendered(script, binary=exe):
-    return subprocess.check_output([binary, "--cinnamon-tool", "shell-prelude", binary, script], env=env, text=True) + script
+    return subprocess.check_output([binary, "--sairen-tool", "shell-prelude", binary, script], env=env, text=True) + script
 
 
 def run(argv):
@@ -115,7 +115,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check(script + ' fallback', run(argv + [full]), run(['bash', '-c', full]))
     (root / 'cat').write_text('#!/bin/sh\necho overridden\n')
     (root / 'cat').chmod(0o755)
-    for key, value in [('CINNAMON_FAST_SHELL', '0'), ('BASH_ENV', '/dev/null'),
+    for key, value in [('SAIREN_FAST_SHELL', '0'), ('BASH_ENV', '/dev/null'),
                        ('BASH_FUNC_cat%%', '() { echo wrapper; }'), ('PATH', str(root) + ':' + env['PATH'])]:
         p = subprocess.run(tool + ['shell-native', 'cat modules.txt'], cwd=root,
                            env={**env, key: value}, capture_output=True)

@@ -1,6 +1,6 @@
 //! `m.find`: the `quant` experiment's source search, ported from
 //! github.com/mintychochip/quant at 15683d9 rather than reinvented.
-//! Quant is Go and cinnamon links nothing beyond the Zig standard library,
+//! Quant is Go and sairen links nothing beyond the Zig standard library,
 //! so the algorithms travel without the language: exact cosine search
 //! over a bounded heap (`index.go`, `vector.go`), hashed TF-IDF vectors
 //! in two banks of buckets (`search/embedding.go`), window chunking
@@ -45,7 +45,7 @@ const max_file_bytes: usize = 1 << 20;
 const max_chunk_bytes: usize = 4096;
 const max_chunk_lines: usize = 60;
 
-// cinnamon's bounds, which quant leaves to its caller. The file count
+// sairen's bounds, which quant leaves to its caller. The file count
 // matches m.grep's; the byte and chunk caps keep the vectors of a huge
 // or line-dense tree from dwarfing the worker, and hitting any of them
 // says so in the output rather than quietly searching a prefix.
@@ -436,11 +436,11 @@ pub const Snapshot = struct {
     }
 };
 
-// -- Which files cinnamon feeds it ----------------------------------------------
+// -- Which files sairen feeds it ----------------------------------------------
 //
 // The in-memory path leaves the choice to the caller, so this caller
 // makes the same choice quant's disk path makes, and for the measured
-// reason: without Git, cinnamon's own ignored benchmark results were most
+// reason: without Git, sairen's own ignored benchmark results were most
 // of the 3,900 files indexed and most of the top hits. In a repository
 // Git therefore says which paths exist, ignored ones stay out, and a
 // Git failure is an error rather than a silent crawl. The walk still

@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const mesh = @import("mesh.zig");
+const triangulation = @import("triangulation.zig");
 const Mesh = mesh.Mesh;
 const Vec = mesh.Vec;
 const Face = mesh.Face;
@@ -18,6 +19,7 @@ pub const Options = struct {
     distance: f64 = 0.001,
     levels: u32 = 1,
     quad_method: enum { fixed, fixed_alternate, shortest_diagonal, longest_diagonal } = .fixed,
+    ngon_method: enum { beauty, clip } = .beauty,
     min_vertices: u32 = 4,
 };
 
@@ -112,18 +114,25 @@ fn squaredDistance(p: Vec, q: Vec) f64 {
     return total;
 }
 
-// Retain the original face slots, appending the new half of each quad.
+// Retain the original face slots, appending the extra triangles of each
+// split face. Quads use the quad methods; larger planar faces use
+// triangulation.polygon with the n-gon method.
 fn triangulate(a: Allocator, m: Mesh, options: Options) !Mesh {
     if (options.min_vertices < 4) return error.InvalidMinimum;
+    const ngons = try a.alloc(?[][3]u32, m.faces.len);
+    @memset(ngons, null);
     var extra: usize = 0;
-    for (m.faces) |f| {
-        if (f.len < options.min_vertices) continue;
-        if (f.len != 4) return error.UnsupportedFace;
-        extra += 1;
+    var added_corners: usize = 0;
+    for (m.faces, 0..) |f, i| {
+        if (f.len < options.min_vertices or f.len < 4) continue;
+        if (f.len > 4)
+            ngons[i] = try triangulation.polygon(a, m.vertices, f, options.ngon_method == .beauty);
+        extra += f.len - 3;
+        added_corners += 2 * f.len - 6;
     }
     if (extra == 0) return m;
     const nf = m.faces.len + extra;
-    const nc = corners(m) + 2 * extra;
+    const nc = corners(m) + added_corners;
     try limits(m, m.vertices.len, nf, nc);
     const out = Copies{
         .vertices = try a.dupe(Vec, m.vertices),
@@ -133,6 +142,7 @@ fn triangulate(a: Allocator, m: Mesh, options: Options) !Mesh {
         .loop_count = 0,
     };
     var tail = m.faces.len;
+    var tail_dst = nc - 3 * extra;
     var src: usize = 0;
     var dst: usize = 0;
     for (m.faces, 0..) |f, i| {
@@ -144,6 +154,29 @@ fn triangulate(a: Allocator, m: Mesh, options: Options) !Mesh {
             dst += f.len;
             continue;
         }
+        if (ngons[i]) |tris| {
+            for (tris, 0..) |local, t| {
+                const slot = if (t == 0) i else blk: {
+                    const s = tail;
+                    tail += 1;
+                    break :blk s;
+                };
+                const start = if (t == 0) dst else blk: {
+                    const s = tail_dst;
+                    tail_dst += 3;
+                    break :blk s;
+                };
+                const tri = try a.alloc(u32, 3);
+                for (local, 0..) |k, j| {
+                    tri[j] = f[k];
+                    out.corner_src[start + j] = @intCast(src + k);
+                }
+                out.faces[slot] = tri;
+                out.face_src[slot] = @intCast(i);
+            }
+            dst += 3;
+            continue;
+        }
         const ac = squaredDistance(m.vertices[f[0]], m.vertices[f[2]]);
         const bd = squaredDistance(m.vertices[f[1]], m.vertices[f[3]]);
         const alternate = switch (options.quad_method) {
@@ -152,8 +185,7 @@ fn triangulate(a: Allocator, m: Mesh, options: Options) !Mesh {
             .shortest_diagonal => ac >= bd,
             .longest_diagonal => ac <= bd,
         };
-        const tail_start = nc - 3 * (nf - tail);
-        for ([2]usize{ i, tail }, [2]usize{ dst, tail_start }, [2][3]usize{ .{ 0, 2, 3 }, .{ 0, 1, 2 } }) |slot, start, indices| {
+        for ([2]usize{ i, tail }, [2]usize{ dst, tail_dst }, [2][3]usize{ .{ 0, 2, 3 }, .{ 0, 1, 2 } }) |slot, start, indices| {
             const tri = try a.alloc(u32, 3);
             for (indices, 0..) |idx, j| {
                 const k = (idx + @as(usize, @intFromBool(alternate))) % 4;
@@ -164,6 +196,7 @@ fn triangulate(a: Allocator, m: Mesh, options: Options) !Mesh {
         }
         out.face_src[tail] = @intCast(i);
         tail += 1;
+        tail_dst += 3;
         dst += 3;
     }
     return out.finish(a, m, m.edges);
@@ -187,6 +220,48 @@ test "triangulate chooses alternate diagonal on ties and preserves face and corn
         try std.testing.expectEqualSlices(f64, &.{ 5, 6, 5 }, out.attributes.?[0].values);
         try std.testing.expectEqualSlices(f64, &.{ 1, 3, 0, 4, 5, 6, 1, 2, 3 }, out.attributes.?[1].values);
     }
+}
+
+test "triangulate splits planar n-gons and beauty flips the L diagonal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // L-shaped hexagon, area in the XY plane.
+    const m: Mesh = .{
+        .vertices = &.{ .{ 0, 0, 0 }, .{ 3, 0, 0 }, .{ 3, 1, 0 }, .{ 1, 1, 0 }, .{ 1, 3, 0 }, .{ 0, 3, 0 } },
+        .faces = &.{&.{ 0, 1, 2, 3, 4, 5 }},
+        .attributes = &.{
+            .{ .name = "face", .domain = .face, .values = &.{7} },
+            .{ .name = "loop", .domain = .corner, .values = &.{ 0, 1, 2, 3, 4, 5 } },
+        },
+    };
+    const clip = try apply(a, m, .{ .op = "triangulate", .id = "t", .ngon_method = .clip });
+    try std.testing.expectEqual(@as(usize, 4), clip.faces.len);
+    try std.testing.expectEqualSlices(f64, &.{ 7, 7, 7, 7 }, clip.attributes.?[0].values);
+    var seen: [6]bool = @splat(false);
+    for (clip.faces, 0..) |f, fi| {
+        try std.testing.expectEqual(@as(usize, 3), f.len);
+        for (f, 0..) |v, j| {
+            seen[v] = true;
+            const corner = clip.attributes.?[1].values[fi * 3 + j];
+            try std.testing.expectEqual(@as(f64, @floatFromInt(v)), corner);
+        }
+    }
+    try std.testing.expectEqual([6]bool{ true, true, true, true, true, true }, seen);
+    const has = struct {
+        fn tri(faces: []const Face, want: [3]u32) bool {
+            for (faces) |f| for (0..3) |k| {
+                if (f[k] == want[0] and f[(k + 1) % 3] == want[1] and f[(k + 2) % 3] == want[2]) return true;
+            };
+            return false;
+        }
+    }.tri;
+    try std.testing.expect(has(clip.faces, .{ 0, 2, 3 }));
+    const beauty = try apply(a, m, .{ .op = "triangulate", .id = "t", .ngon_method = .beauty });
+    try std.testing.expect(has(beauty.faces, .{ 1, 2, 3 }));
+    try std.testing.expect(!has(beauty.faces, .{ 0, 2, 3 }));
+    const untouched = try apply(a, m, .{ .op = "triangulate", .id = "t", .min_vertices = 7 });
+    try std.testing.expectEqual(@as(usize, 1), untouched.faces.len);
 }
 
 fn copies(a: Allocator, m: Mesh, n: usize, axis: ?usize, offset: Vec) !Mesh {

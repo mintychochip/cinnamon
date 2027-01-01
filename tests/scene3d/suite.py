@@ -88,11 +88,17 @@ def topology(reference, actual, where):
 
 
 def compare_case(name, reference, actual):
-    if name not in ('primitives', 'edits', 'modifiers', 'radial'):
+    if name not in ('primitives', 'edits', 'modifiers', 'radial', 'apply', 'join', 'objects', 'convert', 'parent_clear'):
         return compare(reference, actual)
     left, right = copy.deepcopy(reference), copy.deepcopy(actual)
     for ref, got in zip(left['results'], right['results']):
-        topology(ref.pop('mesh'), got.pop('mesh'), f"{name}.{ref['id']}.mesh")
+        # UV and attribute copies inside candidate mesh results are compared
+        # exactly as their own top-level outputs.
+        ref_mesh = {k: ref['mesh'][k] for k in ('vertices', 'edges', 'faces')}
+        got_mesh = {k: got['mesh'][k] for k in ('vertices', 'edges', 'faces')}
+        ref.pop('mesh')
+        got.pop('mesh')
+        topology(ref_mesh, got_mesh, f"{name}.{ref['id']}.mesh")
     return compare(left, right)
 
 

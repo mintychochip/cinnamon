@@ -1,11 +1,11 @@
 // Runs inside a driven page, in an isolated world the page can't touch.
 // `prefix` marks an embedded frame's controls: "2." makes [2.5 button].
-function cinnamonPage(prefix, op, target, value) {
+function sairenPage(prefix, op, target, value) {
   const INTERACTIVE = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=combobox],[contenteditable=""],[contenteditable=true]';
   const BLOCK = /^(address|article|aside|blockquote|dd|div|dl|dt|fieldset|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tr|ul)$/;
-  const refs = globalThis.cinnamonRefs ??= [];
-  const nodeRefs = globalThis.cinnamonNodeRefs ??= [];
-  const prints = globalThis.cinnamonPrints ??= [];
+  const refs = globalThis.sairenRefs ??= [];
+  const nodeRefs = globalThis.sairenNodeRefs ??= [];
+  const prints = globalThis.sairenPrints ??= [];
   const clean = s => (s ?? '').replace(/\s+/g, ' ').trim();
   const visible = el => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
 
@@ -198,7 +198,7 @@ function cinnamonPage(prefix, op, target, value) {
       all.push(...root.querySelectorAll(selector));
       for (const el of root.querySelectorAll('*')) if (el.shadowRoot) collect(el.shadowRoot);
     })(document);
-    return all.filter(el => el.localName !== 'cinnamon-control' && visible(el));
+    return all.filter(el => el.localName !== 'sairen-control' && visible(el));
   }
   const above = el => el.parentElement ?? el.getRootNode().host;
   // What css= and text= point at, or null for a plain name.

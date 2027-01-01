@@ -1219,8 +1219,8 @@ test "a chart too wide for the pane stacks instead of staying source" {
     // columns as cards. The pane it landed in had roughly fifty.
     const chart = (try rendered(
         \\flowchart TD
-        \\  S[model script: m.browser click 'Sign in'] →|argv| C[cinnamon CLI: browser.zig]
-        \\  C →|Unix socket: args array| H[cinnamon host: browser.zig]
+        \\  S[model script: m.browser click 'Sign in'] →|argv| C[sairen CLI: browser.zig]
+        \\  C →|Unix socket: args array| H[sairen host: browser.zig]
         \\  H →|native messaging: id + args| B[extension: background.js + tree.js]
         \\  B →|CDP via chrome.debugger| T[tab]
         \\  T →|evaluate page.js| M[main frame: page.js]

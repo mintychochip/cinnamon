@@ -39,7 +39,7 @@ class Recorder(Chat):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     with tempfile.TemporaryDirectory() as scratch, \
             HTTPServer(('127.0.0.1', 0), Recorder) as server:
         root = Path(scratch)
@@ -52,11 +52,11 @@ def main():
             "count.write_text((count.read_text() if count.exists() else '') + 'run\\n')\n"
             "print('real check output')\n"
             'sys.exit(3 if flag.exists() else 0)\n')
-        env = dict(HOME=str(root), CINNAMON_CONFIG_DIR=str(root / 'config'),
+        env = dict(HOME=str(root), SAIREN_CONFIG_DIR=str(root / 'config'),
                    XDG_STATE_HOME=str(root / 'state'), XDG_CACHE_HOME=str(root / 'cache'),
                    XDG_RUNTIME_DIR=str(root), PATH=os.environ['PATH'],
                    GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
-                   CINNAMON_DECIDER='off')
+                   SAIREN_DECIDER='off')
 
         def git(cwd, *args):
             subprocess.run(['git', '-C', str(cwd), '-c', 'user.name=A',
@@ -114,7 +114,7 @@ def main():
 
             # The bypass reruns the plain inputs and refreshes the entry,
             # so the plain check after it is cached again.
-            run(f'CINNAMON_NO_CHECK_CACHE=1 m.verify unit {command}')
+            run(f'SAIREN_NO_CHECK_CACHE=1 m.verify unit {command}')
             assert runs() == 6
             assert 'cached pass' in run(f'm.verify unit {command}')
             assert runs() == 6
@@ -124,7 +124,7 @@ def main():
             # drops the stale pass, so the next plain checks really run
             # and really fail, twice.
             flag.touch()
-            run(f'CINNAMON_NO_CHECK_CACHE=1 m.verify unit {command} || :')
+            run(f'SAIREN_NO_CHECK_CACHE=1 m.verify unit {command} || :')
             assert runs() == 7
             for expected in (8, 9):
                 text = run(f'm.verify unit {command} || :')
@@ -149,15 +149,15 @@ def main():
             git(suite, 'init', '-q', '-b', 'main')
             git(suite, 'add', '-A')
             git(suite, 'commit', '-qm', 'start')
-            run('m.check', cwd=suite, CINNAMON_HARNESS='verify')
-            text = run('m.check', cwd=suite, CINNAMON_HARNESS='verify')
+            run('m.check', cwd=suite, SAIREN_HARNESS='verify')
+            text = run('m.check', cwd=suite, SAIREN_HARNESS='verify')
             assert suite_count.read_text().count('run') == 1, text
             assert 'cached pass' in text, text
             print('ok m.check shares the cache')
 
             # Entries hold a key and a time, never output or arguments,
             # and only this user can read them.
-            cache = root / 'cache' / 'cinnamon' / 'checks'
+            cache = root / 'cache' / 'sairen' / 'checks'
             assert stat.S_IMODE(cache.stat().st_mode) == 0o700
             entries = [p for p in cache.iterdir() if p.is_file()]
             assert entries

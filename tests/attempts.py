@@ -13,7 +13,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve(strict=True)
+binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve(strict=True)
 lock = threading.Lock()
 barrier = None
 parent_script = ''
@@ -102,7 +102,7 @@ def run(script, *attempts, seconds=60, cwd=None):
 
 
 def vfs(*args, cwd=None):
-    return subprocess.run([binary.with_name('cinnamon-vfs'), *args], cwd=cwd or repo, env=env, text=True, capture_output=True)
+    return subprocess.run([binary.with_name('sairen-vfs'), *args], cwd=cwd or repo, env=env, text=True, capture_output=True)
 
 
 # Only this suite's layers: their root is inside its temporary directory.
@@ -136,8 +136,8 @@ def git(*args):
 with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}/v1'
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('CINNAMON_', 'GIT_', 'XDG_')) and 'API_KEY' not in k}
-    env.update(HOME=tmp + '/home', CINNAMON_CONFIG_DIR=tmp + '/config', XDG_STATE_HOME=tmp + '/state', CINNAMON_RETRIES='0',
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('SAIREN_', 'GIT_', 'XDG_')) and 'API_KEY' not in k}
+    env.update(HOME=tmp + '/home', SAIREN_CONFIG_DIR=tmp + '/config', XDG_STATE_HOME=tmp + '/state', SAIREN_RETRIES='0',
                XDG_RUNTIME_DIR=tmp + '/runtime', TMUX_TMPDIR=tmp, TERM='xterm-256color')
     repo = Path(tmp) / 'my project'
     (repo / 'sub').mkdir(parents=True)
@@ -154,7 +154,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0),
     git('add', '.')
     git('commit', '-qm', 'base')
     (repo / 'local').write_text('uncommitted\n')
-    scratch = set(Path('/tmp').glob('cinnamon-attempts.*'))
+    scratch = set(Path('/tmp').glob('sairen-attempts.*'))
     before = {p.name: p.read_text() for p in repo.iterdir() if p.is_file()}
     small, large = 'echo new > value', 'echo new > value; seq 30 > extra'
     check = "--verify 'bash tests/check.sh'"
@@ -170,8 +170,8 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0),
         ]:
             out = run(f'm.agent {flags} "$(: fix)"' if flags != '--attempts' else 'm.agent --attempts')
             assert said in out and not children, (flags, out)
-        assert 'cannot start attempts of its own' in run('CINNAMON_ATTEMPT=1 m.agent --attempts 2 --verify true fix')
-        out = run('__cinnamon_x=1 CINNAMON_VFS_ID=nested m.agent --async a --attempts 2 --verify true fix')
+        assert 'cannot start attempts of its own' in run('SAIREN_ATTEMPT=1 m.agent --attempts 2 --verify true fix')
+        out = run('__sairen_x=1 SAIREN_VFS_ID=nested m.agent --async a --attempts 2 --verify true fix')
         assert 'inside VFS is unsupported' in out, out
         assert not layers()
 
@@ -263,7 +263,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0),
         parent.communicate(timeout=20)
         time.sleep(0.3)
         # A killed script can't remove its logs.
-        for path in set(Path('/tmp').glob('cinnamon-attempts.*')) - scratch:
+        for path in set(Path('/tmp').glob('sairen-attempts.*')) - scratch:
             shutil.rmtree(path)
         assert parent.returncode == 130 and not running('sleep 9877'), parent.returncode
         assert len(layers()) == 4 and all(diff(i) in (['M\tvalue'], ['A\tcancelled', 'M\tvalue']) for i in layers())
@@ -313,6 +313,6 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0),
         drop()
         print('ok attempts: ranking, test guard, build output, failures, timeouts, cancellation, async and refusals')
     finally:
-        subprocess.run(['tmux', '-L', 'cinnamon', 'kill-server'], env=env, stderr=subprocess.DEVNULL)
+        subprocess.run(['tmux', '-L', 'sairen', 'kill-server'], env=env, stderr=subprocess.DEVNULL)
         drop()
         server.shutdown()

@@ -1,5 +1,5 @@
-// Drives tabs for cinnamon over native messaging. Only two kinds of tab are
-// ever in `driven`: ones cinnamon opened, and ones the user shared with the
+// Drives tabs for sairen over native messaging. Only two kinds of tab are
+// ever in `driven`: ones sairen opened, and ones the user shared with the
 // toolbar button. Chrome shows its debugging bar while any is attached, and
 // Cancel there releases them.
 importScripts('page.js', 'tree.js', 'mark.js');
@@ -15,7 +15,7 @@ const FRAMES = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true 
 
 function connect() {
   if (port) return;
-  const mine = port = chrome.runtime.connectNative('dev.cinnamon.browser');
+  const mine = port = chrome.runtime.connectNative('dev.sairen.browser');
   mine.onMessage.addListener(async ({ id, args }) => {
     let reply;
     try { reply = { id, ok: true, ...await run(args) }; }
@@ -34,7 +34,7 @@ connect();
 
 // -- Showing who has the tab ------------------------------------------------
 
-// What the page says cinnamon is doing. Never what it types or runs.
+// What the page says sairen is doing. Never what it types or runs.
 const DOING = { open: 'opening a page', read: 'reading', nread: 'reading', shortlist: 'reading', changes: 'checking what changed', click: 'clicking', type: 'typing', capture: 'capturing an API key', key: 'pressing a key', wait: 'waiting for the page', shot: 'taking a screenshot', eval: 'running JavaScript', back: 'going back', close: 'closing the tab' };
 const RENEW = 1500, LINGER = 1500, PATIENCE = 1000;
 
@@ -48,15 +48,15 @@ function mark(tabId, state, at) {
   tab.queued = (tab.queued ?? 0) + 1;
   tab.marks = (tab.marks ?? Promise.resolve()).then(async () => {
     const { frameTree } = await cdp(tabId, 'Page.getFrameTree');
-    const { executionContextId } = await cdp(tabId, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'cinnamon' });
-    await cdp(tabId, 'Runtime.evaluate', { expression: `(${cinnamonMark})(${args})`, contextId: executionContextId });
+    const { executionContextId } = await cdp(tabId, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'sairen' });
+    await cdp(tabId, 'Runtime.evaluate', { expression: `(${sairenMark})(${args})`, contextId: executionContextId });
   }).catch(() => {}).finally(() => { tab.queued--; });
   return Promise.race([tab.marks, sleep(PATIENCE)]);
 }
 // Navigating clears a tab's badge, so renewing the mark renews that too.
 function badge(tabId, on) {
   chrome.action.setBadgeText({ tabId, text: on ? 'ON' : '' }).catch(() => {});
-  chrome.action.setTitle({ tabId, title: on ? 'Cinnamon controls this tab. Click to take it back' : '' }).catch(() => {});
+  chrome.action.setTitle({ tabId, title: on ? 'Sairen controls this tab. Click to take it back' : '' }).catch(() => {});
   if (on) chrome.action.setBadgeBackgroundColor({ tabId, color: '#b5541c' }).catch(() => {});
 }
 function busy(tabId, op) {
@@ -127,13 +127,13 @@ async function reach(tabId) {
     }
   }
 }
-// Whether another extension's frame keeps cinnamon out of the page.
+// Whether another extension's frame keeps sairen out of the page.
 async function blocked(tabId) {
   try { await reach(tabId); await cdp(tabId, 'Page.getFrameTree'); return false; }
   catch (e) { if (!FOREIGN.test(e.message)) throw e; return true; }
 }
 // The browser's own way back skips pages nobody clicked in, which is most of
-// what an agent opens, so this goes by the history itself. A page cinnamon is
+// what an agent opens, so this goes by the history itself. A page sairen is
 // shut out of keeps its history too, leaving only the address from before.
 async function goBack(tabId) {
   const tab = driven.get(tabId);
@@ -154,7 +154,7 @@ async function goBack(tabId) {
 chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
   const tab = driven.get(tabId);
   if (!tab) return;
-  if (reason !== 'target_closed') return forget(tabId, reason === 'canceled_by_user' ? 'the user took it back' : `the browser detached cinnamon from it: ${reason}`);
+  if (reason !== 'target_closed') return forget(tabId, reason === 'canceled_by_user' ? 'the user took it back' : `the browser detached sairen from it: ${reason}`);
   tab.dropped = true;
   tab.worlds.clear(); tab.sessions.clear(); tab.focus = undefined;
 });
@@ -180,7 +180,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
   if (method === 'Page.javascriptDialogOpening') {
     // An open dialog freezes the page. Saying no to a question is the safe answer.
     const accept = params.type === 'alert' || params.type === 'beforeunload';
-    tab.note = `The page showed ${params.type} "${params.message.slice(0, 300)}"; cinnamon ${accept ? 'accepted' : 'dismissed'} it.`;
+    tab.note = `The page showed ${params.type} "${params.message.slice(0, 300)}"; sairen ${accept ? 'accepted' : 'dismissed'} it.`;
     void cdp(tabId, 'Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => {});
   }
 });
@@ -225,11 +225,11 @@ async function place(tabId, frame, all) {
 
 async function page(tabId, frame, ...args) {
   const { worlds } = driven.get(tabId);
-  const expression = `(${cinnamonPage})(${[frame.prefix, ...args].map(a => JSON.stringify(a) ?? 'undefined').join(',')})`;
+  const expression = `(${sairenPage})(${[frame.prefix, ...args].map(a => JSON.stringify(a) ?? 'undefined').join(',')})`;
   for (let attempt = 0; ; attempt++) {
     try {
       if (!worlds.has(frame.id)) {
-        const { executionContextId } = await cdp(tabId, 'Page.createIsolatedWorld', { frameId: frame.id, worldName: 'cinnamon' }, frame.session);
+        const { executionContextId } = await cdp(tabId, 'Page.createIsolatedWorld', { frameId: frame.id, worldName: 'sairen' }, frame.session);
         worlds.set(frame.id, executionContextId);
       }
       const { result, exceptionDetails } = await cdp(tabId, 'Runtime.evaluate', { expression, contextId: worlds.get(frame.id), returnByValue: true }, frame.session);
@@ -281,7 +281,7 @@ function webURL(value) {
 
 function notDriven(owner, tabId) {
   const [id, lost] = [...gone].findLast(([id, tab]) => tabId === undefined ? tab.agents.includes(owner) : id === tabId) ?? [];
-  return new Error(`no such driven tab${lost ? ` (tab ${id}: ${lost.why})` : ''}; use m.browser open URL, or ask the user to click the cinnamon button on theirs`);
+  return new Error(`no such driven tab${lost ? ` (tab ${id}: ${lost.why})` : ''}; use m.browser open URL, or ask the user to click the sairen button on theirs`);
 }
 const KEYS = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, PageUp: 33, PageDown: 34, Home: 36, End: 35 };
 const COUNT = { open: 1, tabs: 0, read: 0, nread: 0, shortlist: 1, changes: 0, click: 1, click_in: 2, type: 2, type_in: 3, capture: 1, capture_in: 2, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
@@ -340,7 +340,7 @@ async function showing(tabId, url) {
   return !(status >= 400);
 }
 
-// Goes to `url` in a tab cinnamon has, or stays when it's there already: a
+// Goes to `url` in a tab sairen has, or stays when it's there already: a
 // reload would lose a form half filled in, or a check the user is doing.
 async function reopen(tabId, url, reload) {
   const tab = driven.get(tabId);
@@ -372,7 +372,7 @@ async function reopen(tabId, url, reload) {
 
 async function run(args) {
   // Who is asking comes first. An extension too old to know refuses it, which
-  // is how cinnamon finds out. Someone at a shell is no agent, and has no name.
+  // is how sairen finds out. Someone at a shell is no agent, and has no name.
   let owner = '', named = false;
   if (args[0] === 'as') { owner = args[1]; args = args.slice(2); }
   let tabId = owner ? mine(owner) : current;
@@ -388,7 +388,7 @@ async function run(args) {
   const inside = within === undefined ? '' : ` in "${within}"`;
   if (op === 'tabs') {
     const list = (await Promise.all([...driven.keys()].map(id => chrome.tabs.get(id).catch(() => null)))).filter(Boolean);
-    return { text: list.map(t => `${t.id}${t.id === tabId ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the cinnamon button on theirs' };
+    return { text: list.map(t => `${t.id}${t.id === tabId ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the sairen button on theirs' };
   }
   if (op === 'open') {
     // Without an owner there's no tab to go on in, so it gets a new one.
@@ -451,14 +451,14 @@ async function run(args) {
     tab.note = undefined;
     if (op === 'shortlist') {
       tab.baseline = whole;
-      return { text: JSON.stringify({ ...cinnamonTree.shortlists(whole, args.slice(1)), note }) };
+      return { text: JSON.stringify({ ...sairenTree.shortlists(whole, args.slice(1)), note }) };
     }
     let text;
-    if (op === 'nread') text = cinnamonTree.read(whole, args.slice(1));
-    else if (!tab.baseline) text = cinnamonTree.read(whole, []);
+    if (op === 'nread') text = sairenTree.read(whole, args.slice(1));
+    else if (!tab.baseline) text = sairenTree.read(whole, []);
     else if (tab.baseline.url !== whole.url)
-      text = `The page moved from ${tab.baseline.url}, so this is the new page rather than a diff.\n\n${cinnamonTree.read(whole, [])}`;
-    else text = cinnamonTree.diff(tab.baseline, whole);
+      text = `The page moved from ${tab.baseline.url}, so this is the new page rather than a diff.\n\n${sairenTree.read(whole, [])}`;
+    else text = sairenTree.diff(tab.baseline, whole);
     tab.baseline = whole;
     return { text: note ? `${text}\n${note}` : text };
   }

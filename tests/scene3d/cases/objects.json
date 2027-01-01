@@ -1,0 +1,601 @@
+{
+ "version": 1,
+ "operations": [
+  {
+   "op": "mesh",
+   "id": "flat",
+   "vertices": [
+    [
+     0,
+     0,
+     0
+    ],
+    [
+     3,
+     0,
+     0
+    ],
+    [
+     3,
+     1,
+     0
+    ],
+    [
+     1,
+     1,
+     0
+    ],
+    [
+     1,
+     2,
+     0
+    ],
+    [
+     0,
+     2,
+     0
+    ],
+    [
+     0.2,
+     0.2,
+     0
+    ]
+   ],
+   "faces": [
+    [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    [
+     0,
+     1,
+     6
+    ]
+   ]
+  },
+  {
+   "op": "transform",
+   "id": "flat",
+   "location": [
+    10,
+    0,
+    0
+   ]
+  },
+  {
+   "op": "origin",
+   "id": "flat",
+   "mode": "geometry"
+  },
+  {
+   "op": "mesh",
+   "id": "surf",
+   "vertices": [
+    [
+     0,
+     0,
+     0
+    ],
+    [
+     3,
+     0,
+     0
+    ],
+    [
+     3,
+     1,
+     0
+    ],
+    [
+     1,
+     1,
+     0
+    ],
+    [
+     1,
+     2,
+     0
+    ],
+    [
+     0,
+     2,
+     0
+    ],
+    [
+     0.2,
+     0.2,
+     0
+    ]
+   ],
+   "faces": [
+    [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    [
+     0,
+     1,
+     6
+    ]
+   ]
+  },
+  {
+   "op": "transform",
+   "id": "surf",
+   "location": [
+    10,
+    0,
+    0
+   ]
+  },
+  {
+   "op": "origin",
+   "id": "surf",
+   "mode": "surface_mass"
+  },
+  {
+   "op": "mesh",
+   "id": "vol",
+   "vertices": [
+    [
+     0,
+     0,
+     0
+    ],
+    [
+     4,
+     0,
+     0
+    ],
+    [
+     0,
+     2,
+     0
+    ],
+    [
+     1,
+     0,
+     2
+    ],
+    [
+     5,
+     0,
+     2
+    ],
+    [
+     1,
+     2,
+     2
+    ]
+   ],
+   "faces": [
+    [
+     0,
+     2,
+     1
+    ],
+    [
+     3,
+     4,
+     5
+    ],
+    [
+     0,
+     1,
+     4,
+     3
+    ],
+    [
+     1,
+     2,
+     5,
+     4
+    ],
+    [
+     2,
+     0,
+     3,
+     5
+    ]
+   ]
+  },
+  {
+   "op": "transform",
+   "id": "vol",
+   "location": [
+    10,
+    0,
+    0
+   ]
+  },
+  {
+   "op": "origin",
+   "id": "vol",
+   "mode": "volume_mass"
+  },
+  {
+   "op": "mesh",
+   "id": "shifted",
+   "vertices": [
+    [
+     0,
+     0,
+     0
+    ],
+    [
+     3,
+     0,
+     0
+    ],
+    [
+     3,
+     1,
+     0
+    ],
+    [
+     1,
+     1,
+     0
+    ],
+    [
+     1,
+     2,
+     0
+    ],
+    [
+     0,
+     2,
+     0
+    ],
+    [
+     0.2,
+     0.2,
+     0
+    ]
+   ],
+   "faces": [
+    [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    [
+     0,
+     1,
+     6
+    ]
+   ]
+  },
+  {
+   "op": "transform",
+   "id": "shifted",
+   "location": [
+    10,
+    0,
+    0
+   ]
+  },
+  {
+   "op": "origin",
+   "id": "shifted",
+   "mode": "geometry_to_origin"
+  },
+  {
+   "op": "cube",
+   "id": "cursorat",
+   "size": 2
+  },
+  {
+   "op": "transform",
+   "id": "cursorat",
+   "location": [
+    1,
+    2,
+    3
+   ],
+   "rotation": [
+    0,
+    0,
+    0.5
+   ]
+  },
+  {
+   "op": "origin",
+   "id": "cursorat",
+   "mode": "cursor",
+   "point": [
+    5,
+    5,
+    5
+   ]
+  },
+  {
+   "op": "mesh",
+   "id": "parts",
+   "vertices": [
+    [
+     0,
+     0,
+     0
+    ],
+    [
+     1,
+     0,
+     0
+    ],
+    [
+     1,
+     1,
+     0
+    ],
+    [
+     0,
+     1,
+     0
+    ],
+    [
+     3,
+     0,
+     0
+    ],
+    [
+     4,
+     0,
+     0
+    ],
+    [
+     4,
+     1,
+     0
+    ],
+    [
+     3,
+     1,
+     0
+    ],
+    [
+     6,
+     0,
+     0
+    ],
+    [
+     7,
+     0,
+     0
+    ],
+    [
+     9,
+     9,
+     0
+    ]
+   ],
+   "edges": [
+    [
+     8,
+     9
+    ]
+   ],
+   "faces": [
+    [
+     0,
+     1,
+     2,
+     3
+    ],
+    [
+     4,
+     5,
+     6,
+     7
+    ]
+   ]
+  },
+  {
+   "op": "separate",
+   "id": "parts",
+   "ids": [
+    "part2",
+    "part3",
+    "part4"
+   ]
+  },
+  {
+   "op": "cube",
+   "id": "gone",
+   "size": 1
+  },
+  {
+   "op": "transform",
+   "id": "gone",
+   "location": [
+    0,
+    0,
+    2
+   ],
+   "rotation": [
+    0,
+    0,
+    0.5
+   ]
+  },
+  {
+   "op": "cube",
+   "id": "orphan",
+   "size": 0.5
+  },
+  {
+   "op": "transform",
+   "id": "orphan",
+   "location": [
+    1,
+    0,
+    0
+   ]
+  },
+  {
+   "op": "parent",
+   "id": "orphan",
+   "parent": "gone"
+  },
+  {
+   "op": "remove",
+   "id": "gone"
+  },
+  {
+   "op": "cube",
+   "id": "single_src",
+   "size": 1
+  },
+  {
+   "op": "transform",
+   "id": "single_src",
+   "location": [
+    -4,
+    0,
+    0
+   ]
+  },
+  {
+   "op": "duplicate",
+   "id": "single_twin",
+   "source": "single_src",
+   "linked": true
+  },
+  {
+   "op": "transform",
+   "id": "single_twin",
+   "location": [
+    4,
+    0,
+    0
+   ]
+  },
+  {
+   "op": "make_single_user",
+   "id": "single_twin"
+  },
+  {
+   "op": "extrude",
+   "id": "single_twin",
+   "face": 0,
+   "distance": 0.25
+  },
+  {
+   "op": "make_single_user",
+   "id": "single_src"
+  }
+ ],
+ "inspect": [
+  {
+   "id": "flat",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "world_matrix"
+   ]
+  },
+  {
+   "id": "surf",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "world_matrix"
+   ]
+  },
+  {
+   "id": "vol",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "world_matrix"
+   ]
+  },
+  {
+   "id": "shifted",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "world_matrix"
+   ]
+  },
+  {
+   "id": "cursorat",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "world_matrix",
+    "world_bounds"
+   ]
+  },
+  {
+   "id": "parts",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "counts"
+   ]
+  },
+  {
+   "id": "part2",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "counts"
+   ]
+  },
+  {
+   "id": "part3",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "counts"
+   ]
+  },
+  {
+   "id": "part4",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "counts"
+   ]
+  },
+  {
+   "id": "orphan",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "world_matrix",
+    "world_bounds"
+   ]
+  },
+  {
+   "id": "single_src",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "counts",
+    "world_bounds"
+   ]
+  },
+  {
+   "id": "single_twin",
+   "frame": 1,
+   "outputs": [
+    "mesh",
+    "counts",
+    "world_bounds"
+   ]
+  }
+ ]
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Spending limits against a mock provider: no real model, key or setting.
 
-Usage: python3 tests/spending.py [path-to-cinnamon]
+Usage: python3 tests/spending.py [path-to-sairen]
 """
 import base64
 import fcntl
@@ -22,7 +22,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cinnamon").resolve(strict=True))
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve(strict=True))
 passed = 0
 
 
@@ -103,7 +103,7 @@ def prompt(body):
 
 
 def ledgers():
-    return set(Path("/tmp").glob("cinnamon-spending.*"))
+    return set(Path("/tmp").glob("sairen-spending.*"))
 
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
@@ -111,12 +111,12 @@ server.daemon_threads = True
 server.handle_error = lambda *args: None
 threading.Thread(target=server.serve_forever, daemon=True).start()
 url = f"http://127.0.0.1:{server.server_port}/v1"
-tmp = Path(tempfile.mkdtemp(prefix="cinnamon-spending-test-")).resolve()
+tmp = Path(tempfile.mkdtemp(prefix="sairen-spending-test-")).resolve()
 work = tmp / "work"
 work.mkdir()
-env = {k: v for k, v in os.environ.items() if not k.startswith(("CINNAMON_", "GIT_", "XDG_")) and "API_KEY" not in k}
+env = {k: v for k, v in os.environ.items() if not k.startswith(("SAIREN_", "GIT_", "XDG_")) and "API_KEY" not in k}
 env.update(HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"), XDG_RUNTIME_DIR=str(tmp / "runtime"),
-           TMUX_TMPDIR=str(tmp), CINNAMON_TRACE="0", CINNAMON_RETRIES="0", CINNAMON_DECIDER="off", CINNAMON_CLASSIFY="off",
+           TMUX_TMPDIR=str(tmp), SAIREN_TRACE="0", SAIREN_RETRIES="0", SAIREN_DECIDER="off", SAIREN_CLASSIFY="off",
            TERM="xterm-256color", OPENROUTER_API_KEY="mock-key", OPENCODE_API_KEY="mock-key")
 custom = ["--base-url", url, "--model", "mock"]
 router = ["--provider", "openrouter", "--base-url", url, "--model", "mock"]
@@ -124,7 +124,7 @@ go = ["--provider", "opencode-go", "--base-url", url, "--model", "go-mock"]
 
 
 def run(*args, select=custom, stdin=None, **extra):
-    return subprocess.run([CINNAMON, *select, *args], cwd=work, env=env | extra, text=True, capture_output=True, timeout=60, input=stdin or "")
+    return subprocess.run([SAIREN, *select, *args], cwd=work, env=env | extra, text=True, capture_output=True, timeout=60, input=stdin or "")
 
 
 before = ledgers()
@@ -139,7 +139,7 @@ try:
           "token limit reached: this run and its subagents used 1,200 of 1,000 tokens" in r.stderr
           and "higher --limit-tokens" in r.stderr, r.stderr)
     check("usage is requested with tracing off, and nothing is traced",
-          Mock.requests[0]["stream_options"] == {"include_usage": True} and not list(tmp.glob("state/cinnamon/traces/*")))
+          Mock.requests[0]["stream_options"] == {"include_usage": True} and not list(tmp.glob("state/sairen/traces/*")))
     queue(say("ok", 5000))
     r = run("--limit-tokens", "1k", "-p", "work")
     check("a request in flight can overshoot and its answer is kept", r.returncode == 0 and r.stdout == "ok\n", r)
@@ -181,7 +181,7 @@ try:
         if prompt(body) == "nested":
             hung.wait(20)
             return ["silent"]
-        return say([f'timeout -s INT 2 "$__cinnamon_exe" --base-url {url} --model mock -p nested || true'], 100)
+        return say([f'timeout -s INT 2 "$__sairen_exe" --base-url {url} --model mock -p nested || true'], 100)
 
     queue()
     Mock.respond = hang
@@ -230,7 +230,7 @@ try:
     check("subagents stop at the shared limit, past it only by what was in flight",
           r.returncode == 3 and len(Mock.requests) == 9 and "900 of 200 tokens" in r.stderr, (r, len(Mock.requests)))
 
-    script = f"""rc=0; "$__cinnamon_exe" --base-url {url} --model mock --limit-tokens 9m -p nested >out 2>err || rc=$?
+    script = f"""rc=0; "$__sairen_exe" --base-url {url} --model mock --limit-tokens 9m -p nested >out 2>err || rc=$?
 echo "$rc" > rc; m.agent --shared child 2>>err || echo "$?" >> rc"""
     queue(say([script], 100), say(["true"], 950), say("never"), say("never"))
     r = run("--limit-tokens", "1000", "-p", "root")
@@ -238,7 +238,7 @@ echo "$rc" > rc; m.agent --shared child 2>>err || echo "$?" >> rc"""
           r.returncode == 3 and len(Mock.requests) == 2 and (work / "rc").read_text() == "3\n3\n"
           and "1,050 of 1,000" in (work / "err").read_text() and "No more model requests" in (work / "err").read_text(), (r, (work / "err").read_text()))
 
-    script = f"""rc=0; "$__cinnamon_exe" --base-url {url} --model mock --limit-tokens 150 -p nested || rc=$?; echo "$rc" > rc"""
+    script = f"""rc=0; "$__sairen_exe" --base-url {url} --model mock --limit-tokens 150 -p nested || rc=$?; echo "$rc" > rc"""
     queue(say([script], 100), say(["true"], 200), say("parent done", 100))
     r = run("--limit-tokens", "1000", "-p", "root")
     check("a nested run can have a smaller limit of its own", r.returncode == 0 and (work / "rc").read_text() == "3\n", r)
@@ -268,19 +268,19 @@ echo "$rc" > rc; m.agent --shared child 2>>err || echo "$?" >> rc"""
         Mock.respond = tries
         r = run("--limit-tokens", "500", "-p", "root")
         check("every attempt counts toward the run", r.returncode == 3 and len(Mock.requests) == 5 and "500 of 500" in r.stderr, (r, len(Mock.requests)))
-        for line in subprocess.run([Path(CINNAMON).with_name("cinnamon-vfs"), "list"], cwd=work, env=env, text=True, capture_output=True).stdout.splitlines():
+        for line in subprocess.run([Path(SAIREN).with_name("sairen-vfs"), "list"], cwd=work, env=env, text=True, capture_output=True).stdout.splitlines():
             if f'root="{tmp}/' in line:
-                subprocess.run([Path(CINNAMON).with_name("cinnamon-vfs"), "destroy", line.split()[0]], cwd=work, env=env, check=True, capture_output=True)
+                subprocess.run([Path(SAIREN).with_name("sairen-vfs"), "destroy", line.split()[0]], cwd=work, env=env, check=True, capture_output=True)
 
         script = f"""base=$(m.vfs create); fork=$(m.vfs fork "$base")
-m.vfs run "$fork" {CINNAMON} --base-url {url} --model mock -p nested
+m.vfs run "$fork" {SAIREN} --base-url {url} --model mock -p nested
 m.vfs destroy "$fork"; m.vfs destroy "$base\""""
         queue(say([script], 100), say("nested", 950), say("never"))
         r = run("--limit-tokens", "1000", "-p", "root")
         check("a run in a fork counts too", r.returncode == 3 and "1,050 of 1,000" in r.stderr, r)
 
     if shutil.which("tmux"):
-        nested = f"{CINNAMON} --base-url {url} --model mock -p nested"
+        nested = f"{SAIREN} --base-url {url} --model mock -p nested"
         for how, script in {
             "m.term start": f"m.term start t1 '{nested}'\nm.term wait t1",
             "m.term send": f"m.term start t2\nm.term wait t2\nm.term send t2 '{nested}'\nm.term wait t2",
@@ -288,7 +288,7 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
         }.items():
             queue(say([script], 100), say(["true"], 950), say("never"), say("never"))
             r = run("--limit-tokens", "1000", "-p", "root")
-            check(f"cinnamon started through {how} counts toward the run",
+            check(f"sairen started through {how} counts toward the run",
                   r.returncode == 3 and len(Mock.requests) == 2 and "1,050 of 1,000" in r.stderr, (r, len(Mock.requests)))
         queue(say(["m.term start old\nm.term wait old"], 100), say("done", 100))
         run("-p", "root")
@@ -300,11 +300,26 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
         r = run("-p", "root")
         check("a terminal sheds an ended limit once a run has none", r.returncode == 0 and not left, (r, left))
 
-    # A search that Codex bills for without searching.
-    (tmp / "config/cinnamon").mkdir(parents=True, exist_ok=True)
-    store = tmp / "config/cinnamon/auth.json"
+    (tmp / "config/sairen").mkdir(parents=True, exist_ok=True)
+    store = tmp / "config/sairen/auth.json"
     store.write_text(json.dumps({"providers": {"chatgpt": {"type": "oauth", "access": "mock", "account_id": "mock", "base_url": url}}}))
     store.chmod(0o600)
+    for model, mode, expected in (
+        ("gpt-6.3-astra", None, "default"),
+        ("gpt-6-astra", "standard", "default"),
+        ("gpt-6.3-astra", "none", None),
+        ("gpt-6.3-astra", "ultrafast", "ultrafast"),
+        ("gpt-6", None, None),
+    ):
+        queue([{"type": "response.output_text.delta", "delta": "OK"},
+               {"type": "response.completed", "response": {"service_tier": "ultrafast"}}])
+        args = ["--mode", mode] if mode else []
+        r = run(*args, "-p", "go", select=["--provider", "chatgpt", "--model", model])
+        check(f"ChatGPT {model} mode {mode!r} requests {expected!r} and warns on a tier mismatch",
+              r.returncode == 0 and [b.get("service_tier") for b in Mock.requests] == [expected]
+              and ("provider reported ultrafast" in r.stderr) == (expected == "default"), r)
+
+    # A search that Codex bills for without searching.
     queue(say(["m.web_search --provider codex zig || true"], 100),
           [{"type": "response.completed", "response": {"usage": {"input_tokens": 900, "output_tokens": 50, "total_tokens": 950}}}], say("never"))
     r = run("--limit-tokens", "1000", "-p", "root")
@@ -348,7 +363,7 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
 
     # --- the saved setting ------------------------------------------------------
     def settings(*args):
-        return subprocess.run([CINNAMON, "settings", *args], env=env, text=True, capture_output=True)
+        return subprocess.run([SAIREN, "settings", *args], env=env, text=True, capture_output=True)
 
     check("limits default to none", settings("get", "limit-tokens").stdout == settings("get", "limit-cost").stdout == "none\n")
     check("the setting is checked", settings("set", "limit-tokens", "many").returncode == 2)
@@ -361,7 +376,7 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
     # --- goals --------------------------------------------------------------------
     class Client:
         def __init__(self, *args, model="mock"):
-            self.p = subprocess.Popen([CINNAMON, "acp", "--base-url", url, "--model", model, *args], cwd=work, env=env, text=True,
+            self.p = subprocess.Popen([SAIREN, "acp", "--base-url", url, "--model", model, *args], cwd=work, env=env, text=True,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.next = 0
             self.call("initialize", protocolVersion=1)
@@ -379,7 +394,7 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
                 update = m.get("params", {}).get("update", {})
                 if update.get("sessionUpdate") == "agent_message_chunk":
                     said += update["content"]["text"]
-            raise AssertionError("cmn acp ended")
+            raise AssertionError("srn acp ended")
 
         def prompt(self, text, *blocks):
             m, said = self.call("session/prompt", sessionId=self.session, prompt=[{"type": "text", "text": text}, *blocks])
@@ -440,7 +455,7 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
     c.p.wait(10)
 
     # The terminal has its own goal loop.
-    subprocess.run([CINNAMON, "settings", "trust", "add"], cwd=work, env=env, check=True, capture_output=True)
+    subprocess.run([SAIREN, "settings", "trust", "add"], cwd=work, env=env, check=True, capture_output=True)
 
     def terminal():
         global screen
@@ -448,7 +463,7 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(work)
-            os.execve(CINNAMON, [CINNAMON, *custom, "--limit-tokens", "1000"], env)
+            os.execve(SAIREN, [SAIREN, *custom, "--limit-tokens", "1000"], env)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
         time.sleep(1)
         return pid, fd
@@ -504,7 +519,7 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
 
     queue()
     Mock.respond = stuck
-    p = subprocess.Popen([CINNAMON, *custom, "--limit-tokens", "1000", "-p", "x"], cwd=work, env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen([SAIREN, *custom, "--limit-tokens", "1000", "-p", "x"], cwd=work, env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     hung.wait(20)
     held |= ledgers() - before
     p.kill()
@@ -551,6 +566,6 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
     check("no totals are left behind", ledgers() <= before, ledgers() - before)
     print(f"{passed} checks passed")
 finally:
-    subprocess.run(["tmux", "-L", "cinnamon", "kill-server"], env=env, stderr=subprocess.DEVNULL)
+    subprocess.run(["tmux", "-L", "sairen", "kill-server"], env=env, stderr=subprocess.DEVNULL)
     server.shutdown()
     shutil.rmtree(tmp, ignore_errors=True)

@@ -10,6 +10,10 @@ rows: []Row,
 origin: Position,
 end: ?Position = null,
 cols: usize,
+start_offset: usize = 0,
+first_visible: usize = 0,
+history_end: usize = 0,
+visible_history: usize = 0,
 
 const Row = struct { styled: []const u8, plain: []const u8 };
 const Range = struct { start: usize, stop: usize };
@@ -92,11 +96,19 @@ fn slice(line: []const u8, span: Range) struct { text: []const u8, col: usize } 
     return .{ .text = line[start..i], .col = col };
 }
 
-pub fn paint(s: *Selection, w: *Writer, endpoint: ?Position) !void {
+// Permanent rows scroll; the live panel stays pinned below the viewport.
+fn index(s: *const Selection, y: usize) usize {
+    return if (y < s.visible_history) y + s.first_visible else s.history_end + (y - s.visible_history);
+}
+
+pub fn paint(s: *Selection, w: *Writer, pointer: ?Position) !void {
+    const endpoint: ?Position = if (pointer) |p| .{ .row = s.index(p.row), .col = p.col } else null;
     var changed = false;
-    for (s.rows, 0..) |row, y| {
-        const old = s.range(y, s.end);
-        const next = s.range(y, endpoint);
+    for (0..s.rows.len - s.history_end + s.visible_history) |y| {
+        const i = s.index(y);
+        const row = s.rows[i];
+        const old = s.range(i, s.end);
+        const next = s.range(i, endpoint);
         if (row.plain.len == 0 or std.meta.eql(old, next)) continue;
         if (!changed) try w.writeAll("\x1b7");
         changed = true;
@@ -113,7 +125,7 @@ pub fn paint(s: *Selection, w: *Writer, endpoint: ?Position) !void {
     }
 }
 
-pub fn copy(s: *Selection, w: *Writer) !void {
+pub fn copy(s: *Selection, w: *Writer) !bool {
     var text = Writer.Allocating.init(s.arena.allocator());
     var first = true;
     for (s.rows, 0..) |row, y| {
@@ -122,11 +134,12 @@ pub fn copy(s: *Selection, w: *Writer) !void {
         first = false;
         try text.writer.writeAll(std.mem.trimEnd(u8, slice(row.plain, span).text, " "));
     }
-    if (std.mem.trim(u8, text.written(), " \n").len == 0) return;
+    if (std.mem.trim(u8, text.written(), " \n").len == 0) return false;
     try w.writeAll("\x1b]52;c;");
     try std.base64.standard.Encoder.encodeWriter(w, text.written());
     try w.writeAll("\x1b\\");
     try w.flush();
+    return true;
 }
 
 test "backward drag crosses history and live rows without copying escapes or half a glyph" {
@@ -138,7 +151,7 @@ test "backward drag crosses history and live rows without copying escapes or hal
     try s.paint(&out, .{ .row = 1, .col = 2 });
     try t.expect(std.mem.find(u8, out.buffered(), "\x1b[2;2H\x1b[0;7m界") != null);
     const before = out.end;
-    try s.copy(&out);
+    try t.expect(try s.copy(&out));
     try t.expectEqualStrings("\x1b]52;c;55WMCmFi\x1b\\", out.buffered()[before..]);
     try s.paint(&out, null);
     try t.expect(std.mem.find(u8, out.buffered(), "payload") == null);

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube", "id":"copies", "size":1},
+    {"op":"array", "id":"copies", "offset":[2,0,0], "count":2},
+    {"op":"convert", "id":"copies"},
+    {"op":"cube", "id":"smooth", "size":1},
+    {"op":"subdivision", "id":"smooth", "levels":1},
+    {"op":"convert", "id":"smooth"},
+    {"op":"cube", "id":"placed", "size":1},
+    {"op":"transform", "id":"placed", "location":[1,2,3], "rotation":[0,0,0.5]},
+    {"op":"array", "id":"placed", "offset":[0,0,2], "count":2},
+    {"op":"convert", "id":"placed"}
+  ],
+  "inspect": [
+    {"id":"copies", "frame":1, "outputs":["mesh","counts"]},
+    {"id":"smooth", "frame":1, "outputs":["mesh","counts"]},
+    {"id":"placed", "frame":1, "outputs":["mesh","counts","world_bounds","world_matrix"]}
+  ]
+}

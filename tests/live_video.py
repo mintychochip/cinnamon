@@ -22,13 +22,13 @@ class Feed(BaseHTTPRequestHandler):
 
 
 def main():
-    default = Path(__file__).resolve().parents[1] / 'zig-out/bin/cinnamon'
+    default = Path(__file__).resolve().parents[1] / 'zig-out/bin/sairen'
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else default).resolve()
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(('127.0.0.1', 0), Feed) as server:
         root = Path(folder)
-        env = dict(PATH=os.environ['PATH'], HOME=folder, CINNAMON_CONFIG_DIR=folder,
+        env = dict(PATH=os.environ['PATH'], HOME=folder, SAIREN_CONFIG_DIR=folder,
                    XDG_STATE_HOME=folder, XDG_RUNTIME_DIR=folder, TERM='xterm-256color',
-                   CINNAMON_MOUSE='0', CINNAMON_CHRISTMAS='0', CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off')
+                   SAIREN_MOUSE='0', SAIREN_CHRISTMAS='0', SAIREN_DECIDER='off', SAIREN_CLASSIFY='off')
         subprocess.run([binary, 'settings', 'trust', 'add'], cwd=root, env=env,
                        check=True, stdout=subprocess.DEVNULL)
         clip = root / 'colors.mp4'
@@ -42,7 +42,7 @@ def main():
         try:
             with pexpect.spawn(str(binary), ['--base-url', 'http://127.0.0.1:9/v1', '--model', 'mock-1'],
                                cwd=root, env=env, dimensions=(36, 90), encoding='utf8', timeout=8) as proc:
-                proc.expect_exact('Ask cinnamon')
+                proc.expect_exact('Ask sairen')
                 proc.send('/pin my clip.mp4\r')
                 proc.expect_exact('Waiting for video')
                 clip.rename(root / 'my clip.mp4')
@@ -73,7 +73,7 @@ def main():
             env["TERM"] = "xterm-kitty"
             with pexpect.spawn(str(binary), ["--base-url", "http://127.0.0.1:9/v1", "--model", "mock-1"],
                                cwd=root, env=env, dimensions=(36, 90), encoding="utf8", timeout=8) as proc:
-                proc.expect_exact("Ask cinnamon")
+                proc.expect_exact("Ask sairen")
                 proc.send("/pin my clip.mp4\r")
                 upload = r"\x1b_Ga=t,q=2,f=24,s=384,v=192,o=z,i=(\d+),m=[01];"
                 proc.expect(upload)

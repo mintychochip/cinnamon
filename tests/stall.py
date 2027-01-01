@@ -4,7 +4,7 @@
 Two local servers: one accepts a TLS connection and never answers the
 handshake, and one stops reading partway through a large request.
 
-Usage: python3 tests/stall.py [path-to-cinnamon]
+Usage: python3 tests/stall.py [path-to-sairen]
 """
 import fcntl
 import json
@@ -23,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 
-CINNAMON = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cinnamon").resolve(strict=True))
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve(strict=True))
 held = []
 
 
@@ -156,17 +156,17 @@ def half_reader(conn):
 def case(name, url, extra_env=None, expect=None):
     stuck.clear()
     posts.clear()
-    tmp = Path(tempfile.mkdtemp(prefix="cinnamon-stall-test-")).resolve()
+    tmp = Path(tempfile.mkdtemp(prefix="sairen-stall-test-")).resolve()
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("CINNAMON_", "GIT_", "XDG_")) and "API_KEY" not in k}
+           if not k.startswith(("SAIREN_", "GIT_", "XDG_")) and "API_KEY" not in k}
     env.update(HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "config"), XDG_STATE_HOME=str(tmp / "state"),
-               XDG_RUNTIME_DIR=str(tmp / "runtime"), TMUX_TMPDIR=str(tmp), CINNAMON_TRACE="0",
-               CINNAMON_RETRIES="0", CINNAMON_DECIDER="off", CINNAMON_CLASSIFY="off", TERM="xterm-256color",
+               XDG_RUNTIME_DIR=str(tmp / "runtime"), TMUX_TMPDIR=str(tmp), SAIREN_TRACE="0",
+               SAIREN_RETRIES="0", SAIREN_DECIDER="off", SAIREN_CLASSIFY="off", TERM="xterm-256color",
                OPENROUTER_API_KEY="mock-key")
     env.update(extra_env or {})
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 90, 0, 0))
-    proc = subprocess.Popen([CINNAMON, "--base-url", url, "--model", "mock-1", "go"], cwd=tmp, env=env,
+    proc = subprocess.Popen([SAIREN, "--base-url", url, "--model", "mock-1", "go"], cwd=tmp, env=env,
                             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
     os.close(slave)
@@ -221,10 +221,10 @@ for name, url, extra_env, expect in (
     ("silent TLS handshake", f"https://127.0.0.1:{listener(silent)}/v1", None, None),
     ("stalled upload", f"http://127.0.0.1:{listener(half_reader)}/v1", None, None),
     ("silent mid-stream tool call", f"http://127.0.0.1:{listener(half_call)}/v1",
-     {"CINNAMON_STALL_MS": "2000", "CINNAMON_RETRIES": "0"},
+     {"SAIREN_STALL_MS": "2000", "SAIREN_RETRIES": "0"},
      lambda seen: b"stopped streaming" in seen),
     ("silent 200 is resent", f"http://127.0.0.1:{listener(stalls_first_then_answers(complete))}/v1",
-     {"CINNAMON_STALL_MS": "2000", "CINNAMON_RETRIES": "2"},
+     {"SAIREN_STALL_MS": "2000", "SAIREN_RETRIES": "2"},
      lambda seen: b"done" in seen and len(posts) >= 2),
 ):
     try:

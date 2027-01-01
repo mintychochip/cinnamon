@@ -99,7 +99,7 @@ def coding_cases():
 
 def use_saved_auth(root):
     """Keep the user's decision-model sign-in, not their settings or state."""
-    config = Path(os.environ.get('CINNAMON_CONFIG_DIR', Path.home() / '.config/cinnamon'))
+    config = Path(os.environ.get('SAIREN_CONFIG_DIR', Path.home() / '.config/sairen'))
     source = config / 'auth.json'
     if source.exists():
         target = Path(root) / 'auth.json'
@@ -112,12 +112,12 @@ def replay(server, binary, name, script, arm, decider, clauses, report, *, inspe
     server.script = script
     server.report = report
     with tempfile.TemporaryDirectory() as root:
-        env = {k: v for k, v in os.environ.items() if not k.startswith('CINNAMON_') and 'API_KEY' not in k}
-        env.update(CINNAMON_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
-                   CINNAMON_DECIDER=decider, CINNAMON_CLASSIFY='off', TERM='xterm-256color')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('SAIREN_') and 'API_KEY' not in k}
+        env.update(SAIREN_CONFIG_DIR=root, XDG_STATE_HOME=root, XDG_RUNTIME_DIR=root,
+                   SAIREN_DECIDER=decider, SAIREN_CLASSIFY='off', TERM='xterm-256color')
         use_saved_auth(root)
         if arm in ('A', 'B'):
-            env['CINNAMON_GOAL_REVIEW'] = '1' if arm == 'A' else 'evidence'
+            env['SAIREN_GOAL_REVIEW'] = '1' if arm == 'A' else 'evidence'
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'mock-1']
         markers = ('Goal done in', 'Goal paused:') if arm == 'local' else (
             'Goal done in', 'Goal paused: evidence', 'Goal paused: review found',
@@ -125,7 +125,7 @@ def replay(server, binary, name, script, arm, decider, clauses, report, *, inspe
         subprocess.run([binary, "settings", "trust", "add"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
         with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                            encoding='utf8', timeout=10) as proc:
-            proc.expect_exact('Ask cinnamon')
+            proc.expect_exact('Ask sairen')
             proc.delaybeforesend = None
             start = time.monotonic()
             proc.send(('/goal --review ' if arm == 'C' else '/goal ') + clauses + '\r')
@@ -139,13 +139,13 @@ def replay(server, binary, name, script, arm, decider, clauses, report, *, inspe
         if server.calls != 2:
             raise RuntimeError(f'{name}/{arm}: expected two mocked chat calls, got {server.calls}')
         if verdict == 'Goal paused: completion review unavailable':
-            raise RuntimeError(f'{name}/{arm}: completion review unavailable; check CINNAMON_DECIDER and the OpenCode Go sign-in')
+            raise RuntimeError(f'{name}/{arm}: completion review unavailable; check SAIREN_DECIDER and the OpenCode Go sign-in')
         return verdict, elapsed
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'zig-out/bin/cinnamon').resolve())
-    decider = os.getenv('CINNAMON_DECIDER', 'opencode/jev-1.16')
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'zig-out/bin/sairen').resolve())
+    decider = os.getenv('SAIREN_DECIDER', 'opencode/jev-1.16')
     arms = ('B', 'C') if '--review' in sys.argv else ('A', 'B')
     rows = {arm: [] for arm in arms}
     with HTTPServer(('127.0.0.1', 0), Chat) as server:

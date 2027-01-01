@@ -6,11 +6,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const auth = @import("../provider/auth.zig");
-const json = @import("../core/json.zig");
+
 const settings = @import("../config/settings.zig");
-const tools = @import("tools.zig");
+const GoalChecks = @import("../core/goal_checks.zig");
+const gates = @import("../core/goal_gates.zig");
+const json = @import("../core/json.zig");
+const auth = @import("../provider/auth.zig");
 const watch = @import("../ui/watch.zig");
+const tools = @import("tools.zig");
 
 pub const usage = "m.decide [--min P] QUESTION [OPTION[=MEANING] ... | --score LEVEL ...] <<< \"$text\"";
 const max_state = 1024 * 1024;
@@ -220,7 +223,7 @@ fn send(a: *auth.Auth, target: Target, request: []const u8) !std.json.Value {
         },
         .url => {
             url = try endpoint(arena, target.url);
-            key = a.env.get("CINNAMON_DECIDER_API_KEY");
+            key = a.env.get("SAIREN_DECIDER_API_KEY");
         },
         .openrouter => {
             const cfg = try a.resolveDefinition(auth.find("openrouter").?, target.model, null);
@@ -232,17 +235,16 @@ fn send(a: *auth.Auth, target: Target, request: []const u8) !std.json.Value {
     return a.fetchJson(url, .{ .method = .POST, .headers = headers, .body = request });
 }
 
-const GoalChecks = @import("../core/goal_checks.zig");
-
 const CheckReview = union(enum) { complete, partial, feedback: GoalChecks.Feedback };
 
 fn reviewChecks(a: *auth.Auth, target: Target, state: []const u8) !?CheckReview {
     // Existing evidence mode sends a bare array and never shares the report.
-    const semantic = std.mem.startsWith(u8, state, "{");
-    const entries = if (semantic)
-        (try std.json.parseFromSliceLeaky(GoalChecks.ReviewInput, a.arena, state, .{})).entries
+    const input: GoalChecks.ReviewInput = if (std.mem.startsWith(u8, state, "{"))
+        try std.json.parseFromSliceLeaky(GoalChecks.ReviewInput, a.arena, state, .{})
     else
-        try std.json.parseFromSliceLeaky([]const GoalChecks.Entry, a.arena, state, .{});
+        .{ .entries = try std.json.parseFromSliceLeaky([]const GoalChecks.Entry, a.arena, state, .{}), .report = null };
+    const semantic = input.report != null;
+    const entries = input.entries;
     if (entries.len == 0 or entries.len > GoalChecks.limit) return null;
     var request: Io.Writer.Allocating = .init(a.arena);
     const w = &request.writer;
@@ -278,9 +280,21 @@ fn reviewChecks(a: *auth.Auth, target: Target, state: []const u8) !?CheckReview 
         try json.string(w, try std.fmt.allocPrint(a.arena, "Does this passing command test the requirement \"{s}\"? Command: {s}", .{ entry.criterion, entry.command }));
         try w.writeByte('}');
     }
-    if (required == 0) return null; // Pure file checks are settled in the parent.
+    if (input.updates.len != 0) {
+        if (required != 0) try w.writeByte(',');
+        try w.writeAll(
+            \\"updates":{"type":"noul","instructions":"Do the checks and any report cover all requested outcomes added or corrected in updates? Later corrections take precedence. Communication preferences like no questions require no test."}
+        );
+    } else if (required == 0) return null;
     try w.writeAll("}}");
     const reply = try send(a, target, request.written());
+    if (input.updates.len != 0) {
+        const answers = reviewAnswers(reply) orelse return null;
+        const score = number(child(child(answers, "updates") orelse return null, "noul")) orelse return null;
+        if (!(score >= 0 and score <= 1)) return null;
+        if (score < 0.7) return .partial;
+        if (required == 0) return .complete;
+    }
     if (semantic) return semanticResult(reply, required);
     return if (checksCovered(reply, required) orelse return null) .complete else .partial;
 }
@@ -329,8 +343,93 @@ fn checksCovered(reply: std.json.Value, required: u8) ?bool {
     return covered;
 }
 
-/// A report review, not a check of the underlying files. Never approve
-/// based on a truncated report: the omitted tail may qualify the claim.
+/// Independent questions share one request. A restriction is not a substitute
+/// for reviewing a new deliverable in the same message.
+pub fn printGoalAdjustment(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer) !u8 {
+    const target = resolve(saved) orelse return 1;
+    var buf: [4096]u8 = undefined;
+    var reader = Io.File.stdin().readerStreaming(a.io, &buf);
+    const state = try reader.interface.allocRemaining(a.arena, .limited(max_review_bytes));
+    var request: Io.Writer.Allocating = .init(a.arena);
+    const w = &request.writer;
+    try w.writeAll("{\"state\":");
+    try json.string(w, state);
+    if (target.model.len > 0) try json.field(w, "model", target.model);
+    try w.writeAll(
+        \\,"questions":{"semantic":{"type":"noul","instructions":"Does latest add or correct a lasting goal requirement beyond tool preferences about questions, delegation or web search? Exclude replies, asides, quoted examples and one-time directions."}
+    );
+    for (gates.rules) |rule| {
+        try w.print(",\"{s}\":{{\"type\":\"choice\",\"instructions\":", .{rule.key});
+        try json.string(w, try std.fmt.allocPrint(a.arena, "Does latest change the ongoing rule for {s}? Judge only the latest user's intent, ignoring quoted examples.", .{rule.subject}));
+        try w.writeAll(
+            \\,"criteria":{"keep":"No lasting change, unrelated or unclear","block":"User prohibits this for the goal","restore":"User explicitly allows it again"}}
+        );
+    }
+    try w.writeAll("}}");
+    const answers = reviewAnswers(try send(a, target, request.written())) orelse return 1;
+    const semantic = number(child(child(answers, "semantic") orelse return 1, "noul")) orelse return 1;
+    if (!(semantic >= 0 and semantic <= 1)) return 1;
+    var change: gates.Change = .{ .semantic = semantic >= 0.7 };
+    for (gates.rules, &change.actions) |rule, *action| {
+        const answer = child(answers, rule.key) orelse return 1;
+        const pick = auth.getString(answer, "choice") orelse return 1;
+        const value = std.meta.stringToEnum(gates.Action, pick) orelse return 1;
+        const score = number(child(child(answer, "probabilities") orelse return 1, pick)) orelse return 1;
+        if (!(score >= 0 and score <= 1)) return 1;
+        if (score >= 0.7) action.* = value;
+    }
+    try std.json.Stringify.value(change, .{}, out);
+    try out.flush();
+    return 0;
+}
+
+pub fn printGoalClarification(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer) !u8 {
+    const target = resolve(saved) orelse return 1;
+    var buf: [4096]u8 = undefined;
+    var reader = Io.File.stdin().readerStreaming(a.io, &buf);
+    const state = try reader.interface.allocRemaining(a.arena, .limited(max_review_bytes));
+    var request: Io.Writer.Allocating = .init(a.arena);
+    const w = &request.writer;
+    try w.writeAll("{\"state\":");
+    try json.string(w, state);
+    if (target.model.len > 0) try json.field(w, "model", target.model);
+    try w.writeAll(
+        \\,"questions":{"aligned":{"type":"noul","instructions":"Does proposed stay faithful to objective and updates without dropping requirements, weakening acceptance criteria, or changing the requested scope?"},"clear":{"type":"noul","instructions":"Is proposed concrete and specific enough to verify completion without adding unrelated work?"}}}
+    );
+    const accepted = clarificationAligned(try send(a, target, request.written())) orelse return 1;
+    try out.writeAll(if (accepted) "aligned\n" else "misaligned\n");
+    try out.flush();
+    return 0;
+}
+
+fn clarificationAligned(reply: std.json.Value) ?bool {
+    const answers = reviewAnswers(reply) orelse return null;
+    const aligned = number(child(child(answers, "aligned") orelse return null, "noul")) orelse return null;
+    const clear = number(child(child(answers, "clear") orelse return null, "noul")) orelse return null;
+    if (!(aligned >= 0 and aligned <= 1 and clear >= 0 and clear <= 1)) return null;
+    return aligned >= 0.7 and clear >= 0.7;
+}
+
+test "goal clarification requires alignment, clarity, and untruncated answers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        \\{"usage":{"truncated":false},"answers":{"aligned":{"noul":0.9},"clear":{"noul":0.85}}}
+        ,
+        \\{"usage":{"truncated":false},"answers":{"aligned":{"noul":0.5},"clear":{"noul":0.95}}}
+        ,
+        \\{"usage":{"truncated":false},"answers":{"aligned":{"noul":0.95},"clear":{"noul":0.4}}}
+        ,
+        \\{"usage":{"truncated":true},"answers":{"aligned":{"noul":0.95},"clear":{"noul":0.95}}}
+        ,
+        \\{"usage":{"truncated":false},"answers":{}}
+        ,
+    }, [_]?bool{ true, false, false, null, null }) |text, expected| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
+        try std.testing.expectEqual(expected, clarificationAligned(value));
+    }
+}
+
 pub fn printGoalReview(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer, evidence: bool) !u8 {
     const target = resolve(saved) orelse return 1;
     var buf: [4096]u8 = undefined;
@@ -352,7 +451,7 @@ pub fn printGoalReview(a: *auth.Auth, saved: *const settings.Settings, out: *Io.
     try json.string(w, state);
     if (target.model.len > 0) try json.field(w, "model", target.model);
     try w.writeAll(
-        \\,"questions":{"gap":{"type":"noul","instructions":"Is any requested work still incomplete or unverified?"},"coverage":{"type":"noul","instructions":"Does the report show successful completion of the entire objective?"}}}
+        \\,"questions":{"gap":{"type":"noul","instructions":"Is any requested work still incomplete or unverified?"},"coverage":{"type":"noul","instructions":"Does the report show successful completion of the entire objective including goal updates? Later corrections take precedence. Tool restrictions do not need a separate test."}}}
     );
     const accepted = goalCovered(try send(a, target, request.written())) orelse return 1;
     try out.writeAll(if (accepted) "complete\n" else "partial\n");
@@ -392,7 +491,7 @@ test "goal review requires both answers and full input" {
     }
 }
 
-/// `--cinnamon-kind`: whether the work described on stdin is light or strong,
+/// `--sairen-kind`: whether the work described on stdin is light or strong,
 /// then who said so. Two wordings of one question, averaged, held up better
 /// than either alone.
 pub fn printKind(a: *auth.Auth, saved: *const settings.Settings, out: *Io.Writer) !u8 {
@@ -430,7 +529,7 @@ fn child(value: std.json.Value, name: []const u8) ?std.json.Value {
 
 pub const Choice = struct { key: []const u8, meaning: []const u8 };
 
-/// One choice question for a caller inside cinnamon, rather than a script.
+/// One choice question for a caller inside sairen, rather than a script.
 /// The configured decider receives the redacted candidate text, with the
 /// browser's form values already removed. Null covers every way this can
 /// not answer — none configured, a failed request, an answer under
@@ -468,7 +567,7 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     var saved = try settings.Settings.init(arena, io, env);
     saved.load() catch return .{ .ok = false, .text = saved.message };
     const target = resolve(&saved) orelse
-        return .{ .ok = false, .text = "no decision model is available; decide this yourself. The user can sign in to OpenCode Go for jev-1.16, or name one with cmn settings set decider" };
+        return .{ .ok = false, .text = "no decision model is available; decide this yourself. The user can sign in to OpenCode Go for jev-1.16, or name one with srn settings set decider" };
 
     const stdin = Io.File.stdin();
     if (try stdin.isTty(io)) return .{ .ok = false, .text = "pipe in the text to decide about" };

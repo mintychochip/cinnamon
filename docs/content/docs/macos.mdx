@@ -1,0 +1,77 @@
+---
+title: "macOS"
+description: "Experimental macOS build instructions, known differences from Linux, and the verification checklist for first-time Mac testing."
+---
+
+<a id="macos" className="command-anchor" />
+
+<Callout type="warn">
+**Experimental and untested on real macOS hardware.** Sairen cross-compiles for Apple silicon and Intel (tests included), and that is all that has been verified so far. What follows describes what the code is intended to do. If you are the first to try it, start with the [checklist](./macos.mdx#checklist-for-the-first-mac).
+</Callout>
+
+## Installing on a Mac
+
+Release archives are Linux-only. To build from source on macOS, install Zig 0.17 and Git first. macOS ships with Bash 3.2, but Sairen's scripts require Bash 4.4 or newer:
+
+```sh
+brew install bash
+git clone https://github.com/mintychochip/sairen
+cd sairen
+zig build --release=small
+export PATH="$PWD/zig-out/bin:$PATH"
+srn --version
+```
+
+Sairen picks the first non-system Bash on `PATH`, then checks Homebrew and MacPorts directories. Set `SAIREN_BASH=/path/to/bash` to override the path. If no recent Bash is found, Sairen exits at startup with an error unless `--no-tools` is passed.
+
+From Linux, cross-compile with `zig build -Dtarget=aarch64-macos --release=small -p DIR` (or `x86_64-macos` for Intel). Builds are not signed or notarized, so macOS may quarantine a downloaded binary.
+
+## What's different
+
+These features are refused with an explicit message:
+
+- `m.vfs`, `m.batch`, `--attempts`, and `--vfs`, `--snapshot`, or `--source` on `m.agent` — they require Bubblewrap and OverlayFS. Subagents fall back to a Git worktree at `HEAD`, so they do not see uncommitted edits.
+<a id="review" className="command-anchor" />
+- `/review`, which applies changes left in those layers.
+- Calling MCP servers and running `srn browser`.
+
+These behaviors differ from Linux or are limited:
+
+- Rebuilding Sairen while it runs replaces the binary its scripts call (on Linux they keep the old binary). Run `/reload` after a rebuild.
+- Prompts for Muse Code and Antigravity are passed through a file in your private temporary directory and deleted after the turn. If Sairen is killed, the file remains.
+- A timeout can miss a child process that leaves the script's process group and loses its parent.
+- `m.secret save` has no keyring backend, so it writes a user-readable-only file.
+- Notifications use the terminal when supported and `osascript` elsewhere. Pasted images also use `osascript`.
+- Cross-agent messaging only works when the state directory path is under roughly 90 bytes, due to macOS socket path limits.
+- Built-in stand-ins for `ls`, `grep`, and similar utilities are disabled because they mimic GNU output.
+
+## Checklist for the first Mac
+
+Automated checks (run from the repo checkout; no model or key required):
+
+1. `zig build && zig build test`. The `platform-test` binary exercises the macOS replacements directly — check its failures first. A few tests skip.
+2. `python3 tests/delegate.py`, `tests/skills.py` (needs `pexpect`), `tests/acp.py`, `tests/headless_compact.py`, and `tests/e2e.py`. These were written for Linux: `acp.py` and `headless_compact.py` check `/proc` for leftover processes, so inspect with `ps` instead.
+
+Manual checks (ordered roughly from most to least likely to break):
+
+1. A script finishes when expected: `srn -p 'run true, then sleep 1'`.
+2. `Ctrl-C`, `Esc`, and a timeout all stop `sleep 60`, leaving nothing in `ps` (also test inside a subagent).
+3. Resize the terminal while idle and while running.
+4. `srn login`, confirming the browser opens and the callback arrives.
+5. `/undo` after an edit, a new file, and a deletion — including on a case-insensitive filesystem and with accented filenames.
+6. `/reload`, confirming the conversation stays intact.
+7. `m.agent` in a Git repository: two subagents at once, plus messaging between agents.
+8. Quit an editor connected via `srn acp` and confirm no `sairen` process remains.
+9. Paste an image with `Ctrl-V`, and let a 10-second turn finish while another window is focused.
+10. `m.web_search`, `m.ask`, `m.term job`, and `srn watch`.
+11. Run once with only `/bin/bash` available and read the error message.
+
+## Keeping it building
+
+```sh
+zig build check-macos
+```
+
+This cross-compiles Sairen along with the application, TUI, and platform tests for both Mac architectures from Linux without an SDK. It also runs `scripts/check_platform.py` to catch code that compiles on Linux but fails on macOS (raw Linux syscalls, `/proc` paths, and GNU-only flags in the shell prelude). Nothing it builds is executed.
+
+Platform-specific code belongs in `src/core/platform.zig`. Import `linux` and `posix` from `@import("platform")` (which re-exports the standard library on Linux). When a feature is missing on macOS, implement its macOS equivalent in `src/core/platform_darwin.zig` or refuse it cleanly.

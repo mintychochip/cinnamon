@@ -93,12 +93,12 @@ fn getEnv(env: ?*const Env, name: []const u8) ?Str {
 }
 
 pub fn configFromEnv(env: ?*const Env) Config {
-    if (getEnv(env, "CINNAMON_MEMORY_GUARD")) |flag| {
+    if (getEnv(env, "SAIREN_MEMORY_GUARD")) |flag| {
         if (std.mem.eql(u8, flag, "0") or std.ascii.eqlIgnoreCase(flag, "off") or std.ascii.eqlIgnoreCase(flag, "false"))
             return .{ .enabled = false };
     }
     var cfg: Config = .{};
-    if (getEnv(env, "CINNAMON_MEMORY_LIMIT")) |raw| {
+    if (getEnv(env, "SAIREN_MEMORY_LIMIT")) |raw| {
         if (parseBytes(raw)) |bytes| {
             if (bytes == 0) return .{ .enabled = false };
             cfg.limit_bytes = bytes;
@@ -286,7 +286,7 @@ fn startAnchor(io: Io, out_buf: []u8) ?usize {
             "TasksAccounting=yes",
             "--",
             exe_path,
-            "--cinnamon-tool",
+            "--sairen-tool",
             "mem-anchor",
             cap_arg,
         },
@@ -323,7 +323,7 @@ fn startAnchor(io: Io, out_buf: []u8) ?usize {
     return line.len;
 }
 
-/// Tear down the session anchor scope when cinnamon exits.
+/// Tear down the session anchor scope when sairen exits.
 pub fn finishSession(io: Io) void {
     if (platform.is_macos) return;
     acquireLock();
@@ -371,12 +371,12 @@ pub const Guard = struct {
         return @intCast(@min(left, std.math.maxInt(i32)));
     }
 
-    /// Wrap `argv` with `--cinnamon-tool mem-run <cgroup_dir>` when a kernel
+    /// Wrap `argv` with `--sairen-tool mem-run <cgroup_dir>` when a kernel
     /// cgroup v2 child was allocated for this command.
     pub fn wrapArgv(g: *const Guard, arena: Allocator, argv: []const Str) ![]const Str {
         const dir = g.cgroupDir() orelse return argv;
         var out: std.ArrayList(Str) = .empty;
-        try out.appendSlice(arena, &.{ platform.ownExe(), "--cinnamon-tool", "mem-run", dir });
+        try out.appendSlice(arena, &.{ platform.ownExe(), "--sairen-tool", "mem-run", dir });
         try out.appendSlice(arena, argv);
         return out.items;
     }
@@ -548,13 +548,13 @@ pub fn formatFooter(arena: Allocator, outcome: Outcome) !Str {
         ),
         .cgroup, .watchdog => std.fmt.allocPrint(
             arena,
-            "[killed: memory limit {d} MiB exceeded (peak {d} MiB); narrow the command, lower parallelism, or raise CINNAMON_MEMORY_LIMIT]",
+            "[killed: memory limit {d} MiB exceeded (peak {d} MiB); narrow the command, lower parallelism, or raise SAIREN_MEMORY_LIMIT]",
             .{ limit_mib, peak_mib },
         ),
     };
 }
 
-// -- `--cinnamon-tool mem-anchor` and `mem-run` -------------------------------
+// -- `--sairen-tool mem-anchor` and `mem-run` -------------------------------
 
 /// Long-lived helper inside a delegated `systemd-run --user --scope` unit.
 /// Moves initial processes into `anchor/`, enables `+memory +pids` on the
@@ -610,7 +610,7 @@ pub fn runAnchor(arena: Allocator, io: Io, out: *Io.Writer, args: []const Str) !
     return 0;
 }
 
-/// `--cinnamon-tool mem-run CGROUP_DIR ARGV...`: join the cgroup before exec.
+/// `--sairen-tool mem-run CGROUP_DIR ARGV...`: join the cgroup before exec.
 pub fn runExec(io: Io, err: *Io.Writer, args: []const Str) !u8 {
     if (platform.is_macos or args.len < 2) return 126;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -702,7 +702,7 @@ test "parseMemoryEvents and formatFooter report actionable diagnostics" {
     defer a.free(msg);
     try std.testing.expect(std.mem.find(u8, msg, "512 MiB") != null);
     try std.testing.expect(std.mem.find(u8, msg, "515 MiB") != null);
-    try std.testing.expect(std.mem.find(u8, msg, "CINNAMON_MEMORY_LIMIT") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "SAIREN_MEMORY_LIMIT") != null);
 
     const hp = try formatFooter(a, .{
         .killed = true,

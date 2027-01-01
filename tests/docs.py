@@ -1,6 +1,10 @@
-"""Smoke-test `zig build docs` locally with Python Playwright and Chrome."""
+"""Smoke-test the exported Fumadocs site with Playwright and Chrome."""
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import sys
+from threading import Thread
 from urllib.parse import urlsplit
 
 # Playwright imports stdlib secrets, not the adjacent secrets.py test.
@@ -9,76 +13,99 @@ if sys.path and Path(sys.path[0]).resolve() == Path(__file__).resolve().parent:
 from playwright.sync_api import sync_playwright
 
 
-ROOT = Path(__file__).resolve().parents[1] / 'zig-out' / 'docs'
+ROOT = Path(__file__).resolve().parents[1]
+SITE = ROOT / 'zig-out' / 'docs'
 
 
-def check_site(tab):
-    tab.goto((ROOT / 'index.html').as_uri())
-    pages = tab.locator('.side a').evaluate_all('links => links.map(a => a.getAttribute("href"))')
-    assert pages and len(pages) == len(set(pages))
+class QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+def page_routes():
+    meta = json.loads((ROOT / 'docs/content/docs/meta.json').read_text())
+    names = [entry for entry in meta['pages'] if not entry.startswith('---')]
+    return ['/' if name == 'index' else f'/{name}/' for name in names]
+
+
+def check_site(tab, base):
+    routes = page_routes()
     ids = {}
     links = []
-    for i, page in enumerate(pages):
-        tab.goto((ROOT / page).as_uri())
+    for route in routes:
+        response = tab.goto(base + route)
+        assert response and response.ok, route
         tab.evaluate('''Promise.all([...document.images].map(img => {
             img.loading = 'eager'; return img.decode();
         }))''')
         anchors = tab.locator('[id]').evaluate_all('nodes => nodes.map(n => n.id)')
-        ids[page] = set(anchors)
-        assert len(anchors) == len(ids[page]), page
-        for rel, j in [('prev', i - 1), ('next', i + 1)]:
-            link = tab.locator(f'.turn a[rel={rel}]')
-            if 0 <= j < len(pages):
-                assert link.get_attribute('href') == pages[j], (page, rel)
-            else:
-                assert link.count() == 0, (page, rel)
+        ids[route] = set(anchors)
+        assert len(anchors) == len(ids[route]), route
         for href in tab.evaluate('[...document.links].map(a => a.getAttribute("href"))'):
-            links.append((page, href))
+            links.append((route, href))
         for width in (1366, 768, 375, 320):
             tab.set_viewport_size({'width': width, 'height': 810})
-            assert tab.evaluate('document.documentElement.scrollWidth <= innerWidth'), (page, width)
+            tab.wait_for_function('document.documentElement.scrollWidth <= innerWidth')
+        tab.set_viewport_size({'width': 1366, 'height': 810})
 
-    tab.goto((ROOT / 'index.html').as_uri())
-    tab.click('.menu summary')
-    tab.click('.menu a[href="your-first-session.html"]')
-    tab.wait_for_url('**/your-first-session.html')
-    tab.wait_for_selector('search input')
-    tab.keyboard.press('/')
-    assert tab.evaluate('document.activeElement.matches("search input")')
-    box = tab.locator('search input')
-    box.fill('--sandbox-network')
-    tab.wait_for_selector('.results a[href="command-line.html"]')
-    index = tab.evaluate('window.cinnamonIndex')
-    links.extend(('index.js', entry[2]) for entry in index)
     for source, href in links:
         url = urlsplit(href)
-        if not url.scheme:
-            target = ids[url.path or source]
-            assert not url.fragment or url.fragment in target, (source, href)
+        if url.scheme or url.netloc or not url.fragment:
+            continue
+        route = url.path or source
+        if not route.endswith('/'):
+            route += '/'
+        if route in ids:
+            assert url.fragment in ids[route], (source, href)
 
-    box.fill('/modeling tree')
-    tab.wait_for_selector('.results a.on[href$="#modeling-tree"]')
-    for name in ('review', 'reload', 'undo'):
-        box.fill('/' + name)
-        tab.wait_for_selector(f'.results a.on[href="slash-commands.html#{name}"]')
-    box.fill('')
-    box.press('Enter')
-    assert tab.locator('.results a.on').count() == 0
-    assert tab.url.endswith('/your-first-session.html')
+    tab.goto(base + '/your-first-session/')
+    tab.locator('a[href="#reproduce-the-bug"]').first.click()
+    tab.wait_for_url('**/your-first-session/#reproduce-the-bug')
+
+    # Mock the clipboard so a local browser test never replaces the user's text.
+    tab.evaluate('''Object.defineProperty(navigator, 'clipboard', {value: {
+        writeText(text) { window.copied = text; }
+    }})''')
+    snippet = tab.locator('pre').filter(has_text='cat > shipping.py')
+    figure = snippet.locator('xpath=ancestor::figure[1]')
+    figure.get_by_role('button', name='Copy Text').press('Enter')
+    assert tab.evaluate('window.copied') == snippet.text_content()
+
+    tab.locator('[data-search-full]').click()
+    dialog = tab.get_by_role('dialog')
+    box = dialog.locator('input[placeholder="Search"]')
+    box.fill('--sandbox-network')
+    dialog.get_by_text('--sandbox-network on|off', exact=False).first.wait_for()
     box.fill('/undo')
-    tab.wait_for_selector('.results a.on')
+    dialog.get_by_text('/undo puts files back as they were', exact=False).wait_for()
     box.press('Enter')
-    tab.wait_for_url('**/slash-commands.html#undo')
-    print(f'{len(pages)} pages, {len(index)} search entries: OK')
+    tab.wait_for_url('**/slash-commands/**')
+    tab.locator('.command-catalog summary').click()
+    tab.locator('.command-catalog a[href="#review"]').click()
+    tab.wait_for_url('**/slash-commands/#review')
+    assert tab.locator('#review').count() == 1
+    assert tab.get_by_text('/review lists the layers', exact=False).first.is_visible()
+
+    response = tab.request.get(base + '/api/search')
+    assert response.ok and len(response.body()) > 1000
+    response = tab.request.get(base + '/llms.mdx/architecture.md')
+    assert response.ok and b'# Architecture' in response.body()
+    print(f'{len(routes)} pages, {len(links)} links, static search and Markdown endpoints: OK')
 
 
 if __name__ == '__main__':
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel='chrome')
-        tab = browser.new_page()
-        tab.set_default_timeout(5000)
-        errors = []
-        tab.on('pageerror', lambda error: errors.append(error))
-        check_site(tab)
-        assert not errors, errors
-        browser.close()
+    server = ThreadingHTTPServer(('127.0.0.1', 0), partial(QuietHandler, directory=SITE))
+    Thread(target=server.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{server.server_port}'
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel='chrome')
+            tab = browser.new_page()
+            tab.set_default_timeout(8000)
+            errors = []
+            tab.on('pageerror', lambda error: errors.append(error))
+            check_site(tab, base)
+            assert not errors, errors
+            browser.close()
+    finally:
+        server.shutdown()

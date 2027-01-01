@@ -115,7 +115,7 @@ pub const Client = struct {
                 .authorization = .omit,
                 .content_type = .{ .override = "application/json" },
                 .accept_encoding = .{ .override = "identity" },
-                .user_agent = .{ .override = "cinnamon" },
+                .user_agent = .{ .override = "sairen" },
             },
             .extra_headers = try headers(c.arena, c.server, c.session, c.version),
         });
@@ -204,7 +204,7 @@ pub const Client = struct {
             if (said.len > 0) ": " else "",
             said,
             switch (status) {
-                401, 403 => "\ncheck the headers in its configuration and the variables they use; cinnamon doesn't do OAuth sign-in",
+                401, 403 => "\ncheck the headers in its configuration and the variables they use; sairen doesn't do OAuth sign-in",
                 404, 405 => "\ncheck its url; only the streamable HTTP transport is supported, not the older SSE one",
                 else => "",
             },
@@ -232,7 +232,7 @@ pub fn end(gpa: Allocator, io: Io, server: *const config.Server, text: Str) !voi
     var req = try client.request(.DELETE, try std.Uri.parse(server.url), .{
         .redirect_behavior = .not_allowed,
         .keep_alive = false,
-        .headers = .{ .authorization = .omit, .accept_encoding = .{ .override = "identity" }, .user_agent = .{ .override = "cinnamon" } },
+        .headers = .{ .authorization = .omit, .accept_encoding = .{ .override = "identity" }, .user_agent = .{ .override = "sairen" } },
         .extra_headers = try headers(state.allocator(), server, text[0..split], text[split + 1 ..]),
     });
     defer req.deinit();

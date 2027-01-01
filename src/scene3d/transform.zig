@@ -94,6 +94,125 @@ pub fn local(t: Transform) !Matrix {
     return m;
 }
 
+fn quatFromBasis(n: [3][3]f64) Quat {
+    // Largest-component branch (Shoemake). On the w branch the result
+    // is left unnormalized; the other branches are normalized. The
+    // distinction is observable on sheared bases, where the branches
+    // disagree and the reference keeps the w branch's raw norm.
+    const trace = n[0][0] + n[1][1] + n[2][2];
+    const cand = [4]f64{
+        1 + trace,
+        1 + n[0][0] - n[1][1] - n[2][2],
+        1 + n[1][1] - n[0][0] - n[2][2],
+        1 + n[2][2] - n[0][0] - n[1][1],
+    };
+    var branch: usize = 0;
+    for (1..4) |k| {
+        if (cand[k] > cand[branch]) branch = k;
+    }
+    const s = @sqrt(cand[branch]) * 2;
+    var q: Quat = switch (branch) {
+        0 => .{ 0.25 * s, (n[2][1] - n[1][2]) / s, (n[0][2] - n[2][0]) / s, (n[1][0] - n[0][1]) / s },
+        1 => .{ (n[2][1] - n[1][2]) / s, 0.25 * s, (n[0][1] + n[1][0]) / s, (n[0][2] + n[2][0]) / s },
+        2 => .{ (n[0][2] - n[2][0]) / s, (n[0][1] + n[1][0]) / s, 0.25 * s, (n[1][2] + n[2][1]) / s },
+        else => .{ (n[1][0] - n[0][1]) / s, (n[0][2] + n[2][0]) / s, (n[1][2] + n[2][1]) / s, 0.25 * s },
+    };
+    if (branch != 0) {
+        var sum: f64 = 0;
+        for (q) |x| sum += x * x;
+        const length = @sqrt(sum);
+        for (&q) |*x| x.* /= length;
+    }
+    return q;
+}
+
+fn eulerFromBasis(m: [3][3]f64) Vec {
+    const cy = @sqrt(m[0][0] * m[0][0] + m[1][0] * m[1][0]);
+    if (cy == 0) {
+        // Gimbal: Y is a quarter turn, so fold Z into X.
+        if (m[2][0] < 0) return .{ std.math.atan2(m[0][1], m[1][1]), std.math.pi / 2.0, 0 };
+        return .{ std.math.atan2(-m[0][1], m[1][1]), -std.math.pi / 2.0, 0 };
+    }
+    return .{
+        std.math.atan2(m[2][1], m[2][2]),
+        std.math.atan2(-m[2][0], cy),
+        std.math.atan2(m[1][0], m[0][0]),
+    };
+}
+
+fn wrapNear(x: f64, near: f64) f64 {
+    var out = x;
+    while (out - near > std.math.pi) out -= std.math.tau;
+    while (out - near < -std.math.pi) out += std.math.tau;
+    return out;
+}
+
+fn compatEuler(e: Vec, previous: Vec) Vec {
+    const flipped = Vec{ e[0] + std.math.pi, std.math.pi - e[1], e[2] + std.math.pi };
+    var best: Vec = undefined;
+    var best_dist = std.math.floatMax(f64);
+    for ([2]Vec{ e, flipped }) |candidate| {
+        var wrapped: Vec = undefined;
+        var dist: f64 = 0;
+        for (candidate, previous, 0..) |x, p, i| {
+            wrapped[i] = wrapNear(x, p);
+            dist += (wrapped[i] - p) * (wrapped[i] - p);
+        }
+        if (dist < best_dist) {
+            best = wrapped;
+            best_dist = dist;
+        }
+    }
+    return best;
+}
+
+/// Split an affine matrix into a Transform: location from the
+/// translation column, scale from signed basis-column lengths (all
+/// negated when the basis is reflected), rotation from the
+/// column-normalized basis. Shear is dropped. When `previous`
+/// carries a quaternion or a raw matrix the result keeps a
+/// quaternion; otherwise the euler is read from the unnormalized
+/// quaternion's matrix and kept continuous with `previous.rotation`,
+/// matching the reference's euler storage on sheared bases.
+pub fn decompose(m: Matrix, previous: Transform) !Transform {
+    try affine(m);
+    var basis: [3][3]f64 = undefined;
+    for (0..3) |i| for (0..3) |j| {
+        basis[i][j] = m[i][j];
+    };
+    const det = basis[0][0] * (basis[1][1] * basis[2][2] - basis[1][2] * basis[2][1]) -
+        basis[0][1] * (basis[1][0] * basis[2][2] - basis[1][2] * basis[2][0]) +
+        basis[0][2] * (basis[1][0] * basis[2][1] - basis[1][1] * basis[2][0]);
+    if (det == 0) return error.SingularMatrix;
+    const sign: f64 = if (det < 0) -1 else 1;
+    var scale: Vec = undefined;
+    var n: [3][3]f64 = undefined;
+    for (0..3) |j| {
+        var len: f64 = 0;
+        for (0..3) |i| len += basis[i][j] * basis[i][j];
+        len = @sqrt(len);
+        scale[j] = sign * len;
+        for (0..3) |i| n[i][j] = sign * basis[i][j] / len;
+    }
+    const q = quatFromBasis(n);
+    var out = Transform{
+        .location = .{ m[0][3], m[1][3], m[2][3] },
+        .scale = scale,
+    };
+    if (previous.quaternion != null or previous.matrix != null) {
+        out.quaternion = q;
+        return out;
+    }
+    const w, const x, const y, const z = q;
+    const raw = [3][3]f64{
+        .{ 1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y) },
+        .{ 2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x) },
+        .{ 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y) },
+    };
+    out.rotation = compatEuler(eulerFromBasis(raw), previous.rotation);
+    return out;
+}
+
 pub fn mul(a: Matrix, b: Matrix) Matrix {
     var out = std.mem.zeroes(Matrix);
     for (0..4) |i| for (0..4) |j| {
@@ -260,6 +379,53 @@ pub fn transformed(a: std.mem.Allocator, source: mesh.Mesh, m: Matrix) !mesh.Mes
 
 fn expectVec(expected: Vec, actual: Vec) !void {
     for (expected, actual) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-12);
+}
+
+test "decompose splits a sheared world into signed scales and reference euler" {
+    const testing = std.testing;
+    const parent = Transform{ .location = .{ 1, 2, 3 }, .rotation = .{ 0.3, 0.2, 0.5 }, .scale = .{ 2, 1, 1 } };
+    const child = Transform{ .location = .{ 4, 0, -1 }, .rotation = .{ 0.1, -0.4, 0.2 }, .scale = .{ 1, 3, 1 } };
+    const w = mul(try local(parent), try local(child));
+    const out = try decompose(w, child);
+    // Reference values captured from Blender 5.0.1 parent_clear.
+    try testing.expectApproxEqAbs(@as(f64, 7.572473), out.location[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, 5.927302), out.location[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, 0.474352), out.location[2], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, 1.855966), out.scale[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, 3.240521), out.scale[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, 1.178396), out.scale[2], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, 0.4786595), out.rotation[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, -0.3179017), out.rotation[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, 0.6455232), out.rotation[2], 1e-5);
+    try testing.expect(out.quaternion == null);
+
+    // A shear-free transform round-trips through decompose exactly.
+    const plain = Transform{ .location = .{ -2, 5, 1 }, .rotation = .{ 0.4, -0.9, 2.0 }, .scale = .{ 2, 0.5, 3 } };
+    const before = try local(plain);
+    const after = try local(try decompose(before, plain));
+    for (before, after) |row_b, row_a| for (row_b, row_a) |b, x| {
+        try testing.expectApproxEqAbs(b, x, 1e-12);
+    };
+
+    // A reflected basis negates every scale component.
+    const mirror = Transform{ .location = .{ 1, 2, 3 }, .rotation = .{ 0.3, 0.2, 0.5 }, .scale = .{ -2, 1, 1 } };
+    const rw = mul(try local(mirror), try local(child));
+    const rout = try decompose(rw, child);
+    try testing.expectApproxEqAbs(@as(f64, -1.855965), rout.scale[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, -3.240521), rout.scale[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, -1.178396), rout.scale[2], 1e-5);
+
+    // A quaternion-carrying previous transform keeps a quaternion.
+    var qprev = child;
+    qprev.quaternion = .{ 1, 0, 0, 0 };
+    const qout = try decompose(try local(plain), qprev);
+    try testing.expect(qout.quaternion != null);
+    const qafter = try local(qout);
+    for (before, qafter) |row_b, row_a| for (row_b, row_a) |b, x| {
+        try testing.expectApproxEqAbs(b, x, 1e-12);
+    };
+
+    try testing.expectError(error.SingularMatrix, decompose(try local(.{ .scale = .{ 0, 1, 1 } }), .{}));
 }
 
 test "XYZ rotation follows scale and precedes translation; affine composition and inverse" {

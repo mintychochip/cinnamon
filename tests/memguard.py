@@ -76,12 +76,12 @@ def run_scripts(binary, root, scripts, extra_env=None, extra_args=None, cwd=None
         try:
             env = {
                 'HOME': root,
-                'CINNAMON_CONFIG_DIR': root,
+                'SAIREN_CONFIG_DIR': root,
                 'XDG_STATE_HOME': root,
                 'XDG_RUNTIME_DIR': os.environ.get('XDG_RUNTIME_DIR', root),
                 'DBUS_SESSION_BUS_ADDRESS': os.environ.get('DBUS_SESSION_BUS_ADDRESS', ''),
                 'PATH': os.environ['PATH'],
-                'CINNAMON_DECIDER': 'off',
+                'SAIREN_DECIDER': 'off',
             }
             if extra_env:
                 env.update(extra_env)
@@ -99,13 +99,13 @@ def run_scripts(binary, root, scripts, extra_env=None, extra_args=None, cwd=None
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     with tempfile.TemporaryDirectory() as root:
         # 1. Fast Tier 1 command runs normally with a tight limit set.
         proc, results, fast_ms = run_scripts(
             binary, root,
             ['echo hello-memguard'],
-            {'CINNAMON_MEMORY_LIMIT': '32M'},
+            {'SAIREN_MEMORY_LIMIT': '32M'},
         )
         assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
         assert len(results) == 1 and 'hello-memguard' in results[0], results
@@ -116,20 +116,20 @@ def main():
         proc, results, heavy_ms = run_scripts(
             binary, root,
             [alloc_script],
-            {'CINNAMON_MEMORY_LIMIT': '32M'},
+            {'SAIREN_MEMORY_LIMIT': '32M'},
         )
         assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
         assert len(results) == 1, results
         res = results[0]
         assert 'survived' not in res, f'process should have been killed: {res!r}'
         assert '[killed: memory limit 32 MiB exceeded' in res, f'missing footer: {res!r}'
-        assert 'CINNAMON_MEMORY_LIMIT' in res, res
+        assert 'SAIREN_MEMORY_LIMIT' in res, res
 
-        # 3. Disabling via CINNAMON_MEMORY_LIMIT=off lets the same allocation succeed.
+        # 3. Disabling via SAIREN_MEMORY_LIMIT=off lets the same allocation succeed.
         proc, results, _ = run_scripts(
             binary, root,
             [alloc_script],
-            {'CINNAMON_MEMORY_LIMIT': 'off'},
+            {'SAIREN_MEMORY_LIMIT': 'off'},
         )
         assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
         assert len(results) == 1 and 'survived' in results[0], results
@@ -138,7 +138,7 @@ def main():
         proc, results, _ = run_scripts(
             binary, root,
             ["python3 -c \"print('ok-1')\"", "python3 -c \"print('ok-2')\"", alloc_script],
-            {'CINNAMON_MEMORY_LIMIT': '32M'},
+            {'SAIREN_MEMORY_LIMIT': '32M'},
         )
         assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
         assert len(results) == 3, results
@@ -154,7 +154,7 @@ def main():
             proc, results, _ = run_scripts(
                 binary, home,
                 [alloc_script],
-                {'CINNAMON_MEMORY_LIMIT': '32M'},
+                {'SAIREN_MEMORY_LIMIT': '32M'},
                 ['--sandbox', '--sandbox-network', 'off'],
                 cwd=proj,
             )

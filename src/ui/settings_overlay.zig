@@ -1,31 +1,34 @@
 //! `/settings` and `/model` as one panel over the live composer, with
 //! two homes. `/model` opens straight on the picker for `default`, the
-//! saved selection cinnamon starts on, listing every signed-in provider
-//! together, and Tab reaches the roles behind it. `/settings` is the
-//! shorter list — logins, the decision model, themes, isolation, compaction, token
-//! stats, notifications and Christmas mode —
-//! and typing there searches those settings rather than models, which
-//! is the whole reason the two split. `/login` opens the same panel at
-//! the sign-in step.
+//! saved selection sairen starts on, listing every signed-in provider
+//! together, with categories for LLM models, Decision models and Roles
+//! (`Tab` cycles between them). `/settings` is the shorter list —
+//! logins, themes, isolation, compaction, token stats, notifications,
+//! Christmas mode, skills, secrets, sandbox, Antigravity and the tool
+//! classifier — and typing there searches those settings rather than
+//! models, which is the whole reason the two split. `/login` opens the
+//! same panel at the sign-in step.
 //! Login and catalog requests run as child commands, so a
 //! browser callback or slow endpoint never blocks the agent behind it.
-//! Custom endpoints, protocols and tracing stay in `cmn settings`.
+//! Custom endpoints, protocols and tracing stay in `srn settings`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
 const tui = @import("tui");
-const auth = @import("../provider/auth.zig");
+
 const browser = @import("../browser/browser.zig");
+const config_file = @import("../config/config.zig");
+const settings_mod = @import("../config/settings.zig");
+const Settings = settings_mod.Settings;
+const Job = @import("../config/settings_job.zig").Job;
+const auth = @import("../provider/auth.zig");
 const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
-const config_file = @import("../config/config.zig");
 const login_mod = @import("login.zig");
 const logos = @import("logos.zig");
 const radar = @import("model_radar.zig");
 const theme = @import("theme.zig");
-const settings_mod = @import("../config/settings.zig");
-const Settings = settings_mod.Settings;
-const Job = @import("../config/settings_job.zig").Job;
 
 const accent: tui.Style = .{ .fg = .cyan, .bold = true };
 // The composer's frame colour, so a panel over it doesn't introduce a
@@ -35,7 +38,7 @@ const dim: tui.Style = .{ .dim = true };
 const bad: tui.Style = .{ .fg = .red };
 const good: tui.Style = .{ .fg = .green };
 
-const Mode = enum { browse, providers, key, login, models, roles, role, field, themes, isolation, compaction, stats, christmas, skills, approval };
+const Mode = enum { browse, providers, key, login, models, decision, roles, role, field, themes, isolation, compaction, stats, christmas, skills, approval };
 const christmas_choices = std.enums.values(settings_mod.Christmas);
 const compaction_modes = std.enums.values(settings_mod.Compaction);
 const isolation_modes = std.enums.values(settings_mod.Isolation);
@@ -66,7 +69,6 @@ const tab_selected: tui.Style = .{ .fg = .cyan, .bold = true, .reverse = true };
 const BrowseRow = struct { name: []const u8, search: []const u8 };
 const browse_rows = [_]BrowseRow{
     .{ .name = "Provider login", .search = "provider login sign in account credential api key endpoint custom" },
-    .{ .name = "Decision model", .search = "decision decider m.decide quick yes/no sorting judge auto laya opencode jev" },
     .{ .name = "Theme", .search = "theme colours colors appearance chat dark light" },
     .{ .name = "Isolation", .search = "subagent workspace m.agent git auto worktree vfs overlay snapshot shared" },
     .{ .name = "Token stats", .search = "token stats usage in out tok/s rate footer" },
@@ -79,12 +81,32 @@ const browse_rows = [_]BrowseRow{
     .{ .name = "Sandbox network", .search = "sandbox network web access commands" },
     .{ .name = "Antigravity", .search = "agy approval approve permission ask auto full" },
     .{ .name = "Tool classifier", .search = "tool classifier classify execute label outcome summary headless" },
+    .{ .name = "Speed mode", .search = "tier fast ultrafast priority flex standard" },
+    .{ .name = "Thinking", .search = "reasoning effort level" },
 };
 const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Thinking", "Mode", "Remove" };
 /// Default isn't delegated work, so it has no description or instructions
-/// to edit, and cinnamon always starts on something.
+/// to edit, and sairen always starts on something.
 const default_role_rows = [_][]const u8{ "Model", "Thinking", "Mode" };
 
+const Category = enum { llm, decision, roles };
+const CategoryBar = struct {
+    row: usize,
+    hits: [3]struct { x: usize, width: usize } = @splat(.{ .x = 0, .width = 0 }),
+};
+const DecisionRow = struct {
+    value: []const u8,
+    note: []const u8,
+    custom: bool = false,
+    active: bool = false,
+};
+const decision_presets = [_]struct { value: []const u8, note: []const u8 }{
+    .{ .value = "auto", .note = "OpenCode Go jev-1.16 when signed in" },
+    .{ .value = "opencode/jev-1.16", .note = "OpenCode Go" },
+    .{ .value = "laya", .note = "local Laya server" },
+    .{ .value = "typesafe", .note = "TYPESAFE_API_KEY" },
+    .{ .value = "openrouter/typesafe/jev-1.16", .note = "your OpenRouter sign-in" },
+};
 const model_height = 30; // Tall, narrow panes can stack the chart below the list.
 
 /// Only the last frame owns mouse targets. Store cell coordinates, not
@@ -129,6 +151,16 @@ pub const Overlay = struct {
     active_label: []const u8 = "",
     mode: Mode = .browse,
     mouse_list: ?MouseList = null,
+    category_bar: ?CategoryBar = null,
+    /// Where Esc goes from the Decision picker. Null closes `/model`.
+    decision_return: ?Mode = null,
+    decision_index: usize = 0,
+    decision_filter: std.ArrayList(u8) = .empty,
+    decision_text: std.ArrayList(u8) = .empty,
+    decision_live: std.ArrayList([]const u8) = .empty,
+    decision_job: ?Job = null,
+    decision_fetched: bool = false,
+    decision_touched: bool = false,
     /// The chosen row among the settings the query matches, not among
     /// all of them.
     selected: usize = 0,
@@ -230,6 +262,7 @@ pub const Overlay = struct {
 
     pub fn deinit(o: *Overlay) void {
         o.cancelJob();
+        o.cancelDecisionJob();
         o.model_text.deinit(o.gpa);
         o.models.deinit(o.gpa);
         o.model_levels.deinit(o.gpa);
@@ -237,6 +270,9 @@ pub const Overlay = struct {
         o.filter.deinit(o.gpa);
         o.browse_filter.deinit(o.gpa);
         o.provider_filter.deinit(o.gpa);
+        o.decision_filter.deinit(o.gpa);
+        o.decision_text.deinit(o.gpa);
+        o.decision_live.deinit(o.gpa);
         o.tabs.deinit(o.gpa);
         o.clearInput();
         o.input.deinit(o.gpa);
@@ -263,7 +299,8 @@ pub const Overlay = struct {
     }
 
     fn polling(ctx: *anyopaque) bool {
-        return cast(ctx).job != null;
+        const o = cast(ctx);
+        return o.job != null or o.decision_job != null;
     }
 
     fn submit(ctx: *anyopaque, text: []const u8) anyerror!bool {
@@ -282,7 +319,14 @@ pub const Overlay = struct {
 
     pub fn openText(o: *Overlay, text: []const u8) !void {
         o.mouse_list = null;
+        o.category_bar = null;
         o.cancelJob();
+        o.cancelDecisionJob();
+        o.decision_fetched = false;
+        o.decision_live.clearRetainingCapacity();
+        o.decision_text.clearRetainingCapacity();
+        o.decision_filter.clearRetainingCapacity();
+        o.decision_return = null;
         o.open = true;
         o.signing_in = false;
         o.home = if (panelCommand(text) == .model) .model else .settings;
@@ -309,10 +353,14 @@ pub const Overlay = struct {
         if (panelCommand(text) == .login) return o.openLogin(arg, extra);
         if (o.home == .model) return o.openModel(arg, extra);
         if (arg) |word| {
-            // The old address still works; it just opens the other home.
+            // The old addresses still work; they just open the other home.
             if (eql(word, "roles") and !extra) {
                 o.home = .model;
                 return o.beginRoles();
+            }
+            if ((eql(word, "decision") or eql(word, "decider")) and !extra) {
+                o.home = .model;
+                return o.beginDecision(null);
             }
             if ((eql(word, "theme") or eql(word, "themes")) and !extra) return o.beginThemes();
             if (eql(word, "compaction") and !extra) return o.beginCompaction();
@@ -325,20 +373,22 @@ pub const Overlay = struct {
         }
     }
 
-    /// `/model` starts at the picker itself, for the model cinnamon starts
-    /// on. Naming `roles` starts at the list instead, and naming a role
-    /// starts at that role's picker, since somebody who knows the name
-    /// shouldn't have to walk the list to change one model.
+    /// `/model` starts at the picker itself, for the model sairen starts
+    /// on. Naming `decision` opens the Decision category, naming `roles`
+    /// starts at the list instead, and naming a role starts at that role's
+    /// picker, since somebody who knows the name shouldn't have to walk
+    /// the list to change one model.
     fn openModel(o: *Overlay, arg: ?[]const u8, extra: bool) !void {
         if (extra) {
             o.beginRoles();
-            return o.setStatus(true, "Usage: /model [roles|role]");
+            return o.setStatus(true, "Usage: /model [llm|decision|roles|role]");
         }
         if (arg) |word| {
             if (eql(word, "roles")) return o.beginRoles();
-            if (!eql(word, settings_mod.default_role)) {
+            if (eql(word, "decision") or eql(word, "decider")) return o.beginDecision(null);
+            if (!eql(word, settings_mod.default_role) and !eql(word, "llm")) {
                 for (o.saved.roles.items, 0..) |role, i| if (eql(role.name, word)) {
-                    o.role_index = i + 1;
+                    o.role_index = i + 2;
                     o.role_row = 0;
                     o.adding = false;
                     o.draft = role;
@@ -438,6 +488,244 @@ pub const Overlay = struct {
         o.awaiting_code = false;
     }
 
+    fn cancelDecisionJob(o: *Overlay) void {
+        if (o.decision_job) |*job| job.deinit(o.gpa, o.saved.io);
+        o.decision_job = null;
+    }
+
+    fn decisionSaved(o: *const Overlay) []const u8 {
+        return o.saved.decider orelse "auto";
+    }
+
+    fn decisionRows(o: *const Overlay, arena: Allocator) ![]DecisionRow {
+        var rows: std.ArrayList(DecisionRow) = .empty;
+        const saved = o.decisionSaved();
+        for (decision_presets) |preset| {
+            try rows.append(arena, .{
+                .value = preset.value,
+                .note = preset.note,
+                .active = eql(saved, preset.value),
+            });
+        }
+        for (o.decision_live.items) |entry| {
+            if (hasDecisionValue(rows.items, entry)) continue;
+            try rows.append(arena, .{
+                .value = entry,
+                .note = "OpenCode Go",
+                .active = eql(saved, entry),
+            });
+        }
+        if (!eql(saved, "off") and !hasDecisionValue(rows.items, saved)) {
+            try rows.append(arena, .{
+                .value = saved,
+                .note = "saved",
+                .active = true,
+            });
+        }
+        try rows.append(arena, .{
+            .value = "Custom…",
+            .note = "opencode/MODEL, laya/MODEL, openrouter/MODEL, or URL#MODEL",
+            .custom = true,
+        });
+        try rows.append(arena, .{
+            .value = "off",
+            .note = "word list judges roles; m.decide off",
+            .active = eql(saved, "off"),
+        });
+        return rows.items;
+    }
+
+    fn decisionMatches(o: *const Overlay, arena: Allocator) ![]DecisionRow {
+        const all = try o.decisionRows(arena);
+        if (o.decision_filter.items.len == 0) return all;
+        var matched: std.ArrayList(DecisionRow) = .empty;
+        for (all) |row| {
+            var words = std.mem.tokenizeScalar(u8, o.decision_filter.items, ' ');
+            const ok = while (words.next()) |word| {
+                if (!containsIgnoreCase(row.value, word) and !containsIgnoreCase(row.note, word)) break false;
+            } else true;
+            if (ok) try matched.append(arena, row);
+        }
+        return matched.items;
+    }
+
+    fn selectSavedDecision(o: *Overlay) void {
+        var arena_state: std.heap.ArenaAllocator = .init(o.gpa);
+        defer arena_state.deinit();
+        const rows = o.decisionRows(arena_state.allocator()) catch return;
+        for (rows, 0..) |row, i| if (row.active) {
+            o.decision_index = i;
+            return;
+        };
+        o.decision_index = 0;
+    }
+
+    fn beginDecision(o: *Overlay, return_mode: ?Mode) !void {
+        o.mode = .decision;
+        o.decision_return = return_mode;
+        o.decision_filter.clearRetainingCapacity();
+        o.decision_touched = false;
+        o.status.clearRetainingCapacity();
+        o.status_bad = false;
+        o.selectSavedDecision();
+        if (!o.decision_fetched and auth.signedIn(o.saved.io, o.saved.env, "opencode-go")) {
+            o.decision_fetched = true;
+            o.decision_job = Job.start(o.gpa, o.saved.io, o.saved.env, &.{ "models", "--sairen-decision", "opencode-go" }) catch null;
+            if (o.decision_job) |*job| job.closeInput(o.saved.io);
+        }
+    }
+
+    fn switchToCategory(o: *Overlay, cat: Category) !void {
+        o.status.clearRetainingCapacity();
+        o.status_bad = false;
+        switch (cat) {
+            .llm => {
+                o.role_index = 0;
+                o.role_row = 0;
+                o.adding = false;
+                o.draft = o.defaultRole();
+                o.roles_return = null;
+                o.picking_role = true;
+                if (o.models.items.len > 0 or o.job != null) {
+                    o.mode = .models;
+                    o.models_return = null;
+                    return;
+                }
+                if (o.currentProvider() == null and o.saved.base_url == null) {
+                    o.beginProviders();
+                    o.signing_in = true;
+                    return o.setStatus(true, "Sign in to a provider first");
+                }
+                try o.beginRoleModelsFrom(null);
+            },
+            .decision => {
+                const ret: ?Mode = if (o.mode == .roles) o.roles_return else null;
+                try o.beginDecision(ret);
+            },
+            .roles => {
+                const ret: ?Mode = if (o.mode == .decision)
+                    .decision
+                else if (o.mode == .models and o.picking_role)
+                    .models
+                else
+                    null;
+                o.roles_return = ret;
+                o.role_index = if (o.mode == .decision) 1 else 0;
+                if (o.mode == .models) for (o.saved.roles.items, 0..) |role, i| if (eql(role.name, o.draft.name)) {
+                    o.role_index = i + 2;
+                };
+                o.beginRoles();
+            },
+        }
+    }
+
+    fn pollDecisionJob(o: *Overlay) !void {
+        if (o.decision_job == null) return;
+        const done = o.decision_job.?.poll(o.gpa, o.saved.io) catch {
+            o.cancelDecisionJob();
+            return;
+        };
+        if (done == null) return;
+        var finished = o.decision_job.?;
+        o.decision_job = null;
+        defer finished.deinit(o.gpa, o.saved.io);
+        if (!done.?) return;
+        try o.installDecisionModels(finished.output.items);
+    }
+
+    fn installDecisionModels(o: *Overlay, text: []const u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(o.gpa);
+        defer arena_state.deinit();
+        const selected: ?[]const u8 = if (o.decision_touched) blk: {
+            const rows = try o.decisionMatches(arena_state.allocator());
+            break :blk if (o.decision_index < rows.len) try arena_state.allocator().dupe(u8, rows[o.decision_index].value) else null;
+        } else null;
+        o.decision_live.clearRetainingCapacity();
+        o.decision_text.clearRetainingCapacity();
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            const id = std.mem.trim(u8, raw, " \t\r");
+            if (id.len == 0 or !settings_mod.displayable(id) or std.mem.findScalar(u8, id, ' ') != null) continue;
+            try o.decision_text.appendSlice(o.gpa, "opencode/");
+            try o.decision_text.appendSlice(o.gpa, id);
+            try o.decision_text.append(o.gpa, '\n');
+        }
+        // Slice after all appends so reallocation never invalidates pointers.
+        var entries = std.mem.tokenizeScalar(u8, o.decision_text.items, '\n');
+        while (entries.next()) |entry| {
+            var seen = false;
+            for (o.decision_live.items) |prev| if (eql(prev, entry)) {
+                seen = true;
+            };
+            if (!seen) try o.decision_live.append(o.gpa, entry);
+        }
+        const rows = try o.decisionMatches(arena_state.allocator());
+        if (selected) |wanted| {
+            for (rows, 0..) |row, i| if (eql(row.value, wanted)) {
+                o.decision_index = i;
+                return;
+            };
+        } else if (!o.decision_touched) {
+            for (rows, 0..) |row, i| if (row.active) {
+                o.decision_index = i;
+                return;
+            };
+        }
+        o.decision_index = @min(o.decision_index, rows.len -| 1);
+    }
+
+    fn pickingDecision(o: *Overlay, pressed: tui.Key) !void {
+        if (pressed.code == .tab) return o.switchToCategory(if (pressed.shift) .llm else .roles);
+        var arena_state: std.heap.ArenaAllocator = .init(o.gpa);
+        defer arena_state.deinit();
+        const rows = try o.decisionMatches(arena_state.allocator());
+        o.decision_index = @min(o.decision_index, rows.len -| 1);
+        if (move(&o.decision_index, rows.len, pressed)) {
+            o.decision_touched = true;
+            return;
+        }
+        switch (pressed.code) {
+            .enter => if (rows.len > 0) {
+                const chosen = rows[o.decision_index];
+                if (chosen.custom) {
+                    o.adding = false;
+                    return o.beginField(.decider);
+                }
+                if (eql(chosen.value, "auto")) {
+                    _ = o.saved.unset(.decider) catch return o.setStatus(true, o.saved.message);
+                } else {
+                    _ = o.saved.setText(.decider, chosen.value) catch return o.setStatus(true, o.saved.message);
+                }
+                o.decision_touched = false;
+                o.status.clearRetainingCapacity();
+                o.status_bad = false;
+                if (eql(chosen.value, "auto"))
+                    try o.status.appendSlice(o.gpa, "Back to auto from the next start")
+                else
+                    try o.status.print(o.gpa, "Saved {s} · applies from the next start", .{chosen.value});
+                if (o.saved.env.get("SAIREN_DECIDER") != null)
+                    try o.status.appendSlice(o.gpa, " · SAIREN_DECIDER still overrides it here");
+            },
+            .backspace, .delete => {
+                popQuery(&o.decision_filter);
+                o.decision_index = 0;
+                o.decision_touched = true;
+            },
+            .character => {
+                if (pressed.ctrl and pressed.char == 'u') {
+                    o.decision_filter.clearRetainingCapacity();
+                } else if (!pressed.ctrl and !pressed.alt) {
+                    var text: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(pressed.char, &text) catch return;
+                    try o.appendQuery(&o.decision_filter, text[0..n]);
+                } else return;
+                o.decision_index = 0;
+                o.decision_touched = true;
+            },
+            else => {},
+        }
+    }
+
     fn clearInput(o: *Overlay) void {
         @memset(o.input.items, 0);
         o.input.clearRetainingCapacity();
@@ -470,7 +758,7 @@ pub const Overlay = struct {
 
     fn fetchModels(o: *Overlay, return_mode: ?Mode) !void {
         o.picking_role = false;
-        var args: [3][]const u8 = .{ "models", "--cinnamon-levels", undefined };
+        var args: [3][]const u8 = .{ "models", "--sairen-levels", undefined };
         var count: usize = 2;
         if (o.target_provider) |def| {
             args[2] = def.id;
@@ -536,12 +824,12 @@ pub const Overlay = struct {
             \\1. If the env key is already set, say so and stop.
             \\2. Otherwise open the setup page with `m.browser open <url>` (ignore any tab the user may have opened earlier).
             \\3. Stop and ask the user for any login/password, MFA, CAPTCHA, payment, subscription, plan change, terms acceptance, or ambiguous workspace/project/team choice.
-            \\4. When signed in and the workspace is clear, create an API key named `cinnamon`.
+            \\4. When signed in and the workspace is clear, create an API key named `sairen`.
             \\5. Capture the created key ONLY with `m.browser capture-key 
         );
         try out.appendSlice(gpa, def.id);
         try out.appendSlice(gpa,
-            \\ ELEMENT [--in TEXT]` so it goes straight into cinnamon's credential store over the private socket. Never run `m.browser eval`, `m.browser shot`, clipboard tools, or print the key.
+            \\ ELEMENT [--in TEXT]` so it goes straight into sairen's credential store over the private socket. Never run `m.browser eval`, `m.browser shot`, clipboard tools, or print the key.
             \\6. If the page prevents sealed capture, ask the user to paste the key into `/login 
         );
         try out.appendSlice(gpa, def.id);
@@ -677,7 +965,7 @@ pub const Overlay = struct {
     fn jobError(o: *Overlay, job: *const Job) !void {
         const raw = if (std.mem.trim(u8, job.errors.items, " \t\r\n").len > 0) job.errors.items else job.output.items;
         var text = std.mem.trim(u8, raw, " \t\r\n");
-        if (std.mem.startsWith(u8, text, "cinnamon: ")) text = text["cinnamon: ".len..];
+        if (std.mem.startsWith(u8, text, "sairen: ")) text = text["sairen: ".len..];
         o.status_bad = true;
         o.status.clearRetainingCapacity();
         if (text.len == 0) return o.status.appendSlice(o.gpa, "That didn't work; try again");
@@ -704,7 +992,7 @@ pub const Overlay = struct {
         o.tab = 0;
         if (o.picking_role) {
             // Auto falls back to the parent when nothing suits, which
-            // makes no sense for the model cinnamon itself starts on.
+            // makes no sense for the model sairen itself starts on.
             if (!o.onDefault()) {
                 try o.models.append(o.gpa, "auto");
                 try o.model_levels.append(o.gpa, "");
@@ -783,6 +1071,7 @@ pub const Overlay = struct {
             .browse => &o.selected,
             .providers => &o.provider,
             .models => &o.model_index,
+            .decision => &o.decision_index,
             .stats => &o.stats_index,
             .compaction => &o.compaction_index,
             .isolation => &o.isolation_index,
@@ -804,17 +1093,39 @@ pub const Overlay = struct {
         if (o.mode == .models) {
             o.in_sidebar = false;
             o.touched = true;
+        } else if (o.mode == .decision) {
+            o.decision_touched = true;
         }
+    }
+
+    fn categoryHit(o: *const Overlay, m: tui.Mouse) ?Category {
+        if (!o.open or o.broken or m.action != .press or m.button != .left) return null;
+        const bar = o.category_bar orelse return null;
+        if (m.row != bar.row) return null;
+        const cats = [_]Category{ .llm, .decision, .roles };
+        for (bar.hits, cats) |hit, cat| {
+            if (hit.width > 0 and m.col >= hit.x and m.col - hit.x < hit.width) return cat;
+        }
+        return null;
     }
 
     fn handle(o: *Overlay, ev: tui.Event) !void {
         switch (ev) {
-            .mouse => |m| return o.mouse(m),
-            .key, .paste, .resize => o.mouse_list = null,
+            .mouse => |m| {
+                if (o.categoryHit(m)) |cat| return o.switchToCategory(cat);
+                return o.mouse(m);
+            },
+            .key, .paste, .resize => {
+                o.mouse_list = null;
+                o.category_bar = null;
+            },
             else => {},
         }
         switch (ev) {
-            .timeout => try o.pollJob(),
+            .timeout => {
+                try o.pollJob();
+                try o.pollDecisionJob();
+            },
             .paste => |text| switch (o.mode) {
                 .browse => if (!o.broken) {
                     try o.appendQuery(&o.browse_filter, text);
@@ -827,6 +1138,11 @@ pub const Overlay = struct {
                     try o.appendFilter(text);
                     o.model_index = 0;
                     try o.rebuildFilter();
+                },
+                .decision => {
+                    o.decision_touched = true;
+                    try o.appendQuery(&o.decision_filter, text);
+                    o.decision_index = 0;
                 },
                 .field => try o.insert(text),
                 else => {},
@@ -841,6 +1157,7 @@ pub const Overlay = struct {
                     .key => try o.enteringKey(pressed),
                     .login => if (o.awaiting_code) try o.enteringCode(pressed),
                     .models => try o.pickingModel(pressed),
+                    .decision => try o.pickingDecision(pressed),
                     .roles => try o.pickingRole(pressed),
                     .role => try o.editingRole(pressed),
                     .field => try o.editingField(pressed),
@@ -883,6 +1200,15 @@ pub const Overlay = struct {
                 o.cancelJob();
                 if (o.signing_in or o.models_return == null) o.open = false else o.mode = o.models_return.?;
             },
+            .decision => if (o.decision_filter.items.len > 0) {
+                o.decision_filter.clearRetainingCapacity();
+                o.selectSavedDecision();
+                o.decision_touched = false;
+            } else if (o.decision_return) |return_mode| {
+                o.mode = return_mode;
+            } else {
+                o.open = false;
+            },
             .roles => if (o.roles_return) |return_mode| {
                 o.mode = return_mode;
             } else {
@@ -896,7 +1222,7 @@ pub const Overlay = struct {
             .role => o.mode = .roles,
             .field => {
                 o.clearInput();
-                o.mode = if (o.field == .decider) .browse else if (o.adding) .roles else .role;
+                o.mode = if (o.field == .decider) .decision else if (o.adding) .roles else .role;
             },
         }
         o.status.clearRetainingCapacity();
@@ -912,27 +1238,29 @@ pub const Overlay = struct {
             var text_buf: [512]u8 = undefined;
             const value: []const u8 = switch (i) {
                 0 => if (o.saved.base_url) |base| base else if (o.currentProvider()) |def| def.name else "not signed in",
-                1 => o.saved.decider orelse "auto (OpenCode Go jev-1.16) quick yes/no and sorting",
-                2 => theme.nameOf(o.saved.theme),
-                3 => @tagName(o.saved.isolation orelse .auto),
-                4 => if (o.saved.statsEnabled()) "on" else "off",
-                5 => if (o.saved.notifyEnabled()) "on" else "off",
-                6 => @tagName(o.saved.christmas),
-                7 => @tagName(o.saved.compaction orelse .auto),
-                8 => @tagName(o.saved.skillsChoice()),
-                9 => if (o.saved.secretsHidden()) "on" else "off",
-                10 => if (o.saved.sandbox orelse false) "on" else "off",
-                11 => if (o.saved.sandbox_network orelse true) "on" else "off",
-                12 => @tagName(o.saved.agy_approval orelse .full),
-                13 => if (o.saved.classifyEnabled()) "on" else "off",
+                1 => theme.nameOf(o.saved.theme),
+                2 => @tagName(o.saved.isolation orelse .auto),
+                3 => if (o.saved.statsEnabled()) "on" else "off",
+                4 => if (o.saved.notifyEnabled()) "on" else "off",
+                5 => @tagName(o.saved.christmas),
+                6 => @tagName(o.saved.compaction orelse .auto),
+                7 => @tagName(o.saved.skillsChoice()),
+                8 => if (o.saved.secretsHidden()) "on" else "off",
+                9 => if (o.saved.sandbox orelse false) "on" else "off",
+                10 => if (o.saved.sandbox_network orelse true) "on" else "off",
+                11 => @tagName(o.saved.agy_approval orelse .full),
+                12 => if (o.saved.classifyEnabled()) "on" else "off",
+                13, 14 => o.defaultControlValue(i),
                 else => unreachable,
             };
             const extra: []const u8 = switch (i) {
                 0 => if (o.currentProvider()) |def| def.id else "custom endpoint",
-                2 => o.saved.theme orelse "terminal",
+                1 => o.saved.theme orelse "terminal",
                 else => "",
             };
-            const text = std.fmt.bufPrint(&text_buf, "{s} {s} {s} {s}", .{ row.name, row.search, value, extra }) catch row.name;
+            var label_buf: [80]u8 = undefined;
+            const label = o.browseLabel(i, &label_buf);
+            const text = std.fmt.bufPrint(&text_buf, "{s} {s} {s} {s}", .{ label, row.search, value, extra }) catch label;
             var words = std.mem.tokenizeScalar(u8, o.browse_filter.items, ' ');
             while (words.next()) |word| {
                 if (!containsIgnoreCase(text, word)) break;
@@ -977,28 +1305,48 @@ pub const Overlay = struct {
     fn activate(o: *Overlay, row: usize) !void {
         switch (row) {
             0 => o.beginProviders(),
-            1 => {
-                o.adding = false;
-                try o.beginField(.decider);
-            },
-            2 => o.beginThemes(),
-            3 => o.beginIsolation(),
-            4 => {
+            1 => o.beginThemes(),
+            2 => o.beginIsolation(),
+            3 => {
                 o.stats_index = 0;
                 o.mode = .stats;
                 o.status.clearRetainingCapacity();
             },
-            5 => try o.toggleNotify(),
-            6 => o.beginChristmas(),
-            7 => o.beginCompaction(),
-            8 => o.beginSkills(),
-            9 => try o.toggleSecrets(),
-            10 => try o.toggleSandbox(.sandbox, "Sandbox", o.saved.sandbox orelse false),
-            11 => try o.toggleSandbox(.sandbox_network, "Sandbox network", o.saved.sandbox_network orelse true),
-            12 => o.beginApproval(),
-            13 => try o.toggleClassify(),
+            4 => try o.toggleNotify(),
+            5 => o.beginChristmas(),
+            6 => o.beginCompaction(),
+            7 => o.beginSkills(),
+            8 => try o.toggleSecrets(),
+            9 => try o.toggleSandbox(.sandbox, "Sandbox", o.saved.sandbox orelse false),
+            10 => try o.toggleSandbox(.sandbox_network, "Sandbox network", o.saved.sandbox_network orelse true),
+            11 => o.beginApproval(),
+            12 => try o.toggleClassify(),
+            13 => try o.nextMode(),
+            14 => {
+                o.draft = o.defaultRole();
+                try o.nextThinking(false);
+            },
             else => unreachable,
         }
+    }
+
+    fn browseLabel(o: *Overlay, row: usize, buf: []u8) []const u8 {
+        const fallback = browse_rows[row].name;
+        if (row != 13) return fallback;
+        const name = if (o.saved.base_url != null) "Custom" else if (o.currentProvider()) |def| blk: {
+            if (eql(def.id, "chatgpt")) break :blk "ChatGPT";
+            if (eql(def.id, "claude")) break :blk "Claude";
+            const end = std.mem.find(u8, def.name, " (") orelse def.name.len;
+            const brand = def.name[0..end];
+            break :blk if (std.mem.endsWith(u8, brand, " API")) brand[0 .. brand.len - 4] else brand;
+        } else return fallback;
+        return std.fmt.bufPrint(buf, "{s} speed mode", .{name}) catch fallback;
+    }
+
+    fn defaultControlValue(o: *Overlay, row: usize) []const u8 {
+        if (row == 14) return @tagName(o.saved.thinking orelse .auto);
+        if (o.saved.mode) |mode| if (mode != .none) return mode.name();
+        return "none (provider default)";
     }
 
     fn beginIsolation(o: *Overlay) void {
@@ -1028,7 +1376,7 @@ pub const Overlay = struct {
         const choice = skills_choices[o.skills_index];
         _ = o.saved.setText(.skills, @tagName(choice)) catch return o.setStatus(true, o.saved.message);
         o.mode = .browse;
-        try o.setStatus(false, if (o.saved.skillsChoice() == choice) "Saved · applies from the next conversation" else "Saved · CINNAMON_SKILLS still overrides it here");
+        try o.setStatus(false, if (o.saved.skillsChoice() == choice) "Saved · applies from the next conversation" else "Saved · SAIREN_SKILLS still overrides it here");
     }
 
     fn drawSkills(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
@@ -1188,18 +1536,18 @@ pub const Overlay = struct {
         o.mode = .roles;
         o.signing_in = false;
         o.status.clearRetainingCapacity();
-        o.role_index = @min(o.role_index, o.saved.roles.items.len + 1);
+        o.role_index = @min(o.role_index, o.saved.roles.items.len + 2);
     }
 
-    /// Default comes first, then the saved roles. The last row adds one.
+    /// Default comes first, then decision, then the saved roles. The last row adds one.
     fn pickingRole(o: *Overlay, pressed: tui.Key) !void {
-        // Tab brought the picker here, so Tab takes it back.
-        if (pressed.code == .tab and o.roles_return == .models) {
-            o.mode = .models;
-            o.status.clearRetainingCapacity();
-            return;
+        // Tab cycles LLM -> Decision -> Roles -> LLM.
+        if (pressed.code == .tab) {
+            if (o.roles_return == .models or o.home == .model) {
+                return o.switchToCategory(if (pressed.shift) .decision else .llm);
+            }
         }
-        const count = o.saved.roles.items.len + 2;
+        const count = o.saved.roles.items.len + 3;
         if (move(&o.role_index, count, pressed)) return;
         if (pressed.code == .character and !pressed.ctrl and !pressed.alt) switch (pressed.char) {
             'j' => o.role_index = (o.role_index + 1) % count,
@@ -1210,17 +1558,18 @@ pub const Overlay = struct {
         };
         const opens = pressed.code == .enter or (pressed.code == .character and (pressed.char == ' ' or pressed.char == 'a'));
         if (!opens) return;
+        o.status.clearRetainingCapacity();
+        if (o.role_index == 1) return o.beginDecision(.roles);
         // Going into a role leaves the picker behind for good; coming
         // back to it would show one role's list under another's name.
         o.roles_return = null;
-        o.status.clearRetainingCapacity();
         if (o.role_index == count - 1) {
             o.adding = true;
             return o.beginField(.name);
         }
         o.adding = false;
         o.removing = false;
-        o.draft = if (o.role_index == 0) o.defaultRole() else o.saved.roles.items[o.role_index - 1];
+        o.draft = if (o.role_index == 0) o.defaultRole() else o.saved.roles.items[o.role_index - 2];
         o.role_row = 0;
         o.mode = .role;
     }
@@ -1312,7 +1661,7 @@ pub const Overlay = struct {
             return false;
         };
         for (o.saved.roles.items, 0..) |saved, i| if (eql(saved.name, role.name)) {
-            o.role_index = i + 1;
+            o.role_index = i + 2;
             o.draft = saved;
         };
         o.roles_changed = true;
@@ -1331,7 +1680,7 @@ pub const Overlay = struct {
             .mode = o.saved.mode,
             .thinking = o.saved.thinking,
             .thinking_levels = o.saved.thinking_levels,
-            .description = "what cinnamon starts on",
+            .description = "what sairen starts on",
         };
     }
 
@@ -1390,7 +1739,7 @@ pub const Overlay = struct {
             "auto"
         else
             try std.fmt.allocPrint(o.saved.arena, "{s}/{s}", .{ o.draft.provider orelse o.homeId(), o.draft.model });
-        try o.fetch(return_mode, &.{"--cinnamon-catalog"});
+        try o.fetch(return_mode, &.{"--sairen-catalog"});
     }
 
     /// Default saves through the startup selection, so choosing from
@@ -1517,7 +1866,7 @@ pub const Overlay = struct {
             .name => {
                 o.saved.checkRoleName(text) catch return o.setStatus(true, "Use 1 to 32 letters, digits, - or _");
                 if (eql(text, settings_mod.default_role))
-                    return o.setStatus(true, "default is already there · it's the model cinnamon starts on");
+                    return o.setStatus(true, "default is already there · it's the model sairen starts on");
                 for (o.saved.roles.items) |known| if (eql(known.name, text))
                     return o.setStatus(true, "There's already a role with that name");
                 o.draft = .{ .name = text, .model = "auto" };
@@ -1530,8 +1879,16 @@ pub const Overlay = struct {
                     _ = o.saved.setText(.decider, text) catch return o.setStatus(true, o.saved.message);
                 } else _ = o.saved.unset(.decider) catch return o.setStatus(true, o.saved.message);
                 o.clearInput();
-                o.mode = .browse;
-                return o.setStatus(false, if (text.len > 0) "Saved · applies from the next start" else "Back to auto from the next start");
+                o.mode = .decision;
+                o.decision_filter.clearRetainingCapacity();
+                o.decision_touched = false;
+                o.selectSavedDecision();
+                o.status.clearRetainingCapacity();
+                o.status_bad = false;
+                try o.status.appendSlice(o.gpa, if (text.len > 0) "Saved · applies from the next start" else "Back to auto from the next start");
+                if (o.saved.env.get("SAIREN_DECIDER") != null)
+                    try o.status.appendSlice(o.gpa, " · SAIREN_DECIDER still overrides it here");
+                return;
             },
         }
         if (o.adding and text.len == 0) return o.setStatus(true, "Say what it's for, so the right work and model go to it");
@@ -1808,10 +2165,11 @@ pub const Overlay = struct {
         if (pressed.code == .character and pressed.alt and (pressed.char == 't' or pressed.char == 'T'))
             return o.cycleThinking(pressed.char == 'T');
         if (pressed.code == .tab and o.picking_role) {
+            if (o.home == .model and o.onDefault()) return o.switchToCategory(.decision);
             o.roles_return = .models;
             o.role_index = 0;
             for (o.saved.roles.items, 0..) |role, i| if (eql(role.name, o.draft.name)) {
-                o.role_index = i + 1;
+                o.role_index = i + 2;
             };
             return o.beginRoles();
         }
@@ -2016,11 +2374,48 @@ pub const Overlay = struct {
         }
     }
 
+    fn drawCategoryBar(o: *Overlay, view: tui.View, screen_row: usize) !void {
+        const labels = [_]struct { cat: Category, text: []const u8 }{
+            .{ .cat = .llm, .text = "LLM" },
+            .{ .cat = .decision, .text = "Decision" },
+            .{ .cat = .roles, .text = "Roles" },
+        };
+        const current: Category = switch (o.mode) {
+            .decision => .decision,
+            .roles => .roles,
+            else => .llm,
+        };
+        var bar: CategoryBar = .{ .row = screen_row };
+        var col: usize = 0;
+        for (labels, 0..) |item, i| {
+            const needed = item.text.len + 2;
+            if (col + item.text.len > view.cols) break;
+            const active_tab = item.cat == current;
+            const start = col;
+            if (active_tab and col + needed <= view.cols) {
+                for (0..needed) |k| _ = try view.text(col + k, 0, " ", tab_selected);
+                _ = try view.text(col + 1, 0, item.text, tab_selected);
+                bar.hits[i] = .{ .x = view.x + start, .width = needed };
+                col += needed + 1;
+            } else {
+                const used = try view.text(col, 0, item.text, if (active_tab) tab_selected else dim);
+                bar.hits[i] = .{ .x = view.x + start, .width = used };
+                col += used + 2;
+            }
+        }
+        o.category_bar = bar;
+    }
+
     fn draw(o: *Overlay, canvas: *tui.Canvas, size: tui.Size) !tui.Position {
         o.mouse_list = null;
-        errdefer o.mouse_list = null;
+        o.category_bar = null;
+        errdefer {
+            o.mouse_list = null;
+            o.category_bar = null;
+        }
         const wanted_height: usize = switch (o.mode) {
-            .browse => 8 + browse_rows.len,
+            // Drop the two spacer lines so the transcript stays visible at 24 rows.
+            .browse => 6 + browse_rows.len,
             .compaction => 7 + compaction_modes.len,
             .isolation => 7 + isolation_modes.len,
             .skills => 7 + skills_choices.len,
@@ -2030,6 +2425,7 @@ pub const Overlay = struct {
             .key => if (size.cols >= logo_min_cols + 6) 18 else 11,
             // Horizontal provider tabs take two more rows than the sidebar.
             .models => if (size.cols < 80) model_height else 24,
+            .decision => 18,
             else => 18,
         };
         const height = @min(size.rows, wanted_height);
@@ -2043,11 +2439,18 @@ pub const Overlay = struct {
         const inner = try (tui.Panel{ .title = if (o.home == .model) "Model" else "Settings", .border = .rounded, .style = border }).draw(frame.sub(x, 0, width, height));
         const content = inner.sub(2, 0, inner.cols -| 4, inner.rows);
 
+        const show_categories = !o.broken and o.home == .model and inner.rows >= 8 and
+            (o.mode == .decision or o.mode == .roles or (o.mode == .models and o.onDefault()));
+        const category_rows: usize = @intFromBool(show_categories);
         const subtitle: usize = @intFromBool(inner.rows >= 7);
-        const gap: usize = @intFromBool(inner.rows >= 9 and (o.mode != .models or height >= 23));
+        const gap: usize = @intFromBool(o.mode != .browse and inner.rows >= 9 and (o.mode != .models or height >= 23));
         const status_rows: usize = @intFromBool(inner.rows >= 6);
-        const body_rows = inner.rows - subtitle - gap * 2 - status_rows - 1;
+        const body_rows = inner.rows -| (category_rows + subtitle + gap * 2 + status_rows + 1);
         var y: usize = 0;
+        if (show_categories) {
+            try o.drawCategoryBar(content.sub(0, y, content.cols, 1), inner.y + y);
+            y += 1;
+        }
         if (subtitle > 0) {
             var buf: [256]u8 = undefined;
             const text: []const u8 = switch (o.mode) {
@@ -2060,9 +2463,10 @@ pub const Overlay = struct {
                 .christmas => "Christmas mode · festive greeting and snow",
                 .providers => if (o.signing_in) "Choose a provider to sign in to" else "Choose a provider · Enter signs in when needed",
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
-                .roles => "Default is what cinnamon starts on · the rest are for subagents",
+                .decision => o.decisionSubtitle(&buf),
+                .roles => "Default is what sairen starts on · decision judges roles and m.decide",
                 .themes => if (themeAt(o.theme_index)) |t| t.about else theme.terminal_about,
-                .role => if (o.onDefault()) "Role default · what cinnamon starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
+                .role => if (o.onDefault()) "Role default · what sairen starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
                 .field => if (o.field == .decider) "Decision model · judges roles and answers m.decide" else if (o.field == .name) "Add a role" else std.fmt.bufPrint(&buf, "{s} {s}", .{ if (o.adding) "Add role" else "Role", o.draft.name }) catch "Role",
                 .models => o.modelsSubtitle(&buf),
             };
@@ -2079,6 +2483,7 @@ pub const Overlay = struct {
             .key => cursor = try o.drawKey(body, x, y),
             .login => cursor = try o.drawLogin(body, x, y),
             .models => cursor = try o.drawModels(body, x, y),
+            .decision => cursor = try o.drawDecision(body, x, y),
             .roles => cursor = try o.drawRoles(body, x, y),
             .role => cursor = try o.drawRole(body, x, y),
             .field => cursor = try o.drawField(body, x, y),
@@ -2103,28 +2508,98 @@ pub const Overlay = struct {
             .providers => if (o.signing_in) "↑↓ move · type to search · Enter sign in · Esc back" else "↑↓ move · Enter choose or sign in · Ctrl-L sign in again · Esc back",
             .key => "Enter sign in · Ctrl-O open page · Ctrl-A agent setup · Esc back",
             .login => if (o.awaiting_code) "Enter continue · Esc cancel" else "Waiting for sign-in · Esc cancels it",
-            .roles => if (o.roles_return == .models) "↑↓ move · Enter open · A add · Tab picker · Esc picker" else "↑↓ move · Enter open · A add · Esc close",
+            .decision => if (o.decision_filter.items.len > 0)
+                "↑↓ move · Enter choose · Tab roles · Ctrl-U clear · Esc clear"
+            else if (o.decision_return != null)
+                "↑↓ move · type to filter · Enter choose · Tab roles · Esc back"
+            else
+                "↑↓ move · type to filter · Enter choose · Tab roles · Esc close",
+            .roles => if (o.roles_return != null or o.home == .model) "↑↓ move · Enter open · A add · Tab LLM · Esc" else "↑↓ move · Enter open · A add · Esc close",
             .themes => "↑↓ preview · Enter keep · Esc back without keeping it",
             .isolation, .compaction, .christmas, .skills, .approval => "↑↓ move · Enter save · Esc back",
             .stats => "↑↓ move · Space/Enter toggle · Esc back",
             .role => "↑↓ move · Enter change · Esc back",
             .field => if (o.field == .prompt) "Enter save · Ctrl-J new line · Ctrl-U clear · Esc cancel" else if (o.adding) "Enter continue · Esc cancel" else "Enter save · Esc cancel",
             .models => if (o.job != null and o.models.items.len == 0)
-                (if (o.picking_role) "Fetching the catalog · Tab roles · Esc cancels it" else "Fetching the catalog · Esc cancels it")
+                (if (o.picking_role) (if (o.home == .model and o.onDefault()) "Fetching the catalog · Tab decision · Esc cancels it" else "Fetching the catalog · Tab roles · Esc cancels it") else "Fetching the catalog · Esc cancels it")
             else if (o.sidebar and o.tabs.items.len > 2)
                 (if (o.in_sidebar)
                     "↑↓ provider · → models · type filters · Enter open · Esc"
                 else if (o.picking_role)
-                    "↑↓ move · ← providers · Tab roles · type filters · Enter choose · Esc"
+                    (if (o.home == .model and o.onDefault()) "↑↓ move · ← providers · Tab decision · type filters · Enter choose · Esc" else "↑↓ move · ← providers · Tab roles · type filters · Enter choose · Esc")
                 else
                     "↑↓ move · ← providers · type to filter · Enter choose · Esc back")
             else if (o.picking_role and o.tabs.items.len > 2)
-                "↑↓ move · ←→ provider · Tab roles · type filters · Enter choose · Esc"
+                (if (o.home == .model and o.onDefault()) "↑↓ move · ←→ provider · Tab decision · type filters · Enter choose · Esc" else "↑↓ move · ←→ provider · Tab roles · type filters · Enter choose · Esc")
             else if (o.picking_role)
-                "↑↓ move · Tab roles · type to filter · Enter choose · Esc"
+                (if (o.home == .model and o.onDefault()) "↑↓ move · Tab decision · type to filter · Enter choose · Esc" else "↑↓ move · Tab roles · type to filter · Enter choose · Esc")
             else
                 "↑↓ move · type to filter · Enter choose · Esc back",
         }, dim);
+        return cursor;
+    }
+
+    fn decisionSubtitle(o: *const Overlay, buf: []u8) []const u8 {
+        const saved = o.decisionSaved();
+        if (o.saved.env.get("SAIREN_DECIDER")) |override| {
+            return std.fmt.bufPrint(buf, "decision · {s} (saved {s})", .{ override, saved }) catch "decision";
+        }
+        return std.fmt.bufPrint(buf, "decision · {s}{s}", .{
+            saved,
+            if (eql(saved, "auto")) " (OpenCode Go jev-1.16 when signed in)" else "",
+        }) catch "decision";
+    }
+
+    fn drawDecision(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
+        var arena_state: std.heap.ArenaAllocator = .init(o.gpa);
+        defer arena_state.deinit();
+        const rows = try o.decisionMatches(arena_state.allocator());
+        const all = try o.decisionRows(arena_state.allocator());
+        var list = body;
+        var list_y = body_y;
+        if (body.rows >= 3) {
+            var buf: [256]u8 = undefined;
+            const text = if (o.decision_filter.items.len == 0)
+                std.fmt.bufPrint(&buf, "Type to filter · {d} options{s}", .{ all.len, if (o.decision_job != null) " · checking OpenCode Go…" else "" }) catch "Type to filter"
+            else
+                std.fmt.bufPrint(&buf, "Filter: {s} · {d} of {d}", .{ o.decision_filter.items, rows.len, all.len }) catch "Filter";
+            _ = try tui.drawPreview(body.sub(0, 0, body.cols, 1), text, dim);
+            list = body.sub(0, 1, body.cols, body.rows - 1);
+            list_y += 1;
+        }
+        const strip: ?tui.View = if (list.rows >= 4) body.sub(0, body.rows - 1, body.cols, 1) else null;
+        if (strip != null) list = list.sub(0, 0, list.cols, list.rows - 1);
+        if (rows.len == 0) {
+            _ = try tui.drawText(list, "Nothing matches that filter. Clear it or pick Custom…", .{ .style = dim });
+        } else {
+            const selected = @min(o.decision_index, rows.len - 1);
+            const first = firstRow(selected, rows.len, list.rows);
+            o.trackList(list, rows.len, first);
+            for (rows[first..@min(rows.len, first + list.rows)], 0..) |item, row| {
+                const chosen = first + row == selected;
+                if (chosen) {
+                    _ = try list.text(0, row, "›", accent);
+                    cursor = .{ .row = 1 + list_y + row, .col = panel_x + 3 };
+                }
+                if (item.active) _ = try list.text(1, row, "●", good);
+                if (list.cols <= 3) continue;
+                const style: tui.Style = if (chosen) accent else .{};
+                const note_x: usize = 33;
+                if (list.cols > note_x + 8) {
+                    _ = try tui.drawPreview(list.sub(3, row, note_x - 4, 1), item.value, style);
+                    _ = try tui.drawPreview(list.sub(note_x, row, list.cols - note_x, 1), item.note, dim);
+                } else {
+                    _ = try tui.drawPreview(list.sub(3, row, list.cols - 3, 1), item.value, style);
+                }
+            }
+        }
+        if (strip) |row| {
+            _ = try tui.drawPreview(row, if (o.saved.env.get("SAIREN_DECIDER") != null)
+                "Decision  SAIREN_DECIDER overrides the saved value for this run"
+            else
+                "Decision  typed pick + probability · judges roles and answers m.decide", dim);
+        }
         return cursor;
     }
 
@@ -2175,7 +2650,11 @@ pub const Overlay = struct {
             const body = list;
             const chosen = at == selected;
             if (chosen) _ = try body.text(0, row, "›", accent);
-            _ = try body.text(2, row, browse_rows[i].name, if (chosen) accent else .{});
+            var label_buf: [80]u8 = undefined;
+            const label = o.browseLabel(i, &label_buf);
+            const value_x = @max(18, 3 + tui.textWidth(label));
+            const compact = value_x + 9 > body.cols;
+            _ = try body.text(2, row, if (compact) browse_rows[i].name else label, if (chosen) accent else .{});
             if (body.cols <= 18) continue;
             const detail_x: usize = 47;
             const value_room = if (body.cols > detail_x + 8) detail_x - 19 else body.cols - 18;
@@ -2193,37 +2672,43 @@ pub const Overlay = struct {
                     _ = try tui.drawPreview(body.sub(18, row, value_room, 1), "Not signed in", dim);
                 }
             } else if (i == 1) {
-                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), o.saved.decider orelse "auto", .{});
-                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "quick yes/no and sorting", dim);
-            } else if (i == 2) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), theme.nameOf(o.saved.theme), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "colours for the chat", dim);
-            } else if (i == 3) {
+            } else if (i == 2) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.isolation orelse .auto), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "subagent workspace", dim);
-            } else if (i == 4) {
+            } else if (i == 3) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.statsEnabled()) "On" else "Off", .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "↑ in ↓ out · tok/s", dim);
-            } else if (i == 7) {
+            } else if (i == 6) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.compaction orelse .auto), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "context cleanup at 80%", dim);
-            } else if (i == 9) {
+            } else if (i == 8) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.secretsHidden()) "On" else "Off", .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "keys entered in the composer", dim);
-            } else if (i == 10 or i == 11) {
-                const on = if (i == 10) o.saved.sandbox orelse false else o.saved.sandbox_network orelse true;
+            } else if (i == 9 or i == 10) {
+                const on = if (i == 9) o.saved.sandbox orelse false else o.saved.sandbox_network orelse true;
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (on) "On" else "Off", .{});
-                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), if (i == 10) "limit what commands write" else "for sandboxed commands", dim);
-            } else if (i == 12) {
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), if (i == 9) "limit what commands write" else "for sandboxed commands", dim);
+            } else if (i == 11) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.agy_approval orelse .full), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "what agy runs unasked", dim);
-            } else if (i == 13) {
+            } else if (i == 13 or i == 14) {
+                const start = if (compact) 18 else value_x;
+                const room = if (body.cols > detail_x + 8) detail_x - 1 - start else body.cols - start;
+                const value = o.defaultControlValue(i);
+                _ = try tui.drawPreview(body.sub(start, row, room, 1), if (i == 13 and value.len > room and std.mem.startsWith(u8, value, "none")) "none" else value, .{});
+                if (body.cols > detail_x + 8) {
+                    var entry: [320]u8 = undefined;
+                    _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), o.defaultEntry(&entry) orelse "Choose a model", dim);
+                }
+            } else if (i == 12) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.classifyEnabled()) "On" else "Off", .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "labels Execute calls with a model", dim);
-            } else if (i == 8) {
+            } else if (i == 7) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.skillsChoice()), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "instructions it can look up", dim);
-            } else if (i == 6) {
+            } else if (i == 5) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), christmasLabel(o.saved.christmas), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "festive greeting and snow", dim);
             } else {
@@ -2579,7 +3064,7 @@ pub const Overlay = struct {
 
     fn drawRoles(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
         const roles = o.saved.roles.items;
-        const total = roles.len + 2;
+        const total = roles.len + 3;
         const first = firstRow(o.role_index, total, body.rows);
         var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
         for (first..@min(total, first + body.rows), 0..) |i, row| {
@@ -2589,11 +3074,22 @@ pub const Overlay = struct {
                 _ = try body.text(0, row, "›", accent);
                 cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
             }
-            if (i == roles.len + 1) {
+            if (i == roles.len + 2) {
                 _ = try body.text(2, row, "+ Add a role", if (selected) accent else dim);
                 break;
             }
-            const role = if (i == 0) o.defaultRole() else roles[i - 1];
+            if (i == 1) {
+                if (body.cols <= 24) {
+                    _ = try tui.drawPreview(body.sub(2, row, body.cols -| 2, 1), "decision", style);
+                    continue;
+                }
+                _ = try tui.drawPreview(body.sub(2, row, 14, 1), "decision", style);
+                const wide = body.cols > 60;
+                _ = try tui.drawPreview(body.sub(18, row, if (wide) 27 else body.cols - 18, 1), o.decisionSaved(), .{});
+                if (wide) _ = try tui.drawPreview(body.sub(47, row, body.cols - 47, 1), "judges roles and m.decide", dim);
+                continue;
+            }
+            const role = if (i == 0) o.defaultRole() else roles[i - 2];
             if (body.cols <= 24) {
                 _ = try tui.drawPreview(body.sub(2, row, body.cols -| 2, 1), role.name, style);
                 continue;
@@ -2683,7 +3179,7 @@ pub const Overlay = struct {
         else if (!o.browser_ok)
             "Agent setup needs the browser extension."
         else
-            "Ctrl-A: Let cinnamon create the key in your browser.";
+            "Ctrl-A: Let sairen create the key in your browser.";
         if (used < body.rows)
             used += try tui.drawText(body.sub(0, used, body.cols, body.rows -| used), agent_line, .{ .style = dim });
         if (used < body.rows)
@@ -2770,7 +3266,7 @@ fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
         try line(view, 8, &.{
             .{ .text = " │", .style = frame },
             .{ .text = " › ", .style = .{ .fg = .green, .bold = true } },
-            .{ .text = "Ask cinnamon…", .style = .{ .italic = true } },
+            .{ .text = "Ask sairen…", .style = .{ .italic = true } },
         });
         if (view.rows > 8) _ = try view.text(view.cols - 1, 8, "│", frame);
     }
@@ -2853,6 +3349,11 @@ fn panelCommand(text: []const u8) ?enum { settings, model, login } {
     return null;
 }
 
+fn hasDecisionValue(rows: []const DecisionRow, value: []const u8) bool {
+    for (rows) |row| if (eql(row.value, value)) return true;
+    return false;
+}
+
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -2865,7 +3366,7 @@ test "Roles are added, given a model from any provider, edited and removed" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("SAIREN_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
     defer o.deinit();
@@ -2959,7 +3460,7 @@ test "Settings only logs in and chooses catalog models" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("SAIREN_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, std.testing.io, &env);
     _ = try saved.setText(.base_url, "https://example.com/v1");
     _ = try saved.setText(.model, "mock-1");
@@ -2998,8 +3499,8 @@ test "Settings only logs in and chooses catalog models" {
     try saved.load();
     try std.testing.expect(saved.christmas == .off and overlay.christmas_changed);
     try overlay.openText("/settings");
-    // The classifier row sits last and toggles the running session too.
-    try overlay.handle(key(.up));
+    // The classifier toggles the running session too.
+    for (0..3) |_| try overlay.handle(key(.up));
     try overlay.handle(key(.enter));
     try std.testing.expect(overlay.mode == .browse and !saved.classifyEnabled());
     try overlay.handle(key(.enter));
@@ -3007,9 +3508,7 @@ test "Settings only logs in and chooses catalog models" {
     try overlay.openText("/settings");
     // The sandbox rows toggle in place, and so do notifications further up;
     // stats has its own page.
-    try overlay.handle(key(.up));
-    try overlay.handle(key(.up));
-    try overlay.handle(key(.up));
+    for (0..5) |_| try overlay.handle(key(.up));
     try overlay.handle(key(.enter));
     try std.testing.expect(overlay.mode == .browse and saved.sandbox_network == false and saved.sandbox == null);
     try overlay.handle(key(.up));
@@ -3042,8 +3541,19 @@ test "Settings only logs in and chooses catalog models" {
     try overlay.handle(key(.up));
     try overlay.handle(key(.enter));
     try std.testing.expect(saved.statsEnabled() and !saved.statsDisplay().input and saved.trace == false);
-    // Default's mode steps through what this endpoint accepts, from
-    // the roles behind /model rather than a settings row.
+    // Both homes share the same default settings.
+    try overlay.openText("./settings");
+    try overlay.browse_filter.appendSlice(overlay.gpa, "speed");
+    try overlay.handle(key(.enter));
+    try std.testing.expect(saved.mode.? == .standard);
+    for (0..3) |_| try overlay.handle(key(.enter));
+    try std.testing.expect(saved.mode.? == .none);
+    try overlay.openText("./settings");
+    try overlay.browse_filter.appendSlice(overlay.gpa, "thinking");
+    try overlay.handle(key(.enter));
+    try std.testing.expectEqual(thinking.Level.off, saved.thinking.?);
+    _ = try saved.unset(.thinking);
+    try saved.load();
     try overlay.openText("/model roles");
     try std.testing.expect(overlay.home == .model and overlay.mode == .roles);
     try overlay.handle(key(.enter));
@@ -3183,7 +3693,7 @@ test "settings mouse selects only visible rows without opening or saving" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("SAIREN_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, t.io, &env);
     var o: Overlay = .{ .gpa = t.allocator, .saved = &saved, .open = true };
     defer o.deinit();
@@ -3196,13 +3706,13 @@ test "settings mouse selects only visible rows without opening or saving" {
     }.send;
     const size: tui.Size = .{ .cols = 40, .rows = 24 };
     _ = try o.draw(&canvas, size);
-    try press(&o, .left, 9); // Notifications would toggle immediately on Enter.
-    try press(&o, .wheel_down, 3); // Search
+    try press(&o, .left, 7); // Notifications would toggle immediately on Enter.
+    try press(&o, .wheel_down, 2); // Search
     try o.handle(.{ .mouse = .{ .button = .left, .action = .press, .col = 37, .row = 4 } });
     try o.handle(.{ .mouse = .{ .button = .left, .action = .release, .col = 5, .row = 4 } });
-    try t.expect(o.selected == 5 and o.mode == .browse and saved.notify == null);
+    try t.expect(o.selected == 4 and o.mode == .browse and saved.notify == null);
     try press(&o, .wheel_up, 4);
-    try t.expectEqual(4, o.selected);
+    try t.expectEqual(3, o.selected);
     try o.handle(.{ .paste = "nothing matches" });
     try press(&o, .left, 7);
     try t.expectEqual(0, o.selected);
@@ -3279,7 +3789,7 @@ test "A catalog still loading keeps the filter and a moved cursor" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("SAIREN_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved, .picking_role = true, .mode = .models, .open = true };
     defer o.deinit();
@@ -3307,7 +3817,7 @@ test "Default is the first model role, and its picker spans providers without au
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("SAIREN_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     _ = try saved.setText(.base_url, "https://example.com/v1");
     _ = try saved.setText(.model, "mock-1");
@@ -3338,15 +3848,15 @@ test "Default is the first model role, and its picker spans providers without au
         }
     };
 
-    // Settings has no model row at all now, and says where they went.
+    // Settings has no model or decision row at all now, and says where they went.
     try o.openText("/settings");
-    try testing.expectEqual(14, browse_rows.len);
-    for (browse_rows) |row| try testing.expect(!eql(row.name, "Model") and !eql(row.name, "Mode") and !eql(row.name, "Model roles"));
+    try testing.expectEqual(15, browse_rows.len);
+    for (browse_rows) |row| try testing.expect(!eql(row.name, "Model") and !eql(row.name, "Mode") and !eql(row.name, "Model roles") and !eql(row.name, "Decision model"));
     try Do.shows(&o, &canvas, alloc, "/model picks models and roles");
     try o.openText("/model roles");
     try testing.expect(o.mode == .roles and o.role_index == 0);
     try Do.shows(&o, &canvas, alloc, "custom/mock-1");
-    try Do.shows(&o, &canvas, alloc, "what cinnamon starts on");
+    try Do.shows(&o, &canvas, alloc, "what sairen starts on");
 
     // Default edits only what belongs to it: the concrete model, its
     // thinking and its inference mode. Delegation text and removal
@@ -3359,7 +3869,7 @@ test "Default is the first model role, and its picker spans providers without au
     try testing.expect(saved.mode.? == .standard);
     try Do.press(&o, .home);
 
-    // The same picker as the other roles, apart from auto. A model cinnamon
+    // The same picker as the other roles, apart from auto. A model sairen
     // starts on has to be one model, and another role using a listed
     // model still shows beside it.
     o.mode = .models;
@@ -3407,7 +3917,8 @@ test "Default is the first model role, and its picker spans providers without au
     // Another role's picker keeps auto and names default beside the model
     // it uses. The name can't be added a second time.
     try Do.press(&o, .escape);
-    try Do.press(&o, .down);
+    try Do.press(&o, .down); // decision
+    try Do.press(&o, .down); // task
     try Do.press(&o, .enter);
     try testing.expectEqualStrings("task", o.draft.name);
     o.mode = .models;
@@ -3434,7 +3945,7 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("SAIREN_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     _ = try saved.setText(.base_url, "https://example.com/v1");
     _ = try saved.setText(.model, "mock-1");
@@ -3479,22 +3990,39 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
         _ = try Do.shown(&o, &canvas, alloc);
         break :blk canvas.rows;
     };
-    try testing.expectEqualSlices(usize, &.{0}, try Do.matches(&o, "provider"));
+    const base = saved.base_url;
+    const provider = saved.provider;
+    saved.base_url = null;
+    for ([_][]const u8{ "chatgpt", "anthropic" }, [_][]const u8{ "ChatGPT speed mode", "Anthropic speed mode" }) |id, label| {
+        saved.provider = id;
+        try testing.expectEqualSlices(usize, &.{13}, try Do.matches(&o, label));
+        _ = try o.draw(&canvas, .{ .cols = 40, .rows = 24 });
+        var rendered: std.Io.Writer.Allocating = .init(alloc);
+        try canvas.write(&rendered.writer);
+        try testing.expect(std.mem.find(u8, rendered.written(), label) != null);
+        try testing.expect(std.mem.find(u8, rendered.written(), "none") != null);
+    }
+    saved.provider = provider;
+    saved.base_url = base;
+    try testing.expectEqualSlices(usize, &.{13}, try Do.matches(&o, "custom speed"));
+    try testing.expectEqualSlices(usize, &.{13}, try Do.matches(&o, "fast"));
+    try testing.expectEqualSlices(usize, &.{14}, try Do.matches(&o, "thinking"));
+    try testing.expectEqualSlices(usize, &.{ 0, 13 }, try Do.matches(&o, "provider"));
     try testing.expectEqualSlices(usize, &.{0}, try Do.matches(&o, "api key"));
-    try testing.expectEqualSlices(usize, &.{1}, try Do.matches(&o, "decider"));
-    try testing.expectEqualSlices(usize, &.{1}, try Do.matches(&o, "model"));
-    try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "theme"));
-    try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "colours"));
-    try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "dracula"));
-    try testing.expectEqualSlices(usize, &.{3}, try Do.matches(&o, "subagent vfs"));
-    try testing.expectEqualSlices(usize, &.{4}, try Do.matches(&o, "token"));
-    try testing.expectEqualSlices(usize, &.{ 0, 1, 4 }, try Do.matches(&o, "in"));
-    try testing.expectEqualSlices(usize, &.{5}, try Do.matches(&o, "notify"));
-    try testing.expectEqualSlices(usize, &.{6}, try Do.matches(&o, "snowball"));
-    try testing.expectEqualSlices(usize, &.{ 10, 11 }, try Do.matches(&o, "sandbox"));
-    try testing.expectEqualSlices(usize, &.{11}, try Do.matches(&o, "network"));
-    try testing.expectEqualSlices(usize, &.{12}, try Do.matches(&o, "agy approval"));
-    try testing.expectEqualSlices(usize, &.{13}, try Do.matches(&o, "classify"));
+    try testing.expectEqualSlices(usize, &.{}, try Do.matches(&o, "decider"));
+    try testing.expectEqualSlices(usize, &.{}, try Do.matches(&o, "model"));
+    try testing.expectEqualSlices(usize, &.{1}, try Do.matches(&o, "theme"));
+    try testing.expectEqualSlices(usize, &.{1}, try Do.matches(&o, "colours"));
+    try testing.expectEqualSlices(usize, &.{1}, try Do.matches(&o, "dracula"));
+    try testing.expectEqualSlices(usize, &.{2}, try Do.matches(&o, "subagent vfs"));
+    try testing.expectEqualSlices(usize, &.{3}, try Do.matches(&o, "token"));
+    try testing.expectEqualSlices(usize, &.{ 0, 3, 14 }, try Do.matches(&o, "in"));
+    try testing.expectEqualSlices(usize, &.{4}, try Do.matches(&o, "notify"));
+    try testing.expectEqualSlices(usize, &.{5}, try Do.matches(&o, "snowball"));
+    try testing.expectEqualSlices(usize, &.{ 9, 10 }, try Do.matches(&o, "sandbox"));
+    try testing.expectEqualSlices(usize, &.{10}, try Do.matches(&o, "network"));
+    try testing.expectEqualSlices(usize, &.{11}, try Do.matches(&o, "agy approval"));
+    try testing.expectEqualSlices(usize, &.{12}, try Do.matches(&o, "classify"));
     try testing.expectEqualSlices(usize, &.{}, try Do.matches(&o, "roles"));
     const no_match = try Do.shown(&o, &canvas, alloc);
     try testing.expect(std.mem.find(u8, no_match, "Nothing here matches that · /model picks") != null);
@@ -3516,12 +4044,10 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try testing.expectEqual(@as(usize, 0), o.browse_filter.items.len);
 
     // Movement and Enter act on the matches, not the full rows: the
-    // third match for "in" is token stats, which isn't row two.
+    // second match for "in" is token stats, which isn't row two.
     try Do.typed(&o, "in");
     try Do.press(&o, .tab);
     try testing.expectEqual(@as(usize, 1), o.selected);
-    try Do.press(&o, .down);
-    try testing.expectEqual(@as(usize, 2), o.selected);
     _ = try Do.shown(&o, &canvas, alloc);
     try testing.expectEqual(height, canvas.rows);
     try Do.press(&o, .enter);
@@ -3608,7 +4134,7 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     o.wanted_model = "custom/mock-1";
     try o.installModels("custom/mock-1\ncustom/mock-2\ngroq/g-2\nanthropic/claude-opus-5-6\n");
     const picker = try Do.shown(&o, &canvas, alloc);
-    for ([_][]const u8{ "Model", "session anthropic/claude-opus-5-6 · default custom/mock-1", "Custom endpoint", "Groq", "Anthropic API", "All", "Tab roles" }) |wanted|
+    for ([_][]const u8{ "Model", "LLM", "Decision", "Roles", "session anthropic/claude-opus-5-6 · default custom/mock-1", "Custom endpoint", "Groq", "Anthropic API", "All", "Tab decision" }) |wanted|
         try testing.expect(std.mem.find(u8, picker, wanted) != null);
     // Headings carry the provider, so rows under them don't repeat it.
     try testing.expect(std.mem.find(u8, picker, "groq/g-2") == null);
@@ -3622,10 +4148,12 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try o.handle(.{ .paste = "opus anthropic" });
     try testing.expectEqual(@as(usize, 1), o.filtered.items.len);
 
-    // Tab reaches the roles without losing the picker, and going into
-    // a role leaves that picker behind for good.
+    // Tab cycles LLM -> Decision -> Roles -> LLM without losing the picker,
+    // and going into a role leaves that picker behind for good.
     try Do.press(&o, .tab);
-    try testing.expect(o.mode == .roles and o.roles_return == .models);
+    try testing.expect(o.mode == .decision);
+    try Do.press(&o, .tab);
+    try testing.expect(o.mode == .roles and o.roles_return == .decision);
     try Do.press(&o, .tab);
     try testing.expect(o.mode == .models);
     try testing.expectEqualStrings("opus anthropic", o.filter.items);
@@ -3634,7 +4162,8 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try Do.press(&o, .enter);
     try testing.expect(o.mode == .role and o.roles_return == null);
     try Do.press(&o, .escape);
-    try Do.press(&o, .down);
+    try Do.press(&o, .down); // decision
+    try Do.press(&o, .down); // first role
     try Do.press(&o, .enter);
     try testing.expect(o.mode == .role and o.roles_return == null);
     try Do.press(&o, .escape);
@@ -3704,6 +4233,104 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try testing.expect(o.unsignedMatch() == null);
 }
 
+test "Decision category lives in /model with presets, live merge, custom field and roles entry" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(alloc);
+    try env.put("SAIREN_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    var saved = try Settings.init(alloc, testing.io, &env);
+    var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
+    defer o.deinit();
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+    const Do = struct {
+        fn press(over: *Overlay, code: tui.Code) !void {
+            try over.handle(.{ .key = .{ .code = code } });
+        }
+        fn shown(over: *Overlay, c: *tui.Canvas, a: Allocator) ![]const u8 {
+            _ = try over.draw(c, .{ .cols = 90, .rows = 24 });
+            var out: std.Io.Writer.Allocating = .init(a);
+            try c.write(&out.writer);
+            return out.written();
+        }
+    };
+
+    // `/model decision` and `/settings decider` open the Decision category.
+    try o.openText("/model decision");
+    try testing.expect(o.home == .model and o.mode == .decision and o.decision_return == null);
+    const view = try Do.shown(&o, &canvas, alloc);
+    for ([_][]const u8{ "LLM", "Decision", "Roles", "auto", "opencode/jev-1.16", "laya", "typesafe", "Custom…", "off" }) |wanted|
+        try testing.expect(std.mem.find(u8, view, wanted) != null);
+    try o.openText("/settings decider");
+    try testing.expect(o.home == .model and o.mode == .decision);
+
+    // Live OpenCode Go decision models merge without duplicates or cursor loss.
+    try o.installDecisionModels("jev-1.16\njev-1.14\n");
+    const rows = try o.decisionRows(alloc);
+    var jev16_count: usize = 0;
+    var has_jev14 = false;
+    for (rows) |r| {
+        if (eql(r.value, "opencode/jev-1.16")) jev16_count += 1;
+        if (eql(r.value, "opencode/jev-1.14")) has_jev14 = true;
+    }
+    try testing.expectEqual(@as(usize, 1), jev16_count);
+    try testing.expect(has_jev14);
+
+    // Filtering and picking a preset saves it immediately.
+    try o.handle(.{ .paste = "jev-1.14" });
+    try Do.press(&o, .enter);
+    try saved.load();
+    try testing.expectEqualStrings("opencode/jev-1.14", saved.decider.?);
+
+    // Esc clears the filter before closing.
+    try Do.press(&o, .escape);
+    try testing.expect(o.open and o.decision_filter.items.len == 0);
+
+    // Selecting Custom… opens the free-text decider field and returns to Decision.
+    try o.handle(.{ .paste = "Custom" });
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .field and o.field == .decider);
+    try o.handle(.{ .key = .{ .code = .character, .char = 'u', .ctrl = true } });
+    try o.handle(.{ .paste = "http://localhost:9000/v1#m" });
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .decision);
+    try saved.load();
+    try testing.expectEqualStrings("http://localhost:9000/v1#m", saved.decider.?);
+
+    // Choosing auto unsets the saved decider.
+    try o.handle(.{ .paste = "auto" });
+    try Do.press(&o, .enter);
+    try saved.load();
+    try testing.expect(saved.decider == null);
+
+    // Esc closes from direct `/model decision`; `/model roles` shows `decision` at row 1.
+    try Do.press(&o, .escape);
+    try Do.press(&o, .escape);
+    try testing.expect(!o.open);
+
+    try o.openText("/model roles");
+    const roles_view = try Do.shown(&o, &canvas, alloc);
+    try testing.expect(std.mem.find(u8, roles_view, "decision") != null);
+    try Do.press(&o, .down);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .decision and o.decision_return == .roles);
+    try Do.press(&o, .escape);
+    try testing.expect(o.mode == .roles);
+
+    // Mouse click on the category bar switches to Decision.
+    _ = try Do.shown(&o, &canvas, alloc);
+    const bar = o.category_bar.?;
+    try o.handle(.{ .mouse = .{ .button = .left, .action = .press, .col = bar.hits[1].x, .row = bar.row } });
+    try testing.expect(o.mode == .decision);
+    // Tiny panes draw cleanly without crashing.
+    _ = try o.draw(&canvas, .{ .cols = 14, .rows = 5 });
+    _ = try o.draw(&canvas, .{ .cols = 34, .rows = 9 });
+}
+
 test "Themes preview for real, Esc puts the saved one back, and Enter keeps one" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
@@ -3712,7 +4339,7 @@ test "Themes preview for real, Esc puts the saved one back, and Enter keeps one"
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("SAIREN_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var saved = try Settings.init(alloc, testing.io, &env);
     var o: Overlay = .{ .gpa = testing.allocator, .saved = &saved };
     defer o.deinit();

@@ -1,4 +1,4 @@
-//! `cmn watch`: a local page showing how roles get their models, what the
+//! `srn watch`: a local page showing how roles get their models, what the
 //! subagents do, and what `m.decide` answers, as it happens.
 //!
 //! Agents send small JSON datagrams to a socket in the state directory. With
@@ -175,26 +175,26 @@ fn openBrowser(arena: Allocator, io: Io, url: []const u8) ?linux.pid_t {
 
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, open: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
     const path = Trace.statePath(arena, saved.env, "watch.sock") catch {
-        try err.writeAll("cinnamon: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
+        try err.writeAll("sairen: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
         try err.flush();
         return 1;
     };
     const un, const len = socketAddress(path) orelse {
-        try err.print("cinnamon: {s} is too long for a socket path\n", .{path});
+        try err.print("sairen: {s} is too long for a socket path\n", .{path});
         try err.flush();
         return 1;
     };
     try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
     const inbox = dgram() orelse return error.SocketFailed;
     if (linux.errno(linux.connect(inbox, @ptrCast(&un), len)) == .SUCCESS) {
-        try err.writeAll("cinnamon: another cmn watch is already running; use its page or stop it first\n");
+        try err.writeAll("sairen: another srn watch is already running; use its page or stop it first\n");
         try err.flush();
         return 1;
     }
     // Whatever is there was left behind by a watcher that stopped.
     Io.Dir.cwd().deleteFile(io, path) catch {};
     if (linux.errno(linux.bind(inbox, @ptrCast(&un), len)) != .SUCCESS) {
-        try err.print("cinnamon: can't listen on {s}\n", .{path});
+        try err.print("sairen: can't listen on {s}\n", .{path});
         try err.flush();
         return 1;
     }
@@ -206,7 +206,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
     io.random(&id);
     var s: Server = .{ .gpa = gpa, .io = io, .token = std.fmt.bytesToHex(id, .lower) };
     const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}/", .{ listener.socket.address.getPort(), s.token });
-    try out.print("Watching at {s}\nRun cinnamon in another terminal. Ctrl-C stops watching.\n", .{url});
+    try out.print("Watching at {s}\nRun sairen in another terminal. Ctrl-C stops watching.\n", .{url});
     try out.flush();
     var opener = if (open) openBrowser(arena, io, url) else null;
 

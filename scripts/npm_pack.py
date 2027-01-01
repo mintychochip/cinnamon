@@ -3,7 +3,7 @@
 
 usage: npm_pack.py DIST OUT
 
-DIST holds cinnamon-PLATFORM.tar.gz for every platform. OUT must not exist.
+DIST holds sairen-PLATFORM.tar.gz for every platform. OUT must not exist.
 The version comes from build.zig.zon.
 """
 import json
@@ -28,22 +28,22 @@ def main():
     package = json.loads((ROOT / "npm/package.json").read_text())
     package["version"] = version()
     # The binary's own version string is separate; don't ship a mismatch.
-    marker = f"cinnamon {package['version']}\n".encode()
+    marker = f"sairen {package['version']}\n".encode()
 
     out.mkdir(parents=True)
     for platform in PLATFORMS:
-        with tarfile.open(dist / f"cinnamon-{platform}.tar.gz") as archive:
-            binary = archive.extractfile("cinnamon").read()
+        with tarfile.open(dist / f"sairen-{platform}.tar.gz") as archive:
+            binary = archive.extractfile("sairen").read()
             notices = archive.extractfile("THIRD_PARTY_NOTICES.md").read()
         if marker not in binary:
             sys.exit(f"{platform}: binary doesn't report {package['version']}; "
                      "update version_string in src/main.zig")
-        target = out / "vendor" / platform / "cinnamon"
+        target = out / "vendor" / platform / "sairen"
         target.parent.mkdir(parents=True)
         target.write_bytes(binary)
         target.chmod(0o755)
     (out / "package.json").write_text(json.dumps(package, indent=2) + "\n")
-    shutil.copy(ROOT / "npm/cmn.sh", out)
+    shutil.copy(ROOT / "npm/srn.sh", out)
     shutil.copy(ROOT / "README.md", out)
     shutil.copy(ROOT / "LICENSE", out)
     (out / "THIRD_PARTY_NOTICES.md").write_bytes(notices)

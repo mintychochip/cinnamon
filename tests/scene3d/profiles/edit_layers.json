@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh","id":"grid","vertices":[[0,0,0],[2,0,0],[2,2,0],[0,2,0]],"faces":[[0,1,2,3]],"uvs":[[0,0],[1,0],[1,1],[0,1]],"attributes":[{"name":"weight","domain":"point","values":[0,0.25,0.5,0.75]},{"name":"heat","domain":"face","values":[2]},{"name":"seam","domain":"corner","values":[0,1,2,3]}]},
+    {"op":"subdivide","id":"grid"},
+    {"op":"mesh","id":"pair","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0]],"faces":[[0,1,2],[0,2,3]],"uvs":[[0,0],[0.5,0],[0.5,1],[0.25,0],[0.75,1],[0,0.5]],"attributes":[{"name":"weight","domain":"point","values":[0,0.25,0.5,0.75]},{"name":"heat","domain":"face","values":[2,4]},{"name":"seam","domain":"corner","values":[0,1,2,3,4,5]}]},
+    {"op":"subdivide","id":"pair"},
+    {"op":"mesh","id":"rise","vertices":[[0,0,0],[2,0,0],[2,2,0],[0,2,0]],"faces":[[0,1,2,3]],"uvs":[[0,0],[1,0],[1,1],[0,1]],"attributes":[{"name":"weight","domain":"point","values":[0,0.25,0.5,0.75]},{"name":"heat","domain":"face","values":[2]},{"name":"seam","domain":"corner","values":[0,1,2,3]}]},
+    {"op":"extrude","id":"rise","face":0,"distance":1},
+    {"op":"mesh","id":"rim","vertices":[[0,0,0],[4,0,0],[4,4,0],[0,4,0]],"faces":[[0,1,2,3]],"uvs":[[0,0],[1,0],[1,1],[0,1]],"attributes":[{"name":"weight","domain":"point","values":[0,0.25,0.5,0.75]},{"name":"heat","domain":"face","values":[2]},{"name":"seam","domain":"corner","values":[0,1,2,3]}]},
+    {"op":"inset","id":"rim","face":0,"distance":1},
+    {"op":"mesh","id":"cut","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0]],"faces":[[0,1,2],[0,2,3]],"uvs":[[0,0],[0.5,0],[0.5,1],[0.25,0],[0.75,1],[0,0.5]],"attributes":[{"name":"weight","domain":"point","values":[0,0.25,0.5,0.75]},{"name":"heat","domain":"face","values":[2,4]},{"name":"seam","domain":"corner","values":[0,1,2,3,4,5]}]},
+    {"op":"delete","id":"cut","faces":[0]},
+    {"op":"mesh","id":"joined","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0]],"faces":[[0,1,2],[0,2,3]],"uvs":[[0,0],[0.5,0],[0.5,1],[0.25,0],[0.75,1],[0,0.5]],"attributes":[{"name":"weight","domain":"point","values":[0,0.25,0.5,0.75]},{"name":"heat","domain":"face","values":[2,4]},{"name":"seam","domain":"corner","values":[0,1,2,3,4,5]}]},
+    {"op":"merge","id":"joined","vertices":[1,0]},
+    {"op":"mesh","id":"dropped","vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0]],"faces":[[0,1,2],[0,2,3]],"uvs":[[0,0],[0.5,0],[0.5,1],[0.25,0],[0.75,1],[0,0.5]],"attributes":[{"name":"weight","domain":"point","values":[0,0.25,0.5,0.75]},{"name":"heat","domain":"face","values":[2,4]},{"name":"seam","domain":"corner","values":[0,1,2,3,4,5]}]},
+    {"op":"delete","id":"dropped","vertices":[1]}
+  ],
+  "inspect": [
+    {"id":"grid","frame":1,"outputs":["mesh","uvs","attributes","counts"]},
+    {"id":"pair","frame":1,"outputs":["mesh","uvs","attributes","counts"]},
+    {"id":"rise","frame":1,"outputs":["mesh","uvs","attributes","counts"]},
+    {"id":"rim","frame":1,"outputs":["mesh","uvs","attributes","counts"]},
+    {"id":"cut","frame":1,"outputs":["mesh","uvs","attributes","counts"]},
+    {"id":"joined","frame":1,"outputs":["mesh","uvs","attributes","counts"]},
+    {"id":"dropped","frame":1,"outputs":["mesh","uvs","attributes","counts"]}
+  ]
+}

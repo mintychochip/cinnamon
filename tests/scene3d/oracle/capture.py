@@ -92,9 +92,12 @@ def edit(data, op, p):
     if op == "extrude":
         face = bm.faces[p["face"]]
         delta = face.normal * p["distance"]
+        standalone = all(len(edge.link_faces) == 1 for edge in face.edges)
         region = bmesh.ops.extrude_face_region(bm, geom=[face])
         verts = [v for v in region["geom"] if isinstance(v, bmesh.types.BMVert)]
         bmesh.ops.translate(bm, verts=verts, vec=delta)
+        if not standalone:
+            bmesh.ops.delete(bm, geom=[face], context="FACES_ONLY")
     elif op == "inset":
         bmesh.ops.inset_individual(bm, faces=[bm.faces[p["face"]]], thickness=p["distance"],
                                    use_even_offset=p.get("even", True))
@@ -133,8 +136,97 @@ def main():
             obj = create(op, operation)
             obj.name = ident
             objects[ident] = obj
+        elif op == "duplicate":
+            if ident in objects:
+                raise ValueError("duplicate object id: " + ident)
+            src = objects[operation["source"]]
+            obj = src.copy()
+            if not operation.get("linked", False):
+                obj.data = src.data.copy()
+            obj.name = ident
+            bpy.context.collection.objects.link(obj)
+            objects[ident] = obj
         elif op in ("transform", "keyframe"):
             transform(objects[ident], operation)
+        elif op == "convert":
+            obj = objects[ident]
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            if bpy.ops.object.convert(target="MESH", keep_original=False) != {"FINISHED"}:
+                raise RuntimeError(operation)
+        elif op == "make_single_user":
+            obj = objects[ident]
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            if bpy.ops.object.make_single_user(obdata=True) != {"FINISHED"}:
+                raise RuntimeError(operation)
+        elif op == "origin":
+            obj = objects[ident]
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            modes = {"geometry": "ORIGIN_GEOMETRY", "geometry_to_origin": "GEOMETRY_ORIGIN",
+                     "surface_mass": "ORIGIN_CENTER_OF_MASS", "volume_mass": "ORIGIN_CENTER_OF_VOLUME",
+                     "cursor": "ORIGIN_CURSOR"}
+            if operation["mode"] == "cursor":
+                bpy.context.scene.cursor.location = operation["point"]
+            if bpy.ops.object.origin_set(type=modes[operation["mode"]]) != {"FINISHED"}:
+                raise RuntimeError(operation)
+        elif op == "remove":
+            obj = objects.pop(ident)
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.delete()
+        elif op == "separate":
+            obj = objects[ident]
+            before = set(bpy.data.objects)
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="SELECT")
+            if bpy.ops.mesh.separate(type="LOOSE") != {"FINISHED"}:
+                raise RuntimeError(operation)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            created = sorted({o for o in bpy.data.objects} - before, key=lambda o: o.name)
+            if len(created) != len(operation["ids"]):
+                raise RuntimeError(f"separate made {len(created)} objects")
+            for new_id, part in zip(operation["ids"], created):
+                part.name = new_id
+                objects[new_id] = part
+        elif op == "join":
+            obj = objects[ident]
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            for other in operation["objects"]:
+                objects[other].select_set(True)
+            if bpy.ops.object.join() != {"FINISHED"}:
+                raise RuntimeError(operation)
+            for other in operation["objects"]:
+                del objects[other]
+        elif op == "apply_transform":
+            obj = objects[ident]
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            result = bpy.ops.object.transform_apply(
+                location=operation.get("location", True),
+                rotation=operation.get("rotation", True),
+                scale=operation.get("scale", True))
+            if result != {"FINISHED"}:
+                raise RuntimeError(operation)
+        elif op == "clear_transform":
+            obj = objects[ident]
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            for field, fn in (("location", bpy.ops.object.location_clear),
+                              ("rotation", bpy.ops.object.rotation_clear),
+                              ("scale", bpy.ops.object.scale_clear)):
+                if operation.get(field, True) and fn() != {"FINISHED"}:
+                    raise RuntimeError(operation)
         elif op in ("array", "mirror", "solidify", "subdivision", "boolean"):
             modifier(objects, op, operation)
         elif op in ("extrude", "inset", "bevel", "subdivide", "delete", "merge"):
@@ -143,6 +235,15 @@ def main():
             obj = objects[ident]
             parent = objects[operation["parent"]]
             obj.parent = parent
+        elif op == "parent_clear":
+            obj = objects[ident]
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            types = {"clear": "CLEAR", "keep_transform": "CLEAR_KEEP_TRANSFORM",
+                     "clear_inverse": "CLEAR_INVERSE"}
+            if bpy.ops.object.parent_clear(type=types[operation["mode"]]) != {"FINISHED"}:
+                raise RuntimeError(operation)
         else:
             raise ValueError("unknown operation: " + str(op))
 

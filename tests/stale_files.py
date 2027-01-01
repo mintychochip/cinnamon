@@ -65,7 +65,7 @@ def notes(body):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     with HTTPServer(('127.0.0.1', 0), Chat) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -74,9 +74,9 @@ def main():
                 for path, text in files.items():
                     Path(root, path).parent.mkdir(parents=True, exist_ok=True)
                     Path(root, path).write_text(text)
-                env = dict(HOME=home, CINNAMON_CONFIG_DIR=home, XDG_STATE_HOME=home,
+                env = dict(HOME=home, SAIREN_CONFIG_DIR=home, XDG_STATE_HOME=home,
                            XDG_RUNTIME_DIR=home, PATH=os.environ['PATH'],
-                           CINNAMON_DECIDER='off')
+                           SAIREN_DECIDER='off')
                 server.calls, server.bodies, server.scripts = 0, [], scripts
                 server.hooks = {at: (lambda fn=fn: fn(Path(root))) for at, fn in (hooks or {}).items()}
                 got = subprocess.run([binary, '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
@@ -142,7 +142,7 @@ def main():
             assert not any(notes(b) for b in bodies), bodies
             print('ok unchanged')
 
-            # A cat inside a script isn't a read cinnamon can claim.
+            # A cat inside a script isn't a read sairen can claim.
             bodies = run('cat only', {'notes.txt': LINES}, ['cat notes.txt', 'printf ok'],
                          {2: lambda root: (root / 'notes.txt').write_text(LINES + 'hotel\n')})
             assert not any(notes(b) for b in bodies), bodies
@@ -177,9 +177,9 @@ def main():
             # one request carries the diff.
             with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
                 Path(root, 'notes.txt').write_text(LINES)
-                env = dict(HOME=home, CINNAMON_CONFIG_DIR=home, XDG_STATE_HOME=home,
+                env = dict(HOME=home, SAIREN_CONFIG_DIR=home, XDG_STATE_HOME=home,
                            XDG_RUNTIME_DIR=home, PATH=os.environ['PATH'],
-                           CINNAMON_DECIDER='off')
+                           SAIREN_DECIDER='off')
                 server.calls, server.bodies = 0, []
                 server.scripts, server.hooks = [[('read', {'path': 'notes.txt'})]], {}
                 proc = subprocess.Popen([binary, 'acp', '--base-url',

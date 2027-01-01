@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube", "id":"clear_parent", "size":1},
+    {"op":"transform", "id":"clear_parent", "location":[1,2,3], "rotation":[0.3,0.2,0.5], "scale":[2,1,1]},
+    {"op":"cube", "id":"clear_child", "size":1},
+    {"op":"transform", "id":"clear_child", "location":[4,0,-1], "rotation":[0.1,-0.4,0.2], "scale":[1,3,1]},
+    {"op":"parent", "id":"clear_child", "parent":"clear_parent"},
+    {"op":"parent_clear", "id":"clear_child", "mode":"clear"},
+    {"op":"transform", "id":"clear_parent", "location":[10,0,0]},
+
+    {"op":"cube", "id":"uni_parent", "size":1},
+    {"op":"transform", "id":"uni_parent", "location":[-1,1,2], "rotation":[0.2,-0.3,0.7], "scale":[2,2,2]},
+    {"op":"cube", "id":"uni_child", "size":1},
+    {"op":"transform", "id":"uni_child", "location":[1,-2,0.5], "rotation":[-0.5,0.4,0.1], "scale":[1,2,0.5]},
+    {"op":"parent", "id":"uni_child", "parent":"uni_parent"},
+    {"op":"parent_clear", "id":"uni_child", "mode":"keep_transform"},
+
+    {"op":"cube", "id":"shear_parent", "size":1},
+    {"op":"transform", "id":"shear_parent", "location":[1,2,3], "rotation":[0.3,0.2,0.5], "scale":[2,1,1]},
+    {"op":"cube", "id":"shear_child", "size":1},
+    {"op":"transform", "id":"shear_child", "location":[4,0,-1], "rotation":[0.1,-0.4,0.2], "scale":[1,3,1]},
+    {"op":"parent", "id":"shear_child", "parent":"shear_parent"},
+    {"op":"parent_clear", "id":"shear_child", "mode":"keep_transform"},
+
+    {"op":"cube", "id":"strong_parent", "size":1},
+    {"op":"transform", "id":"strong_parent", "location":[1,2,3], "rotation":[0.9,-0.6,1.2], "scale":[4,0.25,1.5]},
+    {"op":"cube", "id":"strong_child", "size":1},
+    {"op":"transform", "id":"strong_child", "location":[4,0,-1], "rotation":[-0.7,0.9,0.4], "scale":[1,3,0.5]},
+    {"op":"parent", "id":"strong_child", "parent":"strong_parent"},
+    {"op":"parent_clear", "id":"strong_child", "mode":"keep_transform"},
+
+    {"op":"cube", "id":"quat_parent", "size":1},
+    {"op":"transform", "id":"quat_parent", "location":[0,1,0], "rotation":[0.5,0.1,-0.2], "scale":[1.5,0.75,1]},
+    {"op":"cube", "id":"quat_child", "size":1},
+    {"op":"transform", "id":"quat_child", "location":[2,2,2], "quaternion":[0.7071067811865476,0.5,0.5,0], "scale":[1,2,1]},
+    {"op":"parent", "id":"quat_child", "parent":"quat_parent"},
+    {"op":"parent_clear", "id":"quat_child", "mode":"keep_transform"},
+
+    {"op":"cube", "id":"refl_parent", "size":1},
+    {"op":"transform", "id":"refl_parent", "location":[2,0,1], "rotation":[0.4,0.2,-0.3], "scale":[-1.5,1.5,1.5]},
+    {"op":"cube", "id":"refl_child", "size":1},
+    {"op":"transform", "id":"refl_child", "location":[1,1,1], "rotation":[0.2,0.5,0.9], "scale":[1,0.5,2]},
+    {"op":"parent", "id":"refl_child", "parent":"refl_parent"},
+    {"op":"parent_clear", "id":"refl_child", "mode":"keep_transform"},
+
+    {"op":"cube", "id":"inv_parent", "size":1},
+    {"op":"transform", "id":"inv_parent", "rotation":[0,0,0.4], "scale":[1.25,1,1]},
+    {"op":"cube", "id":"inv_child", "size":1},
+    {"op":"transform", "id":"inv_child", "location":[3,1,0], "rotation":[0.1,0,0], "scale":[1,1,2]},
+    {"op":"parent", "id":"inv_child", "parent":"inv_parent"},
+    {"op":"parent_clear", "id":"inv_child", "mode":"clear_inverse"},
+    {"op":"transform", "id":"inv_parent", "location":[5,5,0], "rotation":[0,0,-0.2]},
+
+    {"op":"cube", "id":"orphan", "size":1},
+    {"op":"transform", "id":"orphan", "location":[1,2,3], "rotation":[0.3,0.3,0.3], "scale":[2,1,0.5]},
+    {"op":"parent_clear", "id":"orphan", "mode":"keep_transform"}
+  ],
+  "inspect": [
+    {"id":"clear_child", "frame":1, "outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"uni_child", "frame":1, "outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"shear_child", "frame":1, "outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"strong_child", "frame":1, "outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"quat_child", "frame":1, "outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"refl_child", "frame":1, "outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"inv_child", "frame":1, "outputs":["mesh","counts","world_matrix","world_bounds"]},
+    {"id":"orphan", "frame":1, "outputs":["mesh","counts","world_matrix","world_bounds"]}
+  ]
+}

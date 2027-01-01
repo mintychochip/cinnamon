@@ -63,7 +63,7 @@ fn header(w: *Io.Writer, io: Io, name: []const u8) !void {
         }
     }
     try w.print(
-        \\','{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z',('Cinnamon'),('Cinnamon'),'Cinnamon STEP writer','Cinnamon','');
+        \\','{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z',('Sairen'),('Sairen'),'Sairen STEP writer','Sairen','');
         \\FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));
         \\ENDSEC;
         \\DATA;

@@ -6,8 +6,54 @@ import shutil
 import subprocess
 import tempfile
 
-from suite import BASE, ROOT, candidate, compare_case, error_check, load
+from copy import deepcopy
+
+from suite import BASE, ROOT, candidate, compare, compare_case, error_check, load
 from workflow import check, close, png, run
+
+
+def _edit_layers_canon(row, mapping):
+    # Vertex numbering and face order differ across backends. Positions
+    # are unique in this case, so rewrite everything in reference ids
+    # and compare oriented loops carrying their UVs and corner values.
+    mesh = row['mesh']
+    uvs = mesh.get('uvs', row.get('uvs'))
+    attrs = mesh.get('attributes', row.get('attributes'))
+    check(compare(uvs, row['uvs']) is None and compare(attrs, row['attributes']) is None,
+          'edit_layers: layer paths disagree')
+    by_domain = {domain: {a['name']: a['values'] for a in attrs if a['domain'] == domain}
+                 for domain in ('point', 'face', 'corner')}
+    points = [None] * len(mapping)
+    for got, ref in enumerate(mapping):
+        points[ref] = [mesh['vertices'][got]] + [by_domain['point'][n][got] for n in sorted(by_domain['point'])]
+    faces, k = [], 0
+    for fi, face in enumerate(mesh['faces']):
+        loop = [[mapping[v], uvs[k + j]] + [by_domain['corner'][n][k + j] for n in sorted(by_domain['corner'])]
+                for j, v in enumerate(face)]
+        k += len(face)
+        m = min(range(len(loop)), key=lambda t: loop[t][0])
+        faces.append([[by_domain['face'][n][fi] for n in sorted(by_domain['face'])], loop[m:] + loop[:m]])
+    check(k == len(uvs), 'edit_layers: uv count')
+    return dict(id=row['id'], frame=row['frame'], counts=row['counts'], points=points,
+                edges=sorted(sorted(mapping[v] for v in edge) for edge in mesh['edges']),
+                faces=sorted(faces))
+
+
+def edit_layers_rows(expected, got):
+    """Canonical (reference, actual) row pairs for the edit_layers profile."""
+    left, right = deepcopy(expected), deepcopy(got)
+    rows = []
+    for ref_row, got_row in zip(left['results'], right['results'], strict=True):
+        exp_points = ref_row['mesh']['vertices']
+        mapping = []
+        for point in got_row['mesh']['vertices']:
+            hits = [j for j, other in enumerate(exp_points) if compare(other, point) is None]
+            check(len(hits) == 1, f'edit_layers: vertex {point} matches {len(hits)}')
+            mapping.append(hits[0])
+        check(sorted(mapping) == list(range(len(exp_points))), 'edit_layers: not a bijection')
+        rows.append((_edit_layers_canon(ref_row, list(range(len(exp_points)))),
+                     _edit_layers_canon(got_row, mapping)))
+    return rows
 
 
 def check_frozen(case, actual, out, live):
@@ -26,6 +72,69 @@ def check_frozen(case, actual, out, live):
         import mesh_edits
         mesh_edits.controls(frozen)
         return mesh_edits.check(frozen, actual)
+    if case.stem in ('edit_layers', 'edit_select', 'edit_region', 'edit_rinset', 'edit_bevel'):
+        aligned = edit_layers_rows
+        references = [frozen]
+        if live:
+            path = out / 'blender.json'
+            blender(case.stem + '.py', case, path)
+            capture = load(path)
+            check(all(capture[k] == identity[k] for k in ('blender', 'build')), 'wrong edit_layers build')
+            references.append(capture['artifact'])
+        for expected in references:
+            for ref, got in aligned(expected, actual):
+                diff = compare(ref, got)
+                check(not diff, f'edit_layers: {diff}')
+        bad = deepcopy(actual)
+        bad['results'][0]['mesh']['uvs'][0][0] += .5
+        bad['results'][0]['uvs'][0][0] += .5
+        rejected = False
+        try:
+            for ref, got in aligned(frozen, bad):
+                rejected = rejected or compare(ref, got) is not None
+        except AssertionError:
+            rejected = True
+        check(rejected, 'accepted corrupt edited corner UV')
+        return
+    if case.stem == 'ngon':
+        def norm(doc):
+            doc = deepcopy(doc)
+            for row in doc['results']:
+                mesh = row['mesh']
+                uvs = mesh.pop('uvs', None)
+                if 'uvs' in row:
+                    check(uvs is None or compare(uvs, row['uvs']) is None, 'ngon: uv paths disagree')
+                    uvs = row.pop('uvs')
+                faces, k = [], 0
+                for face in mesh['faces']:
+                    loop = [[v, uvs[k + j]] for j, v in enumerate(face)]
+                    k += len(face)
+                    m = min(range(len(loop)), key=lambda t: loop[t][0])
+                    faces.append(loop[m:] + loop[:m])
+                check(k == len(uvs), 'ngon: uv count')
+                # Face order for triangles split from one n-gon is unspecified;
+                # oriented corner loops with their UVs are the comparison.
+                mesh['faces'] = sorted(faces)
+                mesh['edges'] = sorted(sorted(edge) for edge in mesh['edges'])
+            return doc
+
+        references = [frozen]
+        if live:
+            path = out / 'blender.json'
+            blender('ngon.py', case, path)
+            capture = load(path)
+            check(all(capture[k] == identity[k] for k in ('blender', 'build')), 'wrong ngon build')
+            references.append(capture['artifact'])
+        for expected in references:
+            diff = compare(norm(expected), norm(actual))
+            check(not diff, f'ngon: {diff}')
+        bad = deepcopy(actual)
+        row = bad['results'][0]
+        for holder in (row, row['mesh']):
+            if 'uvs' in holder:
+                holder['uvs'][0][0] += .5
+        check(compare(norm(frozen), norm(bad)), 'accepted corrupt n-gon corner UV')
+        return
     if case.stem == 'surfaces':
         import mesh_edits
         refs = [frozen]
@@ -180,9 +289,9 @@ def main():
                     check(png(root / (name + '-replay') / file) == pixels, 'nondeterministic render')
             for req in data.get('exports', []):
                 check((out / req['file']).stat().st_size > 0, f'{name}: empty export')
-            if name in ('triangulate', 'constraints', 'linked', 'mesh_edits', 'surfaces'):
+            if name in ('triangulate', 'ngon', 'edit_layers', 'edit_select', 'edit_region', 'edit_rinset', 'edit_bevel', 'constraints', 'linked', 'mesh_edits', 'surfaces'):
                 check_frozen(case, actual, out, args.live)
-                extra = ' and live' if name in ('triangulate', 'surfaces') and args.live else ''
+                extra = ' and live' if name in ('triangulate', 'ngon', 'edit_layers', 'edit_select', 'edit_region', 'edit_rinset', 'edit_bevel', 'surfaces') and args.live else ''
                 print(f'{name}: frozen{extra} differential ok')
             elif args.live and name in ('animation', 'armature', 'geometry_nodes', 'radial', 'lattice', 'shrinkwrap'):
                 ref = out / 'blender.json'

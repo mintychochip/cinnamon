@@ -12,7 +12,7 @@ const sandbox = @import("../tools/sandbox.zig");
 /// What a binary prints when it can take over a session. Bump the number
 /// whenever `State` or the serialized history changes meaning, so an older
 /// or newer build is refused while the conversation is still safe.
-pub const handshake = "cinnamon-reload 8\n";
+pub const handshake = "sairen-reload 8\n";
 /// Shared with saved sessions, which use the same format.
 pub const max_state_bytes = 1 << 30;
 const max_check_output = 4096;
@@ -20,7 +20,7 @@ const check_wait_s = 5;
 
 /// Tells the next process which build it replaced. It's in the environment
 /// because `State` must stay readable by older builds.
-pub const from_build = "CINNAMON_RELOADED_FROM";
+pub const from_build = "SAIREN_RELOADED_FROM";
 
 /// Travels in an anonymous file: conversations are private and can be far
 /// larger than argv allows. Credentials aren't here; the new process
@@ -72,7 +72,7 @@ pub fn refusal(arena: Allocator, io: Io, exe: []const u8) !?[]const u8 {
     // The new process starts outside the sandbox.
     if (sandbox.writable(exe)) return try std.fmt.allocPrint(arena, "{s} is where sandboxed commands can write, so it can't take over; exit and start it yourself", .{exe});
     const result = std.process.run(arena, io, .{
-        .argv = &.{ exe, "--cinnamon-reload", "check" },
+        .argv = &.{ exe, "--sairen-reload", "check" },
         .stdout_limit = .limited(max_check_output),
         .stderr_limit = .limited(max_check_output),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(check_wait_s), .clock = .awake } },
@@ -100,7 +100,7 @@ pub fn load(arena: Allocator, io: Io, fd: i32) !State {
 /// Only returns if exec failed.
 pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Auth.Choice, env: *const std.process.Environ.Map) !void {
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ exe, "--cinnamon-reload", try std.fmt.allocPrint(arena, "{d}", .{fd}) });
+    try argv.appendSlice(arena, &.{ exe, "--sairen-reload", try std.fmt.allocPrint(arena, "{d}", .{fd}) });
     if (launch.provider) |v| try argv.appendSlice(arena, &.{ "--provider", v });
     if (launch.model) |v| try argv.appendSlice(arena, &.{ "--model", v });
     if (launch.base_url) |v| try argv.appendSlice(arena, &.{ "--base-url", v });

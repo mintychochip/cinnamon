@@ -43,21 +43,21 @@ jobs:
       - run: zig build test
       # An explicit target keeps the runner's CPU features out of the binary.
       - run: zig build --release=small -Dtarget=${{ matrix.target }}
-      - run: zig-out/bin/cmn --version
+      - run: zig-out/bin/srn --version
       # The binary embeds these icon sets, and their licenses ask for the notice.
       - run: cat src/tui/icons/README.md src/ui/logos/README.md > THIRD_PARTY_NOTICES.md
       # Every installed binary, so the archive matches a source build.
       - run: |
-          tar -czf cinnamon-${{ matrix.platform }}.tar.gz -C zig-out/bin cinnamon cmn cinnamon-vfs \
+          tar -czf sairen-${{ matrix.platform }}.tar.gz -C zig-out/bin sairen srn sairen-vfs \
             -C "$PWD" LICENSE THIRD_PARTY_NOTICES.md
           for f in zig-out/bin/*; do
-            tar -tzf cinnamon-${{ matrix.platform }}.tar.gz | grep -qx "$(basename "$f")" ||
+            tar -tzf sairen-${{ matrix.platform }}.tar.gz | grep -qx "$(basename "$f")" ||
               { echo "archive is missing $(basename "$f")"; exit 1; }
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: cinnamon-${{ matrix.platform }}
-          path: cinnamon-${{ matrix.platform }}.tar.gz
+          name: sairen-${{ matrix.platform }}
+          path: sairen-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
 
   pack:
@@ -78,7 +78,7 @@ jobs:
       - name: Install the package and run it
         run: |
           npm install --global --prefix "$RUNNER_TEMP/npm" ./dist/*.tgz
-          "$RUNNER_TEMP/npm/bin/cmn" --version
+          "$RUNNER_TEMP/npm/bin/srn" --version
       - run: cd dist && sha256sum -- *.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:

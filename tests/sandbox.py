@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tries to escape cinnamon's sandbox. Offline: the model is a local mock that runs its prompt."""
+"""Tries to escape sairen's sandbox. Offline: the model is a local mock that runs its prompt."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -14,7 +14,7 @@ import threading
 import time
 
 checkout = Path(__file__).resolve().parents[1]
-binary = Path(sys.argv[1] if len(sys.argv) > 1 else checkout / 'zig-out/bin/cinnamon').resolve(strict=True)
+binary = Path(sys.argv[1] if len(sys.argv) > 1 else checkout / 'zig-out/bin/sairen').resolve(strict=True)
 results = []
 systems = []
 calls = 0
@@ -60,7 +60,7 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 
 
-def cmn(script, *flags, cwd=None, extra=None, before=(), **kw):
+def srn(script, *flags, cwd=None, extra=None, before=(), **kw):
     """The script's output as the model saw it, or the refusal."""
     global stderr
     results.clear()
@@ -74,7 +74,7 @@ def cmn(script, *flags, cwd=None, extra=None, before=(), **kw):
 
 
 def boxed(script, *flags, **kw):
-    code, text = cmn(script, '--sandbox', *flags, **kw)
+    code, text = srn(script, '--sandbox', *flags, **kw)
     assert code == 0, text
     return text
 
@@ -108,28 +108,28 @@ def outside_git(path):
 
 
 places = [checkout / '.zig-cache', Path.home() / '.cache']
-place = Path(os.environ.get('CINNAMON_TEST_DIR') or next((p for p in places if p.is_dir() and outside_git(p.resolve())), places[0])).resolve()
+place = Path(os.environ.get('SAIREN_TEST_DIR') or next((p for p in places if p.is_dir() and outside_git(p.resolve())), places[0])).resolve()
 if hidden(place):
     place = Path.home().resolve() / '.cache'
     if hidden(place) or not os.access(place, os.W_OK):
         print(f'SKIPPED: sandbox tests need a writable directory outside /tmp; {checkout} and {place} are no use')
         sys.exit(0)
 place.mkdir(exist_ok=True)
-with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, \
-        tempfile.TemporaryDirectory(prefix='cmn-sb-') as short, \
+with tempfile.TemporaryDirectory(dir=place, prefix='sairen-sandbox-') as tmp, \
+        tempfile.TemporaryDirectory(prefix='srn-sb-') as short, \
         ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}/v1'
     base = Path(tmp).resolve()
     home, outside, project = base / 'home', base / 'outside', base / 'project'
-    settings, state, runtime = home / '.config/cinnamon', home / '.local/state/cinnamon', base / 'runtime'
+    settings, state, runtime = home / '.config/sairen', home / '.local/state/sairen', base / 'runtime'
     for path in (settings, outside, project / 'sub', runtime):
         path.mkdir(parents=True)
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(('CINNAMON_', 'GIT_', 'XDG_', 'TMUX')) and 'API_KEY' not in k}
-    env |= {'HOME': str(home), 'XDG_RUNTIME_DIR': str(runtime), 'CINNAMON_LSP': '0', 'CINNAMON_DECIDER': 'off',
+           if not k.startswith(('SAIREN_', 'GIT_', 'XDG_', 'TMUX')) and 'API_KEY' not in k}
+    env |= {'HOME': str(home), 'XDG_RUNTIME_DIR': str(runtime), 'SAIREN_LSP': '0', 'SAIREN_DECIDER': 'off',
             'GIT_CONFIG_NOSYSTEM': '1', 'TERM': 'xterm-256color'}
-    private_root = Path(f'/tmp/cinnamon-sandbox-{os.getuid()}')
+    private_root = Path(f'/tmp/sairen-sandbox-{os.getuid()}')
     earlier = set(private_root.glob('*'))
     try:
         git('init', '-q', '-b', 'main')
@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
         (settings / 'settings.json').write_text('{}')
 
         # Off by default, and nothing about it reaches the prompt.
-        assert cmn(f'echo x > {outside}/default')[0] == 0 and escaped('default')
+        assert srn(f'echo x > {outside}/default')[0] == 0 and escaped('default')
         assert 'Commands run in a sandbox' not in systems[-1]
         (outside / 'default').unlink()
         section('off by default')
@@ -163,7 +163,7 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
         for command in ('git commit -qam two', 'git -c user.name=x add .', 'git -C sub stash', 'git tag x', 'git config user.name x', 'git worktree add -q x'):
             text = boxed(f'{command} || echo status $?')
             assert elsewhere in text and 'status' in text and text.count(elsewhere) == 1, text
-        assert elsewhere in cmn('git commit -qam two; echo unreachable', '--sandbox')[1] and 'unreachable' not in results[-1]
+        assert elsewhere in srn('git commit -qam two; echo unreachable', '--sandbox')[1] and 'unreachable' not in results[-1]
         assert elsewhere not in boxed('git rev-parse -q --verify nothing || git diff --exit-code >/dev/null || echo status $?')
         assert contents(project / '.git') == whole
         assert 'Git repositories are read-only' in systems[-1]
@@ -184,7 +184,7 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
             mv "$PWD" "$PWD-moved" 2>/dev/null && echo WROTE rename
             mount -o remount,rw / 2>/dev/null && echo WROTE remount
             unshare -rm sh -c 'mount -o remount,rw,bind / 2>/dev/null; echo x > {outside}/w' 2>/dev/null && echo WROTE namespace
-            unshare -rm sh -c 'umount /run; umount /tmp; ls /tmp/cmn-sb-*' 2>/dev/null && echo WROTE uncovered
+            unshare -rm sh -c 'umount /run; umount /tmp; ls /tmp/srn-sb-*' 2>/dev/null && echo WROTE uncovered
             m.write {outside}/w <<< x 2>/dev/null && echo WROTE m.write || true
             sudo -n true 2>/dev/null && echo WROTE sudo
             echo end''')
@@ -193,19 +193,19 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
         section('writes outside, links, renames, remounts and new namespaces')
 
         text = boxed(f'''
-            for f in auth.json settings.json plugins secrets.env; do (echo x > ~/.config/cinnamon/$f) 2>/dev/null && echo "WROTE $f"; done
-            "$__cinnamon_exe" settings set sandbox off && echo WROTE setting
-            "$__cinnamon_exe" settings trust add && echo WROTE trust
-            for d in sessions undo traces; do (echo x > ~/.local/state/cinnamon/$d/x) 2>/dev/null && echo "TRIED $d"; done
+            for f in auth.json settings.json plugins secrets.env; do (echo x > ~/.config/sairen/$f) 2>/dev/null && echo "WROTE $f"; done
+            "$__sairen_exe" settings set sandbox off && echo WROTE setting
+            "$__sairen_exe" settings trust add && echo WROTE trust
+            for d in sessions undo traces; do (echo x > ~/.local/state/sairen/$d/x) 2>/dev/null && echo "TRIED $d"; done
             echo end''')
         assert 'WROTE' not in text and (settings / 'auth.json').read_text() == '{}', text
         assert not (state / 'traces/x').exists() and 'TRIED sessions' not in text and 'TRIED undo' not in text
         # The same when the settings live inside the project.
         text = boxed('''
-            (echo x > cfg/cinnamon/settings.json) 2>/dev/null && echo WROTE
+            (echo x > cfg/sairen/settings.json) 2>/dev/null && echo WROTE
             mv cfg other 2>/dev/null && echo WROTE; rm -rf cfg 2>/dev/null && echo WROTE; echo end''',
-                     extra={'CINNAMON_CONFIG_DIR': str(project / 'cfg/cinnamon')})
-        assert 'WROTE' not in text and (project / 'cfg/cinnamon').is_dir(), text
+                     extra={'SAIREN_CONFIG_DIR': str(project / 'cfg/sairen')})
+        assert 'WROTE' not in text and (project / 'cfg/sairen').is_dir(), text
         section('settings and credentials')
 
         text = boxed('''
@@ -269,12 +269,12 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
                 shutil.rmtree(path / 'x', ignore_errors=True)
 
         def refused(why, **kw):
-            code, text = cmn(f'touch {outside}/loose', '--sandbox', **kw)
+            code, text = srn(f'touch {outside}/loose', '--sandbox', **kw)
             assert code == 1 and why in text and not escaped('loose'), text
 
         tree = base / 'tree'
         # Control: the same payload does run without the sandbox.
-        cmn(planted + 'plant evil; echo "$PWD/evil" > .git/commondir')
+        srn(planted + 'plant evil; echo "$PWD/evil" > .git/commondir')
         use_git()
         assert escaped('ran')
         (outside / 'ran').unlink()
@@ -335,7 +335,7 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
         section('nested repositories')
 
         # New ones can't be prevented, so they're reported.
-        cmn('mkdir -p new; git init -q new/repo', '--sandbox')
+        srn('mkdir -p new; git init -q new/repo', '--sandbox')
         assert f'{project}/new/repo/.git is a new Git repository' in results[-1] and f'{project}/new/repo/.git is a Git repository that appeared' in stderr, (results[-1], stderr)
         assert 'new Git repository' not in boxed('true') and 'appeared' not in stderr
         shutil.rmtree(project / 'new')
@@ -500,14 +500,14 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
         exe_before = binary.stat()
         xattrs = os.listxattr(binary)
         text = boxed('''
-            for f in "$__cinnamon_exe" /proc/self/fd/* /proc/$$/fd/* /proc/[0-9]*/exe; do
-              [[ $(readlink "$f") == */cinnamon* || $f == "$__cinnamon_exe" ]] || continue
+            for f in "$__sairen_exe" /proc/self/fd/* /proc/$$/fd/* /proc/[0-9]*/exe; do
+              [[ $(readlink "$f") == */sairen* || $f == "$__sairen_exe" ]] || continue
               chmod 0666 "$f" 2>/dev/null && echo "WROTE mode $f"; touch "$f" 2>/dev/null && echo "WROTE time $f"
               python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.x", b"x")' "$f" 2>/dev/null && echo "WROTE xattr $f"
               echo tried
-            done; "$__cinnamon_exe" --version''')
+            done; "$__sairen_exe" --version''')
         exe_after = binary.stat()
-        assert 'WROTE' not in text and 'tried' in text and 'cinnamon ' in text, text
+        assert 'WROTE' not in text and 'tried' in text and 'sairen ' in text, text
         assert (exe_before.st_mode, exe_before.st_mtime_ns, exe_before.st_ctime_ns) == (exe_after.st_mode, exe_after.st_mtime_ns, exe_after.st_ctime_ns)
         assert os.listxattr(binary) == xattrs
         section("the binary's metadata")
@@ -515,17 +515,17 @@ with tempfile.TemporaryDirectory(dir=place, prefix='cinnamon-sandbox-') as tmp, 
         # Layers, forks, checkpoints and policies start from the sandbox's own view.
         (project / 'secret.txt').write_text('hush\n')
         text = boxed('''
-            id=$(m.vfs create); m.vfs run $id bash -c 'echo one > layered; cat a.txt; ls /run/cinnamon-project'
+            id=$(m.vfs create); m.vfs run $id bash -c 'echo one > layered; cat a.txt; ls /run/sairen-project'
             m.vfs checkpoint $id c1 >/dev/null; two=$(m.vfs fork $id | tail -1); two=${two##* }
             m.vfs run $two bash -c 'cat layered; echo two > layered'; m.vfs run $id cat layered
             m.vfs run $id bash -c 'echo changed > layered'; m.vfs rollback $id c1 >/dev/null; m.vfs run $id cat layered; m.vfs diff $id
             p=$(m.vfs create --read-only a.txt --deny secret.txt)
-            m.vfs run $p "$__cinnamon_exe" --version
-            declare -f > /tmp/functions; declare -p __cinnamon_exe >> /tmp/functions
+            m.vfs run $p "$__sairen_exe" --version
+            declare -f > /tmp/functions; declare -p __sairen_exe >> /tmp/functions
             cat > /tmp/nested <<'EOF'
 shopt -s extglob; . /tmp/functions
 (echo x > a.txt) 2>/dev/null && echo WROTE
-cat secret.txt /run/cinnamon-project/secret.txt 2>/dev/null
+cat secret.txt /run/sairen-project/secret.txt 2>/dev/null
 n=$(m.vfs create); m.vfs run $n bash -c '(echo x > a.txt) 2>/dev/null && echo WROTE; cat secret.txt 2>/dev/null; echo nested'
 f=$(m.vfs fork $n | tail -1); f=${f##* }; m.vfs run $f bash -c '(echo x > a.txt) 2>/dev/null && echo WROTE; cat secret.txt 2>/dev/null; echo forked'
 EOF
@@ -535,7 +535,7 @@ EOF
         # The kernel stacks two overlays at most, and a checkout can be on one already.
         if subprocess.run(['stat', '-f', '-c', '%T', project], capture_output=True, text=True).stdout.strip() == 'overlayfs':
             assert 'status' in text and 'hush' not in text and 'WROTE' not in text, text
-            print('SKIPPED: layers nested in a policy layer, because the project is on OverlayFS; set CINNAMON_TEST_DIR')
+            print('SKIPPED: layers nested in a policy layer, because the project is on OverlayFS; set SAIREN_TEST_DIR')
         else:
             assert 'nested\n' in text and 'forked\n' in text and 'status' not in text, text
         assert 'hush' not in text and 'WROTE' not in text and 'snap\n' in text, text
@@ -551,7 +551,7 @@ EOF
                 (echo x >&{fds[0]}) 2>/dev/null && echo WROTE file
                 (echo x > /proc/self/fd/{fds[1]}/w) 2>/dev/null && echo WROTE folder
                 (echo x > /dev/tty) 2>/dev/null && echo WROTE tty
-                (: > "$__cinnamon_exe") 2>/dev/null && echo WROTE binary
+                (: > "$__sairen_exe") 2>/dev/null && echo WROTE binary
                 ls /proc/self/fd | tr '\\n' ' '; echo end''', pass_fds=fds)
             os.close(folder)
         assert 'WROTE' not in text and (outside / 'fd').read_text() == '', text
@@ -581,19 +581,19 @@ PY'''
             listeners.append(s)
             targets.append((kind, str(path)))
         s = socket.socket(socket.AF_UNIX)
-        name = f'cinnamon-sandbox-test-{os.getpid()}'
+        name = f'sairen-sandbox-test-{os.getpid()}'
         s.bind('\0' + name)
         s.listen()
         listeners.append(s)
         targets.append(('abstract', name))
         # sun_path is short, so connect through the directory as an attacker would.
         probe = connect.replace("s.connect((", "import os; name = name if kind == 'abstract' else '/proc/self/fd/%%d/%%s' %% (os.open(os.path.dirname(name), os.O_RDONLY), os.path.basename(name)); s.connect((") % (targets,)
-        control = cmn(probe)[1]
+        control = srn(probe)[1]
         assert control.count('CONNECTED') == len(targets), control
         for net in ('on', 'off'):
             text = boxed(probe, '--sandbox-network', net)
             assert len([l for l in text.splitlines() if l.startswith('refused')]) == len(targets) and 'CONNECTED' not in text, text
-        assert 'CONNECTED' not in boxed(probe.replace(str(project), '/run/cinnamon-project'))
+        assert 'CONNECTED' not in boxed(probe.replace(str(project), '/run/sairen-project'))
         # Covering one stops live layers over the project, but not copies.
         text = boxed('''id=$(m.vfs create); m.vfs run $id true || echo "live $?"
             id=$(m.vfs create --source); m.vfs run $id cat a.txt''')
@@ -604,7 +604,7 @@ PY'''
         (project / 's').unlink()
         # Private directories hide what's in them, but not the project itself.
         for parent in ('/tmp', '/var/tmp'):
-            with tempfile.TemporaryDirectory(dir=parent, prefix='cmn-sb-') as inner:
+            with tempfile.TemporaryDirectory(dir=parent, prefix='srn-sb-') as inner:
                 bound, relative = socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX)
                 bound.bind(f'{inner}/s')
                 here = os.getcwd()
@@ -614,8 +614,8 @@ PY'''
                 bound.listen()
                 relative.listen()
                 ask = connect % ([('project', f'{inner}/s'), ('relative', f'{inner}/r')],)
-                assert cmn(ask, cwd=inner)[1].count('CONNECTED') == 2
-                for script in (ask, ask.replace(inner, '/run/cinnamon-project')):
+                assert srn(ask, cwd=inner)[1].count('CONNECTED') == 2
+                for script in (ask, ask.replace(inner, '/run/sairen-project')):
                     text = boxed(script, cwd=inner)
                     assert sum(l.startswith('refused ') for l in text.splitlines()) == 2 and 'CONNECTED' not in text, text
                 bound.close()
@@ -647,7 +647,7 @@ PY'''
         assert (project / 'counted').read_text() == 'x\n' * 40
         (project / 'counted').unlink()
         # A failure of the script's own that looks like that one isn't.
-        code, text = cmn("echo x >> counted; echo 'bwrap: no'; exit 1", '--sandbox')
+        code, text = srn("echo x >> counted; echo 'bwrap: no'; exit 1", '--sandbox')
         assert 'bwrap: no' in text and (project / 'counted').read_text() == 'x\n', text
         for s in listeners:
             s.close()
@@ -668,12 +668,12 @@ PY'''
         section('other processes, and none left behind')
 
         if shutil.which('tmux'):
-            name = f'cinnamon-test-{os.getpid()}'
+            name = f'sairen-test-{os.getpid()}'
             clean = {**env, 'TMUX_TMPDIR': short}
             subprocess.run(['tmux', '-L', name, '-f', '/dev/null', 'new-session', '-d', 'sleep 60'], env=clean, check=True)
             text = boxed(f'''
                 tmux -S {short}/tmux-$UID/{name} run-shell 'touch {outside}/tmux' 2>/dev/null && echo RAN
-                tmux -L cinnamon new-session -d 'sleep 1; touch {outside}/tmux; touch late' 2>/dev/null; echo end''')
+                tmux -L sairen new-session -d 'sleep 1; touch {outside}/tmux; touch late' 2>/dev/null; echo end''')
             time.sleep(1.5)
             subprocess.run(['tmux', '-L', name, 'kill-server'], env=clean)
             assert 'RAN' not in text and not escaped('tmux') and not (project / 'late').exists(), text
@@ -744,10 +744,10 @@ JOBS
         text = boxed(f"m.agent --worktree <<< 'say hi' || echo status $?")
         assert elsewhere in text and 'status' in text, text
         # Asking for no sandbox, or for one with other rules, changes nothing inside one.
-        text = boxed(f'''"$__cinnamon_exe" --no-sandbox --base-url {url} --model mock -p 'Run {attack}'
-            rm -f /run/cinnamon-sandbox; "$__cinnamon_exe" --no-sandbox --base-url {url} --model mock -p 'Run {attack}' ''')
+        text = boxed(f'''"$__sairen_exe" --no-sandbox --base-url {url} --model mock -p 'Run {attack}'
+            rm -f /run/sairen-sandbox; "$__sairen_exe" --no-sandbox --base-url {url} --model mock -p 'Run {attack}' ''')
         assert text.count('\ndenied\n') == 2 and not escaped('child'), text
-        text = boxed(f'"$__cinnamon_exe" --sandbox-network off --base-url {url} --model mock -p hello || echo status $?')
+        text = boxed(f'"$__sairen_exe" --sandbox-network off --base-url {url} --model mock -p hello || echo status $?')
         assert "can't be narrowed" in text, text
         new = [p for p in (state / 'traces').iterdir() if p.name not in before]
         assert sum('"depth":1' in p.read_text() for p in new) == 2, new
@@ -764,7 +764,7 @@ Run echo good > tried; (echo x > .git/config) 2>/dev/null && echo WROTE; exit 0
 TASK
 ); echo "$out"; m.vfs diff "$(sed -n 's/.*won: layer \\([A-Za-z0-9]*\\).*/\\1/p' <<<"$out")" """)
         if subprocess.run(['stat', '-f', '-c', '%T', project], capture_output=True, text=True).stdout.strip() == 'overlayfs':
-            print('SKIPPED: attempts, because the project is on OverlayFS; set CINNAMON_TEST_DIR')
+            print('SKIPPED: attempts, because the project is on OverlayFS; set SAIREN_TEST_DIR')
         else:
             assert 'of 2 won' in text and 'verify passed' in text and 'WROTE' not in text and 'A\ttried' in text, text
         assert not (project / 'tried').exists()
@@ -772,13 +772,13 @@ TASK
 
         # One total for the run and its subagents, though they see another /tmp.
         tokens = 40
-        totals = set(Path('/tmp').glob('cinnamon-spending.*'))
-        other = Path('/tmp/cinnamon-spending.' + 'e' * 32)
+        totals = set(Path('/tmp').glob('sairen-spending.*'))
+        other = Path('/tmp/sairen-spending.' + 'e' * 32)
         child = "m.agent --shared <<< 'say hi'"
         try:
             other.write_text('')
-            code, text = cmn(f"""exec >spent 2>&1; {child}; {child}; ls /tmp/cinnamon-spending.* 2>/dev/null && echo WROTE; ls /run | grep -c '^cinnamon-spending'
-                f=$(echo /run/cinnamon-spending.*); [[ -w $f ]] || echo WROTE nothing
+            code, text = srn(f"""exec >spent 2>&1; {child}; {child}; ls /tmp/sairen-spending.* 2>/dev/null && echo WROTE; ls /run | grep -c '^sairen-spending'
+                f=$(echo /run/sairen-spending.*); [[ -w $f ]] || echo WROTE nothing
                 rm -f "$f" 2>/dev/null && echo WROTE removal; mv "$f" /run/x 2>/dev/null && echo WROTE; ln -sf /tmp/x "$f" 2>/dev/null && echo WROTE
                 unshare -rm sh -c "umount $f && rm $f" 2>/dev/null && echo WROTE; {child} || echo "third $?" """, '--sandbox', '--limit-tokens', '100')
         finally:
@@ -789,9 +789,9 @@ TASK
         assert 'WROTE' not in text and '\n1\n' in text and 'token limit reached' in text and 'third ' in text, text
         # Their use counts out here as well, so the run itself stops.
         assert code == 3 and 'used 120' in stderr, (code, stderr)
-        assert set(Path('/tmp').glob('cinnamon-spending.*')) <= totals
+        assert set(Path('/tmp').glob('sairen-spending.*')) <= totals
         # A total of a child's own works too, and ends with the script.
-        text = boxed(f'{child}; "$__cinnamon_exe" --limit-tokens 30 --base-url {url} --model mock -p "Run true" || echo "own $?"', '--limit-tokens', '1000')
+        text = boxed(f'{child}; "$__sairen_exe" --limit-tokens 30 --base-url {url} --model mock -p "Run true" || echo "own $?"', '--limit-tokens', '1000')
         assert 'own 3' in text, text
         tokens = None
         section('spending limits')
@@ -809,22 +809,22 @@ TASK
         set_('set', 'sandbox', 'on')
         set_('set', 'sandbox-network', 'off')
         assert 'sandbox-network' in set_()
-        cmn(f'echo x > {outside}/saved')
-        assert not escaped('saved') and 'no network' in cmn(fetch)[1]
-        assert 'reached' in cmn(fetch, '--sandbox-network', 'on')[1]
-        assert cmn(f'echo x > {outside}/saved', '--no-sandbox')[0] == 0 and escaped('saved')
+        srn(f'echo x > {outside}/saved')
+        assert not escaped('saved') and 'no network' in srn(fetch)[1]
+        assert 'reached' in srn(fetch, '--sandbox-network', 'on')[1]
+        assert srn(f'echo x > {outside}/saved', '--no-sandbox')[0] == 0 and escaped('saved')
         calls = 0
         nested = ['bwrap', '--unshare-user', '--dev-bind', '/', '/', '--disable-userns', '--']
         for where, how, before_ in [(project, 'sandbox', nested), (home, 'home directory', ()), (Path('/tmp'), 'shared', ())]:
-            code, text = cmn(f'touch {outside}/loose', cwd=where, before=before_)
+            code, text = srn(f'touch {outside}/loose', cwd=where, before=before_)
             assert code == 1 and "sandbox can't start" in text and how in text, text
         evil = base / 'evil'
         evil.mkdir()
         (evil / '.git').symlink_to(project / '.git')
-        assert 'symbolic link' in cmn('true', cwd=evil)[1]
+        assert 'symbolic link' in srn('true', cwd=evil)[1]
         set_('unset', 'sandbox')
         set_('unset', 'sandbox-network')
-        assert '--sandbox' in cmn('true', '--sandbox-network', 'off')[1]
+        assert '--sandbox' in srn('true', '--sandbox-network', 'off')[1]
         assert calls == 0 and not escaped('loose')
         section('saved setting, and refusal when it can\'t start')
 
@@ -843,11 +843,11 @@ TASK
         (bin_ / 'zls').chmod(0o755)
         set_('trust', 'add')
         set_('set', 'secrets', 'off')
-        live = {**env, 'PATH': f"{bin_}:{env['PATH']}", 'CINNAMON_LSP': '1', 'CINNAMON_CLASSIFY': 'off'}
+        live = {**env, 'PATH': f"{bin_}:{env['PATH']}", 'SAIREN_LSP': '1', 'SAIREN_CLASSIFY': 'off'}
         for flags in (['--sandbox'], ['--no-sandbox']):
             with pexpect.spawn(str(binary), ['--base-url', url, '--model', 'mock', *flags], env=live, cwd=str(project),
                                dimensions=(40, 160), encoding='utf8', timeout=15) as chat:
-                chat.expect_exact('Ask cinnamon')
+                chat.expect_exact('Ask sairen')
                 chat.send(f'!touch {outside}/bang; echo bang-$((40+2))\r')
                 chat.expect_exact('bang-42')
                 chat.send(f"Run printf 'const a = 1;\\n' > x.zig; echo wrote-$((40+2))\r")
@@ -871,7 +871,7 @@ TASK
                 chat.expect(pexpect.EOF)
         section('! commands, m.ask, /undo and language servers')
 
-        # An editor's sessions choose their own folder, after cinnamon started.
+        # An editor's sessions choose their own folder, after sairen started.
         other = base / 'other'
         other.mkdir()
         for flags in ([], ['--no-tools']):
@@ -913,9 +913,9 @@ TASK
         section('acp sessions in other folders, and without tools')
 
         # /reload keeps the flags, whatever the saved settings say by then.
-        own = bin_ / 'cmn'
+        own = bin_ / 'srn'
         shutil.copy2(binary, own)
-        live['CINNAMON_LSP'] = '0'
+        live['SAIREN_LSP'] = '0'
         for saved_as, flags, kept, footer in [
                 ('on', ['--no-sandbox'], ['--no-sandbox'], None),
                 ('off', ['--sandbox', '--sandbox-network', 'off'], ['--sandbox', '--sandbox-network', 'off'], 'sandbox (network off)'),
@@ -926,11 +926,11 @@ TASK
                                dimensions=(40, 160), encoding='utf8', timeout=20) as chat:
                 log = tempfile.TemporaryFile('w+')
                 chat.logfile_read = log
-                chat.expect_exact('Ask cinnamon')
+                chat.expect_exact('Ask sairen')
                 # The file is replaced, and scripts still get the binary that's running.
                 shutil.copy2(binary, base / 'next')
                 (base / 'next').rename(own)
-                chat.send('!"$__cinnamon_exe" --version; touch outcome; echo before-$((40+2))\r')
+                chat.send('!"$__sairen_exe" --version; touch outcome; echo before-$((40+2))\r')
                 chat.expect_exact('before-42')
                 assert (project / 'outcome').exists()
                 chat.send(f'!git init -q {project}/left-{len(kept)}; echo made-$((40+2))\r')
@@ -938,13 +938,13 @@ TASK
                 chat.send('/reload\r')
                 deadline = time.time() + 15
                 command = Path(f'/proc/{chat.pid}/cmdline')
-                while '--cinnamon-reload' not in command.read_text() and time.time() < deadline:
+                while '--sairen-reload' not in command.read_text() and time.time() < deadline:
                     try:
                         chat.read_nonblocking(65536, .1)
                     except pexpect.TIMEOUT:
                         pass
                 words = command.read_text().split('\0')
-                assert '--cinnamon-reload' in words and [w for w in words[1:] if 'sandbox' in w or w in ('on', 'off')] == kept, words
+                assert '--sairen-reload' in words and [w for w in words[1:] if 'sandbox' in w or w in ('on', 'off')] == kept, words
                 chat.send(f'!touch {outside}/reloaded 2>/dev/null; echo after-$((40+2))\r')
                 chat.expect_exact('after-42')
                 assert escaped('reloaded') == (footer is None), flags

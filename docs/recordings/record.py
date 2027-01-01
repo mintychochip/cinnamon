@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Drive a real cinnamon session and render it to GIFs for the README.
+"""Drive a real sairen session and render it to GIFs for the README.
 
-Usage: python3 docs/recordings/record.py path/to/cinnamon [--out DIR]
+Usage: python3 docs/recordings/record.py path/to/sairen [--out DIR]
 
-Needs tmux, ffmpeg, Pillow, fontTools and JetBrains Mono Nerd Font (or CINNAMON_FONT).
+Needs tmux, ffmpeg, Pillow, fontTools and JetBrains Mono Nerd Font (or SAIREN_FONT).
 It calls the model you're signed in to. The project and session history
 are temporary; the folder is trusted for the run, then removed again.
 """
@@ -90,8 +90,8 @@ def checkout(cart, stock, charge):
 
 
 class Session:
-    def __init__(self, cinnamon, root):
-        self.root, self.sock, self.frames = root, f'cinnamon-rec-{os.getpid()}', []
+    def __init__(self, sairen, root):
+        self.root, self.sock, self.frames = root, f'sairen-rec-{os.getpid()}', []
         self.speed = 1.0
         project = root / 'shop'
         project.mkdir()
@@ -101,22 +101,22 @@ class Session:
         subprocess.run([*git, 'init', '-q', '-b', 'main'], check=True)
         subprocess.run([*git, 'add', '.'], check=True)
         subprocess.run([*git, 'commit', '-q', '-m', 'shop'], check=True)
-        # A parent cinnamon's task and trace variables must not leak into the demo.
+        # A parent sairen's task and trace variables must not leak into the demo.
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith('CINNAMON_') and k not in ('TMUX', 'TMUX_PANE', 'TERM_PROGRAM', 'NO_COLOR')
-                    or k == 'CINNAMON_CONFIG_DIR'}
-        self.env |= {'XDG_STATE_HOME': str(root / 'state'), 'CINNAMON_CHRISTMAS': '0', 'CINNAMON_MOUSE': '0',
+                    if not k.startswith('SAIREN_') and k not in ('TMUX', 'TMUX_PANE', 'TERM_PROGRAM', 'NO_COLOR')
+                    or k == 'SAIREN_CONFIG_DIR'}
+        self.env |= {'XDG_STATE_HOME': str(root / 'state'), 'SAIREN_CHRISTMAS': '0', 'SAIREN_MOUSE': '0',
                      'COLORTERM': 'truecolor', 'PYTHONDONTWRITEBYTECODE': '1'}
-        self.cinnamon, self.project = cinnamon, project
+        self.sairen, self.project = sairen, project
         self.trust('add')
-        inner = f'unset TMUX TMUX_PANE TERM_PROGRAM; TERM=xterm-256color exec {shlex.quote(str(cinnamon))}'
+        inner = f'unset TMUX TMUX_PANE TERM_PROGRAM; TERM=xterm-256color exec {shlex.quote(str(sairen))}'
         subprocess.run(['tmux', '-L', self.sock, '-f', '/dev/null', 'new-session', '-d', '-s', 'rec',
                         '-x', str(COLS), '-y', str(ROWS), '-c', str(project), 'sh', '-c', inner],
                        env=self.env, check=True)
         self.tmux('set', '-g', 'status', 'off')
 
     def trust(self, action):
-        subprocess.run([self.cinnamon, 'settings', 'trust', action], cwd=self.project, env=self.env,
+        subprocess.run([self.sairen, 'settings', 'trust', action], cwd=self.project, env=self.env,
                        check=True, stdout=subprocess.DEVNULL)
 
     def tmux(self, *args):
@@ -212,7 +212,7 @@ TOKEN = re.compile(r'\x1b\[([\d;:]*)m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[^
 
 class Renderer:
     def __init__(self):
-        path = os.environ.get('CINNAMON_FONT')
+        path = os.environ.get('SAIREN_FONT')
         find = lambda q: subprocess.check_output(['fc-match', '-f', '%{file}', q], text=True)
         paths = [path or find('JetBrainsMono Nerd Font Mono:style=Regular'),
                  find('JetBrainsMono Nerd Font Mono:style=Bold')]
@@ -334,10 +334,10 @@ def encode(frames, path, renderer, tail=3.0, still=1.6):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('cinnamon', type=Path)
-    parser.add_argument('--out', type=Path, default=Path(__file__).parent)
+    parser.add_argument('sairen', type=Path)
+    parser.add_argument('--out', type=Path, default=Path(__file__).parents[1] / 'public' / 'recordings')
     args = parser.parse_args()
-    root = Path(tempfile.mkdtemp(prefix='cinnamon-demo-'))
+    root = Path(tempfile.mkdtemp(prefix='sairen-demo-'))
     takes = {}
     s = None
 
@@ -354,7 +354,7 @@ def main():
         print(f'===== {name}\n{s.text()}', flush=True)
 
     try:
-        s = Session(args.cinnamon.resolve(), root)
+        s = Session(args.sairen.resolve(), root)
         s.settle(1.5)
         s.take()
         s.hold(1)

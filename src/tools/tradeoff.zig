@@ -1588,7 +1588,7 @@ fn writeParetoSvg(
     };
     const m: SvgMap = .{ .left = left, .top = top, .pw = pw, .ph = ph, .x_lo = x_lo, .x_hi = x_hi, .y_lo = y_lo, .y_hi = y_hi };
 
-    // Exact 1-col x 2-half-block-row cell coordinates so Cinnamon's cell-mode
+    // Exact 1-col x 2-half-block-row cell coordinates so Sairen's cell-mode
     // SVG renderer keeps every stroke crisp and every glyph collision-free.
     try out.print(arena, "\n```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {d} {d:.0}\">\n", .{ w, h });
 
@@ -2309,7 +2309,7 @@ fn writeParetoObj(
     }
 
     // 5. Write header comment, vertex-colored vertices, and 1-indexed triangles.
-    try out.appendSlice(arena, "# Cinnamon m.tradeoff 3D Pareto frontier mesh\n");
+    try out.appendSlice(arena, "# Sairen m.tradeoff 3D Pareto frontier mesh\n");
     try out.appendSlice(arena, "# axes: ");
     const axis_metrics = [3]Metric{ mx, my, mz };
     const axis_labels = [3][]const u8{ "X", "Y", "Z" };

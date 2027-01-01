@@ -1,4 +1,4 @@
-//! User defaults in `settings.json`, shared by startup, `cmn settings`,
+//! User defaults in `settings.json`, shared by startup, `srn settings`,
 //! and `/settings`. Credentials deliberately stay in `auth.json`.
 
 const std = @import("std");
@@ -181,7 +181,7 @@ const Value = union(enum) {
     }
 };
 
-/// The role cinnamon starts in. It isn't stored with the other roles: the
+/// The role sairen starts in. It isn't stored with the other roles: the
 /// saved provider or endpoint, model, mode and thinking are default.
 pub const default_role = "default";
 
@@ -199,7 +199,7 @@ pub const Role = struct {
     description: ?[]const u8 = null,
     /// Instructions added to the subagent's own system prompt.
     prompt: ?[]const u8 = null,
-    /// Ships with cinnamon and isn't in the settings file.
+    /// Ships with sairen and isn't in the settings file.
     builtin: bool = false,
 
     /// No model of its own: `pick.zig` chooses one when it's launched.
@@ -290,7 +290,7 @@ pub const Settings = struct {
     classify_provider: ?[]const u8 = null,
     classify_model: ?[]const u8 = null,
     /// Keys this version doesn't know, kept intact across writes so a
-    /// newer cinnamon's settings survive an older binary editing one value.
+    /// newer sairen's settings survive an older binary editing one value.
     extra: std.json.ObjectMap = .empty,
     /// Parsed from the `roles` object, whose raw form stays in `extra` so
     /// fields from another version survive a write.
@@ -472,7 +472,7 @@ pub const Settings = struct {
 
     pub fn setRole(s: *Settings, role: Role) !void {
         if (eql(role.name, default_role))
-            return s.fail("default is the model cinnamon starts on; change provider and model, or pick it in /settings roles", .{});
+            return s.fail("default is the model sairen starts on; change provider and model, or pick it in /settings roles", .{});
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
@@ -509,7 +509,7 @@ pub const Settings = struct {
         if (eql(name, default_role)) {
             // Only an ignored entry from before can be cleared here.
             if (!roles.orderedRemove(name))
-                return s.fail("default is the model cinnamon starts on, so it can't be removed", .{});
+                return s.fail("default is the model sairen starts on, so it can't be removed", .{});
             try s.extra.put(s.arena, "roles", .{ .object = roles });
             try s.save();
             return true;
@@ -525,11 +525,11 @@ pub const Settings = struct {
         return true;
     }
 
-    /// Puts a role that ships with cinnamon back the way it came.
+    /// Puts a role that ships with sairen back the way it came.
     fn resetRole(s: *Settings, name: []const u8) !void {
         if (eql(name, default_role))
-            return s.fail("default is the model cinnamon starts on, so there's no shipped one to go back to", .{});
-        if (builtinRole(name) == null) return s.fail("\"{s}\" doesn't ship with cinnamon, so there's no default to go back to", .{shown(name)});
+            return s.fail("default is the model sairen starts on, so there's no shipped one to go back to", .{});
+        if (builtinRole(name) == null) return s.fail("\"{s}\" doesn't ship with sairen, so there's no default to go back to", .{shown(name)});
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
@@ -766,7 +766,7 @@ pub const Settings = struct {
         switch (key) {
             .provider => {
                 if (auth.find(text) == null)
-                    return s.fail("unknown provider \"{s}\"; run cmn providers", .{shown(text)});
+                    return s.fail("unknown provider \"{s}\"; run srn providers", .{shown(text)});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .model => {
@@ -813,7 +813,7 @@ pub const Settings = struct {
             },
             .classify_provider => {
                 if (auth.find(text) == null)
-                    return s.fail("unknown provider \"{s}\"; run cmn providers", .{shown(text)});
+                    return s.fail("unknown provider \"{s}\"; run srn providers", .{shown(text)});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .classify_model => {
@@ -845,12 +845,12 @@ pub const Settings = struct {
     /// subagents, which receive their parent's exact selection, unaffected.
     pub fn choose(s: *const Settings, launch: auth.Auth.Choice) auth.Auth.Choice {
         if (launch.provider != null or launch.base_url != null) return launch;
-        if (s.env.get("CINNAMON_PROVIDER") != null or s.env.get("CINNAMON_BASE_URL") != null) return launch;
+        if (s.env.get("SAIREN_PROVIDER") != null or s.env.get("SAIREN_BASE_URL") != null) return launch;
         var result = launch;
-        if (result.model == null and s.env.get("CINNAMON_MODEL") == null)
+        if (result.model == null and s.env.get("SAIREN_MODEL") == null)
             result.model = s.model;
-        if (result.mode == null and s.env.get("CINNAMON_MODE") == null) result.mode = s.mode;
-        if (result.thinking == null and s.env.get("CINNAMON_THINKING") == null) result.thinking = s.thinking;
+        if (result.mode == null and s.env.get("SAIREN_MODE") == null) result.mode = s.mode;
+        if (result.thinking == null and s.env.get("SAIREN_THINKING") == null) result.thinking = s.thinking;
         // Published levels only describe the model they were read for.
         if (result.model != null and s.model != null and eql(result.model.?, s.model.?)) result.thinking_levels = s.thinking_levels;
         result.provider = s.provider;
@@ -927,7 +927,7 @@ pub const Settings = struct {
     }
 
     fn skillsOverride(s: *const Settings) ?Skills {
-        return std.meta.stringToEnum(Skills, s.env.get("CINNAMON_SKILLS") orelse return null);
+        return std.meta.stringToEnum(Skills, s.env.get("SAIREN_SKILLS") orelse return null);
     }
 
     pub fn skillsChoice(s: *const Settings) Skills {
@@ -943,7 +943,7 @@ pub const Settings = struct {
     }
 
     fn classifyEnv(s: *const Settings) ?bool {
-        const flag = s.env.get("CINNAMON_CLASSIFY") orelse return null;
+        const flag = s.env.get("SAIREN_CLASSIFY") orelse return null;
         if (eql(flag, "1") or std.ascii.eqlIgnoreCase(flag, "on") or std.ascii.eqlIgnoreCase(flag, "true")) return true;
         if (eql(flag, "0") or std.ascii.eqlIgnoreCase(flag, "off") or std.ascii.eqlIgnoreCase(flag, "false")) return false;
         return null;
@@ -954,18 +954,18 @@ pub const Settings = struct {
     }
 
     pub fn classifyProvider(s: *const Settings) []const u8 {
-        return s.env.get("CINNAMON_CLASSIFY_PROVIDER") orelse s.classify_provider orelse "";
+        return s.env.get("SAIREN_CLASSIFY_PROVIDER") orelse s.classify_provider orelse "";
     }
 
     pub fn classifyModel(s: *const Settings) []const u8 {
-        return s.env.get("CINNAMON_CLASSIFY_MODEL") orelse s.classify_model orelse "";
+        return s.env.get("SAIREN_CLASSIFY_MODEL") orelse s.classify_model orelse "";
     }
 
     fn christmasOverride(s: *const Settings) ?bool {
         return switch (s.christmas) {
             .on => true,
             .off => false,
-            .auto => if (s.env.get("CINNAMON_CHRISTMAS")) |value| if (eql(value, "1")) true else if (eql(value, "0")) false else null else null,
+            .auto => if (s.env.get("SAIREN_CHRISTMAS")) |value| if (eql(value, "1")) true else if (eql(value, "0")) false else null else null,
         };
     }
 
@@ -974,30 +974,30 @@ pub const Settings = struct {
     }
 
     pub fn deciderValue(s: *const Settings) []const u8 {
-        if (s.env.get("CINNAMON_DECIDER")) |value| return value;
+        if (s.env.get("SAIREN_DECIDER")) |value| return value;
         return s.decider orelse "auto";
     }
 
     pub fn traceEnabled(s: *const Settings) bool {
-        if (s.env.get("CINNAMON_TRACE")) |value| return !std.mem.eql(u8, value, "0");
+        if (s.env.get("SAIREN_TRACE")) |value| return !std.mem.eql(u8, value, "0");
         return s.trace orelse true;
     }
 
     pub fn effective(s: *const Settings, key: Key) Effective {
-        const env_base = s.env.get("CINNAMON_BASE_URL");
-        const env_provider = s.env.get("CINNAMON_PROVIDER");
+        const env_base = s.env.get("SAIREN_BASE_URL");
+        const env_provider = s.env.get("SAIREN_PROVIDER");
         const custom = env_base != null or (env_provider == null and s.base_url != null);
         return switch (key) {
             .provider => if (env_base != null)
                 .{ .source = "custom endpoint" }
             else if (env_provider) |value|
-                .{ .value = shown(value), .source = "CINNAMON_PROVIDER" }
+                .{ .value = shown(value), .source = "SAIREN_PROVIDER" }
             else if (s.provider) |value|
                 .{ .value = value, .source = "saved" }
             else
                 .{ .source = if (custom) "custom endpoint" else "login default" },
-            .model => if (s.env.get("CINNAMON_MODEL")) |value|
-                .{ .value = shown(value), .source = "CINNAMON_MODEL" }
+            .model => if (s.env.get("SAIREN_MODEL")) |value|
+                .{ .value = shown(value), .source = "SAIREN_MODEL" }
             else if (env_base != null or env_provider != null)
                 .{ .source = if (s.model != null) "saved value ignored for this selection" else if (custom) "required for the custom endpoint" else "provider default" }
             else if (s.model) |value|
@@ -1005,9 +1005,9 @@ pub const Settings = struct {
             else
                 .{ .source = if (custom) "required for the custom endpoint" else "provider default" },
             .base_url => if (env_base) |value|
-                .{ .value = safeUrl(value) orelse "<private or invalid URL>", .source = "CINNAMON_BASE_URL" }
+                .{ .value = safeUrl(value) orelse "<private or invalid URL>", .source = "SAIREN_BASE_URL" }
             else if (env_provider != null)
-                .{ .source = if (s.base_url != null) "saved value ignored while CINNAMON_PROVIDER is set" else "provider default" }
+                .{ .source = if (s.base_url != null) "saved value ignored while SAIREN_PROVIDER is set" else "provider default" }
             else if (s.base_url) |value|
                 .{ .value = value, .source = "saved" }
             else
@@ -1016,24 +1016,24 @@ pub const Settings = struct {
                 .{ .value = @tagName(s.protocol.?), .source = "saved · custom only" }
             else
                 .{ .value = "chat", .source = "default · custom only" },
-            .mode => if (s.env.get("CINNAMON_MODE")) |value|
-                .{ .value = shown(value), .source = "CINNAMON_MODE" }
+            .mode => if (s.env.get("SAIREN_MODE")) |value|
+                .{ .value = shown(value), .source = "SAIREN_MODE" }
             else if (s.mode != null and (env_base != null or env_provider != null))
                 .{ .source = "saved value ignored for this selection" }
             else if (s.mode) |value|
                 .{ .value = value.name(), .source = "saved" }
             else
                 .{ .value = "none", .source = "provider default" },
-            .thinking => if (s.env.get("CINNAMON_THINKING")) |value|
-                .{ .value = shown(value), .source = "CINNAMON_THINKING" }
+            .thinking => if (s.env.get("SAIREN_THINKING")) |value|
+                .{ .value = shown(value), .source = "SAIREN_THINKING" }
             else if (s.thinking != null and (env_base != null or env_provider != null))
                 .{ .source = "saved value ignored for this selection" }
             else if (s.thinking) |value|
                 .{ .value = @tagName(value), .source = "saved" }
             else
                 .{ .value = "auto", .source = "provider default" },
-            .trace => if (s.env.get("CINNAMON_TRACE")) |value|
-                .{ .value = if (std.mem.eql(u8, value, "0")) "off" else "on", .source = "CINNAMON_TRACE" }
+            .trace => if (s.env.get("SAIREN_TRACE")) |value|
+                .{ .value = if (std.mem.eql(u8, value, "0")) "off" else "on", .source = "SAIREN_TRACE" }
             else if (s.trace) |on|
                 .{ .value = if (on) "on" else "off", .source = "saved" }
             else
@@ -1045,7 +1045,7 @@ pub const Settings = struct {
             .agy_approval => .{ .value = @tagName(s.agy_approval orelse .full), .source = if (s.agy_approval != null) "saved · Antigravity only" else "default · Antigravity only" },
             .skills => .{
                 .value = @tagName(s.skillsChoice()),
-                .source = if (s.skillsOverride() != null) "CINNAMON_SKILLS" else if (s.skills != null) "saved" else "default",
+                .source = if (s.skillsOverride() != null) "SAIREN_SKILLS" else if (s.skills != null) "saved" else "default",
             },
             .stats => .{
                 .value = if (s.statsEnabled()) "on" else "off",
@@ -1059,13 +1059,13 @@ pub const Settings = struct {
                 .value = if (s.notifyEnabled()) "on" else "off",
                 .source = if (s.notify != null) "saved · chat only" else "default · chat only",
             },
-            .decider => if (s.env.get("CINNAMON_DECIDER")) |value|
-                .{ .value = shown(value), .source = "CINNAMON_DECIDER" }
+            .decider => if (s.env.get("SAIREN_DECIDER")) |value|
+                .{ .value = shown(value), .source = "SAIREN_DECIDER" }
             else
                 .{ .value = s.decider orelse "auto", .source = if (s.decider != null) "saved" else "default · OpenCode Go jev-1.16 when signed in" },
             .christmas => .{
                 .value = if (s.christmasEnabled()) "on" else "off",
-                .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "CINNAMON_CHRISTMAS" else "default · December only",
+                .source = if (s.christmas != .auto) "saved · chat only" else if (s.christmasOverride() != null) "SAIREN_CHRISTMAS" else "default · December only",
             },
             .secrets => .{
                 .value = if (s.secretsHidden()) "on" else "off",
@@ -1093,15 +1093,15 @@ pub const Settings = struct {
             },
             .classify => .{
                 .value = if (s.classifyEnabled()) "on" else "off",
-                .source = if (s.classifyEnv() != null) "CINNAMON_CLASSIFY" else if (s.classify != null) "saved · chat only" else "default · chat only (on)",
+                .source = if (s.classifyEnv() != null) "SAIREN_CLASSIFY" else if (s.classify != null) "saved · chat only" else "default · chat only (on)",
             },
             .classify_provider => .{
                 .value = if (s.classifyProvider().len > 0) s.classifyProvider() else null,
-                .source = if (s.env.get("CINNAMON_CLASSIFY_PROVIDER") != null) "CINNAMON_CLASSIFY_PROVIDER" else if (s.classify_provider != null) "saved · chat only" else "default · active provider",
+                .source = if (s.env.get("SAIREN_CLASSIFY_PROVIDER") != null) "SAIREN_CLASSIFY_PROVIDER" else if (s.classify_provider != null) "saved · chat only" else "default · active provider",
             },
             .classify_model => .{
                 .value = if (s.classifyModel().len > 0) s.classifyModel() else null,
-                .source = if (s.env.get("CINNAMON_CLASSIFY_MODEL") != null) "CINNAMON_CLASSIFY_MODEL" else if (s.classify_model != null) "saved · chat only" else "default · active model",
+                .source = if (s.env.get("SAIREN_CLASSIFY_MODEL") != null) "SAIREN_CLASSIFY_MODEL" else if (s.classify_model != null) "saved · chat only" else "default · active model",
             },
             .theme => .{
                 .value = s.theme orelse themes.terminal_id,
@@ -1111,37 +1111,37 @@ pub const Settings = struct {
     }
 
     /// The catalog provider settings or the environment select, for the
-    /// marker in `cmn providers`. Null means a custom endpoint or the
+    /// marker in `srn providers`. Null means a custom endpoint or the
     /// login default decides.
     pub fn selectedProvider(s: *const Settings) ?[]const u8 {
-        if (s.env.get("CINNAMON_BASE_URL") != null) return null;
-        if (s.env.get("CINNAMON_PROVIDER")) |id| return id;
+        if (s.env.get("SAIREN_BASE_URL") != null) return null;
+        if (s.env.get("SAIREN_PROVIDER")) |id| return id;
         return s.provider;
     }
 
     pub fn customEndpoint(s: *const Settings) bool {
-        return s.env.get("CINNAMON_BASE_URL") != null or
-            (s.env.get("CINNAMON_PROVIDER") == null and s.base_url != null);
+        return s.env.get("SAIREN_BASE_URL") != null or
+            (s.env.get("SAIREN_PROVIDER") == null and s.base_url != null);
     }
 
     pub fn override(s: *const Settings, key: Key) ?[]const u8 {
-        const selection: ?[]const u8 = if (s.env.get("CINNAMON_BASE_URL") != null)
-            "CINNAMON_BASE_URL"
-        else if (s.env.get("CINNAMON_PROVIDER") != null)
-            "CINNAMON_PROVIDER"
+        const selection: ?[]const u8 = if (s.env.get("SAIREN_BASE_URL") != null)
+            "SAIREN_BASE_URL"
+        else if (s.env.get("SAIREN_PROVIDER") != null)
+            "SAIREN_PROVIDER"
         else
             null;
         return switch (key) {
             .provider, .base_url, .protocol => selection,
-            .model => if (s.env.get("CINNAMON_MODEL") != null) "CINNAMON_MODEL" else selection,
-            .mode => if (s.env.get("CINNAMON_MODE") != null) "CINNAMON_MODE" else selection,
-            .thinking => if (s.env.get("CINNAMON_THINKING") != null) "CINNAMON_THINKING" else selection,
-            .trace => if (s.env.get("CINNAMON_TRACE") != null) "CINNAMON_TRACE" else null,
-            .decider => if (s.env.get("CINNAMON_DECIDER") != null) "CINNAMON_DECIDER" else null,
-            .skills => if (s.skillsOverride() != null) "CINNAMON_SKILLS" else null,
-            .classify => if (s.classifyEnv() != null) "CINNAMON_CLASSIFY" else null,
-            .classify_provider => if (s.env.get("CINNAMON_CLASSIFY_PROVIDER") != null) "CINNAMON_CLASSIFY_PROVIDER" else null,
-            .classify_model => if (s.env.get("CINNAMON_CLASSIFY_MODEL") != null) "CINNAMON_CLASSIFY_MODEL" else null,
+            .model => if (s.env.get("SAIREN_MODEL") != null) "SAIREN_MODEL" else selection,
+            .mode => if (s.env.get("SAIREN_MODE") != null) "SAIREN_MODE" else selection,
+            .thinking => if (s.env.get("SAIREN_THINKING") != null) "SAIREN_THINKING" else selection,
+            .trace => if (s.env.get("SAIREN_TRACE") != null) "SAIREN_TRACE" else null,
+            .decider => if (s.env.get("SAIREN_DECIDER") != null) "SAIREN_DECIDER" else null,
+            .skills => if (s.skillsOverride() != null) "SAIREN_SKILLS" else null,
+            .classify => if (s.classifyEnv() != null) "SAIREN_CLASSIFY" else null,
+            .classify_provider => if (s.env.get("SAIREN_CLASSIFY_PROVIDER") != null) "SAIREN_CLASSIFY_PROVIDER" else null,
+            .classify_model => if (s.env.get("SAIREN_CLASSIFY_MODEL") != null) "SAIREN_CLASSIFY_MODEL" else null,
             .stats, .stats_input, .stats_output, .stats_rate, .stats_headers, .stats_footer, .stats_context, .notify, .secrets, .sandbox, .sandbox_network, .isolation, .agy_approval, .compaction, .theme, .christmas, .pet, .limit_tokens, .limit_cost, .hedge, .hedge_role, .hedge_after => null,
         };
     }
@@ -1222,7 +1222,7 @@ pub const Settings = struct {
             if (eql(value.text, default_role)) return s.fail("default is the model already running, so it can't be the fallback", .{});
             const role = for (s.roles.items) |role| {
                 if (eql(role.name, value.text)) break role;
-            } else return s.fail("no role \"{s}\"; add one with cmn settings role set {s} MODEL", .{ shown(value.text), shown(value.text) });
+            } else return s.fail("no role \"{s}\"; add one with srn settings role set {s} MODEL", .{ shown(value.text), shown(value.text) });
             if (role.auto()) return s.fail("role \"{s}\" picks its model when it's launched, so it can't be the fallback; give it a model first", .{shown(value.text)});
         }
         s.assign(key, value);
@@ -1383,8 +1383,8 @@ fn shown(text: []const u8) []const u8 {
     return if (displayable(text)) text else "<invalid>";
 }
 
-/// A custom endpoint cinnamon is willing to save or print. The key for one
-/// belongs in CINNAMON_API_KEY, never in the URL, where it would end up in
+/// A custom endpoint sairen is willing to save or print. The key for one
+/// belongs in SAIREN_API_KEY, never in the URL, where it would end up in
 /// the settings file and in every listing of it.
 pub fn safeUrl(text: []const u8) ?[]const u8 {
     if (!displayable(text) or std.mem.findScalar(u8, text, ' ') != null) return null;
@@ -1401,14 +1401,14 @@ const Ui = struct {
     err: *Io.Writer,
 
     fn problem(ui: Ui, message: []const u8, status: u8, hint: bool) !u8 {
-        try ui.err.print("cinnamon: {s}\n", .{message});
-        if (hint) try ui.err.writeAll("Try cmn settings --help.\n");
+        try ui.err.print("sairen: {s}\n", .{message});
+        if (hint) try ui.err.writeAll("Try srn settings --help.\n");
         try ui.err.flush();
         return status;
     }
 };
 
-/// `cmn settings [list|get <key>|set <key> <value>|unset <key>]`.
+/// `srn settings [list|get <key>|set <key> <value>|unset <key>]`.
 /// Chat gets the overlay in settings_overlay.zig instead of text.
 pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     const ui: Ui = .{ .out = out, .err = err };
@@ -1473,7 +1473,7 @@ pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Wri
         try out.flush();
         return 0;
     }
-    return ui.problem("usage: cmn settings [list] | get <key> | set <key> <value> | unset <key>", 2, true);
+    return ui.problem("usage: srn settings [list] | get <key> | set <key> <value> | unset <key>", 2, true);
 }
 
 /// The choice a subagent launches with once a role is laid over its
@@ -1482,7 +1482,7 @@ pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Wri
 pub fn roleChoice(role: Role, parent: auth.Auth.Choice) auth.Auth.Choice {
     var choice = if (movesEndpoint(role, parent)) auth.Auth.Choice{ .provider = role.provider } else parent;
     choice.model = role.model;
-    choice.mode = role.mode orelse .none;
+    choice.mode = role.mode orelse modes.defaultFor(choice.provider orelse "", role.model);
     choice.thinking = role.thinking orelse .auto;
     choice.thinking_levels = role.thinking_levels;
     return choice;
@@ -1494,7 +1494,7 @@ pub fn movesEndpoint(role: Role, parent: auth.Auth.Choice) bool {
     return parent.provider == null or !eql(parent.provider.?, id);
 }
 
-const role_usage = "usage: cmn settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--thinking LEVEL] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
+const role_usage = "usage: srn settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--thinking LEVEL] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
 
 fn roleCommand(s: *Settings, ui: Ui, args: []const []const u8) !u8 {
     if (args.len == 0 or (args.len == 1 and eql(args[0], "list"))) {
@@ -1562,9 +1562,9 @@ fn listRoles(s: *Settings, ui: Ui) !void {
     });
     if (s.effective(.mode).value) |mode| if (!eql(mode, "none")) try ui.out.print(", {s} mode", .{mode});
     if (s.effective(.thinking).value) |level| if (!eql(level, "auto")) try ui.out.print(", {s} thinking", .{level});
-    try ui.out.writeAll(") — what cinnamon starts on\n");
+    try ui.out.writeAll(") — what sairen starts on\n");
     if (s.roles.items.len == 0)
-        try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with cmn settings role set <name> --prompt TEXT.\n");
+        try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with srn settings role set <name> --prompt TEXT.\n");
     for (s.roles.items) |role| {
         try ui.out.print("role {s}: {s} ({s}", .{ role.name, role.model, role.provider orelse if (role.auto()) "any signed-in provider" else "parent's provider" });
         if (role.mode) |mode| try ui.out.print(", {s} mode", .{mode.name()});
@@ -1593,31 +1593,31 @@ fn list(s: *Settings, ui: Ui) !u8 {
         });
     }
     try listRoles(s, ui);
-    try ui.out.print("\nFile: {s}\nChange one with cmn settings set <key> <value>, or clear it with unset <key>.\n", .{s.path});
+    try ui.out.print("\nFile: {s}\nChange one with srn settings set <key> <value>, or clear it with unset <key>.\n", .{s.path});
     try ui.out.flush();
     return 0;
 }
 
 fn help(s: *Settings, ui: Ui) !u8 {
     try ui.out.writeAll(
-        \\Usage: cmn settings [list]
-        \\       cmn settings get <key>
-        \\       cmn settings set <key> <value>
-        \\       cmn settings unset <key>
-        \\       cmn settings trust [list|add|remove]   (add/remove the current folder)
-        \\       cmn settings role [list]
-        \\       cmn settings role set <name> [<model>] [--provider ID]
+        \\Usage: srn settings [list]
+        \\       srn settings get <key>
+        \\       srn settings set <key> <value>
+        \\       srn settings unset <key>
+        \\       srn settings trust [list|add|remove]   (add/remove the current folder)
+        \\       srn settings role [list]
+        \\       srn settings role set <name> [<model>] [--provider ID]
         \\                               [--mode MODE] [--thinking LEVEL] [--description TEXT]
         \\                               [--prompt TEXT]
-        \\       cmn settings role unset <name>
-        \\       cmn settings role reset <name>
+        \\       srn settings role unset <name>
+        \\       srn settings role reset <name>
         \\
-        \\  provider   catalog provider id (cmn providers)
+        \\  provider   catalog provider id (srn providers)
         \\  model      model name, saved for the current provider or endpoint
         \\  base-url   custom http(s) endpoint, replacing the provider
         \\  protocol   chat, anthropic, or responses, for a custom endpoint
-        \\  mode       inference mode for the current provider (cmn modes)
-        \\  thinking   how hard the saved model reasons (cmn thinking)
+        \\  mode       inference mode for the current provider (srn modes)
+        \\  thinking   how hard the saved model reasons (srn thinking)
         \\  trace      on or off
         \\  compaction  automatic context cleanup: auto, shake, compact, handoff, or off
         \\  sandbox    on or off: limit commands' writes to the project and /tmp
@@ -1647,16 +1647,16 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\             tokyo-night, nord, rose-pine, gruvbox-dark, one-dark,
         \\             solarized-dark, catppuccin-latte, or solarized-light
         \\
-        \\Default is the role cinnamon starts in, so provider, base-url, model
+        \\Default is the role sairen starts in, so provider, base-url, model
         \\mode and thinking above are default rather than a role you can set or remove.
         \\The other roles name a model that subagents can be given for one kind
         \\of work. Without --provider one runs on the endpoint of the agent
-        \\that starts it. Leave its model out and cinnamon picks one from its
+        \\that starts it. Leave its model out and sairen picks one from its
         \\description and prompt.
         \\
         \\Changing the provider or endpoint clears a model saved for the old
-        \\one. Flags and CINNAMON_PROVIDER, CINNAMON_MODEL, CINNAMON_BASE_URL,
-        \\CINNAMON_MODE, CINNAMON_THINKING and CINNAMON_TRACE win over saved values for one run. Keys and other
+        \\one. Flags and SAIREN_PROVIDER, SAIREN_MODEL, SAIREN_BASE_URL,
+        \\SAIREN_MODE, SAIREN_THINKING and SAIREN_TRACE win over saved values for one run. Keys and other
         \\credentials aren't settings; they stay in the environment or the
         \\credential file.
         \\
@@ -1690,7 +1690,7 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
     const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path});
-    try env.put("CINNAMON_CONFIG_DIR", dir);
+    try env.put("SAIREN_CONFIG_DIR", dir);
     var s = try Settings.init(alloc, std.testing.io, &env);
 
     try s.load();
@@ -1764,10 +1764,10 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
         try again.load();
         try std.testing.expectEqual(choice, again.skills.?);
     }
-    try env.put("CINNAMON_SKILLS", "all");
+    try env.put("SAIREN_SKILLS", "all");
     try std.testing.expect(again.skillsChoice() == .all and again.skills == .off);
-    try std.testing.expectEqualStrings("CINNAMON_SKILLS", again.effective(.skills).source);
-    _ = env.swapRemove("CINNAMON_SKILLS");
+    try std.testing.expectEqualStrings("SAIREN_SKILLS", again.effective(.skills).source);
+    _ = env.swapRemove("SAIREN_SKILLS");
     try std.testing.expect((try again.unset(.skills)).existed and again.skillsChoice() == .project);
     try std.testing.expectEqualStrings("auto", again.effective(.compaction).value.?);
     try std.testing.expectError(error.Settings, again.setText(.compaction, "unknown"));
@@ -1799,13 +1799,13 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     try std.testing.expectEqualStrings("off", again.savedValue(.notify).?);
     try std.testing.expect((try again.unset(.notify)).existed and again.notifyEnabled());
     try std.testing.expectError(error.Settings, again.setText(.christmas, "maybe"));
-    try env.put("CINNAMON_CHRISTMAS", "1");
+    try env.put("SAIREN_CHRISTMAS", "1");
     try std.testing.expect(again.christmasEnabled());
     _ = try again.setText(.christmas, "off");
     try again.load();
     try std.testing.expectEqual(Christmas.off, again.christmas);
     try std.testing.expect(!again.christmasEnabled());
-    try env.put("CINNAMON_CHRISTMAS", "0");
+    try env.put("SAIREN_CHRISTMAS", "0");
     _ = try again.setText(.christmas, "on");
     try again.load();
     try std.testing.expect(again.christmasEnabled());
@@ -1821,7 +1821,7 @@ test "settings persist, keep unknown keys, and reject invalid files intact" {
     _ = try again.setText(.christmas, "auto");
     try again.load();
     try std.testing.expect(again.savedValue(.christmas) == null and !again.christmasEnabled());
-    try env.put("CINNAMON_CHRISTMAS", "1");
+    try env.put("SAIREN_CHRISTMAS", "1");
     _ = try again.setText(.christmas, "off");
     try std.testing.expect((try again.unset(.christmas)).existed);
     try std.testing.expect(again.christmasEnabled());
@@ -1870,9 +1870,9 @@ test "flags and environment beat saved settings as a whole selection" {
     choice = s.choose(.{ .protocol = .anthropic });
     try std.testing.expectEqual(auth.Protocol.anthropic, choice.protocol.?);
 
-    try env.put("CINNAMON_PROVIDER", "nvidia");
-    try env.put("CINNAMON_MODEL", "env-model");
-    try env.put("CINNAMON_TRACE", "1");
+    try env.put("SAIREN_PROVIDER", "nvidia");
+    try env.put("SAIREN_MODEL", "env-model");
+    try env.put("SAIREN_TRACE", "1");
     choice = s.choose(.{});
     try std.testing.expect(choice.provider == null and choice.base_url == null and choice.model == null);
     try std.testing.expect(s.traceEnabled());
@@ -1885,7 +1885,7 @@ test "roles round-trip, and replace the parent's choice without mixing endpoints
     defer arena.deinit();
     const alloc = arena.allocator();
     var env = std.process.Environ.Map.init(alloc);
-    try env.put("CINNAMON_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
+    try env.put("SAIREN_CONFIG_DIR", try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/config", .{tmp.sub_path}));
     var s = try Settings.init(alloc, std.testing.io, &env);
     try s.load();
     // The built-in roles need no file, can be replaced or turned off, and
@@ -1965,7 +1965,7 @@ test "classify settings persist, validate, and yield to environment overrides" {
     const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena.allocator());
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
-    try env.put("CINNAMON_CONFIG_DIR", try std.fs.path.join(arena.allocator(), &.{ base, "config" }));
+    try env.put("SAIREN_CONFIG_DIR", try std.fs.path.join(arena.allocator(), &.{ base, "config" }));
 
     var s = try Settings.init(arena.allocator(), std.testing.io, &env);
     try s.load();
@@ -1989,19 +1989,19 @@ test "classify settings persist, validate, and yield to environment overrides" {
     try std.testing.expectError(error.Settings, s.setText(.classify_provider, "no-such-provider"));
     try std.testing.expectError(error.Settings, s.setText(.classify_model, " padded "));
 
-    try env.put("CINNAMON_CLASSIFY", "0");
-    try env.put("CINNAMON_CLASSIFY_MODEL", "override-model");
+    try env.put("SAIREN_CLASSIFY", "0");
+    try env.put("SAIREN_CLASSIFY_MODEL", "override-model");
     try std.testing.expect(!s.classifyEnabled());
     try std.testing.expectEqualStrings("override-model", s.classifyModel());
-    try std.testing.expectEqualStrings("CINNAMON_CLASSIFY", s.effective(.classify).source);
+    try std.testing.expectEqualStrings("SAIREN_CLASSIFY", s.effective(.classify).source);
 
-    try env.put("CINNAMON_DECIDER", "off");
+    try env.put("SAIREN_DECIDER", "off");
     try std.testing.expectEqualStrings("off", s.deciderValue());
-    try std.testing.expectEqualStrings("CINNAMON_DECIDER", s.effective(.decider).source);
-    _ = env.swapRemove("CINNAMON_DECIDER");
+    try std.testing.expectEqualStrings("SAIREN_DECIDER", s.effective(.decider).source);
+    _ = env.swapRemove("SAIREN_DECIDER");
 
-    _ = env.swapRemove("CINNAMON_CLASSIFY");
-    _ = env.swapRemove("CINNAMON_CLASSIFY_MODEL");
+    _ = env.swapRemove("SAIREN_CLASSIFY");
+    _ = env.swapRemove("SAIREN_CLASSIFY_MODEL");
     try std.testing.expect((try s.unset(.classify)).existed);
     try std.testing.expect((try s.unset(.classify_provider)).existed);
     try std.testing.expect((try s.unset(.classify_model)).existed);

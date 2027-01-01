@@ -48,17 +48,17 @@ def counted(counter, name, check):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cinnamon').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
     with tempfile.TemporaryDirectory() as scratch, \
             HTTPServer(('127.0.0.1', 0), Recorder) as server:
         root = Path(scratch)
-        env = dict(HOME=str(root), CINNAMON_CONFIG_DIR=str(root / 'config'),
+        env = dict(HOME=str(root), SAIREN_CONFIG_DIR=str(root / 'config'),
                    XDG_STATE_HOME=str(root / 'state'), XDG_CACHE_HOME=str(root / 'cache'),
                    XDG_RUNTIME_DIR=str(root), PATH=os.environ['PATH'],
                    GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
-                   CINNAMON_HARNESS='verify', GOFLAGS='-mod=mod', GOPROXY='off',
+                   SAIREN_HARNESS='verify', GOFLAGS='-mod=mod', GOPROXY='off',
                    GOCACHE=str(root / 'gocache'), GOPATH=str(root / 'gopath'),
-                   CINNAMON_DECIDER='off', CINNAMON_CLASSIFY='off')
+                   SAIREN_DECIDER='off', SAIREN_CLASSIFY='off')
 
         def git(cwd, *args):
             subprocess.run(['git', '-C', str(cwd), '-c', 'user.name=A',
@@ -176,7 +176,7 @@ def main():
                                             '--model', 'mock-1'],
                                    env=goal_env, cwd=str(goal_repo), dimensions=(40, 160),
                                    encoding='utf8', timeout=20) as proc:
-                    proc.expect_exact('Ask cinnamon')
+                    proc.expect_exact('Ask sairen')
                     proc.send('/goal --verify Check calc\r')
                     proc.expect_exact('Goal paused: no passing verification')
                     proc.send('/eval\r')
