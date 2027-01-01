@@ -45,7 +45,7 @@ pub fn sniff(bytes: []const u8) ?Kind {
     return null;
 }
 
-fn oversized(bytes: []const u8) bool {
+pub fn oversized(bytes: []const u8) bool {
     if (sniff(bytes) != .png or bytes.len < 24) return false;
     return std.mem.readInt(u32, bytes[16..20], .big) > max_side or
         std.mem.readInt(u32, bytes[20..24], .big) > max_side;

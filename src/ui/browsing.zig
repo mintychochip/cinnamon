@@ -22,6 +22,7 @@ pub const Op = enum {
     changes,
     click,
     type,
+    capture,
     key,
     wait,
     shot,
@@ -37,6 +38,7 @@ pub const Op = enum {
             .changes => .{ .doing = "checking what changed", .did = "checked what changed", .plain = "check what changed" },
             .click => .{ .doing = "clicking", .did = "clicked", .plain = "click" },
             .type => .{ .doing = "typing in", .did = "typed in", .plain = "type in" },
+            .capture => .{ .doing = "capturing a key for", .did = "captured a key for", .plain = "capture a key for" },
             .key => .{ .doing = "pressing", .did = "pressed", .plain = "press" },
             .wait => .{ .doing = "waiting for", .did = "found", .plain = "find" },
             .shot => .{ .doing = "taking a screenshot", .did = "took a screenshot", .plain = "take a screenshot" },
@@ -67,11 +69,14 @@ pub const Action = struct {
     pub fn parse(arena: Allocator, args: []const []const u8) !?Action {
         const at: usize = if (args.len >= 3 and std.mem.eql(u8, args[0], "-t")) 2 else 0;
         if (args.len <= at) return null;
-        const op = std.meta.stringToEnum(Op, args[at]) orelse return null;
+        const op = if (std.mem.eql(u8, args[at], "capture-key"))
+            Op.capture
+        else
+            std.meta.stringToEnum(Op, args[at]) orelse return null;
         const first = if (args.len > at + 1) args[at + 1] else "";
         return .{ .op = op, .tab = if (at > 0) args[1] else "", .target = switch (op) {
             .open => place(first),
-            .key => first,
+            .key, .capture => first,
             .click, .type => target: {
                 const named = if (numbered(first)) try std.fmt.allocPrint(arena, "control {s}", .{first}) else try quoted(arena, first);
                 // Where the scope goes, past the text a type carries.
@@ -119,7 +124,7 @@ fn pageOf(op: Op, reply: []const u8) Page {
         if (!std.mem.startsWith(u8, second, "http://") and !std.mem.startsWith(u8, second, "https://")) return .{};
         return .{ .title = first, .place = place(second) };
     }
-    if (op == .eval or op == .changes or op == .shot or !std.mem.startsWith(u8, second, "tab ")) return .{};
+    if (op == .eval or op == .changes or op == .shot or op == .capture or !std.mem.startsWith(u8, second, "tab ")) return .{};
     const colon = std.mem.find(u8, second, ": ") orelse return .{};
     const about = second[colon + 2 ..];
     const space = std.mem.findScalarLast(u8, about, ' ') orelse return .{};
@@ -168,7 +173,7 @@ pub fn started(arena: Allocator, env: *const std.process.Environ.Map, action: Ac
 pub fn ended(arena: Allocator, env: *const std.process.Environ.Map, action: Action, ok: bool, reply: []const u8) void {
     const page: Page = if (ok) pageOf(action.op, reply) else .{};
     // These two failures can quote what was typed or run.
-    const secret = action.op == .type or action.op == .eval;
+    const secret = action.op == .type or action.op == .eval or action.op == .capture;
     const line = reply[0 .. std.mem.findScalar(u8, reply, '\n') orelse reply.len];
     const reason = if (ok or secret) "" else if (std.mem.startsWith(u8, line, "error: ")) line["error: ".len..] else line;
     report(arena, env, &.{
@@ -276,6 +281,12 @@ pub fn stop(b: *Browsing) void {
     b.waiting = 0;
 }
 
+pub fn activeCall(b: *const Browsing) ?struct { looks: bool, since: i64 } {
+    if (b.waiting == 0) return null;
+    const call = &b.calls[0];
+    return .{ .looks = call.op.looks(), .since = call.since };
+}
+
 pub fn rows(b: *const Browsing) usize {
     if (b.waiting == 0 and (b.last == null or b.closed)) return 0;
     return if (b.where.len > 0) 2 else 1;
@@ -309,13 +320,50 @@ fn state(b: *const Browsing, buf: []u8, now: i64) State {
     };
 }
 
+pub const globe_step_ms = 60;
+const globe_count = 12;
+
+fn globeFrames(comptime color: []const u8) [globe_count][]const u8 {
+    @setEvalBranchQuota(200_000);
+    var all: [globe_count][]const u8 = undefined;
+    for (&all, 0..) |*source, i| {
+        const phase = @as(f64, @floatFromInt(i)) / globe_count * std.math.pi;
+        const m1: u32 = @max(8, @as(u32, @intFromFloat(@round(@abs(@cos(phase)) * 200))));
+        const m2: u32 = @max(8, @as(u32, @intFromFloat(@round(@abs(@sin(phase)) * 200))));
+        source.* = std.fmt.comptimePrint(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 640\"><g fill=\"none\" stroke=\"{s}\">" ++
+                "<circle cx=\"270\" cy=\"320\" r=\"200\" stroke-width=\"30\"/>" ++
+                "<ellipse cx=\"270\" cy=\"320\" rx=\"{d}\" ry=\"200\" stroke-width=\"22\" stroke-opacity=\"0.88\"/>" ++
+                "<ellipse cx=\"270\" cy=\"320\" rx=\"{d}\" ry=\"200\" stroke-width=\"18\" stroke-opacity=\"0.42\"/>" ++
+                "<line x1=\"70\" y1=\"320\" x2=\"470\" y2=\"320\" stroke-width=\"22\"/>" ++
+                "<line x1=\"97\" y1=\"220\" x2=\"443\" y2=\"220\" stroke-width=\"16\" stroke-opacity=\"0.5\"/>" ++
+                "<line x1=\"97\" y1=\"420\" x2=\"443\" y2=\"420\" stroke-width=\"16\" stroke-opacity=\"0.5\"/>" ++
+                "</g></svg>",
+            .{ color, m1, m2 },
+        );
+    }
+    return all;
+}
+
+/// Wireframe globe frames: cyan when reading/looking, orange when acting.
+pub const read_frames: [globe_count][]const u8 = globeFrames("#5ccfe6");
+pub const act_frames: [globe_count][]const u8 = globeFrames("#e8825f");
+
+pub fn globeAt(elapsed: i64) usize {
+    return @intCast(@mod(@divFloor(elapsed, globe_step_ms), globe_count));
+}
+
 /// What it's doing, then where. With one row the address follows the
 /// action, and a narrow pane gives up the count, then the title.
-pub fn draw(b: *const Browsing, view: tui.View, x: usize, given: usize, now: i64) !void {
+pub fn draw(b: *const Browsing, view: tui.View, x: usize, given: usize, now: i64, picture: ?*tui.Picture) !void {
     if (given == 0 or b.rows() == 0 or view.cols <= x + 2) return;
     var buf: [512]u8 = undefined;
     const s = b.state(&buf, now);
-    _ = try view.text(x, 0, s.glyph, s.style);
+    if (b.waiting > 0 and picture != null) {
+        try picture.?.drawHeld(view.sub(x, 0, 2, 1), .{ .cols = 2, .rows = 1 });
+    } else {
+        _ = try view.text(x, 0, s.glyph, s.style);
+    }
     const body = x + 2;
     var side_buf: [64]u8 = undefined;
     const side = b.aside(&side_buf, now);
@@ -431,4 +479,24 @@ test "a browser panel follows calls, tabs, failures and the script's end" {
     try testing.expectEqualStrings("3 steps · 1 failed", b.settle(&buf).?.text);
     for ([_][]const u8{ "", "x", "1", "1\t0", "1\t0\tstart", "1\t0\tstart\tnope\t\t", "1\t0\tdone\topen\t\t" }) |bad|
         try testing.expect(!b.apply(bad, 0));
+}
+
+test "browser globe frames animate cleanly in cyan and orange" {
+    const testing = std.testing;
+    var pictures = tui.Pictures.init(testing.allocator, true);
+    defer pictures.deinit();
+    for ([_][]const []const u8{ &read_frames, &act_frames }) |set| {
+        for (set, 0..) |source, i| {
+            const now = (try pictures.icon(source)).?;
+            const next = (try pictures.icon(set[(i + 1) % globe_count])).?;
+            try testing.expect(!std.mem.eql(u8, now.raster.rgba, next.raster.rgba));
+            const r = now.raster;
+            for (0..r.height) |y| for (r.width * 9 / 10..r.width) |x| try testing.expectEqual(0, r.rgba[(y * r.width + x) * 4 + 3]);
+        }
+    }
+    try testing.expect(std.mem.find(u8, read_frames[0], "#5ccfe6") != null);
+    try testing.expect(std.mem.find(u8, act_frames[0], "#e8825f") != null);
+    try testing.expectEqual(0, globeAt(0));
+    try testing.expectEqual(1, globeAt(globe_step_ms));
+    try testing.expectEqual(0, globeAt(globe_step_ms * globe_count));
 }

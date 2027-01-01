@@ -30,7 +30,7 @@ pub const Config = struct {
     command: ?[]const []const u8 = null,
 
     pub fn fromEnv(env: *const std.process.Environ.Map) Config {
-        return fromSettings(false, "", "", env);
+        return fromSettings(true, "", "", env);
     }
 
     pub fn fromSettings(saved_on: bool, saved_provider: []const u8, saved_model: []const u8, env: *const std.process.Environ.Map) Config {
@@ -76,9 +76,15 @@ pub const Classifier = struct {
     /// Updated when the interactive session switches provider/model.
     active_provider: []const u8 = "",
     active_model: []const u8 = "",
+    /// The active session's resolved endpoint, so a custom base URL or
+    /// protocol reaches the classifier child too.
+    active_base: []const u8 = "",
+    active_protocol: []const u8 = "",
     child: ?std.process.Child = null,
     spawn_provider: std.ArrayList(u8) = .empty,
     spawn_model: std.ArrayList(u8) = .empty,
+    spawn_base: std.ArrayList(u8) = .empty,
+    spawn_protocol: std.ArrayList(u8) = .empty,
     stdout_buf: std.ArrayList(u8) = .empty,
     stderr_buf: std.ArrayList(u8) = .empty,
     stdout_closed: bool = false,
@@ -88,6 +94,9 @@ pub const Classifier = struct {
     system_sent: bool = false,
     failures: usize = 0,
     disabled: bool = false,
+    warning: ?[]const u8 = null,
+    warning_buf: [320]u8 = undefined,
+    warning_sent: bool = false,
     next_id: u64 = 1,
 
     pub fn init(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, config: Config) Classifier {
@@ -107,6 +116,8 @@ pub const Classifier = struct {
         c.stderr_buf.deinit(c.gpa);
         c.spawn_provider.deinit(c.gpa);
         c.spawn_model.deinit(c.gpa);
+        c.spawn_base.deinit(c.gpa);
+        c.spawn_protocol.deinit(c.gpa);
     }
 
     pub fn active(c: *const Classifier) bool {
@@ -115,6 +126,17 @@ pub const Classifier = struct {
 
     pub fn inFlight(c: *const Classifier) bool {
         return c.inflight != null or c.queue.items.len > 0;
+    }
+
+    pub fn takeWarning(c: *Classifier) ?[]const u8 {
+        if (c.warning_sent) return null;
+        const msg = c.warning orelse return null;
+        c.warning_sent = true;
+        return msg;
+    }
+
+    fn isClientOnlyProvider(id: []const u8) bool {
+        return std.mem.eql(u8, id, "antigravity") or std.mem.eql(u8, id, "muse-code") or std.mem.eql(u8, id, "mistral-vibe");
     }
 
     /// Reserve a correlation ID for an `execute` call even if the
@@ -128,6 +150,30 @@ pub const Classifier = struct {
     pub fn setActiveModel(c: *Classifier, provider: []const u8, model: []const u8) void {
         c.active_provider = provider;
         c.active_model = model;
+    }
+
+    pub fn setActiveEndpoint(c: *Classifier, base_url: []const u8, protocol: []const u8) void {
+        c.active_base = base_url;
+        c.active_protocol = protocol;
+    }
+
+    /// Applies the settings panel's classify toggle or provider/model change
+    /// to this session, instead of waiting for the next start.
+    pub fn applySettings(c: *Classifier, env: *const std.process.Environ.Map, saved_on: bool, provider: []const u8, model: []const u8) void {
+        const config = Config.fromSettings(saved_on, provider, model, env);
+        if (c.config.enabled == config.enabled and
+            std.mem.eql(u8, c.config.provider, config.provider) and
+            std.mem.eql(u8, c.config.model, config.model)) return;
+        c.config.enabled = config.enabled;
+        c.config.provider = config.provider;
+        c.config.model = config.model;
+        // Turning it back on, or naming a different provider or model,
+        // earns a fresh try after an earlier failure stopped it.
+        c.disabled = false;
+        c.failures = 0;
+        c.warning = null;
+        c.warning_sent = false;
+        if (!c.config.enabled and c.inflight == null) c.stopChild();
     }
 
     pub fn enqueueStart(c: *Classifier, id: u64, summary: []const u8, raw_args: []const u8) void {
@@ -181,12 +227,14 @@ pub const Classifier = struct {
                 }
             }
             if (c.stdout_closed) {
-                c.stopChild();
+                // The child's last words are still in stderr_buf until
+                // stopChild clears it, so note the failure first.
                 if (c.inflight) |req| {
                     c.inflight = null;
                     c.noteFailure();
                     out.append(arena, .{ .id = req.id, .phase = req.phase, .ok = false }) catch {};
                 }
+                c.stopChild();
             }
         }
         c.pumpSend();
@@ -202,16 +250,68 @@ pub const Classifier = struct {
         return c.active_model;
     }
 
+    /// The `--serve` argv for one classifier child. A session on a custom
+    /// endpoint passes its base URL and protocol, since `--provider custom`
+    /// is not a catalog id the child could resolve.
+    fn childArgs(c: *Classifier, provider: []const u8, model: []const u8, buf: *[16][]const u8) []const []const u8 {
+        var n: usize = 0;
+        buf[n] = @import("platform").ownExe();
+        n += 1;
+        buf[n] = "--serve";
+        n += 1;
+        buf[n] = "--json-object";
+        n += 1;
+        buf[n] = "--max-tokens";
+        n += 1;
+        buf[n] = "96";
+        n += 1;
+        if (provider.len > 0 and !std.mem.eql(u8, provider, "custom")) {
+            buf[n] = "--provider";
+            n += 1;
+            buf[n] = provider;
+            n += 1;
+        }
+        // A session launched with --base-url (or a saved custom endpoint)
+        // keeps its endpoint in the child; classify-provider overrides it.
+        if (c.config.provider.len == 0 and c.active_base.len > 0) {
+            buf[n] = "--base-url";
+            n += 1;
+            buf[n] = c.active_base;
+            n += 1;
+            if (c.active_protocol.len > 0) {
+                buf[n] = "--protocol";
+                n += 1;
+                buf[n] = c.active_protocol;
+                n += 1;
+            }
+        }
+        if (model.len > 0) {
+            buf[n] = "--model";
+            n += 1;
+            buf[n] = model;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
     fn ensureChild(c: *Classifier) bool {
         if (!c.active()) return false;
         const want_provider = c.desiredProvider();
         const want_model = c.desiredModel();
+        if (c.config.command == null and isClientOnlyProvider(want_provider)) {
+            c.disabled = true;
+            c.warning = "classify: this provider can't run headless without tools; set cmn settings set classify-provider <id> (and classify-model)";
+            return false;
+        }
         if (c.child != null) {
-            // Restart only between requests when the user switched models.
+            // Restart only between requests when the user switched models
+            // or the session's endpoint moved.
             if (c.inflight == null and
                 c.config.command == null and
                 (!std.mem.eql(u8, c.spawn_provider.items, want_provider) or
-                    !std.mem.eql(u8, c.spawn_model.items, want_model)))
+                    !std.mem.eql(u8, c.spawn_model.items, want_model) or
+                    !std.mem.eql(u8, c.spawn_base.items, c.active_base) or
+                    !std.mem.eql(u8, c.spawn_protocol.items, c.active_protocol)))
             {
                 c.stopChild();
             } else return true;
@@ -223,32 +323,7 @@ pub const Classifier = struct {
         child_env.put("CINNAMON_CLASSIFY", "0") catch {};
 
         var argv_buf: [16][]const u8 = undefined;
-        const argv: []const []const u8 = if (c.config.command) |cmd| cmd else blk: {
-            var n: usize = 0;
-            argv_buf[n] = @import("platform").ownExe();
-            n += 1;
-            argv_buf[n] = "--serve";
-            n += 1;
-            argv_buf[n] = "--json-object";
-            n += 1;
-            argv_buf[n] = "--max-tokens";
-            n += 1;
-            argv_buf[n] = "96";
-            n += 1;
-            if (want_provider.len > 0) {
-                argv_buf[n] = "--provider";
-                n += 1;
-                argv_buf[n] = want_provider;
-                n += 1;
-            }
-            if (want_model.len > 0) {
-                argv_buf[n] = "--model";
-                n += 1;
-                argv_buf[n] = want_model;
-                n += 1;
-            }
-            break :blk argv_buf[0..n];
-        };
+        const argv: []const []const u8 = if (c.config.command) |cmd| cmd else childArgs(c, want_provider, want_model, &argv_buf);
 
         c.child = std.process.spawn(c.io, .{
             .argv = argv,
@@ -270,11 +345,18 @@ pub const Classifier = struct {
         c.spawn_provider.appendSlice(c.gpa, want_provider) catch {};
         c.spawn_model.clearRetainingCapacity();
         c.spawn_model.appendSlice(c.gpa, want_model) catch {};
+        c.spawn_base.clearRetainingCapacity();
+        c.spawn_base.appendSlice(c.gpa, c.active_base) catch {};
+        c.spawn_protocol.clearRetainingCapacity();
+        c.spawn_protocol.appendSlice(c.gpa, c.active_protocol) catch {};
         return true;
     }
 
     fn stopChild(c: *Classifier) void {
         if (c.child) |*child| {
+            // The serve loop catches SIGTERM and waits on stdin, so TERM
+            // alone would leave kill() waiting forever for it.
+            if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
             child.kill(c.io);
             c.child = null;
         }
@@ -287,10 +369,29 @@ pub const Classifier = struct {
 
     fn noteFailure(c: *Classifier) void {
         c.failures += 1;
-        if (c.failures >= max_failures) c.disabled = true;
+        if (c.failures < max_failures or c.disabled) return;
+        c.disabled = true;
+        // Silence here would look like the feature never existed: name what
+        // the child said once, then stop asking.
+        const raw = std.mem.trim(u8, c.stderr_buf.items, " \t\r\n");
+        const line = std.mem.trim(u8, raw[0 .. std.mem.findScalar(u8, raw, '\n') orelse raw.len], " \t\r");
+        const said = clipHead(line, 200);
+        c.warning = if (said.len > 0)
+            std.fmt.bufPrint(&c.warning_buf, "classify: stopped after {d} failures: {s}", .{ max_failures, said }) catch
+                "classify: stopped after repeated failures; set classify-provider and classify-model, or turn classify off"
+        else
+            "classify: stopped after repeated failures; set classify-provider and classify-model, or turn classify off";
     }
 
     fn pumpSend(c: *Classifier) void {
+        if (!c.active()) {
+            // Turned off mid-session: drop what was waiting and let the
+            // child go once its current reply lands.
+            for (c.queue.items) |req| c.gpa.free(req.payload);
+            c.queue.clearRetainingCapacity();
+            if (c.inflight == null) c.stopChild();
+            return;
+        }
         if (c.inflight != null or c.queue.items.len == 0) return;
         if (!c.ensureChild()) {
             // Drain queued items when permanently disabled.
@@ -410,8 +511,8 @@ pub const Classifier = struct {
     }
 };
 
-/// Pulls the `script` (or `command`) string out of tool call JSON arguments,
-/// falling back to the raw trimmed text when not valid JSON.
+/// Pulls the `script`, `CommandLine`, or `command` string out of tool call
+/// JSON arguments, falling back to the raw trimmed text when not valid JSON.
 pub fn extractScript(arena: Allocator, raw_args: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, raw_args, " \t\r\n");
     if (trimmed.len == 0) return "";
@@ -419,10 +520,12 @@ pub fn extractScript(arena: Allocator, raw_args: []const u8) []const u8 {
     const Args = struct {
         script: ?[]const u8 = null,
         command: ?[]const u8 = null,
+        CommandLine: ?[]const u8 = null,
         query: ?[]const u8 = null,
     };
     const parsed = std.json.parseFromSliceLeaky(Args, arena, trimmed, .{ .ignore_unknown_fields = true }) catch return trimmed;
     if (parsed.script) |s| return std.mem.trim(u8, s, " \t\r\n");
+    if (parsed.CommandLine) |s| return std.mem.trim(u8, s, " \t\r\n");
     if (parsed.command) |s| return std.mem.trim(u8, s, " \t\r\n");
     if (parsed.query) |s| return std.mem.trim(u8, s, " \t\r\n");
     return trimmed;
@@ -577,8 +680,96 @@ test "extractScript unwraps JSON execute arguments" {
     const a = arena.allocator();
 
     try testing.expectEqualStrings("zig build test", extractScript(a, "{\"script\":\"zig build test\\n\"}"));
+    try testing.expectEqualStrings("git status", extractScript(a, "{\"CommandLine\":\"git status\"}"));
     try testing.expectEqualStrings("ls -la", extractScript(a, "{\"command\":\"ls -la\"}"));
     try testing.expectEqualStrings("raw text", extractScript(a, "raw text"));
+}
+
+test "client-only providers disable classifier with a warning instead of failing silently" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true });
+    defer c.deinit();
+    c.setActiveModel("antigravity", "gemini-helium");
+    c.enqueueStart(c.allocId(), "git log", "{\"CommandLine\":\"git log\"}");
+    try testing.expect(c.disabled);
+    const w = c.takeWarning().?;
+    try testing.expect(std.mem.find(u8, w, "classify-provider") != null);
+    try testing.expect(c.takeWarning() == null);
+}
+
+test "applySettings enables, disables and retries from the settings panel" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = false });
+    defer c.deinit();
+    c.disabled = true;
+    c.failures = max_failures;
+    c.warning = "classify: stopped";
+    c.warning_sent = true;
+
+    c.applySettings(&env, true, "groq", "fast-m");
+    try testing.expect(c.active());
+    try testing.expectEqualStrings("groq", c.config.provider);
+    try testing.expectEqualStrings("fast-m", c.config.model);
+    try testing.expect(c.takeWarning() == null);
+
+    c.applySettings(&env, false, "", "");
+    try testing.expect(!c.active());
+    c.config.enabled = true;
+    try testing.expect(c.inFlight() == false);
+}
+
+test "a custom endpoint reaches the classifier child instead of an unknown provider" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true });
+    defer c.deinit();
+    c.setActiveModel("custom", "mock-1");
+    c.setActiveEndpoint("http://127.0.0.1:9/v1", "anthropic");
+    var buf: [16][]const u8 = undefined;
+    const args = c.childArgs("custom", "mock-1", &buf);
+    try testing.expect(argAfter(args, "--provider") == null);
+    try testing.expectEqualStrings("http://127.0.0.1:9/v1", argAfter(args, "--base-url").?);
+    try testing.expectEqualStrings("anthropic", argAfter(args, "--protocol").?);
+
+    // A catalog session still names its provider, plus its resolved base.
+    c.setActiveModel("claude", "claude-sonnet-5-6");
+    c.setActiveEndpoint("https://api.anthropic.com/v1", "anthropic");
+    const catalog = c.childArgs("claude", "claude-sonnet-5-6", &buf);
+    try testing.expectEqualStrings("claude", argAfter(catalog, "--provider").?);
+    try testing.expectEqualStrings("https://api.anthropic.com/v1", argAfter(catalog, "--base-url").?);
+    // An explicit classify-provider replaces the session's endpoint.
+    c.config.provider = "groq";
+    const chosen = c.childArgs("groq", "fast-m", &buf);
+    try testing.expectEqualStrings("groq", argAfter(chosen, "--provider").?);
+    try testing.expect(argAfter(chosen, "--base-url") == null);
+}
+
+test "classifier warns once with the child's words after repeated failures" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    const mock = [_][]const u8{ "/bin/sh", "-c", "echo 'not signed in to claude: run cmn login claude' >&2; exit 1" };
+    var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .command = &mock });
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Result) = .empty;
+    for (0..max_failures) |_| {
+        const id = c.allocId();
+        c.enqueueStart(id, "ls", "{\"script\":\"ls\"}");
+        var tries: usize = 0;
+        while (results.items.len == 0 and tries < 200) : (tries += 1) {
+            c.poll(arena.allocator(), &results);
+            if (results.items.len == 0) c.poll(arena.allocator(), &results);
+            if (results.items.len == 0) try testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        _ = results.pop();
+    }
+    try testing.expect(c.disabled);
+    const warning = c.takeWarning().?;
+    try testing.expect(std.mem.find(u8, warning, "not signed in to claude") != null);
+    try testing.expect(c.takeWarning() == null);
 }
 
 test "build requests include phase, status, summary, and clipped tail" {
@@ -677,4 +868,9 @@ test "persistent classifier communicates with a mock --serve JSONL subprocess" {
     try testing.expect(results.items[0].ok);
     try testing.expectEqual(Phase.end, results.items[0].phase);
     try testing.expectEqualStrings("test-scene3d failed in python3", results.items[0].outcome);
+}
+
+fn argAfter(args: []const []const u8, flag: []const u8) ?[]const u8 {
+    for (args, 0..) |arg, i| if (std.mem.eql(u8, arg, flag)) return args[i + 1];
+    return null;
 }

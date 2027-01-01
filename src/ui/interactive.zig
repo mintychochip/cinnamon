@@ -58,7 +58,7 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .goal, .description = "Work until done; --verify checks or --review coverage" },
     .{ .action = .eval, .description = "Show current or last goal checks" },
     .{ .action = .verify, .description = "Check the last task or /verify TEXT without fixing it" },
-    .{ .action = .autoresearch, .description = "Improve a metric by experiments" },
+    .{ .action = .autoresearch, .description = "Improve metrics by experiments" },
     .{ .action = .todo, .description = "Hide or show the task panel" },
     .{ .action = .pin, .description = "Pin CAD, image or video: /pin PATH or stream URL" },
     .{ .action = .modeling, .description = "Live CAD: [view] PATH · tree, select, clips, play, section, diff" },
@@ -321,7 +321,10 @@ const Footer = struct {
             // A logo earns the model's display name; a custom endpoint
             // keeps its exact ID and still gets the celestial body.
             var name: ?[]const u8 = null;
-            if (agent.out.classifier) |c| c.setActiveModel(agent.config.id, agent.config.model);
+            if (agent.out.classifier) |c| {
+                c.setActiveModel(agent.config.id, agent.config.model);
+                c.setActiveEndpoint(agent.config.base_url, @tagName(agent.config.protocol));
+            }
             if (f.icon) |*icon| if (try icon.show(agent.config.id)) |shown| {
                 f.shown = shown;
                 name = try model_name.display(arena, agent.config.model);
@@ -431,20 +434,250 @@ test "provider Auto settles from echoed effort first, then streamed reasoning" {
     try std.testing.expectEqual(@as(?thinking.Level, .on), settledLevel(&.{ .off, .on }, null, 100000, 0));
 }
 
+/// Non-interrupting read-only panel shown over the composer while a turn
+/// runs (for `/usage`, `./usage`, `/context`, `./context`), so checking limits
+/// or context never blocks queued prompts, pauses `/goal`, or interrupts work.
+const InfoPanel = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    open: bool = false,
+    title: []const u8 = "",
+    text: []const u8 = "",
+    spans: []const tui.Span = &.{},
+    scroll: usize = 0,
+    total_rows: usize = 0,
+    page: usize = 1,
+    loader: ?plans.Loader = null,
+    io: ?std.Io = null,
+
+    fn init(gpa: Allocator) InfoPanel {
+        return .{ .gpa = gpa, .arena = .init(gpa) };
+    }
+
+    fn deinit(p: *InfoPanel) void {
+        p.stopLoader();
+        p.arena.deinit();
+    }
+
+    fn stopLoader(p: *InfoPanel) void {
+        if (p.loader) |*loader| {
+            loader.deinit(p.gpa, p.io.?);
+            p.loader = null;
+        }
+    }
+
+    fn close(p: *InfoPanel) void {
+        p.stopLoader();
+        p.open = false;
+        p.scroll = 0;
+        p.spans = &.{};
+        p.text = "";
+        _ = p.arena.reset(.free_all);
+    }
+
+    fn polling(p: *const InfoPanel) bool {
+        return p.open and p.loader != null and !p.loader.?.done;
+    }
+
+    fn openUsage(p: *InfoPanel, connection: *Connection, agent: *Agent) !void {
+        p.close();
+        p.title = "Usage";
+        p.io = agent.io;
+        const arena = p.arena.allocator();
+        const ids = try plans.signedIn(arena, &connection.auth.store, connection.auth.env, agent.config.id);
+        p.loader = try plans.Loader.start(p.gpa, agent.io, connection.auth.env, ids);
+        try p.renderPlans();
+        if (p.loader.?.done) p.stopLoader();
+        p.open = true;
+    }
+
+    fn renderPlans(p: *InfoPanel) !void {
+        const loader = &(p.loader orelse return);
+        var scratch: std.heap.ArenaAllocator = .init(p.gpa);
+        defer scratch.deinit();
+        var captured: Writer.Allocating = .init(p.gpa);
+        defer captured.deinit();
+        try usage.writePlans(scratch.allocator(), &captured.writer, loader.plans, plans.clock(p.io.?));
+        _ = p.arena.reset(.retain_capacity);
+        p.text = try p.arena.allocator().dupe(u8, std.mem.trim(u8, captured.written(), "\n"));
+        p.spans = try usage.spans(p.arena.allocator(), p.text);
+    }
+
+    fn openContext(p: *InfoPanel, connection: *Connection, agent: *Agent, width: usize) !void {
+        p.close();
+        p.title = "Context";
+        var scratch: std.heap.ArenaAllocator = .init(p.gpa);
+        defer scratch.deinit();
+        var captured: Writer.Allocating = .init(p.gpa);
+        defer captured.deinit();
+        if (agent.usesAgy() or agent.usesVibe()) {
+            try usage.writeAgy(scratch.allocator(), &captured.writer, agent.agy_context, agent.agy_window);
+        } else {
+            var context = try agent.contextUse(scratch.allocator());
+            context.window = connection.pollWindow(p.gpa, agent);
+            try usage.writeContext(scratch.allocator(), &captured.writer, context, width);
+        }
+        p.text = try p.arena.allocator().dupe(u8, std.mem.trim(u8, captured.written(), "\n"));
+        p.spans = try usage.spans(p.arena.allocator(), p.text);
+        p.open = true;
+    }
+
+    fn openEval(p: *InfoPanel, goal: *Goal, agent: *Agent) !void {
+        p.close();
+        p.title = "Eval";
+        const arena = p.arena.allocator();
+        if ((goal.state == .none and goal.evaluation.count == 0) or goal.kind != .goal) {
+            p.spans = try arena.dupe(tui.Span, &.{.{ .text = "  No current goal. Start one with /goal TEXT.", .style = dim }});
+        } else {
+            goal.evaluation.validate(agent.io);
+            const details = try goal.evaluationSummary(p.gpa);
+            defer p.gpa.free(details);
+            const owned = try arena.dupe(u8, std.mem.trimEnd(u8, details, "\n"));
+            p.spans = try arena.dupe(tui.Span, &.{
+                .{ .text = if (goal.state == .none) "  Last goal checks" else "  Goal checks", .style = command_style },
+                .{ .text = owned },
+            });
+        }
+        p.open = true;
+    }
+
+    fn openExtensions(p: *InfoPanel, agent: *Agent) !void {
+        p.close();
+        p.title = "Extensions";
+        const arena = p.arena.allocator();
+        const set = agent.plugins;
+        if (set.path.len == 0) {
+            p.spans = try arena.dupe(tui.Span, &.{.{ .text = "  Plugins are disabled for this session.", .style = dim }});
+        } else {
+            var listing: Writer.Allocating = .init(p.gpa);
+            defer listing.deinit();
+            _ = try @import("../config/plugins.zig").report(set, &listing.writer, &listing.writer);
+            var out: std.ArrayList(tui.Span) = .empty;
+            if (set.plugins.len > 0 or set.problems.len > 0) {
+                try out.append(arena, .{ .text = "  " });
+                try out.append(arena, .{ .text = set.path, .style = dim });
+                try out.append(arena, .{ .text = "\n" });
+            }
+            try out.append(arena, .{ .text = try arena.dupe(u8, std.mem.trimEnd(u8, listing.written(), "\n")) });
+            try out.append(arena, .{ .text = "\n  Use /reload to pick up changes.", .style = dim });
+            p.spans = out.items;
+        }
+        p.open = true;
+    }
+
+    fn openHelp(p: *InfoPanel, agent: *Agent) !void {
+        p.close();
+        p.title = "Help";
+        const arena = p.arena.allocator();
+        var out: std.ArrayList(tui.Span) = .empty;
+        for (choices[0..commands.len], 0..) |item, i| {
+            try out.append(arena, .{
+                .text = try std.fmt.allocPrint(arena, "{s}  {s:<10} ", .{ if (i > 0) "\n" else "", item.text }),
+                .style = command_style,
+            });
+            try out.append(arena, .{ .text = item.description });
+        }
+        try out.append(arena, .{ .text = help_notes, .style = dim });
+        if (agent.plugins.commands.len > 0) {
+            try out.append(arena, .{ .text = "\n\n  From plugins", .style = .{ .fg = tui.colors.heading, .bold = true } });
+            for (agent.plugins.commands) |cmd| {
+                try out.append(arena, .{ .text = "\n  /", .style = command_style });
+                try out.append(arena, .{ .text = cmd.name, .style = command_style });
+                try out.append(arena, .{ .text = "  " });
+                try out.append(arena, .{ .text = cmd.description });
+            }
+        }
+        p.spans = out.items;
+        p.open = true;
+    }
+
+    fn poll(p: *InfoPanel) !void {
+        if (!p.open) return;
+        const loader = &(p.loader orelse return);
+        if (try loader.poll(p.gpa, p.io.?)) {
+            try p.renderPlans();
+            if (loader.done) p.stopLoader();
+        }
+    }
+
+    fn handle(p: *InfoPanel, ev: tui.Event) void {
+        switch (ev) {
+            .timeout => p.poll() catch {},
+            .mouse => |m| if (m.action == .press) switch (m.button) {
+                .wheel_up => p.scroll -|= 3,
+                .wheel_down => p.scroll = @min(p.scroll + 3, p.total_rows -| p.page),
+                else => {},
+            },
+            .key => |key| switch (key.code) {
+                .escape, .enter => p.close(),
+                .up => p.scroll -|= 1,
+                .down => p.scroll = @min(p.scroll + 1, p.total_rows -| p.page),
+                .page_up => p.scroll -|= @max(1, p.page),
+                .page_down => p.scroll = @min(p.scroll + @max(1, p.page), p.total_rows -| p.page),
+                .home => p.scroll = 0,
+                .end => p.scroll = p.total_rows -| p.page,
+                .character => if (key.ctrl and key.char == 'c')
+                    p.close()
+                else if (!key.ctrl and !key.alt) switch (key.char) {
+                    'q' => p.close(),
+                    'k' => p.scroll -|= 1,
+                    'j' => p.scroll = @min(p.scroll + 1, p.total_rows -| p.page),
+                    else => {},
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn draw(p: *InfoPanel, canvas: *tui.Canvas, size: tui.Size) !tui.Position {
+        const cols = @max(1, size.cols);
+        const dim_style: tui.Style = .{ .dim = true };
+        const border_style: tui.Style = .{ .fg = tui.colors.accent };
+        if (size.rows < 5 or cols < 24) {
+            p.page = 1;
+            const frame = try canvas.begin(.{ .cols = cols, .rows = 1 });
+            _ = try tui.drawPreview(frame, if (p.polling()) "Usage · refreshing… (Esc close)" else p.title, .{ .bold = true });
+            return .{ .row = 0, .col = 0 };
+        }
+        const width = cols - 6;
+        p.total_rows = @max(1, tui.measureSpans(width, p.spans, .{ .wrap = .words }));
+        const max_body = @max(1, @min(size.rows -| 4, @max(4, size.rows / 2)));
+        p.page = @min(p.total_rows, max_body);
+        p.scroll = @min(p.scroll, p.total_rows -| p.page);
+        const frame = try canvas.begin(.{ .cols = cols, .rows = p.page + 4 });
+        const inner = try (tui.Panel{ .border = .rounded, .style = border_style }).draw(frame);
+        const content = inner.sub(2, 0, width, inner.rows);
+        const header = content.sub(0, 0, width, 1);
+        const used = try header.text(0, 0, p.title, .{ .bold = true });
+        if (p.polling() and width > used + 14) {
+            _ = try header.text(used, 0, " · refreshing…", dim_style);
+        }
+        _ = try tui.drawSpansAt(content.sub(0, 1, width, p.page), p.spans, .{ .wrap = .words }, p.scroll);
+        const footer = content.sub(0, inner.rows - 1, width, 1);
+        _ = try tui.drawPreview(footer, if (p.total_rows > p.page) "↑↓ scroll · Esc close" else "Esc close", dim_style);
+        return .{ .row = 0, .col = 0 };
+    }
+};
+
+const help_notes = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping wins and saving tradeoff versions.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while cinnamon works.\n  /model, /login and /settings open over the composer, even while cinnamon works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While cinnamon works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.";
+
 const ModalRouter = struct {
     settings: tui.Modal,
     overlay: *SettingsOverlay,
     connection: *Connection,
     agent: *Agent,
+    goal: *Goal,
     ed: *tui.Editor,
     out: *@import("output.zig").Output,
     footer: *Footer,
     picker: *sessions.Picker,
     undo: *undo_mod.Confirm,
     review: *Review,
+    info: *InfoPanel,
 
     fn modal(self: *ModalRouter) tui.Modal {
-        return .{ .ctx = self, .submit = submit, .active = active, .polling = polling, .event = event, .render = render };
+        return .{ .ctx = self, .submit = submit, .queue_submit = queueSubmit, .active = active, .polling = polling, .event = event, .render = render };
     }
 
     fn cast(ctx: *anyopaque) *ModalRouter {
@@ -453,12 +686,51 @@ const ModalRouter = struct {
 
     fn active(ctx: *anyopaque) bool {
         const self = cast(ctx);
-        return self.settings.active(self.settings.ctx) or self.picker.open or self.undo.open or self.review.open or self.out.questions.active();
+        return self.settings.active(self.settings.ctx) or self.picker.open or self.undo.open or self.review.open or self.info.open or self.out.questions.active();
     }
 
     fn polling(ctx: *anyopaque) bool {
-        const s = cast(ctx).settings;
-        return s.polling(s.ctx) or cast(ctx).review.polling();
+        const self = cast(ctx);
+        const s = self.settings;
+        return s.polling(s.ctx) or self.review.polling() or self.info.polling();
+    }
+
+    fn claimInfo(self: *ModalRouter, trimmed: []const u8) !bool {
+        const input = command(trimmed) orelse return false;
+        if (input != .known) return false;
+        if (std.mem.findAny(u8, trimmed, " \t") != null) return false;
+        switch (input.known) {
+            .usage => {
+                try self.info.openUsage(self.connection, self.agent);
+                return true;
+            },
+            .context => {
+                const cols = tui.size().usable();
+                try self.info.openContext(self.connection, self.agent, cols -| 6);
+                return true;
+            },
+            .eval => {
+                try self.info.openEval(self.goal, self.agent);
+                return true;
+            },
+            .extensions => {
+                try self.info.openExtensions(self.agent);
+                return true;
+            },
+            .help => {
+                try self.info.openHelp(self.agent);
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn queueSubmit(ctx: *anyopaque, text: []const u8) anyerror!bool {
+        // Side overlays and toggles (`/settings`, `/model`, `/login`, `/todo`,
+        // `/pin`, `/usage`, `/context`, `/help`, `/eval`, `/extensions`, ...)
+        // run immediately without interrupting the active prompt or blocking
+        // queued tasks; mutating commands like `/new` still return false here.
+        return submit(ctx, text);
     }
 
     fn submit(ctx: *anyopaque, text: []const u8) anyerror!bool {
@@ -482,6 +754,7 @@ const ModalRouter = struct {
                 _ = self.out.toggleTodo();
                 return true;
             }
+            if (try self.claimInfo(trimmed)) return true;
         }
         self.overlay.active_label = self.connection.label;
         const before = theme.current();
@@ -533,12 +806,18 @@ const ModalRouter = struct {
             if (!self.overlay.broken) {
                 self.out.setStats(self.overlay.saved.statsDisplay());
                 if (self.out.notifier) |n| try n.set(self.overlay.saved.notifyEnabled());
+                if (self.agent.out.classifier) |c| c.applySettings(
+                    self.connection.auth.env,
+                    self.overlay.saved.classifyEnabled(),
+                    self.overlay.saved.classifyProvider(),
+                    self.overlay.saved.classifyModel(),
+                );
             }
             try self.themeMoved(before);
             try self.settingsChanged();
             // Reconnecting reads AGENTS.md again, and what it has to say
             // about that belongs in the transcript behind the panel.
-            if (!s.active(s.ctx) and self.agent.rulesNoteWaiting()) self.ed.term.woken = true;
+            if (!s.active(s.ctx) and (self.agent.rulesNoteWaiting() or self.overlay.pending_prompt != null)) self.ed.term.woken = true;
             return;
         }
         if (self.picker.open) {
@@ -555,6 +834,10 @@ const ModalRouter = struct {
         if (self.review.open) {
             try self.review.handle(ev);
             if (self.review.chosen) self.ed.term.woken = true;
+            return;
+        }
+        if (self.info.open) {
+            self.info.handle(ev);
             return;
         }
         return self.out.questions.handle(ev);
@@ -600,6 +883,7 @@ const ModalRouter = struct {
         if (self.picker.open) return self.picker.draw(canvas, size);
         if (self.undo.open) return self.undo.draw(canvas, size);
         if (self.review.open) return self.review.draw(canvas, size);
+        if (self.info.open) return self.info.draw(canvas, size);
         return self.out.questions.draw(canvas, size);
     }
 };
@@ -772,14 +1056,14 @@ pub const Connection = struct {
     /// child does the request, so a silent endpoint costs a bounded wait
     /// rather than the session; a failed lookup is tried again next time.
     fn contextWindow(c: *Connection, gpa: Allocator, agent: *Agent) ?u64 {
-        if (agent.usesAgy()) return agent.agy_window;
+        if (agent.usesAgy() or agent.usesVibe()) return agent.agy_window;
         if (c.window_known or c.problem != null or c.renewing(agent)) return c.window;
         c.lookUpWindow(gpa, agent) catch {};
         return c.window;
     }
 
     fn pollWindow(c: *Connection, gpa: Allocator, agent: *Agent) ?u64 {
-        if (agent.usesAgy()) return agent.agy_window;
+        if (agent.usesAgy() or agent.usesVibe()) return agent.agy_window;
         if (c.window_known or c.problem != null or c.renewing(agent)) return c.window;
         if (!c.window_tried) {
             c.window_tried = true;
@@ -968,6 +1252,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     ));
     defer classifier.deinit();
     classifier.setActiveModel(agent.config.id, agent.config.model);
+    classifier.setActiveEndpoint(agent.config.base_url, @tagName(agent.config.protocol));
     agent.out.classifier = &classifier;
     defer agent.out.classifier = null;
     agent.before_tools = .{ .ctx = &history, .run = undo_mod.History.wait };
@@ -978,7 +1263,9 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     var layers: Review = .init(gpa, agent.io, connection.auth.env);
     defer layers.deinit();
     if (agent.inbox) |box| layers.me = box.id;
-    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers };
+    var info: InfoPanel = .init(gpa);
+    defer info.deinit();
+    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .goal = &goal, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers, .info = &info };
     ed.modal = router.modal();
     var thinking_cycle: ThinkingCycle = .{ .connection = connection, .agent = agent, .ed = &ed, .footer = &footer };
     ed.cycle = .{ .ctx = &thinking_cycle, .run = ThinkingCycle.run };
@@ -1263,6 +1550,17 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         agent.isolation = saved.isolation orelse .auto;
         _ = try agent.setSkills(saved.skillsChoice());
         if (settings.roles_changed and try agent.setRoles(try saved.rolesPrompt())) settings.roles_changed = false;
+        if (settings.takePendingPrompt()) |setup_prompt| {
+            defer gpa.free(setup_prompt);
+            if (!try connection.ready(agent, saved, &ed)) {
+                try footer.apply(&ed, connection, agent);
+                try connection.explain(&printer);
+                continue;
+            }
+            if (agent.empty()) store.entitle(setup_prompt);
+            if (!try turnTyped(agent, &ed, &goal, &history, setup_prompt, setup_prompt, .user)) try ed.remember(setup_prompt);
+            continue;
+        }
         const text = std.mem.trim(u8, line, " \t\n");
         if (text.len == 0) continue;
         const local = command(text);
@@ -1469,13 +1767,11 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     defer captured.deinit();
                     const width = size.usable();
                     if (input.known == .usage) {
+                        _ = usage_path;
                         const ids = try plans.signedIn(arena.allocator(), &connection.auth.store, connection.auth.env, agent.config.id);
                         const list = try plans.load(gpa, arena.allocator(), agent.io, connection.auth.env, ids);
                         try usage.writePlans(arena.allocator(), &captured.writer, list, plans.clock(agent.io));
-                        if (usage_path) |path| {
-                            _ = try usage.run(gpa, arena.allocator(), agent.io, &captured.writer, &captured.writer, path, .{ .transcript = width });
-                        } else try captured.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
-                    } else if (agent.usesAgy()) {
+                    } else if (agent.usesAgy() or agent.usesVibe()) {
                         try usage.writeAgy(arena.allocator(), &captured.writer, agent.agy_context, agent.agy_window);
                     } else {
                         var context = try agent.contextUse(arena.allocator());
@@ -1520,7 +1816,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         spans[2 + i * 2] = .{ .text = std.fmt.bufPrint(&names[i], "{s}  {s:<10} ", .{ if (i > 0) "\n" else "", item.text }) catch unreachable, .style = command_style };
                         spans[3 + i * 2] = .{ .text = item.description };
                     }
-                    spans[spans.len - 1] = .{ .text = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping only changes that measure better.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while cinnamon works.\n  /model, /login and /settings open over the composer, even while cinnamon works.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While cinnamon works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.", .style = dim };
+                    spans[spans.len - 1] = .{ .text = help_notes, .style = dim };
                     try printer.commit(&spans, .words);
                     if (agent.plugins.commands.len > 0) {
                         try printer.commit(&.{.{ .text = "\n  From plugins", .style = .{ .fg = tui.colors.heading, .bold = true } }}, .words);
@@ -2239,5 +2535,50 @@ test "slash commands reserve command-shaped single-line names" {
         "/ new", "explain /new", "/new\nplease", "./new\nplease", "/wat\nplease",
     }) |text| {
         try testing.expectEqual(@as(?CommandInput, null), command(text));
+    }
+}
+
+test "InfoPanel scrolls, handles tiny frames, and closes on Esc/Enter/q/Ctrl-C" {
+    const testing = std.testing;
+    var panel: InfoPanel = .init(testing.allocator);
+    defer panel.deinit();
+    var canvas = tui.Canvas.init(testing.allocator);
+    defer canvas.deinit();
+
+    const long = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10";
+    panel.title = "Usage";
+    panel.text = try panel.arena.allocator().dupe(u8, long);
+    panel.spans = try usage.spans(panel.arena.allocator(), panel.text);
+    panel.open = true;
+
+    _ = try panel.draw(&canvas, .{ .cols = 40, .rows = 10 });
+    try testing.expectEqual(@as(usize, 10), panel.total_rows);
+    try testing.expectEqual(@as(usize, 5), panel.page);
+    panel.handle(.{ .key = .{ .code = .down } });
+    try testing.expectEqual(@as(usize, 1), panel.scroll);
+    panel.handle(.{ .key = .{ .code = .page_down } });
+    try testing.expectEqual(@as(usize, 5), panel.scroll);
+    panel.handle(.{ .key = .{ .code = .down } });
+    try testing.expectEqual(@as(usize, 5), panel.scroll);
+    panel.handle(.{ .mouse = .{ .action = .press, .button = .wheel_up, .col = 2, .row = 2 } });
+    try testing.expectEqual(@as(usize, 2), panel.scroll);
+    panel.handle(.{ .key = .{ .code = .home } });
+    try testing.expectEqual(@as(usize, 0), panel.scroll);
+
+    // Tiny terminal doesn't underflow or crash.
+    _ = try panel.draw(&canvas, .{ .cols = 10, .rows = 2 });
+    try testing.expect(panel.open);
+
+    panel.handle(.{ .key = .{ .code = .escape } });
+    try testing.expect(!panel.open);
+
+    inline for (.{
+        tui.Event{ .key = .{ .code = .enter } },
+        tui.Event{ .key = .{ .code = .character, .char = 'q' } },
+        tui.Event{ .key = .{ .code = .character, .char = 'c', .ctrl = true } },
+    }) |ev| {
+        panel.open = true;
+        panel.handle(ev);
+        try testing.expect(!panel.open);
     }
 }

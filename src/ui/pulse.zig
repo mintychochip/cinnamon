@@ -1,14 +1,14 @@
-//! The three dots circling beside a running task. The orbit is tilted, so
-//! they grow as they come round the front and shrink behind. Each step is
-//! a small SVG drawn as a two-cell terminal image. The terminal keeps them
+//! Two dots chasing around a tilted orbit beside a running task. They grow
+//! and brighten as they pass in front, and shrink behind. Each step is a
+//! small SVG drawn as a two-cell terminal image. The terminal keeps them
 //! all, so a tick only names a different one.
 
 const std = @import("std");
 const tui = @import("tui");
 
 pub const step_ms = 40;
-/// A third of a turn, where each dot reaches the next one's place and the
-/// loop closes. A whole turn takes 1.8 seconds.
+/// Half a turn, where each dot reaches the other's place and the loop
+/// closes. A full turn takes 1.2 seconds.
 const count = 15;
 
 pub const frames: [count][]const u8 = blk: {
@@ -16,16 +16,18 @@ pub const frames: [count][]const u8 = blk: {
     var all: [count][]const u8 = undefined;
     for (&all, 0..) |*source, i| {
         var dots: []const u8 = "";
-        for (0..3) |dot| {
-            const turn = (@as(f64, @floatFromInt(dot)) + @as(f64, @floatFromInt(i)) / count) / 3 * 2 * std.math.pi;
+        for (0..2) |dot| {
+            const turn = (@as(f64, @floatFromInt(dot)) + @as(f64, @floatFromInt(i)) / count) / 2 * 2 * std.math.pi;
             const front = (1 + @sin(turn)) / 2;
             // Tenths of a pixel. The space on the right is the gap before
             // the task's name.
             dots = dots ++ std.fmt.comptimePrint("<circle cx=\"{d}\" cy=\"{d}\" r=\"{d}\" fill-opacity=\"0.{d}\"/>", .{
-                whole(270 + 190 * @cos(turn)), whole(320 + 110 * @sin(turn)), whole(42 + 42 * front), whole(50 + 49 * front),
+                whole(270 + 200 * @cos(turn)), whole(320 + 105 * @sin(turn)), whole(48 + 42 * front), whole(45 + 54 * front),
             });
         }
-        source.* = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 640\"><g fill=\"#e8825f\">" ++ dots ++ "</g></svg>";
+        source.* = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 640\">" ++
+            "<ellipse cx=\"270\" cy=\"320\" rx=\"200\" ry=\"105\" fill=\"none\" stroke=\"#e8825f\" stroke-opacity=\"0.24\" stroke-width=\"22\"/>" ++
+            "<g fill=\"#e8825f\">" ++ dots ++ "</g></svg>";
     }
     break :blk all;
 };

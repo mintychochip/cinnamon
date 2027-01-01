@@ -15,6 +15,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const tui = @import("tui");
 const auth = @import("../provider/auth.zig");
+const browser = @import("../browser/browser.zig");
 const modes = @import("../provider/modes.zig");
 const thinking = @import("../provider/thinking.zig");
 const config_file = @import("../config/config.zig");
@@ -65,7 +66,7 @@ const tab_selected: tui.Style = .{ .fg = .cyan, .bold = true, .reverse = true };
 const BrowseRow = struct { name: []const u8, search: []const u8 };
 const browse_rows = [_]BrowseRow{
     .{ .name = "Provider login", .search = "provider login sign in account credential api key endpoint custom" },
-    .{ .name = "Decision model", .search = "decision decider m.decide quick yes/no sorting judge auto laya" },
+    .{ .name = "Decision model", .search = "decision decider m.decide quick yes/no sorting judge auto laya opencode jev" },
     .{ .name = "Theme", .search = "theme colours colors appearance chat dark light" },
     .{ .name = "Isolation", .search = "subagent workspace m.agent git auto worktree vfs overlay snapshot shared" },
     .{ .name = "Token stats", .search = "token stats usage in out tok/s rate footer" },
@@ -77,6 +78,7 @@ const browse_rows = [_]BrowseRow{
     .{ .name = "Sandbox", .search = "sandbox safety protect commands write bwrap bubblewrap" },
     .{ .name = "Sandbox network", .search = "sandbox network web access commands" },
     .{ .name = "Antigravity", .search = "agy approval approve permission ask auto full" },
+    .{ .name = "Tool classifier", .search = "tool classifier classify execute label outcome summary headless" },
 };
 const role_rows = [_][]const u8{ "Model", "Used for", "Instructions", "Thinking", "Mode", "Remove" };
 /// Default isn't delegated work, so it has no description or instructions
@@ -161,6 +163,9 @@ pub const Overlay = struct {
     filter: std.ArrayList(u8) = .empty,
     input: std.ArrayList(u8) = .empty,
     awaiting_code: bool = false,
+    browser_ok: bool = false,
+    no_open: bool = false,
+    pending_prompt: ?[]u8 = null,
     job: ?Job = null,
     job_kind: enum { login, models } = .models,
     status: std.ArrayList(u8) = .empty,
@@ -234,6 +239,7 @@ pub const Overlay = struct {
         o.tabs.deinit(o.gpa);
         o.clearInput();
         o.input.deinit(o.gpa);
+        if (o.pending_prompt) |p| o.gpa.free(p);
         o.status.deinit(o.gpa);
         if (o.logo) |*logo| logo.image.deinit();
         if (o.chart) |*chart| chart.deinit();
@@ -497,10 +503,47 @@ pub const Overlay = struct {
         o.status.clearRetainingCapacity();
         if (def.kind == .api_key) {
             o.mode = .key;
+            var arena_state: std.heap.ArenaAllocator = .init(o.gpa);
+            defer arena_state.deinit();
+            o.browser_ok = !o.no_open and browser.connected(arena_state.allocator(), o.saved.io, o.saved.env);
+            if (!o.no_open) if (def.setup_url) |url| auth.openUrl(o.saved.io, url);
             return;
         }
         if (try o.startLogin(&.{ "login", def.id }) and def.kind == .local)
             o.job.?.closeInput(o.saved.io);
+    }
+
+    pub fn takePendingPrompt(o: *Overlay) ?[]u8 {
+        const prompt = o.pending_prompt;
+        o.pending_prompt = null;
+        return prompt;
+    }
+
+    fn buildSetupPrompt(gpa: Allocator, def: *const auth.Definition) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        try out.print(gpa, "Set up the {s} provider (id: {s}).", .{ def.name, def.id });
+        if (def.setup_url) |url| try out.print(gpa, "\nSetup page: {s}", .{url});
+        if (def.env_key) |name| try out.print(gpa, "\nEnv key name: {s} (check presence only with `[ -n \"${{{s}:-}}\" ]`, never print its value).", .{ name, name });
+        if (def.setup_note) |setup_note| try out.print(gpa, "\nNote: {s}", .{setup_note});
+        try out.appendSlice(gpa,
+            \\
+            \\1. If the env key is already set, say so and stop.
+            \\2. Otherwise open the setup page with `m.browser open <url>` (ignore any tab the user may have opened earlier).
+            \\3. Stop and ask the user for any login/password, MFA, CAPTCHA, payment, subscription, plan change, terms acceptance, or ambiguous workspace/project/team choice.
+            \\4. When signed in and the workspace is clear, create an API key named `cinnamon`.
+            \\5. Capture the created key ONLY with `m.browser capture-key 
+        );
+        try out.appendSlice(gpa, def.id);
+        try out.appendSlice(gpa,
+            \\ ELEMENT [--in TEXT]` so it goes straight into cinnamon's credential store over the private socket. Never run `m.browser eval`, `m.browser shot`, clipboard tools, or print the key.
+            \\6. If the page prevents sealed capture, ask the user to paste the key into `/login 
+        );
+        try out.appendSlice(gpa, def.id);
+        try out.appendSlice(gpa,
+            \\` instead. Do not spend money on a test inference request by default.
+        );
+        return out.toOwnedSlice(gpa);
     }
 
     fn startLogin(o: *Overlay, args: []const []const u8) !bool {
@@ -864,7 +907,7 @@ pub const Overlay = struct {
             var text_buf: [512]u8 = undefined;
             const value: []const u8 = switch (i) {
                 0 => if (o.saved.base_url) |base| base else if (o.currentProvider()) |def| def.name else "not signed in",
-                1 => o.saved.decider orelse "auto quick yes/no and sorting",
+                1 => o.saved.decider orelse "auto (OpenCode Go jev-1.16) quick yes/no and sorting",
                 2 => theme.nameOf(o.saved.theme),
                 3 => @tagName(o.saved.isolation orelse .auto),
                 4 => if (o.saved.statsEnabled()) "on" else "off",
@@ -876,6 +919,7 @@ pub const Overlay = struct {
                 10 => if (o.saved.sandbox orelse false) "on" else "off",
                 11 => if (o.saved.sandbox_network orelse true) "on" else "off",
                 12 => @tagName(o.saved.agy_approval orelse .full),
+                13 => if (o.saved.classifyEnabled()) "on" else "off",
                 else => unreachable,
             };
             const extra: []const u8 = switch (i) {
@@ -947,6 +991,7 @@ pub const Overlay = struct {
             10 => try o.toggleSandbox(.sandbox, "Sandbox", o.saved.sandbox orelse false),
             11 => try o.toggleSandbox(.sandbox_network, "Sandbox network", o.saved.sandbox_network orelse true),
             12 => o.beginApproval(),
+            13 => try o.toggleClassify(),
             else => unreachable,
         }
     }
@@ -1582,6 +1627,17 @@ pub const Overlay = struct {
         try o.setStatus(false, std.fmt.bufPrint(&buf, "{s} {s} from the next start", .{ name, next }) catch unreachable);
     }
 
+    fn toggleClassify(o: *Overlay) !void {
+        const next = if (o.saved.classifyEnabled()) "off" else "on";
+        _ = o.saved.setText(.classify, next) catch return o.setStatus(true, o.saved.message);
+        o.status.clearRetainingCapacity();
+        o.status_bad = false;
+        try o.status.print(o.gpa, "Tool classifier {s}{s}", .{
+            next,
+            if (eql(next, "on")) " · labels Execute calls" else "",
+        });
+    }
+
     fn toggleNotify(o: *Overlay) !void {
         const next = if (o.saved.notifyEnabled()) "off" else "on";
         _ = o.saved.setText(.notify, next) catch return o.setStatus(true, o.saved.message);
@@ -1599,7 +1655,7 @@ pub const Overlay = struct {
         var n: usize = 0;
         for (&auth.catalog, 0..) |*def, i| {
             var words = std.mem.tokenizeScalar(u8, query, ' ');
-            const also: []const u8 = if (def.kind == .antigravity) "agy gemini" else "";
+            const also: []const u8 = if (def.kind == .antigravity) "agy gemini" else if (def.kind == .mistral_vibe) "vibe mistral" else "";
             const all = while (words.next()) |word| {
                 if (!containsIgnoreCase(def.name, word) and !containsIgnoreCase(def.id, word) and !containsIgnoreCase(also, word)) break false;
             } else true;
@@ -1860,6 +1916,27 @@ pub const Overlay = struct {
     }
 
     fn enteringKey(o: *Overlay, pressed: tui.Key) !void {
+        if (pressed.ctrl and pressed.code == .character and pressed.char == 'o') {
+            const def = o.login_provider.?;
+            if (def.setup_url) |url| {
+                if (!o.no_open) auth.openUrl(o.saved.io, url);
+                return o.setStatus(false, "Opened API key page in your browser");
+            }
+            return;
+        }
+        if (pressed.ctrl and pressed.code == .character and pressed.char == 'a') {
+            if (o.signed_out)
+                return o.setStatus(true, "Agent setup needs a signed-in provider first");
+            if (!o.browser_ok)
+                return o.setStatus(true, "Agent setup needs the browser extension connected");
+            const def = o.login_provider.?;
+            const prompt = try buildSetupPrompt(o.gpa, def);
+            if (o.pending_prompt) |old| o.gpa.free(old);
+            o.pending_prompt = prompt;
+            o.clearInput();
+            o.open = false;
+            return;
+        }
         if (pressed.code == .enter) {
             if (o.input.items.len == 0) return o.setStatus(true, "Paste an API key first");
             const def = o.login_provider.?;
@@ -2019,7 +2096,7 @@ pub const Overlay = struct {
         _ = try tui.drawPreview(content.sub(0, y, content.cols, 1), switch (o.mode) {
             .browse => if (o.browse_filter.items.len > 0) "↑↓ move · Enter open · Ctrl-U clear · Esc clear" else "Type to search · ↑↓ move · Enter open · Esc close",
             .providers => if (o.signing_in) "↑↓ move · type to search · Enter sign in · Esc back" else "↑↓ move · Enter choose or sign in · Ctrl-L sign in again · Esc back",
-            .key => "Enter sign in · Esc back",
+            .key => "Enter sign in · Ctrl-O open page · Ctrl-A agent setup · Esc back",
             .login => if (o.awaiting_code) "Enter continue · Esc cancel" else "Waiting for sign-in · Esc cancels it",
             .roles => if (o.roles_return == .models) "↑↓ move · Enter open · A add · Tab picker · Esc picker" else "↑↓ move · Enter open · A add · Esc close",
             .themes => "↑↓ preview · Enter keep · Esc back without keeping it",
@@ -2135,6 +2212,9 @@ pub const Overlay = struct {
             } else if (i == 12) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.agy_approval orelse .full), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "what agy runs unasked", dim);
+            } else if (i == 13) {
+                _ = try tui.drawPreview(body.sub(18, row, value_room, 1), if (o.saved.classifyEnabled()) "On" else "Off", .{});
+                if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "labels Execute calls with a model", dim);
             } else if (i == 8) {
                 _ = try tui.drawPreview(body.sub(18, row, value_room, 1), @tagName(o.saved.skillsChoice()), .{});
                 if (body.cols > detail_x + 8) _ = try tui.drawPreview(body.sub(detail_x, row, body.cols - detail_x, 1), "instructions it can look up", dim);
@@ -2570,7 +2650,7 @@ pub const Overlay = struct {
             .name => "A short name, such as review or task.",
             .description => "What is it for? The model reads this to decide which work goes to the role, and auto picks a model from it.",
             .prompt => "Instructions added to the system prompt of every subagent in this role.",
-            .decider => "auto uses a local laya-serve when it's up. Or name one: laya, typesafe, openrouter/MODEL, or a System One URL with an optional #MODEL. off turns it off.",
+            .decider => "auto uses OpenCode Go jev-1.16 when you're signed in. Or name one: opencode[/MODEL], laya, typesafe, openrouter/MODEL, or a System One URL with an optional #MODEL. off turns it off.",
         }, .{ .style = dim });
         const top = @min(body.rows -| 1, used + 1);
         const area = body.sub(2, top, body.cols -| 2, body.rows - top);
@@ -2582,9 +2662,28 @@ pub const Overlay = struct {
     }
 
     fn drawKey(o: *Overlay, full: tui.View, panel_x: usize, body_y: usize) !tui.Position {
-        const body = try o.drawLogo(full, o.login_provider.?, null);
-        const used = try tui.drawText(body, "Paste or type the API key. It stays hidden here and goes only to the credential file.", .{ .style = dim });
-        const row = @min(body.rows -| 1, used + 1);
+        const def = o.login_provider.?;
+        const body = try o.drawLogo(full, def, null);
+        var used: usize = 0;
+        if (def.setup_url) |url| {
+            var buf: [256]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "API key page: {s}", .{url}) catch url;
+            used += try tui.drawText(body.sub(0, used, body.cols, body.rows -| used), line, .{ .style = accent });
+        }
+        if (def.setup_note) |setup_note| {
+            used += try tui.drawText(body.sub(0, used, body.cols, body.rows -| used), setup_note, .{ .style = dim });
+        }
+        const agent_line = if (o.signed_out)
+            "Agent setup needs a signed-in provider first."
+        else if (!o.browser_ok)
+            "Agent setup needs the browser extension."
+        else
+            "Ctrl-A: Let cinnamon create the key in your browser.";
+        if (used < body.rows)
+            used += try tui.drawText(body.sub(0, used, body.cols, body.rows -| used), agent_line, .{ .style = dim });
+        if (used < body.rows)
+            used += try tui.drawText(body.sub(0, used, body.cols, body.rows -| used), "Paste or type the API key. It stays hidden here and goes only to the credential file.", .{ .style = dim });
+        const row = @min(body.rows -| 1, used + @intFromBool(used + 1 < body.rows));
         return o.drawSecret(body, row, panel_x, body_y);
     }
 
@@ -2894,8 +2993,16 @@ test "Settings only logs in and chooses catalog models" {
     try saved.load();
     try std.testing.expect(saved.christmas == .off and overlay.christmas_changed);
     try overlay.openText("/settings");
+    // The classifier row sits last and toggles the running session too.
+    try overlay.handle(key(.up));
+    try overlay.handle(key(.enter));
+    try std.testing.expect(overlay.mode == .browse and !saved.classifyEnabled());
+    try overlay.handle(key(.enter));
+    try std.testing.expect(saved.classifyEnabled());
+    try overlay.openText("/settings");
     // The sandbox rows toggle in place, and so do notifications further up;
     // stats has its own page.
+    try overlay.handle(key(.up));
     try overlay.handle(key(.up));
     try overlay.handle(key(.up));
     try overlay.handle(key(.enter));
@@ -2947,6 +3054,7 @@ test "Settings only logs in and chooses catalog models" {
     try overlay.handle(key(.escape));
     try overlay.handle(key(.escape));
     try std.testing.expect(!overlay.open);
+    overlay.no_open = true;
     try overlay.openText("/settings");
     // An unsigned API-key provider asks for a hidden key, not a model.
     try overlay.handle(key(.enter));
@@ -2960,6 +3068,27 @@ test "Settings only logs in and chooses catalog models" {
     out.clearRetainingCapacity();
     try canvas.write(&out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "secret-key") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "console.groq.com/keys") != null);
+    // Agent setup explains why it's unavailable without a browser or sign-in.
+    try std.testing.expect(std.mem.find(u8, out.written(), "browser extension") != null);
+    try overlay.handle(.{ .key = .{ .code = .character, .char = 'a', .ctrl = true } });
+    try std.testing.expect(overlay.mode == .key and overlay.status_bad and overlay.pending_prompt == null);
+    // When signed out, explain that too.
+    overlay.signed_out = true;
+    _ = try overlay.draw(&canvas, .{ .cols = 80, .rows = 24 });
+    out.clearRetainingCapacity();
+    try canvas.write(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "signed-in provider") != null);
+    overlay.signed_out = false;
+    // When available, Ctrl-A queues the setup prompt and closes the overlay.
+    overlay.browser_ok = true;
+    try overlay.handle(.{ .key = .{ .code = .character, .char = 'a', .ctrl = true } });
+    try std.testing.expect(!overlay.open and overlay.pending_prompt != null);
+    const setup_prompt = overlay.takePendingPrompt().?;
+    defer std.testing.allocator.free(setup_prompt);
+    try std.testing.expect(std.mem.find(u8, setup_prompt, "m.browser capture-key groq") != null);
+    try std.testing.expect(std.mem.find(u8, setup_prompt, "https://console.groq.com/keys") != null);
+    try overlay.openText("/login");
     try overlay.handle(key(.escape));
     try overlay.handle(key(.escape));
 
@@ -3206,7 +3335,7 @@ test "Default is the first model role, and its picker spans providers without au
 
     // Settings has no model row at all now, and says where they went.
     try o.openText("/settings");
-    try testing.expectEqual(13, browse_rows.len);
+    try testing.expectEqual(14, browse_rows.len);
     for (browse_rows) |row| try testing.expect(!eql(row.name, "Model") and !eql(row.name, "Mode") and !eql(row.name, "Model roles"));
     try Do.shows(&o, &canvas, alloc, "/model picks models and roles");
     try o.openText("/model roles");
@@ -3360,6 +3489,7 @@ test "Typing searches settings, while /model owns the grouped picker and roles" 
     try testing.expectEqualSlices(usize, &.{ 10, 11 }, try Do.matches(&o, "sandbox"));
     try testing.expectEqualSlices(usize, &.{11}, try Do.matches(&o, "network"));
     try testing.expectEqualSlices(usize, &.{12}, try Do.matches(&o, "agy approval"));
+    try testing.expectEqualSlices(usize, &.{13}, try Do.matches(&o, "classify"));
     try testing.expectEqualSlices(usize, &.{}, try Do.matches(&o, "roles"));
     const no_match = try Do.shown(&o, &canvas, alloc);
     try testing.expect(std.mem.find(u8, no_match, "Nothing here matches that · /model picks") != null);

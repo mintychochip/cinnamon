@@ -6,6 +6,7 @@ const auth = @import("../provider/auth.zig");
 const Auth = auth.Auth;
 const muse = @import("../provider/muse.zig");
 const antigravity = @import("../provider/antigravity.zig");
+const vibe_acp = @import("../provider/vibe_acp.zig");
 const thinking = @import("../provider/thinking.zig");
 const Settings = @import("../config/settings.zig").Settings;
 
@@ -101,7 +102,7 @@ fn usage(ui: *Ui, text: []const u8) !u8 {
 
 pub fn status(store: *auth.Store, env: *const std.process.Environ.Map, d: *const auth.Definition) []const u8 {
     if (store.get(d.id)) |c| {
-        if (std.mem.eql(u8, c.type, "oauth") or d.kind == .muse_code or d.kind == .antigravity) return "signed in";
+        if (std.mem.eql(u8, c.type, "oauth") or d.kind == .muse_code or d.kind == .antigravity or d.kind == .mistral_vibe) return "signed in";
         if (c.key != null) return "key saved";
     }
     if (d.kind == .local) return "local";
@@ -114,6 +115,7 @@ fn authMethod(kind: auth.Kind) []const u8 {
         .claude, .chatgpt, .copilot => "oauth",
         .muse_code => "muse cli",
         .antigravity => "agy cli",
+        .mistral_vibe => "vibe cli",
         .openrouter => "oauth/key",
         .api_key => "api key",
         .local => "local/key",
@@ -184,14 +186,22 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
             }
             credential = .{ .type = "agy" };
         },
+        .mistral_vibe => {
+            if (wants_key) return usage(ui, "mistral-vibe uses your Mistral Vibe CLI login; for an API key, use cmn login mistral");
+            if (!vibe_acp.probe(a.gpa, a.arena, a.io, a.env)) {
+                if (!try vibe_acp.login(a.io) or !vibe_acp.probe(a.gpa, a.arena, a.io, a.env))
+                    return a.fail(vibe_acp.not_installed, .{});
+            }
+            credential = .{ .type = "vibe" };
+        },
         .openrouter => credential = if (wants_key)
-            .{ .key = try readKey(a, ui, options) }
+            .{ .key = try readKey(a, ui, options, def) }
         else
             try a.loginOAuth(def, .{ .say = Ui.say, .ask = Ui.ask, .ctx = ui, .open_browser = !options.manual, .manual = options.manual }),
         .api_key, .local => credential = if (def.kind == .local and !wants_key)
             .{ .type = "local" }
         else
-            .{ .key = try readKey(a, ui, options) },
+            .{ .key = try readKey(a, ui, options, def) },
     }
     credential.model = options.model orelse (if (a.store.get(def.id)) |c| c.model else null);
     credential.base_url = if (options.base_url) |u| std.mem.trimEnd(u8, u, "/") else if (a.store.get(def.id)) |c| c.base_url else null;
@@ -231,6 +241,16 @@ fn agySignedIn(a: *Auth) !bool {
     return try antigravity.signedIn(a.arena, a.io) orelse a.fail(antigravity.not_installed, .{});
 }
 
+fn vibeModels(a: *Auth, ui: *Ui, levels: bool) !u8 {
+    switch (try vibe_acp.models(a.gpa, a.arena, a.io, a.env, levels)) {
+        .missing => return a.fail(vibe_acp.not_installed, .{}),
+        .failed => |why| return a.fail("{s}", .{why}),
+        .listed => |text| try ui.out.writeAll(text),
+    }
+    try ui.out.flush();
+    return 0;
+}
+
 fn agyModels(a: *Auth, ui: *Ui, levels: bool) !u8 {
     switch (try antigravity.models(a.arena, a.io, levels)) {
         .missing => return a.fail(antigravity.not_installed, .{}),
@@ -250,12 +270,19 @@ fn museModels(a: *Auth, ui: *Ui) !u8 {
     return 0;
 }
 
-fn readKey(a: *Auth, ui: *Ui, options: Options) ![]const u8 {
+fn readKey(a: *Auth, ui: *Ui, options: Options, def: *const auth.Definition) ![]const u8 {
+    const interactive = !options.api_key_stdin and options.api_key_env == null and (Io.File.stdin().isTty(a.io) catch false);
     const key = if (options.api_key_env) |name|
         a.env.get(name) orelse return a.fail("{s} is not set", .{name})
-    else if (options.api_key_stdin or !(Io.File.stdin().isTty(a.io) catch false))
+    else if (!interactive)
         try ui.readLine(false)
     else key: {
+        if (def.setup_url) |url| {
+            try ui.out.print("API key page: {s}\n", .{url});
+            if (def.setup_note) |note| try ui.out.print("Note: {s}\n", .{note});
+            try ui.out.flush();
+            if (!options.manual) a.openBrowser(url);
+        }
         try ui.out.writeAll("API key (hidden): ");
         try ui.out.flush();
         break :key try ui.readLine(true);
@@ -276,6 +303,7 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
     } else try a.resolve(saved.choose(.{ .model = options.model orelse "placeholder", .base_url = options.base_url, .mode = .none, .thinking = .auto }));
     if (std.mem.eql(u8, cfg.id, muse.id)) return museModels(a, ui);
     if (std.mem.eql(u8, cfg.id, antigravity.id)) return agyModels(a, ui, options.levels);
+    if (std.mem.eql(u8, cfg.id, vibe_acp.id)) return vibeModels(a, ui, options.levels);
     const value = try a.fetchJson(cfg.models_url, .{ .headers = cfg.headers, .user_agent = cfg.user_agent });
     var count: usize = 0;
     if (value == .object) {
@@ -284,6 +312,12 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
             if (list != .array) continue;
             for (list.array.items) |item| {
                 const id = auth.getString(item, "id") orelse auth.getString(item, "slug") orelse auth.getString(item, "name") orelse continue;
+                // Go's catalog also lists decision and embedding models,
+                // and it says which is which. Neither can hold a
+                // conversation, so neither belongs in a model picker.
+                if (std.mem.eql(u8, cfg.id, "opencode-go")) if (auth.getString(item, "type")) |kind| {
+                    if (!std.mem.eql(u8, kind, "chat")) continue;
+                };
                 if (options.levels) {
                     const published = try thinking.metadata(ui.arena, cfg.id, item);
                     try ui.out.print("{s}\t{s}\n", .{ id, if (published) |levels| try thinking.encode(ui.arena, levels) else "" });

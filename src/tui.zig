@@ -50,6 +50,7 @@ pub const canvas = @import("tui/canvas.zig");
 pub const colors = @import("tui/colors.zig");
 pub const widgets = @import("tui/widgets.zig");
 pub const layout = @import("tui/layout.zig");
+pub const responsive = @import("tui/responsive.zig");
 pub const markdown = @import("tui/markdown.zig");
 pub const highlight = @import("tui/highlight.zig");
 pub const languages = @import("tui/languages.zig");
@@ -93,6 +94,7 @@ pub const drawText = widgets.drawText;
 pub const drawPreview = widgets.drawPreview;
 pub const Span = widgets.Span;
 pub const drawSpans = widgets.drawSpans;
+pub const drawSpansAt = widgets.drawSpansAt;
 pub const measureSpans = widgets.measureSpans;
 pub const Markdown = markdown.Markdown;
 pub const Mermaid = mermaid.Chart;
@@ -191,6 +193,11 @@ pub const Chrome = struct {
     footer_detail_icon: ?Icon = null,
     /// Kept whole after the detail; the right side yields to it.
     footer_note: []const u8 = "",
+    /// Shorter alternatives for `footer_note` on narrower panes (for
+    /// example without `"Total "`, then rate only), tried in order before
+    /// dropping the note entirely.
+    footer_note_compact: []const u8 = "",
+    footer_note_minimal: []const u8 = "",
     footer_right: []const u8 = "",
     border: Border = .rounded,
     border_style: Style = .{ .dim = true },
@@ -269,6 +276,10 @@ test {
 pub const Modal = struct {
     ctx: *anyopaque,
     submit: *const fn (*anyopaque, []const u8) anyerror!bool,
+    /// Optional handler for drafts submitted with `->` while work is running,
+    /// so non-interrupting side commands (like `/usage`) can open immediately
+    /// without blocking queued prompts or stopping the active turn.
+    queue_submit: ?*const fn (*anyopaque, []const u8) anyerror!bool = null,
     active: *const fn (*anyopaque) bool,
     /// Background work needs timeout events; an idle modal costs none.
     polling: *const fn (*anyopaque) bool,
@@ -458,6 +469,10 @@ pub const Editor = struct {
     /// editing the middle of a long prompt doesn't make the screen jump.
     view_start: usize = 0,
     rows: std.ArrayList(Row) = .empty,
+    /// Width and gutter from the last live `layout`, so Up/Down can
+    /// re-wrap after edits even without a redraw between keys.
+    layout_cols: usize = 0,
+    layout_indent: usize = 0,
     history: std.ArrayList([]const u8) = .empty,
     // Short prompts live for the session. Keep them together instead of
     // pinning a general allocator bucket of transient data each turn.
@@ -1188,15 +1203,16 @@ pub const Editor = struct {
                 if (action == .submit and try e.completeChoice()) return null;
                 // A key that was typed, or split across pastes, is whole now.
                 if (action == .submit) try e.hideSecrets();
-                // A command queued behind a turn waits, even one that could
-                // open over it.
+                // A command queued behind a turn waits, except side commands
+                // the modal explicitly claims via `queue_submit`.
                 const waits = e.queue_mode and e.accept != null;
-                if (action == .submit and !waits) if (e.modal) |modal| {
-                    if (try modal.submit(modal.ctx, e.text.items)) {
+                if (action == .submit) if (e.modal) |modal| {
+                    const claim = if (waits) modal.queue_submit else modal.submit;
+                    if (claim) |fn_ptr| if (try fn_ptr(modal.ctx, e.text.items)) {
                         e.ctrl_c_at = null;
                         e.resetDraft();
                         return null;
-                    }
+                    };
                 };
                 if (action != .none) return action;
             },
@@ -1708,13 +1724,13 @@ pub const Editor = struct {
         return true;
     }
 
-    /// Completion first, then the multiline draft, then history. A modified
-    /// arrow skips straight to history.
+    /// Completion first, then the wrapped or multiline draft, then history.
+    /// A modified arrow skips straight to history.
     fn vertical(e: *Editor, up: bool, modified: bool) !void {
         if (!modified and e.moveChoice(up)) return;
         if (up) {
-            if (modified or !e.moveLine(true)) try e.recall(e.at -| 1);
-        } else if (modified or !e.moveLine(false)) {
+            if (modified or !try e.moveLine(true)) try e.recall(e.at -| 1);
+        } else if (modified or !try e.moveLine(false)) {
             try e.recall(@min(e.at + 1, e.history.items.len));
         }
     }
@@ -1794,9 +1810,34 @@ pub const Editor = struct {
         return p;
     }
 
-    /// Moves to the same column on the neighbouring line of the draft.
-    /// False when there isn't one, which is history's turn.
-    fn moveLine(e: *Editor, up: bool) bool {
+    /// Moves to the same column on the neighbouring visual row (once the
+    /// draft has been laid out) or logical line. False when there isn't
+    /// one, which is history's turn.
+    fn moveLine(e: *Editor, up: bool) !bool {
+        if (e.layout_cols > 0) {
+            try e.layout(e.layout_cols, e.layout_indent);
+            const at = e.cursorAt();
+            const target_idx = if (up)
+                (if (at.row == 0) return false else at.row - 1)
+            else
+                (if (at.row + 1 >= e.rows.items.len) return false else at.row + 1);
+            const target = e.rows.items[target_idx];
+            // A cursor at a soft-wrap boundary snaps back down to the row
+            // below in `cursorAt`, so keep it before the boundary.
+            const soft_wrap = target_idx + 1 < e.rows.items.len and
+                e.rows.items[target_idx + 1].start == target.end;
+            var i = target.start;
+            var col = target.indent;
+            while (i < target.end) {
+                const glyph = unit(e.text.items[i..]);
+                if (col + glyph.width > at.col) break;
+                if (soft_wrap and i + glyph.len >= target.end) break;
+                col += glyph.width;
+                i += glyph.len;
+            }
+            e.cursor = i;
+            return true;
+        }
         const start = e.lineStart();
         const end = e.lineEnd();
         var target_start: usize = undefined;
@@ -1859,6 +1900,8 @@ pub const Editor = struct {
     /// where they stay countable. A cursor at a wrap point belongs to the
     /// row below, and one on a newline to the end of its row.
     fn layout(e: *Editor, usable: usize, indent: usize) !void {
+        e.layout_cols = usable;
+        e.layout_indent = indent;
         e.rows.clearRetainingCapacity();
         const s = e.text.items;
         var start: usize = 0;
@@ -2032,9 +2075,11 @@ pub const Editor = struct {
         var queue_rows: usize = 0;
         if (!full) if (e.chrome) |c| {
             const border: usize = if (c.border == .none) 0 else 1;
-            const footer: usize = if (c.footer_left.len > 0 or c.footer_detail.len > 0 or c.footer_right.len > 0 or e.status != null) 1 else 0;
+            const wants_footer = c.footer_left.len > 0 or c.footer_detail.len > 0 or c.footer_right.len > 0 or e.status != null;
+            const keep_idle_footer = e.status != null or e.notice != null or responsive.Layout.ofSize(.{ .cols = cols, .rows = screen_rows }).show_idle_footer;
+            const footer: usize = if (wants_footer and keep_idle_footer) 1 else 0;
             const menu_need: usize = @intFromBool(matches > 0);
-            if (cols -| border * 4 >= 8 and body_rows >= border * 2 + footer + menu_need + 1) {
+            if (cols -| border * 4 >= 8 and body_rows >= border * 2 + footer + menu_need + 1 and (keep_idle_footer or body_rows >= border * 2 + menu_need + 2)) {
                 chrome = c;
                 if (c.shell_style) |style| if (std.mem.startsWith(u8, e.text.items, "!")) {
                     chrome.?.border_style = style;
@@ -2059,7 +2104,13 @@ pub const Editor = struct {
         const wanted = if (e.prompt.width > 0) e.prompt.width else textWidth(e.prompt.text);
         // A prompt that leaves no room to type isn't worth drawing.
         const indent = if (wanted < draft_cols) wanted else 0;
+        const saved_cols = e.layout_cols;
+        const saved_indent = e.layout_indent;
         try e.layout(draft_cols, indent);
+        if (full) {
+            e.layout_cols = saved_cols;
+            e.layout_indent = saved_indent;
+        }
         const at = e.cursorAt();
         const menu_rows = if (matches == 0) 0 else @min(@min(matches, 5), body_rows - queue_rows - edge * 2 - footer_rows - 1);
         const draft_rows = body_rows - queue_rows - edge * 2 - menu_rows - footer_rows;
@@ -2139,7 +2190,7 @@ pub const Editor = struct {
                 titled = try drawPreview(view.sub(2, 0, cols - 4, 1), if (running) " Queue · runs after this turn " else " Queue · starts right away ", c.border_style);
             }
             if (edge > 0) {
-                const project = if (cols > titled + 5) try drawProject(view.sub(titled + 3, 0, cols - titled - 5, 1), c) else 0;
+                const project = if (cols > titled + 5) try drawProject(view.sub(titled + 3, 0, cols - titled - 5, 1), c, e.status == null or responsive.Layout.of(cols).show_branch_when_busy) else 0;
                 const meter = try drawBottomEdge(view.sub(0, edge + visible, cols, 1), e.context, e.progress, c);
                 if (e.status) |status| {
                     pulse(view.sub(0, 0, cols, visible + 2), status.tick, titled, project, meter);
@@ -2192,7 +2243,8 @@ pub const Editor = struct {
                 if (c.footer_note.len > 0 or e.status != null) {
                     // A model name can clip further than a command can,
                     // so a paused goal survives a split pane.
-                    try drawStatus(rest, .{ .text = c.footer_left, .metrics = c.footer_note }, c.footer_right, c.footer_style, c.footer_style, 12);
+                    const note = pickFooterNote(rest.cols, c, 2, @min(12, textWidth(c.footer_left)));
+                    try drawStatus(rest, .{ .text = c.footer_left, .metrics = note }, c.footer_right, c.footer_style, c.footer_style, 12);
                 } else {
                     // statusBar clips the left side first, so its summary survives.
                     try statusBar(rest, c.footer_left, c.footer_right, c.footer_style);
@@ -2346,13 +2398,13 @@ fn pulse(view: View, tick: usize, titled: usize, project: usize, meter: Meter) v
 
 /// The project at the right end of `view`, a blank on each side. A path
 /// too long for it keeps its end, which is the part that names the project.
-fn drawProject(view: View, c: Chrome) !usize {
+fn drawProject(view: View, c: Chrome, show_branch: bool) !usize {
     if (c.project.len == 0 or view.cols < 8) return 0;
     const room = view.cols - 2;
     const separator = " · ";
     var path = c.project;
     var width = textWidth(path);
-    const branch = if (c.branch.len > 0) textWidth(separator) + textWidth(c.branch) else 0;
+    const branch = if (show_branch and c.branch.len > 0) textWidth(separator) + textWidth(c.branch) else 0;
     const with_branch = branch > 0 and width + branch <= room;
     const clipped = width > room;
     var i: usize = 0;
@@ -2483,12 +2535,32 @@ fn drawIcon(view: View, icon: Icon) !?usize {
 /// other. The right side needs that same readable left side beside
 /// it. Shorter than that, the note yields only where it can't sit
 /// whole beside the detail, and the detail itself clips last.
+/// Picks the richest `footer_note` variant allowed by the active width tier
+/// that still leaves `readable` cells for the left side. Falls back to the
+/// only populated variant when shorter forms aren't supplied.
+fn pickFooterNote(cols: usize, c: Chrome, base_cost: usize, readable: usize) []const u8 {
+    const tier = responsive.Tier.of(cols);
+    const candidates: [3][]const u8 = switch (tier) {
+        .wide => .{ c.footer_note, c.footer_note_compact, c.footer_note_minimal },
+        .narrow => .{ c.footer_note_compact, c.footer_note_minimal, c.footer_note },
+        .tiny => .{ c.footer_note_minimal, c.footer_note_compact, c.footer_note },
+    };
+    const have_alt = c.footer_note_compact.len > 0 or c.footer_note_minimal.len > 0;
+    if (!have_alt) return c.footer_note;
+    for (candidates) |cand| {
+        if (cand.len == 0) continue;
+        if (base_cost + textWidth(cand) + readable <= cols) return cand;
+    }
+    return "";
+}
+
 fn drawFooterDetail(view: View, c: Chrome) !void {
     const left = textWidth(c.footer_left);
     const detail = textWidth(c.footer_detail);
-    const note = textWidth(c.footer_note);
-    const shortcuts = textWidth(c.footer_right);
     const readable = @min(12, left);
+    const chosen_note = pickFooterNote(view.cols, c, (if (left > 0) @as(usize, 3) else 0) + detail + 2, readable);
+    const note = textWidth(chosen_note);
+    const shortcuts = textWidth(c.footer_right);
     // The note as a whole, gap included, where the detail leaves it room.
     const note_cost = if (note > 0 and detail + 2 + note <= view.cols) note + 2 else 0;
     const kept = (if (left > 0) @as(usize, 3) else 0) + detail + note_cost; // separator included
@@ -2515,7 +2587,7 @@ fn drawFooterDetail(view: View, c: Chrome) !void {
     };
     x += try drawPreview(view.sub(x, 0, view.cols -| x, 1), c.footer_detail, c.footer_style);
     if (note_cost > 0 and x + note_cost <= view.cols)
-        _ = try view.text(x + 2, 0, c.footer_note, c.footer_style);
+        _ = try view.text(x + 2, 0, chosen_note, c.footer_style);
     if (keep_right) _ = try drawPreview(view.sub(view.cols - shortcuts, 0, shortcuts, 1), c.footer_right, c.footer_style);
 }
 
@@ -2837,6 +2909,214 @@ test "arrows move within a multiline draft before reaching history" {
     _ = try feed(&e, "\x1b[B");
     try std.testing.expectEqualStrings("abcd\nx\nwxyz", e.text.items);
     try std.testing.expectEqual(@as(usize, 1), e.cursor);
+}
+
+test "arrows move across soft-wrapped rows before reaching history" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+    try e.remember("earlier");
+    try e.remember("later");
+    try setText(&e, "aaa bbbbb ccc");
+    e.at = e.history.items.len;
+    e.cursor = e.text.items.len;
+
+    // Gutter 2 in 9 columns: "aaa " (0..4), "bbbbb " (4..10), "ccc" (10..13).
+    try e.layout(9, 2);
+    try expectCursor(&e, 13, 2, 5);
+    _ = try feed(&e, "\x1b[A");
+    try expectCursor(&e, 7, 1, 5);
+    _ = try feed(&e, "\x1b[A");
+    // Clamped to trailing space before the soft-wrap boundary.
+    try expectCursor(&e, 3, 0, 5);
+    _ = try feed(&e, "\x1b[A");
+    try std.testing.expectEqualStrings("later", e.text.items);
+    // Down returns to the draft and steps back through the wrapped rows.
+    _ = try feed(&e, "\x1b[B");
+    try std.testing.expectEqualStrings("aaa bbbbb ccc", e.text.items);
+    try expectCursor(&e, 3, 0, 5);
+    _ = try feed(&e, "\x1b[B");
+    try expectCursor(&e, 7, 1, 5);
+    _ = try feed(&e, "\x1b[B");
+    try expectCursor(&e, 13, 2, 5);
+
+    // Ctrl-P/N follow the same visual rows; modified arrows jump to history.
+    _ = try feed(&e, "\x10"); // Ctrl-P
+    try expectCursor(&e, 7, 1, 5);
+    _ = try feed(&e, "\x0e"); // Ctrl-N
+    try expectCursor(&e, 13, 2, 5);
+    _ = try feed(&e, "\x1b[1;2A"); // Shift-Up
+    try std.testing.expectEqualStrings("later", e.text.items);
+    _ = try feed(&e, "\x1b[1;2B"); // Shift-Down
+    try std.testing.expectEqualStrings("aaa bbbbb ccc", e.text.items);
+
+    // Editing without redrawing still re-wraps before moving vertically.
+    try e.insert(" dddd");
+    try std.testing.expectEqual(@as(usize, 18), e.cursor);
+    _ = try feed(&e, "\x1b[A");
+    try expectCursor(&e, 13, 2, 5); // "ccc" ends before soft-wrap at 14
+
+    // Hard newline mixed with soft wrap: "aaaa " / "bbbb" / "cc".
+    try setText(&e, "aaaa bbbb\ncc");
+    e.cursor = e.text.items.len;
+    try e.layout(6, 0);
+    _ = try feed(&e, "\x1b[A");
+    try expectCursor(&e, 7, 1, 2);
+    _ = try feed(&e, "\x1b[A");
+    try expectCursor(&e, 2, 0, 2);
+    _ = try feed(&e, "\x1b[B");
+    try expectCursor(&e, 7, 1, 2);
+    _ = try feed(&e, "\x1b[B");
+    try expectCursor(&e, 12, 2, 2);
+
+    // Long word broken by cells stays off the soft-wrap boundary going up.
+    try setText(&e, "abcdefghij");
+    e.cursor = e.text.items.len;
+    try e.layout(5, 0);
+    _ = try feed(&e, "\x1b[A");
+    try expectCursor(&e, 4, 0, 4);
+    e.cursor = 8; // "fgh|ij" (row 1, col 3)
+    _ = try feed(&e, "\x1b[A");
+    try expectCursor(&e, 3, 0, 3);
+    _ = try feed(&e, "\x1b[B");
+    try expectCursor(&e, 8, 1, 3);
+
+    // Wide glyph row that drops its gutter aligns by rendered column.
+    try setText(&e, "a界b");
+    e.cursor = e.text.items.len;
+    try e.layout(3, 2);
+    _ = try feed(&e, "\x1b[A");
+    try expectCursor(&e, 0, 0, 2);
+    _ = try feed(&e, "\x1b[B");
+    try expectCursor(&e, 4, 1, 2);
+
+    // Full scrollback render keeps the framed layout width.
+    _ = try e.render(.{ .cols = 20, .rows = 10 }, false);
+    try std.testing.expectEqual(@as(usize, 19), e.layout_cols);
+    e.chrome = .{};
+    _ = try e.render(.{ .cols = 20, .rows = 10 }, false);
+    try std.testing.expectEqual(@as(usize, 15), e.layout_cols);
+    _ = try e.render(.{ .cols = 20, .rows = 10 }, true);
+    try std.testing.expectEqual(@as(usize, 15), e.layout_cols);
+
+    // Recalling a wrapped prompt steps through its rows before older history.
+    try e.remember("one two three four");
+    try setText(&e, "");
+    e.at = e.history.items.len;
+    try e.layout(8, 2);
+    _ = try feed(&e, "\x1b[A"); // recalls "one two three four" at end
+    try std.testing.expectEqualStrings("one two three four", e.text.items);
+    // Verify `moveLine` re-lays out on its own after recall without redrawing.
+    try std.testing.expectEqual(@as(usize, 18), e.cursor);
+    _ = try feed(&e, "\x1b[A");
+    const row_after_up = e.cursor;
+    try std.testing.expect(row_after_up < 18);
+    try std.testing.expectEqualStrings("one two three four", e.text.items);
+    try e.layout(8, 2);
+    const end_row = e.rows.items.len - 1;
+    try std.testing.expect(end_row >= 2);
+    try std.testing.expectEqual(end_row - 1, e.cursorAt().row);
+    while (e.cursorAt().row > 0) _ = try feed(&e, "\x1b[A");
+    _ = try feed(&e, "\x1b[A");
+    try std.testing.expectEqualStrings("later", e.text.items);
+}
+
+test "left and right cross soft wraps, hidden edge spaces, newlines, glyphs and markers" {
+    var buf: [64]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    var e = testEditor(&w);
+    defer e.freeAllocations();
+
+    // Soft-wrapped rows with gutter: every Right steps strictly forward
+    // in (row, col) and every Left reverses the exact same sequence.
+    try setText(&e, "aaa bbbbb ccc");
+    try e.layout(9, 2);
+    e.cursor = 0;
+    var positions: [14]usize = undefined;
+    var rows: [14]usize = undefined;
+    var cols: [14]usize = undefined;
+    positions[0] = e.cursor;
+    rows[0] = e.cursorAt().row;
+    cols[0] = e.cursorAt().col;
+    for (1..positions.len) |i| {
+        _ = try feed(&e, "\x1b[C");
+        positions[i] = e.cursor;
+        rows[i] = e.cursorAt().row;
+        cols[i] = e.cursorAt().col;
+        try std.testing.expect(positions[i] > positions[i - 1]);
+        try std.testing.expect(rows[i] > rows[i - 1] or (rows[i] == rows[i - 1] and cols[i] > cols[i - 1]));
+    }
+    try std.testing.expectEqual(e.text.items.len, e.cursor);
+    _ = try feed(&e, "\x1b[C"); // clamped at end
+    try std.testing.expectEqual(e.text.items.len, e.cursor);
+    var k: usize = positions.len - 1;
+    while (k > 0) {
+        k -= 1;
+        _ = try feed(&e, "\x1b[D");
+        try std.testing.expectEqual(positions[k], e.cursor);
+        try std.testing.expectEqual(rows[k], e.cursorAt().row);
+        try std.testing.expectEqual(cols[k], e.cursorAt().col);
+    }
+    _ = try feed(&e, "\x1b[D"); // clamped at start
+    try std.testing.expectEqual(@as(usize, 0), e.cursor);
+
+    // Hidden space on the exact wrap edge stays navigable both ways.
+    try setText(&e, "abcde fgh");
+    try e.layout(5, 0);
+    e.cursor = 4;
+    _ = try feed(&e, "\x1b[C");
+    try expectCursor(&e, 5, 0, 5); // before the hidden space
+    _ = try feed(&e, "\x1b[C");
+    try expectCursor(&e, 6, 1, 0); // start of next row
+    _ = try feed(&e, "\x1b[D");
+    try expectCursor(&e, 5, 0, 5);
+    _ = try feed(&e, "\x1b[D");
+    try expectCursor(&e, 4, 0, 4);
+
+    // Hard newline and wide glyph at a wrap point.
+    try setText(&e, "ab\ncd");
+    try e.layout(10, 0);
+    e.cursor = 2;
+    _ = try feed(&e, "\x1b[C");
+    try expectCursor(&e, 3, 1, 0);
+    _ = try feed(&e, "\x1b[D");
+    try expectCursor(&e, 2, 0, 2);
+
+    try setText(&e, "abcde界x");
+    try e.layout(6, 0);
+    e.cursor = 4;
+    _ = try feed(&e, "\x1b[C");
+    try expectCursor(&e, 5, 1, 0);
+    _ = try feed(&e, "\x1b[C");
+    try expectCursor(&e, 8, 1, 2);
+    _ = try feed(&e, "\x1b[D");
+    try expectCursor(&e, 5, 1, 0);
+    _ = try feed(&e, "\x1b[D");
+    try expectCursor(&e, 4, 0, 4);
+
+    // SS3 and kitty arrows move identically, and word-jump crosses
+    // soft wraps and treats image/secret markers as atomic words.
+    const img = "[Image 0123456789abcdef.png]";
+    const secret = "[Secret API key, hidden; scripts can use $SECRET_7F3A2C]";
+    try setText(&e, "a " ++ img ++ " " ++ secret ++ " b");
+    e.cursor = 0;
+    _ = try feed(&e, "\x1bOC"); // SS3 Right
+    try std.testing.expectEqual(@as(usize, 1), e.cursor);
+    _ = try feed(&e, "\x1b[57418u"); // kitty Right
+    try std.testing.expectEqual(@as(usize, 2), e.cursor);
+    _ = try feed(&e, "\x1b[57418u"); // jumps whole image marker
+    try std.testing.expectEqual(@as(usize, 2 + img.len), e.cursor);
+    _ = try feed(&e, "\x1bOD"); // SS3 Left back over whole image marker
+    try std.testing.expectEqual(@as(usize, 2), e.cursor);
+    _ = try feed(&e, "\x1b[1;5C"); // Ctrl-Right over image marker
+    try std.testing.expectEqual(@as(usize, 2 + img.len), e.cursor);
+    _ = try feed(&e, "\x1b[1;5C"); // Ctrl-Right over secret marker
+    try std.testing.expectEqual(@as(usize, 3 + img.len + secret.len), e.cursor);
+    _ = try feed(&e, "\x1b[1;5D"); // Ctrl-Left back over secret marker
+    try std.testing.expectEqual(@as(usize, 3 + img.len), e.cursor);
+    _ = try feed(&e, "\x1b[1;5D"); // Ctrl-Left back over image marker
+    try std.testing.expectEqual(@as(usize, 2), e.cursor);
 }
 
 test "modified arrows and Alt keys work by word" {
@@ -3869,6 +4149,59 @@ test "an arrow prefix queues a draft for after the turn and shows it" {
     try testing.expect(try e.dropPending());
     try testing.expectEqualStrings("four", e.history.items[e.history.items.len - 1]);
     try testing.expectEqualStrings("/new", try e.takeLine());
+
+    // A side command claimed by `queue_submit` clears the draft without
+    // setting `e.queued`, leaving queued prompts and the active turn alone.
+    const SideModal = struct {
+        claimed: usize = 0,
+        fn submit(_: *anyopaque, _: []const u8) anyerror!bool {
+            return false;
+        }
+        fn queueSubmit(ctx: *anyopaque, text: []const u8) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const trimmed = std.mem.trim(u8, text, " \t\n");
+            if (std.mem.eql(u8, trimmed, "./usage")) {
+                self.claimed += 1;
+                return true;
+            }
+            return false;
+        }
+        fn active(_: *anyopaque) bool {
+            return false;
+        }
+        fn polling(_: *anyopaque) bool {
+            return false;
+        }
+        fn event(_: *anyopaque, _: Event) anyerror!void {}
+        fn render(_: *anyopaque, _: *Canvas, _: Size) anyerror!Position {
+            return .{ .row = 0, .col = 0 };
+        }
+    };
+    var side: SideModal = .{};
+    e.modal = .{
+        .ctx = &side,
+        .submit = SideModal.submit,
+        .queue_submit = SideModal.queueSubmit,
+        .active = SideModal.active,
+        .polling = SideModal.polling,
+        .event = SideModal.event,
+        .render = SideModal.render,
+    };
+    e.queued = null;
+    e.resetDraft();
+    try helpers.send(&e, fds[1], "-> first task\r");
+    try helpers.send(&e, fds[1], "-> ./usage\r");
+    try testing.expectEqual(@as(usize, 1), side.claimed);
+    try testing.expect(e.queued == null);
+    try testing.expect(!e.queue_mode);
+    try testing.expectEqualStrings("", e.text.items);
+    try testing.expectEqual(@as(usize, 1), e.later.items.len);
+    try testing.expectEqualStrings("first task", e.later.items[0]);
+    try helpers.send(&e, fds[1], "-> /new\r");
+    try testing.expectEqual(@as(usize, 1), side.claimed);
+    try testing.expectEqual(Editor.Action.submit, e.queued.?);
+    try testing.expectEqualStrings("/new", e.text.items);
+    e.modal = null;
 }
 
 fn paletteInput(e: *Editor, bytes: []const u8) !void {
@@ -4173,6 +4506,53 @@ test "relative paths complete just the current component and descend on Tab" {
     try std.testing.expect(try e.completeChoice());
     try std.testing.expectEqualStrings("look ./src/../build.zig.zon here", e.text.items);
     try std.testing.expectEqual(0, e.menuCount());
+}
+
+test "responsive footer note and busy project header adapt across width tiers" {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    e.chrome = .{
+        .project = "~/dev/mcode",
+        .branch = "main",
+        .footer_left = "GPT-6.3 Astra",
+        .footer_detail = "medium",
+        .footer_note = "Total ↑50k ↓1.4k · 42.9 tok/s",
+        .footer_note_compact = "↑50k ↓1.4k · 42.9 tok/s",
+        .footer_note_minimal = "42.9 tok/s",
+        .border_style = .{},
+        .footer_style = .{},
+    };
+
+    // Wide keeps the full note.
+    _ = try e.composeDraft(.{ .cols = 80, .rows = 10 });
+    const wide = try frameText(&e);
+    defer std.testing.allocator.free(wide);
+    try std.testing.expect(std.mem.find(u8, wide, "Total ↑50k ↓1.4k · 42.9 tok/s") != null);
+
+    // Narrow drops "Total " before clipping the model name.
+    _ = try e.composeDraft(.{ .cols = 52, .rows = 10 });
+    const narrow = try frameText(&e);
+    defer std.testing.allocator.free(narrow);
+    try std.testing.expect(std.mem.find(u8, narrow, "Total ") == null);
+    try std.testing.expect(std.mem.find(u8, narrow, "↑50k ↓1.4k · 42.9 tok/s") != null);
+
+    // Busy on a narrow pane drops the branch so status and repo stay legible.
+    e.status = .{ .text = "⠋ Waiting for model" };
+    defer e.status = null;
+    _ = try e.composeDraft(.{ .cols = 52, .rows = 10 });
+    const busy = try frameText(&e);
+    defer std.testing.allocator.free(busy);
+    try std.testing.expect(std.mem.find(u8, busy, "main") == null);
+    try std.testing.expect(std.mem.find(u8, busy, "mcode") != null);
+
+    // Tiny steps all the way down to rate only.
+    _ = try e.composeDraft(.{ .cols = 36, .rows = 10 });
+    const tiny = try frameText(&e);
+    defer std.testing.allocator.free(tiny);
+    try std.testing.expect(std.mem.find(u8, tiny, "↑50k") == null);
+    try std.testing.expect(std.mem.find(u8, tiny, "42.9 tok/s") != null);
 }
 
 test "shrinking a recalled tall prompt repaints the transcript on the same draw" {

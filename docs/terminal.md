@@ -107,8 +107,8 @@ with. Changes aren't paraphrased, because the flags are the news: `sed
 file, and a failed labelled call names its actions too, since a label
 alone can't be debugged. Muse only reports the label with the result, so
 a Bash row stays generic while it's still running. While a
-script runs, each `m.read` shows its file and line range, and each `m.edit`
-and `m.write` shows the lines it changed, up to 24 added and 16 removed.
+script runs, each `read` shows its file and line range, and each `edit`
+and `write` shows the lines it changed, up to 24 added and 16 removed.
 A write longer than 7 lines folds to its first and last three. Hover its
 header or fold row and click to open it in place, and click again to close it.
 Click a link in a reply to open it: web links go to your default browser,
@@ -180,8 +180,9 @@ are listed above the frame, and each queued task starts its own turn, in order, 
 current run finishes. Esc, Ctrl-C or a failed run drops the queue, and Up recalls
 what it held. The composer stays fixed at the bottom
 of the terminal, idle and during turns alike, and its footer carries the
-spinner: the current phase or command, elapsed time, and the provider's
-token rate when reported. Tools and subagents keep their own live rows above
+spinner: the current phase or command, elapsed time, and the live token
+rate, estimated from the streamed text until the provider reports its count.
+Tools and subagents keep their own live rows above
 it, and the gap that holds the composer down never reaches scrollback. The top
 edge of the frame names the project directory and its git branch. An unsent draft
 stays in place when the run ends. Local commands wait until the run finishes,
@@ -423,9 +424,11 @@ shell. The same demo also accepts `enclosure` and `knob`.
   Separate up to eight requirements with semicolons or newlines. Cinnamon requires
   a fresh `m.verify goalN` per requirement and settles direct file checks
   locally as in evidence mode below. Missing, failed, stale and trivial checks
-  pause before model review. For other checks, one loopback Laya request asks
+  pause before model review. For other checks, one request to the configured
+  decision model asks
   whether each command exercises the requested behavior and whether the report
   accounts for it. Both scores must reach 0.7; this threshold is experimental.
+  The configured model may be remote; keep secrets out of commands and reports.
   `/eval` shows the first weak check or report gap; `/goal resume` continues.
   The reviewer receives the criteria, shell-expanded commands and final report,
   not stdout, source code or chat history. Keep secrets out of those fields.
@@ -461,17 +464,18 @@ shell. The same demo also accepts `enclosure` and `knob`.
   `/goal Verify registry creation; verify merge conflict detection`.
   The agent gets stable labels `goal1`, `goal2`, etc. `/goal` shows the
   latest check status for each. `m.verify goal1 COMMAND ...` must exit zero;
-  later observed edits (`m.edit`, `m.write`) or failed tool calls invalidate
+  later observed edits (`edit`, `write`, `patch`) or failed tool calls invalidate
   prior passes. Missing checks pause completion without a model call.
   For a direct file instruction such as `Update README.md` or `Delete old.txt`,
   cinnamon compares the original file, its state at check exit, and its current
   contents. Only simple relative regular files up to 16 MiB are supported;
   symlinks are not followed. A matching `test -s`, `test -f`, `test -e` or
   negated deletion check can be settled locally. Other checks use one batched
-  Laya request to judge relevance, not to establish that the command ran.
-  This sends criteria and shell-expanded check arguments, not stdout or the
-  final report. Keep secrets out of arguments. Requires a loopback HTTP Laya
-  endpoint; unavailable or truncated reviews pause. Checks survive pause and
+  request to the configured decision model to judge relevance, not to
+  establish that the command ran. This sends criteria and shell-expanded
+  check arguments, not stdout or the final report. Keep secrets out of
+  arguments. The configured model may be remote; unavailable or truncated
+  reviews pause. Checks survive pause and
   context compaction. An unfinished evidence goal follows its conversation
   through `/reload`, `/resume` and `cmn --continue`, even if the new shell
   lacks the flag. It reopens paused, with old passes marked stale. Run `/goal`
@@ -482,14 +486,23 @@ shell. The same demo also accepts `enclosure` and `knob`.
   raw shell writes may go unnoticed and a passing command may test too little.
 - `/autoresearch TEXT` improves something you can measure, such as
   `/autoresearch make the parser benchmark faster without breaking the tests`.
-  The model picks a metric and measures a baseline, then tries one idea at a
-  time, keeping only changes that beat the noise and pass the checks. It's told
-  to work on an `autoresearch/` branch in its own git worktree, and to log
-  every result, failures included, in `autoresearch.md` there. It runs on the
-  `/goal` loop, so steering, `pause`, `resume`, `clear`, Esc and the
-  50-turn pause work the same, and only one of the two can be active. Without a target
-  or limit in TEXT it keeps experimenting until it pauses. These rules are
-  instructions to the model, not a sandbox, and every turn uses tokens.
+  The model tracks one metric or several when there's a tradeoff (such as speed
+  vs memory), measures baselines with noise, then tries one idea at a time. It
+  logs structured results in `autoresearch.metrics` and runs `m.tradeoff` to
+  compute the Pareto frontier, keep/frontier/drop verdicts, and tradeoff
+  recommendations deterministically (deduplicating correlated metrics with at
+  least 4 eligible candidates, and capping `--charts` blocks at 40 rows while
+  retaining baseline, recommended, and frontier entries). It keeps clear wins
+  on an `autoresearch/`
+  branch in its own git worktree, saves non-dominated tradeoff versions on side
+  branches (`autoresearch/NAME-expN`), and logs every result, failures included,
+  in `autoresearch.md` there. When it finishes, it recommends one version and
+  lays out worthwhile alternatives as concrete parameter-to-outcome choices. It
+  runs on the `/goal` loop, so steering, `pause`, `resume`, `clear`, Esc and
+  the 50-turn pause work the same, and only one of the two can be active.
+  Without a target or limit in TEXT it keeps experimenting until it pauses.
+  These rules are instructions to the model, not a sandbox, and every turn uses
+  tokens.
 - `/wpm` shows the reply speed. Set it for this session with `/wpm 180`
   (30–600 words per minute), or use `/wpm 0` for instant output. Set
   `CINNAMON_WPM` to change the startup default of 180. Interactive replies
@@ -502,7 +515,8 @@ shell. The same demo also accepts `enclosure` and `knob`.
   `/model review` starts at that role's picker.
 - `/context` shows what fills the current context window.
 - `/usage` shows what's left of the plans you're signed in to and when each
-  limit resets, then recorded token use, including the current session's.
+  limit resets. Run `cmn usage` for recorded token history (`--plans` adds plan
+  limits).
 - `/login` picks a provider to sign in to, and `/login claude` goes straight
   to that provider's sign-in. Type to search the list; Ctrl-L there signs in
   again. Both use the same panel as `/settings`. If a saved
@@ -657,7 +671,8 @@ passed on the command line or piped in are still sent to the model as written.
 
 A `chart` fence in a reply draws as horizontal bars. The model is told to use
 one when you ask for metric results or it compares measurements, and
-`/autoresearch` asks for one with the results so far after each kept change:
+`/autoresearch` asks for one per metric with the results so far after each kept
+change or saved frontier version:
 
 ````
 ```chart
@@ -777,7 +792,7 @@ is any value `m.secret` has fetched. Base64, hex, URL-encoded and JSON-escaped c
 are caught too, and so are long pieces of a key left by truncated or wrapped output.
 Each request is checked once more just before it's sent, which covers text that
 didn't come from a script, such as `AGENTS.md` or a background job's message.
-`m.write`, `m.edit` and `m.patch` refuse text that would put a marker in place of a
+`write`, `edit` and `patch` refuse text that would put a marker in place of a
 key. This works in the composer, with `-p`, for subagents and over ACP. Turning
 **Hide secrets** off stops the automatic part; `m.secret` still hides what it fetches.
 

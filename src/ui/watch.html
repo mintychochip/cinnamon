@@ -83,8 +83,8 @@ td { min-width: 110px; overflow-wrap: anywhere; }
   <div id="empty" class="empty">
     <p>Nothing has run yet. This page fills in by itself when a subagent starts.</p>
     <ol>
-      <li>Optional: start Laya, then restart cinnamon so it's used.
-        <pre>LAYA_MODELS=english LAYA_PRELOAD=1 laya-serve</pre></li>
+      <li>Optional: name a decision model; OpenCode Go jev-1.16 is the default when signed in.
+        <pre>cmn settings set decider opencode/jev-1.16</pre></li>
       <li>In another terminal, start cinnamon and paste this:
         <pre>Run two subagents at once in one m.parallel. --role scout: which file defines the built-in roles? --role designer: in two sentences, how could the /settings roles list be clearer? Neither may change files.</pre></li>
     </ol>
@@ -108,7 +108,7 @@ function h(tag, cls, ...kids) {
   for (const kid of kids) if (kid !== null && kid !== undefined) el.append(kid);
   return el;
 }
-const names = { laya: "Laya", typesafe: "TypeSafe", openrouter: "OpenRouter", url: "Your decision server" };
+const names = { opencode: "OpenCode Go", laya: "Laya", typesafe: "TypeSafe", openrouter: "OpenRouter", url: "Your decision server" };
 const named = by => names[by] || by;
 const seconds = ms => (Math.max(0, ms) / 1000).toFixed(1) + " s";
 const percent = p => Math.round(p * 100) + "%";
@@ -214,7 +214,7 @@ function decision(d) {
 function handle(at, e) {
   const d = e.data;
   if (e.ev === "decider") {
-    $("decider").textContent = d ? "Decision model: " + named(d) : "No decision model is up, so the word list judges roles";
+    $("decider").textContent = d ? "Decision model: " + named(d) : "No decision model is available, so the word list judges roles";
     return;
   }
   if (e.ev === "decide") return decision(d);
