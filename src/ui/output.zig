@@ -2497,8 +2497,8 @@ pub const Output = struct {
             if (reserve_took > 0) drawNote(view, top, text_x + used, noteEdge(cols), took) catch return error.WriteFailed;
             if (has_outcome) {
                 const row = top + 1;
-                const prefix = "↳ ";
-                const px = @min(text_x, cols -| 1);
+                const prefix = "└ ";
+                const px = @min(x + Gutter.step, cols -| 1);
                 const out_style: tui.Style = if (ok) dim_style else .{ .fg = .red };
                 const p_used = view.text(px, row, prefix, dim_style) catch return error.WriteFailed;
                 _ = tui.drawPreview(view.sub(px + p_used, row, cols -| (px + p_used), 1), outcome, out_style) catch return error.WriteFailed;
@@ -3501,7 +3501,11 @@ pub const Output = struct {
             if (ms >= std.time.ms_per_s) entry.took = @intCast(ms);
         }
         o.finishInspect(entry, ok, trimmed);
-        if (own_row) {} else if (ok and shell != null) try o.commitShell(cols, entry, shell.?, output) else try o.commitActivity(cols, entry, ok, "");
+        // With a classifier, a shell call reads as its class, the label and
+        // one outcome line; the output it printed stays in the fold. Without
+        // one there is no label, so the row keeps what ran and what came back.
+        const classified = if (o.classifier) |c| c.active() else false;
+        if (own_row) {} else if (ok and shell != null and !classified) try o.commitShell(cols, entry, shell.?, output) else try o.commitActivity(cols, entry, ok, "");
         if (!ok) try o.failureTail(cols, entry.depth, trimmed);
         if (ok and std.mem.startsWith(u8, entry.detail.items, "Find \"") and
             std.mem.startsWith(u8, trimmed, "Find \"") and std.mem.find(u8, trimmed, "\n[quant: ") != null)
@@ -9439,7 +9443,7 @@ test "classified execute row renders initial label, outcome, hover peek, and inl
     try expectPlain(collapsed, "Execute");
     try expectPlain(collapsed, "Sync scene3d sources and run test-scene3d");
     try expectPlain(collapsed, "1.1s");
-    try expectPlain(collapsed, "↳ test-scene3d failed in python3 step");
+    try expectPlain(collapsed, "└ test-scene3d failed in python3 step");
 
     // Hover hint on collapsed row.
     try o.drawCommittedFold(80, &entry, false, "", 0, .{ .hover = true });
@@ -9749,4 +9753,73 @@ test "showLive repaints the transcript when a tall recalled prompt shrinks" {
     try testing.expectEqual(@as(usize, 0), ed.region().displaced);
     try testing.expect(std.mem.find(u8, out.written(), "history-19") != null);
     try testing.expect(ed.region().padding(5) <= 2);
+}
+
+test "a classified shell call reads as its class and one outcome line" {
+    const testing = std.testing;
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    const mock = [_][]const u8{
+        "/bin/sh",
+        "-c",
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *"PHASE: start"*) printf '%s\n' '{"type":"turn","text":"{\"label\":\"Running docs build check\"}"}' ;;
+        \\    *"PHASE: end"*) printf '%s\n' '{"type":"turn","text":"{\"label\":\"Running docs build check\",\"outcome\":\"Docs build check passed with exit 0\"}"}' ;;
+        \\  esac
+        \\done
+        ,
+    };
+    var classifier = classifier_mod.Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .command = &mock });
+    defer classifier.deinit();
+
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{
+        .mode = .tty,
+        .out = &out.writer,
+        .err = &out.writer,
+        .allocator = testing.allocator,
+        .composer = &ed,
+        .classifier = &classifier,
+    };
+    defer o.deinit();
+    ed.region().anchor = .{ .screen = 24, .span = 4 };
+    try o.beginTurn();
+
+    try o.emit(.{ .tool_start = .{
+        .id = "t1",
+        .name = "execute",
+        .arguments = "{\"script\":\"zig build docs\"}",
+        .display = "zig build docs",
+    } });
+    var tries: usize = 0;
+    while (o.tty.activities.items[0].classification.items.len == 0 and tries < 1000) : (tries += 1) {
+        try o.pumpClassifier();
+        if (o.tty.activities.items[0].classification.items.len == 0) try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqualStrings("Running docs build check", o.tty.activities.items[0].classification.items);
+
+    // A shell call that printed output takes the classified row rather than
+    // the shell row, so the label and its outcome are what the person reads.
+    try o.emit(.{ .tool_end = .{ .id = "t1", .name = "execute", .ok = true, .output = "docs ok\n", .shell = "zig build docs" } });
+    const at = o.tty.journal.entries.items.len - 1;
+    try testing.expect(o.tty.journal.entries.items[at].item == .activity);
+    tries = 0;
+    while (o.tty.journal.entries.items[at].item.activity.entry.outcome.items.len == 0 and tries < 1000) : (tries += 1) {
+        try o.pumpClassifier();
+        const entry = &o.tty.journal.entries.items[at].item.activity.entry;
+        if (entry.outcome.items.len == 0) try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    var plain: [4096]u8 = undefined;
+    const row = plainText(try o.itemBytes(60, o.tty.journal.entries.items[at].item), &plain);
+    try expectPlain(row, "✓ Execute");
+    try expectPlain(row, "Running docs build check");
+    try expectPlain(row, "└ Docs build check passed with exit 0");
+    try testing.expect(std.mem.find(u8, row, "│") == null);
+    try testing.expect(std.mem.find(u8, row, "docs ok") == null);
 }
