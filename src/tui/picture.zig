@@ -73,6 +73,8 @@ pub const Picture = struct {
     raster: Raster,
     id: u24,
     graphics: bool,
+    /// Decoded from a CAD/3D model format (including a `.3dm` preview).
+    is_cad: bool = false,
     /// Already sampled for half-block output (two pixels per cell).
     cell_pixels: bool = false,
     transmission: ?[]u8 = null,
@@ -289,7 +291,7 @@ pub const Pictures = struct {
         fn load(ctx: *anyopaque, gpa: Allocator, name: []const u8) ?[]u8 {
             const b: *Beside = @ptrCast(@alignCast(ctx));
             const read = b.loader.raw orelse return null;
-            const path = std.fs.path.join(gpa, &.{ b.dir, name }) catch return null;
+            const path = cad.assetPath(gpa, b.dir, name) catch return null;
             defer gpa.free(path);
             return read(b.loader.ctx, gpa, path);
         }
@@ -327,14 +329,35 @@ pub const Pictures = struct {
 
     fn decoded(s: *Pictures, bytes: []const u8, files: ?cad.Files) Allocator.Error!?Loaded {
         if (bytes.len > max_file_bytes) return null;
-        if (s.cached(bytes)) |p| return .{ .picture = p };
-        if (cad.recognized(bytes)) {
+        // Sidecar files can differ even with byte-identical model files.
+        const format = cad.detect(bytes);
+        const local = if (format) |f| switch (f) {
+            .gltf, .bbmodel, .minecraft, .dae, .fbx => true,
+            .mesh => |k| k == .obj,
+            else => false,
+        } else false;
+        if (!local) if (s.cached(bytes)) |p| return .{ .picture = p };
+        if (format != null) {
             const size: [2]usize = if (s.graphics) .{ 1200, 900 } else .{ 512, 384 };
-            const r = cad.render(s.gpa, bytes, files, size[0], size[1]) catch |err| switch (err) {
+            var scene = cad.loadWith(s.gpa, bytes, files, .{}, decodeTexture) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (err != error.UnsupportedCad or format.? != .rhino) return null;
+                const thumb = cad.rhino.preview(s.gpa, bytes) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return null,
+                };
+                const p = try s.add(bytes, .{ .width = thumb.width, .height = thumb.height, .rgba = thumb.rgba });
+                p.is_cad = true;
+                return .{ .picture = p };
+            };
+            defer scene.deinit();
+            const r = scene.geometry.render(s.gpa, size[0], size[1]) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };
-            return .{ .picture = try s.add(bytes, .{ .width = r.width, .height = r.height, .rgba = r.rgba }) };
+            const p = try s.add(bytes, .{ .width = r.width, .height = r.height, .rgba = r.rgba });
+            p.is_cad = true;
+            return .{ .picture = p };
         }
         if (bytes.len > max_bytes) return null;
         if (decode(s.gpa, bytes)) |raster| {
@@ -435,6 +458,16 @@ fn looksSvg(bytes: []const u8) bool {
     // The root element, allowing for a declaration, a doctype and
     // comments ahead of it. The SVG renderer has the real say.
     return std.mem.find(u8, text[0..@min(text.len, 4096)], "<svg") != null;
+}
+
+pub fn decodeTexture(gpa: Allocator, bytes: []const u8) cad.Error!cad.Texture {
+    if (bytes.len > max_bytes) return error.CadTooLarge;
+    const raster = decode(gpa, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ImageTooLarge => return error.CadTooLarge,
+        else => return error.InvalidCad,
+    };
+    return .{ .width = raster.width, .height = raster.height, .rgba = raster.rgba };
 }
 
 pub fn decode(gpa: Allocator, bytes: []const u8) Error!Raster {

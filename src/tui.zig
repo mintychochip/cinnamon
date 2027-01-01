@@ -690,7 +690,8 @@ pub const Editor = struct {
 
     // Only consume complete wheel reports already in this read. A reversal
     // must clamp against the edge reached by the previous burst first.
-    fn wheelBurst(e: *Editor, button: Mouse.Button) !Transcript.Scroll {
+    fn wheelBurst(e: *Editor, first: Mouse) !Transcript.Scroll {
+        const button = first.button;
         var count: usize = 1;
         var peek: Decoder = .{};
         defer peek.deinit(e.gpa);
@@ -698,6 +699,8 @@ pub const Editor = struct {
             for (e.term.bytes[e.term.head..e.term.tail], e.term.head..) |byte, i| {
                 if (try peek.feed(e.gpa, byte)) |event| {
                     if (event != .mouse or event.mouse.action != .press or event.mouse.button != button) break;
+                    // A moving wheel can cross into an interactive panel.
+                    if (event.mouse.col != first.col or event.mouse.row != first.row) break;
                     e.term.head = i + 1;
                     count += 1;
                     continue :burst;
@@ -707,6 +710,12 @@ pub const Editor = struct {
             break;
         }
         return if (button == .wheel_up) .{ .up = count } else .{ .down = count };
+    }
+
+    fn panelMouse(e: *Editor, event: ?Mouse) bool {
+        const panel = e.idle_panel orelse return false;
+        const mouseFn = panel.mouse orelse return false;
+        return mouseFn(panel.ctx, event);
     }
 
     fn handleMouse(e: *Editor, m: Mouse) !void {
@@ -719,6 +728,14 @@ pub const Editor = struct {
         if (e.selection != null) {
             if (m.action == .motion and m.button == .none) try e.clearSelection(); // release lost
             return;
+        }
+        if (e.idle_panel != null and e.idle_panel.?.mouse != null and e.term.options.mouse and e.pressed == null) {
+            const screen = terminal.size();
+            if (e.modalActive() or e.browsing or e.screen_dirty or e.term.region.anchor == null or
+                e.anchorStale(screen) or e.drawn_cols != screen.cols)
+            {
+                _ = e.panelMouse(null);
+            } else if (e.panelMouse(m)) return;
         }
         // The live region can include padding and tool output above the
         // panel. Only its last frame.rows rows belong to the panel.
@@ -759,7 +776,7 @@ pub const Editor = struct {
             if (e.transcript != null and e.transcript.?.scroll != null and !e.modalActive()) {
                 e.pressed = null;
                 e.pressed_col = null;
-                if (m.action == .press) try e.scrollTranscript(try e.wheelBurst(m.button));
+                if (m.action == .press) try e.scrollTranscript(try e.wheelBurst(m));
                 return;
             }
         }
@@ -1113,6 +1130,7 @@ pub const Editor = struct {
             // Never input: not to the draft, and not to a modal either.
             .focus => |on| {
                 e.term.focused = on;
+                if (!on) _ = e.panelMouse(null);
                 if (!on) e.pressed = null;
                 if (!on) try e.clearSelection();
                 if (!on and e.term.link_pointer) try e.point(null, false, null);
@@ -1128,6 +1146,7 @@ pub const Editor = struct {
                 return null;
             },
             .key, .paste => {
+                _ = e.panelMouse(null);
                 const dismiss = e.selection != null and event == .key and event.key.code == .escape;
                 try e.clearSelection();
                 if (dismiss) return null;
@@ -1410,6 +1429,8 @@ pub const Editor = struct {
         ctx: *anyopaque,
         interval: *const fn (*anyopaque) i32,
         draw: *const fn (*anyopaque, Size) anyerror!void,
+        /// Return true to consume the event. Null cancels any active drag.
+        mouse: ?*const fn (*anyopaque, ?Mouse) bool = null,
     };
 
     /// Compose the draft for a terminal `screen.cols` wide, in at most
@@ -2665,16 +2686,20 @@ test "transcript wheel bursts stop before reversals, keys and split reports" {
     const up = "\x1b[<64;5;8M";
     const down = "\x1b[<65;5;8M";
     const input = up ++ up ++ down ++ down ++ "x\x1b[<64;";
+    const first: Mouse = .{ .action = .press, .button = .wheel_up, .col = 4, .row = 7 };
+    var moved = first;
+    moved.row += 1;
     @memcpy(e.term.bytes[0..input.len], input);
     e.term.tail = input.len;
     // The first press has already been decoded by the caller.
-    try std.testing.expectEqual(3, (try e.wheelBurst(.wheel_up)).up);
+    try std.testing.expectEqual(1, (try e.wheelBurst(moved)).up);
+    try std.testing.expectEqual(3, (try e.wheelBurst(first)).up);
     try std.testing.expectEqual(2 * up.len, e.term.head);
     e.term.head += down.len;
-    try std.testing.expectEqual(2, (try e.wheelBurst(.wheel_down)).down);
+    try std.testing.expectEqual(2, (try e.wheelBurst(.{ .action = .press, .button = .wheel_down, .col = 4, .row = 7 })).down);
     try std.testing.expectEqualStrings("x\x1b[<64;", e.term.bytes[e.term.head..e.term.tail]);
     e.term.head += 1;
-    try std.testing.expectEqual(1, (try e.wheelBurst(.wheel_up)).up);
+    try std.testing.expectEqual(1, (try e.wheelBurst(first)).up);
     try std.testing.expectEqualStrings("\x1b[<64;", e.term.bytes[e.term.head..e.term.tail]);
 }
 

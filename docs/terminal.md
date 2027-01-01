@@ -216,8 +216,123 @@ Ghostty and kitty and as half-block cells elsewhere. STEP, IGES, STL, OBJ,
 PLY, OFF, AMF, 3MF and glTF models are drawn from the front right and above,
 in their own colours where the file has them; DXF and other flat drawings are
 seen straight on. Everything is read natively, so no CAD program is needed.
-Models can be up to 64 MB. A file that can't be drawn, DWG and SolidWorks
+Blockbench `.bbmodel` cubes and meshes, Minecraft Java elements and Bedrock
+cubes convert Y-up to Z-up. OBJ, glTF, Blockbench and Minecraft support local
+textures. Blockbench supports box UVs and mirrored layouts. Java resolves
+parent models and texture aliases under `assets/<namespace>/models` and
+`assets/<namespace>/textures`. Use `/modeling texture skin.png` for a Bedrock
+skin beside the geometry, and `/modeling texture off` to clear it. MagicaVoxel
+supports single grids and scene graphs with instanced grids and frame tracks.
+
+FBX 7.x ASCII and binary previews include pivots, materials, textures and
+linear transform tracks, not skeletons. COLLADA supports textured triangles
+and polylist with static skinning, not animation. USD reads ASCII mesh layers,
+a subset of static binary USDC polygon meshes (no transforms or time samples)
+and stored USDZ packages, not general external composition. Rhino `.3dm`
+geometry is limited to points, lines and polylines. A labeled thumbnail is
+a saved bitmap, possibly stale, not geometry you can rotate or measure.
+Models can be up to 64 MB (8 MB for Minecraft JSON). A file that can't be drawn, DWG and SolidWorks
 or other native CAD files included, stays a link.
+
+For a live CAD view, type `/modeling quad parts/bracket.step`. The four
+views are angled and front above right and top. Use `/modeling front`,
+`/modeling right`, `/modeling top`, `/modeling iso` or `/modeling auto` to
+switch the current pin without a model call. `auto` is the default and faces
+flat drawings head-on. A path can include spaces; prefix it with `./` if its
+first word is a view name. These are previews, not solid validation or
+dimensional checks. A warning indicates STEP faces skipped by the renderer.
+
+With a CAD model pinned, use `/modeling orbit 30 -15` for relative yaw and
+pitch in degrees, `/modeling zoom 2` for absolute magnification (0.1–32),
+and `/modeling pan 10 -5` to move right and down by percentages of the view.
+`/modeling fit` clears pan and zoom. Choose `/modeling wireframe`,
+`/modeling xray`, `/modeling solid` or `/modeling uv` (checker on mapped
+triangles) or `/modeling material` for lighting, metallic and roughness
+response, normal maps and opacity where available. Controls affect all four quad tiles and persist across saves.
+Selecting another preset resets the camera. With mouse reporting enabled,
+drag left to orbit, drag middle or right to pan, and scroll over the model to
+zoom. A click on a named part isolates it; click again to show everything.
+
+- `/modeling tree` lists named objects and parents including STEP assemblies,
+  OBJ, glTF, Blockbench, Bedrock, FBX, COLLADA, USD and VOX scenes. Use `/modeling tree 4` to start at row four, or repeat the
+  bare command to hide the list. `/modeling select NAME` accepts a name or
+  ID. `/modeling all` clears the selection.
+- `/modeling clips [START]` lists animations. `/modeling play NAME` plays
+  Blockbench bone tracks, glTF node transforms, skins and morphs, FBX
+  transforms or VOX frames. `/modeling pause`,
+  `/modeling time 1.25`, `/modeling play` (resume), and `/modeling stop`
+  (rest pose) control the timeline. Blockbench evaluates a bounded numeric subset
+  of Molang. Large models may play slowly.
+- `/modeling gizmo move` shows draggable XYZ axes. Substitute `rotate`,
+  `scale` or `off`. For numeric edits use `/modeling scale 2 1 1`,
+  `/modeling rotate 0 0 90` (degrees) and `/modeling move 5 0 0`. These
+  change the preview, not the source assembly. `/modeling explode 1` doubles
+  part spacing. `/modeling reset` clears edits. `/modeling export pose.glb`
+  writes the posed triangles to a new file.
+- `/modeling history` lists retained main-file revisions for this pin (up to
+  16 and 128 MiB total, in memory, excluding sidecars). `/modeling compare 1`
+  shows changes from revision 1. `/modeling restore 1 copy.step` writes a new
+  file without replacing the original.
+- `/modeling section z 3` cuts at Z = 3. Omit the coordinate for the midpoint.
+  `/modeling dimensions` draws dimensioned elevations in preview units.
+  `/modeling diff earlier.step` compares the current pin against a baseline:
+  green additions, red removals, muted unchanged primitives. Coordinates must
+  already use the same scale and origin. `/modeling normal` leaves these views.
+
+For offline checks, `cmn modeling` and the agent’s `m.3d` use the same
+preview geometry. They do not edit the original. For example:
+
+```sh
+cmn modeling band 18.2 1.8 6 ring.step
+cmn modeling inspect ring.step
+cmn modeling validate ring.step
+cmn modeling slice ring.step z
+cmn modeling verify ring.step fit.json
+cmn modeling export ring.step posed.glb --rotate 0,90,0
+cmn modeling check ring.stl
+cmn modeling ring ring.step
+cmn modeling diff before.step after.step changes.ppm
+cmn modeling dimensions ring.step sizes.ppm
+cmn modeling section ring.step z 3 cut.ppm
+cmn modeling render ring.step new-preview.ppm
+cmn modeling tree arm.bbmodel
+cmn modeling inspect arm.bbmodel --select arm --clip wave --time 1
+cmn modeling render cube.geo.json skin.ppm --texture skin.png --mode uv --view front
+cmn modeling build examples/scene3d/orrery.json new-output
+```
+
+`band` creates a straight circular STEP band from inner diameter, wall and
+width in mm. `slice` reports transverse spans and contour measurements at
+an optional coordinate (default midpoint). Area, perimeter and the minimum
+boundary gap for two loops are tessellation estimates. `validate` checks
+mesh topology, orientation and intersections, not manufacturing safety.
+`verify` checks a JSON specification and exits 1 on mismatch. For example,
+`fit.json` can require a closed band with an absolute tolerance in mm:
+
+```json
+{"units":"mm","tolerance":0.001,"closed":true,"ring":{"inner_diameter":18.2,"axial_width":6}}
+```
+
+`inspect`, `render` and `export` accept `--select NAME`, `--clip NAME --time 1`,
+`--texture skin.png`, `--scale X,Y,Z`, `--rotate X,Y,Z`, `--move X,Y,Z` and
+`--explode FACTOR`. Export writes triangles only to OBJ, STL, glTF, GLB or
+USDA. It drops materials, UVs, rigging, lines and hierarchy.
+
+`inspect` reports bounds, surface area, edge counts and a geometry fingerprint
+in JSON. Unknown units are `null`; STL and OBJ do not imply millimetres.
+`check` prints the same report but exits nonzero without a nonzero volume
+estimate. It checks edge counts and winding using exactly coincident vertices,
+not intersections or manufacturability. `ring` estimates diameters, axial
+width and radial thickness for a straight circular band around Z, not a general
+jewelry design. `diff` compares preview coordinates without relying on vertex
+order. Materials, winding and animation are not part of the fingerprint;
+retessellation can change it. `render` writes a new quad PPM and refuses to
+overwrite an existing file. Its `--view` and `--mode` accept the same presets
+and display modes as the pin. `tree` returns all nodes and clip durations.
+`build` evaluates a native scene3d job and writes its requested exports,
+frames and `result.json` to a new directory. For example, from the repo root
+run the last command above, then `/modeling quad new-output/orrery.gltf`.
+A preview is not a lossless editor for any of the imported formats.
 
 For an export that changes while the agent works, use `/pin path/to/part.step`
 (or have the agent call `m.pin path/to/part.step` in an interactive script).
@@ -225,7 +340,10 @@ One fixed image area above the composer follows saves at that path, even
 between turns. Only the image changes: updates add no captions, revision
 labels or transcript entries. Ghostty and kitty draw real pixels; other
 terminals use half-block cells. Pin before exporting if you like. Missing or
-incomplete saves leave the last good image in place.
+incomplete STEP saves leave the last good image in place. After two seconds
+without a usable replacement the panel marks that preview stale. For other
+CAD formats, save by atomic replacement so partial files never appear. For
+models with external textures, materials or buffers, save the main file last.
 `/unpin` or `m.pin --clear` removes it. A pin follows files visible to this
 terminal, not unmerged edits in an isolated subagent workspace. Use ordinary
 image Markdown for a snapshot you want in the transcript.

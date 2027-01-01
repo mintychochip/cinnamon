@@ -44,7 +44,7 @@ const command_style: tui.Style = .{ .fg = tui.colors.command };
 const dim: tui.Style = .{ .dim = true };
 
 const Typing = @import("typing.zig");
-pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, model, mode, wpm, thinking, context, usage, login, settings, extensions, christmas, pet, reload, help, exit };
+pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, modeling, model, mode, wpm, thinking, context, usage, login, settings, extensions, christmas, pet, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .@"resume", .description = "Reopen a saved conversation" },
@@ -60,7 +60,8 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .verify, .description = "Check the last task or /verify TEXT without fixing it" },
     .{ .action = .autoresearch, .description = "Improve a metric by experiments" },
     .{ .action = .todo, .description = "Hide or show the task panel" },
-    .{ .action = .pin, .description = "Pin STEP, image or video: /pin PATH or stream URL" },
+    .{ .action = .pin, .description = "Pin CAD, image or video: /pin PATH or stream URL" },
+    .{ .action = .modeling, .description = "Live CAD: [view] PATH · tree, select, clips, play, section, diff" },
     .{ .action = .unpin, .description = "Remove the live preview and stop playback" },
     .{ .action = .model, .description = "Pick a model and edit model roles" },
     .{ .action = .wpm, .description = "Reply speed: " ++ Typing.range },
@@ -158,10 +159,87 @@ pub fn command(text: []const u8) ?CommandInput {
 
 fn localPin(out: *@import("output.zig").Output, ed: *tui.Editor, text: []const u8) !bool {
     const input = command(text) orelse return false;
-    if (input != .known or (input.known != .pin and input.known != .unpin)) return false;
+    if (input != .known or (input.known != .pin and input.known != .unpin and input.known != .modeling)) return false;
     const end = std.mem.findAny(u8, text, " \t") orelse text.len;
     const path = std.mem.trim(u8, text[end..], " \t");
-    if (input.known == .unpin and path.len == 0) {
+    if (input.known == .modeling) {
+        const split = std.mem.findAny(u8, path, " \t") orelse path.len;
+        const name = path[0..split];
+        if (std.mem.eql(u8, name, "export")) {
+            ed.notice_bad = true;
+            ed.notice = "Usage: /modeling export NEW.obj|NEW.stl|NEW.glb|NEW.gltf|NEW.usda";
+            const dest = std.mem.trimStart(u8, path[split..], " \t");
+            const io = out.pin_io orelse return true;
+            if (!out.pin.cad_active or !@import("pin.zig").Pin.validPath(dest) or std.mem.find(u8, dest, "://") != null) return true;
+            out.pin.exportPose(out.allocator, io, dest) catch |err| {
+                ed.notice = switch (err) {
+                    error.PathAlreadyExists => "Destination exists · export needs a new file",
+                    error.UnsupportedFormat => "Choose an OBJ, STL, GLB, glTF or USDA destination",
+                    error.FileChanged, error.PartialPreview => "Preview incomplete or changed · wait for a good refresh",
+                    else => "Could not export preview geometry",
+                };
+                return true;
+            };
+            ed.notice = "Exported posed triangles only · original unchanged";
+            ed.notice_bad = false;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "restore")) {
+            ed.notice_bad = true;
+            ed.notice = "Usage: /modeling restore REVISION NEW_PATH";
+            const args = std.mem.trimStart(u8, path[split..], " \t");
+            const sep = std.mem.findAny(u8, args, " \t") orelse return true;
+            const id = std.fmt.parseInt(usize, args[0..sep], 10) catch return true;
+            const dest = std.mem.trimStart(u8, args[sep..], " \t");
+            const io = out.pin_io orelse return true;
+            if (dest.len == 0 or !@import("pin.zig").Pin.validPath(dest) or std.mem.find(u8, dest, "://") != null) return true;
+            out.pin.model.history.restore(io, id, dest) catch |err| {
+                ed.notice = switch (err) {
+                    error.RevisionNotFound => "Revision not retained · /modeling history lists available numbers",
+                    error.PathAlreadyExists => "Destination exists · restore needs a new file",
+                    else => "Could not write revision to new file",
+                };
+                return true;
+            };
+            ed.notice = "Revision saved to a new file · original unchanged";
+            ed.notice_bad = false;
+            return true;
+        }
+        if (std.meta.stringToEnum(@import("model_view.zig").Command, name)) |cmd| {
+            if (!out.pin.cad_active) {
+                ed.notice = "Open a model first: /modeling PATH";
+                ed.notice_bad = true;
+            } else if (try out.pin.model.command(out.allocator, cmd, std.mem.trim(u8, path[split..], " \t"))) |problem| {
+                ed.notice = problem;
+                ed.notice_bad = true;
+            } else out.pin.invalidate();
+            return true;
+        }
+        if (std.meta.stringToEnum(@import("pin.zig").Pin.Control, name)) |control| {
+            if (!out.pin.adjust(control, path[split..])) {
+                ed.notice = if (out.pin.path == null or out.pin.player.source != .image)
+                    "Open a model first: /modeling PATH"
+                else switch (control) {
+                    .orbit => "Usage: /modeling orbit YAW PITCH (degrees, -360 to 360)",
+                    .zoom => "Usage: /modeling zoom FACTOR (0.1 to 32)",
+                    .pan => "Usage: /modeling pan X Y (% right and up, ±1600 total)",
+                    else => "Usage: /modeling fit|solid|wireframe|xray|uv|material",
+                };
+                ed.notice_bad = true;
+            }
+            return true;
+        }
+        const view = std.meta.stringToEnum(tui.cad.View, name);
+        const file = if (view != null) std.mem.trimStart(u8, path[split..], " \t") else path;
+        if (file.len > 0 and @import("video.zig").Player.init(file).source == .image and try out.pinFile(file)) {
+            out.pin.selectView(view orelse .auto);
+        } else if (file.len == 0 and view != null and out.pin.path != null and out.pin.player.source == .image) {
+            out.pin.selectView(view.?);
+        } else {
+            ed.notice = "Usage: /modeling [auto|iso|front|right|top|quad] PATH";
+            ed.notice_bad = path.len != 0;
+        }
+    } else if (input.known == .unpin and path.len == 0) {
         try out.unpin();
     } else if (input.known != .pin or !try out.pinFile(path)) {
         ed.notice = if (input.known == .pin) "Usage: /pin PATH or /pin https://… (video stream)" else "Usage: /unpin";
@@ -1310,7 +1388,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (std.mem.findAny(u8, text, " \t") != null) {
                 try printer.commit(&.{ .{ .text = "  Usage: /" }, .{ .text = @tagName(input.known) } }, .none);
             } else switch (input.known) {
-                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .verify, .autoresearch, .pin, .unpin => unreachable,
+                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .verify, .autoresearch, .pin, .unpin, .modeling => unreachable,
                 .@"resume" => if (picker.show(store)) |any| {
                     if (!any) try printer.commit(&.{.{ .text = "  No other saved conversations from this directory.", .style = dim }}, .words);
                 } else |err| {

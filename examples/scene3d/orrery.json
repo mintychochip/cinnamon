@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cylinder","id":"base","radius":1.65,"depth":0.24,"segments":64},
+    {"op":"material","id":"base","color":[38,68,101]},
+    {"op":"torus","id":"rim","radius":1.53,"minor_radius":0.045,"segments":64,"rings":8},
+    {"op":"transform","id":"rim","location":[0,0,0.12]},
+    {"op":"material","id":"rim","color":[252,184,81]},
+    {"op":"mesh","id":"points","vertices":[[1.36,0,0],[0.962,0.962,0],[0,1.36,0],[-0.962,0.962,0],[-1.36,0,0],[-0.962,-0.962,0],[0,-1.36,0],[0.962,-0.962,0]],"faces":[]},
+    {"op":"cylinder","id":"markers","radius":0.056,"depth":0.04,"segments":12},
+    {"op":"instances","id":"markers","points":"points"},
+    {"op":"material","id":"markers","color":[255,218,133]},
+    {"op":"transform","id":"markers","location":[0,0,0.13]},
+    {"op":"cylinder","id":"spindle","radius":0.085,"depth":1.45},
+    {"op":"transform","id":"spindle","location":[0,0,0.84]},
+    {"op":"material","id":"spindle","color":[250,173,76]},
+    {"op":"sphere","id":"sun","radius":0.55},
+    {"op":"transform","id":"sun","location":[0,0,1.5]},
+    {"op":"material","id":"sun","color":[255,145,47]},
+    {"op":"torus","id":"orbit","radius":1.35,"minor_radius":0.026,"segments":80,"rings":8},
+    {"op":"transform","id":"orbit","location":[0,0,1.5],"rotation":[-0.4,0.18,0]},
+    {"op":"material","id":"orbit","color":[238,189,119]},
+    {"op":"cylinder","id":"hub","radius":0.05,"depth":0.05},
+    {"op":"parent","id":"hub","parent":"orbit"},
+    {"op":"keyframe","id":"hub","frame":1,"rotation":[0,0,0]},
+    {"op":"keyframe","id":"hub","frame":121,"rotation":[0,0,6.28318530718]},
+    {"op":"sphere","id":"planet","radius":0.25},
+    {"op":"transform","id":"planet","location":[1.35,0,0]},
+    {"op":"parent","id":"planet","parent":"hub"},
+    {"op":"material","id":"planet","color":[45,195,192]},
+    {"op":"sphere","id":"moon","radius":0.09,"segments":16,"rings":8},
+    {"op":"transform","id":"moon","location":[0.28,0.17,0.32]},
+    {"op":"material","id":"moon","color":[235,224,207]},
+    {"op":"parent","id":"moon","parent":"planet"}
+  ],
+  "inspect":[
+    {"id":"planet","frame":1,"outputs":["counts","world_bounds"]},
+    {"id":"planet","frame":61,"outputs":["counts","world_bounds"]}
+  ],
+  "exports":[{"file":"orrery.gltf","ids":["base","rim","markers","spindle","sun","orbit","planet","moon"]}],
+  "renders":[
+    {"file":"noon.png","frame":1,"options":{"width":800,"height":640,"target":[0,0,0.95],"ortho_scale":3.65,"ambient":0.38,"background":[247,240,224]}},
+    {"file":"midnight.png","frame":61,"options":{"width":800,"height":640,"target":[0,0,0.95],"ortho_scale":3.65,"ambient":0.38,"background":[247,240,224]}}
+  ]
+}

@@ -387,7 +387,12 @@ pub const Curve = union(enum) {
         switch (c) {
             .line => try out.appendSlice(a, &.{ c.at(t0), c.at(t1) }),
             .ellipse => |e| {
-                const n = 1 + count(@abs(t1 - t0) / tol.step(@max(e.a, e.b)) - 1e-6, 10_000);
+                const sweep = @abs(t1 - t0);
+                const samples = 1 + count(sweep / tol.step(@max(e.a, e.b)) - 1e-6, 10_000);
+                // Preserve the quadrant extrema of full and half ellipses.
+                // An odd number of chords on a half circle underreports its
+                // diameter in section and bounding-box measurements.
+                const n = if (@abs(sweep - 2 * pi) < 1e-9) std.mem.alignForward(usize, samples, 4) else if (@abs(sweep - pi) < 1e-9) std.mem.alignForward(usize, samples, 2) else samples;
                 for (0..n + 1) |i| try out.append(a, c.at(t0 + (t1 - t0) * float(i) / float(n)));
             },
             .trimmed => |s| {

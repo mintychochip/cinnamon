@@ -106,6 +106,7 @@ pub const Output = struct {
     pin: Pin = .{},
     pin_io: ?std.Io = null,
     pin_graphic: ?u24 = null,
+    pin_mouse: @import("pin_mouse.zig") = .{},
     /// This turn's evidence for how hard the provider actually thought,
     /// for the footer's icon when the user left the level on auto. The
     /// counts are the largest single request's, never a turn total: a
@@ -691,6 +692,7 @@ pub const Output = struct {
         if (o.pin_io == null or !Pin.validPath(path)) return false;
         if (o.pin.path) |old| if (o.pin.player.source == .image and std.mem.eql(u8, old, path)) return true;
         try o.pin.set(o.allocator, path);
+        o.pin_mouse = .{};
         try o.deletePinGraphic();
         return true;
     }
@@ -702,6 +704,7 @@ pub const Output = struct {
     }
 
     pub fn unpin(o: *Output) Writer.Error!void {
+        o.pin_mouse = .{};
         o.pin.clear(o.allocator);
         if (o.pin_graphic != null) {
             try o.deletePinGraphic();
@@ -711,6 +714,10 @@ pub const Output = struct {
 
     pub fn idlePanel(o: *Output) tui.Editor.IdlePanel {
         const hooks = struct {
+            fn mouse(ctx: *anyopaque, event: ?tui.Mouse) bool {
+                const out: *Output = @ptrCast(@alignCast(ctx));
+                return out.pin_mouse.handle(&out.pin, event);
+            }
             fn interval(ctx: *anyopaque) i32 {
                 const out: *Output = @ptrCast(@alignCast(ctx));
                 const pin_wait = out.pin.interval();
@@ -729,7 +736,7 @@ pub const Output = struct {
                 try out.showLive();
             }
         };
-        return .{ .ctx = o, .interval = hooks.interval, .draw = hooks.draw };
+        return .{ .ctx = o, .interval = hooks.interval, .draw = hooks.draw, .mouse = hooks.mouse };
     }
 
     pub fn toggleTodo(o: *Output) bool {
@@ -1379,6 +1386,7 @@ pub const Output = struct {
         const has_todo = o.tty.todo.count > 0 and o.tty.todo.visible and o.tty.started != null;
         const browsing = if (o.tty.started != null) o.tty.browsing.rows() else 0;
         if (ed == null and o.tty.live_rows == 0 and work == null and !has_todo and browsing == 0) {
+            o.pin_mouse = .{};
             try region.erase(o.out);
             o.tty.presented = null;
             return;
@@ -1394,16 +1402,20 @@ pub const Output = struct {
             defer e.chrome = chrome;
             e.status = work;
             defer e.status = null;
-            if (e.accept != null) if (e.chrome) |*c| {
-                c.footer_right = if (e.queueing() != null)
-                    "Enter queues · Esc cancels"
-                else if (e.later.items.len > 0)
-                    std.fmt.bufPrint(&queue_buf, "{d} queued · Esc cancels", .{e.later.items.len}) catch unreachable
-                else if (e.pending.items.len > 0 or e.queued != null)
-                    "Queued · Esc cancels"
-                else
-                    "Enter steers · -> queues · Esc cancels";
-            };
+            if (e.chrome) |*c| {
+                if (e.accept != null) {
+                    c.footer_right = if (e.queueing() != null)
+                        "Enter queues · Esc cancels"
+                    else if (e.later.items.len > 0)
+                        std.fmt.bufPrint(&queue_buf, "{d} queued · Esc cancels", .{e.later.items.len}) catch unreachable
+                    else if (e.pending.items.len > 0 or e.queued != null)
+                        "Queued · Esc cancels"
+                    else
+                        "Enter steers · -> queues · Esc cancels";
+                } else if (o.tty.hovered_model) {
+                    c.footer_right = "Click 3D model to orbit · drag/scroll once opened";
+                }
+            }
             var d = e.composeDraft(.{ .cols = o.tty.screen.cols, .rows = @max(1, height - @min(o.tty.live_rows, 1)) }) catch return error.WriteFailed;
             if (work != null and !d.status_shown) {
                 fallback = 1;
@@ -1527,6 +1539,11 @@ pub const Output = struct {
             break :cursor .{ .row = body + tail + d.cursor.row, .col = d.cursor.col };
         } else .{ .row = body -| 1, .col = lastRowCols(w.buffered()) };
         region.present(o.out, cursor) catch return error.WriteFailed;
+        // The pin sits directly above the gap and draft, even when live
+        // rows or padding shift the top of the region.
+        if (pin_rows > 0 and o.pin.cad_active and o.pin.picture != null) {
+            o.pin_mouse.place(o.transcriptCols(), room - tail - pin_rows, o.pin.frameSize(pin_rows));
+        } else o.pin_mouse = .{};
         o.tty.presented = .{ .cols = o.transcriptCols(), .rows = o.tty.screen.rows };
     }
 
@@ -2637,6 +2654,38 @@ pub const Output = struct {
         _ = child.wait(io) catch return;
     }
 
+    /// Decode a local path or `file://` URL into `buf`, returning null for
+    /// remote URLs, malformed paths, or paths outside `Pin.max_path`.
+    fn localLinkPath(buf: *[Pin.max_path]u8, url: []const u8) ?[]const u8 {
+        const raw = if (std.mem.startsWith(u8, url, "file://")) blk: {
+            var rest = url["file://".len..];
+            if (std.mem.startsWith(u8, rest, "localhost/")) rest = rest["localhost".len..];
+            if (!std.mem.startsWith(u8, rest, "/")) return null;
+            if (rest.len > buf.len) return null;
+            @memcpy(buf[0..rest.len], rest);
+            break :blk std.Uri.percentDecodeInPlace(buf[0..rest.len]);
+        } else blk: {
+            if (std.mem.find(u8, url, "://") != null) return null;
+            break :blk url;
+        };
+        return if (Pin.validPath(raw)) raw else null;
+    }
+
+    fn pinIfCadLink(o: *Output, url: []const u8) !bool {
+        const io = o.pin_io orelse return false;
+        var buf: [Pin.max_path]u8 = undefined;
+        const path = localLinkPath(&buf, url) orelse return false;
+        const cwd = std.Io.Dir.cwd();
+        const stat = cwd.statFile(io, path, .{}) catch return false;
+        if (stat.kind != .file) return false;
+        const file = cwd.openFile(io, path, .{}) catch return false;
+        defer file.close(io);
+        var head: [64 * 1024]u8 = undefined;
+        const n = file.readPositionalAll(io, &head, 0) catch return false;
+        if (n == 0 or tui.cad.detect(head[0..n]) == null) return false;
+        return o.pinFile(path);
+    }
+
     // -- Folds ----------------------------------------------------------
 
     /// Hover highlights a fold control; clicking toggles the hidden rows.
@@ -2654,6 +2703,8 @@ pub const Output = struct {
         var hit: ?usize = null;
         var on_link = false;
         var next_inspect: ?u64 = null;
+        var next_model = false;
+        var clicked_model: ?[]const u8 = null;
         var below: usize = 0;
         var i = entries.len;
         while (i > 0 and below < p.visible) {
@@ -2661,6 +2712,16 @@ pub const Output = struct {
             const rows = try o.rowsOf(cols, &entries[i]);
             defer below += rows;
             if (below + rows <= offset) continue;
+            if (entries[i].item == .block) {
+                const b = entries[i].item.block;
+                if (b.block.picture != null and b.block.model_path.len != 0) {
+                    if (p.above) |above| if (above > below and above <= below + rows) {
+                        next_model = true;
+                        on_link = true;
+                        if (p.click) clicked_model = b.block.model_path;
+                    };
+                }
+            }
             if (entries[i].item == .block or entries[i].item == .activity) {
                 const row = if (p.above) |above| if (above > below and above <= below + rows) rows - (above - below) else null else null;
                 if (try o.linkHit(&entries[i], cols, rows, below, row, p)) on_link = true;
@@ -2706,9 +2767,14 @@ pub const Output = struct {
         }
         if (o.composer) |ed| try ed.term.linkPointer(on_link);
         if (p.click) if (hit) |at| try o.toggleFold(cols, at, p.visible);
-        if (next_inspect != o.tty.hovered_inspect) {
+        var pinned = false;
+        if (clicked_model) |path| pinned = try o.pinFile(path);
+        const inspect_changed = next_inspect != o.tty.hovered_inspect;
+        const model_changed = next_model != o.tty.hovered_model;
+        if (pinned or inspect_changed or model_changed) {
             o.tty.hovered_inspect = next_inspect;
-            if (o.tty.region != null and o.composer != null) {
+            o.tty.hovered_model = next_model;
+            if (pinned or o.composer != null) {
                 try o.showLive();
                 try o.out.flush();
             }
@@ -2738,11 +2804,16 @@ pub const Output = struct {
         try o.drawItem(cols, entry.item);
         const frame = o.canvasOf();
         var next: ?LinkRun = null;
+        var pinned_link = false;
         if (inside and row.? < frame.rows and col.? < frame.cols) {
             const cells = frame.cells.items[row.? * frame.cols ..][0..frame.cols];
             const url = cells[col.?].style.link_url;
             if (url.len != 0) {
-                if (p.click_col != null) if (o.io) |io| openLink(io, url);
+                if (p.click_col != null) {
+                    if (try o.pinIfCadLink(url)) {
+                        pinned_link = true;
+                    } else if (o.io) |io| openLink(io, url);
+                }
                 var start = col.?;
                 var end = start + 1;
                 while (start > 0 and std.mem.eql(u8, cells[start - 1].style.link_url, url)) start -= 1;
@@ -2764,6 +2835,10 @@ pub const Output = struct {
                 try o.regionOf().patch(o.out, above - o.tty.scroll_rows, line[0..std.mem.findScalar(u8, line, '\n').?]);
             }
             entry.hover = next;
+        }
+        if (pinned_link) {
+            try o.showLive();
+            try o.out.flush();
         }
         return next != null;
     }
@@ -3522,6 +3597,7 @@ pub const Output = struct {
                 out.forgetUploads();
                 out.tty.journal.clear(out.allocator);
                 out.tty.hovered_inspect = null;
+                out.tty.hovered_model = false;
                 out.pin.setup_pending = out.pin.setups.items.len > 0;
             }
         };
@@ -3768,6 +3844,7 @@ pub const Output = struct {
         const items = o.tty.journal.entries.items;
         try o.composer.?.term.linkPointer(false);
         o.tty.hovered_inspect = null;
+        o.tty.hovered_model = false;
         for (items) |*entry| {
             entry.hover = null;
             switch (entry.item) {
@@ -4091,6 +4168,7 @@ const Journal = struct {
                 const drawn = b.block.image != null or b.block.chart != null or b.block.bar_chart != null or b.block.table != null;
                 b.source = if (drawn) try a.dupe(u8, b.source) else "";
                 b.block.caption = try a.dupe(u8, b.block.caption);
+                b.block.model_path = try a.dupe(u8, b.block.model_path);
                 b.block.spans = if (drawn or b.block.picture != null) &.{} else try ownSpans(a, b.block.spans);
             },
             .activity => |*v| {
@@ -4708,6 +4786,7 @@ const Tty = struct {
     pulsing: bool = false,
     activity_due: i64 = 0,
     hovered_inspect: ?u64 = null,
+    hovered_model: bool = false,
     next_inspect_id: u64 = 1,
 
     const frame_ms = 120;
@@ -8069,6 +8148,38 @@ test "a streamed code fence keeps its language icon through a redraw" {
     try testing.expect(std.mem.find(u8, page.bytes, "bash") == null);
 }
 
+test "SGR wheel and drag reach the visible CAD pin without lending the mouse" {
+    const t = std.testing;
+    const screen = tui.size();
+    if (screen.rows < 15 or screen.cols < 24) return error.SkipZigTest;
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    ed.mouse(true);
+    try ed.term.enableMouse();
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = t.allocator, .composer = &ed };
+    defer o.deinit();
+    ed.transcript = o.transcript();
+    ed.idle_panel = o.idlePanel();
+    ed.term.region.anchorAt(screen.rows, screen.rows);
+    try o.pin.set(t.allocator, "part.obj");
+    o.pin.cad_active = true;
+    const rgba = try t.allocator.alloc(u8, 80 * 40 * 4);
+    @memset(rgba, 255);
+    o.pin.picture = .{ .gpa = t.allocator, .graphics = false, .id = 0, .raster = .{ .width = 80, .height = 40, .rgba = rgba } };
+    try ed.idle_panel.?.draw(&o, screen);
+    const x = screen.usable() / 2 + 1;
+    const y = screen.rows - ed.frame.rows - 1;
+    var bytes: [256]u8 = undefined;
+    const input = try std.fmt.bufPrint(&bytes, "\x1b[<64;{0d};{1d}M\x1b[<2;{0d};{1d}M\x1b[<34;{2d};{1d}M\x1b[<2;{2d};{1d}m", .{ x, y, x + 1 });
+    _ = linux.write(fds[1], input.ptr, input.len);
+    try ed.pollInput();
+    try t.expect(ed.term.mouse_on and !ed.holdingView());
+    try t.expect(o.pin.options.zoom > 1 and o.pin.options.pan_x > 0);
+}
+
 test "SGR drag stays highlighted across streaming commits and copies the original scrolled row" {
     const t = std.testing;
     var buf: [16384]u8 = undefined;
@@ -8402,4 +8513,106 @@ test "pumpClassifier updates settled execute entry from headless JSONL loop" {
     try o.pointer(screen, .{ .above = null, .visible = 20, .hover_col = null });
     try testing.expectEqual(@as(?u64, null), o.tty.hovered_inspect);
     try testing.expect(!settled.item.activity.fold.hover);
+}
+
+test "clicking an inline CAD model pins it, non-CAD image does not" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    ed.chrome = .{ .placeholder = "Ask…", .footer_left = "model", .footer_right = "help", .border_style = .{}, .footer_style = .{}, .placeholder_style = .{} };
+    var pic: tui.Picture = .{
+        .gpa = testing.allocator,
+        .graphics = false,
+        .is_cad = true,
+        .id = 0,
+        .raster = .{ .width = 16, .height = 16, .rgba = try testing.allocator.alloc(u8, 16 * 16 * 4) },
+    };
+    defer pic.deinit();
+    @memset(pic.raster.rgba, 255);
+    var o: Output = .{
+        .mode = .tty,
+        .out = &out.writer,
+        .err = &out.writer,
+        .allocator = testing.allocator,
+        .composer = &ed,
+        .pin_io = testing.io,
+    };
+    defer o.deinit();
+    ed.region().anchor = .{ .screen = 24, .span = 4 };
+    o.tty.composer_shown = true;
+
+    const screen: tui.Size = .{ .cols = 80, .rows = 24 };
+    // Non-CAD image block (empty model_path) must not hover-hint or pin on click.
+    var img: tui.Picture = .{
+        .gpa = testing.allocator,
+        .graphics = false,
+        .id = 0,
+        .raster = .{ .width = 16, .height = 16, .rgba = try testing.allocator.alloc(u8, 16 * 16 * 4) },
+    };
+    defer img.deinit();
+    @memset(img.raster.rgba, 255);
+    try o.record(.{ .block = .{ .block = .{ .x = 0, .picture = &img, .rows = 4, .max_rows = 4 }, .source = "", .top = 0, .gutter = false } });
+    try o.pointer(screen, .{ .above = 2, .visible = 20, .hover_col = 4 });
+    try testing.expect(!o.tty.hovered_model);
+    try o.pointer(screen, .{ .above = 2, .visible = 20, .click = true, .click_col = 4 });
+    try testing.expectEqual(@as(?[]const u8, null), o.pin.path);
+
+    // Inline CAD model block (non-empty model_path) shows hover hint and pins on click.
+    const model_path = "/tmp/test-inline-model.obj";
+    try o.record(.{ .block = .{ .block = .{ .x = 0, .picture = &pic, .model_path = model_path, .rows = 4, .max_rows = 4 }, .source = "", .top = 0, .gutter = false } });
+    const before_hover = out.written().len;
+    try o.pointer(screen, .{ .above = 2, .visible = 20, .hover_col = 4 });
+    try testing.expect(o.tty.hovered_model);
+    try testing.expect(std.mem.find(u8, out.written()[before_hover..], "Click 3D model to orbit") != null);
+    try o.pointer(screen, .{ .above = 2, .visible = 20, .click = true, .click_col = 4 });
+    try testing.expect(o.pin.path != null);
+    try testing.expectEqualStrings(model_path, o.pin.path.?);
+    try o.pointer(screen, .{ .above = null, .visible = 20, .hover_col = null });
+    try testing.expect(!o.tty.hovered_model);
+}
+
+test "clicking a file link to a CAD model pins it instead of spawning openLink" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "part.obj", .data = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n" });
+    const abs_path = try tmp.dir.realPathFileAlloc(testing.io, "part.obj", testing.allocator);
+    defer testing.allocator.free(abs_path);
+    const file_url = try std.fmt.allocPrint(testing.allocator, "file://{s}", .{abs_path});
+    defer testing.allocator.free(file_url);
+
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{
+        .mode = .tty,
+        .out = &out.writer,
+        .err = &out.writer,
+        .allocator = testing.allocator,
+        .composer = &ed,
+        .pin_io = testing.io,
+    };
+    defer o.deinit();
+    ed.region().anchor = .{ .screen = 24, .span = 4 };
+    const spans = [_]tui.Span{.{ .text = "part.obj", .style = .{ .link_url = file_url, .underline = true } }};
+    try o.record(.{ .block = .{ .block = .{ .x = 0, .rows = 1, .spans = &spans }, .source = "", .top = 0, .gutter = false } });
+    const entry = &o.tty.journal.entries.items[0];
+    try o.drawItem(60, entry.item);
+    const frame = o.canvasOf();
+    var at_col: ?usize = null;
+    for (frame.cells.items, 0..) |cell, idx| {
+        if (std.mem.eql(u8, cell.style.link_url, file_url)) {
+            at_col = idx % frame.cols;
+            break;
+        }
+    }
+    try testing.expect(at_col != null);
+    try testing.expect(try o.linkHit(entry, 60, frame.rows, 0, 0, .{ .above = frame.rows, .visible = 20, .click = true, .click_col = at_col.? }));
+    try testing.expect(o.pin.path != null);
+    try testing.expectEqualStrings(abs_path, o.pin.path.?);
 }

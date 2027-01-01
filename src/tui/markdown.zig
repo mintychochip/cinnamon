@@ -350,7 +350,11 @@ pub const Markdown = struct {
     fn fileBlock(o: *Markdown, cols: usize, link: Link) !?Block {
         const loaded = (try o.pictures.?.file(link.url)) orelse return null;
         switch (loaded) {
-            .picture => |shown| return pictureBlock(cols, shown, o.image_rows, link.text),
+            .picture => |shown| {
+                var block = pictureBlock(cols, shown, o.image_rows, link.text);
+                if (shown.is_cad) block.model_path = link.url;
+                return block;
+            },
             .svg => |source| {
                 defer o.pictures.?.gpa.free(source);
                 const rows = o.image.render(source, .{ .cols = cols, .rows = o.image_rows }) catch |err| switch (err) {
@@ -1007,6 +1011,9 @@ pub const Block = struct {
     /// A decoded picture, kept by the `Pictures` store rather than by
     /// this parser, so a block can outlive the stream that made it.
     picture: ?*picture.Picture = null,
+    /// Source path of an inline CAD/3D model picture, so clicking it
+    /// opens the interactive pinned viewport.
+    model_path: []const u8 = "",
     /// A two-cell language icon over the blank start of `spans`.
     icon: ?*picture.Picture = null,
     /// One dim row under a picture; empty means no caption row.

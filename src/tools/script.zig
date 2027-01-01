@@ -219,8 +219,8 @@ const catalog = blk: {
 const pin: Entry = .{
     .name = "pin",
     .usage = "m.pin PATH | m.pin --clear",
-    .description = "Pin a local STEP, PNG/JPEG/BMP image or video (MP4/WebM/GIF, silent via FFmpeg) above the terminal composer. Pin the export path once, even before it exists, then edit or regenerate that same file; the panel follows saves in place and keeps the last good render. A new path replaces the pin, and --clear removes it. Interactive parent only; does not follow unmerged edits in isolated workspaces.",
-    .contract = "interactive parent only; pin a local STEP, image or video once, then save revisions to that same path (prefer atomic writes); --clear removes it",
+    .description = "Pin a local CAD model, PNG/JPEG/BMP image or video (MP4/WebM/GIF, silent via FFmpeg) above the terminal composer. Pin the export path once, even before it exists, then edit or regenerate that same file; the panel follows saves in place and keeps the last good render. A new path replaces the pin, and --clear removes it. Interactive parent only; does not follow unmerged edits in isolated workspaces.",
+    .contract = "interactive parent only; pin a local CAD model, image or video once, then save revisions to that same path (prefer atomic writes); --clear removes it",
     .example = "m.pin parts/bracket.step",
     .concepts = "cad step 3d visual preview render pin watch refresh edit model geometry image video animation playback",
 };
@@ -267,7 +267,15 @@ const drivers = [_]Entry{ .{
     .example = "m.inbox name fix-auth-refresh 'Rotating tokens in src/auth.zig'\nm.inbox list\nm.inbox send parser-rewrite 'I renamed Token.kind to Token.tag in src/lex.zig; rebase before you build.'",
     .concepts = "inbox message messages mail send talk tell notify communicate coordinate other agents sessions name rename identity ipc who running",
 } };
-const searchable = catalog ++ drivers;
+const modeling: Entry = .{
+    .name = "3d",
+    .usage = "m.3d tree|check|validate|ring PATH | verify PATH SPEC.json | build JOB NEW_DIR | band INNER_DIAMETER WALL WIDTH NEW.step | diff BEFORE AFTER [NEW.ppm] | dimensions PATH NEW.ppm | section PATH x|y|z [AT] NEW.ppm | slice PATH x|y|z [AT] | inspect PATH [pose] | render|export PATH NEW_FILE [pose] [--mode solid|wireframe|xray|uv|material] [--view iso|auto|front|right|top|quad]",
+    .contract = "read-only diagnostics on preview meshes, not certification; outputs require new destinations",
+    .description = "tree lists objects and clips. inspect reports mesh diagnostics, textures and fingerprint in JSON. For inspect/render/export append [--select NAME] [--clip NAME --time SECONDS] [--texture RELATIVE_FILE] [--move X,Y,Z] [--rotate X,Y,Z] [--scale X,Y,Z] [--explode FACTOR]. export creates a posed triangle mesh only (OBJ, STL, glTF, GLB, USDA). band creates an analytic STEP in mm. validate checks intersections and shells. slice measures contours. verify compares a JSON spec (units, bounds, extent, ring, closed, tolerance). render defaults to quad; unsupported Rhino geometry can fall back to a thumbnail. check requires a closed consistently wound mesh by edge counts. ring estimates a straight Z-axis band. diff compares tessellations, not materials. section defaults to the midpoint. Images are new P6 PPM files. build runs a scene JSON job in a new directory.",
+    .example = "m.3d inspect bracket.step",
+    .concepts = "modeling CAD 3d geometry measure diameter thickness mesh ring STEP OBJ STL gltf vox bbmodel Minecraft Blockbench diff preview",
+};
+const searchable = catalog ++ drivers ++ [_]Entry{modeling};
 const interactive_catalog = searchable ++ [_]Entry{ question, pin };
 
 /// Names a plugin can't take, experiment helpers included.
@@ -303,7 +311,7 @@ const failures = " m.edit takes literal Bash strings: \\n inside single quotes i
 /// tells it to draw with text characters instead.
 pub const mermaid_prompt = "\nPut diagrams in a ```mermaid fence (```mmd works too): cinnamon's transcript draws it as a terminal flowchart, and the user wants that drawing. Don't hand-draw architecture or data flow with box or ASCII characters in a text fence, whatever a general preference for text diagrams says — it doesn't know this transcript renders Mermaid. Use flowchart LR or TD, A[label], A{choice}, A -->|label| B chains with that ASCII arrow and labels of a few words, with the detail a label can't carry in the prose around it. Only acyclic flowcharts draw, so a feedback loop becomes a note under the chart, and subgraphs and styling flatten away. A diagram still has to earn its place over prose. Panes are often only about fifty columns wide, so a wide Markdown table below one wraps into noise; use a short list unless every cell is brief." ++
     "\nWhen offering a visual choice, show the options in the same reply before asking the user to pick. Use labeled previews with the same content and scale. For a new direction, show 2–3 distinct alternatives; for a single change, show before and after. Prefer actual previews when available; otherwise label them as sketches and use simple ```svg fences, which the terminal renders inline. If the user already specified the change, just make it.";
-const diagrams = mermaid_prompt ++ " When one belongs with a call, the same source can go in execute's optional mmd detail instead.\nWhen the user asks for metric results, or you compare measurements from tests, benchmarks or experiments, draw them with a ```chart fence in the reply: optional title:, unit: and better: lower|higher lines, then one `label: value` line per bar, up to 40, as in `simd scan: 98.2 ±1.5 kept`. The ±noise and short note are optional. With better: the first bar is the baseline and the rest show their change from it. Use one unit per chart and only measured numbers; a single number needs no chart.\nWhen comparing options field by field, use a Markdown table with the fields down the side and one column per option (| Field | A | B |). Start each option cell with ✓, ◐ for partial or ✗, and follow every ◐ with a note of a few words on what's missing. cinnamon colours the marks and folds the notes behind a click, so put the conclusion in the prose.\nTo show the user a local image, SVG or CAD file (STEP, IGES, STL, OBJ, PLY, OFF, AMF, 3MF, glTF, DXF), put ![caption](path) on a line of its own; the transcript draws it.";
+const diagrams = mermaid_prompt ++ " When one belongs with a call, the same source can go in execute's optional mmd detail instead.\nWhen the user asks for metric results, or you compare measurements from tests, benchmarks or experiments, draw them with a ```chart fence in the reply: optional title:, unit: and better: lower|higher lines, then one `label: value` line per bar, up to 40, as in `simd scan: 98.2 ±1.5 kept`. The ±noise and short note are optional. With better: the first bar is the baseline and the rest show their change from it. Use one unit per chart and only measured numbers; a single number needs no chart.\nWhen comparing options field by field, use a Markdown table with the fields down the side and one column per option (| Field | A | B |). Start each option cell with ✓, ◐ for partial or ✗, and follow every ◐ with a note of a few words on what's missing. cinnamon colours the marks and folds the notes behind a click, so put the conclusion in the prose.\nTo show the user a local image, SVG or CAD file (STEP, IGES, STL, OBJ, PLY, OFF, AMF, 3MF, glTF, DXF, bbmodel, Minecraft JSON, VOX), put ![caption](path) on a line of its own; the transcript draws it. Use m.3d inspect|tree|check|ring PATH, diff BEFORE AFTER [NEW.ppm], render|dimensions PATH NEW.ppm, section PATH x|y|z [AT] NEW.ppm or build JOB NEW_DIR.";
 pub const prompt = blk: {
     var text: []const u8 = intro;
     for (catalog) |entry| text = text ++ "  " ++ entry.usage ++ "\n";
@@ -2286,6 +2294,7 @@ const prelude_body =
     \\m.edit() { "$__cinnamon_exe" --cinnamon-tool edit "$@"; }
     \\m.patch() { "$__cinnamon_exe" --cinnamon-tool patch "$@"; }
     \\m.rename() { "$__cinnamon_exe" --cinnamon-tool rename "$@"; }
+    \\m.3d() { "$__cinnamon_exe" modeling "$@"; }
     \\m.inspect() { "$__cinnamon_exe" --cinnamon-tool inspect "$@"; }
     \\m.context() { "$__cinnamon_exe" --cinnamon-tool context "$@"; }
     \\m.secret() { "$__cinnamon_exe" --cinnamon-tool secret "$@"; }

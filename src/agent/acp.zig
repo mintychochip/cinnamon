@@ -710,7 +710,7 @@ pub const Server = struct {
             .login => try s.say("Sign in from a terminal on this machine with `cmn login`. New agents use it right away."),
             .settings => try s.say("Change settings from a terminal on this machine: `cmn settings`, or /settings inside cinnamon. New agents pick them up."),
             .reload => try s.say("Reload the agent from your client to restart it on the installed cinnamon."),
-            .clear, .pin, .unpin, .wpm, .christmas, .pet => try s.sayf(arena, "/{t} changes the terminal's screen, so it does nothing here.", .{c}),
+            .clear, .pin, .unpin, .modeling, .wpm, .christmas, .pet => try s.sayf(arena, "/{t} changes the terminal's screen, so it does nothing here.", .{c}),
             .exit => try s.say("Archive or stop the agent from your client."),
         }
     }

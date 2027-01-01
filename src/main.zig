@@ -63,6 +63,7 @@ const usage =
     \\       cmn lsp rename [--apply] PATH LINE COLUMN NEW_NAME
     \\       cmn mcp [list [SERVER]] | remove NAME
     \\       cmn mcp add NAME [options] URL | -- COMMAND [ARG...]
+++ "\n       " ++ @import("tools/modeling.zig").usage ++ "\n" ++
     \\       cmn terminal [name]
     \\       cmn inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]
     \\       cmn settings [list] | get <key> | set <key> <value> | unset <key>
@@ -205,6 +206,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (first) |word| if (eql(word, "browser"))
         return browser_install.run(arena, io, init.environ_map, out, err, args.next() orelse "");
+    if (first) |word| if (eql(word, "modeling")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |arg| try rest.append(arena, arg);
+        return @import("tools/modeling.zig").run(init.gpa, io, out, err, rest.items);
+    };
     if (first) |word| if (eql(word, "lsp")) {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
@@ -1178,6 +1184,13 @@ test {
     _ = @import("core/similar.zig");
     _ = @import("tools/term.zig");
     _ = @import("tools/job.zig");
+    _ = @import("tools/modeling.zig");
+    _ = @import("tools/modeling_build.zig");
+    _ = @import("tools/modeling_export.zig");
+    _ = @import("tools/modeling_requirements.zig");
+    _ = @import("tools/modeling_ring.zig");
+    _ = @import("core/model_revisions.zig");
+    _ = @import("ui/model_view.zig");
     _ = sandbox;
     _ = @import("tools/memguard.zig");
     _ = lsp;
