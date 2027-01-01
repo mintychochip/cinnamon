@@ -333,6 +333,7 @@ test "find bracket and wildcard matching" {
 }
 
 test "find matches GNU find byte for byte" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // Linux-only GNU find parity test
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

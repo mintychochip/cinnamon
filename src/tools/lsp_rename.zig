@@ -578,8 +578,14 @@ test "applyWorkspaceEdit enforces allowed_files and expected_hash" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = a_path, .data = "const x = 1;\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = b_path, .data = "const y = 2;\n" });
     const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    const a_abs = try std.fs.path.join(a, &.{ cwd, a_path });
-    const b_abs = try std.fs.path.join(a, &.{ cwd, b_path });
+    const a_abs = if (comptime @import("platform").is_windows)
+        try std.mem.replaceOwned(u8, a, try std.fs.path.join(a, &.{ cwd, a_path }), "\\", "/")
+    else
+        try std.fs.path.join(a, &.{ cwd, a_path });
+    const b_abs = if (comptime @import("platform").is_windows)
+        try std.mem.replaceOwned(u8, a, try std.fs.path.join(a, &.{ cwd, b_path }), "\\", "/")
+    else
+        try std.fs.path.join(a, &.{ cwd, b_path });
 
     // Out-of-scope edit affecting b.zig is rejected entirely; a.zig stays unchanged.
     const out_of_scope_json = try std.fmt.allocPrint(a,

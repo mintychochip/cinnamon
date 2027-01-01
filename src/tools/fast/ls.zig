@@ -118,6 +118,7 @@ fn expectListing(dir: Io.Dir, args: []const []const u8, expected: []const u8) !v
 }
 
 test "literal sorted names, dot entries and GNU option order" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // Linux-only GNU ls parity test
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try expectListing(tmp.dir, &.{}, "");

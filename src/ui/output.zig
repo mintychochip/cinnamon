@@ -6662,12 +6662,12 @@ test "local links open folders and table cells, and dead links lose their underl
     defer o.deinit();
     o.tty.screen_override = .{ .cols = 110, .rows = 24 };
     o.file_links = @import("file_links.zig").init(t.io, root, try std.fs.path.join(a, &.{ root, "zig-out/bin/sairen" }));
-    const text = try std.fmt.allocPrint(a, "- [src/]({s}/src) and [folder](src/example-dir) and [gone](~/src/no-file.zig) and <mailto:a@example.org>\n\n| Place | What |\n|---|---|\n| [table folder](~/src/table-dir) | [table file](~/src/table-test.zig) |\n", .{root});
+    const root_uri = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, a, root, "\\", "/") else root;
+    const text = try std.fmt.allocPrint(a, "- [src/]({s}/src) and [folder](src/example-dir) and [gone](~/src/no-file.zig) and <mailto:a@example.org>\n\n| Place | What |\n|---|---|\n| [table folder](~/src/table-dir) | [table file](~/src/table-test.zig) |\n", .{root_uri});
     try o.emit(.{ .text = text });
     try o.emit(.done);
     // The bullet's folders and both table cells reach the terminal as
     // real targets, not just as underlined words.
-    const root_uri = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, a, root, "\\", "/") else root;
     const file_scheme = if (comptime platform.is_windows) "file:///" else "file://";
     for ([_][]const u8{ "src", "src/example-dir", "src/table-dir", "src/table-test.zig" }) |name| {
         const osc = try std.fmt.allocPrint(a, "\x1b]8;;{s}{s}/{s}\x1b\\", .{ file_scheme, root_uri, name });

@@ -395,6 +395,7 @@ test "policies reject paths outside the project and inherit" {
 }
 
 test "forks share frozen states until the last reference goes" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

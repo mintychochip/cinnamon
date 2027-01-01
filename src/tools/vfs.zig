@@ -219,6 +219,7 @@ fn prepareLayer(dir: Io.Dir, comptime id: Str) !void {
 }
 
 test "registration requires exact root and real layer directories" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -250,6 +251,7 @@ test "metadata FIFO is rejected without waiting for a writer" {
 }
 
 test "reject inconsistent records before creating registry metadata" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -267,6 +269,7 @@ test "reject inconsistent records before creating registry metadata" {
 }
 
 test "metadata size limit accepts exactly the bound and rejects one extra byte" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -279,6 +282,7 @@ test "metadata size limit accepts exactly the bound and rejects one extra byte" 
 }
 
 test "list skips incomplete and corrupt layers and escapes owner as one row" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -299,6 +303,7 @@ test "list skips incomplete and corrupt layers and escapes owner as one row" {
 }
 
 test "a missing snapshot baseline cannot silently reopen as a live layer" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

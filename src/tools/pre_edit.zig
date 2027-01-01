@@ -145,14 +145,17 @@ fn validateFile(arena: Allocator, io: Io, raw_path: Str) !ValidateResult {
 /// Returns `path` relative to `root`, or null if `path` is equal to `root` or
 /// outside it (guarding against sibling-prefix collisions such as /app vs /app2).
 fn isWithinRoot(root_raw: Str, path: Str) ?Str {
-    const root = if (root_raw.len > 1) std.mem.trimEnd(u8, root_raw, "/") else root_raw;
-    if (root.len == 0 or path.len == 0 or path[0] != '/') return null;
+    const root = if (root_raw.len > 1) std.mem.trimEnd(u8, root_raw, "/\\") else root_raw;
+    if (root.len == 0 or path.len == 0) return null;
+    if (comptime !@import("platform").is_windows) {
+        if (path[0] != '/') return null;
+    }
     if (std.mem.eql(u8, root, "/")) {
         const rest = std.mem.trimStart(u8, path, "/");
         return if (rest.len > 0) rest else null;
     }
     if (path.len <= root.len or !std.mem.startsWith(u8, path, root)) return null;
-    if (path[root.len] != '/') return null;
+    if (path[root.len] != '/' and path[root.len] != '\\') return null;
     const rest = std.mem.trimStart(u8, path[root.len + 1 ..], "/");
     return if (rest.len > 0) rest else null;
 }

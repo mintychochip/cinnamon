@@ -427,6 +427,7 @@ test "sed rejects unsupported commands before printing" {
 }
 
 test "sed print scripts match GNU sed" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // Linux-only GNU sed parity test
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
