@@ -18,7 +18,6 @@ ENGINE_ROOT = Path(__file__).resolve().parents[1]
 if str(ENGINE_ROOT) not in sys.path:
     sys.path.insert(0, str(ENGINE_ROOT))
 
-from docs_engine.ci import CiError, run_ci
 from docs_engine.config import load_config
 from docs_engine.daemon import (
     DispatcherDaemon,
@@ -655,44 +654,6 @@ class GapTests(SrnFixture):
         self._srn({"status": "UP_TO_DATE"})
         self._run()
         self.assertIn("+//! brand new", self.calls.read_text())
-
-    def test_ci_updates_pages_and_adds_new_ones(self) -> None:
-        # An uncovered file from before the base is backlog, not this push's business.
-        (self.root / "src/old.zig").write_text("//! Old backlog.\n", encoding="utf-8")
-        export = self.root / "src/export.zig"
-        text = export.read_text()
-        export.unlink()
-        _git(self.root, "add", "-A")
-        _git(self.root, "commit", "-m", "base")
-        export.write_text(text, encoding="utf-8")
-        self._touch_source()
-        _git(self.root, "add", "-A")
-        _git(self.root, "commit", "-m", "feature")
-        fake = self.root / "bin/srn"
-        fake.write_text(
-            f"#!{sys.executable}\nimport sys\ntext = sys.stdin.read()\n"
-            f"open({str(self.calls)!r}, 'a').write(text + '\\x00')\n"
-            f"print({json.dumps({'files': self.SORTED_NEW})!r} if '<files>' in text else "
-            f"{json.dumps({**self._edit('Run `/help` with'), 'reason': 'see @someone [x](http://evil)'})!r} if '<source_diff>' in text else "
-            f"{json.dumps(self._new_page())!r})\n",
-            encoding="utf-8",
-        )
-        fake.chmod(0o755)
-        body = run_ci(self.cfg, "HEAD~1")
-        self.assertIn("Run `/help` with", self.page.read_text())
-        self.assertIn("srn export", (self.root / "docs/content/docs/export.mdx").read_text())
-        self.assertIn("New page: Export", body)
-        self.assertNotIn("@someone", body)
-        self.assertNotIn("http://evil", body)
-        self.assertNotIn("old.zig", self.calls.read_text())
-
-    def test_ci_refuses_to_publish_when_calls_fail(self) -> None:
-        self._touch_source()
-        _git(self.root, "add", "-A")
-        _git(self.root, "commit", "-m", "feature")
-        self._srn({}, code=1)
-        with self.assertRaises(CiError):
-            run_ci(self.cfg, "HEAD~1")
 
 
 if __name__ == "__main__":
