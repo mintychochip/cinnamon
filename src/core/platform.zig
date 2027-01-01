@@ -14,17 +14,19 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 pub const is_macos = builtin.os.tag == .macos;
+pub const is_windows = builtin.os.tag == .windows;
 const darwin = if (is_macos) @import("platform_darwin.zig") else struct {};
+const win = if (is_windows) @import("platform_windows.zig") else struct {};
 
-pub const linux = if (is_macos) darwin.linux else std.os.linux;
-pub const posix = if (is_macos) darwin.posix else std.posix;
+pub const linux = if (is_windows) win.linux else if (is_macos) darwin.linux else std.os.linux;
+pub const posix = if (is_windows) win.posix else if (is_macos) darwin.posix else std.posix;
 
 comptime {
-    if (!is_macos and builtin.os.tag != .linux) @compileError("sairen supports Linux and, experimentally, macOS");
+    if (!is_windows and !is_macos and builtin.os.tag != .linux) @compileError("sairen supports Linux and, experimentally, macOS and Windows");
 }
 
 /// Opens a URL in the user's browser.
-pub const open_command = if (is_macos) "open" else "xdg-open";
+pub const open_command = if (is_windows) win.open_command else if (is_macos) "open" else "xdg-open";
 
 // -- This executable ----------------------------------------------------------
 
@@ -33,6 +35,7 @@ pub const open_command = if (is_macos) "open" else "xdg-open";
 /// can't pull it out from under them. macOS has only the file's own path,
 /// so there a rebuild does change it.
 pub fn exePath(arena: Allocator) ![]const u8 {
+    if (is_windows) return win.exePath(arena);
     if (is_macos) return arena.dupe(u8, darwin.ownExe());
     return std.fmt.allocPrint(arena, "/proc/{d}/exe", .{linux.getpid()});
 }
@@ -41,12 +44,14 @@ pub fn exePath(arena: Allocator) ![]const u8 {
 /// Uses /proc/<pid>/exe on Linux so callers like systemd-run don't resolve
 /// /proc/self/exe to themselves after exec.
 pub fn exePathBuf(buf: []u8) ![]const u8 {
+    if (is_windows) return win.exePathBuf(buf);
     if (is_macos) return std.fmt.bufPrint(buf, "{s}", .{darwin.ownExe()});
     return std.fmt.bufPrint(buf, "/proc/{d}/exe", .{linux.getpid()});
 }
 
 /// The same for a child this process starts itself.
 pub fn ownExe() []const u8 {
+    if (is_windows) return win.ownExe();
     return if (is_macos) darwin.ownExe() else "/proc/self/exe";
 }
 
@@ -61,6 +66,7 @@ const bash_dirs = [_][]const u8{ "/opt/homebrew/bin", "/usr/local/bin", "/opt/lo
 /// $SAIREN_BASH, else the first on PATH that isn't the system's, else
 /// Homebrew's or MacPorts' for a PATH that leaves them out.
 pub fn bash(io: Io) []const u8 {
+    if (is_windows) return win.bash(io);
     if (!is_macos) return "bash";
     const found = struct {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -91,6 +97,7 @@ pub fn bash(io: Io) []const u8 {
 
 /// Null when scripts can run, otherwise what to tell the user.
 pub fn bashProblem(arena: Allocator, io: Io) !?[]const u8 {
+    if (is_windows) return win.bashProblem(arena, io);
     if (!is_macos) return null;
     const path = bash(io);
     if (std.process.run(arena, io, .{ .argv = &.{ path, "-c", bash_check } })) |result| {
@@ -104,7 +111,7 @@ pub fn bashProblem(arena: Allocator, io: Io) !?[]const u8 {
 
 /// Appended to the script prelude. Replaces what needs Bubblewrap and
 /// OverlayFS with a refusal that says what to use, before anything starts.
-pub const shell_overrides = if (!is_macos) "" else
+pub const shell_overrides = if (is_windows) win.shell_overrides else if (!is_macos) "" else
     \\m.vfs() { printf 'm.vfs: needs Linux (Bubblewrap and OverlayFS), so it is unavailable on macOS; m.agent --worktree isolates a subagent\n' >&2; return 2; }
     \\m.batch() { printf 'm.batch: needs Linux (Bubblewrap and OverlayFS), so it is unavailable on macOS; run m.agent --worktree jobs in m.parallel\n' >&2; return 2; }
     \\__sairen_vfs() { printf 'm.agent: --vfs, --snapshot and --source need Linux (Bubblewrap and OverlayFS); use --worktree or --shared on macOS\n' >&2; return 2; }
@@ -113,19 +120,21 @@ pub const shell_overrides = if (!is_macos) "" else
 ;
 
 /// For the model, so that it doesn't spend a turn finding out.
-pub const orientation = if (!is_macos) "" else "macOS: BSD tools, not GNU. No m.vfs, m.batch, m.mcp or --attempts; subagents use Git worktrees\n";
+pub const orientation = if (is_windows) win.orientation else if (!is_macos) "" else "macOS: BSD tools, not GNU. No m.vfs, m.batch, m.mcp or --attempts; subagents use Git worktrees\n";
 
 // -- Processes ----------------------------------------------------------------
 
-pub const Process = if (is_macos) darwin.Process else struct { pid: i32, parent: i32 };
+pub const Process = if (is_windows) win.Process else if (is_macos) darwin.Process else struct { pid: i32, parent: i32 };
 
 /// macOS only. Linux callers read /proc.
 pub fn processes(arena: Allocator) !std.ArrayList(Process) {
+    if (is_windows) return win.processes(arena);
     return darwin.processes(arena);
 }
 
 /// macOS only. Whether a process has its terminal, or null once it's gone.
 pub fn foreground(pid: i32) ?bool {
+    if (is_windows) return win.foreground(pid);
     return darwin.foreground(pid);
 }
 
@@ -133,11 +142,13 @@ pub fn foreground(pid: i32) ?bool {
 
 /// Readable after each resize of the terminal. SIGWINCH has to be blocked.
 pub fn watchResize(mask: *const posix.sigset_t) !posix.fd_t {
+    if (is_windows) return win.watchResize(mask);
     if (is_macos) return darwin.watchSignal(.WINCH);
     return posix.signalfd(-1, mask, linux.SFD.CLOEXEC);
 }
 
 pub fn drainResize(fd: posix.fd_t) !void {
+    if (is_windows) return win.drainResize(fd);
     if (is_macos) return darwin.drain(fd);
     var info: linux.signalfd_siginfo = undefined;
     _ = try posix.read(fd, std.mem.asBytes(&info));
@@ -147,6 +158,7 @@ pub fn drainResize(fd: posix.fd_t) !void {
 
 /// Where an open file or directory is now.
 pub fn pathOf(fd: posix.fd_t, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    if (is_windows) return win.pathOf(fd, buf);
     if (is_macos) return darwin.pathOf(fd, buf);
     var link: [64]u8 = undefined;
     const n = linux.readlinkat(posix.AT.FDCWD, std.fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable, buf, buf.len);
@@ -157,6 +169,7 @@ pub fn pathOf(fd: posix.fd_t, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
 /// its name leads to by now. macOS has no such mode and opened it for
 /// reading in the first place.
 pub fn reopen(io: Io, file: Io.File) !Io.File {
+    if (is_windows) return win.reopen(io, file);
     if (is_macos) {
         const rc = linux.fcntl(file.handle, linux.F.DUPFD_CLOEXEC, 0);
         if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
@@ -170,6 +183,7 @@ pub fn reopen(io: Io, file: Io.File) !Io.File {
 /// 100 bytes and a state directory can be deeper, which only Linux has a way
 /// around.
 pub fn socketPath(buf: []u8, dir: posix.fd_t, name: []const u8) error{NameTooLong}!void {
+    if (is_windows) return win.socketPath(buf, dir, name);
     if (is_macos) {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = darwin.pathOf(dir, &path_buf) orelse return error.NameTooLong;
@@ -182,6 +196,7 @@ pub fn socketPath(buf: []u8, dir: posix.fd_t, name: []const u8) error{NameTooLon
 /// The magic number of an open file's filesystem, as in statfs(2). macOS
 /// has none.
 pub fn filesystem(fd: posix.fd_t) ?usize {
+    if (is_windows) return win.filesystem(fd);
     if (is_macos) return null;
     // The number comes first in a structure of at most this many words.
     var words: [32]usize = @splat(0);
@@ -193,6 +208,7 @@ pub fn filesystem(fd: posix.fd_t) ?usize {
 /// each page it writes out, so a program that has the file mapped can't change
 /// it from then on without a new change time. False if that isn't certain.
 pub fn writeOut(fd: posix.fd_t, offset: u64, len: u64) bool {
+    if (is_windows) return win.writeOut(fd, offset, len);
     if (is_macos or @sizeOf(usize) != 8 or !@hasField(linux.SYS, "sync_file_range")) return false;
     const wait_before_write_and_wait_after = 7;
     return posix.errno(linux.syscall4(.sync_file_range, @as(usize, @intCast(fd)), offset, len, wait_before_write_and_wait_after)) == .SUCCESS;
@@ -201,6 +217,7 @@ pub fn writeOut(fd: posix.fd_t, offset: u64, len: u64) bool {
 /// Data for the program that replaces this one: a descriptor that survives
 /// exec, to memory that never touches a disk.
 pub fn stash(arena: Allocator, io: Io, data: []const u8) !i32 {
+    if (is_windows) return win.stash(arena, io, data);
     if (is_macos) return darwin.stash(io, data);
     const fd = try posix.memfd_create("sairen-reload", 0);
     errdefer _ = linux.close(fd);
@@ -209,6 +226,7 @@ pub fn stash(arena: Allocator, io: Io, data: []const u8) !i32 {
 }
 
 pub fn unstash(arena: Allocator, io: Io, fd: i32, limit: usize) ![]const u8 {
+    if (is_windows) return win.unstash(arena, io, fd, limit);
     if (is_macos) return darwin.unstash(arena, fd, limit);
     return Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{fd}), arena, .limited(limit));
 }
@@ -216,7 +234,7 @@ pub fn unstash(arena: Allocator, io: Io, fd: i32, limit: usize) ![]const u8 {
 /// A file with a path for another program to read. Linux keeps it in memory.
 /// macOS can't, so there it's in the user's private temporary directory
 /// until `deinit`.
-pub const Handoff = struct {
+pub const Handoff = if (is_windows) win.Handoff else struct {
     fd: posix.fd_t,
     path: []const u8,
 
@@ -250,6 +268,7 @@ pub const MemInfo = struct {
 
 /// System RAM totals from /proc/meminfo on Linux; null on macOS or if unreadable.
 pub fn memInfo(io: Io) ?MemInfo {
+    if (is_windows) return null;
     if (is_macos) return null;
     const file = Io.Dir.openFileAbsolute(io, "/proc/meminfo", .{}) catch return null;
     defer file.close(io);
@@ -278,6 +297,7 @@ fn parseMeminfoKiB(rest: []const u8) ?u64 {
 
 /// Full cgroup v2 directory path of this process on Linux; null on macOS or v1.
 pub fn selfCgroupPath(arena: Allocator, io: Io) ?[]const u8 {
+    if (is_windows) return null;
     if (is_macos) return null;
     const file = Io.Dir.openFileAbsolute(io, "/proc/self/cgroup", .{}) catch return null;
     defer file.close(io);
@@ -299,7 +319,7 @@ pub fn selfCgroupPath(arena: Allocator, io: Io) ?[]const u8 {
 /// long-lived command never scans all of /proc or retains memory; falls back
 /// to a stack-buffered /proc scan if `children` is unavailable or huge.
 pub fn processTreeRss(io: Io, root: i32) u64 {
-    if (is_macos or root <= 0) return 0;
+    if (is_windows or is_macos or root <= 0) return 0;
     const dir = Io.Dir.openDirAbsolute(io, "/proc", .{}) catch return 0;
     defer dir.close(io);
     const page_bytes: u64 = @intCast(std.heap.pageSize());
@@ -407,6 +427,7 @@ fn processTreeRssScan(io: Io, root: i32, page_bytes: u64) u64 {
 
 /// Set FD_CLOEXEC on a descriptor so child processes don't keep anchor pipes alive.
 pub fn setCloexec(fd: posix.fd_t) void {
+    if (is_windows) return win.setCloexec(fd);
     if (is_macos) return;
     const flags = linux.fcntl(fd, linux.F.GETFD, 0);
     if (linux.errno(flags) != .SUCCESS) return;
@@ -414,6 +435,7 @@ pub fn setCloexec(fd: posix.fd_t) void {
 }
 
 pub fn selfPid() i32 {
+    if (is_windows) return win.selfPid();
     return @intCast(linux.getpid());
 }
 

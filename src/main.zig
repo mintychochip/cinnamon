@@ -188,7 +188,11 @@ pub fn main(init: std.process.Init) !u8 {
     if (init.environ_map.get("SAIREN_SKILLS")) |name| if (std.meta.stringToEnum(settings_mod.Skills, name) == null)
         return usageError(err, "SAIREN_SKILLS must be project, all, or off, not {s}", .{name});
 
-    var args = init.minimal.args.iterate();
+    // Windows has no argv on the stack to read; its arguments come from the process block.
+    var args = if (comptime platform.is_windows)
+        try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa)
+    else
+        init.minimal.args.iterate();
     _ = args.skip();
     var first = args.next();
     // Forks, so it comes before anything is opened or started.
