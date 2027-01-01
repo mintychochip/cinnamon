@@ -3,7 +3,7 @@
 **A port in progress, and not usable yet.** This page records what exists, what
 refuses, and what is left, so the work can be picked up without rediscovering it.
 
-## State
+## Where the Windows port stands
 
 The program is written against POSIX descriptors: it polls them, reads and
 writes them, and asks the terminal for its size. Windows has handles, not
@@ -30,7 +30,7 @@ repository, Zig 0.17.1 installs there, and Git for Windows provides
 under. macOS runners are not available, which is why the Mac archives are
 cross-built on Linux.
 
-## What is left
+## What the Windows port still needs
 
 The build currently stops in the Linux-only modules, which reach for syscalls
 that have no Windows equivalent:
@@ -57,14 +57,14 @@ After that the remaining work is real behaviour, not compilation: spawning the
 Bash tool scripts on Windows, the console input loop that replaces poll on
 stdin, and resize, which arrives from `ReadConsoleInput` rather than a signal.
 
-## What Windows will not have
+## What Windows cannot do yet
 
 The same things macOS does not: `--sandbox`, `m.vfs`, `m.batch`, `--attempts`
 and the cgroup memory guard, because they are Bubblewrap, OverlayFS and cgroup
 v2. Subagents use Git worktrees. The tool scripts need Bash, so Git for Windows
 is a requirement unless you run with `--no-tools`.
 
-## Testing it
+## Testing the Windows build
 
 ```sh
 zig build -Dtarget=x86_64-windows-gnu     # cross-compiles; runs nothing
