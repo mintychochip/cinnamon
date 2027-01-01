@@ -618,8 +618,9 @@ finish, use `/goal --verify` or `/goal --review`.
   levels unless a completion menu is open. Alt-T cycles even with the menu
   open, and Alt-Shift-T goes back. A running turn keeps its original level.
 - `/context` shows what fills the current context window.
-- `/usage` shows what's left of the plans you're signed in to and when each
-  limit resets, just like `cmn usage`. Sessions warm the shared plan cache
+- `/usage` opens a panel showing what's left of the plans you're signed in to
+  and when each limit resets. Press Esc to close it. `cmn usage` prints the
+  same limits in the shell. Sessions warm the shared plan cache
   in the background and label entries as `cached`, `checked ... ago`,
   `checking…`, or `refreshing…`. Run `cmn usage --tokens` for recorded
   token history.

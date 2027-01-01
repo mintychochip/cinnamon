@@ -782,11 +782,7 @@ pub const Server = struct {
         const ids = try plans.signedIn(arena, &s.auth.store, s.env, s.agent.config.id);
         var limits: Writer.Allocating = .init(arena);
         try usage_mod.writePlans(arena, &limits.writer, try plans.load(s.gpa, arena, s.io, s.env, ids), plans.clock(s.io));
-        var totals: Writer.Allocating = .init(arena);
-        if (Trace.statePath(arena, s.env, "usage")) |path| {
-            try usage_mod.writeTotals(s.gpa, arena, s.io, &totals.writer, path);
-        } else |_| {}
-        try s.sayReport(arena, limits.written(), totals.written());
+        try s.sayReport(arena, limits.written(), "");
     }
 
     /// A terminal report as preformatted text, then any Markdown.
@@ -1514,7 +1510,7 @@ const offered = [_]Offer{
     .{ .command = .handoff, .about = "Continue from a short summary", .hint = "[next task]" },
     .{ .command = .new, .about = "Start fresh in this agent, keeping a saved copy" },
     .{ .command = .context, .about = "Show what fills the context window" },
-    .{ .command = .usage, .about = "Show plan limits and token use" },
+    .{ .command = .usage, .about = "Show plan limits" },
     .{ .command = .model, .about = "Show or switch the model", .hint = "[provider/name]" },
     .{ .command = .thinking, .about = "Show or switch the thinking level", .hint = "[level]" },
     .{ .command = .mode, .about = "Show or switch the inference mode", .hint = "[name | none]" },

@@ -68,7 +68,7 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .mode, .description = "Show or switch inference mode" },
     .{ .action = .thinking, .description = "Show or switch thinking level (Shift-Tab)" },
     .{ .action = .context, .description = "Show what fills the context window" },
-    .{ .action = .usage, .description = "Show plan limits and token use" },
+    .{ .action = .usage, .description = "Show plan limits" },
     .{ .action = .login, .description = "Sign in to a provider" },
     .{ .action = .settings, .description = "Logins, theme and token stats" },
     .{ .action = .extensions, .description = "List loaded plugins, tools, commands and errors" },
@@ -516,7 +516,6 @@ const InfoPanel = struct {
     page: usize = 1,
     loader: ?plans.Loader = null,
     io: ?std.Io = null,
-    history: []u8 = &.{},
 
     fn init(gpa: Allocator) InfoPanel {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -536,10 +535,6 @@ const InfoPanel = struct {
 
     fn close(p: *InfoPanel) void {
         p.stopLoader();
-        if (p.history.len > 0) {
-            p.gpa.free(p.history);
-            p.history = &.{};
-        }
         p.open = false;
         p.scroll = 0;
         p.spans = &.{};
@@ -551,18 +546,10 @@ const InfoPanel = struct {
         return p.open and p.loader != null and !p.loader.?.done;
     }
 
-    fn openUsage(p: *InfoPanel, connection: *Connection, agent: *Agent, usage_path: ?[]const u8, width: usize, warm: *PlanWarm) !void {
+    fn openUsage(p: *InfoPanel, connection: *Connection, agent: *Agent, warm: *PlanWarm) !void {
         p.close();
         p.title = "Usage";
         p.io = agent.io;
-        var scratch: std.heap.ArenaAllocator = .init(p.gpa);
-        defer scratch.deinit();
-        var hist: Writer.Allocating = .init(p.gpa);
-        errdefer hist.deinit();
-        if (usage_path) |path| {
-            _ = try usage.run(p.gpa, scratch.allocator(), agent.io, &hist.writer, &hist.writer, path, .{ .transcript = width });
-        } else try hist.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
-        p.history = try hist.toOwnedSlice();
         const arena = p.arena.allocator();
         const ids = try plans.signedIn(arena, &connection.auth.store, connection.auth.env, agent.config.id);
         var loader = warm.takeMatching(ids) orelse try plans.Loader.start(p.gpa, agent.io, connection.auth.env, ids);
@@ -581,7 +568,6 @@ const InfoPanel = struct {
         defer captured.deinit();
         const pending = try loader.pendingFlags(scratch.allocator());
         try usage.writePlansLive(scratch.allocator(), &captured.writer, loader.plans, plans.clock(p.io.?), pending);
-        if (p.history.len > 0) try captured.writer.writeAll(p.history);
         _ = p.arena.reset(.retain_capacity);
         p.text = try p.arena.allocator().dupe(u8, std.mem.trim(u8, captured.written(), "\n"));
         p.spans = try usage.spans(p.arena.allocator(), p.text);
@@ -759,7 +745,6 @@ const ModalRouter = struct {
     undo: *undo_mod.Confirm,
     review: *Review,
     info: *InfoPanel,
-    usage_path: ?[]const u8 = null,
     plans: *PlanWarm,
 
     fn modal(self: *ModalRouter) tui.Modal {
@@ -810,11 +795,12 @@ const ModalRouter = struct {
     fn claimInfo(self: *ModalRouter, trimmed: []const u8) !bool {
         const input = command(trimmed) orelse return false;
         if (input != .known) return false;
+        // Only usage is always a panel. Other idle reports stay in the transcript.
+        if (self.ed.accept == null and input.known != .usage) return false;
         if (std.mem.findAny(u8, trimmed, " \t") != null) return false;
         switch (input.known) {
             .usage => {
-                const cols = tui.size().usable();
-                try self.info.openUsage(self.connection, self.agent, self.usage_path, cols -| 6, self.plans);
+                try self.info.openUsage(self.connection, self.agent, self.plans);
                 return true;
             },
             .context => {
@@ -867,8 +853,8 @@ const ModalRouter = struct {
                 _ = self.out.toggleTodo();
                 return true;
             }
-            if (try self.claimInfo(trimmed)) return true;
         }
+        if (try self.claimInfo(trimmed)) return true;
         self.overlay.active_label = self.connection.label;
         const before = theme.current();
         const previous = self.overlay.saved.christmas;
@@ -1328,7 +1314,7 @@ fn togglePet(ed: *tui.Editor, saved: *Settings, broken: bool) void {
     }
 }
 
-pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, first: []const u8, saved: *Settings, usage_path: ?[]const u8, carried: ?reload.State, store: *sessions.Store, continued: bool) !void {
+pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, first: []const u8, saved: *Settings, carried: ?reload.State, store: *sessions.Store, continued: bool) !void {
     var ed = try tui.Editor.init(gpa, w, prompt);
     ed.christmas(saved.christmasEnabled());
     ed.showPet(saved.petEnabled());
@@ -1375,7 +1361,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     if (agent.inbox) |box| layers.me = box.id;
     var info: InfoPanel = .init(gpa);
     defer info.deinit();
-    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .goal = &goal, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers, .info = &info, .usage_path = usage_path, .plans = &plan_warm };
+    var router: ModalRouter = .{ .settings = settings.modal(), .overlay = &settings, .connection = connection, .agent = agent, .goal = &goal, .ed = &ed, .out = agent.out, .footer = &footer, .picker = &picker, .undo = &history.confirm, .review = &layers, .info = &info, .plans = &plan_warm };
     ed.modal = router.modal();
     var thinking_cycle: ThinkingCycle = .{ .connection = connection, .agent = agent, .ed = &ed, .footer = &footer };
     ed.cycle = .{ .ctx = &thinking_cycle, .run = ThinkingCycle.run };
@@ -1883,9 +1869,6 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                         try loader.wait(gpa, agent.io);
                         const pending = try loader.pendingFlags(arena.allocator());
                         try usage.writePlansLive(arena.allocator(), &captured.writer, loader.plans, plans.clock(agent.io), pending);
-                        if (usage_path) |path| {
-                            _ = try usage.run(gpa, arena.allocator(), agent.io, &captured.writer, &captured.writer, path, .{ .transcript = width });
-                        } else try captured.writer.writeAll("  No state directory; set HOME or an absolute XDG_STATE_HOME.");
                     } else if (agent.usesAgy() or agent.usesVibe()) {
                         try usage.writeAgy(arena.allocator(), &captured.writer, agent.agy_context, agent.agy_window);
                     } else {

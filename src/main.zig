@@ -49,7 +49,7 @@ const usage =
     \\       cmn login [provider] [--manual] [--model NAME]  (--manual prints URL without opening browser)
     \\       cmn login <provider> --api-key - | --api-key-env VAR
     \\       cmn logout <provider> | providers | models [provider]
-    \\       cmn usage [--plans] [--json]
+    \\       cmn usage [--tokens] [--plans] [--json]
     \\       cmn trace analyze [--last N] [--json]
     \\       cmn trace list [--all] [--last N] [--json]
     \\       cmn trace replay [RUN] [--full] [--json]
@@ -108,8 +108,8 @@ const usage =
     \\Signing in makes a provider the default. cmn settings saves provider,
     \\model, endpoint, protocol, isolation and tracing defaults; flags and
     \\environment variables win for one run, and credentials aren't settings.
-    \\cmn usage reports provider-reported token counts recorded locally; add
-    \\--plans to include remaining provider quotas, like /usage in a session.
+    \\cmn usage shows remaining plan limits, like /usage in a session.
+    \\--tokens or --json shows local token history; add --plans to include limits.
     \\CINNAMON_TRACE=0 or trace off in settings turns recording off. Trace analysis shows the 20 most recently
     \\active tasks by default; use --last N to select up to 1000. Trace replay
     \\shows a timeline of the latest run in this directory, or of RUN from cmn
@@ -267,19 +267,20 @@ pub fn main(init: std.process.Init) !u8 {
     };
     if (first) |word| if (eql(word, "usage")) {
         var as_json = false;
+        var tokens = false;
         var with_plans = false;
         while (args.next()) |arg| {
-            if (eql(arg, "--json")) as_json = true else if (eql(arg, "--plans")) with_plans = true else return usageError(err, "unexpected argument {s}", .{arg});
+            if (eql(arg, "--json")) as_json = true else if (eql(arg, "--tokens")) tokens = true else if (eql(arg, "--plans")) with_plans = true else return usageError(err, "unexpected argument {s}", .{arg});
         }
-        const path = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
+        const path = if (tokens or as_json) Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
             error.NoStateDirectory => {
                 try err.writeAll("cinnamon: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
                 try err.flush();
                 return 1;
             },
             else => return e,
-        };
-        if (with_plans) {
+        } else null;
+        if (with_plans or path == null) {
             const plans_mod = @import("provider/plans.zig");
             var plan_auth = try auth.Auth.init(init.gpa, arena, io, init.environ_map);
             defer plan_auth.deinit();
@@ -288,11 +289,11 @@ pub fn main(init: std.process.Init) !u8 {
             const current = saved_settings.provider orelse "";
             const ids = try plans_mod.signedIn(arena, &plan_auth.store, init.environ_map, current);
             const list = try plans_mod.load(init.gpa, arena, io, init.environ_map, ids);
-            if (as_json) return usage_mod.runJsonWithPlans(init.gpa, arena, io, out, err, path, list);
+            if (as_json) return usage_mod.runJsonWithPlans(init.gpa, arena, io, out, err, path.?, list);
             try usage_mod.writePlansText(arena, out, list, plans_mod.clock(io));
             try out.flush();
         }
-        return usage_mod.run(init.gpa, arena, io, out, err, path, if (as_json) .json else .text);
+        return usage_mod.run(init.gpa, arena, io, out, err, path orelse return 0, if (as_json) .json else .text);
     };
 
     if (first) |word| if (eql(word, "modes")) {
@@ -740,13 +741,9 @@ pub fn main(init: std.process.Init) !u8 {
             .stale = problem == null and a.stale,
             .label = if (problem != null) "not signed in" else try session.label(arena, &config),
         };
-        const usage_path: ?[]const u8 = Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
-            error.NoStateDirectory => null,
-            else => return e,
-        };
         // Someone who turned local recording off doesn't expect this either.
         store.saving = trace != null;
-        try session.run(init.gpa, &agent, screen, &connection, prompt, &saved, usage_path, carried, &store, options.resume_last);
+        try session.run(init.gpa, &agent, screen, &connection, prompt, &saved, carried, &store, options.resume_last);
         return 0;
     }
     if (acp_input) |input| {

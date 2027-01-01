@@ -901,8 +901,9 @@ check("trace and usage storage failures warn once each and leave the run alone",
 # One record per completed response, including plain answers and children.
 # Chat counts are cumulative, Anthropic cache counts sit outside its raw
 # input, and missing counts remain missing rather than becoming zeroes.
-usage_state = tmp / "usage-state"
-usage_config = tmp / "usage-broken-config"
+# Avoid ./usage path completions in the terminal tests below.
+usage_state = tmp / "state-usage"
+usage_config = tmp / "broken-config-usage"
 usage_config.mkdir()
 (usage_config / "auth.json").write_text("not json")
 usage_env = {**env, "XDG_STATE_HOME": str(usage_state),
@@ -913,7 +914,7 @@ def usage_cli(*args, stdin=None):
                           input=stdin, capture_output=True, text=True, timeout=10)
 
 mock.reset([])
-r = usage_cli(stdin="this isn't a prompt")
+r = usage_cli("--tokens", stdin="this isn't a prompt")
 empty_json = json.loads(usage_cli("--json").stdout)
 check("usage with no history is explicit, local and credential-free",
       r.returncode == 0 and "No usage recorded yet." in r.stdout
@@ -1038,10 +1039,15 @@ check("usage files are private and carry no prompt or credential",
       and "must-not-leak" not in usage_text,
       usage_text)
 
-first_report = usage_cli()
+limits = subprocess.run([CINNAMON, "usage"], cwd=tmp, env={**env, "XDG_STATE_HOME": str(usage_state)},
+                        capture_output=True, text=True, timeout=10)
+check("usage defaults to plans even with recorded history",
+      limits.returncode == 0 and limits.stdout.startswith("Plan limits\n")
+      and "Token usage" not in limits.stdout and "custom/mock-1" not in limits.stdout, limits)
+first_report = usage_cli("--tokens")
 check("usage text marks lower bounds and repeated reads don't grow it",
       first_report.returncode == 0
-      and first_report.stdout == usage_cli().stdout
+      and first_report.stdout == usage_cli("--tokens").stdout
       and "1,505+" in first_report.stdout
       and "custom/mock-1" in first_report.stdout
       and "1 of 8 requests reported no token counts" in first_report.stdout
@@ -1056,13 +1062,13 @@ check("usage rejects arguments before work and appears in help",
       bad.returncode == bad_flag.returncode == 2
       and "unexpected argument extra" in bad.stderr
       and "unexpected argument --bogus" in bad_flag.stderr
-      and "cmn usage [--plans] [--json]" in help_run.stdout and not mock.requests,
+      and "cmn usage [--tokens] [--plans] [--json]" in help_run.stdout and not mock.requests,
       (bad, bad_flag, help_run.stdout))
 
 # A strict endpoint needn't name the optional field it rejected. The same
 # logical request succeeds without it, later tool turns and the child
 # process don't probe again, and counts the endpoint volunteers still count.
-strict_state = tmp / "usage-strict-state"
+strict_state = tmp / "state-strict-usage"
 strict_env = {**live_env, "XDG_STATE_HOME": str(strict_state)}
 mock.reset([
     (400, "invalid request"),
@@ -2826,9 +2832,8 @@ send("/quit\r")
 proc.wait(timeout=5)
 os.close(slave)
 
-# /usage reads the same local records after each response, so the current
-# session is already in the transcript report and neither form costs a turn.
-usage_tty_state = tmp / "usage-tty-state"
+# /usage stays plan-only before and after a recorded response.
+usage_tty_state = tmp / "state-tty-usage"
 mock.reset([reply("Counted.") + [chat_usage(
     12345, 678, 13023, cached=10000, written=200, reasoning=90)]])
 master, slave = pty.openpty()
@@ -2838,57 +2843,41 @@ os.close(slave)
 buf = b""
 read_until("Ask cinnamon…")
 send("/us")
-completion = read_until("Show plan limits and token use")
+completion = read_until("Show plan limits")
 send(b"\x03")
 read_until("Ask cinnamon…")
 send("/context\r")
 empty_context = read_until("Estimated at 4 bytes per token")
-send("/usage\r")
-empty_usage = read_until("Local history, not remaining provider quota:")
+def usage_modal(command):
+    send(command + "\r")
+    panel = read_until("Esc close", timeout=3)
+    send(b"\x1b")
+    read_until("Ask cinnamon…")
+    return panel
+
+empty_usage = usage_modal("/usage")
 send("go\r")
 read_until("Counted.")
-chart_now = int(time.time() * 1000)
-chart_records = [
-    {"version": 1, "timestamp_ms": chart_now - 73 * 3600000,
-     "provider": "old", "model": "model",
-     "tokens": {"input": 6000, "output": 500, "total": 6500}},
-    {"version": 1, "timestamp_ms": chart_now - 36 * 3600000,
-     "provider": "old", "model": "model", "tokens": {}},
-]
-(usage_tty_state / "cinnamon/usage").mkdir(parents=True, exist_ok=True)
-(usage_tty_state / "cinnamon/usage/seeded.jsonl").write_text(
-    "".join(json.dumps(x) + "\n" for x in chart_records))
 send("/context\r")
 context_raw = read_until("Estimated by size from the last reported input count.")
 context_report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", context_raw)
-send("/usage\r")
-report = read_until("Local history, not remaining provider quota:")
-usage_raw = context_raw + report
+report = usage_modal("./usage")
 report = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", report)
 send("/usage --json\r")
-read_until("Usage: /usage")
+report += read_until("Usage: /usage")
 send("/exit\r")
-check("/context shows the window; /usage completes and includes the current session",
+check("/context shows the window; /usage and ./usage show only plans",
       proc.wait(timeout=5) == 0 and len(mock.requests) == 1
       and b"/usage" in completion
-      and b"No usage recorded yet." in empty_usage
+      and b"No usage recorded yet." not in empty_usage
       and b"No provider you're signed in to reports any." in empty_usage
       and b"User messages" not in empty_context and b"Context window" not in report
       and b"of 200k tokens" in context_report and b"Free space" in context_report
       and len(mock.gets) == 1 and mock.gets[0][0] == "/v1/models"
       and all(x in context_report for x in (b"System prompt", b"Tool definitions", b"User messages", b"Replies"))
-      and all(b"\x1b[38;5;%dm" % c in usage_raw for c in (141, 75, 78, 221, 240, 79, 215))
       and "▆▆ ▆▆ ▆▆".encode() in context_report
-      and all(x.encode() in report for x in ("▆▆ cache read", "▆▆ output"))
-      and "13,023 last 24h · 19,523+ last 7d · 19,523+ all time · 3 requests".encode() in report
-      and b"13k" in report and "█".encode() in report and b"?" in report
-      and b"-13d" in report and b"-7d" in report and b"now" in report
-      and b"Each column covers 24 hours; the rightmost ends now." in report
-      and b"? marks requests whose provider reported no total." in report
-      and "12,345 input · 10,000 cache read · 200 cache write".encode() in report
-      and "678 output · 90 reasoning".encode() in report
-      and "custom/mock-1 · 1 request · 13,023 tokens".encode() in report
-      and "old/model · 2 requests · 6,500+ tokens".encode() in report,
+      and b"Plan limits" in report and b"Token usage" not in report
+      and b"13,023" not in report and b"Local history" not in report,
       (completion, empty_usage, report, mock.requests))
 
 # /usage asks a signed-in provider about its plan, then leaves it alone.
@@ -2910,7 +2899,9 @@ def plan_usage():
     buf = b""
     read_until("Ask cinnamon…")
     send("/usage\r")
-    seen = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("Local history, not remaining provider quota:"))
+    seen = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("50% left") + collect(.1))
+    send(b"\x1b")
+    read_until("Ask cinnamon…")
     send("/exit\r")
     child.wait(timeout=5)
     return seen.decode(errors="replace")
@@ -2922,10 +2913,12 @@ mock.go_plan = {"usage": {name: {"status": "ok", "percent": used, "resetsAt": "2
                           for name, used in (("rolling", 30), ("weekly", 100), ("monthly", 50))}}
 seen = plan_usage()
 again = plan_usage()
-check("/usage shows plan limits and sessions share one answer",
+shell_limits = subprocess.check_output([CINNAMON, "usage"], cwd=tmp, env=plan_env, text=True, timeout=10)
+check("/usage and cmn usage share plan limits without token history",
       all("Claude Pro/Max" in x and "88% left · resets in" in x and "17% left" in x
           and "OpenCode Go" in x and "70% left" in x and "0% left" in x and "50% left" in x
-          and "Monthly" in x for x in (seen, again))
+          and "Monthly" in x and "Token usage" not in x and "Local history" not in x
+          for x in (seen, again, shell_limits))
       and len(plan_gets()) == 1 and plan_gets()[0]["Authorization"] == "Bearer plan-token"
       and [h["Authorization"] for p, h in mock.gets if p == "/v1/usage"] == ["Bearer go-token"]
       and "plan-token" not in plan_cache.read_text() and "go-token" not in plan_cache.read_text(),
@@ -3645,7 +3638,7 @@ split = json.loads(run_usage(mode_env, "--json").stdout)["models"]
 check("usage separates modes and downgrades",
       sorted((m.get("mode", ""), m.get("served", ""), m["requests"]) for m in split)
       == [("", "", 1), ("flex", "", 1), ("flex", "default", 1)]
-      and "[flex, served default]" in run_usage(mode_env).stdout, split)
+      and "[flex, served default]" in run_usage(mode_env, "--tokens").stdout, split)
 r = subprocess.run([CINNAMON, "--cinnamon-window"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10,
                    input=json.dumps({"url": mock.url + "/models", "model": "mock-1-fast",
                                      "base_model": "mock-1", "user_agent": "t", "headers": []}))
@@ -4313,6 +4306,12 @@ send("go wide\r")
 lines = pump("Waiting for model")
 check("the composer's border says the model is waiting",
       lines[12].startswith("╭─ Waiting for model") and "Enter steers" in lines[15] and any(x.startswith("▎ go wide") for x in lines[:12]), lines)
+send("/usage\r")
+opened = pump("Esc close")
+check("usage sits at the top during a turn with live status below",
+      "Usage" in opened[1] and any("Waiting for model" in x for x in opened[6:]), opened)
+send(b"\x1b")
+pump("Enter steers")
 bottom_gate.set()
 lines = pump("Running until")
 check("tools keep their row and the border names the command",
@@ -4335,6 +4334,12 @@ check("a tall turn scrolls transcript, not padding, into scrollback",
       lines[12].startswith("╭") and "━" in lines[14] and "ctx" not in lines[15]
       and any("tall line 0" in x for x in screen.scrollback) and blank_run <= 2,
       (lines, screen.scrollback))
+send("/usage\r")
+opened = pump("Esc close")
+check("usage starts at the top with the latest conversation below",
+      "Usage" in opened[1] and any("tall line 29" in x for x in opened[6:]), opened)
+send(b"\x1b")
+pump("Ask cinnamon…")
 send("/settings\r")
 opened = pump(settle=.6)
 send(b"\x1b")
@@ -5046,10 +5051,12 @@ check("Shift-Tab sets agy's thinking level", agy_seen("prompt")[-1]["settings"].
 send("/context\r")
 pump("18k of 1m tokens", settle=.4)
 send("/usage\r")
-lines = pump("Local history, not remaining", settle=.4)
+lines = pump("100% left", settle=.4)
 shown = [x for x in screen.scrollback + lines if "left" in x or "tokens" in x and "used" in x]
 check("/context shows agy's own count and /usage its plan limits", any("18k of 1m tokens" in x for x in shown)
       and any("40% left · refreshes in 3 days, 2 hours" in x for x in shown) and any("100% left" in x for x in shown), shown[-30:])
+send(b"\x1b")
+pump("Ask cinnamon…")
 send("vanish now\r")
 pump("agy stopped before the turn was complete")
 pump(settle=.5)
