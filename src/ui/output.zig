@@ -6664,8 +6664,9 @@ test "local links open folders and table cells, and dead links lose their underl
     try o.emit(.done);
     // The bullet's folders and both table cells reach the terminal as
     // real targets, not just as underlined words.
+    const root_uri = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, a, root, "\\", "/") else root;
     for ([_][]const u8{ "src", "src/example-dir", "src/table-dir", "src/table-test.zig" }) |name| {
-        const osc = try std.fmt.allocPrint(a, "\x1b]8;;file://{s}/{s}\x1b\\", .{ root, name });
+        const osc = try std.fmt.allocPrint(a, "\x1b]8;;file://{s}/{s}\x1b\\", .{ root_uri, name });
         try t.expect(std.mem.find(u8, out.written(), osc) != null);
     }
     for ([_][]const u8{ "gone", "a@example.org" }) |label| {
@@ -9720,7 +9721,7 @@ test "pumpClassifier updates settled execute entry from headless JSONL loop" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     const mock = [_][]const u8{
-        "/bin/sh",
+        if (comptime platform.is_windows) platform.bash(testing.io) else "/bin/sh",
         "-c",
         \\while IFS= read -r line; do
         \\  case "$line" in
@@ -9914,7 +9915,9 @@ test "clicking a file link to a CAD model pins it instead of spawning openLink" 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "part.obj", .data = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n" });
     const abs_path = try tmp.dir.realPathFileAlloc(testing.io, "part.obj", testing.allocator);
     defer testing.allocator.free(abs_path);
-    const file_url = try std.fmt.allocPrint(testing.allocator, "file://{s}", .{abs_path});
+    const abs_url = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, testing.allocator, abs_path, "\\", "/") else abs_path;
+    defer if (comptime platform.is_windows) testing.allocator.free(abs_url);
+    const file_url = try std.fmt.allocPrint(testing.allocator, "file://{s}", .{abs_url});
     defer testing.allocator.free(file_url);
 
     var out: Writer.Allocating = .init(testing.allocator);
@@ -10002,7 +10005,7 @@ test "a classified shell call reads as its class and one outcome line" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     const mock = [_][]const u8{
-        "/bin/sh",
+        if (comptime platform.is_windows) platform.bash(testing.io) else "/bin/sh",
         "-c",
         \\while IFS= read -r line; do
         \\  case "$line" in

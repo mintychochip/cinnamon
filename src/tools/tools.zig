@@ -527,10 +527,14 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
         child.kill(io);
     }
 
-    const rc = linux.pidfd_open(platform.fdOfHandle(pid), 0);
-    if (posix.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
-    const pidfd: posix.fd_t = @intCast(rc);
-    defer _ = linux.close(pidfd);
+    const pidfd: posix.fd_t = if (comptime platform.is_windows) -1 else pidfd: {
+        const rc = linux.pidfd_open(platform.fdOfHandle(pid), 0);
+        if (posix.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
+        break :pidfd @intCast(rc);
+    };
+    defer if (comptime !platform.is_windows) {
+        _ = linux.close(pidfd);
+    };
 
     const pipe = platform.fdOfHandle(child.stdout.?.handle);
     const progress_pipe = platform.fdOfHandle(child.stderr.?.handle);
@@ -571,7 +575,10 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
             stop(arena, io, platform.fdOfHandle(pid), own_group);
         }
         const mem_wait = if (paused_at == null and !timed_out) mem.nextWaitMs(now) else std.math.maxInt(i32);
-        const wait_ms: i32 = if (timed_out or mem.watchdog_killed) -1 else @intCast(@min(@min(left, mem_wait), std.math.maxInt(i32)));
+        var wait_ms: i32 = if (timed_out or mem.watchdog_killed) -1 else @intCast(@min(@min(left, mem_wait), std.math.maxInt(i32)));
+        if (comptime platform.is_windows) {
+            if (wait_ms < 0 or wait_ms > 20) wait_ms = 20;
+        }
         if (hooks.output) |out| {
             try out.poll(&fds, wait_ms);
         } else {
@@ -582,7 +589,9 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
             const alive = if (hooks.compact) try compact_out.readFrom(pipe) else try tail.readFrom(pipe);
             if (!alive) fds[1].fd = -1;
         }
-        if (fds[0].revents != 0) break;
+        if (comptime platform.is_windows) {
+            if (platform.processExited(pid)) break;
+        } else if (fds[0].revents != 0) break;
     }
     // Take what is already in the pipes, bounded in case a survivor keeps writing.
     fds[0].fd = -1;

@@ -46,6 +46,7 @@ pub fn load(arena: Allocator, io: Io, here: Io.Dir, cwd: []const u8, trust: ?Tru
     const root = try repositoryRoot(arena, io, cwd);
     var files: std.ArrayList(File) = .empty;
     var seen: std.ArrayList(Identity) = .empty;
+    var seen_paths: std.ArrayList([]const u8) = .empty;
     var left_out: std.ArrayList([]const u8) = .empty;
     var unread: std.ArrayList([]const u8) = .empty;
     var untrusted: std.ArrayList([]const u8) = .empty;
@@ -55,14 +56,14 @@ pub fn load(arena: Allocator, io: Io, here: Io.Dir, cwd: []const u8, trust: ?Tru
     // further up counts where it's closest and therefore strongest.
     while (true) {
         const local = dir.len == cwd.len;
-        const chosen = try choose(arena, if (local) platform.fdOfHandle(here.handle) else linux.AT.FDCWD, if (local) "" else dir);
+        const chosen = try choose(arena, io, here, if (local) platform.fdOfHandle(here.handle) else linux.AT.FDCWD, if (local) "" else dir);
         const path = try std.fs.path.join(arena, &.{ dir, chosen });
         if (local) failed.* = path;
         const allowed = local or (if (trust) |t| t.allows(t.ctx, dir) else false);
         const found = if (!allowed) blocked: {
-            if (try unseen(arena, path, seen.items)) try untrusted.append(arena, path);
+            if (try unseen(arena, io, path, seen.items, seen_paths.items)) try untrusted.append(arena, path);
             break :blocked null;
-        } else read(arena, io, here, if (local) chosen else path, &seen) catch |err| skipped: {
+        } else read(arena, io, here, if (local) chosen else path, &seen, &seen_paths) catch |err| skipped: {
             if (local or err == error.OutOfMemory) return err;
             try unread.append(arena, try std.fmt.allocPrint(arena, "{s} ({s})", .{ path, reason(err) }));
             break :skipped null;
@@ -114,7 +115,20 @@ pub fn repositoryRoot(arena: Allocator, io: Io, cwd: []const u8) ![]const u8 {
 
 /// Which file speaks for `dir`, by its directory entries alone. An AGENTS.md
 /// that can't be read still wins, so the problem is reported, not hidden.
-fn choose(arena: Allocator, at: i32, dir: []const u8) ![]const u8 {
+fn choose(arena: Allocator, io: Io, here: Io.Dir, at: i32, dir: []const u8) ![]const u8 {
+    if (comptime platform.is_windows) {
+        const base = if (dir.len == 0) here else Io.Dir.cwd();
+        const first = if (dir.len == 0) name else try std.fs.path.join(arena, &.{ dir, name });
+        if (base.statFile(io, first, .{})) |st| {
+            if (st.size > 0 or st.kind != .file) return name;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return name,
+        }
+        const second = if (dir.len == 0) other_name else try std.fs.path.join(arena, &.{ dir, other_name });
+        _ = base.statFile(io, second, .{}) catch |err| return if (err == error.FileNotFound) name else other_name;
+        return other_name;
+    }
     var stat: linux.Statx = undefined;
     const first = try std.fs.path.joinZ(arena, &.{ dir, name });
     switch (linux.errno(linux.statx(at, first, 0, .BASIC_STATS, &stat))) {
@@ -128,7 +142,14 @@ fn choose(arena: Allocator, at: i32, dir: []const u8) ![]const u8 {
 
 /// Whether there's a file with something in it that wasn't read by another
 /// path. This only looks at the directory entry.
-fn unseen(arena: Allocator, path: []const u8, seen: []const Identity) !bool {
+fn unseen(arena: Allocator, io: Io, path: []const u8, seen: []const Identity, seen_paths: []const []const u8) !bool {
+    if (comptime platform.is_windows) {
+        const st = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+        if (st.size == 0) return false;
+        const real = Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch return true;
+        for (seen_paths) |other| if (std.mem.eql(u8, real, other)) return false;
+        return true;
+    }
     var stat: linux.Statx = undefined;
     if (linux.errno(linux.statx(linux.AT.FDCWD, try arena.dupeSentinel(u8, path, 0), 0, .BASIC_STATS, &stat)) != .SUCCESS or stat.size == 0) return false;
     const id: Identity = .{ .major = stat.dev_major, .minor = stat.dev_minor, .inode = stat.ino };
@@ -137,18 +158,25 @@ fn unseen(arena: Allocator, path: []const u8, seen: []const Identity) !bool {
 }
 
 /// Null when there is no file, or it's one already read by another path.
-fn read(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, seen: *std.ArrayList(Identity)) !?[]const u8 {
+fn read(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, seen: *std.ArrayList(Identity), seen_paths: *std.ArrayList([]const u8)) !?[]const u8 {
     const file = dir.openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => |e| return e,
     };
     defer file.close(io);
-    var stat: linux.Statx = undefined;
-    // Without an identity the worst case is reading the same text twice.
-    if (linux.statx(platform.fdOfHandle(file.handle), "", linux.AT.EMPTY_PATH, .BASIC_STATS, &stat) == 0) {
-        const id: Identity = .{ .major = stat.dev_major, .minor = stat.dev_minor, .inode = stat.ino };
-        for (seen.items) |other| if (std.meta.eql(id, other)) return null;
-        try seen.append(arena, id);
+    if (comptime platform.is_windows) {
+        if (dir.realPathFileAlloc(io, path, arena)) |real| {
+            for (seen_paths.items) |other| if (std.mem.eql(u8, real, other)) return null;
+            try seen_paths.append(arena, real);
+        } else |_| {}
+    } else {
+        var stat: linux.Statx = undefined;
+        // Without an identity the worst case is reading the same text twice.
+        if (linux.statx(platform.fdOfHandle(file.handle), "", linux.AT.EMPTY_PATH, .BASIC_STATS, &stat) == 0) {
+            const id: Identity = .{ .major = stat.dev_major, .minor = stat.dev_minor, .inode = stat.ino };
+            for (seen.items) |other| if (std.meta.eql(id, other)) return null;
+            try seen.append(arena, id);
+        }
     }
     var reader = file.reader(io, &.{});
     // This one refuses a file of exactly `limit`; allocRemaining takes it.
@@ -192,10 +220,27 @@ const Tree = struct {
     /// Null trusts every folder.
     trusted: ?[]const []const u8 = null,
 
+    fn normSlash(arena: Allocator, s: []const u8) ![]const u8 {
+        if (comptime !platform.is_windows) return s;
+        return std.mem.replaceOwned(u8, arena, s, "\\", "/");
+    }
+
     fn allows(ctx: *const anyopaque, dir: []const u8) bool {
         const t: *const Tree = @ptrCast(@alignCast(ctx));
         for (t.trusted orelse return true) |path| {
-            if (std.mem.startsWith(u8, dir, t.base) and std.mem.eql(u8, dir[t.base.len..], path)) return true;
+            if (!std.mem.startsWith(u8, dir, t.base)) continue;
+            const rel = dir[t.base.len..];
+            if (rel.len != path.len) continue;
+            var same = true;
+            for (rel, path) |a, b| {
+                const na = if (a == '\\') '/' else a;
+                const nb = if (b == '\\') '/' else b;
+                if (na != nb) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return true;
         }
         return false;
     }
@@ -226,8 +271,10 @@ const Tree = struct {
 
     /// `text` with each `@` standing for the test directory.
     fn expectText(t: *Tree, text: []const u8, rules: Rules) !void {
-        const expected = try std.mem.replaceOwned(u8, t.arena_state.allocator(), text, "@", t.base);
-        try testing.expectEqualStrings(expected, rules.text);
+        const a = t.arena_state.allocator();
+        const expected = try normSlash(a, try std.mem.replaceOwned(u8, a, text, "@", t.base));
+        const actual = try normSlash(a, rules.text);
+        try testing.expectEqualStrings(expected, actual);
     }
 };
 
@@ -252,7 +299,7 @@ test "rules run from the repository root down, and never above it" {
     try testing.expectEqualStrings("\n\nProject instructions (AGENTS.md):\n", local.heading);
     try testing.expectEqualStrings("root\n", local.text);
     const outer = try t.loadFrom("repo/c");
-    try testing.expect(std.mem.endsWith(u8, outer.heading, "/repo/AGENTS.md):\n"));
+    try testing.expect(std.mem.endsWith(u8, try Tree.normSlash(t.arena_state.allocator(), outer.heading), "/repo/AGENTS.md):\n"));
     try testing.expectEqualStrings("root\n", outer.text);
 }
 
@@ -361,7 +408,7 @@ test "the nearest rules get the room, and only a bad file right here is an error
     try t.put("a/b/AGENTS.md", big[0 .. limit / 2 + 1]);
     const rules = try t.loadFrom("a/b");
     try testing.expectEqual(@as(usize, 1), rules.left_out.len);
-    try testing.expect(std.mem.endsWith(u8, rules.left_out[0], "/a/AGENTS.md"));
+    try testing.expect(std.mem.endsWith(u8, try Tree.normSlash(t.arena_state.allocator(), rules.left_out[0]), "/a/AGENTS.md"));
     try testing.expect(std.mem.find(u8, rules.text, "small") != null);
 
     // Further up, files that can't be read are skipped and named.
@@ -371,10 +418,10 @@ test "the nearest rules get the room, and only a bad file right here is an error
     const skipped = try t.loadFrom("a/b");
     try testing.expectEqualStrings(big[0 .. limit / 2 + 1], skipped.text);
     try testing.expectEqual(@as(usize, 2), skipped.unread.len);
-    try testing.expect(std.mem.endsWith(u8, skipped.unread[0], "/AGENTS.md (it's 256 KB or more)"));
-    try testing.expect(std.mem.endsWith(u8, skipped.unread[1], "/a/AGENTS.md (it's a directory)"));
+    try testing.expect(std.mem.endsWith(u8, try Tree.normSlash(t.arena_state.allocator(), skipped.unread[0]), "/AGENTS.md (it's 256 KB or more)"));
+    try testing.expect(std.mem.endsWith(u8, try Tree.normSlash(t.arena_state.allocator(), skipped.unread[1]), "/a/AGENTS.md (it's a directory)"));
 
     try testing.expectError(error.IsDir, t.loadFrom("a"));
-    try testing.expect(std.mem.endsWith(u8, t.failed, "/a/AGENTS.md"));
+    try testing.expect(std.mem.endsWith(u8, try Tree.normSlash(t.arena_state.allocator(), t.failed), "/a/AGENTS.md"));
     try testing.expectError(error.StreamTooLong, t.loadFrom("."));
 }

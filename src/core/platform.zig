@@ -479,6 +479,11 @@ pub fn setCloexec(fd: posix.fd_t) void {
     _ = linux.fcntl(fd, linux.F.SETFD, flags | @as(usize, linux.FD_CLOEXEC));
 }
 
+pub fn processExited(handle: std.process.Child.Id) bool {
+    if (is_windows) return win.processExited(handle);
+    return false;
+}
+
 pub fn selfPid() i32 {
     if (is_windows) return win.selfPid();
     return @intCast(linux.getpid());

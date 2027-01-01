@@ -46,6 +46,7 @@ extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "kernel32" fn SetFilePointerEx(handle: windows.HANDLE, distance: i64, new_pos: ?*i64, move_method: windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn DuplicateHandle(src_proc: windows.HANDLE, src_handle: windows.HANDLE, dst_proc: windows.HANDLE, dst_handle: *windows.HANDLE, access: windows.DWORD, inherit: windows.DWORD, options: windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn GetCurrentProcess() callconv(.winapi) windows.HANDLE;
+extern "kernel32" fn WaitForSingleObject(handle: windows.HANDLE, ms: windows.DWORD) callconv(.winapi) windows.DWORD;
 
 const FILE_BEGIN: windows.DWORD = 0;
 const DUPLICATE_SAME_ACCESS: windows.DWORD = 0x00000002;
@@ -186,18 +187,15 @@ pub const posix = struct {
     };
     pub const errno_t = i32;
 
-    /// The last error, in the shape the callers compare against `E`.
-    pub fn errno(_: anytype) E {
-        return switch (GetLastError()) {
-            0 => .SUCCESS,
-            2, 3 => .NOENT,
-            5 => .ACCES,
-            32, 33 => .PERM,
-            80, 183 => .EXIST,
-            109 => .NOTDIR,
-            145 => .NOTEMPTY,
-            6 => .BADF,
-            else => .ACCES,
+    /// Decode a syscall return value the same way `linux.errno` does:
+    /// negative signed returns and `maxInt` unsigned returns signal failure.
+    pub fn errno(rc: anytype) E {
+        return switch (@typeInfo(@TypeOf(rc))) {
+            .int => |info| if (info.signedness == .signed)
+                (if (rc < 0) .NOSYS else .SUCCESS)
+            else
+                (if (rc == std.math.maxInt(@TypeOf(rc))) .NOSYS else .SUCCESS),
+            else => .SUCCESS,
         };
     }
     pub const E_t = E;
@@ -1136,6 +1134,10 @@ pub const linux = struct {
 
 // -- The platform functions ---------------------------------------------------
 
+
+pub fn processExited(handle: windows.HANDLE) bool {
+    return WaitForSingleObject(handle, 0) == 0;
+}
 
 pub fn selfPid() i32 {
     return @intCast(GetCurrentProcessId());
