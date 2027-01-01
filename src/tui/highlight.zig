@@ -499,6 +499,7 @@ fn withoutLine(raw: []const u8) ?[]const u8 {
     var s = raw;
     for (0..2) |_| {
         const colon = std.mem.findScalarLast(u8, s, ':') orelse break;
+        if (colon == 1 and std.ascii.isAlphabetic(s[0])) break;
         if (colon + 1 == s.len) return null;
         for (s[colon + 1 ..]) |c| {
             if ((c < '0' or c > '9') and c != '-' and std.mem.findScalar(u8, "–", c) == null) return null;
