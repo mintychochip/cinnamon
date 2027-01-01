@@ -1,7 +1,8 @@
 //! Local-space operations on arena-owned meshes. No implicit welding or clipping.
 const std = @import("std");
-const mesh = @import("mesh.zig");
 const Allocator = std.mem.Allocator;
+
+const mesh = @import("mesh.zig");
 const Mesh = mesh.Mesh;
 const Vec = mesh.Vec;
 const Face = mesh.Face;
@@ -14,7 +15,10 @@ pub const Options = struct {
     offset: Vec = .{ 2, 0, 0 },
     count: u32 = 2,
     thickness: f64 = 0.1,
+    distance: f64 = 0.001,
     levels: u32 = 1,
+    quad_method: enum { fixed, fixed_alternate, shortest_diagonal, longest_diagonal } = .fixed,
+    min_vertices: u32 = 4,
 };
 
 fn corners(m: Mesh) usize {
@@ -102,6 +106,89 @@ const Copies = struct {
     }
 };
 
+fn squaredDistance(p: Vec, q: Vec) f64 {
+    var total: f64 = 0;
+    for (p, q) |x, y| total += (x - y) * (x - y);
+    return total;
+}
+
+// Retain the original face slots, appending the new half of each quad.
+fn triangulate(a: Allocator, m: Mesh, options: Options) !Mesh {
+    if (options.min_vertices < 4) return error.InvalidMinimum;
+    var extra: usize = 0;
+    for (m.faces) |f| {
+        if (f.len < options.min_vertices) continue;
+        if (f.len != 4) return error.UnsupportedFace;
+        extra += 1;
+    }
+    if (extra == 0) return m;
+    const nf = m.faces.len + extra;
+    const nc = corners(m) + 2 * extra;
+    try limits(m, m.vertices.len, nf, nc);
+    const out = Copies{
+        .vertices = try a.dupe(Vec, m.vertices),
+        .faces = try a.alloc(Face, nf),
+        .face_src = try a.alloc(u32, nf),
+        .corner_src = try a.alloc(u32, nc),
+        .loop_count = 0,
+    };
+    var tail = m.faces.len;
+    var src: usize = 0;
+    var dst: usize = 0;
+    for (m.faces, 0..) |f, i| {
+        defer src += f.len;
+        out.face_src[i] = @intCast(i);
+        if (f.len < options.min_vertices) {
+            out.faces[i] = f;
+            for (0..f.len) |j| out.corner_src[dst + j] = @intCast(src + j);
+            dst += f.len;
+            continue;
+        }
+        const ac = squaredDistance(m.vertices[f[0]], m.vertices[f[2]]);
+        const bd = squaredDistance(m.vertices[f[1]], m.vertices[f[3]]);
+        const alternate = switch (options.quad_method) {
+            .fixed => false,
+            .fixed_alternate => true,
+            .shortest_diagonal => ac >= bd,
+            .longest_diagonal => ac <= bd,
+        };
+        const tail_start = nc - 3 * (nf - tail);
+        for ([2]usize{ i, tail }, [2]usize{ dst, tail_start }, [2][3]usize{ .{ 0, 2, 3 }, .{ 0, 1, 2 } }) |slot, start, indices| {
+            const tri = try a.alloc(u32, 3);
+            for (indices, 0..) |idx, j| {
+                const k = (idx + @as(usize, @intFromBool(alternate))) % 4;
+                tri[j] = f[k];
+                out.corner_src[start + j] = @intCast(src + k);
+            }
+            out.faces[slot] = tri;
+        }
+        out.face_src[tail] = @intCast(i);
+        tail += 1;
+        dst += 3;
+    }
+    return out.finish(a, m, m.edges);
+}
+
+test "triangulate chooses alternate diagonal on ties and preserves face and corner data" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m: Mesh = .{
+        .vertices = &.{ .{ 0, 0, 0 }, .{ 4, 0, 0 }, .{ 4, 1, 0 }, .{ 0, 1, 0 }, .{ 5, 2, 0 } },
+        .faces = &.{ &.{ 0, 1, 2, 3 }, &.{ 2, 1, 4 } },
+        .attributes = &.{
+            .{ .name = "face", .domain = .face, .values = &.{ 5, 6 } },
+            .{ .name = "loop", .domain = .corner, .values = &.{ 0, 1, 2, 3, 4, 5, 6 } },
+        },
+    };
+    inline for (.{ .shortest_diagonal, .longest_diagonal }) |method| {
+        const out = try apply(a, m, .{ .op = "triangulate", .id = "test", .quad_method = method });
+        try std.testing.expectEqualSlices(u32, &.{ 1, 3, 0 }, out.faces[0]);
+        try std.testing.expectEqualSlices(f64, &.{ 5, 6, 5 }, out.attributes.?[0].values);
+        try std.testing.expectEqualSlices(f64, &.{ 1, 3, 0, 4, 5, 6, 1, 2, 3 }, out.attributes.?[1].values);
+    }
+}
+
 fn copies(a: Allocator, m: Mesh, n: usize, axis: ?usize, offset: Vec) !Mesh {
     if (m.edges.len * n > 16_000_000) return error.MeshTooLarge;
     const out = try Copies.init(a, m, n, 0);
@@ -146,8 +233,11 @@ test "mirror reverses loops and corner data; array retains loose edges" {
 pub fn apply(a: Allocator, m: Mesh, options: Options) !Mesh {
     if (options.id.len == 0) return error.InvalidId;
     if (m.edges.len > 16_000_000) return error.MeshTooLarge;
-    var current = try mesh.validate(a, m);
     const op = options.op;
+    if (std.mem.eql(u8, op, "weld")) {
+        return @import("topology.zig").apply(a, m, .{ .mode = .weld, .distance = options.distance });
+    }
+    var current = try mesh.validate(a, m);
     if (std.mem.eql(u8, op, "mirror")) {
         if (options.axis.len != 1) return error.InvalidAxis;
         const axis = std.ascii.toUpper(options.axis[0]);
@@ -159,6 +249,7 @@ pub fn apply(a: Allocator, m: Mesh, options: Options) !Mesh {
         for (options.offset) |x| if (!std.math.isFinite(x)) return error.InvalidOffset;
         return copies(a, current, options.count, null, options.offset);
     }
+    if (std.mem.eql(u8, op, "triangulate")) return triangulate(a, current, options);
     if (std.mem.eql(u8, op, "solidify")) {
         if (!std.math.isFinite(options.thickness) or options.thickness == 0) return error.InvalidThickness;
         return solidify(a, current, options.thickness);

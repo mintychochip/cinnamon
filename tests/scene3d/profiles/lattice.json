@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh","id":"sheet",
+     "vertices":[[-2,-1,0],[0,-1,0],[2,-1,0],[-2,0,0],[0,0,0],[2,0,0],[-2,1,0],[0,1,0],[2,1,0]],
+     "faces":[[0,1,4,3],[1,2,5,4],[3,4,7,6],[4,5,8,7]],
+     "attributes":[{"name":"lift","domain":"point","values":[0,0,0,0.5,1,1,1,1,1]}]},
+    {"op":"lattice","id":"sheet","resolution":[3,3,3],"min":[-2,-1,-1],"max":[2,1,1],
+     "interpolation":"bspline","vertex_group":"lift","controls":[{"index":13,"offset":[0,0,3.375]}],
+     "keys":[{"frame":1,"value":0},{"frame":11,"value":1}]}
+  ],
+  "inspect":[
+    {"id":"sheet","frame":1,"outputs":["mesh"]},
+    {"id":"sheet","frame":6,"outputs":["mesh"]},
+    {"id":"sheet","frame":11,"outputs":["mesh"]}
+  ]
+}

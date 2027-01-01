@@ -1,0 +1,22 @@
+{
+  "version":1,
+  "operations":[
+    {"op":"cube","id":"base"},
+    {"op":"duplicate","source":"base","id":"linked","linked":true},
+    {"op":"duplicate","source":"base","id":"independent"},
+    {"op":"bevel","id":"base","distance":0.2},
+    {"op":"transform","id":"linked","location":[3,0,0]},
+    {"op":"material","id":"base","color":[219,120,62]},
+    {"op":"visibility","id":"independent","hidden":true},
+    {"op":"collection","id":"linked_pair","ids":["base","linked"]},
+    {"op":"collection","id":"assembly","ids":["independent","base"],"children":["linked_pair"]},
+    {"op":"empty","id":"focus"},
+    {"op":"transform","id":"focus","location":[1.5,0,0]},
+    {"op":"empty","id":"camera"},
+    {"op":"transform","id":"camera","location":[4,-8,4]},
+    {"op":"constraint","id":"camera","kind":"track_to","target":"focus"}
+  ],
+  "inspect":[{"id":"base","outputs":["counts"]},{"id":"linked","outputs":["counts"]},{"id":"independent","outputs":["counts"]}],
+  "exports":[{"collection":"linked_pair","file":"pair.glb"}],
+  "renders":[{"collection":"assembly","camera":"camera","file":"pair.png","options":{"width":128,"height":128,"ortho_scale":6}}]
+}

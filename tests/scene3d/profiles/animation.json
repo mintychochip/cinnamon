@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh","id":"panel","vertices":[[0,0,0],[2,0,0],[2,2,0],[0,2,0]],"faces":[[0,1,2,3]]},
+    {"op":"shape_key","id":"panel","name":"lift","vertices":[[0,0,0],[2,0,0],[2,2,2],[0,2,2]],"strength":{"keys":[{"frame":1,"value":0},{"frame":9,"value":1}]}},
+    {"op":"shape_key","id":"panel","name":"tip","relative_to":"lift","vertices":[[0,0,0],[2,0,0],[2,2,3],[0,2,2]],"strength":{"value":0.25}},
+    {"op":"cube","id":"target"},
+    {"op":"transform","id":"target","location":[0,2,3],"scale":[2,3,4]},
+    {"op":"fcurve","id":"target","channel":"location","axis":0,"curve":{"keys":[{"frame":1,"value":0,"interpolation":"bezier","right":[2,0]},{"frame":9,"value":8,"left":[6,8]}]}},
+    {"op":"constraint","id":"panel","kind":"copy_location","target":"target","influence":0.5,"axes":[true,false,true]},
+    {"op":"constraint","id":"panel","kind":"limit_location","min":[0,0,0],"max":[2,1,2]},
+    {"op":"cube","id":"case"},
+    {"op":"constraint","id":"case","kind":"copy_scale","target":"target"},
+    {"op":"constraint","id":"case","kind":"limit_scale","max":[1.5,3.5,3.5]},
+    {"op":"cube","id":"camera"},
+    {"op":"transform","id":"camera","location":[1,-8,2]},
+    {"op":"constraint","id":"camera","kind":"track_to","target":"target"},
+    {"op":"cube","id":"follow"},
+    {"op":"constraint","id":"follow","kind":"limit_distance","target":"target","distance":2}
+  ],
+  "inspect": [
+    {"id":"target","frame":3,"outputs":["world_matrix"]},
+    {"id":"panel","frame":9,"outputs":["world_matrix","mesh"]},
+    {"id":"panel","frame":3,"outputs":["world_matrix","mesh"]},
+    {"id":"case","frame":3,"outputs":["world_matrix"]},
+    {"id":"camera","frame":3,"outputs":["world_matrix"]},
+    {"id":"follow","frame":3,"outputs":["world_matrix"]}
+  ]
+}

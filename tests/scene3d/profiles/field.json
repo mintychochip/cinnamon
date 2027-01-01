@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"field","id":"link","resolution":32,"size":4,"terms":[
+      {"shape":{"metaballs":{"balls":[
+        {"center":[-0.6,0,0],"radius":0.55},
+        {"center":[0.6,0,0],"radius":0.55}
+      ]}}},
+      {"combine":"difference","smooth":0.07,
+       "shape":{"cylinder":{"radius":0.18,"half_height":1}}}
+    ]},
+    {"op":"material","id":"link","color":[68,205,183]}
+  ],
+  "inspect":[{"id":"link","outputs":["counts","volume"]}],
+  "renders":[{"file":"field.png","options":{
+    "width":128,"height":128,"eye":[2,-3,9],"ortho_scale":2.7,"background":[23,27,43]
+  }}]
+}

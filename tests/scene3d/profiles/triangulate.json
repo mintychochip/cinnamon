@@ -1,0 +1,24 @@
+{
+  "version":1,
+  "operations":[
+    {"op":"mesh","id":"source","vertices":[[0,0,0],[4,0,0],[3,2,0],[0,1,0],[5,2,0],[6,3,0]],"edges":[[4,5]],"faces":[[0,1,2,3],[2,1,4]],"uvs":[[0,0],[1,0],[1,1],[0,1],[0.25,1],[0.25,0],[1,0.5]]},
+    {"op":"duplicate","id":"a","source":"source","linked":true},
+    {"op":"triangulate","id":"a","quad_method":"fixed"},
+    {"op":"duplicate","id":"b","source":"source","linked":true},
+    {"op":"triangulate","id":"b","quad_method":"fixed_alternate"},
+    {"op":"duplicate","id":"c","source":"source","linked":true},
+    {"op":"triangulate","id":"c","quad_method":"shortest_diagonal"},
+    {"op":"duplicate","id":"d","source":"source","linked":true},
+    {"op":"triangulate","id":"d","quad_method":"longest_diagonal"},
+    {"op":"duplicate","id":"e","source":"source","linked":true},
+    {"op":"triangulate","id":"e","quad_method":"fixed","min_vertices":5}
+  ],
+  "inspect":[
+    {"id":"a","outputs":["mesh","uvs"]},
+    {"id":"b","outputs":["mesh","uvs"]},
+    {"id":"c","outputs":["mesh","uvs"]},
+    {"id":"d","outputs":["mesh","uvs"]},
+    {"id":"e","outputs":["mesh","uvs"]},
+    {"id":"source","outputs":["mesh","uvs"]}
+  ]
+}

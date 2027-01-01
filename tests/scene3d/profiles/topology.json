@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh", "id":"tile", "vertices":[[0,0,0],[1,0,0],[1,1,0],[0,1,0]], "faces":[[0,1,2,3]],
+     "uvs":[[0,0],[1,0],[1,1],[0,1]],
+     "attributes":[{"name":"heat","domain":"point","values":[0,2,4,6]}]},
+    {"op":"topology","id":"tile","mode":"poke"},
+    {"op":"topology","id":"tile","mode":"split","faces":[0]},
+    {"op":"topology","id":"tile","mode":"weld","distance":0},
+    {"op":"topology","id":"tile","mode":"flip_normals","faces":[2]},
+    {"op":"topology","id":"tile","mode":"recalc_normals"},
+    {"op":"mesh","id":"shell","vertices":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],"faces":[[0,3,1],[1,3,2],[2,3,0]]},
+    {"op":"topology","id":"shell","mode":"fill_holes"},
+    {"op":"topology","id":"shell","mode":"recalc_normals"},
+    {"op":"plane","id":"panel"},
+    {"op":"topology","id":"panel","mode":"triangulate"},
+    {"op":"topology","id":"panel","mode":"duplicate","faces":[0,1]}
+  ],
+  "inspect": [
+    {"id":"tile","outputs":["counts","normals","uvs","attributes"]},
+    {"id":"shell","outputs":["counts","normals","volume"]},
+    {"id":"panel","outputs":["counts","mesh"]}
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube", "id":"joint"},
+    {"op":"transform", "id":"joint", "rotation":[0.4,-0.3,0.7], "scale":[2,1,0.5]},
+    {"op":"cube", "id":"hand", "size":0.75},
+    {"op":"transform", "id":"hand", "location":[2,-1,0], "quaternion":[0.8,0,0.6,0]},
+    {"op":"parent", "id":"hand", "parent":"joint"}
+  ],
+  "inspect": [
+    {"id":"joint", "frame":1, "outputs":["world_matrix","world_bounds"]},
+    {"id":"hand", "frame":1, "outputs":["world_matrix","world_bounds"]}
+  ]
+}

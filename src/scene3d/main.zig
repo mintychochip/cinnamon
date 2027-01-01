@@ -1,4 +1,5 @@
 const std = @import("std");
+
 const scene = @import("root.zig");
 
 pub fn main(init: std.process.Init) u8 {
@@ -22,6 +23,6 @@ fn run(init: std.process.Init, operation: *?usize) !void {
     const data = try std.json.Stringify.valueAlloc(arena, job.artifact, .{ .emit_null_optional_fields = false, .whitespace = .indent_2 });
     var out = try cwd.createDirPathOpen(init.io, args[4], .{});
     defer out.close(init.io);
-    for (job.files) |file| try out.writeFile(init.io, .{ .sub_path = file.name, .data = file.bytes });
-    try out.writeFile(init.io, .{ .sub_path = "result.json", .data = data });
+    for (job.files) |file| try out.writeFile(init.io, .{ .sub_path = file.name, .data = file.bytes, .flags = .{ .exclusive = true } });
+    try out.writeFile(init.io, .{ .sub_path = "result.json", .data = data, .flags = .{ .exclusive = true } });
 }

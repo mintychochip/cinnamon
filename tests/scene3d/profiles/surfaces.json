@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh","id":"tube","vertices":[[1,0,0],[1,0,2]],"edges":[[0,1]],"faces":[]},
+    {"op":"generate","id":"tube","mode":"screw","steps":8},
+    {"op":"mesh","id":"ramp","vertices":[[1,0,0],[2,0,0]],"edges":[[0,1]],"faces":[]},
+    {"op":"generate","id":"ramp","mode":"screw","steps":8,"screw_offset":3},
+    {"op":"generate","id":"ramp","mode":"build","frame_start":1,"frame_duration":8},
+    {"op":"mesh","id":"patch","vertices":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],"faces":[[0,1,2],[1,0,3]],
+     "attributes":[{"name":"keep","domain":"point","values":[1,1,0.5,1]}]},
+    {"op":"generate","id":"patch","mode":"mask","vertex_group":"keep","threshold":0.5},
+    {"op":"mesh","id":"fold","vertices":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],"faces":[[0,1,2],[1,0,3]]},
+    {"op":"generate","id":"fold","mode":"edge_split","angle":0.5}
+  ],
+  "inspect": [
+    {"id":"tube","outputs":["mesh","counts"]},
+    {"id":"ramp","frame":9,"outputs":["mesh","counts"]},
+    {"id":"ramp","frame":1,"outputs":["mesh","counts"]},
+    {"id":"ramp","frame":5,"outputs":["mesh","counts"]},
+    {"id":"patch","outputs":["mesh","counts"]},
+    {"id":"fold","outputs":["mesh","counts"]}
+  ]
+}

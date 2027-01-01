@@ -1,11 +1,13 @@
 //! Local-space surface modifiers on validated, arena-owned meshes.
 const std = @import("std");
-const mesh = @import("mesh.zig");
 const Allocator = std.mem.Allocator;
+
+const mesh = @import("mesh.zig");
 const Mesh = mesh.Mesh;
 const Vec = mesh.Vec;
 const Edge = mesh.Edge;
 const Face = mesh.Face;
+
 const none = std.math.maxInt(u32);
 const tau = 2 * std.math.pi;
 
@@ -188,6 +190,8 @@ fn screw(a: Allocator, m: Mesh, edges: []const Edge, o: Options) !Mesh {
             if (stride[0] != 0) f[1] = @intCast(base[edge[0]] + j);
             f[1 + stride[0]] = @intCast(base[edge[1]] + j * stride[1]);
             if (stride[1] != 0) f[f.len - 1] = @intCast(base[edge[1]] + i);
+            // Traverse the source edge before advancing around the axis.
+            std.mem.reverse(u32, f);
             try faces.append(a, f);
         }
     }
@@ -318,6 +322,7 @@ test "screw closes one turn, shares poles and advances an open helix" {
     try std.testing.expectEqual(16, lathe.faces.len);
     try std.testing.expectEqual(3, lathe.faces[0].len);
     try std.testing.expectEqual(4, lathe.faces[8].len);
+    try std.testing.expect(mesh.normal(lathe.vertices, lathe.faces[8])[0] < 0);
     try std.testing.expectEqual(lathe.faces[8][0], lathe.faces[15][1]);
     const helix = try apply(a, m, .{ .mode = .screw, .screw_offset = 3, .steps = 8, .edges = &.{.{ 1, 2 }} }, 1);
     try std.testing.expectEqual(18, helix.vertices.len);

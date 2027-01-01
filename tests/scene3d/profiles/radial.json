@@ -1,0 +1,17 @@
+{
+  "version":1,
+  "operations":[
+    {"op":"circle","id":"loop","segments":8,"radius":2,"fill":"none"},
+    {"op":"circle","id":"disc","segments":6,"radius":1,"fill":"ngon"},
+    {"op":"circle","id":"wheel","segments":9,"radius":1,"fill":"fan"},
+    {"op":"icosphere","id":"base","radius":1,"subdivisions":1},
+    {"op":"icosphere","id":"ball","radius":1,"subdivisions":2}
+  ],
+  "inspect":[
+    {"id":"loop","outputs":["mesh"]},
+    {"id":"disc","outputs":["mesh"]},
+    {"id":"wheel","outputs":["mesh"]},
+    {"id":"base","outputs":["mesh"]},
+    {"id":"ball","outputs":["mesh"]}
+  ]
+}

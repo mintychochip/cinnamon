@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube", "id":"wave", "size":2},
+    {
+      "op":"nodes", "id":"wave", "fps":30, "output":"surface",
+      "nodes":[
+        {"id":"cube", "op":"input"},
+        {"id":"point", "op":"position"},
+        {"id":"x", "op":"x", "inputs":["point"]},
+        {"id":"seconds", "op":"time"},
+        {"id":"phase", "op":"add", "inputs":["x","seconds"]},
+        {"id":"height", "op":"sin", "inputs":["phase"]},
+        {"id":"saved", "op":"store_attribute", "name":"height", "inputs":["cube","height"]},
+        {"id":"h", "op":"attribute", "name":"height"},
+        {"id":"zero", "op":"scalar", "value":0},
+        {"id":"delta", "op":"combine", "inputs":["zero","zero","h"]},
+        {"id":"surface", "op":"offset", "inputs":["saved","delta"]}
+      ]
+    }
+  ],
+  "inspect": [
+    {"id":"wave", "frame":0, "outputs":["mesh","world_bounds"]},
+    {"id":"wave", "frame":15, "outputs":["mesh","world_bounds"]}
+  ]
+}

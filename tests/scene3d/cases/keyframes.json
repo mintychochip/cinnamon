@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube", "id":"cart"},
+    {"op":"keyframe", "id":"cart", "frame":2, "location":[-1,0,2], "scale":[1,2,1], "rotation":[0,0,0]},
+    {"op":"keyframe", "id":"cart", "frame":10, "location":[7,4,0], "scale":[2,1,3], "rotation":[0.8,0,-1.2]}
+  ],
+  "inspect": [
+    {"id":"cart", "frame":2, "outputs":["world_matrix"]},
+    {"id":"cart", "frame":4, "outputs":["world_matrix","world_bounds"]},
+    {"id":"cart", "frame":10, "outputs":["world_matrix"]}
+  ]
+}

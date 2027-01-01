@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh","id":"fold","vertices":[[0,0,0],[1,0,0],[1,1,0],[0,1,0],[1,1,1],[0,1,1],[1,2,1],[0,2,1]],"faces":[[0,1,2,3],[3,2,4,5],[5,4,6,7]]},
+    {"op":"uv","id":"fold","mode":"unwrap","seams":[[4,5]],"margin":0.05},
+    {"op":"cube","id":"box"},
+    {"op":"uv","id":"box","mode":"cube"},
+    {"op":"uv","id":"box","mode":"pack"},
+    {"op":"plane","id":"tile"},
+    {"op":"uv","id":"tile","mode":"planar","axis":"z"},
+    {"op":"uv","id":"tile","mode":"transform","scale":[0.5,0.5],"rotation":1.5707963267948966,"offset":[0.1,0]},
+    {"op":"sphere","id":"orb","segments":8,"rings":4},
+    {"op":"uv","id":"orb","mode":"spherical"},
+    {"op":"cylinder","id":"drum","segments":8},
+    {"op":"uv","id":"drum","mode":"cylindrical"}
+  ],
+  "inspect": [
+    {"id":"fold","outputs":["mesh","uvs"]},
+    {"id":"box","outputs":["uvs"]},
+    {"id":"tile","outputs":["uvs"]},
+    {"id":"orb","outputs":["uvs"]},
+    {"id":"drum","outputs":["uvs"]}
+  ],
+  "exports": [{"file":"fold.obj","ids":["fold"]}]
+}

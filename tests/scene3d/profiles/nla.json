@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube","id":"box"},
+    {"op":"nla","id":"box","tracks":[
+      {"clips":[
+        {"start":1,"scale":2,"repeat":2,"hold":true,"keys":[
+          {"frame":0,"location":[0,0,0]},
+          {"frame":4,"location":[8,0,0]}
+        ]}
+      ]},
+      {"influence":0.5,"clips":[
+        {"start":1,"blend":"add","blend_in":4,"blend_out":4,"keys":[
+          {"frame":0,"location":[0,0,4]},
+          {"frame":8,"location":[0,0,4]}
+        ]},
+        {"start":9,"blend":"combine","keys":[
+          {"frame":0,"scale":[1,1,1]},
+          {"frame":8,"scale":[1,1,3]}
+        ]}
+      ]}
+    ]}
+  ],
+  "inspect": [
+    {"id":"box","frame":3,"outputs":["world_matrix"]},
+    {"id":"box","frame":5,"outputs":["world_matrix"]},
+    {"id":"box","frame":9,"outputs":["world_matrix"]},
+    {"id":"box","frame":17,"outputs":["world_matrix"]},
+    {"id":"box","frame":18,"outputs":["world_matrix"]}
+  ]
+}

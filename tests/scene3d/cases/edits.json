@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"plane", "id":"rise", "size":3},
+    {"op":"extrude", "id":"rise", "face":0, "distance":1.25},
+    {"op":"plane", "id":"rim", "size":4},
+    {"op":"inset", "id":"rim", "face":0, "distance":0.5},
+    {"op":"plane", "id":"bisector", "size":4},
+    {"op":"inset", "id":"bisector", "face":0, "distance":0.5, "even":false},
+    {"op":"cube", "id":"trim"},
+    {"op":"bevel", "id":"trim", "distance":0.25},
+    {"op":"plane", "id":"stack", "size":2},
+    {"op":"array", "id":"stack", "offset":[4,0,0], "count":2},
+    {"op":"extrude", "id":"stack", "face":0, "distance":1},
+    {"op":"mesh", "id":"triangle", "vertices":[[0,0,0],[1,0,0],[0,1,0]], "faces":[[0,1,2]]},
+    {"op":"subdivide", "id":"triangle"},
+    {"op":"cube", "id":"split"},
+    {"op":"subdivide", "id":"split"},
+    {"op":"mesh", "id":"cut", "vertices":[[0,0,0],[3,0,0],[3,2,0],[0,1,0]], "faces":[[0,1,2],[0,2,3]]},
+    {"op":"delete", "id":"cut", "faces":[0]},
+    {"op":"mesh", "id":"pinch", "vertices":[[0,0,0],[4,0,0],[3,2,0],[1,2,0]], "faces":[[0,1,2,3]]},
+    {"op":"merge", "id":"pinch", "vertices":[0,1]}
+  ],
+  "inspect": [
+    {"id":"rise", "frame":1, "outputs":["mesh","counts","world_bounds","area"]},
+    {"id":"rim", "frame":1, "outputs":["mesh","counts","world_bounds","area"]},
+    {"id":"bisector", "frame":1, "outputs":["mesh","counts","world_bounds","area"]},
+    {"id":"trim", "frame":1, "outputs":["mesh","world_bounds","area","volume"]},
+    {"id":"stack", "frame":1, "outputs":["mesh","counts","volume"]},
+    {"id":"triangle", "frame":1, "outputs":["mesh","counts","area"]},
+    {"id":"split", "frame":1, "outputs":["mesh","counts","world_bounds","area"]},
+    {"id":"cut", "frame":1, "outputs":["mesh","counts","world_bounds","area"]},
+    {"id":"pinch", "frame":1, "outputs":["mesh","counts","world_bounds","area"]}
+  ]
+}

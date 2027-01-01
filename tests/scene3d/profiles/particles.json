@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"plane", "id":"spray", "size":2},
+    {"op":"particles", "id":"spray", "density":16, "seed":17,
+     "speed":4, "gravity":[0,0,-4], "lifetime":2},
+    {"op":"plane", "id":"fur", "size":2},
+    {"op":"particles", "id":"fur", "mode":"hair", "count":24, "seed":9,
+     "length":0.6, "curvature":0.3, "clump":0.55, "clumps":4,
+     "radius":0.01, "sides":5, "segments":6}
+  ],
+  "inspect": [
+    {"id":"spray", "frame":25, "outputs":["counts","world_bounds"]},
+    {"id":"spray", "frame":49, "outputs":["counts"]},
+    {"id":"spray", "frame":1, "outputs":["counts","world_bounds"]},
+    {"id":"fur", "frame":1, "outputs":["counts","world_bounds"]}
+  ]
+}

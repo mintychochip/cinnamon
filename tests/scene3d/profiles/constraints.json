@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube","id":"driver"},
+    {"op":"transform","id":"driver","location":[4,-2,3],"rotation":[0.3,-0.5,0.8],"scale":[2,0.75,1.5]},
+    {"op":"cube","id":"rotation"},
+    {"op":"transform","id":"rotation","location":[-1,2,5],"rotation":[-0.2,0.1,0.6],"scale":[1.5,3,0.5]},
+    {"op":"constraint","id":"rotation","kind":"copy_rotation","target":"driver"},
+    {"op":"cube","id":"replace"},
+    {"op":"transform","id":"replace","location":[2,3,1],"rotation":[0.2,0.4,0.3],"scale":[3,2,1]},
+    {"op":"constraint","id":"replace","kind":"copy_transforms","target":"rotation"},
+    {"op":"cube","id":"child"},
+    {"op":"transform","id":"child","location":[1,0.5,-2],"rotation":[0.1,0.3,-0.2]},
+    {"op":"constraint","id":"child","kind":"child_of","target":"driver"},
+    {"op":"cube","id":"bound"},
+    {"op":"transform","id":"bound","location":[1,0.5,-2],"rotation":[0.1,0.3,-0.2]},
+    {"op":"constraint","id":"bound","kind":"child_of","target":"driver","inverse":[[0,-1,0,1],[1,0,0,-2],[0,0,1,0.5],[0,0,0,1]]},
+    {"op":"cube","id":"blend"},
+    {"op":"transform","id":"blend","location":[-4,5,1],"scale":[1,2,3]},
+    {"op":"constraint","id":"blend","kind":"copy_location","target":"driver","axes":[true,false,true],"influence":0.25},
+    {"op":"constraint","id":"blend","kind":"limit_location","min":[0,0,0],"max":[2,3,4],"influence":0.5},
+    {"op":"constraint","id":"blend","kind":"copy_scale","target":"driver","influence":0.75},
+    {"op":"constraint","id":"blend","kind":"limit_scale","max":[1,1,1],"influence":0.5},
+    {"op":"cube","id":"distance"},
+    {"op":"transform","id":"distance","location":[1,2,3]},
+    {"op":"constraint","id":"distance","kind":"copy_location","target":"driver","influence":0},
+    {"op":"constraint","id":"distance","kind":"limit_distance","target":"driver","distance":2,"influence":0.5}
+  ],
+  "inspect": [
+    {"id":"rotation","frame":1,"outputs":["world_matrix"]},
+    {"id":"replace","frame":1,"outputs":["world_matrix"]},
+    {"id":"child","frame":1,"outputs":["world_matrix"]},
+    {"id":"bound","frame":1,"outputs":["world_matrix"]},
+    {"id":"blend","frame":1,"outputs":["world_matrix"]},
+    {"id":"distance","frame":1,"outputs":["world_matrix"]}
+  ]
+}

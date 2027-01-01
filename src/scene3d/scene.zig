@@ -1,39 +1,40 @@
 //! Authored objects are immutable during evaluation. A stack can depend on
 //! another object's evaluated geometry, including at a different transform.
 const std = @import("std");
-const mesh = @import("mesh.zig");
-const geometry = @import("geometry.zig");
-const primitives = @import("primitives.zig");
-const edit = @import("edit.zig");
-const modifiers = @import("modifiers.zig");
-const boolean = @import("boolean.zig");
-const shrinkwrap = @import("shrinkwrap.zig");
-const tr = @import("transform.zig");
-const formats = @import("formats.zig");
-const constraints = @import("constraints.zig");
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+
 const anim = @import("animation.zig");
-const nla = @import("nla.zig");
-const strokes = @import("strokes.zig");
-const sculpt = @import("sculpt.zig");
+const armature = @import("armature.zig");
+const boolean = @import("boolean.zig");
 const cloth = @import("cloth.zig");
+const constraints = @import("constraints.zig");
+const curve = @import("curve.zig");
 const deform = @import("deform.zig");
 const dynamics = @import("dynamics.zig");
-const pathtrace = @import("pathtrace.zig");
-const curve = @import("curve.zig");
-const nodes = @import("nodes.zig");
-const topology = @import("topology.zig");
-const liquid = @import("liquid.zig");
-const particles = @import("particles.zig");
+const edit = @import("edit.zig");
+const formats = @import("formats.zig");
 const generate = @import("generate.zig");
+const geometry = @import("geometry.zig");
 const lattice = @import("lattice.zig");
-const armature = @import("armature.zig");
-const Allocator = std.mem.Allocator;
+const liquid = @import("liquid.zig");
+const mesh = @import("mesh.zig");
 const Vec = mesh.Vec;
 const Matrix = mesh.Matrix;
 const Mesh = mesh.Mesh;
-const Id = []const u8;
-const Value = std.json.Value;
+const modifiers = @import("modifiers.zig");
+const nla = @import("nla.zig");
+const nodes = @import("nodes.zig");
+const particles = @import("particles.zig");
+const pathtrace = @import("pathtrace.zig");
+const primitives = @import("primitives.zig");
+const sculpt = @import("sculpt.zig");
+const shrinkwrap = @import("shrinkwrap.zig");
+const strokes = @import("strokes.zig");
+const topology = @import("topology.zig");
+const tr = @import("transform.zig");
 
+const Id = []const u8;
 const Op = enum {
     empty,
     duplicate,
@@ -81,8 +82,10 @@ const Op = enum {
     merge,
     delete,
     mirror,
+    weld,
     array,
     solidify,
+    triangulate,
     subdivision,
     boolean,
     shrinkwrap,
@@ -107,7 +110,9 @@ fn checkOptions(op: Op, raw: Value) !void {
         .delete => &.{ "vertices", "faces" },
         .array => &.{ "offset", "count" },
         .mirror => &.{"axis"},
+        .weld => &.{"distance"},
         .solidify => &.{"thickness"},
+        .triangulate => &.{ "quad_method", "min_vertices" },
         .subdivision => &.{"levels"},
         else => return,
     };
@@ -389,7 +394,7 @@ pub const Scene = struct {
                 obj.data.base = try edit.apply(a, obj.data.base, try decode(edit.Options, a, raw));
                 return;
             },
-            .mirror, .array, .solidify, .subdivision => return (try self.get(id)).steps.append(a, .{ .operation = i, .action = .{ .modifier = try decode(modifiers.Options, a, raw) } }),
+            .mirror, .weld, .array, .solidify, .triangulate, .subdivision => return (try self.get(id)).steps.append(a, .{ .operation = i, .action = .{ .modifier = try decode(modifiers.Options, a, raw) } }),
             else => {},
         }
         var body = raw;

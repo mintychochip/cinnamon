@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"cube", "id":"base", "size":6},
+    {"op":"cube", "id":"crate", "size":1},
+    {"op":"sphere", "id":"ball", "radius":0.5}
+  ],
+  "physics": {"start_frame":1, "fps":24, "gravity":[0,0,-9.81], "substeps":8, "iterations":6},
+  "bodies": [
+    {"id":"base", "active":false, "shape":"box", "dimensions":[6,6,6], "location":[0,0,-3]},
+    {"id":"crate", "shape":"box", "dimensions":[1,1,1], "location":[1,0,1], "rotation":[0,0,0.4], "mass":2},
+    {"id":"ball", "shape":"sphere", "radius":0.5, "location":[-1,0,2], "restitution":0.6, "friction":0.3}
+  ],
+  "inspect": [
+    {"id":"base", "frame":25, "outputs":["world_matrix","world_bounds"]},
+    {"id":"crate", "frame":25, "outputs":["world_matrix","world_bounds"]},
+    {"id":"ball", "frame":1, "outputs":["world_matrix","world_bounds"]},
+    {"id":"ball", "frame":25, "outputs":["world_matrix","world_bounds"]}
+  ]
+}

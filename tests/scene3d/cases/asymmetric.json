@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "operations": [
+    {
+      "op": "cube",
+      "id": "cube",
+      "size": 2
+    },
+    {
+      "op": "transform",
+      "id": "cube",
+      "location": [
+        1,
+        2,
+        3
+      ],
+      "scale": [
+        2,
+        1,
+        0.5
+      ]
+    }
+  ],
+  "inspect": [
+    {
+      "id": "cube",
+      "frame": 1,
+      "outputs": [
+        "mesh",
+        "world_matrix",
+        "world_bounds"
+      ]
+    }
+  ]
+}

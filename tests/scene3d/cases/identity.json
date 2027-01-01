@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "operations": [
+    {
+      "op": "cube",
+      "id": "cube"
+    }
+  ],
+  "inspect": [
+    {
+      "id": "cube",
+      "frame": 1,
+      "outputs": [
+        "mesh",
+        "world_matrix",
+        "world_bounds"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"grid", "id":"x", "size":2, "x_segments":8, "y_segments":8},
+    {"op":"cloth", "id":"x", "pins":[0,8], "floor_z":-1.5,
+     "sphere":{"center":[0,0,-0.8], "radius":0.5}}
+  ],
+  "inspect": [
+    {"id":"x", "frame":1, "outputs":["world_bounds"]},
+    {"id":"x", "frame":24, "outputs":["world_bounds","mesh"]},
+    {"id":"x", "frame":8, "outputs":["world_bounds"]}
+  ]
+}

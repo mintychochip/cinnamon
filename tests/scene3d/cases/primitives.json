@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"plane", "id":"sheet", "size":3},
+    {"op":"grid", "id":"tiles", "size":5, "x_segments":3, "y_segments":2},
+    {"op":"sphere", "id":"ball", "radius":1.5, "segments":12, "rings":6},
+    {"op":"cylinder", "id":"drum", "radius":2, "segments":8, "depth":3},
+    {"op":"cone", "id":"tip", "radius":1.25, "segments":12, "depth":4},
+    {"op":"cone", "id":"taper", "radius":2, "radius2":0.75, "segments":8, "depth":2.5},
+    {"op":"torus", "id":"ring", "radius":2, "minor_radius":0.5, "segments":12, "rings":8}
+  ],
+  "inspect": [
+    {"id":"sheet", "frame":1, "outputs":["mesh","counts","world_bounds","area"]},
+    {"id":"tiles", "frame":1, "outputs":["mesh","counts","world_bounds","area"]},
+    {"id":"ball", "frame":1, "outputs":["mesh","counts","world_bounds","area"]},
+    {"id":"drum", "frame":1, "outputs":["mesh","counts","world_bounds","area","volume"]},
+    {"id":"tip", "frame":1, "outputs":["mesh","counts","world_bounds","area","volume"]},
+    {"id":"taper", "frame":1, "outputs":["mesh","counts","world_bounds","area","volume"]},
+    {"id":"ring", "frame":1, "outputs":["mesh","counts","world_bounds","area"]}
+  ]
+}

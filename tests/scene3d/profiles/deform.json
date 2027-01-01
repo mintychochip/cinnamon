@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "operations": [
+    {"op":"mesh","id":"ribbon",
+     "vertices":[[-1,0,-2],[1,0,-2],[-1,0,0],[1,0,0],[-1,0,2],[1,0,2]],
+     "faces":[[0,1,3,2],[2,3,5,4]],
+     "attributes":[{"name":"pin","domain":"point","values":[0,0,0.5,0.5,1,1]}]},
+    {"op":"deform","id":"ribbon","mode":"taper","axis":"Z","factor":0.8},
+    {"op":"deform","id":"ribbon","mode":"twist","axis":"Z","angle":1.57,"limits":[0.1,0.9],"vertex_group":"pin"},
+    {"op":"deform","id":"ribbon","mode":"wave","height":0.4,"speed":0.2}
+  ],
+  "inspect":[
+    {"id":"ribbon","frame":1,"outputs":["mesh","normals"]},
+    {"id":"ribbon","frame":6,"outputs":["mesh","normals"]}
+  ]
+}
