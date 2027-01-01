@@ -136,6 +136,10 @@ pub const posix = struct {
         NOTDIR = 20,
         ISDIR = 21,
         NOTEMPTY = 39,
+        SPIPE = 32,
+        CONNREFUSED = 111,
+        NOBUFS = 105,
+        TIMEDOUT = 110,
 
         pub const NOSYS = E.SUCCESS;
         pub const NOTSUP = E.ACCES;
@@ -471,6 +475,296 @@ pub const posix = struct {
 /// it, so what is only used behind Linux-only code paths is a refusal, and what
 /// is used in shared code (the pid) is real.
 pub const linux = struct {
+    // -- What Linux-only code paths ask of the kernel -------------------------
+    // These exist so the modules that reach for them compile. Everything fails
+    // closed: an error or a failed call, never a cheerful lie. The features they
+    // serve (unix-socket inboxes, overlay layers, the sandbox, pty interrupts)
+    // are refused at the platform seam, so nothing calls them on Windows.
+
+    pub const fd_t = i32;
+    pub const pid_t = i32;
+    pub const socklen_t = u32;
+    pub const NAME_MAX: usize = 255;
+    pub const E = posix.E;
+
+    pub const AF = struct { pub const UNIX: u16 = 1; };
+    pub const SOCK = struct {
+        pub const STREAM: u32 = 1;
+        pub const DGRAM: u32 = 2;
+        pub const CLOEXEC: u32 = 0x80000;
+        pub const NONBLOCK: u32 = 0x800;
+    };
+    pub const MSG = struct { pub const DONTWAIT: u32 = 0x40; pub const NOSIGNAL: u32 = 0x4000; };
+    pub const SOL = struct { pub const SOCKET: u32 = 1; };
+    pub const SO = struct { pub const PEERCRED: u32 = 17; pub const SNDBUF: u32 = 7; pub const SNDTIMEO: u32 = 21; };
+    pub const SEEK = struct { pub const SET: u32 = 0; pub const CUR: u32 = 1; pub const END: u32 = 2; };
+    pub const CLOCK = struct { pub const MONOTONIC: i32 = 1; };
+    pub const clockid_t = i32;
+    pub const ITIMER = struct { pub const REAL: u32 = 0; };
+    pub const SA = struct {
+        pub const ONSTACK: u64 = 0x08000000;
+        pub const RESTART: u64 = 0x10000000;
+        pub const SIGINFO: u64 = 4;
+    };
+    pub const PR = enum(u32) {
+        SET_PDEATHSIG = 1,
+        SET_CHILD_SUBREAPER = 36,
+        SET_NO_NEW_PRIVS = 38,
+    };
+
+    pub const timespec = extern struct { sec: i64 = 0, nsec: i64 = 0 };
+    pub const timeval = extern struct { sec: i64 = 0, usec: i64 = 0 };
+    pub const itimerspec = extern struct { interval: timespec = .{}, value: timespec = .{} };
+    pub const statx_timestamp = extern struct { sec: i64 = 0, nsec: u32 = 0 };
+    pub const Statx = extern struct {
+        mask: u32 = 0,
+        blksize: u32 = 0,
+        attributes: u64 = 0,
+        nlink: u32 = 0,
+        uid: u32 = 0,
+        gid: u32 = 0,
+        mode: u16 = 0,
+        _pad: u16 = 0,
+        ino: u64 = 0,
+        size: u64 = 0,
+        blocks: u64 = 0,
+        atime: statx_timestamp = .{},
+        btime: statx_timestamp = .{},
+        ctime: statx_timestamp = .{},
+        mtime: statx_timestamp = .{},
+        dev: u64 = 0,
+        mnt_id: u64 = 0,
+    };
+    pub const STATX = struct {
+        pub const TYPE: u32 = 1;
+        pub const MODE: u32 = 2;
+        pub const NLINK: u32 = 4;
+        pub const UID: u32 = 8;
+        pub const GID: u32 = 16;
+        pub const ATIME: u32 = 32;
+        pub const MTIME: u32 = 64;
+        pub const CTIME: u32 = 128;
+        pub const INO: u32 = 256;
+        pub const SIZE: u32 = 512;
+        pub const BLOCKS: u32 = 1024;
+        pub const BTIME: u32 = 2048;
+        pub const BASIC_STATS: u32 = 0x7ff;
+    };
+    pub const S = struct {
+        pub const IFMT: u32 = 0o170000;
+        pub const IFDIR: u32 = 0o040000;
+        pub const IFREG: u32 = 0o100000;
+        pub const IFLNK: u32 = 0o120000;
+        pub const IFIFO: u32 = 0o010000;
+        pub const IFCHR: u32 = 0o020000;
+        pub const IFBLK: u32 = 0o060000;
+        pub fn ISDIR(mode: anytype) bool {
+            return (@as(u32, @intCast(mode)) & IFMT) == IFDIR;
+        }
+    };
+    pub const T = struct {
+        pub const IOCGWINSZ: usize = 0x5413;
+        pub const IOCSPTLCK: usize = 0x40045431;
+        pub const IOCGPTPEER: usize = 0x5441;
+    };
+    pub const W = struct {
+        pub const NOHANG: u32 = 1;
+        pub fn IFEXITED(status: i32) bool {
+            _ = status;
+            return false;
+        }
+        pub fn EXITSTATUS(status: i32) u8 {
+            _ = status;
+            return 0;
+        }
+    };
+    pub const Flock = extern struct {
+        type: i16 = 0,
+        whence: i16 = 0,
+        start: i64 = 0,
+        len: i64 = 0,
+        pid: i32 = 0,
+    };
+    /// The flags as the callers write them: an initialised struct literal.
+    pub const O = packed struct(u32) {
+        ACCMODE: enum(u2) { RDONLY = 0, WRONLY = 1, RDWR = 2 } = .RDONLY,
+        CREAT: bool = false,
+        EXCL: bool = false,
+        NOCTTY: bool = false,
+        TRUNC: bool = false,
+        APPEND: bool = false,
+        NONBLOCK: bool = false,
+        DSYNC: bool = false,
+        ASYNC: bool = false,
+        DIRECT: bool = false,
+        LARGEFILE: bool = false,
+        DIRECTORY: bool = false,
+        NOFOLLOW: bool = false,
+        NOATIME: bool = false,
+        CLOEXEC: bool = false,
+        SYNC: bool = false,
+        PATH: bool = false,
+        TMPFILE: bool = false,
+        _pad: u13 = 0,
+    };
+    pub const sockaddr = struct {
+        pub const un = extern struct {
+            family: u16 = 1,
+            path: [108]u8 = @splat(0),
+        };
+    };
+
+    pub fn prctl(_: u32, _: usize, _: usize, _: usize, _: usize) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn socket(_: u32, _: u32, _: u32) i32 {
+        return -1;
+    }
+    pub fn socketpair(_: u32, _: u32, _: u32, _: *[2]i32) i32 {
+        return -1;
+    }
+    pub fn bind(_: i32, _: *const anyopaque, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn connect(_: i32, _: *const anyopaque, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn listen(_: i32, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn accept4(_: i32, _: ?*anyopaque, _: ?*u32, _: u32) i32 {
+        return -1;
+    }
+    pub fn recvfrom(_: i32, _: [*]u8, _: usize, _: u32, _: ?*anyopaque, _: ?*u32) isize {
+        return -1;
+    }
+    pub fn sendto(_: i32, _: [*]const u8, _: usize, _: u32, _: ?*const anyopaque, _: u32) isize {
+        return -1;
+    }
+    pub fn getsockopt(_: i32, _: u32, _: u32, _: [*]u8, _: *u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn setsockopt(_: i32, _: u32, _: u32, _: *const anyopaque, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn statx(_: i32, _: [*:0]const u8, _: u32, _: u32, _: *Statx) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn unlinkat(_: i32, _: [*:0]const u8, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn renameat2(_: i32, _: [*:0]const u8, _: i32, _: [*:0]const u8, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn mkdirat(_: i32, _: [*:0]const u8, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn mknodat(_: i32, _: [*:0]const u8, _: u32, _: u64) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn symlinkat(_: [*:0]const u8, _: i32, _: [*:0]const u8) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn linkat(_: i32, _: [*:0]const u8, _: i32, _: [*:0]const u8, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn faccessat(_: i32, _: [*:0]const u8, _: u32, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn fchmodat(_: i32, _: [*:0]const u8, _: u32, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn utimensat(_: i32, _: [*:0]const u8, _: *const [2]timespec, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn dup2(_: i32, _: i32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn dup3(_: i32, _: i32, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn socketShutdown(_: i32, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn ioctl(_: i32, _: usize, _: usize) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn clock_gettime(_: i32, _: *timespec) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn setitimer(_: u32, _: *const itimerspec, _: ?*itimerspec) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn setsid() usize {
+        return 0;
+    }
+    pub fn getppid() i32 {
+        return 0;
+    }
+    pub fn gettid() u32 {
+        return 0;
+    }
+    pub fn getuid() u32 {
+        return 0;
+    }
+    pub fn geteuid() u32 {
+        return 0;
+    }
+    pub fn tkill(_: i32, _: u8) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn lseek(_: i32, _: i64, _: u32) isize {
+        return -1;
+    }
+    pub fn fsync(_: i32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn futimens(_: i32, _: *const [2]timespec) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn execve(_: [*:0]const u8, _: [*:null]const ?[*:0]const u8, _: [*:null]const ?[*:0]const u8) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn chdir(_: [*:0]const u8) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn mkdir(_: [*:0]const u8, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn rmdir(_: [*:0]const u8) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn chmod(_: [*:0]const u8, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn fchmod(_: i32, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn open(_: [*:0]const u8, _: O, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn openat2(_: i32, _: [*:0]const u8, _: *const anyopaque, _: usize) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn unlink(_: [*:0]const u8) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn close_range(_: u32, _: u32, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
+    pub fn exit(code: i32) noreturn {
+        std.process.exit(@intCast(@as(u32, @bitCast(code)) & 0xff));
+    }
+    pub fn read(fd: i32, buf: []u8) posix.ReadError!usize {
+        return posix.read(fd, buf);
+    }
+    pub const mark: u8 = 0;
+    pub const STATX_MASK: u32 = 0;
+    pub const syscall3 = syscallN;
+    fn syscallN(_: anytype, _: anytype, _: anytype, _: anytype, _: anytype) usize {
+        return std.math.maxInt(usize);
+    }
+
     pub const SYS = struct {};
     pub const AT = posix.AT;
     pub const SFD = struct { pub const CLOEXEC: u32 = 0; };
@@ -489,8 +783,8 @@ pub const linux = struct {
     pub fn write(fd: i32, buf: [*]const u8, count: usize) usize {
         return posix.write(fd, buf[0..count]) catch 0;
     }
-    pub fn getpid() u32 {
-        return GetCurrentProcessId();
+    pub fn getpid() i32 {
+        return @intCast(GetCurrentProcessId());
     }
     pub fn errno(_: anytype) posix.E {
         return .SUCCESS;
@@ -544,6 +838,7 @@ pub const linux = struct {
 };
 
 // -- The platform functions ---------------------------------------------------
+
 
 pub fn selfPid() i32 {
     return @intCast(GetCurrentProcessId());

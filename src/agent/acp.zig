@@ -67,6 +67,10 @@ fn canceled(_: posix.SIG) callconv(.c) void {
 /// Forks the reader and returns where its lines arrive. Has to run before
 /// anything else is started, and leaves /dev/null as stdin for the tools.
 pub fn startReader() !Io.File {
+    if (comptime platform.is_windows) {
+        // Forks a reader and hands back one end of a pipe: Windows has neither.
+        return error.OperationNotSupported;
+    } else {
     const act: posix.Sigaction = .{ .handler = .{ .handler = canceled }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.USR1, &act, null);
     var fds: [2]i32 = undefined;
@@ -90,6 +94,7 @@ pub fn startReader() !Io.File {
         _ = linux.close(@intCast(none));
     }
     return .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    }
 }
 
 fn forward(parent: i32, to: i32) !void {
