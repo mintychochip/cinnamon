@@ -12,7 +12,9 @@ source_root: ?[]const u8,
 pub fn init(io: std.Io, home: ?[]const u8, exe: []const u8) Links {
     const bin = std.fs.path.dirname(exe) orelse "";
     const suffix = "/zig-out/bin";
-    return .{ .io = io, .home = home, .source_root = if (std.mem.endsWith(u8, bin, suffix)) bin[0 .. bin.len - suffix.len] else null };
+    const win_suffix = "\\zig-out\\bin";
+    const matched = std.mem.endsWith(u8, bin, suffix) or std.mem.endsWith(u8, bin, win_suffix);
+    return .{ .io = io, .home = home, .source_root = if (matched) bin[0 .. bin.len - suffix.len] else null };
 }
 
 fn openable(links: Links, arena: Allocator, path: []const u8) ?[]const u8 {

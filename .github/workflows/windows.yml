@@ -41,22 +41,18 @@ jobs:
       - name: platform-test
         shell: bash
         timeout-minutes: 4
-        continue-on-error: true
         run: zig test -Odebug -Mroot=src/core/platform.zig --name platform-test
       - name: tui-test
         shell: bash
         timeout-minutes: 4
-        continue-on-error: true
         run: zig test -Odebug --dep platform -Mroot=src/tui.zig -Odebug -Mplatform=src/core/platform.zig --name tui-test
       - name: model-radar-test
         shell: bash
         timeout-minutes: 4
-        continue-on-error: true
         run: zig test -Odebug -Mroot=scripts/model_radar.zig --name model-radar-test
       - name: scene3d-test
         shell: bash
         timeout-minutes: 4
-        continue-on-error: true
         run: zig test -Odebug -Mroot=src/scene3d/root.zig --name scene3d-test
       - name: sairen-test
         shell: bash

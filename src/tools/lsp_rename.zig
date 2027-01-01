@@ -89,7 +89,10 @@ fn uriPath(a: Allocator, uri: []const u8) ![]const u8 {
     const rest = if (std.ascii.startsWithIgnoreCase(uri, "file://")) uri[7..] else return error.NotLocalUri;
     const slash = std.mem.findScalar(u8, rest, '/') orelse return error.NotLocalUri;
     if (slash != 0 and !std.ascii.eqlIgnoreCase(rest[0..slash], "localhost")) return error.NotLocalUri;
-    const raw = rest[slash..];
+    const raw = if (comptime @import("platform").is_windows) blk: {
+        const s = rest[slash..];
+        break :blk if (s.len >= 3 and std.ascii.isAlphabetic(s[1]) and s[2] == ':') s[1..] else s;
+    } else rest[slash..];
     const path = try a.alloc(u8, raw.len);
     var from: usize = 0;
     var to: usize = 0;
@@ -265,7 +268,7 @@ pub const Plan = struct {
         while (components.next()) |part| if (std.mem.eql(u8, part, "..")) return error.OutsideWorkspace;
         const abs = try std.fs.path.resolve(p.a, &.{ p.cwd, raw });
         if (std.mem.eql(u8, p.cwd, "/")) return if (abs.len > 1) abs[1..] else error.BadPath;
-        if (!std.mem.startsWith(u8, abs, p.cwd) or abs.len <= p.cwd.len + 1 or abs[p.cwd.len] != '/') return error.OutsideWorkspace;
+        if (!std.mem.startsWith(u8, abs, p.cwd) or abs.len <= p.cwd.len + 1 or (abs[p.cwd.len] != '/' and abs[p.cwd.len] != '\\')) return error.OutsideWorkspace;
         return abs[p.cwd.len + 1 ..];
     }
 
@@ -566,6 +569,7 @@ test "Plan uses parameterized label in failure messages" {
 }
 
 test "applyWorkspaceEdit enforces allowed_files and expected_hash" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // uses POSIX openat/renameat2
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
