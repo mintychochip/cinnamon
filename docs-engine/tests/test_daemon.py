@@ -26,6 +26,7 @@ from docs_engine.daemon import (
     stop_background_daemon,
     trigger_daemon,
 )
+from docs_engine.gaps import find_uncovered, run_gap_cycle
 from docs_engine.graph import load_ledger
 from docs_engine.proposals import ProposalError
 from docs_engine.worker import approve_run, load_memory, load_runs, record_review_decision, run_worker_cycle
@@ -457,8 +458,8 @@ class ReviewLoopTests(RepoFixture):
         self.assertEqual(status({"Origin": url}), 404)
 
 
-class AutoUpdateTests(RepoFixture):
-    """The srn runner, driven through a fake srn on PATH."""
+class SrnFixture(RepoFixture):
+    """A fake srn on PATH."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -486,6 +487,8 @@ class AutoUpdateTests(RepoFixture):
     def _call_count(self) -> int:
         return self.calls.read_text().count("\0") if self.calls.exists() else 0
 
+
+class AutoUpdateTests(SrnFixture):
     def test_srn_edit_lands_once(self) -> None:
         self._touch_source()
         self._srn(self._edit("Run `/help` with"))
@@ -544,6 +547,113 @@ class AutoUpdateTests(RepoFixture):
         d._last_paid = now + 100
         self.assertIsNone(d._next_trigger(b, now + 200))
         self.assertEqual(d._next_trigger(b, now + 701), ("file_watch", None))
+
+
+class GapTests(SrnFixture):
+    """Drafts for source that no page covers."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg.raw["extractors"]["gaps"] = {"roots": ["src"], "ignore": ["src/main.zig", "src/ui/*"]}
+        self.cfg.config_path.write_text(json.dumps(self.cfg.raw, indent=2), encoding="utf-8")
+        (self.root / "src/export.zig").write_text(
+            '//! Saves a session as a web page.\nconst usage =\n    \\\\usage: srn export [--open]\n;\n', encoding="utf-8"
+        )
+
+    def _replies(self, files: list[dict], draft: dict) -> None:
+        fake = self.root / "bin/srn"
+        fake.write_text(
+            f"#!{sys.executable}\nimport sys\ntext = sys.stdin.read()\n"
+            f"open({str(self.calls)!r}, 'a').write(text + '\\x00')\n"
+            f"print({json.dumps({'files': files})!r} if '<files>' in text else {json.dumps(draft)!r})\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+
+    def _new_page(self, body: str = "## Use\n\nRun `srn export --open`.") -> dict:
+        return {"status": "NEW_PAGE", "title": "Export", "description": "Save a session.", "group": "Start", "body": body}
+
+    SORTED_NEW = [{"path": "src/export.zig", "verdict": "user", "new_page": "export"}]
+
+    def _pending(self) -> list[dict]:
+        return [r for r in load_runs(self.cfg) if r["review_status"] == "pending"]
+
+    def test_untracked_feature_becomes_a_page_on_approval(self) -> None:
+        self._replies(self.SORTED_NEW, self._new_page())
+        result = run_gap_cycle(self.cfg)
+        self.assertEqual(result["staged"], ["New page: Export"], result)
+        page = self.root / "docs/content/docs/export.mdx"
+        self.assertFalse(page.exists())
+        self.assertNotIn("export", self.cfg.config_path.read_text())
+
+        first = self._pending()[0]["run_id"]
+        run_gap_cycle(self.cfg, topic="export")
+        self.assertEqual(len(self._pending()), 1)
+        self.assertNotEqual(self._pending()[0]["run_id"], first)
+        approve_run(self.cfg, self._pending()[0]["run_id"])
+        self.assertIn("srn export --open", page.read_text())
+        cfg = load_config(self.cfg.config_path, root=self.root)
+        self.assertEqual(cfg.pages["export"]["sources"], ["src/export.zig"])
+        self.assertIn("export", json.loads(cfg.nav_file.read_text())["pages"])
+        self.assertEqual(find_uncovered(cfg), {})
+        # The new page starts reviewed, so it isn't sent to the runner again.
+        calls = self._call_count()
+        rec = run_worker_cycle(cfg, isolation="inplace", runner="srn")
+        self.assertTrue(rec["verify_ok"], rec)
+        self.assertNotIn("export", rec["up_to_date"] + rec["updated"])
+        self.assertEqual(self._call_count(), calls)
+
+    def test_internal_and_rejected_files_are_not_asked_about_again(self) -> None:
+        self._replies([{"path": "src/export.zig", "verdict": "internal"}], {})
+        self.assertEqual(run_gap_cycle(self.cfg)["staged"], [])
+        run_gap_cycle(self.cfg)
+        self.assertEqual(self._call_count(), 1)
+        # A new description makes it a new question.
+        src = self.root / "src/export.zig"
+        src.write_text("//! Now with PDF.\n" + src.read_text(), encoding="utf-8")
+        self._replies(self.SORTED_NEW, self._new_page())
+        run_gap_cycle(self.cfg)
+        record_review_decision(self.cfg, self._pending()[0]["run_id"], "rejected")
+        calls = self._call_count()
+        self.assertEqual(run_gap_cycle(self.cfg)["staged"], [])
+        self.assertEqual(self._call_count(), calls)
+
+    def test_section_draft_survives_other_edits_and_refuses_lost_ones(self) -> None:
+        edit = {"status": "UPDATED", "edits": [{"old": "Use `/help` with", "new": "Run `srn export`.\n\nUse `/help` with"}]}
+        self._replies([{"path": "src/export.zig", "verdict": "user", "page": "settings"}], edit)
+        run_gap_cycle(self.cfg)
+        run_id = self._pending()[0]["run_id"]
+        original = self.page.read_text()
+        self.page.write_text(original.replace("Use `/help`", "Try `/help`"), encoding="utf-8")
+        config = self.cfg.config_path.read_text()
+        with self.assertRaisesRegex(ProposalError, "changed too much"):
+            approve_run(self.cfg, run_id)
+        self.assertEqual(self.cfg.config_path.read_text(), config)
+        self.page.write_text(original + "\nAdded meanwhile.\n", encoding="utf-8")
+        approve_run(self.cfg, run_id)
+        text = self.page.read_text()
+        self.assertIn("Run `srn export`.", text)
+        self.assertIn("Added meanwhile.", text)
+
+    def test_invented_flags_are_not_staged(self) -> None:
+        self._replies(self.SORTED_NEW, self._new_page("Run it with `--format`."))
+        result = run_gap_cycle(self.cfg)
+        self.assertEqual((result["staged"], self._pending()), ([], []))
+        self.assertIn("--format", result["errors"][0])
+
+    def test_waiting_drafts_are_capped(self) -> None:
+        self.cfg.raw["updates"] = {"max_waiting_drafts": 0}
+        self._replies(self.SORTED_NEW, self._new_page())
+        result = run_gap_cycle(self.cfg)
+        self.assertEqual((result["staged"], result["waiting"], result["blocked_on_review"]), ([], ["export"], True))
+
+    def test_bound_directory_shows_untracked_files_in_the_diff(self) -> None:
+        self.cfg.raw["pages"]["settings"]["sources"].append("src/mcp")
+        (self.root / "src/mcp").mkdir()
+        (self.root / "src/mcp/serve.zig").write_text("//! brand new\n", encoding="utf-8")
+        self._srn({"status": "UP_TO_DATE"})
+        self._run()
+        self.assertIn("+//! brand new", self.calls.read_text())
 
 
 if __name__ == "__main__":

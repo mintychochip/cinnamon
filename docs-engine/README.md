@@ -34,6 +34,18 @@ With `--runner srn --isolation inplace`, source changes update the affected `ass
 - `editorial` pages are only flagged for a person.
 - The Antigravity provider can't be used, because it always has its own tools.
 
+## New features
+
+After each update run, the daemon looks for files under `extractors.gaps.roots` that no page lists as a source, including files not yet in git.
+
+- New files are sorted from their opening comment and usage text, in one call for up to 120 files. Most are internal and go no further.
+- User-facing files are grouped by page, and `srn` drafts a section, a new page, or just a link when the page already covers them.
+- Drafts always wait for review in the **Runs** tab, in every isolation mode. Approving one writes the page, its navigation entry and its source links in `docs.json`.
+- A rejected draft isn't made again until its files are described differently or new files join the topic.
+- `max_drafts_per_run` and `max_waiting_drafts` limit how many arrive. Calls count toward `max_pages_per_day`.
+
+`docsync gaps` lists uncovered files and how each was sorted; `docsync gaps --draft` runs the search now, and `--topic PAGE` redoes one draft.
+
 Mark generated blocks in MDX with `{/* docs-engine:auto:settings */}` … `{/* /docs-engine:auto:settings */}`.
 
 ## Commands

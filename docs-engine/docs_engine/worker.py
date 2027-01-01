@@ -58,6 +58,10 @@ def load_runs(cfg: DocsConfig, limit: int = 50) -> list[dict[str, Any]]:
     return list(reversed(rows[-limit:]))
 
 
+def pending_runs(cfg: DocsConfig) -> list[dict[str, Any]]:
+    return [r for r in load_runs(cfg, limit=0) if r.get("review_status") == "pending"]
+
+
 def _write_runs(cfg: DocsConfig, runs_oldest_first: list[dict[str, Any]]) -> None:
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     text = "\n".join(json.dumps(r, ensure_ascii=False) for r in runs_oldest_first)
@@ -147,13 +151,17 @@ def _source_state(cfg: DocsConfig, facts: dict[str, Any], slug: str) -> dict[str
     return {s: facts["source_hashes"].get(s, "missing") for s in cfg.pages[slug]["sources"]}
 
 
+def calls_left_today(cfg: DocsConfig) -> int:
+    today = datetime.now(timezone.utc).date().isoformat()
+    used = sum(r.get("runner_calls", 0) for r in load_runs(cfg, limit=0) if r.get("timestamp", "").startswith(today))
+    return int(cfg.updates.get("max_pages_per_day", 40)) - used
+
+
 def _limit_packets(
     cfg: DocsConfig, facts: dict[str, Any], packets: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Keep a paid runner within its page limits; return (packets, deferred slugs)."""
-    today = datetime.now(timezone.utc).date().isoformat()
-    used = sum(r.get("runner_calls", 0) for r in load_runs(cfg, limit=0) if r.get("timestamp", "").startswith(today))
-    room = min(int(cfg.updates.get("max_pages_per_run", 4)), int(cfg.updates.get("max_pages_per_day", 40)) - used)
+    room = min(int(cfg.updates.get("max_pages_per_run", 4)), calls_left_today(cfg))
     attempts = load_ledger(cfg).get("attempts", {})
     keep: list[dict[str, Any]] = []
     deferred: list[str] = []
@@ -229,7 +237,11 @@ def approve_run(cfg: DocsConfig, run_id: str, note: str = "") -> dict[str, Any] 
         return None
     if run.get("review_status") != "pending":
         raise ProposalError(f"run is {run.get('review_status', 'none')}, not pending")
-    if run.get("isolation") == "stage":
+    if run.get("kind") == "draft":
+        from .gaps import apply_draft
+
+        cfg = apply_draft(cfg, run_id)
+    elif run.get("isolation") == "stage":
         bases, changes, entries = load_proposal(cfg, run_id)
         backups = write_changes(cfg, bases, changes)
         try:
@@ -591,7 +603,9 @@ def run_worker_cycle(
         "diff_preview": diff_text[:6000],
         "review_status": review_status,
     }
-    append_run(cfg, record)
+    # A timer finding nothing isn't history; logging it would bury real runs.
+    if trigger != "scheduled_audit" or changes or not record["verify_ok"]:
+        append_run(cfg, record)
     try:
         _refresh_state(cfg, base=base, rebuild_viewer=rebuild_viewer)
     except Exception as exc:  # The run is already recorded; a stale viewer isn't a failed run.

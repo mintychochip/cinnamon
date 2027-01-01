@@ -27,7 +27,7 @@ def _load_runs_and_memory(cfg: DocsConfig) -> tuple[list[dict[str, Any]], dict[s
                     runs.append(json.loads(line))
                 except json.JSONDecodeError:
                     pass
-    runs = list(reversed(runs[-40:]))
+    runs = list(reversed([r for r in runs[:-40] if r.get("review_status") == "pending"] + runs[-40:]))
     mem_file = cfg.state_dir / "memory.json"
     memory = json.loads(mem_file.read_text(encoding="utf-8")) if mem_file.exists() else {}
     daemon_file = cfg.state_dir / "daemon.json"
@@ -1059,6 +1059,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (rnRes.ok) {
         const d = await rnRes.json();
         runsData = d.runs || [];
+        const shown = new Set(runsData.map(r => r.run_id));
+        runsData = runsData.concat((d.pending || []).filter(r => !shown.has(r.run_id)));
         memoryData = d.memory || {};
       }
       if (currentView === 'runs') renderRuns(true);
@@ -1093,7 +1095,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function openDiffModal(run) {
-    document.getElementById('packet-title').textContent = `Run diff: ${run.run_id} (${run.isolation})`;
+    document.getElementById('packet-title').textContent = run.title || `Run diff: ${run.run_id} (${run.isolation})`;
     const body = run.diff_preview
       ? run.diff_preview
       : (run.regenerated && run.regenerated.length
@@ -1110,6 +1112,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const daemonBadge = daemonData.running
       ? `<span class="pill pass">Daemon running (PID ${esc(daemonData.pid)})</span>`
       : `<span class="pill neutral">${isHttp ? 'Daemon stopped' : 'Static snapshot (run docsync serve for live control)'}</span>`;
+
+    const waiting = runsData.map((r, idx) => [r, idx]).filter(([r]) => r.review_status === 'pending');
+    const reviewButtons = (r) => isHttp ? `
+      <button class="icon-btn" data-run-approve="${esc(r.run_id)}" type="button">Approve</button>
+      <button class="icon-btn" data-run-reject="${esc(r.run_id)}" type="button">Reject</button>` : '';
+    const waitingCard = waiting.length ? `
+      <div class="card" style="margin-bottom:16px;">
+        <div class="section-title"><span>Waiting for your review (${waiting.length})</span></div>
+        ${waiting.map(([r, idx]) => `
+          <div style="display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line, var(--border));">
+            <div style="flex:1 1 320px;min-width:0;">
+              <strong>${esc(r.title || (r.files || []).join(', ') || r.run_id)}</strong>
+              ${r.summary ? `<div style="color:var(--muted);font-size:13px;">${esc(r.summary)}</div>` : ''}
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="icon-btn" data-run-diff="${idx}" type="button">Read</button>
+              ${reviewButtons(r)}
+            </div>
+          </div>`).join('')}
+      </div>` : '';
 
     el.innerHTML = `
       <div class="hero">
@@ -1146,6 +1168,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
+      ${waitingCard}
+
       <div class="card">
         <div class="section-title">
           <span>Shared memory audit trail</span>
@@ -1168,7 +1192,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 ${runsData.map((r, idx) => `
                   <tr>
                     <td>
-                      <code>${esc(r.run_id)}</code>
+                      ${r.title ? `<strong>${esc(r.title)}</strong><br>` : ''}<code>${esc(r.run_id)}</code>
                       <div style="font-size:11.5px;color:var(--faint);">PID ${esc(r.pid)} · ${esc(r.duration_ms)}ms</div>
                     </td>
                     <td>
@@ -1187,10 +1211,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <td><span class="pill ${r.review_status === 'approved' ? 'pass' : (r.review_status === 'rejected' ? 'fail' : (r.review_status === 'pending' ? 'warn' : 'neutral'))}">${esc(r.review_status || 'none')}</span></td>
                     <td style="white-space:nowrap;">
                       <button class="icon-btn" data-run-diff="${idx}" type="button">Diff</button>
-                      ${isHttp && r.review_status === 'pending' ? `
-                        <button class="icon-btn" data-run-approve="${esc(r.run_id)}" type="button">Approve</button>
-                        <button class="icon-btn" data-run-reject="${esc(r.run_id)}" type="button">Reject</button>
-                      ` : ''}
                     </td>
                   </tr>
                 `).join('')}

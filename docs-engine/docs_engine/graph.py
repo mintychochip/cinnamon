@@ -75,11 +75,20 @@ def detect_changed_files(
         )
         if proc.returncode == 0:
             return sorted(
-                line.strip() for line in proc.stdout.splitlines() if line.strip()
+                {line.strip() for line in proc.stdout.splitlines() if line.strip()} | set(_untracked(root, []))
             )
     except OSError:
         pass
     return []
+
+
+def _untracked(root: Path, paths: list[str]) -> list[str]:
+    """Files git doesn't know yet; `git diff` leaves them out."""
+    proc = subprocess.run(
+        ["git", "ls-files", "-z", "-o", "--exclude-standard", "--", *paths],
+        cwd=root, capture_output=True, text=True, timeout=10,
+    )
+    return [f for f in proc.stdout.split("\0") if f] if proc.returncode == 0 else []
 
 
 def _git_diff_excerpt(
@@ -102,9 +111,12 @@ def _git_diff_excerpt(
         proc = subprocess.run(
             cmd, cwd=root, capture_output=True, text=True, timeout=10
         )
-        if proc.returncode != 0 or not proc.stdout:
+        if proc.returncode != 0:
             return ""
         lines = proc.stdout.splitlines()
+        for path in [] if base else _untracked(root, paths):
+            new = (root / path).read_text(encoding="utf-8", errors="ignore").splitlines()
+            lines += [f"diff --git a/{path} b/{path}", "new file", f"+++ b/{path}", *("+" + l for l in new)]
         if len(lines) > max_lines:
             return "\n".join(lines[:max_lines] + [f"... ({len(lines) - max_lines} more lines truncated)"])
         return "\n".join(lines)

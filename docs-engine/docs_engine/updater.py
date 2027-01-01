@@ -128,18 +128,14 @@ def apply_edits(text: str, edits: Any) -> str:
     return text
 
 
-def _srn_runner(settings: dict[str, Any], packet: dict[str, Any], current_text: str) -> dict[str, Any]:
-    """Ask srn for exact edits. It runs without tools, so it can only answer."""
-    diff = packet.get("diff_excerpt", "")
-    if not diff.strip():
-        return {"status": "UP_TO_DATE", "reason": "source matches the last reviewed version"}
-    prompt = (
-        f"PAGE: {packet['page_path']}\nCHANGED SOURCES: {', '.join(packet['drifted_sources'])}\n\n"
-        f"<source_diff>\n{diff}\n</source_diff>\n\n<page>\n{current_text}\n</page>\n"
-    )
+def ask_srn(settings: dict[str, Any], system_text: str, prompt: str) -> dict[str, Any]:
+    """One srn answer as a JSON object. It runs without tools, so it can only answer.
+
+    Raises RuntimeError if the call fails and ValueError if the reply isn't an object.
+    """
     with tempfile.TemporaryDirectory(prefix="docsync-srn-") as tmp:
         system = Path(tmp) / "system.md"
-        system.write_text(SRN_SYSTEM, encoding="utf-8")
+        system.write_text(system_text, encoding="utf-8")
         cmd = ["srn", "-p", "--system-file", str(system), "--json-object"]
         for key in ("provider", "model", "thinking"):
             if settings.get(key):
@@ -148,12 +144,27 @@ def _srn_runner(settings: dict[str, Any], packet: dict[str, Any], current_text: 
         proc = subprocess.run(cmd, input=prompt, cwd=tmp, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
         raise RuntimeError(f"srn exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
+    data = json.loads(re.sub(r"^```(?:json)?\n|\n```$", "", proc.stdout.strip()))
+    if not isinstance(data, dict):
+        raise ValueError("reply is not a JSON object")
+    return data
+
+
+def _srn_runner(settings: dict[str, Any], packet: dict[str, Any], current_text: str) -> dict[str, Any]:
+    """Ask srn for exact edits to one page."""
+    diff = packet.get("diff_excerpt", "")
+    if not diff.strip():
+        return {"status": "UP_TO_DATE", "reason": "source matches the last reviewed version"}
+    prompt = (
+        f"PAGE: {packet['page_path']}\nCHANGED SOURCES: {', '.join(packet['drifted_sources'])}\n\n"
+        f"<source_diff>\n{diff}\n</source_diff>\n\n<page>\n{current_text}\n</page>\n"
+    )
     try:
-        data = json.loads(re.sub(r"^```(?:json)?\n|\n```$", "", proc.stdout.strip()))
+        data = ask_srn(settings, SRN_SYSTEM, prompt)
         if data.get("status") == "UP_TO_DATE":
             return data
         return {"status": "UPDATED", "reason": data.get("reason", ""), "content": apply_edits(current_text, data.get("edits"))}
-    except (ValueError, AttributeError) as exc:
+    except ValueError as exc:
         return {"status": "REJECTED", "reason": f"unusable reply: {exc}"}
 
 

@@ -17,10 +17,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 import urllib.request
 
-from .config import DocsConfig
+from .config import DocsConfig, load_config
 from .extract import sha256_path
+from .gaps import fingerprint
 from .proposals import ProposalError
-from .worker import approve_run, load_memory, load_runs, record_review_decision
+from .worker import approve_run, load_memory, load_runs, pending_runs, record_review_decision
 
 
 def _pid_path(cfg: DocsConfig) -> Path:
@@ -126,6 +127,22 @@ def _spawn_worker_subprocess(
     raise RuntimeError(f"worker exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:400]}")
 
 
+def _spawn_gap_worker(cfg: DocsConfig, trigger: str) -> dict[str, Any]:
+    engine_dir = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, str(engine_dir / "docsync"), "--config", str(cfg.config_path), "gaps", "--draft", "--trigger", trigger],
+        cwd=cfg.root,
+        env={**os.environ, "DOCSYNC_REPO_ROOT": str(cfg.root)},
+        capture_output=True,
+        text=True,
+        timeout=1800,
+    )
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("DOCSYNC_RESULT:"):
+            return json.loads(line.removeprefix("DOCSYNC_RESULT:"))
+    raise RuntimeError(f"gap search exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[-400:]}")
+
+
 class DispatcherDaemon:
     """Runs file watcher, scheduled health audit, webhook HTTP API, and worker queue."""
 
@@ -166,7 +183,8 @@ class DispatcherDaemon:
         self.last_trigger = ""
         self.last_run: dict[str, Any] | None = None
         self.last_error = ""
-        self._last_hashes = _snapshot_watched_hashes(cfg)
+        self.last_gaps: dict[str, Any] = {}
+        self._last_hashes = self._snapshot()
         self._last_audit = time.monotonic()
         # A paid runner waits for edits to settle and leaves a gap between runs.
         paid = runner != "mock"
@@ -177,6 +195,19 @@ class DispatcherDaemon:
         self._observed = self._last_hashes
         self._observed_at = self._dirty_since = time.monotonic()
         self.httpd: ThreadingHTTPServer | None = None
+
+    def _snapshot(self) -> dict[str, str]:
+        hashes = _snapshot_watched_hashes(self.cfg)
+        if self.runner == "srn":
+            hashes["(uncovered files)"] = fingerprint(self.cfg)
+        return hashes
+
+    def _reload_config(self) -> None:
+        """Pick up docs.json edits, including pages added by approved drafts."""
+        try:
+            self.cfg = load_config(self.cfg.config_path, root=self.cfg.root)
+        except (OSError, ValueError) as exc:
+            self.last_error = f"docs.json not reloaded: {exc}"
 
     def _write_status(self) -> None:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
@@ -200,6 +231,7 @@ class DispatcherDaemon:
 
     def execute_cycle(self, trigger: str, changed: list[str] | None = None) -> dict[str, Any]:
         with self.run_lock:
+            self._reload_config()
             self.busy = True
             self.last_trigger = trigger
             self._write_status()
@@ -207,7 +239,7 @@ class DispatcherDaemon:
             # failing run waits for the next change or audit instead of looping.
             audit = trigger == "scheduled_audit"
             if not audit or self.runner == "mock":  # An audit must not use up a change waiting for the runner.
-                self._last_hashes = _snapshot_watched_hashes(self.cfg)
+                self._last_hashes = self._snapshot()
             try:
                 result = _spawn_worker_subprocess(
                     self.cfg,
@@ -223,6 +255,10 @@ class DispatcherDaemon:
                 self.last_run = result
                 self.last_error = "" if result.get("verify_ok") else "; ".join(result.get("errors", []))
                 self.cycle_count += 1
+                if self.runner == "srn" and not audit:
+                    self.last_gaps = _spawn_gap_worker(self.cfg, trigger)
+                    if self.last_gaps["errors"]:
+                        self.last_error = "; ".join(filter(None, [self.last_error, *self.last_gaps["errors"]]))
                 return result
             except Exception as exc:
                 self.last_error = str(exc)
@@ -231,7 +267,10 @@ class DispatcherDaemon:
                 self._last_audit = time.monotonic()
                 if not audit:
                     self._last_paid = time.monotonic()
-                    self._follow_up = self.runner != "mock" and self._unfinished()
+                    self._follow_up = self.runner != "mock" and (
+                        self._unfinished()
+                        or (bool(self.last_gaps.get("waiting")) and not self.last_gaps.get("blocked_on_review"))
+                    )
                 self.busy = False
                 self._write_status()
 
@@ -239,10 +278,14 @@ class DispatcherDaemon:
         """Record a review decision between runs, so neither rewrites the other's history."""
         with self.run_lock:
             if decision == "approved":
-                return approve_run(self.cfg, run_id, note=note)
+                updated = approve_run(self.cfg, run_id, note=note)
+                self._reload_config()
+                self._follow_up = self._follow_up or bool(self.last_gaps.get("waiting"))
+                return updated
             run = next((r for r in load_runs(self.cfg, limit=0) if r.get("run_id") == run_id), None)
             if run is not None and run.get("review_status") != "pending":
                 raise ProposalError(f"run is {run.get('review_status', 'none')}, not pending")
+            self._follow_up = self._follow_up or bool(self.last_gaps.get("waiting"))
             return record_review_decision(self.cfg, run_id, decision, note=note)
 
     def _unfinished(self) -> bool:
@@ -275,7 +318,7 @@ class DispatcherDaemon:
             self.execute_cycle("startup")
         while not self.stop_event.wait(self.interval):
             try:
-                due = self._next_trigger(_snapshot_watched_hashes(self.cfg), time.monotonic())
+                due = self._next_trigger(self._snapshot(), time.monotonic())
                 if due:
                     self.execute_cycle(due[0], changed=due[1])
             except Exception as exc:
@@ -361,10 +404,10 @@ class DispatcherDaemon:
                     return
 
                 if path == "/api/runs":
-                    self._send_json(200, {"runs": load_runs(daemon.cfg, limit=100), "memory": load_memory(daemon.cfg)})
+                    self._send_json(200, {"runs": load_runs(daemon.cfg, limit=100), "pending": pending_runs(daemon.cfg), "memory": load_memory(daemon.cfg)})
                     return
 
-                for name in ("facts", "plan", "verify"):
+                for name in ("facts", "plan", "verify", "gaps"):
                     if path == f"/api/{name}":
                         fpath = daemon.cfg.state_dir / f"{name}.json"
                         if fpath.exists():

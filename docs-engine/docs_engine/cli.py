@@ -17,6 +17,7 @@ from .daemon import (
     trigger_daemon,
 )
 from .extract import extract_facts, write_facts
+from .gaps import find_uncovered, load_gaps, run_gap_cycle
 from .graph import build_plan, save_ledger, seed_ledger_from_facts
 from .updater import run_sync
 from .verify import verify_all
@@ -84,6 +85,11 @@ def main(argv: list[str] | None = None) -> int:
     p_worker.add_argument("--base", help="Git base ref for diff")
     p_worker.add_argument("--changed", nargs="*", help="Explicit changed file paths")
     p_worker.add_argument("--no-viewer", action="store_true")
+
+    p_gaps = sub.add_parser("gaps", help="List source files no page covers, or draft docs for them")
+    p_gaps.add_argument("--draft", action="store_true", help="Sort new files with srn and stage drafts for review")
+    p_gaps.add_argument("--topic", metavar="PAGE", help="With --draft, redo only this page's draft")
+    p_gaps.add_argument("--trigger", default="gaps")
 
     # Foreground dispatcher + webhook HTTP server
     p_serve = sub.add_parser("serve", help="Run foreground watcher, webhook API, and live viewer server")
@@ -219,6 +225,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         print("DOCSYNC_RESULT:" + json.dumps(record, ensure_ascii=False))
         return 0 if record["verify_ok"] else 1
+
+    if args.cmd == "gaps":
+        if args.draft:
+            result = run_gap_cycle(cfg, trigger=args.trigger, topic=args.topic)
+            print(f"{result['uncovered']} uncovered files, {result['sorted']} sorted, {len(result['staged'])} drafts staged, {len(result['waiting'])} topics waiting")
+            for line in [*result["staged"], *result["errors"]]:
+                print(f"  {line}")
+            print("DOCSYNC_RESULT:" + json.dumps(result))
+            return 0
+        known = load_gaps(cfg)["files"]
+        for path, info in find_uncovered(cfg).items():
+            entry = known.get(path, {})
+            print(f"{entry.get('target') or entry.get('verdict', 'new')}\t{path}{' (not in git)' if info['new'] else ''}")
+        return 0
 
     if args.cmd == "serve":
         daemon = DispatcherDaemon(
