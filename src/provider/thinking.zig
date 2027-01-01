@@ -72,7 +72,9 @@ pub const table = [_]Row{
     .{ .id = "copilot", .levels = &.{ .low, .medium, .high, .xhigh, .max }, .note = "the catalog names each model's levels" },
     .{ .id = "muse-code", .levels = &.{ .off, .minimal, .low, .medium, .high, .xhigh, .max, .ultra }, .note = "Muse Code's own --reasoning-effort" },
     .{ .id = "antigravity", .levels = &.{ .low, .medium, .high, .xhigh }, .note = "agy's own --effort; its model list names each model's levels" },
+    .{ .id = "mistral-vibe", .levels = &.{ .off, .low, .medium, .high, .max }, .note = "vibe-acp's thinking config; its model list names each model's levels" },
     .{ .id = "openrouter", .note = "one reasoning object for every upstream; the catalog names each model's levels" },
+    .{ .id = "opencode-go", .note = "the catalog names each model's levels; the gateway translates effort to the model's own control" },
     .{ .id = "anthropic", .levels = &.{ .off, .low, .medium, .high, .xhigh, .max }, .note = "adaptive thinking plus effort; older models take a token budget" },
     .{ .id = "openai", .note = "levels follow the model generation; non-reasoning models refuse the field" },
     .{ .id = "google", .levels = &.{ .low, .medium, .high }, .note = "Gemini 3 and 4 can't turn thinking off; 2.5 can" },
@@ -170,7 +172,7 @@ pub fn list(arena: Allocator, levels: []const L) error{OutOfMemory}![]const u8 {
 
 fn modelLevels(id: []const u8, wire: Wire, model: []const u8) ?[]const L {
     if (wire.anthropic) return claudeLevels(model);
-    if (eql(id, "muse-code")) return null;
+    if (eql(id, "muse-code") or eql(id, "mistral-vibe")) return null;
     if (eql(id, "antigravity")) {
         if (has(model, "orchestrator")) return none_offered;
         return if (has(model, "claude") or has(model, "carbon")) oss else null;
@@ -387,7 +389,7 @@ pub fn fields(arena: Allocator, id: []const u8, wire: Wire, model: []const u8, l
     if (!supports(levels, level)) return error.Unsupported;
     // These clients take a flag, not a request field; muse.zig and
     // antigravity.zig add it.
-    if (eql(id, "muse-code") or eql(id, "antigravity")) return "";
+    if (eql(id, "muse-code") or eql(id, "antigravity") or eql(id, "mistral-vibe")) return "";
     if (wire.anthropic) {
         if (level == .off) return ",\"thinking\":{\"type\":\"disabled\"}";
         if (!claudeAdaptive(model)) {
@@ -481,7 +483,10 @@ pub const Replay = enum {
 
 pub fn replay(id: []const u8) Replay {
     if (eql(id, "mistral")) return .chunks;
-    for ([_][]const u8{ "openrouter", "vercel", "novita", "venice" }) |name|
+    // OpenCode belongs with the gateways rather than the hosts: a
+    // translated model can sign its reasoning, and one that doesn't
+    // still gets its plain text back, which DeepSeek there demands.
+    for ([_][]const u8{ "openrouter", "opencode-go", "vercel", "novita", "venice" }) |name|
         if (eql(id, name)) return .details;
     for ([_][]const u8{
         "deepseek",    "moonshot",  "zai",      "minimax",      "stepfun",   "stepfun-plan",
@@ -509,7 +514,7 @@ pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []
 // -- What a catalog publishes ---------------------------------------------
 //
 // Anthropic, the Codex backend, Copilot, DeepSeek, Mistral, OpenRouter,
-// Hugging Face, Vercel and Venice all name a model's levels in their
+// OpenCode, Hugging Face, Vercel and Venice all name a model's levels in their
 // model list, each in its own shape. That list is the only one that
 // can't go stale when a model gains xhigh overnight, so it wins over
 // the table wherever cinnamon has it: in /model, and in a session once
@@ -549,6 +554,20 @@ pub fn metadata(arena: Allocator, id: []const u8, item: std.json.Value) error{Ou
         }
     };
 
+    // OpenCode: capabilities.reasoning carries an effort list, a toggle,
+    // or both. A toggle beside depths is what lets a model turn thinking
+    // off, since its depths don't name none; a model that reasons with
+    // neither takes no control at all.
+    if (eql(id, "opencode-go")) if (member(item, "capabilities")) |caps| {
+        if (member(caps, "reasoning")) |reasoning| if (reasoning == .object) {
+            if (member(reasoning, "supported")) |s| if (s == .bool and !s.bool) return none_offered;
+            if (member(reasoning, "effort")) |levels| try add.many(&found, arena, levels);
+            const toggles = if (member(reasoning, "toggle")) |t| t == .bool and t.bool else false;
+            if (toggles and found.items.len == 0) return toggle;
+            if (toggles) try add.one(&found, arena, "none");
+            return try sorted(arena, found.items);
+        };
+    };
     // Anthropic: capabilities.effort.<level>.supported, with off
     // living over in the thinking types.
     if (member(item, "capabilities")) |caps| {
@@ -745,6 +764,7 @@ test "each provider gets its own form of a level" {
         .{ "anthropic", .{ .anthropic = true }, "claude-haiku-4-5", .medium, ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16384}" },
         .{ "chatgpt", .{ .responses = true }, "gpt-5.6-sol", .xhigh, ",\"reasoning\":{\"effort\":\"xhigh\"}" },
         .{ "openrouter", .{}, "some/model", .max, ",\"reasoning\":{\"effort\":\"max\"}" },
+        .{ "opencode-go", .{}, "glm-5.3-flash", .low, ",\"reasoning_effort\":\"low\"" },
         .{ "openai", .{}, "gpt-5.4-mini", .off, ",\"reasoning_effort\":\"none\"" },
         .{ "zai", .{}, "glm-5.3-flash", .low, ",\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":\"low\"" },
         .{ "moonshot", .{}, "kimi-k2.6", .on, ",\"thinking\":{\"type\":\"enabled\",\"keep\":\"all\"}" },
@@ -784,6 +804,15 @@ test "a published set comes out of whichever shape a catalog uses" {
         .{ "vercel", "{\"id\":\"m\",\"reasoning_options\":[{\"effort\":true,\"values\":[\"low\",\"high\"]}]}", &.{ .low, .high } },
         .{ "vercel", "{\"id\":\"m\",\"reasoning_options\":[{\"toggle\":true}]}", toggle },
         .{ "venice", "{\"id\":\"m\",\"model_spec\":{\"capabilities\":{\"reasoningEffortOptions\":[\"low\",\"xhigh\"]}}}", &.{ .low, .xhigh } },
+        .{ "opencode-go", "{\"id\":\"glm-5.3\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"effort\":[\"low\",\"high\",\"max\"]}}}", low_high_max },
+        .{ "opencode-go", "{\"id\":\"claude-haiku-5-5\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"toggle\":true,\"effort\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}}}", &.{ .off, .low, .medium, .high, .xhigh, .max } },
+        .{ "opencode-go", "{\"id\":\"gpt-6-luna\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"effort\":[\"none\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}}}", &.{ .off, .low, .medium, .high, .xhigh, .max } },
+        .{ "opencode-go", "{\"id\":\"minimax-m3\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"toggle\":true}}}", toggle },
+        // Qwen adds a budget to the toggle, and MiMo Pro reasons
+        // without taking a control, which aren't the same answer.
+        .{ "opencode-go", "{\"id\":\"qwen3.7-plus\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"toggle\":true,\"budget\":{\"max\":262144}}}}", toggle },
+        .{ "opencode-go", "{\"id\":\"mimo-v2.6-pro\",\"capabilities\":{\"reasoning\":{\"supported\":true}}}", none_offered },
+        .{ "opencode-go", "{\"id\":\"jev-1.16\",\"capabilities\":{\"reasoning\":{\"supported\":false}}}", none_offered },
         .{ "groq", "{\"id\":\"m\",\"context_window\":131072}", null },
     };
     for (cases) |case| {

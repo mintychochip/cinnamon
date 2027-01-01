@@ -11,7 +11,9 @@ const sources = std.StaticStringMap([]const u8).initComptime(.{
     .{ "copilot", @embedFile("logos/copilot.svg") },
     .{ "muse-code", @embedFile("logos/muse.svg") },
     .{ "antigravity", @embedFile("logos/antigravity.svg") },
+    .{ "mistral-vibe", @embedFile("logos/mistral.svg") },
     .{ "openrouter", @embedFile("logos/openrouter.svg") },
+    .{ "opencode-go", @embedFile("logos/opencode.svg") },
     .{ "anthropic", @embedFile("logos/anthropic.svg") },
     .{ "openai", @embedFile("logos/openai.svg") },
     .{ "google", @embedFile("logos/google.svg") },
@@ -52,7 +54,7 @@ const sources = std.StaticStringMap([]const u8).initComptime(.{
 /// colour variants upstream ships — Meta's own is thirteen segments, so
 /// its two blues stand in for the lot at this size — and the solids are
 /// each provider's brand or main accent colour. Marks that really are
-/// black and white, like OpenAI's, Vercel's and xAI's, aren't here:
+/// black and white, like OpenAI's, OpenCode's, Vercel's and xAI's, aren't here:
 /// the login panel gives those the terminal's foreground, and the
 /// footer a middle grey, since an image can't ask for either.
 const Paint = struct {

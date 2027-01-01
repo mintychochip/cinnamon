@@ -18,8 +18,8 @@ const Trace = @import("../core/trace.zig");
 const fresh_ms = 5 * std.time.ms_per_min;
 /// A provider that just failed, perhaps with a rate limit, gets a rest.
 const retry_ms = std.time.ms_per_min;
-const agy_wait_s = 5;
-const wait_ms = 6 * std.time.ms_per_s;
+const agy_wait_s = 10;
+const wait_ms = 11 * std.time.ms_per_s;
 const poll_ms = 10;
 const max_cache_bytes = 1024 * 1024;
 
@@ -76,7 +76,7 @@ pub fn clock(io: Io) i64 {
 /// here, since Antigravity's client can hold its own.
 pub fn signedIn(arena: Allocator, store: *auth.Store, env: *const std.process.Environ.Map, current: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ "claude", "chatgpt", "copilot", antigravity.id, "openrouter" }) |id| {
+    for ([_][]const u8{ "claude", "chatgpt", "copilot", antigravity.id, "opencode-go", "openrouter" }) |id| {
         const def = auth.find(id).?;
         const key = if (def.env_key) |name| if (env.get(name)) |value| value.len > 0 else false else false;
         if (key or std.mem.eql(u8, id, current) or store.get(id) != null) try out.append(arena, id);
@@ -84,38 +84,62 @@ pub fn signedIn(arena: Allocator, store: *auth.Store, env: *const std.process.En
     return out.items;
 }
 
-/// One plan for each ID, from the cache where that's recent enough.
-pub fn load(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, ids: []const []const u8) ![]const Plan {
-    const file = cachePath(arena, env);
-    const kept = read(arena, io, file);
-    const out = try arena.alloc(Plan, ids.len);
-    const jobs = try arena.alloc(?Job, ids.len);
-    @memset(jobs, null);
-    defer for (jobs) |*slot| if (slot.*) |*job| job.deinit(gpa, io);
-    const started = clock(io);
-    var asked = false;
-    for (ids, out, jobs) |id, *plan, *slot| {
-        plan.* = for (kept.plans) |old| {
-            if (std.mem.eql(u8, old.provider, id)) break old;
-        } else .{ .provider = id };
-        if (plan.fresh(started) or within(started, plan.tried, retry_ms)) continue;
-        asked = true;
-        plan.tried = started;
-        plan.problem = "didn't answer in time";
-        slot.* = Job.start(gpa, io, env, &.{ "--cinnamon-plan", id }) catch {
-            plan.problem = "couldn't be asked";
-            continue;
-        };
-        slot.*.?.closeInput(io);
+/// Non-blocking plan loader so mid-turn `/usage` can show cached numbers
+/// immediately and refresh stale providers without stalling the stream.
+pub const Loader = struct {
+    arena: std.heap.ArenaAllocator,
+    file: ?[]const u8 = null,
+    ids: []const []const u8 = &.{},
+    plans: []Plan = &.{},
+    jobs: []?Job = &.{},
+    started: i64 = 0,
+    done: bool = false,
+
+    pub fn start(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, ids: []const []const u8) !Loader {
+        var self: Loader = .{ .arena = .init(gpa) };
+        errdefer self.deinit(gpa, io);
+        const arena = self.arena.allocator();
+        self.file = cachePath(arena, env);
+        const kept = read(arena, io, self.file);
+        const owned_ids = try arena.alloc([]const u8, ids.len);
+        for (ids, owned_ids) |id, *slot| slot.* = try arena.dupe(u8, id);
+        self.ids = owned_ids;
+        self.plans = try arena.alloc(Plan, ids.len);
+        self.jobs = try arena.alloc(?Job, ids.len);
+        @memset(self.jobs, null);
+        self.started = clock(io);
+        var asked = false;
+        for (owned_ids, self.plans, self.jobs) |id, *plan, *slot| {
+            plan.* = for (kept.plans) |old| {
+                if (std.mem.eql(u8, old.provider, id)) break old;
+            } else .{ .provider = id };
+            if (plan.fresh(self.started) or within(self.started, plan.tried, retry_ms)) continue;
+            asked = true;
+            plan.tried = self.started;
+            plan.problem = "didn't answer in time";
+            slot.* = Job.start(gpa, io, env, &.{ "--cinnamon-plan", id }) catch {
+                plan.problem = "couldn't be asked";
+                continue;
+            };
+            slot.*.?.closeInput(io);
+        }
+        if (!asked) self.done = true;
+        return self;
     }
-    if (!asked) return out;
-    while (true) {
+
+    /// Advances any finished jobs without blocking. Returns true when plan
+    /// data changed or the loader completed.
+    pub fn poll(self: *Loader, gpa: Allocator, io: Io) !bool {
+        if (self.done) return false;
+        const arena = self.arena.allocator();
+        var changed = false;
         var waiting = false;
-        for (jobs, out) |*slot, *plan| if (slot.*) |*job| {
+        for (self.jobs, self.plans) |*slot, *plan| if (slot.*) |*job| {
             const ok = (job.poll(gpa, io) catch false) orelse {
                 waiting = true;
                 continue;
             };
+            changed = true;
             const text = try arena.dupe(u8, job.output.items);
             const told: ?Plan = if (ok) std.json.parseFromSliceLeaky(Plan, arena, text, .{ .ignore_unknown_fields = true }) catch null else null;
             if (told) |new| {
@@ -127,18 +151,51 @@ pub fn load(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.En
             job.deinit(gpa, io);
             slot.* = null;
         };
-        if (!waiting or clock(io) - started >= wait_ms) break;
+        if (!waiting or clock(io) - self.started >= wait_ms) {
+            self.finish(gpa, io);
+            changed = true;
+        }
+        return changed;
+    }
+
+    fn finish(self: *Loader, gpa: Allocator, io: Io) void {
+        for (self.jobs) |*slot| if (slot.*) |*job| {
+            job.deinit(gpa, io);
+            slot.* = null;
+        };
+        const arena = self.arena.allocator();
+        // Read again, so what another session learned meanwhile isn't lost.
+        var all: std.ArrayList(Plan) = .empty;
+        all.appendSlice(arena, self.plans) catch return;
+        appendOthers(arena, &all, read(arena, io, self.file).plans, self.ids) catch return;
+        write(arena, io, self.file, all.items);
+        self.done = true;
+    }
+
+    pub fn deinit(self: *Loader, gpa: Allocator, io: Io) void {
+        for (self.jobs) |*slot| if (slot.*) |*job| {
+            job.deinit(gpa, io);
+            slot.* = null;
+        };
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// One plan for each ID, from the cache where that's recent enough.
+pub fn load(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, ids: []const []const u8) ![]const Plan {
+    var loader = try Loader.start(gpa, io, env, ids);
+    defer loader.deinit(gpa, io);
+    while (!loader.done) {
+        _ = try loader.poll(gpa, io);
+        if (loader.done) break;
         // Stopping the wait says nothing about the provider: don't keep it.
-        if (interrupt.requested()) return out;
+        if (interrupt.requested()) break;
         var none: [0]std.posix.pollfd = .{};
         _ = std.posix.poll(&none, poll_ms) catch {};
     }
-    // Read again, so what another session learned meanwhile isn't lost.
-    var all: std.ArrayList(Plan) = .empty;
-    try all.appendSlice(arena, out);
-    try appendOthers(arena, &all, read(arena, io, file).plans, ids);
-    write(arena, io, file, all.items);
-    return out;
+    const text = try std.json.Stringify.valueAlloc(arena, loader.plans, .{});
+    return std.json.parseFromSliceLeaky([]const Plan, arena, text, .{});
 }
 
 /// Another account may have signed in, so the old one's numbers go.
@@ -198,12 +255,17 @@ fn ask(a: *auth.Auth, def: *const auth.Definition) !Plan {
             .name = limit.name,
             .used = limit.used,
             .scope = if (limit.others) .others else .all,
+            .resets_at = parseTime(limit.reset_time) orelse 0,
             .refresh = limit.refresh,
         });
         return .{ .provider = def.id, .windows = windows.items };
     }
     // The placeholder keeps a missing default model from mattering.
     const cfg = try a.resolveDefinition(def, "placeholder", null);
+    // Go is a subscription behind a key, and OpenRouter reports the
+    // key itself. Every other key has no plan to report.
+    if (std.mem.eql(u8, def.id, "opencode-go"))
+        return parse(a.arena, def, try a.fetchJson(try usageUrl(a.arena, cfg.base_url), .{ .headers = cfg.headers, .user_agent = cfg.user_agent }));
     if (def.kind != .openrouter and !cfg.oauth) return a.fail("reports limits only for an account sign-in", .{});
     var headers = cfg.headers;
     const url = switch (def.kind) {
@@ -220,6 +282,16 @@ fn ask(a: *auth.Auth, def: *const auth.Definition) !Plan {
         else => return a.fail("doesn't report plan limits", .{}),
     };
     return parse(a.arena, def, try a.fetchJson(url, .{ .headers = headers, .user_agent = cfg.user_agent }));
+}
+
+/// Go serves inference under `/inference/go/openai/v1` and its usage
+/// beside the catalog, at `/inference/go/v1/usage`. A base someone
+/// pointed at their own gateway keeps the usage beside itself, which
+/// is where a gateway that forwards inference will have put it.
+fn usageUrl(arena: Allocator, base: []const u8) ![]const u8 {
+    if (std.mem.cutSuffix(u8, base, "/openai/v1")) |root|
+        return std.fmt.allocPrint(arena, "{s}/v1/usage", .{root});
+    return std.fmt.allocPrint(arena, "{s}/usage", .{base});
 }
 
 fn parse(arena: Allocator, def: *const auth.Definition, value: std.json.Value) !Plan {
@@ -268,7 +340,22 @@ fn parse(arena: Allocator, def: *const auth.Definition, value: std.json.Value) !
             else
                 try std.fmt.allocPrint(arena, "${d:.2} spent", .{spent});
         },
-        else => {},
+        // One allowance across every Go model, metered over five hours,
+        // a week and the billing month.
+        else => if (std.mem.eql(u8, def.id, "opencode-go")) {
+            if (member(value, "usage")) |usage| for ([_][2][]const u8{
+                .{ "rolling", "5-hour" },
+                .{ "weekly", "Weekly" },
+                .{ "monthly", "Monthly" },
+            }) |row| {
+                const window = member(usage, row[0]) orelse continue;
+                try windows.append(arena, .{
+                    .name = row[1],
+                    .used = percent(number(window, "percent") orelse continue),
+                    .resets_at = if (auth.getString(window, "resetsAt")) |text| parseTime(text) orelse 0 else 0,
+                });
+            };
+        },
     }
     return .{ .provider = def.id, .windows = windows.items, .note = note };
 }
@@ -354,6 +441,10 @@ test "each provider's report becomes windows" {
         \\{"data":{"limit":10,"limit_remaining":7.5,"usage":2.5,"usage_monthly":1.5}}
         },
         .{ .id = "openrouter", .count = 0, .fullest = null, .note = "$2.50 spent", .json = "{\"data\":{\"limit\":null,\"limit_remaining\":null,\"usage\":2.5}}" },
+        .{ .id = "opencode-go", .count = 3, .fullest = 100, .name = "5-hour", .resets_at = 1795273200, .json =
+        \\{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"2026-11-21T15:00:00.000Z"},"weekly":{"status":"rate-limited","percent":100,"resetsAt":"2026-11-23T00:00:00.000Z"},"monthly":{"status":"ok","percent":50,"resetsAt":"2026-12-01T00:00:00.000Z"}}}
+        },
+        .{ .id = "opencode-go", .count = 0, .fullest = null, .json = "{\"usage\":{}}" },
     }) |case| {
         const plan = try parse(arena, auth.find(case.id).?, try std.json.parseFromSliceLeaky(std.json.Value, arena, case.json, .{}));
         try t.expectEqual(case.count, plan.windows.len);
@@ -364,6 +455,8 @@ test "each provider's report becomes windows" {
             try t.expectEqual(case.resets_at, plan.windows[0].resets_at);
         }
     }
+    try t.expectEqualStrings("https://opencode.ai/inference/go/v1/usage", try usageUrl(arena, auth.find("opencode-go").?.base_url));
+    try t.expectEqualStrings("http://127.0.0.1:9/v1/usage", try usageUrl(arena, "http://127.0.0.1:9/v1"));
     try t.expectEqual(@as(?i64, 0), parseTime("1970-01-01T01:00:00+01:00"));
     try t.expectEqual(@as(?i64, null), parseTime("tomorrow, at the latest"));
 }

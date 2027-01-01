@@ -4,19 +4,22 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const http = std.http;
-const auth = @import("auth.zig");
-const thinking = @import("thinking.zig");
-const tui = @import("tui");
-const interrupt = @import("../core/interrupt.zig");
-const overflow = @import("overflow.zig");
-const sse = @import("sse.zig");
-const Tokens = @import("../core/usage.zig").Tokens;
-const reportedCost = @import("../core/spending.zig").reportedCost;
-const Output = @import("../ui/output.zig").Output;
+
 const platform = @import("platform");
 const linux = platform.linux;
 const posix = platform.posix;
+const tui = @import("tui");
+
+const interrupt = @import("../core/interrupt.zig");
+const reportedCost = @import("../core/spending.zig").reportedCost;
+const Tokens = @import("../core/usage.zig").Tokens;
+const Output = @import("../ui/output.zig").Output;
+const auth = @import("auth.zig");
 pub const Config = auth.Config;
+const overflow = @import("overflow.zig");
+const sse = @import("sse.zig");
+const thinking = @import("thinking.zig");
+
 const stream_poll_ms = 80;
 const max_error_body = 64 * 1024;
 const backoff_base_ms = 1000;
@@ -88,6 +91,10 @@ pub const Reply = struct {
     content: bool = false,
     failure: ?[]const u8 = null,
     tokens: Tokens = .{},
+    /// Bytes of assistant output streamed so far (text, reasoning, tool
+    /// arguments), for the live token estimate. The provider's reported
+    /// count replaces it once the reply completes.
+    generated: usize = 0,
     /// What the provider says it charged, in billionths of a dollar.
     cost: ?u64 = null,
     /// The service tier or speed the provider says it used.
@@ -122,6 +129,14 @@ pub const Reply = struct {
         if (jsonCount(v, "thinking_tokens")) |n| r.tokens.reasoning = n;
     }
 
+    /// Output tokens known so far: the provider's count when it has
+    /// reported one, otherwise an estimate from the streamed bytes.
+    /// Four bytes a token matches the estimate the rest of cinnamon uses.
+    pub fn liveTokens(r: *const Reply) ?u64 {
+        if (r.tokens.output) |n| if (n > 0) return n;
+        return if (r.generated > 0) @intCast((r.generated + 3) / 4) else null;
+    }
+
     fn served(r: *Reply, arena: Allocator, value: ?[]const u8) !void {
         const text = value orelse return;
         if (r.tier) |old| if (std.mem.eql(u8, old, text)) return;
@@ -140,14 +155,22 @@ pub const Reply = struct {
     fn addText(r: *Reply, arena: Allocator, t: []const u8, out: *Output) !void {
         if (t.len == 0) return;
         r.content = true;
+        r.generated +|= t.len;
         try r.text.appendSlice(arena, t);
-        if (!r.silent) try out.emit(.{ .text = t });
+        if (!r.silent) {
+            out.modelOutput(r.liveTokens());
+            try out.emit(.{ .text = t });
+        }
     }
 
     fn addReasoning(r: *Reply, t: []const u8, out: *Output) !void {
         if (t.len == 0) return;
         r.content = true;
-        if (!r.silent) try out.emit(.{ .reasoning = t });
+        r.generated +|= t.len;
+        if (!r.silent) {
+            out.modelOutput(r.liveTokens());
+            try out.emit(.{ .reasoning = t });
+        }
     }
 
     /// The segment a block index names, started if this is the first
@@ -200,6 +223,10 @@ pub const Reply = struct {
         if (std.mem.eql(u8, e.type, "message_start")) {
             if (e.message) |m| {
                 r.updateTokens(m.usage);
+                // The output count here is a placeholder; the real one
+                // arrives with message_delta, so the live rate uses the
+                // streamed estimate until then.
+                r.tokens.output = null;
                 try r.servedSpeed(arena, m.usage);
             }
         } else if (std.mem.eql(u8, e.type, "content_block_start")) {
@@ -261,7 +288,10 @@ pub const Reply = struct {
                 if (!r.silent) out.noteReasoningBytes(t.len);
                 r.content = true;
             }
-            if (d.partial_json) |t| if (r.callAt(blocks, block)) |c| try c.arguments.appendSlice(arena, t);
+            if (d.partial_json) |t| if (r.callAt(blocks, block)) |c| {
+                try c.arguments.appendSlice(arena, t);
+                r.generated +|= t.len;
+            };
         } else if (std.mem.eql(u8, e.type, "message_delta")) {
             r.updateTokens(e.usage);
             try r.servedSpeed(arena, e.usage);
@@ -295,7 +325,10 @@ pub const Reply = struct {
             const done = std.mem.endsWith(u8, e.type, "done");
             if (std.mem.eql(u8, kind, "function_call")) {
                 const c = try r.newCall(arena, blocks, block, jsonText(item, "call_id") orelse jsonText(item, "id"), jsonText(item, "name"));
-                if (jsonText(item, "arguments")) |args| if (c.arguments.items.len == 0) try c.arguments.appendSlice(arena, args);
+                if (jsonText(item, "arguments")) |args| if (c.arguments.items.len == 0) {
+                    try c.arguments.appendSlice(arena, args);
+                    r.generated +|= args.len;
+                };
             } else if (std.mem.eql(u8, kind, "reasoning")) {
                 const seg = try r.segment(arena, blocks, block, .reasoning);
                 seg.kind = .reasoning;
@@ -313,7 +346,10 @@ pub const Reply = struct {
                 _ = try r.segment(arena, blocks, block, .text);
             }
         } else if (std.mem.eql(u8, e.type, "response.function_call_arguments.delta")) {
-            if (e.delta) |t| if (r.callAt(blocks, block)) |c| try c.arguments.appendSlice(arena, t);
+            if (e.delta) |t| if (r.callAt(blocks, block)) |c| {
+                try c.arguments.appendSlice(arena, t);
+                r.generated +|= t.len;
+            };
         } else if (std.mem.eql(u8, e.type, "response.completed") or std.mem.eql(u8, e.type, "response.incomplete")) {
             if (e.response) |resp| {
                 r.updateTokens(resp.usage);
@@ -370,8 +406,16 @@ pub const Reply = struct {
         if (jsonText(item, "signature")) |t| if (t.len > 0) {
             detail.signature = try arena.dupe(u8, t);
         };
-        if (jsonText(item, "text")) |t| try detail.text.appendSlice(arena, t);
-        if (jsonText(item, "summary")) |t| try detail.summary.appendSlice(arena, t);
+        // Text and summary are model output; `data` is often encrypted
+        // reasoning and would overstate the tokens.
+        if (jsonText(item, "text")) |t| {
+            try detail.text.appendSlice(arena, t);
+            r.generated +|= t.len;
+        }
+        if (jsonText(item, "summary")) |t| {
+            try detail.summary.appendSlice(arena, t);
+            r.generated +|= t.len;
+        }
         if (jsonText(item, "data")) |t| try detail.data.appendSlice(arena, t);
         r.content = true;
     }
@@ -412,8 +456,15 @@ pub const Reply = struct {
                 call.extra = try std.json.Stringify.valueAlloc(arena, extra, .{});
             };
             const f = delta.function orelse continue;
-            if (f.name) |name| try mergeDeltaText(arena, &call.name, name);
-            if (f.arguments) |a| try call.arguments.appendSlice(arena, a);
+            if (f.name) |name| {
+                const before = call.name.items.len;
+                try mergeDeltaText(arena, &call.name, name);
+                r.generated +|= call.name.items.len - before;
+            }
+            if (f.arguments) |a| {
+                try call.arguments.appendSlice(arena, a);
+                r.generated +|= a.len;
+            }
         }
         if (choice.finish_reason) |reason| {
             r.finished = true;
@@ -536,6 +587,66 @@ const ResponsesEvent = struct {
 };
 
 const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+
+/// The connect, TLS handshake and upload come before there's a reader to
+/// interpose on, and std blocks in all three, which leaves the composer
+/// dead for as long as the network stalls. This is the client's Io with
+/// only the socket operations swapped for ones that wait in the composer's
+/// poll. Every other call keeps the original userdata, so the state is
+/// global, which is safe because Cinnamon is single-threaded.
+///
+/// The name lookup and TCP connect aren't operations and still block.
+const InteractiveIo = struct {
+    var base: std.Io = undefined;
+    var out: *Output = undefined;
+    var vtable: std.Io.VTable = undefined;
+
+    /// Small enough that a writable socket takes it without blocking.
+    const write_piece = 4096;
+
+    fn wrap(io: std.Io, output: *Output) std.Io {
+        base = io;
+        out = output;
+        vtable = io.vtable.*;
+        vtable.operate = operate;
+        return .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+
+    fn operate(ctx: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        switch (op) {
+            .net_read => |read| try wait(read.socket_handle, std.posix.POLL.IN),
+            .net_write => |write| {
+                try wait(write.socket_handle, std.posix.POLL.OUT);
+                var piece = write.header;
+                for (write.data, 0..) |bytes, i| {
+                    if (piece.len > 0) break;
+                    if (i + 1 < write.data.len or write.splat > 0) piece = bytes;
+                }
+                // A short write is allowed, and the writer comes back for the rest.
+                return base.vtable.operate(ctx, .{ .net_write = .{
+                    .socket_handle = write.socket_handle,
+                    .header = piece[0..@min(piece.len, write_piece)],
+                    .data = &.{""},
+                    .splat = 0,
+                    .control = write.control,
+                } });
+            },
+            else => {},
+        }
+        return base.vtable.operate(ctx, op);
+    }
+
+    fn wait(fd: std.posix.fd_t, events: i16) std.Io.Cancelable!void {
+        // Headless runs have no composer to keep alive.
+        if (out.composer == null) return;
+        while (true) {
+            if (interrupt.requested()) return error.Canceled;
+            var fds = [_]std.posix.pollfd{ .{ .fd = fd, .events = events, .revents = 0 }, undefined };
+            out.poll(&fds, stream_poll_ms) catch return error.Canceled;
+            if (fds[0].revents != 0) return;
+        }
+    }
+};
 
 /// Interpose only on the socket reader, below HTTP and TLS buffering.
 /// Polling at the SSE layer would stall on buffered records and miss
@@ -1129,6 +1240,14 @@ pub const Provider = struct {
     client: http.Client,
     uri: std.Uri,
     headers: []const http.Header,
+    /// The credentials beside the session header, rebuilt for each
+    /// request and kept so a tool loop doesn't keep allocating it.
+    sent_headers: std.ArrayList(http.Header) = .empty,
+    /// Which header names the conversation, and the conversation the
+    /// agent is having now. Configured providers start without one, so
+    /// switching provider can't carry an old conversation across.
+    session_header: ?[]const u8 = null,
+    session: ?[36]u8 = null,
     user_agent: []const u8,
     protocol: auth.Protocol,
     parser: sse.Parser,
@@ -1165,6 +1284,8 @@ pub const Provider = struct {
             .client = .{ .allocator = gpa, .io = io },
             .uri = try std.Uri.parse(config.endpoint),
             .headers = config.headers,
+            .session_header = config.session_header,
+            .session = sessionValue(config.session),
             .user_agent = config.user_agent,
             .protocol = config.protocol,
             .mode = config.mode,
@@ -1178,11 +1299,44 @@ pub const Provider = struct {
     pub fn configure(p: *Provider, config: Config) !void {
         p.uri = try std.Uri.parse(config.endpoint);
         p.headers = config.headers;
+        p.session_header = config.session_header;
+        p.session = sessionValue(config.session);
         p.user_agent = config.user_agent;
         p.protocol = config.protocol;
         p.mode = config.mode;
         p.thinking = config.thinking;
         p.variant = variantOf(config);
+    }
+
+    /// Names the conversation later requests belong to. The agent owns
+    /// its identity, because only it knows when one conversation ends
+    /// and another begins inside a session that outlives both.
+    pub fn setSession(p: *Provider, id: ?[32]u8) void {
+        p.session = sessionValue(id);
+    }
+
+    fn sessionValue(id: ?[32]u8) ?[36]u8 {
+        var value: [36]u8 = undefined;
+        @memcpy(value[0..4], "ses_");
+        value[4..].* = id orelse return null;
+        return value;
+    }
+
+    /// What a request goes out with. A provider that requires a session
+    /// gets one even from a path that never set it, since a request
+    /// without the header is refused rather than merely uncached; that
+    /// stand-in then stays put until the provider is configured again.
+    fn requestHeaders(p: *Provider) ![]const http.Header {
+        const name = p.session_header orelse return p.headers;
+        if (p.session == null) {
+            var bytes: [16]u8 = undefined;
+            p.client.io.random(&bytes);
+            p.session = sessionValue(std.fmt.bytesToHex(bytes, .lower));
+        }
+        p.sent_headers.clearRetainingCapacity();
+        try p.sent_headers.appendSlice(p.gpa, p.headers);
+        try p.sent_headers.append(p.gpa, .{ .name = name, .value = &p.session.? });
+        return p.sent_headers.items;
     }
 
     fn variantOf(config: Config) ?[]const u8 {
@@ -1207,6 +1361,7 @@ pub const Provider = struct {
     }
 
     pub fn deinit(p: *Provider) void {
+        p.sent_headers.deinit(p.gpa);
         p.parser.deinit();
         p.client.deinit();
     }
@@ -1367,12 +1522,22 @@ pub const Provider = struct {
         while (true) {
             const reused = p.client.connection_pool.free.first != null;
             if (timing) |s| s.timing.connection_reused = reused;
-            req = try p.open();
+            const plain_io = p.client.io;
+            const waiting_io = if (out.composer != null) InteractiveIo.wrap(plain_io, out) else plain_io;
+            req = open: {
+                p.client.io = waiting_io;
+                defer p.client.io = plain_io;
+                break :open try p.open();
+            };
+            // A pooled connection still carries the plain one.
+            req.connection.?.stream_writer.io = waiting_io;
+            req.connection.?.stream_reader.io = waiting_io;
             const socket_reader = &req.connection.?.stream_reader;
             interrupt.setSocket(socket_reader.stream.socket.handle);
             if (out.composer != null or calls != null or race != null) socket_reader.io = .{ .userdata = &input, .vtable = &InteractiveRead.vtable };
             response = exchange(&req, body, &p.sent) catch |err| {
                 socket_reader.io = input.io;
+                req.connection.?.stream_writer.io = input.io;
                 interrupt.clearSocket();
                 req.connection.?.closing = true;
                 req.deinit();
@@ -1398,6 +1563,7 @@ pub const Provider = struct {
         defer interrupt.clearSocket();
         // A pooled connection outlives this request's input adapter.
         defer req.connection.?.stream_reader.io = input.io;
+        defer req.connection.?.stream_writer.io = input.io;
 
         if (timing) |s| s.timing.head_ms = s.elapsed();
         const status = response.head.status;
@@ -1434,7 +1600,7 @@ pub const Provider = struct {
                 .accept_encoding = .{ .override = "identity" },
                 .user_agent = .{ .override = p.user_agent },
             },
-            .extra_headers = p.headers,
+            .extra_headers = try p.requestHeaders(),
         });
     }
 
@@ -1480,13 +1646,13 @@ pub const Provider = struct {
                     preparing = true;
                     if (calls) |hook| try hook.update(hook.context, i, call);
                 }
-                if (out.composer != null) try out.modelProgress(preparing, reply.tokens.output);
+                if (out.composer != null) try out.modelProgress(preparing, reply.liveTokens());
             }
         }
         if (calls) |hook| try hook.flush(hook.context, true);
         if (!reply.finished) return p.fail("the stream ended before the reply was complete", .{});
         reply.tokens.finish(p.protocol == .anthropic);
-        if (out.composer != null) out.modelDone(reply.tokens.input);
+        if (out.composer != null) out.modelDone(reply.tokens.input, reply.tokens.output);
     }
 
     fn applyEvent(p: *Provider, arena: Allocator, scratch: Allocator, blocks: *std.ArrayList(?usize), data: []const u8, reply: *Reply, out: *Output) !void {
@@ -1571,6 +1737,48 @@ fn retryDelay(attempt: u8, retry_after_ms: ?u64, random: u16) u64 {
     const wait = if (asked > 0) asked else backoff;
     const spread: u64 = @min(wait / 4, max_jitter_ms);
     return wait +| spread * random / std.math.maxInt(u16);
+}
+
+test "a session header names one conversation and never another provider's" {
+    const t = std.testing;
+    const base: Config = .{
+        .id = "opencode-go",
+        .protocol = .chat,
+        .base_url = "http://127.0.0.1:9/v1",
+        .endpoint = "http://127.0.0.1:9/v1/chat/completions",
+        .models_url = "http://127.0.0.1:9/v1/models",
+        .model = "m",
+        .headers = &.{.{ .name = "Authorization", .value = "Bearer token" }},
+        .session_header = "x-opencode-session",
+    };
+    var p = try Provider.init(t.allocator, t.allocator, t.io, base);
+    defer p.deinit();
+    // Nobody has named a conversation yet, and a request still can't
+    // go out without one. The stand-in stays put rather than changing
+    // under every request.
+    const first = (try p.requestHeaders())[1].value;
+    try t.expect(std.mem.startsWith(u8, first, "ses_") and first.len == 36);
+    try t.expectEqualStrings("Bearer token", (try p.requestHeaders())[0].value);
+    try t.expectEqualStrings(first, (try p.requestHeaders())[1].value);
+    // The agent's own conversation replaces it wholesale.
+    p.setSession(@splat('a'));
+    try t.expectEqualStrings("ses_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", (try p.requestHeaders())[1].value);
+    // A hedge arrives already knowing the conversation.
+    var hedged = base;
+    hedged.session = @splat('b');
+    var other = try Provider.init(t.allocator, t.allocator, t.io, hedged);
+    defer other.deinit();
+    try t.expectEqualStrings("ses_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", (try other.requestHeaders())[1].value);
+    // Switching providers drops the conversation with the credentials,
+    // and a provider that never asked gets no header at all.
+    var plain = base;
+    plain.id = "groq";
+    plain.session_header = null;
+    try p.configure(plain);
+    try t.expect(p.session == null);
+    try t.expectEqual(@as(usize, 1), (try p.requestHeaders()).len);
+    try p.configure(base);
+    try t.expect(!std.mem.eql(u8, "ses_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", (try p.requestHeaders())[1].value));
 }
 
 test "retry waits honor the server and otherwise back off" {
@@ -1696,6 +1904,53 @@ test "thinking keeps its shape: Mistral chunks, signed details, a signed call" {
     try std.testing.expectEqualStrings("why not", gateway.reasoning_details.items[0].text.items);
     try std.testing.expectEqualStrings("sig", gateway.reasoning_details.items[0].signature.?);
     try std.testing.expect(std.mem.find(u8, gateway.calls.items[0].extra, "thought_signature") != null);
+}
+
+test "streamed output estimates tokens until the provider reports a count" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const estimate = try testReply(arena, &.{
+        \\{"choices":[{"delta":{"content":"abcdefgh"}}]}
+    });
+    try testing.expectEqual(@as(usize, 8), estimate.generated);
+    try testing.expectEqual(@as(?u64, 2), estimate.liveTokens());
+
+    // Tool names and arguments are output too.
+    const called = try testReply(arena, &.{
+        \\{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}}]}
+    });
+    try testing.expectEqual(@as(usize, "read".len + "{\"path\":\"a\"}".len), called.generated);
+    try testing.expect(called.liveTokens().? > 0);
+
+    // A reported count wins over the estimate.
+    const reported = try testReply(arena, &.{
+        \\{"choices":[{"delta":{"content":"abcdefgh"}}]}
+        ,
+        \\{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":7}}
+    });
+    try testing.expectEqual(@as(?u64, 7), reported.liveTokens());
+
+    // Anthropic's message_start output count is a placeholder; the
+    // streamed text estimates it until message_delta reports the total.
+    var sink_buf: [64]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&sink_buf);
+    var out: Output = .{ .mode = .text, .out = &sink.writer, .err = &sink.writer, .allocator = arena };
+    var anthropic: Reply = .{};
+    var blocks: std.ArrayList(?usize) = .empty;
+    for ([_][]const u8{
+        \\{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}
+        ,
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"abcdefgh"}}
+        ,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30}}
+    }, 0..) |event, i| {
+        try anthropic.applyAnthropic(arena, &blocks, try std.json.parseFromSliceLeaky(AnthropicEvent, arena, event, parse_options), &out);
+        if (i == 0) try testing.expectEqual(@as(?u64, null), anthropic.liveTokens());
+        if (i == 1) try testing.expectEqual(@as(?u64, 2), anthropic.liveTokens());
+        if (i == 2) try testing.expectEqual(@as(?u64, 30), anthropic.liveTokens());
+    }
 }
 
 test "echoed effort settles each protocol, and cumulative usage counts once" {

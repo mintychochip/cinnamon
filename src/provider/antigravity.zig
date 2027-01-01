@@ -81,6 +81,8 @@ pub const Limit = struct {
     used: u8,
     /// "3 days, 2 hours", when agy says.
     refresh: []const u8 = "",
+    /// ISO-8601 UTC reset timestamp from agy, when present.
+    reset_time: []const u8 = "",
 };
 
 /// Whether a model spends the limits Gemini models don't.
@@ -117,6 +119,7 @@ fn parseLimits(arena: Allocator, text: []const u8) ![]const Limit {
                 .others = !std.mem.startsWith(u8, string(bucket, "id") orelse "", "gemini"),
                 .used = @intFromFloat(@ceil(std.math.clamp(1 - left, 0, 1) * 100)),
                 .refresh = if (std.mem.find(u8, about, mark)) |at| std.mem.trimEnd(u8, about[at + mark.len ..], ". ") else "",
+                .reset_time = string(bucket, "reset_time") orelse "",
             });
         }
     }
@@ -315,14 +318,35 @@ const Stream = struct {
             } });
         }
         const state = string(body, "state") orelse "";
+        const is_subagent = eql(string(body, "step_type") orelse "", "subagent") or eql(raw, "invoke_subagent");
+        if (is_subagent and (eql(state, "ACTIVE") or eql(state, "DONE") or state.len == 0)) try s.pinSubagents(call, body, params);
         if (eql(state, "ACTIVE")) return;
         _ = s.active.remove(index.integer);
         var ok = eql(state, "DONE");
         var output = string(info, "output") orelse "";
         if (member(info, "error")) |e| output = string(e, "message") orelse output;
         if (eql(raw, "run_command")) output = try shellOutput(s.arena, output, null, &ok);
+        if (!ok) s.out.unpinAgent(call);
         try s.out.emit(.{ .tool_end = .{ .id = call, .name = name, .ok = ok, .output = output } });
         if (s.active.count() == 0 and s.out.composer != null) try s.out.beginRequest();
+    }
+
+    fn pinSubagents(s: *Stream, call: []const u8, body: std.json.Value, params: ?std.json.Value) !void {
+        if (member(body, "subagent_info")) |sub_info| if (member(sub_info, "subagents")) |all| {
+            if (all == .array and all.array.items.len > 0) {
+                for (all.array.items, 0..) |sub, i| {
+                    const agent_id = try std.fmt.allocPrint(s.arena, "{s}:{d}", .{ call, i });
+                    const role = string(sub, "role") orelse string(sub, "Role") orelse "";
+                    const task = string(sub, "initial_prompt") orelse string(sub, "prompt") orelse string(sub, "Prompt") orelse "";
+                    try s.out.pinAgent(agent_id, role, task);
+                }
+                return;
+            }
+        };
+        const p = params orelse return;
+        const role = string(p, "Role") orelse string(p, "role") orelse "";
+        const task = string(p, "Prompt") orelse string(p, "prompt") orelse string(p, "initial_prompt") orelse "";
+        try s.out.pinAgent(call, role, task);
     }
 
     /// Per request; the closing total covers the whole conversation once
@@ -358,6 +382,8 @@ pub fn detail(arena: Allocator, cwd: []const u8, params: ?std.json.Value) !?[]co
     // `kill` and "<conversation>/task-8", where only the end is telling.
     if (string(p, "Action")) |action| if (string(p, "TaskId")) |task|
         return muse.cleanLabel(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ action, std.fs.path.basename(task) }));
+    if (member(p, "questions")) |asked| if (asked == .array and asked.array.items.len > 0)
+        if (string(asked.array.items[0], "question")) |text| return muse.cleanLabel(arena, text);
     if (string(p, "toolSummary")) |summary| if (try muse.cleanLabel(arena, summary)) |text| return text;
     // A tool this doesn't know says more with an argument than without.
     if (p == .object) for (p.object.values()) |value| {
@@ -462,13 +488,14 @@ test "agy's plan limits keep Gemini and the rest apart" {
     // As `agy usage --json` wrote it, shortened.
     const all = try parseLimits(arena,
         \\{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[
-        \\{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit, it will fully refresh in 3 days, 2 hours.","remaining_fraction":0.9885},
+        \\{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit, it will fully refresh in 3 days, 2 hours.","remaining_fraction":0.9885,"reset_time":"2027-01-03T01:03:29Z"},
         \\{"id":"gemini-5h","name":"Five Hour Limit Remaining","remaining_fraction":1}]},
         \\{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","remaining_fraction":0.05}]}]}}}
     );
     try testing.expectEqual(3, all.len);
     try testing.expectEqualStrings("Weekly Limit", all[0].name);
     try testing.expectEqualStrings("3 days, 2 hours", all[0].refresh);
+    try testing.expectEqualStrings("2027-01-03T01:03:29Z", all[0].reset_time);
     try testing.expect(!all[0].others and all[all.len - 1].others);
     try testing.expectEqual(95, all[all.len - 1].used);
     try testing.expect(spendsOthers("claude-opus-5-5") and !spendsOthers("gemini-4-carbon"));
@@ -559,6 +586,7 @@ test "every agy tool says what it was pointed at" {
         .{ "{\"Role\":\"Reader\",\"Prompt\":\"Read it\"}", "Read it" },
         .{ "{\"N\":1,\"Selector\":\"#go\",\"toolSummary\":\"Press Go\"}", "Press Go" },
         .{ "{\"N\":1,\"Selector\":\"#go\"}", "#go" },
+        .{ "{\"questions\":[{\"question\":\"Which color?\"}]}", "Which color?" },
     }) |case| try testing.expectEqualStrings(case[1], (try detail(arena, "/w", try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{}))).?);
     try testing.expect(try detail(arena, "/w", try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"N\":1}", .{})) == null);
 
