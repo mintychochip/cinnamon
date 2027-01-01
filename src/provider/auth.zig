@@ -869,28 +869,28 @@ const Callback = struct {
     fn wait(c: *Callback, io: Io, arena: Allocator) !Params {
         const deadline = unixNow(io) + login_wait_s;
         while (unixNow(io) < deadline) {
-            var fds = [_]posix.pollfd{.{ .fd = c.server.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+            var fds = [_]posix.pollfd{.{ .fd = platform.fdOfHandle(c.server.socket.handle), .events = posix.POLL.IN, .revents = 0 }};
             if (try posix.poll(&fds, login_poll_ms) == 0) continue;
             var stream = try c.server.accept(io);
             defer stream.close(io);
             var buf: [8192]u8 = undefined;
             var used: usize = 0;
             while (used < buf.len and std.mem.find(u8, buf[0..used], "\r\n\r\n") == null) {
-                const n = posix.read(stream.socket.handle, buf[used..]) catch break;
+                const n = posix.read(platform.fdOfHandle(stream.socket.handle), buf[used..]) catch break;
                 if (n == 0) break;
                 used += n;
             }
             const target = requestTarget(buf[0..used]) orelse continue;
             if (!std.mem.startsWith(u8, target, c.path)) {
-                respond(stream.socket.handle, "404 Not Found", "not the callback");
+                respond(platform.fdOfHandle(stream.socket.handle), "404 Not Found", "not the callback");
                 continue;
             }
             const params = parseAuthorization(try arena.dupe(u8, target));
             if (params.code == null) {
-                respond(stream.socket.handle, "400 Bad Request", "No code in the redirect. Return to sairen and try again.");
+                respond(platform.fdOfHandle(stream.socket.handle), "400 Bad Request", "No code in the redirect. Return to sairen and try again.");
                 return error.NoCode;
             }
-            respond(stream.socket.handle, "200 OK", "Signed in. You can close this tab and return to sairen.");
+            respond(platform.fdOfHandle(stream.socket.handle), "200 OK", "Signed in. You can close this tab and return to sairen.");
             return .{ .code = params.code.?, .state = params.state };
         }
         return error.TimedOut;

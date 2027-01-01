@@ -296,8 +296,8 @@ fn startAnchor(io: Io, out_buf: []u8) ?usize {
         .stderr = .ignore,
     }) catch return null;
 
-    if (child.stdin) |f| platform.setCloexec(f.handle);
-    if (child.stdout) |f| platform.setCloexec(f.handle);
+    if (child.stdin) |f| platform.setCloexec(platform.fdOfHandle(f.handle));
+    if (child.stdout) |f| platform.setCloexec(platform.fdOfHandle(f.handle));
 
     const out = child.stdout orelse {
         child.kill(io);
@@ -306,7 +306,7 @@ fn startAnchor(io: Io, out_buf: []u8) ?usize {
     var buf: [std.fs.max_path_bytes + 64]u8 = undefined;
     var n_total: usize = 0;
     while (n_total < buf.len) {
-        const n = platform.posix.read(out.handle, buf[n_total..]) catch break;
+        const n = platform.posix.read(platform.fdOfHandle(out.handle), buf[n_total..]) catch break;
         if (n == 0) break;
         n_total += n;
         if (std.mem.findScalar(u8, buf[0..n_total], '\n') != null) break;

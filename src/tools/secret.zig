@@ -3,6 +3,7 @@
 //! on fd 3 to hide. `run` then becomes the command that needs the key.
 
 const std = @import("std");
+const platform = @import("platform");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Env = std.process.Environ.Map;
@@ -121,7 +122,7 @@ const Fetch = struct {
     /// command doesn't run. A script may have pointed fd 3 at a file.
     fn report(f: Fetch, lines: Str) !void {
         const refused = "m.secret can't reach sairen to hide the values, so it did nothing; use it directly in a script, with fd 3 untouched";
-        const pipe: Io.File = .{ .handle = 3, .flags = .{ .nonblocking = false } };
+        const pipe: Io.File = .{ .handle = platform.fileHandle(3), .flags = .{ .nonblocking = false } };
         const stat = pipe.stat(f.io) catch return f.fail(refused, .{});
         if (stat.kind != .named_pipe) return f.fail(refused, .{});
         // Whole lines at a time: jobs in m.parallel share the pipe.

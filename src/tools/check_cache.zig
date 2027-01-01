@@ -109,14 +109,14 @@ const Fingerprint = struct {
         // way artifact.zig does: a file swapped for a FIFO between the
         // two can't stall the fingerprint.
         const file: Io.File = .{
-            .handle = posix.openat(Io.Dir.cwd().handle, path, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return error.NoCache,
+            .handle = platform.fileHandle(posix.openat(platform.fdOfHandle(Io.Dir.cwd().handle), path, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return error.NoCache),
             .flags = .{ .nonblocking = true },
         };
         defer file.close(f.io);
         const now = file.stat(f.io) catch return error.NoCache;
         if (now.kind != .file or now.inode != stat.inode or now.size != stat.size) return error.NoCache;
         h.field("kind", "file");
-        h.num("mode", stat.permissions.toMode() & 0o7777);
+        h.num("mode", if (comptime platform.is_windows) 0 else platform.modeBits(stat.permissions) & 0o7777);
         h.num("size", stat.size);
         var buf: [64 * 1024]u8 = undefined;
         var offset: u64 = 0;
@@ -246,7 +246,7 @@ fn key(f: *Fingerprint, cache: Str, executable: Str, umask: Str, argv: []const S
     h.num("executable-ctime", program.ctime.nanoseconds);
     if (program.size <= small_executable) try f.contents(&h, real, program) else {
         h.num("executable-size", program.size);
-        h.num("executable-mode", program.permissions.toMode() & 0o7777);
+        h.num("executable-mode", if (comptime platform.is_windows) 0 else platform.modeBits(program.permissions) & 0o7777);
     }
 
     var names: std.ArrayList(Str) = .empty;
@@ -378,7 +378,7 @@ fn cachePath(arena: Allocator, env: *const std.process.Environ.Map) !Str {
 fn openCache(io: Io, path: Str, create: bool) !?Io.Dir {
     const dir = if (create)
         Io.Dir.cwd().createDirPathOpen(io, path, .{
-            .permissions = .fromMode(0o700),
+            .permissions = if (comptime platform.is_windows) .default_file else platform.withMode(0o700),
             .open_options = .{ .iterate = true, .follow_symlinks = false },
         }) catch return error.NoCache
     else
@@ -392,9 +392,17 @@ fn openCache(io: Io, path: Str, create: bool) !?Io.Dir {
         dir.close(io);
         return error.NoCache;
     };
-    if (stat.kind != .directory or stat.permissions.toMode() & 0o077 != 0) {
-        dir.close(io);
-        return error.NoCache;
+    if (comptime platform.is_windows) {
+        // Windows has no group or world bits to refuse.
+        if (stat.kind != .directory) {
+            dir.close(io);
+            return error.NoCache;
+        }
+    } else {
+        if (stat.kind != .directory or platform.modeBits(stat.permissions) & 0o077 != 0) {
+            dir.close(io);
+            return error.NoCache;
+        }
     }
     return dir;
 }
@@ -409,7 +417,7 @@ fn validKey(text: Str) bool {
 /// and arguments can hold secrets, so neither is ever written down.
 fn hit(arena: Allocator, io: Io, dir: Io.Dir, name: Str) bool {
     const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return false;
-    if (stat.kind != .file or stat.size > 64 or stat.permissions.toMode() & 0o077 != 0) return false;
+    if (stat.kind != .file or stat.size > 64 or platform.modeBits(stat.permissions) & 0o077 != 0) return false;
     const text = dir.readFileAlloc(io, name, arena, .limited(64)) catch return false;
     var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), ' ');
     if (!std.mem.eql(u8, fields.next() orelse return false, "1")) return false;
@@ -506,7 +514,7 @@ fn runInner(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: 
     if (!std.mem.eql(u8, &name, args[1])) return 1;
     const dir = (try openCache(io, cache, true)).?;
     defer dir.close(io);
-    var tmp = dir.createFileAtomic(io, &name, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return error.NoCache;
+    var tmp = dir.createFileAtomic(io, &name, .{ .replace = true, .permissions = if (comptime platform.is_windows) .default_file else platform.withMode(0o600) }) catch return error.NoCache;
     defer tmp.deinit(io);
     var buf: [64]u8 = undefined;
     try tmp.file.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "1 {d}\n", .{Io.Clock.real.now(io).toMilliseconds()}));

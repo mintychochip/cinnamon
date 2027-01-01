@@ -397,23 +397,23 @@ pub fn runSandboxedTool(arena: Allocator, io: Io, tool_name: []const u8, tool_ar
             .stderr = .pipe,
         });
         const pid = child.id.?;
-        interrupt.setChild(pid);
+        interrupt.setChild(platform.fdOfHandle(pid));
         defer interrupt.clearChild();
         errdefer {
-            stop(arena, io, pid, false);
+            stop(arena, io, platform.fdOfHandle(pid), false);
             child.kill(io);
         }
-        const rc = linux.pidfd_open(pid, 0);
+        const rc = linux.pidfd_open(platform.fdOfHandle(pid), 0);
         if (posix.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
         const pidfd: posix.fd_t = @intCast(rc);
         defer _ = linux.close(pidfd);
 
-        const pipe = child.stdout.?.handle;
-        const progress_pipe = child.stderr.?.handle;
+        const pipe = platform.fdOfHandle(child.stdout.?.handle);
+        const progress_pipe = platform.fdOfHandle(child.stderr.?.handle);
         var stdin_fd: posix.fd_t = -1;
         var sent: usize = 0;
         if (child.stdin) |f| {
-            stdin_fd = f.handle;
+            stdin_fd = platform.fdOfHandle(f.handle);
             const flags = linux.fcntl(stdin_fd, linux.F.GETFL, 0);
             const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
             if (posix.errno(flags) == .SUCCESS) {
@@ -434,7 +434,7 @@ pub fn runSandboxedTool(arena: Allocator, io: Io, tool_name: []const u8, tool_ar
             const left = deadline - nowMs();
             if (left <= 0 and !timed_out) {
                 timed_out = true;
-                stop(arena, io, pid, false);
+                stop(arena, io, platform.fdOfHandle(pid), false);
             }
             const wait_ms: i32 = if (timed_out) -1 else @intCast(@min(left, std.math.maxInt(i32)));
             _ = try posix.poll(&fds, wait_ms);
@@ -516,24 +516,24 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = if (own_group) 0 else null,
+        .pgid = if (comptime platform.is_windows) null else if (own_group) 0 else null,
     });
     const pid = child.id.?;
-    interrupt.setChild(pid);
+    interrupt.setChild(platform.fdOfHandle(pid));
     defer interrupt.clearChild();
     errdefer {
         mem.killCgroup(io);
-        stop(arena, io, pid, own_group);
+        stop(arena, io, platform.fdOfHandle(pid), own_group);
         child.kill(io);
     }
 
-    const rc = linux.pidfd_open(pid, 0);
+    const rc = linux.pidfd_open(platform.fdOfHandle(pid), 0);
     if (posix.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
     const pidfd: posix.fd_t = @intCast(rc);
     defer _ = linux.close(pidfd);
 
-    const pipe = child.stdout.?.handle;
-    const progress_pipe = child.stderr.?.handle;
+    const pipe = platform.fdOfHandle(child.stdout.?.handle);
+    const progress_pipe = platform.fdOfHandle(child.stderr.?.handle);
     var fds = [_]posix.pollfd{
         .{ .fd = pidfd, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = pipe, .events = posix.POLL.IN, .revents = 0 },
@@ -560,15 +560,15 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
             }
         }
         const now = nowMs();
-        if (paused_at == null and mem.pollTick(io, pid, now)) {
+        if (paused_at == null and mem.pollTick(io, platform.fdOfHandle(pid), now)) {
             mem.killCgroup(io);
-            stop(arena, io, pid, own_group);
+            stop(arena, io, platform.fdOfHandle(pid), own_group);
         }
         const left = if (paused_at != null) 1000 else deadline - now;
         if (paused_at == null and left <= 0 and !timed_out) {
             timed_out = true;
             mem.killCgroup(io);
-            stop(arena, io, pid, own_group);
+            stop(arena, io, platform.fdOfHandle(pid), own_group);
         }
         const mem_wait = if (paused_at == null and !timed_out) mem.nextWaitMs(now) else std.math.maxInt(i32);
         const wait_ms: i32 = if (timed_out or mem.watchdog_killed) -1 else @intCast(@min(@min(left, mem_wait), std.math.maxInt(i32)));

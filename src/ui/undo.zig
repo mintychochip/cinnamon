@@ -144,7 +144,7 @@ pub const History = struct {
         h.abandon();
         h.queued = .empty;
         if (h.job) |*job| {
-            if (job.child.id) |pid| _ = linux.kill(-pid, .KILL);
+            if (comptime platform.is_windows) job.child.kill(h.io) else if (job.child.id) |pid| _ = linux.kill(-pid, .KILL);
             job.deinit(h.gpa, h.io);
         }
         h.job = null;
@@ -455,7 +455,7 @@ pub const History = struct {
 
     fn watched(h: *History) posix.pollfd {
         const job = &h.job.?;
-        const fd = if (!job.closed[0]) job.child.stdout.?.handle else if (!job.closed[1]) job.child.stderr.?.handle else -1;
+        const fd = if (!job.closed[0]) platform.fdOfHandle(job.child.stdout.?.handle) else if (!job.closed[1]) platform.fdOfHandle(job.child.stderr.?.handle) else -1;
         return .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
     }
 
@@ -893,7 +893,7 @@ const Bench = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
-            .pgid = 0,
+            .pgid = if (comptime platform.is_windows) null else 0,
         }) };
     }
 

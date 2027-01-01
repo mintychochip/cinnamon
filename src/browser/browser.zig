@@ -86,7 +86,7 @@ pub fn host(gpa: Allocator, arena: Allocator, io: Io, dir: []const u8) !u8 {
     while (true) {
         var fds = [_]posix.pollfd{
             .{ .fd = 0, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = client orelse server.socket.handle, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = client orelse platform.fdOfHandle(server.socket.handle), .events = posix.POLL.IN, .revents = 0 },
         };
         _ = try posix.poll(&fds, -1);
         if (fds[0].revents != 0) {
@@ -109,7 +109,7 @@ pub fn host(gpa: Allocator, arena: Allocator, io: Io, dir: []const u8) !u8 {
             client = null;
             continue;
         }
-        const rc = linux.accept4(server.socket.handle, null, null, linux.SOCK.CLOEXEC);
+        const rc = linux.accept4(platform.fdOfHandle(server.socket.handle), null, null, linux.SOCK.CLOEXEC);
         if (posix.errno(rc) != .SUCCESS) continue;
         const fd: posix.fd_t = @intCast(rc);
         const request = readFrame(gpa, fd) catch {
@@ -143,7 +143,7 @@ fn connect(arena: Allocator, io: Io, dir_path: []const u8) !?posix.fd_t {
             dir.deleteFile(io, entry.name) catch {};
             continue;
         };
-        const fd = stream.socket.handle;
+        const fd = platform.fdOfHandle(stream.socket.handle);
         if (best == null or stat.mtime.nanoseconds > newest) {
             if (best) |old| _ = linux.close(old);
             best = fd;

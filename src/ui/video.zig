@@ -30,6 +30,7 @@ pub const Video = struct {
         errdefer _ = linux.close(pair[0]);
         defer _ = linux.close(pair[1]);
         const capacity: i32 = bytes + 65536;
+        if (comptime platform.is_windows) return error.OperationNotSupported;
         try posix.setsockopt(pair[1], linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&capacity));
         // Never let a local playlist initiate a network request or a
         // streaming playlist open files on the host.
@@ -42,14 +43,14 @@ pub const Video = struct {
             .stdin = .ignore,
             .stdout = .{ .file = .{ .handle = pair[1], .flags = .{ .nonblocking = false } } },
             .stderr = .ignore,
-            .pgid = 0,
+            .pgid = if (comptime platform.is_windows) null else 0,
         });
         return .{ .io = io, .child = child, .fd = pair[0], .gpa = gpa, .partial = partial };
     }
 
     pub fn stop(v: *Video) void {
         // FFmpeg handles TERM and can hang flushing a full pipe on unpin.
-        _ = linux.kill(v.child.id.?, .KILL);
+        _ = linux.kill(platform.fdOfHandle(v.child.id.?), .KILL);
         v.child.kill(v.io);
         _ = linux.close(v.fd);
         v.gpa.free(v.partial);

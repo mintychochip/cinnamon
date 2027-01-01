@@ -5,6 +5,7 @@
 //! only if its own folder is trusted too.
 
 const std = @import("std");
+const platform = @import("platform");
 const linux = @import("platform").linux;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -54,7 +55,7 @@ pub fn load(arena: Allocator, io: Io, here: Io.Dir, cwd: []const u8, trust: ?Tru
     // further up counts where it's closest and therefore strongest.
     while (true) {
         const local = dir.len == cwd.len;
-        const chosen = try choose(arena, if (local) here.handle else linux.AT.FDCWD, if (local) "" else dir);
+        const chosen = try choose(arena, if (local) platform.fdOfHandle(here.handle) else linux.AT.FDCWD, if (local) "" else dir);
         const path = try std.fs.path.join(arena, &.{ dir, chosen });
         if (local) failed.* = path;
         const allowed = local or (if (trust) |t| t.allows(t.ctx, dir) else false);
@@ -144,7 +145,7 @@ fn read(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, seen: *std.Arra
     defer file.close(io);
     var stat: linux.Statx = undefined;
     // Without an identity the worst case is reading the same text twice.
-    if (linux.statx(file.handle, "", linux.AT.EMPTY_PATH, .BASIC_STATS, &stat) == 0) {
+    if (linux.statx(platform.fdOfHandle(file.handle), "", linux.AT.EMPTY_PATH, .BASIC_STATS, &stat) == 0) {
         const id: Identity = .{ .major = stat.dev_major, .minor = stat.dev_minor, .inode = stat.ino };
         for (seen.items) |other| if (std.meta.eql(id, other)) return null;
         try seen.append(arena, id);

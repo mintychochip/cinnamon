@@ -223,7 +223,7 @@ fn socket() !posix.fd_t {
 fn addressOf(dir: Io.Dir, id: []const u8) !linux.sockaddr.un {
     var address: linux.sockaddr.un = .{ .path = @splat(0) };
     var name: [64]u8 = undefined;
-    try platform.socketPath(address.path[0 .. address.path.len - 1], dir.handle, std.fmt.bufPrint(&name, "{s}.sock", .{id}) catch return error.NameTooLong);
+    try platform.socketPath(address.path[0 .. address.path.len - 1], platform.fdOfHandle(dir.handle), std.fmt.bufPrint(&name, "{s}.sock", .{id}) catch return error.NameTooLong);
     return address;
 }
 

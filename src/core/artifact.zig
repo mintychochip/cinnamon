@@ -42,7 +42,7 @@ pub fn sample(io: Io, path: Str) Stamp {
     };
     if (entry.kind != .file or entry.size > limit) return .invalid;
     const file: Io.File = .{
-        .handle = posix.openat(dir.handle, name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return .invalid,
+        .handle = platform.fileHandle(posix.openat(platform.fdOfHandle(dir.handle), name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return .invalid),
         .flags = .{ .nonblocking = true },
     };
     defer file.close(io);
@@ -164,7 +164,7 @@ test "observe contents without following links" {
     try large.setLength(io, limit + 1);
     try expect(sample(io, root ++ "large") == .invalid);
     const linux = @import("platform").linux;
-    try expect(linux.mknodat(tmp.dir.handle, "fifo", linux.S.IFIFO | 0o600, 0) == 0);
+    try expect(linux.mknodat(platform.fdOfHandle(tmp.dir.handle), "fifo", linux.S.IFIFO | 0o600, 0) == 0);
     try expect(sample(io, root ++ "fifo") == .invalid);
     try tmp.dir.symLink(io, "a", "link", .{});
     try tmp.dir.symLink(io, ".", "dir", .{});

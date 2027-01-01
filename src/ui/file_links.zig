@@ -1,5 +1,6 @@
 //! Resolve local link targets to paths the transcript can open.
 const std = @import("std");
+const platform = @import("platform");
 const tui = @import("tui");
 const Links = @This();
 const Allocator = std.mem.Allocator;
@@ -21,7 +22,7 @@ fn openable(links: Links, arena: Allocator, path: []const u8) ?[]const u8 {
     // be entered at all. An executable file stays closed, because a
     // click in a transcript shouldn't be able to run a program.
     if (info.kind != .file and info.kind != .directory) return null;
-    if (info.kind == .file and info.permissions.toMode() & 0o111 != 0) return null;
+    if (info.kind == .file and platform.modeBits(info.permissions) & 0o111 != 0) return null;
     const absolute = cwd.realPathFileAlloc(links.io, path, arena) catch return null;
     if (std.mem.endsWith(u8, absolute, ".desktop")) return null;
     return absolute;

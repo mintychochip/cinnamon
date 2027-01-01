@@ -1,6 +1,6 @@
 name: Windows
-# The port's to-do list. A red run here is the current state of the port, not a
-# regression in Linux: the release workflow does not depend on this job.
+# The port's state, on a real Windows host. A red run here is where the port
+# stands, not a Linux regression: the release workflow does not depend on it.
 on:
   push:
     branches: ['windows-port']
@@ -16,12 +16,18 @@ jobs:
           version: 0.17.1
       - name: Build
         shell: pwsh
-        run: zig build -Dtarget=x86_64-windows-gnu
+        run: zig build
       - name: Run it
         shell: pwsh
         run: |
-          .\zig-out\bin\cinnamon.exe --version
-          .\zig-out\bin\cinnamon.exe --help | Select-Object -First 5
+          $exe = ".\zig-out\bin\cinnamon.exe"
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "cinnamon --version exited $LASTEXITCODE" }
+          "version: $version"
+          $help = & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "cinnamon --help exited $LASTEXITCODE" }
+          "help lines: $($help.Count)"
+          $help | Select-Object -First 5
       - name: Unit tests
         shell: pwsh
-        run: zig build test -Dtarget=x86_64-windows-gnu
+        run: zig build test

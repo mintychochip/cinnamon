@@ -122,7 +122,7 @@ pub const Client = struct {
         });
         defer req.deinit();
         // An answer to the server goes out while its stream is still read.
-        const before = deadline.watch(req.connection.?.stream_reader.stream.socket.handle);
+        const before = deadline.watch(platform.fdOfHandle(req.connection.?.stream_reader.stream.socket.handle));
         defer _ = deadline.watch(before);
         // Whatever follows the answer on this connection isn't wanted.
         errdefer if (req.connection) |connection| {

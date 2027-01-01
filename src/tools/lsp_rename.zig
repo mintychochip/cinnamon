@@ -1,5 +1,6 @@
 //! Strict, workspace-local interpretation of LSP text edits.
 const std = @import("std");
+const platform = @import("platform");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
@@ -167,7 +168,7 @@ pub const AppliedFile = struct {
 pub const ApplyOptions = struct {
     label: []const u8 = "quick-fix",
     encoding: Encoding = .utf16,
-    root: Io.Dir = .cwd(),
+    root: Io.Dir,
     /// When non-null, every file touched by the edit must match an entry here.
     allowed_files: ?[]const []const u8 = null,
     /// Expected document version for `opened_path` in `documentChanges`.
@@ -241,7 +242,7 @@ pub const Plan = struct {
     gpa: Allocator,
     io: Io,
     cwd: []const u8,
-    root: Io.Dir = .cwd(),
+    root: Io.Dir,
     err: *Io.Writer,
     encoding: Encoding = .utf16,
     label: []const u8 = "rename",
@@ -471,7 +472,7 @@ pub const Plan = struct {
         defer dir.close(p.io, p.root);
         try p.unchanged(file.orig, dir);
         if (std.mem.eql(u8, file.orig.text, file.result)) return false;
-        var temp = try dir.dir.createFileAtomic(p.io, dir.leaf, .{ .replace = true, .permissions = .fromMode(0o600) });
+        var temp = try dir.dir.createFileAtomic(p.io, dir.leaf, .{ .replace = true, .permissions = platform.withMode(0o600) });
         defer temp.deinit(p.io);
         try temp.file.writeStreamingAll(p.io, file.result);
         // Creation permissions are subject to umask, so set the exact mode
@@ -534,7 +535,7 @@ test "Plan uses parameterized label in failure messages" {
     const testing = std.testing;
     var buf: [256]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    const plan: Plan = .{
+    const plan: Plan = .{.root = .cwd(), 
         .a = testing.allocator,
         .gpa = testing.allocator,
         .io = testing.io,
@@ -549,7 +550,7 @@ test "Plan uses parameterized label in failure messages" {
     );
 
     w = Io.Writer.fixed(&buf);
-    const allow_plan: Plan = .{
+    const allow_plan: Plan = .{.root = .cwd(), 
         .a = testing.allocator,
         .gpa = testing.allocator,
         .io = testing.io,

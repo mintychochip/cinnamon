@@ -465,7 +465,7 @@ pub const Classifier = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
-            .pgid = 0,
+            .pgid = if (comptime platform.is_windows) null else 0,
         }) catch {
             c.noteFailure();
             return false;
@@ -562,8 +562,8 @@ pub const Classifier = struct {
     fn readAvailable(c: *Classifier) void {
         const child = &(c.child orelse return);
         var fds: [2]posix.pollfd = .{
-            .{ .fd = if (!c.stdout_closed and child.stdout != null) child.stdout.?.handle else -1, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (!c.stderr_closed and child.stderr != null) child.stderr.?.handle else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (child.stdout) |file| platform.fdOfHandle(file.handle) else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (child.stderr) |file| platform.fdOfHandle(file.handle) else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         if (fds[0].fd < 0 and fds[1].fd < 0) return;
         // Loop while data is immediately readable so a full reply arrives in one poll.

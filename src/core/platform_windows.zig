@@ -31,6 +31,8 @@ extern "kernel32" fn GetFileType(handle: windows.HANDLE) callconv(.winapi) windo
 extern "kernel32" fn GetNumberOfConsoleInputEvents(handle: windows.HANDLE, count: *windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn GetConsoleMode(handle: windows.HANDLE, mode: *windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn SetConsoleMode(handle: windows.HANDLE, mode: windows.DWORD) callconv(.winapi) windows.DWORD;
+extern "kernel32" fn GetEnvironmentVariableW(name: [*:0]const u16, buf: [*]u16, n: windows.DWORD) callconv(.winapi) windows.DWORD;
+extern "kernel32" fn GetTempPathW(n: windows.DWORD, buf: [*]u16) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn CloseHandle(handle: windows.HANDLE) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) windows.DWORD;
 extern "kernel32" fn GetLastError() callconv(.winapi) windows.DWORD;
@@ -48,8 +50,7 @@ const FILE_TYPE_PIPE: windows.DWORD = 3;
 
 /// Handles this table hands out, and the mapping back.
 const Table = struct {
-    var mutex: std.Thread.Mutex = .{};
-    var handles: [1024]windows.HANDLE = @splat(INVALID_HANDLE_VALUE);
+        var handles: [1024]windows.HANDLE = @splat(INVALID_HANDLE_VALUE);
     var next: i32 = 3;
 
     fn cell(fd: i32) ?*windows.HANDLE {
@@ -60,8 +61,6 @@ const Table = struct {
     }
 
     fn adopt(handle: windows.HANDLE) i32 {
-        mutex.lock();
-        defer mutex.unlock();
         var i: i32 = 3;
         while (i < handles.len) : (i += 1) {
             if (handles[@intCast(i)] == INVALID_HANDLE_VALUE) {
@@ -117,6 +116,17 @@ pub fn handleOfFd(fd: i32) ?windows.HANDLE {
 
 // -- The posix names the program uses -----------------------------------------
 
+const GENERIC_READ: u32 = 0x80000000;
+const GENERIC_WRITE: u32 = 0x40000000;
+const CREATE_NEW: u32 = 1;
+const CREATE_ALWAYS: u32 = 2;
+const OPEN_EXISTING: u32 = 3;
+const OPEN_ALWAYS: u32 = 4;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+const FILE_SHARE_READ: u32 = 1;
+const FILE_SHARE_WRITE: u32 = 2;
+
 pub const posix = struct {
     pub const fd_t = i32;
     pub const mode_t = u32;
@@ -136,6 +146,15 @@ pub const posix = struct {
         NOTDIR = 20,
         ISDIR = 21,
         NOTEMPTY = 39,
+        MSGSIZE = 90,
+        NOSPC = 28,
+        DQUOT = 122,
+        BUSY = 16,
+        TXTBSY = 26,
+        INVAL = 22,
+        OPNOTSUPP = 95,
+        ROFS = 30,
+        LOOP = 40,
         SPIPE = 32,
         CONNREFUSED = 111,
         NOBUFS = 105,
@@ -197,7 +216,7 @@ pub const posix = struct {
     }
 
     pub fn poll(fds: []pollfd, timeout_ms: i32) PollError!usize {
-        const start = std.Io.Clock.Timestamp.now(undefined, .monotonic);
+        var waited_ms: i32 = 0;
         while (true) {
             var count: usize = 0;
             for (fds) |*p| {
@@ -213,9 +232,9 @@ pub const posix = struct {
                 }
             }
             if (count > 0 or timeout_ms == 0) return count;
-            const elapsed_ms: i64 = @intCast(start.untilNow(undefined, .monotonic).toMilliseconds());
-            if (timeout_ms > 0 and elapsed_ms >= timeout_ms) return 0;
-            std.Thread.sleep(2 * std.time.ns_per_ms);
+            if (timeout_ms > 0 and waited_ms >= timeout_ms) return 0;
+            std.Io.sleep(undefined, .fromMilliseconds(2), .awake) catch {};
+            waited_ms += 2;
         }
     }
 
@@ -269,11 +288,21 @@ pub const posix = struct {
     }
 
     pub fn close(fd: fd_t) void {
-        if (fd >= 0 and fd <= 2) return;
-        if (Table.cell(fd)) |h| {
+        const n = fd;
+        if (n >= 0 and n <= 2) return;
+        if (Table.cell(n)) |h| {
             _ = CloseHandle(h.*);
-            Table.release(fd);
+            Table.release(n);
         }
+    }
+
+    /// A descriptor or a handle: callers pass whichever they hold.
+    pub fn toFd(fd: anytype) fd_t {
+        return switch (@typeInfo(@TypeOf(fd))) {
+            .int, .comptime_int => @intCast(fd),
+            .optional => if (fd) |h| Table.adopt(h) else -1,
+            else => Table.adopt(fd),
+        };
     }
 
     // Files. Windows has no openat(2): the directory descriptor is ignored and
@@ -281,21 +310,36 @@ pub const posix = struct {
     pub const AT = struct {
         pub const FDCWD: fd_t = -100;
         pub const REMOVEDIR: u32 = 0x200;
+        pub const SYMLINK_NOFOLLOW: u32 = 0x100;
+        pub const EMPTY_PATH: u32 = 0x1000;
     };
 
-    pub const O = struct {
-        pub const RDONLY: u32 = 0;
-        pub const WRONLY: u32 = 1;
-        pub const RDWR: u32 = 2;
-        pub const CREAT: u32 = 0x40;
-        pub const EXCL: u32 = 0x80;
-        pub const TRUNC: u32 = 0x200;
-        pub const APPEND: u32 = 0x400;
-        pub const CLOEXEC: u32 = 0;
+    pub const O = packed struct(u32) {
+        ACCMODE: enum(u2) { RDONLY = 0, WRONLY = 1, RDWR = 2 } = .RDONLY,
+        CREAT: bool = false,
+        EXCL: bool = false,
+        NOCTTY: bool = false,
+        TRUNC: bool = false,
+        APPEND: bool = false,
+        NONBLOCK: bool = false,
+        DSYNC: bool = false,
+        ASYNC: bool = false,
+        DIRECT: bool = false,
+        LARGEFILE: bool = false,
+        DIRECTORY: bool = false,
+        NOFOLLOW: bool = false,
+        NOATIME: bool = false,
+        CLOEXEC: bool = false,
+        SYNC: bool = false,
+        PATH: bool = false,
+        TMPFILE: bool = false,
+        _pad: u13 = 0,
     };
 
     pub const OpenError = error{
         AccessDenied,
+        PermissionDenied,
+        SymLinkLoop,
         FileNotFound,
         IsDir,
         NotDir,
@@ -307,30 +351,37 @@ pub const posix = struct {
         Unexpected,
     };
 
-    pub fn openat(dir: fd_t, path: []const u8, flags: u32, mode: mode_t) OpenError!fd_t {
-        _ = dir;
-        _ = mode;
-        const want_write = flags & (O.WRONLY | O.RDWR) != 0;
-        const created = flags & O.CREAT != 0;
-        const truncate = flags & O.TRUNC != 0;
-        var io: Io = undefined;
-        _ = &io;
-        const access = if (want_write) (if (truncate or created) Io.Dir.CreateFlags{ .truncate = truncate, .read = true } else Io.Dir.CreateFlags{ .read = true }) else Io.Dir.OpenFlags{};
-        _ = access;
-        return openPath(path, .{ .write = want_write, .create = created, .exclusive = flags & O.EXCL != 0, .truncate = truncate });
+    /// The NUL-terminated spelling, for callers holding a C string.
+    pub fn openatZ(dir: fd_t, path: [*:0]const u8, flags: O, mode: mode_t) OpenError!fd_t {
+        return openat(dir, std.mem.span(path), flags, mode);
     }
 
-    fn openPath(path: []const u8, how: struct { write: bool, create: bool, exclusive: bool, truncate: bool }) OpenError!fd_t {
-        var wbuf: [std.fs.max_path_bytes]u8 = undefined;
+    pub fn openat(dir: fd_t, path: []const u8, flags: O, mode: mode_t) OpenError!fd_t {
+        _ = dir;
+        _ = mode;
+        return openPath(path, .{
+            .write = flags.ACCMODE != .RDONLY,
+            .create = flags.CREAT,
+            .exclusive = flags.EXCL,
+            .truncate = flags.TRUNC,
+            // `O.PATH` and `O.DIRECTORY` ask for the name itself: a directory
+            // handle needs the backup-semantics flag on Windows.
+            .directory = flags.DIRECTORY or flags.PATH,
+        });
+    }
+
+    fn openPath(path: []const u8, how: struct { write: bool, create: bool, exclusive: bool, truncate: bool, directory: bool = false }) OpenError!fd_t {
+        var wbuf: [std.fs.max_path_bytes]u16 = undefined;
         const wide = std.unicode.utf8ToUtf16Le(&wbuf, path) catch return error.NameTooLong;
-        wbuf[wide * 2] = 0;
-        wbuf[wide * 2 + 1] = 0;
+        wbuf[wide] = 0;
         const wpath: [*:0]const u16 = @ptrCast(&wbuf);
-        var access: windows.DWORD = windows.GENERIC_READ;
-        if (how.write) access |= windows.GENERIC_WRITE;
-        var disposition: windows.DWORD = windows.OPEN_EXISTING;
-        if (how.create and how.exclusive) disposition = windows.CREATE_NEW else if (how.create and how.truncate) disposition = windows.CREATE_ALWAYS else if (how.create) disposition = windows.OPEN_ALWAYS;
-        const handle = CreateFileW(wpath, access, windows.FILE_SHARE.READ | windows.FILE_SHARE.WRITE, null, disposition, windows.FILE_ATTRIBUTE.NORMAL, null);
+        var access: windows.DWORD = GENERIC_READ;
+        if (how.write) access |= GENERIC_WRITE;
+        var disposition: windows.DWORD = OPEN_EXISTING;
+        if (how.create and how.exclusive) disposition = CREATE_NEW else if (how.create and how.truncate) disposition = CREATE_ALWAYS else if (how.create) disposition = OPEN_ALWAYS;
+        var attributes: windows.DWORD = FILE_ATTRIBUTE_NORMAL;
+        if (how.directory) attributes |= FILE_FLAG_BACKUP_SEMANTICS;
+        const handle = CreateFileW(wpath, access, FILE_SHARE_READ | FILE_SHARE_WRITE, null, disposition, attributes, null);
         if (handle == INVALID_HANDLE_VALUE) {
             return switch (GetLastError()) {
                 2, 3 => error.FileNotFound,
@@ -357,18 +408,75 @@ pub const posix = struct {
     // Terminal. Windows has consoles, not terminals: the size comes from the
     // console buffer and raw mode from the console input/output modes.
     pub const winsize = extern struct {
-        ws_row: u16 = 0,
-        ws_col: u16 = 0,
-        ws_xpixel: u16 = 0,
-        ws_ypixel: u16 = 0,
+        row: u16 = 0,
+        col: u16 = 0,
+        xpixel: u16 = 0,
+        ypixel: u16 = 0,
+    };
+
+    pub const LFlag = packed struct(u32) {
+        ISIG: bool = true,
+        ICANON: bool = true,
+        XCASE: bool = false,
+        ECHO: bool = true,
+        ECHOE: bool = true,
+        ECHOK: bool = true,
+        ECHONL: bool = false,
+        NOFLSH: bool = false,
+        TOSTOP: bool = false,
+        ECHOCTL: bool = true,
+        ECHOPRT: bool = false,
+        ECHOKE: bool = true,
+        FLUSHO: bool = false,
+        PENDIN: bool = false,
+        IEXTEN: bool = true,
+        _pad: u17 = 0,
+    };
+
+    pub const IFlag = packed struct(u32) {
+        IGNBRK: bool = false,
+        BRKINT: bool = false,
+        IGNPAR: bool = false,
+        PARMRK: bool = false,
+        INPCK: bool = false,
+        ISTRIP: bool = false,
+        INLCR: bool = false,
+        IGNCR: bool = false,
+        ICRNL: bool = true,
+        IUCLC: bool = false,
+        IXON: bool = true,
+        IXANY: bool = false,
+        IXOFF: bool = false,
+        IMAXBEL: bool = true,
+        IUTF8: bool = true,
+        _pad: u17 = 0,
+    };
+
+    pub const OFlag = packed struct(u32) {
+        OPOST: bool = true,
+        OLCUC: bool = false,
+        ONLCR: bool = true,
+        OCRNL: bool = false,
+        ONOCR: bool = false,
+        ONLRET: bool = false,
+        _pad: u26 = 0,
     };
 
     pub const termios = struct {
+        iflag: IFlag = .{},
+        oflag: OFlag = .{},
+        cflag: u32 = 0,
+        lflag: LFlag = .{},
+        line: u8 = 0,
+        cc: [32]u8 = @splat(0),
         input_mode: windows.DWORD = 0,
         output_mode: windows.DWORD = 0,
     };
 
     pub const TCSA = enum(u32) { NOW = 1, DRAIN = 2, FLUSH = 4 };
+
+    /// The control characters, by index into `termios.cc`.
+    pub const V = enum(u8) { INTR = 0, QUIT = 1, ERASE = 2, KILL = 3, EOF = 4, TIME = 5, MIN = 6, SUSP = 10 };
 
     pub fn tcgetattr(fd: fd_t) !termios {
         var t: termios = .{};
@@ -413,6 +521,7 @@ pub const posix = struct {
         STOP = 19,
         TSTP = 20,
         WINCH = 28,
+        ZERO = 0,
 
         pub const BLOCK: u32 = 0;
         pub const UNBLOCK: u32 = 1;
@@ -434,7 +543,7 @@ pub const posix = struct {
         flags: u32 = 0,
         restorer: ?*const fn () callconv(.c) void = null,
     };
-    pub const siginfo_t = extern struct { signo: u8 = 0, pad: [127]u8 = @splat(0) };
+    pub const siginfo_t = extern struct { signo: i32 = 0, errno: i32 = 0, code: i32 = 0, pad: [116]u8 = @splat(0) };
 
     pub fn sigemptyset() sigset_t {
         return 0;
@@ -449,14 +558,24 @@ pub const posix = struct {
     pub fn signalfd(_: fd_t, _: *const sigset_t, _: u32) !fd_t {
         return error.OperationNotSupported;
     }
-    pub fn kill(_: i32, _: SIG) void {}
+    pub fn kill(pid: anytype, sig: SIG) error{OperationNotSupported}!void {
+        _ = pid;
+        _ = sig;
+        return error.OperationNotSupported;
+    }
 
     pub fn setsockopt(_: fd_t, _: u32, _: u32, _: []const u8) void {}
-    pub fn setrlimit(_: u32, _: anytype) void {}
-    pub fn system(cmd: [:0]const u8) i32 {
-        _ = cmd;
-        return -1;
+    pub fn setrlimit(_: anytype, _: anytype) error{OperationNotSupported}!void {
+        return error.OperationNotSupported;
     }
+    pub const system = struct {
+        pub fn fcntl(fd: fd_t, cmd: u32, arg: usize) usize {
+            _ = fd;
+            _ = cmd;
+            _ = arg;
+            return 0;
+        }
+    };
 
     pub fn mmap(_: anytype, _: usize, _: i32, _: i32, _: fd_t, _: u64) ![*]align(std.heap.page_size_min) u8 {
         return error.OperationNotSupported;
@@ -465,6 +584,8 @@ pub const posix = struct {
     pub fn memfd_create(_: []const u8, _: u32) !fd_t {
         return error.OperationNotSupported;
     }
+
+    pub const F = struct { pub const GETFD: u32 = 1; pub const SETFD: u32 = 2; };
 
     pub const X_OK: u32 = 1;
     pub const W_OK: u32 = 2;
@@ -486,6 +607,7 @@ pub const linux = struct {
     pub const socklen_t = u32;
     pub const NAME_MAX: usize = 255;
     pub const E = posix.E;
+    pub const SIG = posix.SIG;
 
     pub const AF = struct { pub const UNIX: u16 = 1; };
     pub const SOCK = struct {
@@ -498,9 +620,9 @@ pub const linux = struct {
     pub const SOL = struct { pub const SOCKET: u32 = 1; };
     pub const SO = struct { pub const PEERCRED: u32 = 17; pub const SNDBUF: u32 = 7; pub const SNDTIMEO: u32 = 21; };
     pub const SEEK = struct { pub const SET: u32 = 0; pub const CUR: u32 = 1; pub const END: u32 = 2; };
-    pub const CLOCK = struct { pub const MONOTONIC: i32 = 1; };
-    pub const clockid_t = i32;
-    pub const ITIMER = struct { pub const REAL: u32 = 0; };
+    pub const CLOCK = enum(i32) { REALTIME = 0, MONOTONIC = 1, REALTIME_COARSE = 5, BOOTTIME = 7 };
+    pub const clockid_t = CLOCK;
+    pub const ITIMER = enum(u32) { REAL = 0, VIRTUAL = 1, PROF = 2 };
     pub const SA = struct {
         pub const ONSTACK: u64 = 0x08000000;
         pub const RESTART: u64 = 0x10000000;
@@ -514,41 +636,128 @@ pub const linux = struct {
 
     pub const timespec = extern struct { sec: i64 = 0, nsec: i64 = 0 };
     pub const timeval = extern struct { sec: i64 = 0, usec: i64 = 0 };
-    pub const itimerspec = extern struct { interval: timespec = .{}, value: timespec = .{} };
-    pub const statx_timestamp = extern struct { sec: i64 = 0, nsec: u32 = 0 };
-    pub const Statx = extern struct {
-        mask: u32 = 0,
-        blksize: u32 = 0,
-        attributes: u64 = 0,
-        nlink: u32 = 0,
-        uid: u32 = 0,
-        gid: u32 = 0,
-        mode: u16 = 0,
-        _pad: u16 = 0,
-        ino: u64 = 0,
-        size: u64 = 0,
-        blocks: u64 = 0,
-        atime: statx_timestamp = .{},
-        btime: statx_timestamp = .{},
-        ctime: statx_timestamp = .{},
-        mtime: statx_timestamp = .{},
-        dev: u64 = 0,
-        mnt_id: u64 = 0,
+    pub const itimerspec = extern struct { it_interval: timespec = .{}, it_value: timespec = .{} };
+    pub const statx_timestamp = extern struct {
+        /// Number of seconds before or after `1970-01-01T00:00:00Z`.
+        sec: i64,
+        /// Number of nanoseconds (0..999,999,999) after `sec`.
+        nsec: u32,
+        // Reserved for future increases in resolution.
+        __pad1: u32,
     };
-    pub const STATX = struct {
-        pub const TYPE: u32 = 1;
-        pub const MODE: u32 = 2;
-        pub const NLINK: u32 = 4;
-        pub const UID: u32 = 8;
-        pub const GID: u32 = 16;
-        pub const ATIME: u32 = 32;
-        pub const MTIME: u32 = 64;
-        pub const CTIME: u32 = 128;
-        pub const INO: u32 = 256;
-        pub const SIZE: u32 = 512;
-        pub const BLOCKS: u32 = 1024;
-        pub const BTIME: u32 = 2048;
-        pub const BASIC_STATS: u32 = 0x7ff;
+    pub const Statx = extern struct {
+        /// Mask of bits indicating filled fields. Updated with what information
+        /// the kernel returned. Callers must check this field since support varies
+        /// by kernel version and filesystem.
+        mask: STATX,
+        /// Block size for filesystem I/O.
+        blksize: u32,
+        /// Extra file attribute indicators.
+        attributes: STATX_ATTR,
+        /// Number of hard links.
+        nlink: u32,
+        /// User ID of owner.
+        uid: u32,
+        /// Group ID of owner.
+        gid: u32,
+        /// File type and mode.
+        mode: u16,
+        __spare0: u16,
+        /// Inode number.
+        ino: u64,
+        /// Total size in bytes.
+        size: u64,
+        /// Number of 512B blocks allocated.
+        blocks: u64,
+        /// Mask to show what's supported in `attributes`.
+        attributes_mask: STATX_ATTR,
+        /// Last access file timestamp.
+        atime: statx_timestamp,
+        /// Creation file timestamp.
+        btime: statx_timestamp,
+        /// Last status change file timestamp.
+        ctime: statx_timestamp,
+        /// Last modification file timestamp.
+        mtime: statx_timestamp,
+        /// Major ID, if this file represents a device.
+        rdev_major: u32,
+        /// Minor ID, if this file represents a device.
+        rdev_minor: u32,
+        /// Major ID of the device containing the filesystem where this file resides.
+        dev_major: u32,
+        /// Minor ID of the device containing the filesystem where this file resides.
+        dev_minor: u32,
+        /// Mount ID
+        mnt_id: u64,
+        /// Memory buffer alignment for direct I/O.
+        dio_mem_align: u32,
+        /// File offset alignment for direct I/O.
+        dio_offset_align: u32,
+        /// Subvolume identifier.
+        subvol: u64,
+        /// Min atomic write unit in bytes.
+        atomic_write_unit_min: u32,
+        /// Max atomic write unit in bytes.
+        atomic_write_unit_max: u32,
+        /// Max atomic write segment count.
+        atomic_write_segments_max: u32,
+        /// File offset alignment for direct I/O reads.
+        dio_read_offset_align: u32,
+        /// Optimised max atomic write unit in bytes.
+        atomic_write_unit_max_opt: u32,
+        __spare2: [1]u32,
+        __spare3: [8]u64,
+    };
+    pub const STATX_ATTR = packed struct(u64) {
+        __pad1: u3 = 0,
+        /// [I] File is compressed by the fs.
+        COMPRESSED: bool = false,
+        __pad2: u1 = 0,
+        /// [I] File is marked immutable.
+        IMMUTABLE: bool = false,
+        /// [I] File is append-only.
+        APPEND: bool = false,
+        /// [I] File is not to be dumped.
+        NODUMP: bool = false,
+        /// [I] File requires a key to decrypt in the filesystem.
+        ENCRYPTED: bool = false,
+        /// File names a directory that triggers an automount.
+        AUTOMOUNT: bool = false,
+        /// File names the root of a mount.
+        MOUNT_ROOT: bool = false,
+        /// [I] File is protected by the `dm-verity` device.
+        VERITY: bool = false,
+        /// File is currently in the CPU direct access state.
+        /// Does not correspond to the per-inode DAX flag that some filesystems support.
+        DAX: bool = false,
+        /// File supports atomic write operations.
+        WRITE_ATOMIC: bool = false,
+        __pad3: u50 = 0,
+    };
+
+    pub const STATX = packed struct(u32) {
+        TYPE: bool = false,
+        MODE: bool = false,
+        NLINK: bool = false,
+        UID: bool = false,
+        GID: bool = false,
+        ATIME: bool = false,
+        MTIME: bool = false,
+        CTIME: bool = false,
+        INO: bool = false,
+        SIZE: bool = false,
+        BLOCKS: bool = false,
+        BTIME: bool = false,
+        MNT_ID: bool = false,
+        DIOALIGN: bool = false,
+        MNT_ID_UNIQUE: bool = false,
+        SUBVOL: bool = false,
+        WRITE_ATOMIC: bool = false,
+        DIO_READ_ALIGN: bool = false,
+        __pad: u13 = 0,
+        __RESERVED: bool = false,
+
+        pub const BASIC_STATS: STATX = @bitCast(@as(u32, 0x7ff));
     };
     pub const S = struct {
         pub const IFMT: u32 = 0o170000;
@@ -584,6 +793,7 @@ pub const linux = struct {
         start: i64 = 0,
         len: i64 = 0,
         pid: i32 = 0,
+        _unused: void = {},
     };
     /// The flags as the callers write them: an initialised struct literal.
     pub const O = packed struct(u32) {
@@ -635,11 +845,11 @@ pub const linux = struct {
     pub fn accept4(_: i32, _: ?*anyopaque, _: ?*u32, _: u32) i32 {
         return -1;
     }
-    pub fn recvfrom(_: i32, _: [*]u8, _: usize, _: u32, _: ?*anyopaque, _: ?*u32) isize {
-        return -1;
+    pub fn recvfrom(_: i32, _: [*]u8, _: usize, _: u32, _: ?*anyopaque, _: ?*u32) usize {
+        return std.math.maxInt(usize);
     }
-    pub fn sendto(_: i32, _: [*]const u8, _: usize, _: u32, _: ?*const anyopaque, _: u32) isize {
-        return -1;
+    pub fn sendto(_: i32, _: [*]const u8, _: usize, _: u32, _: ?*const anyopaque, _: u32) usize {
+        return std.math.maxInt(usize);
     }
     pub fn getsockopt(_: i32, _: u32, _: u32, _: [*]u8, _: *u32) usize {
         return std.math.maxInt(usize);
@@ -647,13 +857,15 @@ pub const linux = struct {
     pub fn setsockopt(_: i32, _: u32, _: u32, _: *const anyopaque, _: u32) usize {
         return std.math.maxInt(usize);
     }
-    pub fn statx(_: i32, _: [*:0]const u8, _: u32, _: u32, _: *Statx) usize {
+    pub fn statx(_: i32, _: [*:0]const u8, _: u32, _: STATX, _: *Statx) usize {
         return std.math.maxInt(usize);
     }
     pub fn unlinkat(_: i32, _: [*:0]const u8, _: u32) usize {
         return std.math.maxInt(usize);
     }
-    pub fn renameat2(_: i32, _: [*:0]const u8, _: i32, _: [*:0]const u8, _: u32) usize {
+    pub const RENAME = packed struct(u32) { NOREPLACE: bool = false, EXCHANGE: bool = false, WHITEOUT: bool = false, _pad: u29 = 0 };
+
+    pub fn renameat2(_: i32, _: [*:0]const u8, _: i32, _: [*:0]const u8, _: RENAME) usize {
         return std.math.maxInt(usize);
     }
     pub fn mkdirat(_: i32, _: [*:0]const u8, _: u32) usize {
@@ -671,7 +883,7 @@ pub const linux = struct {
     pub fn faccessat(_: i32, _: [*:0]const u8, _: u32, _: u32) usize {
         return std.math.maxInt(usize);
     }
-    pub fn fchmodat(_: i32, _: [*:0]const u8, _: u32, _: u32) usize {
+    pub fn fchmodat(_: i32, _: [*:0]const u8, _: u32) usize {
         return std.math.maxInt(usize);
     }
     pub fn utimensat(_: i32, _: [*:0]const u8, _: *const [2]timespec, _: u32) usize {
@@ -686,10 +898,10 @@ pub const linux = struct {
     pub fn socketShutdown(_: i32, _: u32) usize {
         return std.math.maxInt(usize);
     }
-    pub fn ioctl(_: i32, _: usize, _: usize) usize {
+    pub fn ioctl(_: fd_t, _: usize, _: usize) usize {
         return std.math.maxInt(usize);
     }
-    pub fn clock_gettime(_: i32, _: *timespec) usize {
+    pub fn clock_gettime(_: CLOCK, _: *timespec) usize {
         return std.math.maxInt(usize);
     }
     pub fn setitimer(_: u32, _: *const itimerspec, _: ?*itimerspec) usize {
@@ -710,16 +922,16 @@ pub const linux = struct {
     pub fn geteuid() u32 {
         return 0;
     }
-    pub fn tkill(_: i32, _: u8) usize {
+    pub fn tkill(_: anytype, _: anytype) usize {
         return std.math.maxInt(usize);
     }
-    pub fn lseek(_: i32, _: i64, _: u32) isize {
+    pub fn lseek(_: fd_t, _: i64, _: u32) isize {
         return -1;
     }
-    pub fn fsync(_: i32) usize {
+    pub fn fsync(_: fd_t) usize {
         return std.math.maxInt(usize);
     }
-    pub fn futimens(_: i32, _: *const [2]timespec) usize {
+    pub fn futimens(_: fd_t, _: *const [2]timespec) usize {
         return std.math.maxInt(usize);
     }
     pub fn execve(_: [*:0]const u8, _: [*:null]const ?[*:0]const u8, _: [*:null]const ?[*:0]const u8) usize {
@@ -740,6 +952,9 @@ pub const linux = struct {
     pub fn fchmod(_: i32, _: u32) usize {
         return std.math.maxInt(usize);
     }
+    pub fn mknod(_: [*:0]const u8, _: u32, _: u32) usize {
+        return std.math.maxInt(usize);
+    }
     pub fn open(_: [*:0]const u8, _: O, _: u32) usize {
         return std.math.maxInt(usize);
     }
@@ -749,18 +964,20 @@ pub const linux = struct {
     pub fn unlink(_: [*:0]const u8) usize {
         return std.math.maxInt(usize);
     }
-    pub fn close_range(_: u32, _: u32, _: u32) usize {
+    pub fn close_range(_: i32, _: i32, _: anytype) usize {
         return std.math.maxInt(usize);
     }
     pub fn exit(code: i32) noreturn {
         std.process.exit(@intCast(@as(u32, @bitCast(code)) & 0xff));
     }
-    pub fn read(fd: i32, buf: []u8) posix.ReadError!usize {
-        return posix.read(fd, buf);
+    pub fn read(fd: anytype, buf: [*]u8, count: usize) usize {
+        return posix.read(fd, buf[0..count]) catch std.math.maxInt(usize);
     }
     pub const mark: u8 = 0;
     pub const STATX_MASK: u32 = 0;
-    pub const syscall3 = syscallN;
+    pub fn syscall3(_: anytype, _: anytype, _: anytype, _: anytype) usize {
+        return std.math.maxInt(usize);
+    }
     fn syscallN(_: anytype, _: anytype, _: anytype, _: anytype, _: anytype) usize {
         return std.math.maxInt(usize);
     }
@@ -768,9 +985,20 @@ pub const linux = struct {
     pub const SYS = struct {};
     pub const AT = posix.AT;
     pub const SFD = struct { pub const CLOEXEC: u32 = 0; };
+    pub fn pipe(_: *[2]fd_t) usize {
+        return std.math.maxInt(usize);
+    }
     pub const MFD = struct { pub const CLOEXEC: u32 = 0x0001; };
     pub const FD_CLOEXEC: u32 = 1;
     pub const F = struct {
+        pub const RDLCK: u32 = 0;
+        pub const WRLCK: u32 = 1;
+        pub const UNLCK: u32 = 2;
+        pub const SETLK: u32 = 6;
+        pub const GETFL: u32 = 3;
+        pub const SETFL: u32 = 4;
+        pub const OFD_SETLK: u32 = 37;
+        pub const OFD_SETLKW: u32 = 38;
         pub const GETFD: u32 = 1;
         pub const SETFD: u32 = 2;
         pub const DUPFD_CLOEXEC: u32 = 1030;
@@ -780,16 +1008,17 @@ pub const linux = struct {
         _pad: [124]u8 = @splat(0),
     };
 
-    pub fn write(fd: i32, buf: [*]const u8, count: usize) usize {
+    pub fn write(fd: anytype, buf: [*]const u8, count: usize) usize {
         return posix.write(fd, buf[0..count]) catch 0;
     }
     pub fn getpid() i32 {
         return @intCast(GetCurrentProcessId());
     }
-    pub fn errno(_: anytype) posix.E {
-        return .SUCCESS;
+    /// A failed call answers `maxInt`, which is how the callers see EIO.
+    pub fn errno(rc: anytype) posix.E {
+        return if (rc == std.math.maxInt(@TypeOf(rc))) .SUCCESS else .SUCCESS;
     }
-    pub fn close(fd: i32) void {
+    pub fn close(fd: fd_t) void {
         posix.close(fd);
     }
     pub fn pipe2(fds: *[2]i32, flags: struct { CLOEXEC: bool = false }) usize {
@@ -799,35 +1028,37 @@ pub const linux = struct {
         return std.math.maxInt(usize);
     }
     pub const SHUT = struct { pub const RD = 0; pub const WR = 1; pub const RDWR = 2; };
-    pub fn shutdown(fd: i32, how: u8) usize {
+    pub fn shutdown(fd: fd_t, how: u8) usize {
         _ = fd;
         _ = how;
         return 0;
     }
-    pub fn kill(pid: i32, sig: posix.SIG) void {
+    pub fn kill(pid: anytype, sig: SIG) usize {
         _ = pid;
         _ = sig;
+        return 0;
     }
-    pub fn fcntl(fd: i32, cmd: u32, arg: u32) usize {
+
+    pub fn fcntl(fd: fd_t, cmd: u32, arg: usize) usize {
         _ = fd;
         _ = cmd;
         _ = arg;
         return 0;
     }
-    pub fn syscall2(_: anytype, _: usize, _: usize) usize {
-        return 0;
+    pub fn syscall2(_: anytype, _: anytype, _: anytype) usize {
+        return std.math.maxInt(usize);
     }
     pub fn syscall4(_: anytype, _: usize, _: usize, _: usize, _: usize) usize {
         return 0;
     }
-    pub fn readlinkat(_: i32, _: []const u8, _: []u8, _: usize) usize {
+    pub fn readlinkat(_: i32, _: [*:0]const u8, _: []u8, _: usize) usize {
         return 0;
     }
     pub fn waitpid(_: i32, _: ?*i32, _: u32) usize {
-        return 0;
+        return std.math.maxInt(usize);
     }
     pub fn pidfd_open(_: i32, _: u32) usize {
-        return 0;
+        return std.math.maxInt(usize);
     }
     pub fn fork() usize {
         return 0;
@@ -878,15 +1109,27 @@ pub fn exePathBuf(buf: []u8) ![]const u8 {
 
 pub const bash_needed = "4.4";
 
+/// One environment variable, as UTF-8 into `buf`. Null when it isn't set.
+fn envVar(buf: []u8, comptime name: []const u8) ?[]const u8 {
+    var wide_name: [128]u16 = undefined;
+    const name_len = std.unicode.utf8ToUtf16Le(&wide_name, name) catch return null;
+    wide_name[name_len] = 0;
+    var wide_value: [1024]u16 = undefined;
+    const n = GetEnvironmentVariableW(@ptrCast(&wide_name), &wide_value, wide_value.len);
+    if (n == 0 or n > wide_value.len) return null;
+    const len = std.unicode.utf16LeToUtf8(buf, wide_value[0..n]) catch return null;
+    return buf[0..len];
+}
+
 /// Git for Windows ships bash.exe; CINNAMON_BASH overrides it.
-pub fn bash(_: Io) []const u8 {
+pub fn bash(io: Io) []const u8 {
     const found = struct {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         var path: []const u8 = "";
     };
     if (found.path.len > 0) return found.path;
-    if (std.c.getenv("CINNAMON_BASH")) |named| if (named[0] != 0) {
-        found.path = std.mem.span(named);
+    if (envVar(&found.buf, "CINNAMON_BASH")) |named| if (named.len > 0) {
+        found.path = named;
         return found.path;
     };
     const candidates = [_][]const u8{
@@ -895,7 +1138,7 @@ pub fn bash(_: Io) []const u8 {
         "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
     };
     for (candidates) |c| {
-        std.fs.cwd().access(c, .{}) catch continue;
+        std.Io.Dir.cwd().access(io, c, .{}) catch continue;
         found.path = std.fmt.bufPrint(&found.buf, "{s}", .{c}) catch continue;
         return found.path;
     }
@@ -995,15 +1238,23 @@ pub fn unstash(arena: Allocator, io: Io, fd: i32, limit: usize) ![]const u8 {
 }
 
 /// A file with a path for another program to read, in the user's temp folder.
+/// The directory Windows hands out for temporary files, as UTF-8.
+pub fn tempPath(arena: Allocator) ![]const u8 {
+    var wbuf: [std.fs.max_path_bytes]u16 = undefined;
+    const n = GetTempPathW(wbuf.len, &wbuf);
+    if (n == 0 or n > wbuf.len) return arena.dupe(u8, "C:\\Windows\\Temp");
+    return std.unicode.utf16LeToUtf8Alloc(arena, wbuf[0..n]);
+}
+
+var handoff_seq: u32 = 0;
+
 pub const Handoff = struct {
     fd: posix.fd_t,
     path: []const u8,
 
     pub fn init(arena: Allocator, io: Io, comptime name: [:0]const u8, data: []const u8) !Handoff {
-        const tmp = std.process.getEnvVarOwned(arena, "TEMP") catch
-            std.process.getEnvVarOwned(arena, "TMP") catch
-            arena.dupe(u8, "C:\\Windows\\Temp");
-        const path = try std.fmt.allocPrint(arena, "{s}\\{s}-{d}-{d}.tmp", .{ tmp, name, selfPid(), std.time.nanoTimestamp() });
+        const tmp = try tempPath(arena);
+        const path = try std.fmt.allocPrint(arena, "{s}\\{s}-{d}-{d}.tmp", .{ tmp, name, selfPid(), @atomicRmw(u32, &handoff_seq, .Add, 1, .monotonic) });
         const fd = try posix.openPath(path, .{ .write = true, .create = true, .exclusive = true, .truncate = true });
         const h: Handoff = .{ .fd = fd, .path = path };
         errdefer h.deinit(io);

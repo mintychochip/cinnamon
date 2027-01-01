@@ -270,7 +270,7 @@ const Ledger = struct {
             .pid = 0,
             ._unused = {},
         };
-        while (true) switch (linux.errno(linux.fcntl(file.handle, if (kind == .using) linux.F.OFD_SETLKW else linux.F.OFD_SETLK, @intFromPtr(&lock)))) {
+        while (true) switch (linux.errno(linux.fcntl(platform.fdOfFile(file), if (kind == .using) linux.F.OFD_SETLKW else linux.F.OFD_SETLK, @intFromPtr(&lock)))) {
             .SUCCESS => return true,
             .INTR => continue,
             else => return false,

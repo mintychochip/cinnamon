@@ -7,6 +7,7 @@
 //! them, itself included, and `rmdir refs` succeeds for exactly one releaser.
 //! The caller holds the layer's flock throughout.
 const std = @import("std");
+const platform = @import("platform");
 const vfs = @import("vfs.zig");
 const baseline = @import("vfs_baseline.zig");
 const Io = std.Io;
@@ -149,7 +150,7 @@ fn modeOf(io: Io, tmp: Io.Dir, id: Str, name: Str) !u32 {
     const dir = try vfs.openLayer(io, tmp, id);
     defer dir.close(io);
     const stat = try dir.statFile(io, name, .{ .follow_symlinks = false });
-    return stat.permissions.toMode() & 0o7777;
+    return platform.modeBits(stat.permissions) & 0o7777;
 }
 
 /// The state a layer had before it was ever saved or forked. `upper` and
@@ -177,11 +178,11 @@ fn freshUpper(arena: Allocator, io: Io, dir: Io.Dir, st: *State, mode: u32) !voi
     while (true) {
         const name = try std.fmt.allocPrint(arena, "upper.{d}", .{st.next});
         st.next += 1;
-        dir.createDir(io, name, .fromMode(0o700)) catch |e| switch (e) {
+        dir.createDir(io, name, platform.withMode(0o700)) catch |e| switch (e) {
             error.PathAlreadyExists => continue,
             else => return e,
         };
-        try dir.setFilePermissions(io, name, .fromMode(@intCast(mode)), .{});
+        try dir.setFilePermissions(io, name, platform.withMode(@intCast(mode)), .{});
         st.upper = name;
         return;
     }
@@ -330,7 +331,7 @@ pub fn fork(arena: Allocator, io: Io, tmp: Io.Dir, rec: vfs.Record, owner: Str) 
     };
 
     const name = try std.fmt.allocPrint(arena, vfs.prefix ++ "{s}", .{id});
-    try tmp.createDir(io, name, .fromMode(0o700));
+    try tmp.createDir(io, name, platform.withMode(0o700));
     const sources = try owners(arena, child.state.?);
     errdefer {
         for (sources) |source| _ = letGo(arena, io, tmp, source, id) catch {};
@@ -339,15 +340,15 @@ pub fn fork(arena: Allocator, io: Io, tmp: Io.Dir, rec: vfs.Record, owner: Str) 
     const dir = try vfs.openLayer(io, tmp, id);
     defer dir.close(io);
     for ([_]Str{ "upper", "work" }) |sub| {
-        try dir.createDir(io, sub, .fromMode(0o700));
-        try dir.setFilePermissions(io, sub, .fromMode(@intCast(mode)), .{});
+        try dir.createDir(io, sub, platform.withMode(0o700));
+        try dir.setFilePermissions(io, sub, platform.withMode(@intCast(mode)), .{});
     }
     try dir.writeFile(io, .{ .sub_path = "root", .data = try std.mem.concat(arena, u8, &.{ rec.root, "\x00" }) });
     for (sources) |source| {
         const from = try vfs.openLayer(io, tmp, source);
         defer from.close(io);
         if (eql(u8, source, rec.id)) {
-            from.createDir(io, "refs", .fromMode(0o700)) catch |e| if (e != error.PathAlreadyExists) return e;
+            from.createDir(io, "refs", platform.withMode(0o700)) catch |e| if (e != error.PathAlreadyExists) return e;
             try hold(io, from, rec.id);
         }
         try hold(io, from, id);
@@ -403,7 +404,7 @@ test "forks share frozen states until the last reference goes" {
     const id = "A1b2C3d4E5";
     const name = vfs.prefix ++ id;
     for ([_]Str{ "", "/upper", "/work" }) |sub| {
-        try tmp.dir.createDir(io, try std.mem.concat(a, u8, &.{ name, sub }), .fromMode(0o700));
+        try tmp.dir.createDir(io, try std.mem.concat(a, u8, &.{ name, sub }), platform.withMode(0o700));
     }
     try tmp.dir.writeFile(io, .{ .sub_path = name ++ "/root", .data = "/repo\x00" });
     _ = try vfs.layer(a, io, tmp.dir, id, .{ .version = 1, .id = id, .root = "/repo", .created_ms = 1, .owner = "", .parent = "" });

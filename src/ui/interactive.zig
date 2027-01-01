@@ -1161,7 +1161,7 @@ pub const Connection = struct {
                 if (interrupt.requested()) return false;
                 // The renewal prints nothing to stdout, so the pipe wakes this
                 // when it ends. The second slot is the composer's.
-                var fds: [2]posix.pollfd = @splat(.{ .fd = c.renewal.?.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 });
+                var fds: [2]posix.pollfd = @splat(.{ .fd = platform.fdOfHandle(c.renewal.?.child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 });
                 try agent.out.poll(&fds, renewal_poll_ms);
             }
         }

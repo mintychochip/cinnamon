@@ -30,6 +30,48 @@ pub const open_command = if (is_windows) win.open_command else if (is_macos) "op
 
 // -- This executable ----------------------------------------------------------
 
+/// The type Io.File.handle has on this system: a descriptor on POSIX, a HANDLE
+/// on Windows. Code that builds an Io.File out of a descriptor goes through
+/// `fileHandle` so both spellings stay in one place.
+pub const FileHandle = if (is_windows) std.os.windows.HANDLE else posix.fd_t;
+
+pub fn fileHandle(fd: posix.fd_t) FileHandle {
+    if (is_windows) return win.handleOfFd(fd) orelse std.os.windows.INVALID_HANDLE_VALUE;
+    return fd;
+}
+
+/// The descriptor for a raw handle, for a socket or a child process.
+pub fn fdOfHandle(handle: anytype) posix.fd_t {
+    if (is_windows) return win.posix.toFd(handle);
+    return handle;
+}
+
+/// The permission bits, for code that reports them. Windows has no mode bits,
+/// so the answer there is zero rather than a guess.
+pub fn modeBits(perm: anytype) u32 {
+    if (comptime is_windows) {
+        return 0;
+    } else {
+        return perm.toMode();
+    }
+}
+
+/// The permissions for a mode. Windows keeps the default ACL instead, so
+/// 0o600 and 0o644 ask for the same thing there.
+pub fn withMode(mode: u32) Io.File.Permissions {
+    if (comptime is_windows) {
+        return .default_file;
+    } else {
+        return .fromMode(mode);
+    }
+}
+
+/// The reverse, for code holding an Io.File and wanting the descriptor.
+pub fn fdOfFile(file: Io.File) posix.fd_t {
+    if (is_windows) return win.fdOf(file.handle);
+    return file.handle;
+}
+
 /// This binary's path, for a script or program that outlasts the call.
 /// Through /proc on Linux, so a rebuild that replaces the file mid-session
 /// can't pull it out from under them. macOS has only the file's own path,
@@ -472,7 +514,7 @@ test "a descriptor's path and a second handle lead to the same file" {
     const file = try tmp.dir.openFile(io, "f", .{ .path_only = true });
     defer file.close(io);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    try std.testing.expect(std.mem.endsWith(u8, pathOf(file.handle, &buf).?, "/f"));
+    try std.testing.expect(std.mem.endsWith(u8, pathOf(fdOfFile(file), &buf).?, "/f"));
     const again = try reopen(io, file);
     defer again.close(io);
     var byte: [2]u8 = undefined;
@@ -497,7 +539,7 @@ test "a process's end can be waited for with poll, before and after it's a zombi
         try std.testing.expectEqual(@as(usize, @intCast(pid)), linux.waitpid(pid, &status, 0));
         try std.testing.expectEqual(0, status);
         // Gone altogether: nothing left to wait for.
-        try std.testing.expectEqual(posix.E.SRCH, linux.errno(linux.pidfd_open(pid, 0)));
+        try std.testing.expectEqual(posix.E.SRC, linux.errno(linux.pidfd_open(pid, 0)));
     }
 }
 

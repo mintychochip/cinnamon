@@ -2501,7 +2501,7 @@ test "auto chain falls back past failing provider to next available one" {
             var stream = server.accept(testing.io) catch std.process.exit(2);
             defer stream.close(testing.io);
             var buf: [4096]u8 = undefined;
-            _ = posix.read(stream.socket.handle, &buf) catch {};
+            _ = posix.read(platform.fdOfHandle(stream.socket.handle), &buf) catch {};
             const body = if (idx == 0)
                 "{\"error\":\"rate limited\"}"
             else
@@ -2510,7 +2510,7 @@ test "auto chain falls back past failing provider to next available one" {
             const ctype = if (idx == 0) "application/json" else "text/html";
             var resp_buf: [512]u8 = undefined;
             const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status_line, ctype, body.len, body }) catch std.process.exit(3);
-            _ = linux.write(stream.socket.handle, reply.ptr, reply.len);
+            _ = linux.write(platform.fdOfHandle(stream.socket.handle), reply.ptr, reply.len);
         }
         std.process.exit(0);
     }
@@ -2763,7 +2763,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
         for (cases) |c| {
             var stream = server.accept(testing.io) catch std.process.exit(10);
             defer stream.close(testing.io);
-            const raw = readHttpRequest(a, stream.socket.handle) catch std.process.exit(11);
+            const raw = readHttpRequest(a, platform.fdOfHandle(stream.socket.handle)) catch std.process.exit(11);
             const he = std.mem.find(u8, raw, "\r\n\r\n") orelse std.process.exit(12);
             const head = raw[0..he];
             const body = raw[he + 4 ..];
@@ -2773,13 +2773,13 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
             if (std.mem.find(u8, body, c.required_substr) == null) std.process.exit(23);
             var resp_buf: [1024]u8 = undefined;
             const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ c.ctype, c.resp_body.len, c.resp_body }) catch std.process.exit(13);
-            _ = linux.write(stream.socket.handle, reply.ptr, reply.len);
+            _ = linux.write(platform.fdOfHandle(stream.socket.handle), reply.ptr, reply.len);
         }
         // Final request: Exa MCP without EXA_API_KEY.
         {
             var stream = server.accept(testing.io) catch std.process.exit(10);
             defer stream.close(testing.io);
-            const raw = readHttpRequest(a, stream.socket.handle) catch std.process.exit(11);
+            const raw = readHttpRequest(a, platform.fdOfHandle(stream.socket.handle)) catch std.process.exit(11);
             const he = std.mem.find(u8, raw, "\r\n\r\n") orelse std.process.exit(12);
             const head = raw[0..he];
             const body = raw[he + 4 ..];
@@ -2789,7 +2789,7 @@ test "loopback request capture verifies POST provider URLs and JSON bodies" {
             const mcp_body = "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: M\\nURL: https://m.example\\nText: ok\"}]}}";
             var resp_buf: [512]u8 = undefined;
             const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ mcp_body.len, mcp_body }) catch std.process.exit(13);
-            _ = linux.write(stream.socket.handle, reply.ptr, reply.len);
+            _ = linux.write(platform.fdOfHandle(stream.socket.handle), reply.ptr, reply.len);
         }
         std.process.exit(0);
     }
@@ -2865,16 +2865,16 @@ test "hung provider times out and auto chain falls back to next provider" {
         var stalled = server.accept(testing.io) catch std.process.exit(2);
         defer stalled.close(testing.io);
         var buf: [2048]u8 = undefined;
-        _ = posix.read(stalled.socket.handle, &buf) catch {};
+        _ = posix.read(platform.fdOfHandle(stalled.socket.handle), &buf) catch {};
 
         // Second request (DDG): accept and reply immediately.
         var stream = server.accept(testing.io) catch std.process.exit(3);
         defer stream.close(testing.io);
-        _ = posix.read(stream.socket.handle, &buf) catch {};
+        _ = posix.read(platform.fdOfHandle(stream.socket.handle), &buf) catch {};
         const body = "<div class=\"result\"><a class=\"result__a\" href=\"https://fallback.example\">Fallback Hit</a></div>";
         var resp_buf: [512]u8 = undefined;
         const reply = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch std.process.exit(4);
-        _ = linux.write(stream.socket.handle, reply.ptr, reply.len);
+        _ = linux.write(platform.fdOfHandle(stream.socket.handle), reply.ptr, reply.len);
         std.process.exit(0);
     }
 

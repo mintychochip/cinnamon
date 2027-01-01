@@ -164,20 +164,20 @@ pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File
         .stdin = if (stdin) |file| .{ .file = file } else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = if (own_group) 0 else null,
+        .pgid = if (comptime platform.is_windows) null else if (own_group) 0 else null,
     });
     const pid = child.id.?;
     defer interrupt.clearChild();
     var reaped = false;
     errdefer if (!reaped) {
-        stopTree(arena, io, pid);
+        stopTree(arena, io, platform.fdOfHandle(pid));
         child.kill(io);
     };
 
     var errors: std.ArrayList(u8) = .empty;
     var fds = [_]posix.pollfd{
-        .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = child.stderr.?.handle, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = platform.fdOfHandle(child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = platform.fdOfHandle(child.stderr.?.handle), .events = posix.POLL.IN, .revents = 0 },
         undefined, // composer
     };
     // It stops its own tools on SIGINT, so it gets a moment to do that.
@@ -187,11 +187,11 @@ pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File
             const now = tui.session.milliseconds();
             if (stopping == null) {
                 stopping = now;
-                _ = linux.kill(pid, .INT);
+                _ = linux.kill(platform.fdOfHandle(pid), .INT);
                 // A second Ctrl-C exits sairen, and mustn't leave this behind.
-                if (own_group) interrupt.killChildNext(pid);
+                if (own_group) interrupt.killChildNext(platform.fdOfHandle(pid));
             } else if (now - stopping.? > 4000) {
-                stopTree(arena, io, pid);
+                stopTree(arena, io, platform.fdOfHandle(pid));
                 break;
             }
         }

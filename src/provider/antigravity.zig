@@ -205,7 +205,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     if (turn.conversation) |name| try argv.append(arena, try std.fmt.allocPrint(arena, "--conversation={s}", .{name}));
 
     var stream: Stream = .{ .arena = arena, .out = out, .result = result };
-    const stdin: Io.File = .{ .handle = prompt.fd, .flags = .{ .nonblocking = false } };
+    const stdin: Io.File = .{ .handle = platform.fileHandle(prompt.fd), .flags = .{ .nonblocking = false } };
     const ended = try muse.drive(arena, io, argv.items, stdin, turn.own_group, out, &stream);
     if (result.completed) return;
     if (ended.missing()) {

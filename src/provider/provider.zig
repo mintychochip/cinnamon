@@ -614,9 +614,9 @@ const InteractiveIo = struct {
 
     fn operate(ctx: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
         switch (op) {
-            .net_read => |read| try wait(read.socket_handle, posix.POLL.IN),
+            .net_read => |read| try wait(platform.fdOfHandle(read.socket_handle), posix.POLL.IN),
             .net_write => |write| {
-                try wait(write.socket_handle, posix.POLL.OUT);
+                try wait(platform.fdOfHandle(write.socket_handle), posix.POLL.OUT);
                 var piece = write.header;
                 for (write.data, 0..) |bytes, i| {
                     if (piece.len > 0) break;
@@ -683,7 +683,7 @@ const InteractiveRead = struct {
                 return error.Canceled;
             }
             var fds = [_]posix.pollfd{
-                .{ .fd = op.net_read.socket_handle, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = platform.fdOfHandle(op.net_read.socket_handle), .events = posix.POLL.IN, .revents = 0 },
                 .{ .fd = if (self.race) |r| r.fd else -1, .events = posix.POLL.IN, .revents = 0 },
                 undefined,
             };
@@ -715,7 +715,7 @@ const InteractiveRead = struct {
                     r.drain();
                     if (r.won) return error.Canceled;
                 }
-                if (r.due()) r.start(op.net_read.socket_handle);
+                if (r.due()) r.start(platform.fdOfHandle(op.net_read.socket_handle));
             }
         }
         return self.io.operate(op);
@@ -1558,7 +1558,7 @@ pub const Provider = struct {
             req.connection.?.stream_writer.io = waiting_io;
             req.connection.?.stream_reader.io = waiting_io;
             const socket_reader = &req.connection.?.stream_reader;
-            interrupt.setSocket(socket_reader.stream.socket.handle);
+            interrupt.setSocket(platform.fdOfHandle(socket_reader.stream.socket.handle));
             if (out.composer != null or calls != null or race != null) socket_reader.io = .{ .userdata = &input, .vtable = &InteractiveRead.vtable };
             response = exchange(&req, body, &p.sent) catch |err| {
                 socket_reader.io = input.io;

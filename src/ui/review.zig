@@ -399,7 +399,7 @@ pub const Review = struct {
 
     fn end(r: *Review, job: *Job) void {
         // Bash, Bubblewrap and Python with it, or the layer stays locked.
-        if (job.child.id) |pid| _ = linux.kill(-pid, .KILL);
+        if (comptime platform.is_windows) job.child.kill(r.io) else if (job.child.id) |pid| _ = linux.kill(-pid, .KILL);
         job.deinit(r.gpa, r.io);
     }
 
@@ -920,9 +920,9 @@ pub const Review = struct {
                 if (asked) break false;
                 asked = true;
                 deadline += stop_limit_ms;
-                if (job.child.id) |pid| _ = linux.kill(-pid, .TERM);
+                if (comptime platform.is_windows) job.child.kill(r.io) else if (job.child.id) |pid| _ = linux.kill(-pid, .TERM);
             }
-            var fds = [_]posix.pollfd{.{ .fd = if (job.closed[0]) -1 else job.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
+            var fds = [_]posix.pollfd{.{ .fd = if (job.closed[0]) -1 else platform.fdOfHandle(job.child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 }};
             _ = posix.poll(&fds, poll_ms) catch {};
         };
 

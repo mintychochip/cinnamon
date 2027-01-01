@@ -414,7 +414,7 @@ pub const Project = struct {
         var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
         defer child.kill(io);
         errdefer if (child.id) |pid| posix.kill(pid, .KILL) catch {};
-        const fd = child.stdout.?.handle;
+        const fd = platform.fdOfHandle(child.stdout.?.handle);
         var out: std.ArrayList(u8) = .empty;
         while (true) {
             const left = git_ms - clock.elapsed();
