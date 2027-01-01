@@ -596,7 +596,7 @@ pub const Output = struct {
                 // Provisional rows yield to newer prose; a later call
                 // delta puts its row back after committing that text.
                 o.dropPreviews();
-                o.tty.phase = if (o.tty.request != null) .writing else null;
+                if (o.tty.active == 0) o.tty.phase = if (o.tty.request != null) .writing else null;
                 if (o.composer != null and o.tty.started != null and o.tty.typing.wpm != 0) {
                     o.tty.typing.push(o.allocator, raw) catch return error.WriteFailed;
                     try o.advanceTyping(false);
@@ -8346,6 +8346,13 @@ test "silent work names its phase, tasks and current child command" {
     try expectPlain(liveFrame(&ed), "Running");
     try expectPlain(liveFrame(&ed), "paced NVIDIA experiment");
     try expectPlain(liveFrame(&ed), "tok/s");
+
+    // Text arriving while a tool runs must not replace its status line.
+    try o.emit(.{ .text = "Still running" });
+    try expectPlain(liveFrame(&ed), "Running");
+    try expectPlain(liveFrame(&ed), "paced NVIDIA experiment");
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, liveFrame(&ed), "Writing response"));
+    try o.emit(.{ .text = "\n" });
 
     // Identical tasks still finish independently: the child pid is the id.
     try Output.childProgress(&o, "start\t101\t1\tinspect parser");
