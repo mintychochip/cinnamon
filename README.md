@@ -31,7 +31,8 @@ of the files, so nothing they change reaches yours until it's merged.
 
 ## Install
 
-On Linux x64 or arm64, install the latest release into `~/.local/bin`:
+On Linux x64 or arm64, or macOS on Apple silicon or Intel, install the latest
+release into `~/.local/bin`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mintychochip/cinnamon/main/scripts/install.sh | sh
@@ -47,12 +48,14 @@ curl -fsSL https://raw.githubusercontent.com/mintychochip/cinnamon/main/scripts/
 Both scripts verify the archive against `SHA256SUMS`. Export `CINNAMON_INSTALL_DIR`
 to use a different absolute bin directory for both commands. From a checkout,
 run `scripts/install.sh` or `scripts/update.sh`, optionally followed by a tag
-such as `v0.0.1`. For a manual install, extract the matching archive from
-[Releases](https://github.com/mintychochip/cinnamon/releases) and keep `cmn`,
-`cinnamon` and `cinnamon-vfs` together on your `PATH`.
+such as `v0.1.0`. For a manual install, extract the matching archive from
+[Releases](https://github.com/mintychochip/cinnamon/releases) and keep `cmn` and
+`cinnamon` together on your `PATH`; the Linux archives also carry
+`cinnamon-vfs`.
 
-There is no native Windows build, and the [macOS port](docs/macos.md) compiles
-but has never been run on a Mac.
+The macOS binaries compile and start, but nothing has been run on a Mac yet, so
+treat them as experimental; see [macOS](docs/macos.md). There is no Windows
+build.
 
 To build it yourself you need Linux and Zig 0.17:
 

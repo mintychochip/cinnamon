@@ -7,8 +7,13 @@ with the [checklist](#checklist-for-the-first-mac).
 
 ## Installing on a Mac
 
-You need Zig 0.17, Git and a newer Bash. macOS comes with Bash 3.2, and the
-scripts need 4.4.
+Prebuilt archives ship with each
+[release](https://github.com/mintychochip/cinnamon/releases):
+`cinnamon-macos-arm64.tar.gz` for Apple silicon and `cinnamon-macos-x64.tar.gz`
+for Intel. `scripts/install.sh` picks one from `uname`.
+
+To build it instead you need Zig 0.17, Git and a newer Bash. macOS comes with
+Bash 3.2, and the scripts need 4.4.
 
 ```sh
 brew install bash
