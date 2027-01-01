@@ -18,7 +18,12 @@
 //! themes existed.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const tui = @import("tui");
+
+const config_file = @import("../config/config.zig");
 
 /// How much colour the terminal claimed. A terminal that doesn't
 /// claim truecolor gets the nearest entry in the 256-colour cube
@@ -62,6 +67,68 @@ pub const Theme = struct {
 
 pub const terminal_id = "terminal";
 pub const terminal_about = "Your terminal decides the colours";
+pub const custom_id = "custom";
+pub const file_name = "theme.json";
+pub const max_file_bytes = 16 * 1024;
+pub const max_name_len = 64;
+pub const max_about_len = 128;
+
+pub const Spec = struct {
+    name: []const u8 = "Custom",
+    about: []const u8 = "",
+    base: u24,
+    accent: u24,
+    surface: ?u24 = null,
+    text: ?u24 = null,
+    muted: ?u24 = null,
+    red: ?u24 = null,
+    orange: ?u24 = null,
+    yellow: ?u24 = null,
+    green: ?u24 = null,
+    teal: ?u24 = null,
+    cyan: ?u24 = null,
+    blue: ?u24 = null,
+    lavender: ?u24 = null,
+    purple: ?u24 = null,
+    pink: ?u24 = null,
+};
+
+pub const LoadResult = union(enum) {
+    loaded: *const Theme,
+    missing,
+    invalid: []const u8,
+};
+
+pub const RefreshResult = union(enum) {
+    unchanged,
+    loaded: *const Theme,
+    removed,
+    invalid: []const u8,
+};
+
+const FileSig = struct {
+    inode: u64,
+    mtime: i96,
+    size: u64,
+
+    fn eql(a: FileSig, b: FileSig) bool {
+        return a.inode == b.inode and a.mtime == b.mtime and a.size == b.size;
+    }
+};
+
+const dark_custom_about = "Dark custom · for a dark terminal";
+const light_custom_about = "Light custom · wants a light terminal";
+
+var custom_present: bool = false;
+var custom_theme: Theme = undefined;
+var custom_spec: Spec = .{ .base = 0x1e1e2e, .accent = 0xcba6f7 };
+var custom_name_buf: [max_name_len]u8 = undefined;
+var custom_name_len: usize = 0;
+var custom_about_buf: [max_about_len]u8 = undefined;
+var custom_about_len: usize = 0;
+var custom_sig: ?FileSig = null;
+var custom_path_buf: [512]u8 = undefined;
+var custom_path_len: usize = 0;
 
 /// The schemes people already have in their editors, with their own
 /// published colours. A few run short of hues — Nord has no pink,
@@ -85,21 +152,446 @@ pub const themes = [_]Theme{
 pub const ids = blk: {
     var text: []const u8 = terminal_id;
     for (themes) |t| text = text ++ ", " ++ t.id;
-    break :blk text;
+    break :blk text ++ ", " ++ custom_id;
 };
 
+pub fn path(arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
+    return config_file.path(arena, env, file_name);
+}
+
+pub fn custom() ?*const Theme {
+    return if (custom_present) &custom_theme else null;
+}
+
+pub fn customSpec() ?Spec {
+    if (!custom_present) return null;
+    var s = custom_spec;
+    s.name = custom_name_buf[0..custom_name_len];
+    s.about = custom_about_buf[0..custom_about_len];
+    return s;
+}
+
+pub fn clearCustom() void {
+    custom_present = false;
+    custom_sig = null;
+    custom_path_len = 0;
+    if (active == &custom_theme) use(null);
+}
+
 pub fn find(id: []const u8) ?*const Theme {
+    if (std.mem.eql(u8, id, custom_id)) return custom();
     for (&themes) |*t| if (std.mem.eql(u8, t.id, id)) return t;
     return null;
 }
 
 pub fn known(id: []const u8) bool {
-    return std.mem.eql(u8, id, terminal_id) or find(id) != null;
+    return std.mem.eql(u8, id, terminal_id) or std.mem.eql(u8, id, custom_id) or find(id) != null;
 }
 
 pub fn nameOf(id: ?[]const u8) []const u8 {
-    const t = find(id orelse return "Terminal") orelse return "Terminal";
+    const key = id orelse return "Terminal";
+    if (std.mem.eql(u8, key, custom_id)) return if (custom()) |t| t.name else "Custom";
+    const t = find(key) orelse return "Terminal";
     return t.name;
+}
+
+/// Parses `#rrggbb`, `rrggbb`, `#rgb` or `rgb`, ignoring surrounding blanks.
+pub fn parseHex(raw: []const u8) ?u24 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const hex = if (std.mem.startsWith(u8, trimmed, "#")) trimmed[1..] else trimmed;
+    if (hex.len == 3) {
+        var out: u24 = 0;
+        for (hex) |c| {
+            const d = std.fmt.charToDigit(c, 16) catch return null;
+            out = (out << 8) | (@as(u24, d) * 17);
+        }
+        return out;
+    }
+    if (hex.len == 6) {
+        return std.fmt.parseInt(u24, hex, 16) catch null;
+    }
+    return null;
+}
+
+pub fn formatHex(color: u24, buf: *[7]u8) []const u8 {
+    return std.fmt.bufPrint(buf, "#{x:0>6}", .{color}) catch unreachable;
+}
+
+const Hsl = struct { h: f64, s: f64, l: f64 };
+
+fn rgbToHsl(color: u24) Hsl {
+    const rgb = channels(color);
+    const r = @as(f64, @floatFromInt(rgb[0])) / 255.0;
+    const g = @as(f64, @floatFromInt(rgb[1])) / 255.0;
+    const b = @as(f64, @floatFromInt(rgb[2])) / 255.0;
+    const hi = @max(r, @max(g, b));
+    const lo = @min(r, @min(g, b));
+    const delta = hi - lo;
+    const l = (hi + lo) * 0.5;
+    if (delta == 0) return .{ .h = 0, .s = 0, .l = l };
+    const s = if (l > 0.5) delta / (2.0 - hi - lo) else delta / (hi + lo);
+    var h: f64 = if (hi == r)
+        (g - b) / delta + (if (g < b) @as(f64, 6.0) else 0.0)
+    else if (hi == g)
+        (b - r) / delta + 2.0
+    else
+        (r - g) / delta + 4.0;
+    h *= 60.0;
+    return .{ .h = h, .s = s, .l = l };
+}
+
+fn hueToChannel(p: f64, q: f64, t_in: f64) u8 {
+    var t = t_in;
+    if (t < 0) t += 1;
+    if (t > 1) t -= 1;
+    const v = if (t < 1.0 / 6.0)
+        p + (q - p) * 6.0 * t
+    else if (t < 0.5)
+        q
+    else if (t < 2.0 / 3.0)
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    else
+        p;
+    return @intFromFloat(@round(std.math.clamp(v, 0.0, 1.0) * 255.0));
+}
+
+fn hslToRgb(hsl: Hsl) u24 {
+    const s = std.math.clamp(hsl.s, 0.0, 1.0);
+    const l = std.math.clamp(hsl.l, 0.0, 1.0);
+    if (s == 0) {
+        const c: u24 = @intFromFloat(@round(l * 255.0));
+        return (c << 16) | (c << 8) | c;
+    }
+    const q = if (l < 0.5) l * (1.0 + s) else l + s - l * s;
+    const p = 2.0 * l - q;
+    const h = @mod(hsl.h, 360.0) / 360.0;
+    const r: u24 = hueToChannel(p, q, h + 1.0 / 3.0);
+    const g: u24 = hueToChannel(p, q, h);
+    const b: u24 = hueToChannel(p, q, h - 1.0 / 3.0);
+    return (r << 16) | (g << 8) | b;
+}
+
+fn relLuminance(color: u24) f64 {
+    const rgb = channels(color);
+    var total: f64 = 0;
+    for (rgb, [3]f64{ 0.2126, 0.7152, 0.0722 }) |channel, weight| {
+        const v = @as(f64, @floatFromInt(channel)) / 255.0;
+        total += weight * if (v <= 0.03928) v / 12.92 else std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
+    }
+    return total;
+}
+
+fn contrastRatio(a: u24, b: u24) f64 {
+    const x = relLuminance(a);
+    const y = relLuminance(b);
+    return (@max(x, y) + 0.05) / (@min(x, y) + 0.05);
+}
+
+fn baseIsLight(base: u24) bool {
+    const rgb = channels(base);
+    return @as(u16, rgb[0]) + rgb[1] + rgb[2] > 384;
+}
+
+fn ensureContrast(color: u24, base: u24, light: bool, min_ratio: f64) u24 {
+    if (contrastRatio(color, base) >= min_ratio) return color;
+    var hsl = rgbToHsl(color);
+    var i: usize = 0;
+    while (i < 40) : (i += 1) {
+        hsl.l = if (light) @max(0.05, hsl.l - 0.03) else @min(0.95, hsl.l + 0.03);
+        const candidate = hslToRgb(hsl);
+        if (contrastRatio(candidate, base) >= min_ratio) return candidate;
+    }
+    const dark_pole: u24 = 0x111111;
+    const light_pole: u24 = 0xf2f2f2;
+    return if (contrastRatio(dark_pole, base) >= contrastRatio(light_pole, base)) dark_pole else light_pole;
+}
+
+/// Derives a complete, readable 14-colour palette from `base` and `accent`,
+/// preserving any explicit colours in `spec`.
+pub fn derive(spec: Spec) Theme {
+    const light = baseIsLight(spec.base);
+    const base_hsl = rgbToHsl(spec.base);
+    const accent_hsl = rgbToHsl(spec.accent);
+    const tint_s = @min(base_hsl.s, 0.25);
+
+    const surface = spec.surface orelse hslToRgb(.{
+        .h = base_hsl.h,
+        .s = @min(base_hsl.s, 0.32),
+        .l = if (light) @max(0.0, base_hsl.l - 0.08) else @min(1.0, base_hsl.l + 0.09),
+    });
+    const text = spec.text orelse ensureContrast(
+        hslToRgb(.{ .h = base_hsl.h, .s = tint_s, .l = if (light) 0.20 else 0.89 }),
+        spec.base,
+        light,
+        5.0,
+    );
+    const muted = spec.muted orelse ensureContrast(
+        hslToRgb(.{ .h = base_hsl.h, .s = @min(base_hsl.s, 0.22), .l = if (light) 0.43 else 0.62 }),
+        spec.base,
+        light,
+        2.6,
+    );
+
+    // Anchor saturation to the accent so a muted accent yields a calm
+    // palette and a vivid accent yields a punchy one, while keeping the
+    // semantic hues recognisable across errors, diffs and syntax.
+    const hue = struct {
+        fn make(target_h: f64, target_s: f64, accent_s: f64, accent_l: f64, base: u24, is_light: bool) u24 {
+            const s = std.math.clamp(target_s * 0.45 + accent_s * 0.55, 0.28, 0.90);
+            const l = if (is_light)
+                std.math.clamp(0.36 + (accent_l - 0.5) * 0.14, 0.28, 0.44)
+            else
+                std.math.clamp(0.73 + (accent_l - 0.6) * 0.18, 0.65, 0.82);
+            return ensureContrast(hslToRgb(.{ .h = target_h, .s = s, .l = l }), base, is_light, 3.2);
+        }
+    }.make;
+
+    const lavender = spec.lavender orelse ensureContrast(spec.accent, spec.base, light, 2.8);
+    const about = if (spec.about.len > 0)
+        spec.about
+    else if (light)
+        light_custom_about
+    else
+        dark_custom_about;
+
+    return .{
+        .id = custom_id,
+        .name = if (spec.name.len > 0) spec.name else "Custom",
+        .about = about,
+        .base = spec.base,
+        .surface = surface,
+        .text = text,
+        .muted = muted,
+        .red = spec.red orelse hue(352, 0.78, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .orange = spec.orange orelse hue(26, 0.80, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .yellow = spec.yellow orelse hue(46, 0.76, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .green = spec.green orelse hue(128, 0.58, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .teal = spec.teal orelse hue(172, 0.56, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .cyan = spec.cyan orelse hue(194, 0.72, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .blue = spec.blue orelse hue(216, 0.78, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .lavender = lavender,
+        .purple = spec.purple orelse hue(276, 0.74, accent_hsl.s, accent_hsl.l, spec.base, light),
+        .pink = spec.pink orelse hue(326, 0.76, accent_hsl.s, accent_hsl.l, spec.base, light),
+    };
+}
+
+fn installCustom(spec: Spec, sig: ?FileSig, file_path: ?[]const u8) *const Theme {
+    const trimmed_name = std.mem.trim(u8, if (spec.name.len > 0) spec.name else "Custom", " \t\r\n");
+    const name = if (trimmed_name.len > 0) trimmed_name else "Custom";
+    const name_len = @min(name.len, custom_name_buf.len);
+    @memcpy(custom_name_buf[0..name_len], name[0..name_len]);
+    custom_name_len = name_len;
+
+    const trimmed_about = std.mem.trim(u8, spec.about, " \t\r\n");
+    const about_src = if (trimmed_about.len > 0)
+        trimmed_about
+    else if (baseIsLight(spec.base))
+        light_custom_about
+    else
+        dark_custom_about;
+    const about_len = @min(about_src.len, custom_about_buf.len);
+    @memcpy(custom_about_buf[0..about_len], about_src[0..about_len]);
+    custom_about_len = about_len;
+
+    var stored = spec;
+    stored.name = custom_name_buf[0..custom_name_len];
+    stored.about = custom_about_buf[0..custom_about_len];
+    custom_spec = stored;
+    custom_theme = derive(stored);
+    custom_present = true;
+    custom_sig = sig;
+    if (file_path) |p| {
+        const plen = @min(p.len, custom_path_buf.len);
+        @memcpy(custom_path_buf[0..plen], p[0..plen]);
+        custom_path_len = plen;
+    }
+    if (active == &custom_theme) use(&custom_theme);
+    return &custom_theme;
+}
+
+fn errMsg(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    return std.fmt.bufPrint(buf, fmt, args) catch "invalid theme.json";
+}
+
+const color_fields = [_][]const u8{
+    "surface", "text", "muted", "red", "orange", "yellow", "green", "teal", "cyan", "blue", "lavender", "purple", "pink",
+};
+
+fn isKnownField(key: []const u8) bool {
+    for ([_][]const u8{ "name", "about", "base", "accent" }) |k| if (std.mem.eql(u8, key, k)) return true;
+    for (color_fields) |k| if (std.mem.eql(u8, key, k)) return true;
+    return false;
+}
+
+pub const ParseResult = union(enum) {
+    ok: Spec,
+    err: []const u8,
+};
+
+pub fn parseSpec(allocator: Allocator, text: []const u8, err_buf: []u8) ParseResult {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch
+        return .{ .err = errMsg(err_buf, "theme.json isn't valid JSON", .{}) };
+    defer parsed.deinit();
+    if (parsed.value != .object)
+        return .{ .err = errMsg(err_buf, "theme.json top level must be a JSON object", .{}) };
+    const obj = parsed.value.object;
+    const base_val = obj.get("base") orelse
+        return .{ .err = errMsg(err_buf, "theme.json is missing \"base\"", .{}) };
+    if (base_val != .string)
+        return .{ .err = errMsg(err_buf, "theme.json \"base\" must be a hex string", .{}) };
+    const base = parseHex(base_val.string) orelse
+        return .{ .err = errMsg(err_buf, "theme.json \"base\" isn't a valid hex colour", .{}) };
+    const accent_val = obj.get("accent") orelse
+        return .{ .err = errMsg(err_buf, "theme.json is missing \"accent\"", .{}) };
+    if (accent_val != .string)
+        return .{ .err = errMsg(err_buf, "theme.json \"accent\" must be a hex string", .{}) };
+    const accent = parseHex(accent_val.string) orelse
+        return .{ .err = errMsg(err_buf, "theme.json \"accent\" isn't a valid hex colour", .{}) };
+
+    var spec: Spec = .{ .base = base, .accent = accent };
+    if (obj.get("name")) |v| {
+        if (v != .string)
+            return .{ .err = errMsg(err_buf, "theme.json \"name\" must be a string", .{}) };
+        const trimmed = std.mem.trim(u8, v.string, " \t\r\n");
+        if (trimmed.len > 0) {
+            spec.name = allocator.dupe(u8, trimmed[0..@min(trimmed.len, max_name_len)]) catch
+                return .{ .err = errMsg(err_buf, "out of memory reading theme.json", .{}) };
+        }
+    }
+    if (obj.get("about")) |v| {
+        if (v != .string)
+            return .{ .err = errMsg(err_buf, "theme.json \"about\" must be a string", .{}) };
+        const trimmed = std.mem.trim(u8, v.string, " \t\r\n");
+        if (trimmed.len > 0) {
+            spec.about = allocator.dupe(u8, trimmed[0..@min(trimmed.len, max_about_len)]) catch
+                return .{ .err = errMsg(err_buf, "out of memory reading theme.json", .{}) };
+        }
+    }
+    inline for (color_fields) |field_name| {
+        if (obj.get(field_name)) |v| {
+            if (v == .null) {
+                @field(spec, field_name) = null;
+            } else if (v != .string) {
+                return .{ .err = errMsg(err_buf, "theme.json \"{s}\" must be a hex string", .{field_name}) };
+            } else {
+                @field(spec, field_name) = parseHex(v.string) orelse
+                    return .{ .err = errMsg(err_buf, "theme.json \"{s}\" isn't a valid hex colour", .{field_name}) };
+            }
+        }
+    }
+    return .{ .ok = spec };
+}
+
+fn statSig(io: Io, file_path: []const u8) ?FileSig {
+    const stat = Io.Dir.cwd().statFile(io, file_path, .{}) catch return null;
+    return .{ .inode = stat.inode, .mtime = stat.mtime.nanoseconds, .size = stat.size };
+}
+
+fn recordPath(file_path: []const u8) void {
+    const plen = @min(file_path.len, custom_path_buf.len);
+    @memcpy(custom_path_buf[0..plen], file_path[0..plen]);
+    custom_path_len = plen;
+}
+
+pub fn loadCustom(allocator: Allocator, io: Io, env: *const std.process.Environ.Map, err_buf: []u8) LoadResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const file_path = path(arena.allocator(), env) catch return .{ .invalid = errMsg(err_buf, "couldn't locate theme.json", .{}) };
+    return loadCustomAt(arena.allocator(), io, file_path, err_buf);
+}
+
+pub fn loadCustomAt(allocator: Allocator, io: Io, file_path: []const u8, err_buf: []u8) LoadResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const text = Io.Dir.cwd().readFileAlloc(io, file_path, arena.allocator(), .limited(max_file_bytes)) catch |err| switch (err) {
+        error.FileNotFound => {
+            custom_present = false;
+            custom_sig = null;
+            recordPath(file_path);
+            if (active == &custom_theme) use(null);
+            return .missing;
+        },
+        else => |e| return .{ .invalid = errMsg(err_buf, "can't read theme.json: {t}", .{e}) },
+    };
+    const sig = statSig(io, file_path);
+    const spec = switch (parseSpec(arena.allocator(), text, err_buf)) {
+        .ok => |s| s,
+        .err => |msg| {
+            custom_sig = sig;
+            recordPath(file_path);
+            return .{ .invalid = msg };
+        },
+    };
+    return .{ .loaded = installCustom(spec, sig, file_path) };
+}
+
+pub fn refreshCustom(allocator: Allocator, io: Io, env: *const std.process.Environ.Map, err_buf: []u8) RefreshResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const file_path = path(arena.allocator(), env) catch return .unchanged;
+    const same_path = custom_path_len == file_path.len and std.mem.eql(u8, custom_path_buf[0..custom_path_len], file_path);
+    const sig = statSig(io, file_path);
+    if (sig == null) {
+        if (!custom_present and custom_sig == null and same_path) return .unchanged;
+        const had = custom_present;
+        custom_present = false;
+        custom_sig = null;
+        recordPath(file_path);
+        if (active == &custom_theme) use(null);
+        return if (had) .removed else .unchanged;
+    }
+    if (same_path and custom_sig != null and FileSig.eql(custom_sig.?, sig.?)) return .unchanged;
+    return switch (loadCustomAt(arena.allocator(), io, file_path, err_buf)) {
+        .loaded => |t| .{ .loaded = t },
+        .missing => .removed,
+        .invalid => |msg| .{ .invalid = msg },
+    };
+}
+
+pub fn formatSpecJson(allocator: Allocator, spec: Spec) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var s: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
+    try s.beginObject();
+    const trimmed_name = std.mem.trim(u8, if (spec.name.len > 0) spec.name else "Custom", " \t\r\n");
+    try s.objectField("name");
+    try s.write(if (trimmed_name.len > 0) trimmed_name else "Custom");
+    const trimmed_about = std.mem.trim(u8, spec.about, " \t\r\n");
+    if (trimmed_about.len > 0) {
+        try s.objectField("about");
+        try s.write(trimmed_about);
+    }
+    var hex: [7]u8 = undefined;
+    try s.objectField("base");
+    try s.write(formatHex(spec.base, &hex));
+    try s.objectField("accent");
+    try s.write(formatHex(spec.accent, &hex));
+    inline for (color_fields) |field_name| {
+        if (@field(spec, field_name)) |c| {
+            try s.objectField(field_name);
+            try s.write(formatHex(c, &hex));
+        }
+    }
+    try s.endObject();
+    try out.writer.writeByte('\n');
+    return out.toOwnedSlice();
+}
+
+pub fn saveCustomAt(allocator: Allocator, io: Io, file_path: []const u8, spec: Spec) !*const Theme {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const held = try config_file.lock(arena.allocator(), io, file_path);
+    defer held.close(io);
+    const bytes = try formatSpecJson(arena.allocator(), spec);
+    try config_file.save(io, file_path, bytes);
+    return installCustom(spec, statSig(io, file_path), file_path);
+}
+
+pub fn saveCustom(allocator: Allocator, io: Io, env: *const std.process.Environ.Map, spec: Spec) !*const Theme {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const file_path = try path(arena.allocator(), env);
+    return saveCustomAt(allocator, io, file_path, spec);
 }
 
 var active: ?*const Theme = null;
@@ -396,4 +888,111 @@ test "themes are findable, readable in the preview, and leave the terminal alone
     try testing.expectEqual(@as(u8, 231), nearest(.{ 255, 255, 255 }));
     try testing.expectEqual(@as(u8, 16), nearest(.{ 0, 0, 0 }));
     try testing.expect(nearest(.{ 128, 128, 128 }) >= 232);
+}
+
+test "custom themes parse, derive readable palettes, save and refresh" {
+    const testing = std.testing;
+    defer {
+        clearCustom();
+        use(null);
+        setShading(.indexed);
+    }
+    clearCustom();
+    setShading(.rgb);
+
+    try testing.expectEqual(@as(?u24, 0x1e1e2e), parseHex("#1e1e2e"));
+    try testing.expectEqual(@as(?u24, 0x1e1e2e), parseHex("1E1E2E"));
+    try testing.expectEqual(@as(?u24, 0xff00aa), parseHex("#f0a"));
+    try testing.expectEqual(@as(?u24, 0xffffff), parseHex(" fff "));
+    try testing.expect(parseHex("#12") == null);
+    try testing.expect(parseHex("zzzzzz") == null);
+    var hex_buf: [7]u8 = undefined;
+    try testing.expectEqualStrings("#0a1b2c", formatHex(0x0a1b2c, &hex_buf));
+
+    // Extreme base/accent pairs always keep readable preview text, and
+    // realistic dark/light bases keep diff shades readable too.
+    for ([_]u24{ 0x000000, 0xffffff, 0x002b36, 0xfdf6e3, 0x1a0d2e, 0x00ff00, 0xff5500 }) |base| {
+        for ([_]u24{ 0x000000, 0xffffff, 0xff0000, 0x00ff88, 0x7c3aed, 0x333333 }) |accent| {
+            const derived = derive(.{ .name = "Test", .base = base, .accent = accent });
+            try testing.expect(contrastRatio(derived.text, derived.base) >= 4.5);
+        }
+    }
+    for ([_]u24{ 0x000000, 0xffffff, 0x002b36, 0xfdf6e3, 0x1a0d2e, 0x120f08 }) |base| {
+        for ([_]u24{ 0x000000, 0xffffff, 0xff0000, 0x00ff88, 0x7c3aed, 0x333333 }) |accent| {
+            const derived = derive(.{ .name = "Test", .base = base, .accent = accent });
+            use(&derived);
+            const added = diffShade(.added).?;
+            const removed = diffShade(.removed).?;
+            try testing.expect(added.bg.rgb[1] > added.bg.rgb[0] and added.bg.rgb[1] > added.bg.rgb[2]);
+            try testing.expect(removed.bg.rgb[0] > removed.bg.rgb[1] and removed.bg.rgb[0] > removed.bg.rgb[2]);
+            for ([_]tui.Shade{ added, removed, wordShade(.added).?, wordShade(.removed).? }) |shade| {
+                try testing.expect(contrastRatio(
+                    (@as(u24, shade.fg.rgb[0]) << 16) | (@as(u24, shade.fg.rgb[1]) << 8) | shade.fg.rgb[2],
+                    (@as(u24, shade.bg.rgb[0]) << 16) | (@as(u24, shade.bg.rgb[1]) << 8) | shade.bg.rgb[2],
+                ) >= 3.0);
+            }
+        }
+    }
+
+    // Explicit overrides win over derived colours.
+    const explicit = derive(.{ .name = "Plum", .base = 0x1a1423, .accent = 0xd9a7ff, .red = 0xff3344, .green = 0x44ee88 });
+    try testing.expectEqual(@as(u24, 0xff3344), explicit.red);
+    try testing.expectEqual(@as(u24, 0x44ee88), explicit.green);
+    try testing.expectEqualStrings("Dark custom · for a dark terminal", explicit.about);
+
+    // Save, load, refresh (unchanged / updated / invalid / removed).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const cfg_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/cfg", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(alloc);
+    try env.put("SAIREN_CONFIG_DIR", cfg_dir);
+
+    try testing.expect(known(custom_id));
+    try testing.expect(find(custom_id) == null);
+    try testing.expectEqualStrings("Custom", nameOf(custom_id));
+
+    var err_buf: [256]u8 = undefined;
+    try testing.expect(loadCustom(alloc, testing.io, &env, &err_buf) == .missing);
+    try testing.expect(refreshCustom(alloc, testing.io, &env, &err_buf) == .unchanged);
+
+    const saved = try saveCustom(alloc, testing.io, &env, .{
+        .name = "Amber CRT",
+        .about = "Warm phosphor glow",
+        .base = 0x120f08,
+        .accent = 0xffb347,
+        .green = 0x8fd694,
+    });
+    try testing.expectEqualStrings("Amber CRT", saved.name);
+    try testing.expectEqualStrings("Amber CRT", nameOf(custom_id));
+    try testing.expectEqual(saved, find(custom_id).?);
+    try testing.expectEqual(@as(u24, 0x8fd694), saved.green);
+    try testing.expect(refreshCustom(alloc, testing.io, &env, &err_buf) == .unchanged);
+
+    use(saved);
+    try testing.expectEqual(saved, current().?);
+
+    // External update is picked up on refresh.
+    const file_path = try path(alloc, &env);
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = file_path, .data = "{\"name\":\"Mint\",\"base\":\"#0e1b18\",\"accent\":\"#6ee7b7\"}\n" });
+    switch (refreshCustom(alloc, testing.io, &env, &err_buf)) {
+        .loaded => |t| {
+            try testing.expectEqualStrings("Mint", t.name);
+            try testing.expectEqual(t, current().?);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Invalid file reports an error once without dropping the last good theme.
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = file_path, .data = "{\"base\":\"nope\"}" });
+    try testing.expect(refreshCustom(alloc, testing.io, &env, &err_buf) == .invalid);
+    try testing.expectEqualStrings("Mint", custom().?.name);
+    try testing.expect(refreshCustom(alloc, testing.io, &env, &err_buf) == .unchanged);
+
+    // Deleting the file removes the custom theme and clears active.
+    try Io.Dir.cwd().deleteFile(testing.io, file_path);
+    try testing.expect(refreshCustom(alloc, testing.io, &env, &err_buf) == .removed);
+    try testing.expect(custom() == null and current() == null);
 }

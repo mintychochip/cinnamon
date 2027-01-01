@@ -11,7 +11,7 @@ Point it at two builds to compare listings:
 
     python3 bench/inbox_eval.py --dry-run
     python3 bench/inbox_eval.py --old /path/to/old/sairen \
-        --new zig-out/bin/sairen --output bench/results/inbox-1
+        --new zig-out/bin/cin --output bench/results/inbox-1
 
 The cases deliberately oversample the context a listing might carry, such
 as branches, recent edits and VFS layers. They're split into controls the
@@ -573,7 +573,7 @@ def report(rows: list[dict]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--old", type=Path)
-    parser.add_argument("--new", type=Path, default=Path("zig-out/bin/sairen"))
+    parser.add_argument("--new", type=Path, default=Path("zig-out/bin/cin"))
     parser.add_argument("--model", action="append", default=[],
                         help="PROVIDER:MODEL, repeatable")
     parser.add_argument("--thinking", default="low")

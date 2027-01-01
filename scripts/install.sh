@@ -9,7 +9,7 @@ install_sairen() {
     case $bin in /*) ;; *) die 'SAIREN_INSTALL_DIR must be absolute' ;; esac
     if [ "${1:-}" = --update ]; then
         shift
-        [ -x "$bin/srn" ] || die "No installation in $bin. Run install.sh first."
+        [ -x "$bin/cin" ] || die "No installation in $bin. Run install.sh first."
     fi
     [ "$#" -le 1 ] || die 'Usage: install.sh [vX.Y.Z]'
     base=https://github.com/mintychochip/sairen/releases
@@ -20,8 +20,8 @@ install_sairen() {
         *) die 'Expected a release tag such as v0.0.1' ;;
     esac
     case $(uname -s) in
-        Linux) os=linux; files='sairen-vfs sairen srn' ;;
-        Darwin) os=macos; files='sairen srn' ;;
+        Linux) os=linux; files='sairen-vfs cin' ;;
+        Darwin) os=macos; files='cin' ;;
         *) die 'Unsupported operating system' ;;
     esac
     case $(uname -m) in
@@ -33,9 +33,6 @@ install_sairen() {
     mkdir -p "$bin"
     for file in $files; do
         [ ! -d "$bin/$file" ] || die "$bin/$file is a directory"
-        if [ -e "$bin/$file" ] || [ -L "$bin/$file" ]; then
-            [ "$(readlink "$bin/srn" || :)" = sairen ] || die "Refusing to replace an unmanaged $bin/$file"
-        fi
     done
     tmp=$(mktemp -d "$bin/.sairen.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
@@ -55,11 +52,10 @@ install_sairen() {
     for file in $files; do
         [ -x "$file" ] || die "Missing executable: $file"
     done
-    [ "$(readlink srn)" = sairen ] || die 'Unexpected srn link'
-    ./srn --version
+    ./cin --version
     for file in $files; do mv -f "$file" "$bin/$file"; done
     echo "Installed in $bin"
-    case :$PATH: in *:"$bin":*) ;; *) echo "Add $bin to your PATH to run srn." ;; esac
+    case :$PATH: in *:"$bin":*) ;; *) echo "Add $bin to your PATH to run cin." ;; esac
 }
 
 install_sairen "$@"

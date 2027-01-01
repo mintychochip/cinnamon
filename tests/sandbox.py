@@ -14,7 +14,7 @@ import threading
 import time
 
 checkout = Path(__file__).resolve().parents[1]
-binary = Path(sys.argv[1] if len(sys.argv) > 1 else checkout / 'zig-out/bin/sairen').resolve(strict=True)
+binary = Path(sys.argv[1] if len(sys.argv) > 1 else checkout / 'zig-out/bin/cin').resolve(strict=True)
 results = []
 systems = []
 calls = 0

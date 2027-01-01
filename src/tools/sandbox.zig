@@ -974,8 +974,8 @@ test "paths a command could have written" {
     var box: Box = .{ .arena = std.testing.allocator, .root = "/home/a/project", .tmp = "/tmp/sairen-sandbox-1/x/tmp", .argv = &.{}, .socket_dirs = &.{} };
     active = &box;
     defer active = null;
-    try std.testing.expect(writable("/home/a/project/zig-out/bin/srn"));
-    try std.testing.expect(!writable("/home/a/project-2/srn"));
+    try std.testing.expect(writable("/home/a/project/zig-out/bin/cin"));
+    try std.testing.expect(!writable("/home/a/project-2/cin"));
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("/tmp/sairen-sandbox-1/x/tmp/a", hostPath("/tmp/a", &buf));
     try std.testing.expectEqualStrings("/home/a/project/a", hostPath("/home/a/project/a", &buf));

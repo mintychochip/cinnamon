@@ -50,7 +50,7 @@ class Side(BaseHTTPRequestHandler):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cin").resolve())
     server = ThreadingHTTPServer(("127.0.0.1", 0), Side)
     server.daemon_threads = True
     server.steps, server.requests, server.lock = [], [], threading.Lock()

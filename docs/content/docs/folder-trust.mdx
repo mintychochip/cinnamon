@@ -23,13 +23,13 @@ Approvals are saved in your user `settings.json` for that exact resolved path—
 
 ## Manage trusted folders
 
-Use the `srn settings trust` subcommands to inspect or update saved approvals:
+Use the `cin settings trust` subcommands to inspect or update saved approvals:
 
 | Command | Action |
 | --- | --- |
-| `srn settings trust list` | List all trusted folders |
-| `srn settings trust add` | Approve the current folder in advance |
-| `srn settings trust remove` | Remove approval so Sairen prompts again next time |
+| `cin settings trust list` | List all trusted folders |
+| `cin settings trust add` | Approve the current folder in advance |
+| `cin settings trust remove` | Remove approval so Sairen prompts again next time |
 
 ## Non-interactive runs and parent folders
 
@@ -37,5 +37,5 @@ Use the `srn settings trust` subcommands to inspect or update saved approvals:
 - **Parent folders** between the repository root and your current directory are checked independently. Approving a subfolder does not trust folders above it. An `AGENTS.md` or `CLAUDE.md` in an ancestor directory is loaded only if that directory is trusted too; otherwise Sairen skips it and names it at startup. This applies to interactive runs, non-interactive runs, and subagents alike.
 
 <Callout type="info">
-To load repository-root instructions when starting Sairen from a subfolder, run `srn settings trust add` at the repository root.
+To load repository-root instructions when starting Sairen from a subfolder, run `cin settings trust add` at the repository root.
 </Callout>

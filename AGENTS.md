@@ -72,7 +72,7 @@ tests only
 Start a Zig change with `zig build test`, which runs the unit tests for the
 program, the TUI library, the platform module and the model radar. That
 step doesn't install the binary, so run `zig build` before the integration
-tests, most of which default to `zig-out/bin/sairen`. Below, a bare `mcp.py`
+tests, most of which default to `zig-out/bin/cin`. Below, a bare `mcp.py`
 means `python3 tests/mcp.py`; pick the rows the change touches, since a
 docs-only change needs just the last one.
 

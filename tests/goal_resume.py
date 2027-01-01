@@ -14,7 +14,7 @@ from goal_evidence import Chat
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve())
     with tempfile.TemporaryDirectory(prefix='sairen-goal-resume-') as root:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith('SAIREN_') and 'API_KEY' not in k and k != 'HF_TOKEN'}

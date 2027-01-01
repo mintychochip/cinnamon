@@ -5,28 +5,28 @@ description: "Set up Sairen's 42 providers, sign-in methods, local servers, infe
 
 <a id="providers" className="command-anchor" />
 
-Run `srn providers` to inspect all 42 supported providers, their sign-in methods, key environment variables, sign-in status, and the current selection. Run `srn login` to pick interactively, or pass a provider number or ID directly.
+Run `cin providers` to inspect all 42 supported providers, their sign-in methods, key environment variables, sign-in status, and the current selection. Run `cin login` to pick interactively, or pass a provider number or ID directly.
 
 **Signing in updates the default provider**, including in settings.
 
 | Task | Example |
 | --- | --- |
-| Sign in through a browser | `srn login claude` (add `--manual` to paste a code) |
-| Sign in with a GitHub device code | `srn login copilot` |
-| List models from an endpoint | `srn models groq` |
-| Choose a model for one run | `srn --provider chatgpt -m gpt-6.2-sol` |
+| Sign in through a browser | `cin login claude` (add `--manual` to paste a code) |
+| Sign in with a GitHub device code | `cin login copilot` |
+| List models from an endpoint | `cin models groq` |
+| Choose a model for one run | `cin --provider chatgpt -m gpt-6.2-sol` |
 
 ## Sign-in methods
 
-- **Account sign-in:** `claude`, `chatgpt`, `copilot`, `openrouter`. OpenRouter also accepts a key via `srn login openrouter --api-key-env OPENROUTER_API_KEY`.
+- **Account sign-in:** `claude`, `chatgpt`, `copilot`, `openrouter`. OpenRouter also accepts a key via `cin login openrouter --api-key-env OPENROUTER_API_KEY`.
 - **Installed clients:** `muse-code`, `antigravity`, `mistral-vibe`. These run their own tools and manage their own sign-ins.
 - **API key:** `opencode-go`, `anthropic`, `openai`, `google`, `xai`, `deepseek`, `mistral`, `groq`, `cerebras`, `together`, `fireworks`, `fireworks-nexus`, `nvidia`, `huggingface`, `moonshot`, `zai`, `baseten`, `deepinfra`, `inception`, `minimax`, `nebius`, `novita`, `ollama-cloud`, `ovhcloud`, `sambanova`, `scaleway`, `siliconflow`, `venice`, `vercel`, `muse`, `stepfun`, `stepfun-plan`.
 - **Local:** `ollama`, `lmstudio`, `llamacpp`.
 
 ## Fireworks and Fireworks Nexus
 
-- `srn login fireworks` uses a platform key (`FIREWORKS_API_KEY`) and defaults to `accounts/fireworks/models/glm-5p3-flash`.
-- `srn login fireworks-nexus` uses a separate key from [Nexus Settings](https://nexus.fireworks.ai/settings) (`FIREWORKS_NEXUS_API_KEY`). Its default `auto` lets Nexus pick a model each turn. To pin an alias, run `srn --provider fireworks-nexus -m glm-latest`.
+- `cin login fireworks` uses a platform key (`FIREWORKS_API_KEY`) and defaults to `accounts/fireworks/models/glm-5p3-flash`.
+- `cin login fireworks-nexus` uses a separate key from [Nexus Settings](https://nexus.fireworks.ai/settings) (`FIREWORKS_NEXUS_API_KEY`). Its default `auto` lets Nexus pick a model each turn. To pin an alias, run `cin --provider fireworks-nexus -m glm-latest`.
 
 Both use the [Fireworks Chat Completions endpoint](https://docs.fireworks.ai/nexus/apis-and-sdks). Switch between `--provider fireworks` and `--provider fireworks-nexus` without replacing either key; a platform key does not include a Nexus subscription.
 
@@ -34,7 +34,7 @@ Both use the [Fireworks Chat Completions endpoint](https://docs.fireworks.ai/nex
 
 Selecting a key-based provider interactively prints its official API-key page and opens it in your browser (pass `--manual` to print the URL without opening it).
 
-- Enter a key at the hidden prompt, or export the variable shown by `srn providers` and run `srn --provider ID`. Saved credentials take precedence over environment variables.
+- Enter a key at the hidden prompt, or export the variable shown by `cin providers` and run `cin --provider ID`. Saved credentials take precedence over environment variables.
 - In `/login` or `/settings`, press `Ctrl-O` to reopen the API-key page. If another provider is signed in and the browser extension is connected, press `Ctrl-A` to ask Sairen to create and capture a key over the extension's private socket (`m.browser capture-key`) without exposing the key to the model.
 
 ## Local servers
@@ -43,22 +43,22 @@ Local providers have no default model. Replace `ollama` below with your provider
 
 <Steps>
 <Step>Start the local server.</Step>
-<Step>If it requires a bearer token, run `srn login <provider> --api-key-env VAR` (or `--api-key -` to read from stdin).</Step>
-<Step>Run `srn models ollama` to find an available model ID.</Step>
-<Step>Run `srn login ollama --model NAME`. If you already signed in with a bearer token, pass `--model NAME` when starting Sairen instead.</Step>
+<Step>If it requires a bearer token, run `cin login <provider> --api-key-env VAR` (or `--api-key -` to read from stdin).</Step>
+<Step>Run `cin models ollama` to find an available model ID.</Step>
+<Step>Run `cin login ollama --model NAME`. If you already signed in with a bearer token, pass `--model NAME` when starting Sairen instead.</Step>
 </Steps>
 
 ## Muse Code and Muse API
 
-`muse-code` uses a Muse Code subscription through the installed `muse` CLI, because Meta only honors the plan inside its own client. That client runs with its own tools, prompt, permissions, and session — Sairen's tools, `m.agent`, and `--no-tools` do not apply, and messages sent mid-turn wait for the turn to end. Run `srn login muse-code` to reuse `muse`'s existing sign-in or start a new one.
+`muse-code` uses a Muse Code subscription through the installed `muse` CLI, because Meta only honors the plan inside its own client. That client runs with its own tools, prompt, permissions, and session — Sairen's tools, `m.agent`, and `--no-tools` do not apply, and messages sent mid-turn wait for the turn to end. Run `cin login muse-code` to reuse `muse`'s existing sign-in or start a new one.
 
 To use Meta's Muse models with Sairen's own tools, pick `muse` with Meta's pay-as-you-go Model API and a key from `dev.meta.ai`.
 
 ## Antigravity
 
-`srn login antigravity` reuses the installed `agy` command's sign-in or starts one. The `antigravity` provider uses your Google Antigravity plan through the unmodified client: interactive sessions keep one `agy acp` process open over the Agent Client Protocol, while `-p`, `--json`, and subagents use `agy`'s headless mode.
+`cin login antigravity` reuses the installed `agy` command's sign-in or starts one. The `antigravity` provider uses your Google Antigravity plan through the unmodified client: interactive sessions keep one `agy acp` process open over the Agent Client Protocol, while `-p`, `--json`, and subagents use `agy`'s headless mode.
 
-Configure what `agy` may run without asking via the **Antigravity** row in `/settings`, or from the shell (for example, `srn settings set agy-approval auto`):
+Configure what `agy` may run without asking via the **Antigravity** row in `/settings`, or from the shell (for example, `cin settings set agy-approval auto`):
 
 - `full` (default) runs every command and edit using `agy`'s `--dangerously-skip-permissions`. `agy` may skip its `PreToolUse` hooks in this mode.
 - `auto` uses `agy`'s Auto mode, running edits and commands it considers safe and asking about the rest.
@@ -72,7 +72,7 @@ When `agy` asks a question, it opens in the composer like a Sairen prompt: pick 
 Do not rely on `ask` or `auto` outside an interactive session. With `-p`, `--json`, and subagents there is no user present to approve requests, and `agy` 1.6.7 ran ordinary shell commands under both modes.
 </Callout>
 
-- `srn models antigravity` lists each model once. Use `--thinking` to pick the level.
+- `cin models antigravity` lists each model once. Use `--thinking` to pick the level.
 <a id="model" className="command-anchor" />
 - `/model` shows the same list with thinking levels. Switching keeps the conversation.
 <a id="context" className="command-anchor" />
@@ -84,8 +84,8 @@ Do not rely on `ask` or `auto` outside an interactive session. With `-p`, `--jso
 
 `mistral-vibe` runs the installed `vibe-acp` command over the Agent Client Protocol (`MISTRAL_VIBE_ACP` overrides the executable), keeping its session warm across turns and reusing Vibe's Mistral AI Studio login.
 
-- `srn login mistral-vibe` checks for `vibe-acp` or runs `vibe --setup`.
-- `srn models mistral-vibe` lists model IDs. Use `/model` to change thinking levels.
+- `cin login mistral-vibe` checks for `vibe-acp` or runs `vibe --setup`.
+- `cin models mistral-vibe` lists model IDs. Use `/model` to change thinking levels.
 
 `MISTRAL_VIBE_APPROVAL` defaults to `allow`, which automatically approves permission requests and prefers persistent approval over one-time approval. Set it to `ask` to decide interactively, or `deny` to refuse requests.
 
@@ -100,21 +100,21 @@ Both StepFun plans default to the international site. For a China account, run *
 Requires `STEP_API_KEY`:
 
 ```bash
-srn login stepfun --base-url https://api.stepfun.com/v1
+cin login stepfun --base-url https://api.stepfun.com/v1
 ```
 </Tab>
 <Tab value="Step Plan">
 Requires `STEP_PLAN_API_KEY`:
 
 ```bash
-srn login stepfun-plan --base-url https://api.stepfun.com/step_plan/v1
+cin login stepfun-plan --base-url https://api.stepfun.com/step_plan/v1
 ```
 </Tab>
 </Tabs>
 
 ## OpenCode Go
 
-`opencode-go` spends an OpenCode Go subscription. Because Go has no separate sign-in flow here, create a personal API key in a Console workspace subscribed to Go, then run `srn login opencode-go` or set `OPENCODE_API_KEY`.
+`opencode-go` spends an OpenCode Go subscription. Because Go has no separate sign-in flow here, create a personal API key in a Console workspace subscribed to Go, then run `cin login opencode-go` or set `OPENCODE_API_KEY`.
 
 OpenCode's gateway serves every Go text model over chat completions and translates the rest, so GLM, Kimi, and DeepSeek models appear in `/model` alongside Claude, GPT, and Gemini. Decision and embedding models are excluded because they cannot hold a conversation. The catalog also publishes each model's context window and thinking levels, which take precedence over Sairen's built-in table.
 
@@ -124,12 +124,12 @@ Go requires every request to identify its conversation in `x-opencode-session`, 
 
 ## Model selection
 
-Every hosted provider has a default model (for example, `qwen/qwen4-35b-a3b` after `srn login nvidia`). Sairen picks the first available value in this order:
+Every hosted provider has a default model (for example, `qwen/qwen4-35b-a3b` after `cin login nvidia`). Sairen picks the first available value in this order:
 
 1. `--model`
 2. `SAIREN_MODEL`
 3. The model saved in settings
-4. The model saved by `srn login <provider> --model NAME`
+4. The model saved by `cin login <provider> --model NAME`
 5. The provider default
 
 Passing `--provider` or `--base-url` (or setting `SAIREN_PROVIDER` or `SAIREN_BASE_URL`) skips the model, mode, and thinking level in settings, even when naming the same provider. The model saved at login still applies.
@@ -140,18 +140,18 @@ Direct API connections use three wire protocols — Anthropic Messages, OpenAI R
 
 Sairen writes saved credentials atomically to `auth.json` (`0600`) in `SAIREN_CONFIG_DIR`, or otherwise `$XDG_CONFIG_HOME/sairen` (default `~/.config/sairen`). Pass keys via stdin or an environment variable, never as command-line arguments.
 
-For a custom endpoint, run `srn --base-url URL --model NAME` **without** `--provider`. Authentication uses only `SAIREN_API_KEY`.
+For a custom endpoint, run `cin --base-url URL --model NAME` **without** `--provider`. Authentication uses only `SAIREN_API_KEY`.
 
 <Callout type="warn">
-Combining `--provider ID` with `--base-url URL` can send that provider's credential to the custom URL. Only point at trusted endpoints, including when saving one with `srn login ID --base-url URL` or listing models with `srn models ID --base-url URL`.
+Combining `--provider ID` with `--base-url URL` can send that provider's credential to the custom URL. Only point at trusted endpoints, including when saving one with `cin login ID --base-url URL` or listing models with `cin models ID --base-url URL`.
 </Callout>
 
 ## Inference modes
 
-Run `srn modes` to inspect which modes each provider offers. You can set a mode at three scopes:
+Run `cin modes` to inspect which modes each provider offers. You can set a mode at three scopes:
 
-- **One run:** `srn --mode flex -p "..."` or set `SAIREN_MODE`.
-- **Current provider (saved):** `srn settings set mode flex`.
+- **One run:** `cin --mode flex -p "..."` or set `SAIREN_MODE`.
+- **Current provider (saved):** `cin settings set mode flex`.
 - **Current chat:** `/mode priority` (keeps the conversation).
 
 | Mode | Effect |
@@ -176,10 +176,10 @@ Flex requests can queue for minutes, so give scripts with subagents a longer tim
 
 Press `Shift-Tab` in the composer to cycle how hard the model thinks without touching your draft. The footer shows the active level (for example, `claude/claude-sonnet-4-6 · high`). `Alt-T` cycles forward and `Alt-Shift-T` cycles back, which is useful while a completion menu is open and owns `Shift-Tab`. Run `/thinking` to inspect available levels, or `/thinking high` to set one by name.
 
-Run `srn thinking` to see what each provider's default model accepts. You can override the level at three scopes:
+Run `cin thinking` to see what each provider's default model accepts. You can override the level at three scopes:
 
-- **One run:** `srn --thinking high -p "..."` or set `SAIREN_THINKING`.
-- **Current model (saved):** `srn settings set thinking high`.
+- **One run:** `cin --thinking high -p "..."` or set `SAIREN_THINKING`.
+- **Current model (saved):** `cin settings set thinking high`.
 - **One subagent:** `m.agent --thinking low '...'` overrides its role.
 
 Supported levels vary by provider *and* model:
@@ -202,7 +202,7 @@ In `/model`, the highlighted model's levels appear under the list; `Shift-Tab` c
 
 A level chosen mid-turn waits until the next turn because a tool loop's history is signed against the thinking that produced it. `/reload` and subagents inheriting the parent's selection keep the level; roles and explicit subagent models use their own level or `auto` unless overridden by `m.agent --thinking`.
 
-Usage rows split by level, so `srn usage --tokens` lets you compare token counts. ChatGPT's `ultra` is excluded because it is a delegation mode in OpenAI's own client rather than a thinking depth; Muse Code's `ultra` is supported.
+Usage rows split by level, so `cin usage --tokens` lets you compare token counts. ChatGPT's `ultra` is excluded because it is a delegation mode in OpenAI's own client rather than a thinking depth; Muse Code's `ultra` is supported.
 
 <Callout type="info">
 **Prompt cache impact:** Every provider keeps the conversation when you change levels between turns, but cache behavior differs by model.

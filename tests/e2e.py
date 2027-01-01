@@ -26,7 +26,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cin").resolve())
 passed = 0
 
 
@@ -606,7 +606,7 @@ try:
             guarded = e.code == 404
         seen = {e["ev"]: e.get("data") for e in events}
         check("srn watch streams a role's judgement, ranking and run",
-              guarded and "<title>srn watch</title>" in page
+              guarded and "<title>cin watch</title>" in page
               and [e["ev"] for e in events if e["ev"] in ("start", "listed", "judge", "rank", "pick", "model", "end")]
               == ["start", "listed", "judge", "rank", "pick", "model", "end"]
               and seen["start"] == {"role": "task", "task": "look", "auto": True}
@@ -1070,7 +1070,7 @@ check("usage rejects arguments before work and appears in help",
       bad.returncode == bad_flag.returncode == 2
       and "unexpected argument extra" in bad.stderr
       and "unexpected argument --bogus" in bad_flag.stderr
-      and "srn usage [--tokens] [--plans] [--json]" in help_run.stdout and not mock.requests,
+      and "cin usage [--tokens] [--plans] [--json]" in help_run.stdout and not mock.requests,
       (bad, bad_flag, help_run.stdout))
 
 # A strict endpoint needn't name the optional field it rejected. The same
@@ -1904,7 +1904,9 @@ os.close(slave)
 proc = resume_tty()
 read_until("Ask sairen…")
 send("alpha topic\r")
+read_until("\x1b]2;◉ alpha topic\x1b\\")
 read_until("First answer.")
+read_until("\x1b]2;✓ alpha topic\x1b\\")
 deadline = time.time() + 5
 while not list(resume_dir.glob("*.json")) and time.time() < deadline:
     time.sleep(.02)
@@ -1918,7 +1920,9 @@ check("a finished turn is saved privately",
 
 proc = resume_tty("--continue")
 read_until("Resumed: alpha topic")
+read_until("\x1b]2;○ alpha topic\x1b\\")
 send("more alpha\r")
+read_until("\x1b]2;◉ alpha topic\x1b\\")
 read_until("Second answer.")
 said = [m["content"] for m in mock.requests[1][0]["messages"][1:]]
 check("--continue keeps the conversation after a kill",
@@ -2278,6 +2282,9 @@ check("/resume with a bad AGENTS.md keeps the rules it had and says so",
 send("/resume\r")
 read_until("Resume a conversation")
 send("\r")
+# The picker can paint the previous Resumed: notice and warning below
+# its frame. Only count warnings after the new session clears the screen.
+read_until("\x1b[H\x1b[2J")
 seen = read_until("Resumed: ")
 send("and now\r")
 seen += read_until("Still here.")
@@ -4247,6 +4254,51 @@ check("the panel previews a theme on the session itself, and the next start keep
       (bad_theme.stdout, bad_theme.stderr, preview[-400:], restored[-400:], repainted[-400:],
        restarted[:400], headless_themed.stdout, settings_file.read_text()))
 configured("settings", "unset", "theme")
+
+# /theme switches directly, opens the guided builder, vibes up theme.json
+# via the write tool, and srn theme / srn theme check report on it.
+theme_json = settings_file.parent / "theme.json"
+missing_check = configured("theme", "check")
+mock.reset([
+    call_tool("theme1", "write", path=str(theme_json), content=json.dumps({
+        "name": "Amber CRT",
+        "base": "#120f08",
+        "accent": "#ffb347",
+    })),
+    reply("Wrote Amber CRT."),
+])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
+proc = spawn_tty(slave, [SAIREN], environ={**settings_env, "COLORTERM": "truecolor"})
+os.close(slave)
+buf = b""
+read_until("Ask sairen…")
+send("/theme dracula\r")
+direct_out = read_until("Theme Dracula")
+send("/theme warm amber CRT glow\r")
+vibe_out = read_until("Theme Amber CRT applied")
+read_until("Ask sairen…")
+send("/exit\r")
+vibe_exit = proc.wait(timeout=5)
+vibe_req = json.dumps(mock.requests[0][0])
+theme_show = configured("theme")
+theme_ok = configured("theme", "check")
+theme_json.write_text("{bad")
+theme_bad = configured("theme", "check")
+theme_json.unlink()
+configured("settings", "unset", "theme")
+check("/theme switches directly, vibes up theme.json, and srn theme validates it",
+      missing_check.returncode == 2
+      and b"Theme Dracula" in direct_out
+      and "write" in vibe_req and str(theme_json) in vibe_req and "warm amber CRT glow" in vibe_req
+      and b"Theme Amber CRT applied" in vibe_out
+      and vibe_exit == 0
+      and json.loads(settings_file.read_text())["theme"] == "custom"
+      and theme_show.returncode == 0 and "Amber CRT" in theme_show.stdout and "#ffb347" in theme_show.stdout
+      and theme_ok.returncode == 0 and "ok: Amber CRT" in theme_ok.stdout
+      and theme_bad.returncode == 2,
+      (missing_check.returncode, missing_check.stderr, direct_out[-200:], vibe_out[-300:],
+       theme_show.stdout, theme_ok.stdout, theme_bad.returncode, theme_bad.stderr))
 
 # A tiny terminal, so bottom anchoring is asserted on screen rows rather
 # than on the arithmetic believed to imply them: line feeds scroll real

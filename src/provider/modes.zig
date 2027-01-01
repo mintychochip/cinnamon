@@ -249,14 +249,14 @@ pub fn fits(arena: Allocator, id: []const u8, anthropic: bool, model: []const u8
     return true;
 }
 
-/// `srn modes [provider]`.
+/// `cin modes [provider]`.
 pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8) !void {
     try w.print("{s:<14} {s:<48} {s}\n", .{ "provider", "modes", "notes" });
     for (&table) |*r| {
         if (only) |id| if (!eql(id, r.id)) continue;
         try w.print("{s:<14} {s:<48} {s}\n", .{ r.id, try list(arena, r.id, false), r.note });
     }
-    try w.writeAll("\nUse one with --mode, SAIREN_MODE, /mode, or srn settings set mode.\n");
+    try w.writeAll("\nUse one with --mode, SAIREN_MODE, /mode, or cin settings set mode.\n");
     try w.flush();
 }
 

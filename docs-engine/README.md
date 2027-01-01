@@ -59,6 +59,10 @@ After each update run, the daemon looks for files under `extractors.gaps.roots` 
 
 The checks can't tell whether a quote really proves a claim, so read the pull request before merging.
 
+### The Autopilot page
+
+`docsync daemon start` serves it at http://localhost:4321. It shows the words each waiting update changes, the code behind them, a run in progress, earlier checks and your writing rules. You can publish an update, ask for a change, turn it down or start a check. It uses your `gh` sign-in, and merging is refused if the pull request changed after you read it.
+
 ### Setup
 
 1. Add a repository secret `DOCS_API_KEY` with a model provider's API key. Account sign-ins such as ChatGPT or Claude plans don't work here.

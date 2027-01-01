@@ -87,20 +87,20 @@ Every op requires `op` and nonempty `id`. Extra keys fail with `UnknownField`.
 - **`surface`:** `roughness` (0.5), `metallic` (0), `specular` (0.04), `emission` (0, max 1000), optional `shader` (max 64 nodes; ops: `position`, `normal`, `uv`, `base`, `scalar`, `color`, `add`, `subtract`, `multiply`, `sin`, `x`, `y`, `z`, `noise`, `checker`, `image`, `mix`, `ramp`). `image` needs plain `.png` filename beside case.
 - **`compositor` (`src/scene3d/compositor.zig`):** `nodes` (max 64), optional `output`, `color_space` (`linear` | `srgb`). Effects: `blur`, `sharpen`, `glare`, `color_balance`, `levels`, `hsv`, `exposure`, `gamma`, `invert`, `mix`, `vignette`.
 
-## `m.3d` / `srn modeling` commands
+## `m.3d` / `cin modeling` commands
 
 ```text
-srn modeling tree|check|validate|ring PATH
-srn modeling build JOB NEW_DIR
-srn modeling band INNER_DIAMETER WALL WIDTH NEW.step
-srn modeling verify PATH SPEC.json
-srn modeling diff BEFORE AFTER [NEW.ppm]
-srn modeling dimensions PATH NEW.ppm
-srn modeling section PATH x|y|z [AT] NEW.ppm
-srn modeling slice PATH x|y|z [AT]
-srn modeling export PATH NEW.obj|NEW.stl|NEW.gltf|NEW.glb|NEW.usda [pose]
-srn modeling inspect PATH [pose]
-srn modeling render PATH NEW.ppm [pose] [--mode solid|wireframe|xray|uv|material] [--view iso|auto|front|right|top|quad]
+cin modeling tree|check|validate|ring PATH
+cin modeling build JOB NEW_DIR
+cin modeling band INNER_DIAMETER WALL WIDTH NEW.step
+cin modeling verify PATH SPEC.json
+cin modeling diff BEFORE AFTER [NEW.ppm]
+cin modeling dimensions PATH NEW.ppm
+cin modeling section PATH x|y|z [AT] NEW.ppm
+cin modeling slice PATH x|y|z [AT]
+cin modeling export PATH NEW.obj|NEW.stl|NEW.gltf|NEW.glb|NEW.usda [pose]
+cin modeling inspect PATH [pose]
+cin modeling render PATH NEW.ppm [pose] [--mode solid|wireframe|xray|uv|material] [--view iso|auto|front|right|top|quad]
 ```
 
 Pose flags (`inspect`, `render`, `export` only):

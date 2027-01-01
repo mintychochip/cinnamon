@@ -1,0 +1,5 @@
+{
+  "name": "sairen-codemode",
+  "version": "0.1.0",
+  "description": "Expose Sairen's codemode script helpers (execute and search) to Antigravity over stdio MCP."
+}

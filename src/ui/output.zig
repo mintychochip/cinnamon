@@ -4,6 +4,7 @@ const Writer = std.Io.Writer;
 const linux = @import("platform").linux;
 const tui = @import("tui");
 
+const inbox = @import("../agent/inbox.zig");
 const plan_mod = @import("../agent/plan.zig");
 const StatsDisplay = @import("../config/settings.zig").StatsDisplay;
 const json = @import("../core/json.zig");
@@ -44,7 +45,118 @@ pub const Event = union(enum) {
     done,
 };
 
+pub const Focus = struct {
+    pub const State = inbox.State;
+
+    fn mark(state: State) []const u8 {
+        return switch (state) {
+            .idle => "○",
+            .running => "◉",
+            .waiting => "?",
+            .finished => "✓",
+            .interrupted => "■",
+            .failed => "✗",
+            .paused => "Ⅱ",
+        };
+    }
+
+    // Exclude spinner frames, retries and raw tool commands. Repainting a
+    // prompt should never cost a filesystem write or reset the status age.
+    pub fn publish(f: *Focus, state: State, list: *const TodoList) void {
+        const box = f.registry orelse return;
+        var buf: [512]u8 = undefined;
+        const label = if (f.len == 0) "New session" else f.buf[0..f.len];
+        const subtitle = f.detail(state, list, null, &buf);
+        const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(@intFromEnum(state), label), subtitle);
+        if (f.published == hash) return;
+        f.published = hash;
+        box.setStatus(state, label, subtitle) catch {};
+    }
+
+    registry: ?*const inbox.Inbox = null,
+    published: ?u64 = null,
+    buf: [200]u8 = undefined,
+    len: usize = 0,
+    state: State = .idle,
+    tabs: bool = false,
+    pushed: bool = false,
+    sent: ?State = null,
+    latest: [200]u8 = undefined,
+    latest_len: usize = 0,
+    completed: usize = 0,
+    calls: usize = 0,
+
+    pub fn prompt(f: *Focus, text: []const u8) void {
+        f.latest_len = sanitizeTodoLabel(&f.latest, text);
+        f.completed = 0;
+        f.calls = 0;
+    }
+
+    fn detail(f: *const Focus, state: State, list: *const TodoList, work: ?tui.Status, buf: *[512]u8) []const u8 {
+        switch (state) {
+            .waiting => return "Waiting for your reply",
+            .interrupted => return "Interrupted · send a prompt to continue",
+            .failed => return "Turn failed · see the error above",
+            .paused => return "Paused",
+            else => {},
+        }
+        if (list.count > 0 and !list.done) {
+            const i = list.focus();
+            const step = list.items[i].slice();
+            if (list.branched()) return std.fmt.bufPrint(buf, "{d}/{d} done · {s}", .{ list.doneCount(), list.count, step }) catch unreachable;
+            return std.fmt.bufPrint(buf, "Step {d}/{d} · {s}", .{ i + 1, list.count, step }) catch unreachable;
+        }
+        const finished = if (list.done) list.count else f.completed;
+        if (finished > 0) return std.fmt.bufPrint(buf, "{d}/{d} steps complete", .{ finished, finished }) catch unreachable;
+        const latest = f.latest[0..f.latest_len];
+        if (latest.len > 0 and !std.mem.eql(u8, latest, f.buf[0..f.len])) {
+            return std.fmt.bufPrint(buf, "{s} · {s}", .{ if (state == .running) "Now" else "Last request", latest }) catch unreachable;
+        }
+        if (state == .running) return if (work) |w| w.text[w.spinner_bytes..] else "Working…";
+        if (state == .idle) return "Ready to continue";
+        if (f.calls > 0) return std.fmt.bufPrint(buf, "Turn finished · {d} tool call{s}", .{ f.calls, if (f.calls == 1) "" else "s" }) catch unreachable;
+        return "Turn finished";
+    }
+
+    pub fn name(f: *Focus, text: []const u8) void {
+        f.len = sanitizeTodoLabel(&f.buf, text);
+        f.sent = null;
+    }
+
+    pub fn title(f: *Focus, w: *Writer, state: State) Writer.Error!void {
+        if (!f.tabs or f.sent == state) return;
+        if (!f.pushed) {
+            try w.writeAll("\x1b[22;2t");
+            f.pushed = true;
+        }
+        try w.print("\x1b]2;{s} {s}\x1b\\", .{ mark(state), if (f.len == 0) "Sairen" else f.buf[0..f.len] });
+        f.sent = state;
+    }
+
+    pub fn restore(f: *Focus, w: *Writer) Writer.Error!void {
+        if (f.pushed) {
+            try w.writeAll("\x1b[23;2t");
+            try w.flush();
+        }
+        f.* = .{};
+    }
+
+    fn draw(f: *const Focus, view: tui.View, state: State, subtitle: []const u8) Writer.Error!void {
+        const x = Gutter.marker(view.cols, 0);
+        const used = view.text(x, 0, mark(state), .{ .fg = switch (state) {
+            .finished => .green,
+            .failed => .red,
+            .waiting, .interrupted, .paused => .yellow,
+            else => tui.colors.accent,
+        } }) catch return error.WriteFailed;
+        const left = x + used + 1;
+        _ = tui.drawPreview(view.sub(left, 0, view.cols -| left, 1), f.buf[0..f.len], .{ .bold = true }) catch return error.WriteFailed;
+        if (view.rows > 1) _ = tui.drawPreview(view.sub(left, 1, view.cols -| left, 1), subtitle, dim_style) catch return error.WriteFailed;
+    }
+};
+
 pub const Output = struct {
+    focus: Focus = .{},
     mode: Mode,
     out: *Writer,
     err: *Writer,
@@ -627,7 +739,8 @@ pub const Output = struct {
                 // refreshes its row instead of stacking a second copy.
                 const entry = existing orelse try o.addActivity();
                 try o.fillActivity(entry, .tool, 0, t.id, if (t.name.len == 0) "tool" else t.name, t.display);
-                if (!repeated and isShellTool(t.name)) o.beginInspect(entry, t.display, t.arguments);
+                const late_args = repeated and entry.raw_args.items.len == 0 and t.arguments.len > 0;
+                if ((!repeated or late_args) and isShellTool(t.name)) o.beginInspect(entry, t.display, t.arguments);
                 try o.renderActivities();
             },
             .tool_end => |t| try o.toolEnd(t.id, t.name, t.ok, t.output, t.shell),
@@ -641,6 +754,7 @@ pub const Output = struct {
             },
             .agent_end => |t| try o.agentEnd(t.id, t.depth, t.ok, t.elapsed_ms, t.label),
             .plan => |p| {
+                if (o.focus.state == .running) o.focus.name(p.plan.goal);
                 o.seedPlanTodo(p.plan);
                 try o.showPlan(p.plan, p.revision);
             },
@@ -822,6 +936,10 @@ pub const Output = struct {
                 };
                 return pin_wait;
             }
+            fn visible(ctx: *anyopaque) bool {
+                const out: *Output = @ptrCast(@alignCast(ctx));
+                return out.focus.len > 0;
+            }
             fn draw(ctx: *anyopaque, screen: tui.Size) anyerror!void {
                 const out: *Output = @ptrCast(@alignCast(ctx));
                 out.tty.screen = screen;
@@ -832,7 +950,7 @@ pub const Output = struct {
                 try out.showLive();
             }
         };
-        return .{ .ctx = o, .interval = hooks.interval, .draw = hooks.draw, .mouse = hooks.mouse };
+        return .{ .ctx = o, .interval = hooks.interval, .visible = hooks.visible, .draw = hooks.draw, .mouse = hooks.mouse };
     }
 
     pub fn toggleTodo(o: *Output) bool {
@@ -1051,7 +1169,10 @@ pub const Output = struct {
             try o.commitFrame();
             o.tty.last = .activity;
         }
-        if (list.done) list.clear();
+        if (list.done) {
+            o.focus.completed = list.count;
+            list.clear();
+        }
         o.syncProgress();
     }
 
@@ -1567,6 +1688,9 @@ pub const Output = struct {
     /// group shows its tail, the draft keeps its viewport, and the blank
     /// between them goes before either does.
     fn showLive(o: *Output) Writer.Error!void {
+        const focus_state: Focus.State = if (o.questions.active()) .waiting else o.focus.state;
+        o.focus.publish(focus_state, &o.tty.todo);
+        try o.focus.title(o.out, focus_state);
         if (o.composer) |ed| if (ed.holdingView()) return;
         const height = @max(1, o.tty.screen.rows);
         const region = o.regionOf();
@@ -1644,20 +1768,23 @@ pub const Output = struct {
         const hovered_inspect: ?*const Journal.Entry = if (can_pin) o.findInspectEntry(o.tty.hovered_inspect) else null;
         const inspect_room = room -| web_rows -| pin_rows -| min_reserved -| 1;
         const inspect_rows: usize = if (hovered_inspect) |entry| inspectPeekRows(o.transcriptCols(), inspect_room, &entry.item.activity.entry, entry.item.activity.ok, entry.item.activity.fold.open) else 0;
-        const spaced = draft != null and (live_rows > 0 or has_todo or has_agents or o.tty.last != .none or pin_rows > 0 or web_rows > 0 or inspect_rows > 0);
+        const show_focus = can_pin and o.focus.len > 0 and o.transcriptCols() >= 12;
+        const spaced = draft != null and (show_focus or live_rows > 0 or has_todo or has_agents or o.tty.last != .none or pin_rows > 0 or web_rows > 0 or inspect_rows > 0);
         const layout = o.responsiveLayout(o.transcriptCols());
-        const full = if (has_todo) (if (layout.expand_tasks and !o.tty.todo.done) 1 + o.tty.todo.count else 1) else 0;
+        // The focus subtitle doubles as the compact task panel.
+        const expanded = layout.expand_tasks and !o.tty.todo.done;
+        const task_panel = has_todo and (expanded or !show_focus);
+        const full = if (task_panel) (if (expanded) 1 + o.tty.todo.count else 1) else 0;
         const agent_full = if (has_agents) (if (layout.expand_agents) 1 + @min(agent_count, layout.max_agent_rows) else 1) else 0;
         const panel_room = room -| pin_rows -| web_rows -| inspect_rows;
         var given: [4]usize = undefined;
-        // Live rows, agents, tasks, then that blank. Each active panel keeps
-        // a 1-row minimum before any expands; blank only takes leftover rows
-        // unless tasks need it as a separator.
+        // Keep the title when space is tight. Reserve the subtitle before
+        // expanding live output so a stream can't hide the current step.
         tui.layout.allocate(panel_room, &.{
             .{ .want = live_rows, .min = @intFromBool(live_rows > 0), .priority = 3 },
             .{ .want = agent_full, .min = @intFromBool(has_agents), .priority = 2 },
-            .{ .want = full, .min = @intFromBool(has_todo), .priority = 1 },
-            .{ .want = @intFromBool(spaced), .min = @intFromBool(has_todo), .priority = 0 },
+            .{ .want = full, .min = @intFromBool(task_panel), .priority = 1 },
+            .{ .want = if (show_focus) 2 else @intFromBool(spaced), .min = @intFromBool(task_panel or show_focus), .priority = if (show_focus) 4 else 0 },
         }, &given);
         const shown = given[0];
         const agent_rows = given[1];
@@ -1665,7 +1792,7 @@ pub const Output = struct {
         var left = panel_room -| blank -| shown -| agent_rows;
         var todo_rows: usize = 0;
         var todo_gap: usize = 0;
-        if (has_todo and left > 0) {
+        if (task_panel and left > 0) {
             if (shown > 0 and (left >= full + 1 or left >= 3)) {
                 todo_gap = 1;
                 left -= 1;
@@ -1783,7 +1910,17 @@ pub const Output = struct {
             try w.writeAll(pixels);
         }
         const body = above + lead;
-        if (draft != null and !panel) for (0..tail + @intFromBool(above > 0)) |_| try w.writeByte('\n');
+        if (draft != null and !panel) {
+            const focus_rows = if (show_focus) blank else 0;
+            for (0..tail - focus_rows + @intFromBool(above > 0)) |_| try w.writeByte('\n');
+            if (focus_rows > 0) {
+                var detail_buf: [512]u8 = undefined;
+                const subtitle = o.focus.detail(focus_state, &o.tty.todo, work, &detail_buf);
+                try o.focus.draw(try o.beginFrame(o.transcriptCols(), focus_rows), focus_state, subtitle);
+                try o.canvasOf().write(w);
+                try w.writeByte('\n');
+            }
+        }
         const cursor: tui.Position = if (draft) |d| cursor: {
             if (panel) break :cursor ed.?.panelCursor(d.cursor);
             ed.?.writeDraft(w) catch return error.WriteFailed;
@@ -1871,13 +2008,18 @@ pub const Output = struct {
         if (o.tty.markdown == null) o.tty.markdown = tui.Markdown.init(o.allocator);
         o.tty.markdown.?.pictures = o.pictures;
         o.tty.markdown.?.notes = o.tableNotes(false);
+        o.tty.markdown.?.panel_controls = o.hasMouse();
         return &o.tty.markdown.?;
+    }
+
+    fn hasMouse(o: *const Output) bool {
+        const ed = o.composer orelse return false;
+        return ed.term.options.mouse;
     }
 
     /// Notes fold only where a click can open them.
     fn tableNotes(o: *const Output, open: bool) tui.markdown.Notes {
-        const ed = o.composer orelse return .in_place;
-        if (!ed.term.options.mouse) return .in_place;
+        if (!o.hasMouse()) return .in_place;
         return if (open) .open else .folded;
     }
 
@@ -2265,11 +2407,47 @@ pub const Output = struct {
     /// finishes before its parent tool. Long details wrap with a hanging
     /// indent so settled tool rows show the whole summarized command.
     fn commitActivity(o: *Output, cols: usize, entry: *const Activity, ok: bool, suffix: []const u8) Writer.Error!void {
+        if (try o.coalesceActivityRead(entry, ok, suffix)) return;
         const top: usize = @intFromBool(o.tty.activity_blank);
         o.tty.activity_blank = false;
         try o.record(.{ .activity = .{ .entry = entry.*, .ok = ok, .suffix = suffix, .top = top } });
         try o.drawCommittedFold(cols, entry, ok, suffix, top, .{});
         try o.commitFrame();
+    }
+
+    /// Collapse an adjacent successful `Read` activity row for the same file
+    /// (from external harnesses such as agy, vibe, muse, or MCP) into the
+    /// previous settled row.
+    fn coalesceActivityRead(o: *Output, entry: *const Activity, ok: bool, suffix: []const u8) Writer.Error!bool {
+        if (o.tty.last != .activity or !ok or suffix.len != 0) return false;
+        if (entry.kind != .tool or entry.results.items.len != 0 or entry.classify_id != 0) return false;
+        if (!std.mem.eql(u8, std.mem.trim(u8, entry.name.items, " \t\r\n"), "Read")) return false;
+        const path = readDisplayPath(std.mem.trim(u8, entry.detail.items, " \t\r\n"));
+        if (path.len == 0) return false;
+        const entries = o.tty.journal.entries.items;
+        if (entries.len == 0) return false;
+        const idx = entries.len - 1;
+        if (entries[idx].item != .activity) return false;
+        const prev = &entries[idx].item.activity;
+        if (!prev.ok or prev.suffix.len != 0) return false;
+        if (prev.entry.kind != .tool or prev.entry.depth != entry.depth) return false;
+        if (prev.entry.results.items.len != 0 or prev.entry.classify_id != 0) return false;
+        if (!std.mem.eql(u8, std.mem.trim(u8, prev.entry.name.items, " \t\r\n"), "Read")) return false;
+        const prev_trimmed = std.mem.trim(u8, prev.entry.detail.items, " \t\r\n");
+        const prev_path = readDisplayPath(prev_trimmed);
+        if (!std.mem.eql(u8, prev_path, path)) return false;
+        if (prev_path.len < prev.entry.detail.items.len) {
+            const start = @intFromPtr(prev_path.ptr) - @intFromPtr(prev.entry.detail.items.ptr);
+            if (start > 0) std.mem.copyForwards(u8, prev.entry.detail.items[0..prev_path.len], prev_path);
+            prev.entry.detail.shrinkRetainingCapacity(prev_path.len);
+        }
+        prev.reads += 1;
+        prev.entry.took = null;
+        o.tty.activity_blank = false;
+        o.tty.last = .activity;
+        try o.renderActivities();
+        try o.refreshJournalEntry(o.transcriptCols(), idx);
+        return true;
     }
 
     fn allocInspectId(o: *Output) u64 {
@@ -2337,6 +2515,11 @@ pub const Output = struct {
             var updated_live = false;
             for (o.tty.activities.items[0..o.tty.active]) |*entry| {
                 if (entry.classify_id != res.id) continue;
+                // Don't let a late `start` reply clobber a completed `end`.
+                if (res.phase == .start and entry.classify_state == .done) {
+                    updated_live = true;
+                    break;
+                }
                 if (res.label.len > 0) try o.setBuffer(&entry.classification, res.label);
                 if (res.outcome.len > 0) try o.setBuffer(&entry.outcome, res.outcome);
                 entry.classify_state = if (!res.ok) .failed else if (res.phase == .end) .done else .classified;
@@ -2352,6 +2535,7 @@ pub const Output = struct {
                 if (entries[idx].item != .activity) continue;
                 const a = &entries[idx].item.activity;
                 if (a.entry.classify_id != res.id) continue;
+                if (res.phase == .start and a.entry.classify_state == .done) break;
                 const before_cap = entries[idx].arena.queryCapacity();
                 const ea = entries[idx].arena.allocator();
                 if (res.label.len > 0) {
@@ -2863,6 +3047,20 @@ pub const Output = struct {
         var report = change.Report.parse(line) orelse return;
         // A loop over the whole tree shouldn't bury the conversation.
         if (o.tty.changes > max_changes) return;
+        // These are the top-level model's counts, not the cost of the
+        // file operation or of a delegated agent's request.
+        const usage: ResponseStats = if (report.depth == 0)
+            if (o.tty.request) |request| if (request.done) request.stats else .{} else .{}
+        else
+            .{};
+        try o.prepare();
+        try o.flushPending();
+        o.endTextBlock();
+        o.armActivityBlank();
+        if (try o.coalesceRead(&report, usage)) {
+            if (o.tty.changes == 0) o.tty.changes = 1;
+            return;
+        }
         o.tty.changes += 1;
         const elided = o.tty.changes > max_changes;
         var scratch: std.heap.ArenaAllocator = .init(o.allocator);
@@ -2876,35 +3074,46 @@ pub const Output = struct {
                 report.marks = report.endMarks(a, full_marks) catch return error.WriteFailed;
             } else report.marks = servers.marks(a, &report);
         };
-        try o.prepare();
-        try o.flushPending();
-        o.endTextBlock();
-        o.armActivityBlank();
         // A diff stands apart from the rows around it; bare reads stack.
         const diff = !elided and report.lines.len > 0;
         const top: usize = @intFromBool(o.tty.activity_blank or (diff and o.tty.last == .activity));
         o.tty.activity_blank = diff;
         const text = if (elided) "" else line;
-        // These are the top-level model's counts, not the cost of the
-        // file operation or of a delegated agent's request.
-        const usage: ResponseStats = if (!elided and report.depth == 0)
-            if (o.tty.request) |request| if (request.done) request.stats else .{} else .{}
-        else
-            .{};
+        const shown_usage: ResponseStats = if (elided) .{} else usage;
         try o.record(.{ .change = .{
             .text = text,
             .marks = report.marks,
             .top = top,
             .full = if (full) |f| f.lines else "",
             .full_marks = full_marks,
-            .usage = usage,
+            .usage = shown_usage,
         } });
-        try o.drawChange(o.transcriptCols(), if (elided) null else report, top, .{}, usage);
+        try o.drawChange(o.transcriptCols(), if (elided) null else report, top, .{}, shown_usage, 1);
         try o.commitFrame();
         o.tty.last = .activity;
         try o.renderActivities();
         try o.showLive();
         try o.out.flush();
+    }
+
+    /// Collapse an adjacent read of the same file into the last settled row.
+    fn coalesceRead(o: *Output, report: *const change.Report, usage: ResponseStats) Writer.Error!bool {
+        if (o.tty.last != .activity or report.kind != .read) return false;
+        const entries = o.tty.journal.entries.items;
+        if (entries.len == 0) return false;
+        const idx = entries.len - 1;
+        if (entries[idx].item != .change) return false;
+        const c = &entries[idx].item.change;
+        if (c.text.len == 0) return false;
+        const prev = change.Report.parse(c.text) orelse return false;
+        if (prev.kind != .read or prev.depth != report.depth or !std.mem.eql(u8, prev.path, report.path)) return false;
+        c.reads += 1;
+        if (usage.shown(o.tty.stats)) c.usage = usage;
+        o.tty.activity_blank = false;
+        o.tty.last = .activity;
+        try o.renderActivities();
+        try o.refreshJournalEntry(o.transcriptCols(), idx);
+        return true;
     }
 
     /// One card of `/diff`, between turns. `full` has every line of a card
@@ -2914,7 +3123,7 @@ pub const Output = struct {
         try o.commitSplash();
         o.tty.screen = o.tty.screen_override orelse tui.size();
         try o.record(.{ .change = .{ .text = line, .marks = "", .top = 0, .full = full } });
-        try o.drawChange(o.transcriptCols(), report, 0, .{}, .{});
+        try o.drawChange(o.transcriptCols(), report, 0, .{}, .{}, 1);
         try o.commitFrame();
     }
 
@@ -2989,6 +3198,7 @@ pub const Output = struct {
         const cols = o.transcriptCols();
         const entries = o.tty.journal.entries.items;
         var hit: ?usize = null;
+        var selection: ?tui.markdown.panels.Selection = null;
         var on_link = false;
         var next_inspect: ?u64 = null;
         var next_model = false;
@@ -3012,6 +3222,16 @@ pub const Output = struct {
             }
             if (entries[i].item == .block or entries[i].item == .activity) {
                 const row = if (p.above) |above| if (above > below and above <= below + rows) rows - (above - below) else null else null;
+                if (entries[i].item == .block and entries[i].item.block.block.panels_layout != null) {
+                    if (try o.panelHit(&entries[i], cols, rows, below, row, p)) |next| {
+                        on_link = true;
+                        if (p.click and !std.meta.eql(next, entries[i].item.block.selection)) {
+                            selection = next;
+                            hit = i;
+                        }
+                    }
+                    continue;
+                }
                 if (try o.linkHit(&entries[i], cols, rows, below, row, p)) on_link = true;
             }
             const Control = struct { state: *Fold, header: usize, row: usize, any_row: bool = false, inspect_id: u64 = 0 };
@@ -3054,7 +3274,7 @@ pub const Output = struct {
             try o.regionOf().patch(o.out, above - offset, line[0..std.mem.findScalar(u8, line, '\n').?]);
         }
         if (o.composer) |ed| try ed.term.linkPointer(on_link);
-        if (p.click) if (hit) |at| try o.toggleFold(cols, at, p.visible);
+        if (p.click) if (hit) |at| try o.activateControl(cols, at, p.visible, selection);
         var pinned = false;
         if (clicked_model) |path| pinned = try o.pinFile(path);
         const inspect_changed = next_inspect != o.tty.hovered_inspect;
@@ -3070,6 +3290,32 @@ pub const Output = struct {
     }
 
     const LinkRun = struct { row: usize, start: usize, end: usize };
+
+    fn panelHit(o: *Output, entry: *Journal.Entry, cols: usize, rows: usize, below: usize, row: ?usize, p: tui.Transcript.Pointer) !?tui.markdown.panels.Selection {
+        const b = &entry.item.block;
+        const left = cols -| contentCols(cols);
+        const col = p.click_col orelse p.hover_col;
+        const inside = row != null and row.? >= b.top and col != null and col.? >= left and col.? < cols and o.hasMouse();
+        if (!inside and entry.hover == null) return null;
+        if (inside and !p.click) if (entry.hover) |run| {
+            if (row.? == run.row and col.? >= run.start and col.? < run.end) return b.selection;
+        };
+        // Hit the very layout that produced the cells, including wide glyphs.
+        try o.drawItem(cols, entry.item);
+        const layout = &o.tty.replay.?.panel_layout;
+        const target = if (inside) layout.hit(col.? - left, row.? - b.top, b.selection) else null;
+        var next: ?LinkRun = null;
+        if (target) |tab| {
+            const run: LinkRun = .{ .row = row.?, .start = left + tab.start, .end = left + tab.end };
+            const cells = o.canvasOf().cells.items[run.row * cols ..];
+            for (cells[run.start..run.end]) |*cell| {
+                cell.style = .{ .fg = .cyan, .bold = true, .reverse = true, .underline = cell.style.reverse };
+            }
+            next = run;
+        }
+        try o.patchHover(entry, rows, below, p.visible, next);
+        return if (target) |tab| tab.selection else null;
+    }
 
     // Keep coordinates rather than borrowing URLs from the replay canvas.
     fn linkHit(o: *Output, entry: *Journal.Entry, cols: usize, rows: usize, below: usize, row: ?usize, p: tui.Transcript.Pointer) !bool {
@@ -3110,6 +3356,16 @@ pub const Output = struct {
                 for (cells[start..end]) |*cell| cell.style.reverse = true;
             }
         }
+        try o.patchHover(entry, rows, below, p.visible, next);
+        if (pinned_link) {
+            try o.showLive();
+            try o.out.flush();
+        }
+        return next != null;
+    }
+
+    fn patchHover(o: *Output, entry: *Journal.Entry, rows: usize, below: usize, visible: usize, next: ?LinkRun) !void {
+        const old = entry.hover;
         if (!std.meta.eql(old, next)) {
             const bytes = try o.frameBytes();
             for ([_]?LinkRun{ old, next }, 0..) |maybe, i| {
@@ -3117,18 +3373,13 @@ pub const Output = struct {
                 if (i == 0 and next != null and next.?.row == run.row) continue;
                 if (run.row >= rows) continue;
                 const above = below + rows - run.row;
-                if (above <= o.tty.scroll_rows or above > p.visible) continue;
+                if (above <= o.tty.scroll_rows or above > visible) continue;
                 const line = tailRows(bytes, rows, rows - run.row);
                 o.tty.painted_rows = 0;
                 try o.regionOf().patch(o.out, above - o.tty.scroll_rows, line[0..std.mem.findScalar(u8, line, '\n').?]);
             }
             entry.hover = next;
         }
-        if (pinned_link) {
-            try o.showLive();
-            try o.out.flush();
-        }
-        return next != null;
     }
 
     fn foldRow(c: *const Journal.Change, rows: usize) usize {
@@ -3138,7 +3389,7 @@ pub const Output = struct {
     /// Writes the card again from its first row that differs, and what
     /// came after it. What no longer fits scrolls up as output does, so
     /// an open card can be read in scrollback from the top.
-    fn toggleFold(o: *Output, cols: usize, at: usize, visible: usize) !void {
+    fn activateControl(o: *Output, cols: usize, at: usize, visible: usize, selection: ?tui.markdown.panels.Selection) !void {
         const entries = o.tty.journal.entries.items;
         const state, const first = switch (entries[at].item) {
             .activity => |*a| .{ &a.fold, a.top },
@@ -3152,7 +3403,10 @@ pub const Output = struct {
         const was = try o.rowsOf(cols, &entries[at]);
         var up = was - first;
         for (entries[at + 1 ..]) |*entry| up += try o.rowsOf(cols, entry);
-        state.* = .{ .open = !state.open };
+        if (selection) |next| {
+            entries[at].hover = null;
+            entries[at].item.block.selection = next;
+        } else state.* = .{ .open = !state.open };
         entries[at].rows = null;
         o.tty.presented = null;
         if (o.tty.scroll_rows != 0) {
@@ -3209,7 +3463,7 @@ pub const Output = struct {
 
     /// A header, then removed and added lines with their numbers. Null
     /// stands for the reports past the limit.
-    fn drawChange(o: *Output, cols: usize, wanted: ?change.Report, top: usize, fold: Fold, usage: ResponseStats) Writer.Error!void {
+    fn drawChange(o: *Output, cols: usize, wanted: ?change.Report, top: usize, fold: Fold, usage: ResponseStats, reads: usize) Writer.Error!void {
         const r = wanted orelse {
             const view = try o.beginFrame(cols, top + 1);
             _ = view.text(@min(4, cols -| 1), top, "… more files, not shown", dim_style) catch return error.WriteFailed;
@@ -3240,7 +3494,12 @@ pub const Output = struct {
         var removed_buf: [16]u8 = undefined;
         // An edit's line numbers are already beside its lines.
         const where = switch (r.kind) {
-            .read => if (r.end < r.line) " (empty)" else std.fmt.bufPrint(&buf, ":{d}-{d}", .{ r.line, r.end }) catch unreachable,
+            .read => if (reads > 1)
+                std.fmt.bufPrint(&buf, " · {d} reads", .{reads}) catch unreachable
+            else if (r.end < r.line)
+                " (empty)"
+            else
+                std.fmt.bufPrint(&buf, ":{d}-{d}", .{ r.line, r.end }) catch unreachable,
             .write => std.fmt.bufPrint(&buf, "  {d} line{s}", .{ r.added, if (r.added == 1) "" else "s" }) catch unreachable,
             .edit => if (r.added == 0) " " else std.fmt.bufPrint(&buf, "  +{d}", .{r.added}) catch unreachable,
         };
@@ -3395,23 +3654,9 @@ pub const Output = struct {
 
     fn drawHunkGap(view: tui.View, x: usize, row: usize, cols: usize, skip: usize) Writer.Error!void {
         var buf: [64]u8 = undefined;
-        const label = std.fmt.bufPrint(&buf, "@@ {d} unchanged line{s} @@", .{ skip, if (skip == 1) "" else "s" }) catch return;
-        const room = cols -| x;
-        if (room == 0) return;
-        const label_w = tui.textWidth(label);
-        if (room < label_w + 4) {
-            _ = try clipped(view, x, row, room, label, dim_style);
-            return;
-        }
-        const pad = room - label_w - 2;
-        const left = pad / 2;
-        const right = pad - left;
-        var col = x;
-        for (0..left) |_| col += view.text(col, row, "─", dim_style) catch return error.WriteFailed;
-        col += view.text(col, row, " ", dim_style) catch return error.WriteFailed;
-        col += view.text(col, row, label, dim_style) catch return error.WriteFailed;
-        col += view.text(col, row, " ", dim_style) catch return error.WriteFailed;
-        for (0..right) |_| col += view.text(col, row, "─", dim_style) catch return error.WriteFailed;
+        const label = std.fmt.bufPrint(&buf, "… {d} line{s}", .{ skip, if (skip == 1) "" else "s" }) catch return;
+        const at = @min(x + 6, cols -| 1);
+        _ = try clipped(view, at, row, cols -| at, label, dim_style);
     }
 
     fn drawGap(view: tui.View, x: usize, row: usize, kind: change.Kind, hidden: usize, fold: Fold) Writer.Error!void {
@@ -4389,6 +4634,8 @@ pub const Output = struct {
                         @intFromBool(block.caption.len > 0);
                 } else if (block.chart != null) {
                     block = (md.mermaidBlock(width, b.source) catch return error.WriteFailed) orelse return error.WriteFailed;
+                } else if (block.panels_layout != null) {
+                    block = (md.panelBlock(width, b.source, if (o.hasMouse()) b.selection else null) catch return error.WriteFailed) orelse return error.WriteFailed;
                 } else if (block.bar_chart != null) {
                     block = (md.barBlock(width, b.source) catch return error.WriteFailed) orelse return error.WriteFailed;
                 } else if (block.table != null) {
@@ -4407,7 +4654,14 @@ pub const Output = struct {
                 block.section = b.block.section;
                 _ = try o.drawBlockAt(cols, block, b.top, b.gutter);
             },
-            .activity => |a| try o.drawCommittedFold(cols, &a.entry, a.ok, a.suffix, a.top, a.fold),
+            .activity => |a| {
+                var read_buf: [32]u8 = undefined;
+                const suffix = if (a.reads > 1)
+                    std.fmt.bufPrint(&read_buf, " · {d} reads", .{a.reads}) catch unreachable
+                else
+                    a.suffix;
+                try o.drawCommittedFold(cols, &a.entry, a.ok, suffix, a.top, a.fold);
+            },
             .shell => |shell| try o.drawShell(cols, shell),
             .change => |c| {
                 var report = change.Report.parse(c.text);
@@ -4415,7 +4669,7 @@ pub const Output = struct {
                     r.marks = if (c.fold.open) c.full_marks else c.marks;
                     if (c.fold.open) r.lines = c.full;
                 }
-                try o.drawChange(cols, report, c.top, c.fold, c.usage);
+                try o.drawChange(cols, report, c.top, c.fold, c.usage, c.reads);
             },
             .failure => |f| if (!try o.drawFailure(cols, f.depth, f.text)) {
                 _ = try o.beginFrame(cols, 0);
@@ -4466,6 +4720,7 @@ const Journal = struct {
         full_marks: []const u8 = "",
         fold: Fold = .{},
         usage: ResponseStats = .{},
+        reads: usize = 1,
     };
     /// A settled shell call. Blank output lines are neither counted nor
     /// drawn, and a long output keeps only its start.
@@ -4534,8 +4789,8 @@ const Journal = struct {
         prompt: []const u8,
         spans: struct { spans: []const tui.Span, wrap: tui.Wrap },
         /// `source` matters only to a drawn image, chart or table.
-        block: struct { block: tui.markdown.Block, source: []const u8, top: usize, gutter: bool, fold: Fold = .{} },
-        activity: struct { entry: Activity, ok: bool, suffix: []const u8, top: usize, fold: Fold = .{} },
+        block: struct { block: tui.markdown.Block, source: []const u8, top: usize, gutter: bool, fold: Fold = .{}, selection: tui.markdown.panels.Selection = .{} },
+        activity: struct { entry: Activity, ok: bool, suffix: []const u8, top: usize, fold: Fold = .{}, reads: usize = 1 },
         shell: Shell,
         change: Change,
         failure: struct { depth: u8, text: []const u8 },
@@ -4578,7 +4833,7 @@ const Journal = struct {
             .prompt => |*text| text.* = try a.dupe(u8, text.*),
             .spans => |*s| s.spans = try ownSpans(a, s.spans),
             .block => |*b| {
-                const drawn = b.block.image != null or b.block.chart != null or b.block.bar_chart != null or b.block.table != null;
+                const drawn = b.block.image != null or b.block.chart != null or b.block.bar_chart != null or b.block.panels_layout != null or b.block.table != null;
                 b.source = if (drawn) try a.dupe(u8, b.source) else "";
                 b.block.caption = try a.dupe(u8, b.block.caption);
                 b.block.model_path = try a.dupe(u8, b.block.model_path);
@@ -4970,6 +5225,30 @@ const Activity = struct {
         return pulse.label(entry.name.items) orelse pulse.label(entry.detail.items) orelse .running;
     }
 };
+
+/// Strip a trailing `:line` or `:start-end` (`-` or en-dash `–`) range from
+/// a read tool's display path.
+fn readDisplayPath(detail: []const u8) []const u8 {
+    const colon = std.mem.findScalarLast(u8, detail, ':') orelse return detail;
+    if (colon == 0) return detail;
+    const range = detail[colon + 1 ..];
+    if (range.len == 0) return detail;
+    var i: usize = 0;
+    while (i < range.len and std.ascii.isDigit(range[i])) i += 1;
+    if (i == 0) return detail;
+    if (i == range.len) return detail[0..colon];
+    if (range[i] == '-') {
+        i += 1;
+    } else if (std.mem.startsWith(u8, range[i..], "–")) {
+        i += "–".len;
+    } else {
+        return detail;
+    }
+    const end_start = i;
+    while (i < range.len and std.ascii.isDigit(range[i])) i += 1;
+    if (i == end_start or i != range.len) return detail;
+    return detail[0..colon];
+}
 
 /// The structured file tools, whose result carries the change report the
 /// transcript draws as their row.
@@ -6123,7 +6402,7 @@ fn mailLine(allocator: std.mem.Allocator, from: []const u8, text: []const u8) ![
 /// smuggle punctuation into the label, and mail from a shell says so
 /// instead of repeating the tag beside it.
 fn inboxName(allocator: std.mem.Allocator, from: []const u8) ![]const u8 {
-    if (std.mem.eql(u8, from, "srn inbox")) return allocator.dupe(u8, "SHELL");
+    if (std.mem.eql(u8, from, "cin inbox")) return allocator.dupe(u8, "SHELL");
     const raw = firstLine(from, 80);
     if (raw.len == 0) return allocator.dupe(u8, "AGENT");
     const out = try allocator.alloc(u8, raw.len);
@@ -6682,7 +6961,7 @@ test "local links open folders and table cells, and dead links lose their underl
     var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = t.allocator, .composer = &ed };
     defer o.deinit();
     o.tty.screen_override = .{ .cols = 110, .rows = 24 };
-    o.file_links = @import("file_links.zig").init(t.io, root, try std.fs.path.join(a, &.{ root, "zig-out/bin/sairen" }));
+    o.file_links = @import("file_links.zig").init(t.io, root, try std.fs.path.join(a, &.{ root, "zig-out/bin/cin" }));
     const text = try std.fmt.allocPrint(a, "- [src/]({s}/src) and [folder](src/example-dir) and [gone](~/src/no-file.zig) and <mailto:a@example.org>\n\n| Place | What |\n|---|---|\n| [table folder](~/src/table-dir) | [table file](~/src/table-test.zig) |\n", .{root});
     try o.emit(.{ .text = text });
     try o.emit(.done);
@@ -8004,6 +8283,57 @@ test "streamed SVG diagrams commit through the transcript" {
     try expectPlain(rendered, "│ svg\n    │ <svg viewBox=\"0 0 1 1\">");
 }
 
+test "panel clicks switch views and retain the tab across a wider journal replay" {
+    const t = std.testing;
+    var out_buf: [32768]u8 = undefined;
+    var plain_buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out, &fds);
+    defer freeComposer(&ed, fds);
+    ed.term.options.mouse = true;
+    var o: Output = .{ .mode = .tty, .out = &out, .err = &out, .allocator = t.allocator, .composer = &ed };
+    defer o.deinit();
+    const screen: tui.Size = .{ .cols = 50, .rows = 24 };
+    o.tty.screen = screen;
+    const cols = screen.usable();
+    const left = cols - Output.contentCols(cols);
+    const md = o.markdownOf();
+    for ([_][]const u8{ "```panels", "# 7d", "## chart: CPU", "sample: 12", "## RAM", "first", "# 30d", "## chart: CPU", "sample: 42", "## RAM", "second", "extra" }) |line| {
+        try t.expect(try md.push(45, line, false) == null);
+    }
+    const block = (try md.push(45, "```", false)).?;
+    try o.record(.{ .block = .{ .block = block, .source = md.source.items, .top = 1, .gutter = false } });
+    try o.planRow(.{ .text = "After it" });
+    const initial = try o.composePage(screen);
+    try expectPlain(plainText(initial.bytes, &plain_buf), "sample");
+    try t.expectEqual(5, initial.rows);
+    out.end = 0;
+    try o.pointer(screen, .{ .above = 3, .visible = 20, .hover_col = left + 7 });
+    try expectPlain(plainText(out.buffered(), &plain_buf), "RAM");
+    const tab_cells = o.canvasOf().cells.items[2 * cols + left ..];
+    for (tab_cells[6..11]) |cell| try t.expect(cell.style.reverse and cell.style.fg == .cyan);
+    try t.expect(!tab_cells[5].style.reverse);
+    const hover = out.end;
+    try o.pointer(screen, .{ .above = 3, .visible = 20, .hover_col = left + 8 });
+    try t.expectEqual(hover, out.end);
+    try o.pointer(screen, .{ .above = null, .visible = 20 });
+    try expectPlain(plainText(out.buffered()[hover..], &plain_buf), "RAM");
+    try o.pointer(screen, .{ .above = 3, .visible = 20, .click = true, .click_col = left + 7 });
+    try expectPlain(plainText(out.buffered(), &plain_buf), "first");
+    out.end = 0;
+    try o.pointer(screen, .{ .above = 4, .visible = 20, .click = true, .click_col = left + 6 });
+    const painted = plainText(out.buffered(), &plain_buf);
+    try expectPlain(painted, "second");
+    try expectPlain(painted, "After it");
+    const wide = plainText((try o.composePage(.{ .cols = 100, .rows = 24 })).bytes, &plain_buf);
+    try expectPlain(wide, "42");
+    try expectPlain(wide, "second");
+    const narrow = plainText((try o.composePage(screen)).bytes, &plain_buf);
+    try expectPlain(narrow, "extra");
+    try t.expect(std.mem.find(u8, narrow, "sample") == null);
+}
+
 test "a streamed bar chart commits and its journal copy redraws narrower" {
     const testing = std.testing;
     var out_buf: [32768]u8 = undefined;
@@ -8429,6 +8759,46 @@ test "silent work names its phase, tasks and current child command" {
     try o.emit(.{ .@"error" = "provider failed" });
     try o.finishTurn();
     try testing.expectEqual(@as(?usize, null), std.mem.find(u8, liveFrame(&ed), "Waiting"));
+}
+
+test "focus remains above the idle draft and titles change only on transitions" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{ .mode = .tty, .out = &out.writer, .err = &out.writer, .allocator = testing.allocator, .composer = &ed };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 41, .rows = 12 };
+    const panel = o.idlePanel();
+    o.focus.tabs = true;
+    o.focus.name("Fix\x1b]2;bogus\x07 the\xc2\x9c parser");
+    o.focus.state = .running;
+    try o.beginTurn();
+    try o.showLive();
+    try expectPlain(liveFrame(&ed), "◉");
+    try expectPlain(liveFrame(&ed), "Fix the parser");
+    try testing.expectEqual(1, std.mem.count(u8, out.written(), "\x1b]2;◉ Fix the parser\x1b\\"));
+    try testing.expect(std.mem.find(u8, out.written(), "bogus") == null);
+    try Output.childProgress(&o, "todo\t10\tset\tReproduce\tCheck reload");
+    try Output.childProgress(&o, "todo\t10\tat\t2");
+    try expectPlain(liveFrame(&ed), "2/2 · Check reload");
+    o.finishTodo();
+    o.focus.state = .finished;
+    try o.finishTurn();
+    try expectPlain(liveFrame(&ed), "2/2 steps complete");
+    try testing.expect(panel.visible.?(panel.ctx));
+    try testing.expect(panel.interval(panel.ctx) < 0);
+    try panel.draw(panel.ctx, o.tty.screen_override.?);
+    try expectPlain(liveFrame(&ed), "✓");
+    try expectPlain(liveFrame(&ed), "2/2 steps complete");
+    try expectPlain(liveFrame(&ed), "Fix the parser");
+    try expectPlain(liveFrame(&ed), "Ask…");
+    try testing.expectEqual(1, std.mem.count(u8, out.written(), "\x1b]2;✓ Fix the parser\x1b\\"));
+    try o.focus.restore(&out.writer);
+    try testing.expect(std.mem.endsWith(u8, out.written(), "\x1b[23;2t"));
+    try testing.expect(!panel.visible.?(panel.ctx));
 }
 
 test "the composer stays under the whole turn and catches typeahead" {
@@ -9091,7 +9461,7 @@ test "every tool row shares one mark, one verb style and one right edge" {
     for ([_][]const u8{ "edit", "write", "read" }, [_][]const u8{ "Edit     ", "Write    ", "Read     " }) |kind, verb| {
         var buf: [64]u8 = undefined;
         const line = try std.fmt.bufPrint(&buf, "{s}\t7\t0\t1\t3\ta.txt\t0\t1\t+x", .{kind});
-        try o.drawChange(80, change.Report.parse(line) orelse continue, 0, .{}, .{});
+        try o.drawChange(80, change.Report.parse(line) orelse continue, 0, .{}, .{}, 1);
         const styled = try o.frameBytes();
         try testing.expect(std.mem.find(u8, styled, "●") == null);
         var want: [32]u8 = undefined;
@@ -9163,6 +9533,153 @@ test "a direct file tool shows its change row once, not a second tool row" {
     try expectPlain(plainText(out.written(), &plain), "✗ Edit");
 }
 
+test "adjacent reads of one file settle as a single counted row" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var plain: [32768]u8 = undefined;
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{
+        .mode = .tty,
+        .out = &out.writer,
+        .err = &out.writer,
+        .allocator = testing.allocator,
+        .composer = &ed,
+    };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    ed.region().anchor = .{ .screen = 24, .span = 4 };
+    try o.beginTurn();
+
+    const ranges = [_][2]usize{ .{ 123, 382 }, .{ 1478, 1597 }, .{ 1798, 1907 }, .{ 2753, 2822 }, .{ 3206, 3365 } };
+    for (ranges, 0..) |range, i| {
+        var id_buf: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "r{d}", .{i});
+        var display_buf: [128]u8 = undefined;
+        const display = try std.fmt.bufPrint(&display_buf, "src/ui/settings_overlay.zig:{d}-{d}", .{ range[0], range[1] });
+        try o.emit(.{ .tool_start = .{ .id = id, .name = "read", .arguments = "", .display = display } });
+        var report_buf: [160]u8 = undefined;
+        const report = try std.fmt.bufPrint(&report_buf, "read\t7\t0\t{d}\t{d}\tsrc/ui/settings_overlay.zig\t0\t0", .{ range[0], range[1] });
+        try Output.childProgress(&o, report);
+        try o.emit(.{ .tool_end = .{ .id = id, .name = "read", .ok = true, .output = "file contents" } });
+    }
+
+    // One journal entry represents all five reads and updates the row in place.
+    try testing.expectEqual(@as(usize, 1), o.tty.journal.entries.items.len);
+    const grouped = o.tty.journal.entries.items[0].item;
+    try testing.expectEqual(@as(usize, 5), grouped.change.reads);
+    const rendered = plainText(try o.itemBytes(80, grouped), &plain);
+    try expectPlain(rendered, "✓ Read     src/ui/settings_overlay.zig · 5 reads");
+    try testing.expect(std.mem.find(u8, rendered, ":123-382") == null);
+    try expectPlain(plainText(out.written(), &plain), "✓ Read     src/ui/settings_overlay.zig · 5 reads");
+    // A narrow pane trims the directory prefix while keeping the filename and count.
+    const narrow = plainText(try o.itemBytes(44, grouped), &plain);
+    try expectPlain(narrow, "settings_overlay.zig · 5 reads");
+
+    // A lone read of another file starts a new row and keeps its precise range.
+    try o.emit(.{ .tool_start = .{ .id = "single", .name = "read", .arguments = "", .display = "src/a.zig:1-9" } });
+    try Output.childProgress(&o, "read\t7\t0\t1\t9\tsrc/a.zig\t0\t0");
+    try o.emit(.{ .tool_end = .{ .id = "single", .name = "read", .ok = true, .output = "file contents" } });
+    try testing.expectEqual(@as(usize, 2), o.tty.journal.entries.items.len);
+    try testing.expectEqual(@as(usize, 1), o.tty.journal.entries.items[1].item.change.reads);
+    try expectPlain(plainText(try o.itemBytes(80, o.tty.journal.entries.items[1].item), &plain), "✓ Read     src/a.zig:1-9");
+
+    // A subagent read of the same file keeps its own row.
+    try o.emit(.{ .tool_start = .{ .id = "sub", .name = "execute", .arguments = "", .display = "child" } });
+    try Output.childProgress(&o, "read\t7\t1\t10\t20\tsrc/a.zig\t0\t0");
+    try o.emit(.{ .tool_end = .{ .id = "sub", .name = "execute", .ok = true, .output = "" } });
+    // Execute adds its own settled activity row after the subagent read.
+    try testing.expectEqual(@as(usize, 4), o.tty.journal.entries.items.len);
+    try testing.expectEqual(@as(usize, 1), o.tty.journal.entries.items[2].item.change.reads);
+    try testing.expectEqual(@as(u8, 1), change.Report.parse(o.tty.journal.entries.items[2].item.change.text).?.depth);
+
+    // Adjacent reads inside one script stay collapsed even past max_changes.
+    try o.emit(.{ .tool_start = .{ .id = "many", .name = "execute", .arguments = "", .display = "scan" } });
+    for (0..max_changes + 5) |i| {
+        var report_buf: [128]u8 = undefined;
+        const report = try std.fmt.bufPrint(&report_buf, "read\t7\t0\t{d}\t{d}\tsrc/scan.zig\t0\t0", .{ i + 1, i + 10 });
+        try Output.childProgress(&o, report);
+    }
+    try o.emit(.{ .tool_end = .{ .id = "many", .name = "execute", .ok = true, .output = "" } });
+    var found_scan: ?usize = null;
+    for (o.tty.journal.entries.items) |entry| {
+        if (entry.item != .change) continue;
+        const parsed = change.Report.parse(entry.item.change.text) orelse continue;
+        if (std.mem.eql(u8, parsed.path, "src/scan.zig")) found_scan = entry.item.change.reads;
+    }
+    try testing.expectEqual(@as(?usize, max_changes + 5), found_scan);
+
+    // Prose and turn boundaries both stop coalescing.
+    try o.emit(.{ .text = "Checking again.\n" });
+    try o.emit(.{ .tool_start = .{ .id = "after-text", .name = "read", .arguments = "", .display = "src/scan.zig:1-5" } });
+    try Output.childProgress(&o, "read\t7\t0\t1\t5\tsrc/scan.zig\t0\t0");
+    try o.emit(.{ .tool_end = .{ .id = "after-text", .name = "read", .ok = true, .output = "" } });
+    try testing.expectEqual(@as(usize, 1), o.tty.journal.entries.items[o.tty.journal.entries.items.len - 1].item.change.reads);
+
+    try o.emit(.done);
+    try o.beginTurn();
+    try o.emit(.{ .tool_start = .{ .id = "next-turn", .name = "read", .arguments = "", .display = "src/scan.zig:6-10" } });
+    try Output.childProgress(&o, "read\t7\t0\t6\t10\tsrc/scan.zig\t0\t0");
+    try o.emit(.{ .tool_end = .{ .id = "next-turn", .name = "read", .ok = true, .output = "" } });
+    try testing.expectEqual(@as(usize, 1), o.tty.journal.entries.items[o.tty.journal.entries.items.len - 1].item.change.reads);
+}
+
+test "adjacent external read_file calls settle as a single counted row" {
+    const testing = std.testing;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var plain: [32768]u8 = undefined;
+    var fds: [2]std.posix.fd_t = undefined;
+    var ed = testComposer(&out.writer, &fds);
+    defer freeComposer(&ed, fds);
+    var o: Output = .{
+        .mode = .tty,
+        .out = &out.writer,
+        .err = &out.writer,
+        .allocator = testing.allocator,
+        .composer = &ed,
+    };
+    defer o.deinit();
+    o.tty.screen_override = .{ .cols = 80, .rows = 24 };
+    ed.region().anchor = .{ .screen = 24, .span = 4 };
+    try o.beginTurn();
+
+    const displays = [_][]const u8{
+        "src/ui/settings_overlay.zig:123-382",
+        "src/ui/settings_overlay.zig:1478–1597",
+        "src/ui/settings_overlay.zig:1798",
+        "src/ui/settings_overlay.zig",
+    };
+    for (displays, 0..) |display, i| {
+        var id_buf: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "rf{d}", .{i});
+        try o.emit(.{ .tool_start = .{ .id = id, .name = "read_file", .arguments = "", .display = display } });
+        try o.emit(.{ .tool_end = .{ .id = id, .name = "read_file", .ok = true, .output = "file contents" } });
+    }
+
+    try testing.expectEqual(@as(usize, 1), o.tty.journal.entries.items.len);
+    const grouped = o.tty.journal.entries.items[0].item;
+    try testing.expectEqual(@as(usize, 4), grouped.activity.reads);
+    const rendered = plainText(try o.itemBytes(80, grouped), &plain);
+    try expectPlain(rendered, "✓ Read  src/ui/settings_overlay.zig · 4 reads");
+    try testing.expect(std.mem.find(u8, rendered, ":123-382") == null);
+    try expectPlain(plainText(out.written(), &plain), "✓ Read  src/ui/settings_overlay.zig · 4 reads");
+
+    // Failed reads and other files do not merge into the counted row.
+    try o.emit(.{ .tool_start = .{ .id = "rf-err", .name = "read_file", .arguments = "", .display = "src/ui/settings_overlay.zig:1-5" } });
+    try o.emit(.{ .tool_end = .{ .id = "rf-err", .name = "read_file", .ok = false, .output = "not found" } });
+    try testing.expectEqual(@as(usize, 3), o.tty.journal.entries.items.len); // read, failed read, failure tail
+    try testing.expectEqual(@as(usize, 1), o.tty.journal.entries.items[1].item.activity.reads);
+
+    try testing.expectEqualStrings("src/a.zig", readDisplayPath("src/a.zig:10-20"));
+    try testing.expectEqualStrings("src/a.zig", readDisplayPath("src/a.zig:10–20"));
+    try testing.expectEqualStrings("src/a.zig", readDisplayPath("src/a.zig:10"));
+    try testing.expectEqualStrings("src/a.zig:meta", readDisplayPath("src/a.zig:meta"));
+    try testing.expectEqualStrings(":10-20", readDisplayPath(":10-20"));
+}
+
 test "file headers right align request stats and leave them off narrow or delegated rows" {
     const testing = std.testing;
     var out: Writer.Allocating = .init(testing.allocator);
@@ -9230,7 +9747,7 @@ test "file changes settle inline, bounded, and redraw at another width" {
     const seen = plainText(out.written(), &plain);
     for ([_][]const u8{ "  ✓ Edit     src/a.zig                                                    +5 -1", "12 -     old", "12 +     new", "… 4 more changed lines" }) |wanted|
         try expectPlain(seen, wanted);
-    for ([_]usize{ 1, 2, 8, 20 }) |cols| try o.drawChange(cols, change.Report.parse(edit), 1, .{}, .{});
+    for ([_]usize{ 1, 2, 8, 20 }) |cols| try o.drawChange(cols, change.Report.parse(edit), 1, .{}, .{}, 1);
 
     // Removed lines sit on red and added ones on green.
     try testing.expect(std.mem.find(u8, out.written(), "48;5;52") != null);
@@ -9266,7 +9783,7 @@ test "file changes settle inline, bounded, and redraw at another width" {
     const ends = plainText(out.written(), &plain);
     for ([_][]const u8{ "  ✓ Write    src/c.zig                                                 18 lines", "3 + c", "… 12 more lines", "16 + x", "18 + z" }) |wanted|
         try expectPlain(ends, wanted);
-    for ([_]usize{ 1, 2, 8, 20 }) |cols| try o.drawChange(cols, change.Report.parse(long), 1, .{ .hover = true }, .{});
+    for ([_]usize{ 1, 2, 8, 20 }) |cols| try o.drawChange(cols, change.Report.parse(long), 1, .{ .hover = true }, .{}, 1);
 
     // The next diff gets a gap, and a narrow row keeps the file name.
     o.tty.screen_override = .{ .cols = 34, .rows = 24 };
@@ -9298,9 +9815,9 @@ test "multi-hunk edits draw context rows, accent bars, and folded gaps" {
     const multi = "edit\t7\t0\t402\t0\tsrc/a.zig\t2\t2\t-old1\t+new1\t keep1\t@194\t keep5\t-old2\t+new2";
     try Output.childProgress(&o, multi);
     const seen = plainText(out.written(), &plain);
-    for ([_][]const u8{ "▎", "402 - old1", "402 + new1", "403   keep1", "@@ 194 unchanged lines @@", "598   keep5", "599 - old2", "599 + new2" }) |wanted|
+    for ([_][]const u8{ "▎", "402 - old1", "402 + new1", "403   keep1", "… 194 lines", "598   keep5", "599 - old2", "599 + new2" }) |wanted|
         try expectPlain(seen, wanted);
-    for ([_]usize{ 1, 8, 24 }) |cols| try o.drawChange(cols, change.Report.parse(multi), 1, .{}, .{});
+    for ([_]usize{ 1, 8, 24 }) |cols| try o.drawChange(cols, change.Report.parse(multi), 1, .{}, .{}, 1);
 }
 
 test "mail shows one 📬 NAME row, and a resize clips it at the new width" {
@@ -9332,7 +9849,7 @@ test "mail shows one 📬 NAME row, and a resize clips it at the new width" {
     // A message that's already one short line needs no ellipsis, and one
     // long line clips at the edge like a tool detail does.
     o.tty.screen_override = .{ .cols = 81, .rows = 24 };
-    try o.mail("srn inbox", "ping 11\n", false);
+    try o.mail("cin inbox", "ping 11\n", false);
     // A sender who signed the opening line doesn't get named twice.
     try o.mail("staging-release", "staging-release: Your jars work is done.\n\nThe basket shipped with it.", false);
     try o.mail("theme-preview", "Cycling the theme repaints the real session behind the settings panel, with \x1b[2J enough trailing detail to fall off the edge", false);
@@ -9686,7 +10203,7 @@ test "responsive layout sheds chrome on narrow and tiny panes and restores it wi
     // Short panes cap diff lines; cramped panes fold to header only.
     const report = change.Report.parse("write\t7\t0\t1\t0\tsrc/c.zig\t0\t5\t+a\t+b\t+c\t+d\t+e").?;
     o.tty.screen = .{ .cols = 80, .rows = 12 };
-    try o.drawChange(80, report, 0, .{}, .{});
+    try o.drawChange(80, report, 0, .{}, .{}, 1);
     try testing.expectEqual(@as(usize, 5), o.canvasOf().rows);
     const short_diff = plainText(try o.frameBytes(), &plain);
     try expectPlain(short_diff, "3 + c");
@@ -9694,7 +10211,7 @@ test "responsive layout sheds chrome on narrow and tiny panes and restores it wi
     try testing.expect(std.mem.find(u8, short_diff, "4 + d") == null);
 
     o.tty.screen = .{ .cols = 80, .rows = 8 };
-    try o.drawChange(80, report, 0, .{}, .{});
+    try o.drawChange(80, report, 0, .{}, .{}, 1);
     try testing.expectEqual(@as(usize, 1), o.canvasOf().rows);
 }
 

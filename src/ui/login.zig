@@ -1,4 +1,4 @@
-//! `srn login`, `logout`, `providers` and `models`.
+//! `cin login`, `logout`, `providers` and `models`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -98,7 +98,7 @@ pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Set
 }
 
 fn usage(ui: *Ui, text: []const u8) !u8 {
-    try ui.err.print("sairen: {s}\nTry srn --help.\n", .{text});
+    try ui.err.print("sairen: {s}\nTry cin --help.\n", .{text});
     try ui.err.flush();
     return 2;
 }
@@ -137,8 +137,8 @@ fn providers(a: *Auth, ui: *Ui, saved: *const Settings) !u8 {
     }
     try ui.out.print("\n* selected. Credentials: {s}\n", .{a.store.path});
     if (saved.customEndpoint())
-        try ui.out.writeAll("A custom endpoint is selected; see srn settings.\n");
-    try ui.out.writeAll("Sign in with srn login <provider>.\n");
+        try ui.out.writeAll("A custom endpoint is selected; see cin settings.\n");
+    try ui.out.writeAll("Sign in with cin login <provider>.\n");
     try ui.out.flush();
     return 0;
 }
@@ -155,7 +155,7 @@ fn pick(a: *Auth, ui: *Ui) !?*const auth.Definition {
 fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
     const def: *const auth.Definition = if (options.id) |id|
         auth.find(id) orelse {
-            try ui.err.print("sairen: unknown provider \"{s}\"; run srn providers\n", .{id});
+            try ui.err.print("sairen: unknown provider \"{s}\"; run cin providers\n", .{id});
             try ui.err.flush();
             return 2;
         }
@@ -176,21 +176,21 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
             });
         },
         .muse_code => {
-            if (wants_key) return usage(ui, "muse-code uses your Meta account; for an API key, use srn login muse");
+            if (wants_key) return usage(ui, "muse-code uses your Meta account; for an API key, use cin login muse");
             if (!try museSignedIn(a)) {
                 if (!try muse.login(a.io) or !try museSignedIn(a)) return a.fail("Muse Code isn't signed in", .{});
             }
             credential = .{ .type = "muse" };
         },
         .antigravity => {
-            if (wants_key) return usage(ui, "antigravity uses your Google account; for an API key, use srn login google");
+            if (wants_key) return usage(ui, "antigravity uses your Google account; for an API key, use cin login google");
             if (!try agySignedIn(a)) {
                 if (!try antigravity.login(a.io, options.manual) or !try agySignedIn(a)) return a.fail("Antigravity isn't signed in", .{});
             }
             credential = .{ .type = "agy" };
         },
         .mistral_vibe => {
-            if (wants_key) return usage(ui, "mistral-vibe uses your Mistral Vibe CLI login; for an API key, use srn login mistral");
+            if (wants_key) return usage(ui, "mistral-vibe uses your Mistral Vibe CLI login; for an API key, use cin login mistral");
             if (!vibe_acp.probe(a.gpa, a.arena, a.io, a.env)) {
                 if (!try vibe_acp.login(a.io) or !vibe_acp.probe(a.gpa, a.arena, a.io, a.env))
                     return a.fail(vibe_acp.not_installed, .{});

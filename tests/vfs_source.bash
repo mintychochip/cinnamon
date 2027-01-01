@@ -2,7 +2,7 @@
 # Linux integration test; requires git and Bubblewrap with overlay.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-__sairen_exe=$(realpath -e -- "${1:-zig-out/bin/sairen}")
+__sairen_exe=$(realpath -e -- "${1:-zig-out/bin/cin}")
 source src/tools/vfs.bash
 source src/tools/workspace.bash
 source src/tools/delegate.bash

@@ -11,7 +11,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve(strict=True))
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cin").resolve(strict=True))
 TASK = 'Port the parser; keep "quotes" and the API. TASK-MARK'
 TOO_LONG = {"error": {"message": "This model's maximum context length is exceeded.", "code": "context_length_exceeded"}}
 # One tool result is about 40 KB, so about 10k tokens. A summary of the

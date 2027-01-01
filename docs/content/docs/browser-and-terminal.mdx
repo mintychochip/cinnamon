@@ -8,9 +8,9 @@ description: "Drive Chrome, Chromium, or Brave with m.browser and share persiste
 Sairen provides two interactive bridges for scripts: `m.browser` for driving a real browser on Linux, and `m.term` for persistent `tmux` terminals and background jobs.
 
 ```bash
-srn browser install      # once; asks for your password
-srn browser uninstall
-srn terminal [name]      # join a terminal Sairen is using
+cin browser install      # once; asks for your password
+cin browser uninstall
+cin terminal [name]      # join a terminal Sairen is using
 ```
 
 <Callout type="info">
@@ -23,7 +23,7 @@ On Linux, `m.browser` drives your own Chrome, Chromium, or Brave without develop
 
 - The password prompt covers system-wide registration for the supported browsers Sairen finds.
 - Restart your browser, then start a new Sairen session.
-- Re-run `srn browser install` after updating Sairen to pick up new browser abilities (it asks for your password only when registration needs updating).
+- Re-run `cin browser install` after updating Sairen to pick up new browser abilities (it asks for your password only when registration needs updating).
 
 The extension talks to Sairen over a private Unix socket, with no open network port. The terminal [shows the page and each action](./while-it-drives-a-browser.mdx#while-it-drives-a-browser) as it happens.
 
@@ -77,19 +77,19 @@ For API-key providers and OpenRouter, `m.browser capture-key PROVIDER ELEMENT` r
 
 | Command | Purpose |
 | --- | --- |
-| `srn terminal [name]` | Attach to a shared screen and keyboard (`shared` if omitted; created if missing). Press **Ctrl-B D** to detach. |
+| `cin terminal [name]` | Attach to a shared screen and keyboard (`shared` if omitted; created if missing). Press **Ctrl-B D** to detach. |
 | `m.term list` | List running terminal names |
 | `m.term job build 'zig build test'` | Run a Bash command in the background and report when it finishes |
 | `m.term watch login 300 'test -f verified'` | Poll a read-only Bash readiness check until ready or timeout |
 | `m.term stop login` | Cancel a watch silently |
 
 <Callout type="warn">
-In `srn terminal`, you and the model share one screen and keyboard—do not type secrets there.
+In `cin terminal`, you and the model share one screen and keyboard—do not type secrets there.
 </Callout>
 
 ### Background jobs (`m.term job`)
 
-`m.term job build 'zig build test'` runs a Bash command inside a named terminal and returns immediately. It starts in the script's directory with its exported variables, and its terminal stays open afterward so `srn terminal build` shows the full output.
+`m.term job build 'zig build test'` runs a Bash command inside a named terminal and returns immediately. It starts in the script's directory with its exported variables, and its terminal stays open afterward so `cin terminal build` shows the full output.
 
 - When the job ends, the agent receives a message with its exit status, elapsed time, and the tail of its output—with the next request if busy, or as a new turn if idle (counting toward the 10-turn-in-a-row limit).
 - The job name can be reused once it finishes.

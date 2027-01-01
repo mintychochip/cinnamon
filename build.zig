@@ -22,14 +22,9 @@ pub fn build(b: *std.Build) void {
         .strip = optimize != .debug,
         .single_threaded = true,
     });
-    const exe = b.addExecutable(.{ .name = "sairen", .root_module = mod });
+    const exe = b.addExecutable(.{ .name = "cin", .root_module = mod });
     const installed = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&installed.step);
-    // The name people type.
-    const short = b.addSystemCommand(&.{ "ln", "-sfn", "sairen", "srn" });
-    short.setCwd(.{ .relative = .{ .base = .install_prefix, .sub_path = "bin" } });
-    short.step.dependOn(&installed.step);
-    b.getInstallStep().dependOn(&short.step);
 
     // Bubblewrap and OverlayFS are Linux's.
     if (target.result.os.tag == .linux) {
@@ -40,7 +35,7 @@ pub fn build(b: *std.Build) void {
 
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
-    b.step("run", "Run sairen").dependOn(&run.step);
+    b.step("run", "Run cin").dependOn(&run.step);
 
     // Explicit opt-in: browser tests need local Chromium, not the Zig toolchain alone.
     const browser_suite = b.addSystemCommand(&.{ "python3", "-B", "-m", "sairen_e2e.suite" });
@@ -127,7 +122,7 @@ fn addMacosCheck(b: *std.Build) void {
             .optimize = .debug,
             .single_threaded = true,
         });
-        step.dependOn(&b.addExecutable(.{ .name = "sairen", .root_module = root }).step);
+        step.dependOn(&b.addExecutable(.{ .name = "cin", .root_module = root }).step);
         for ([_]*std.Build.Module{ root, tui, platform }, [_][]const u8{ "sairen-test", "tui-test", "platform-test" }) |module, name|
             step.dependOn(&b.addTest(.{ .name = name, .root_module = module }).step);
     }

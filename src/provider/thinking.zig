@@ -542,7 +542,7 @@ pub fn replay(id: []const u8) Replay {
     return .none;
 }
 
-/// `srn thinking [provider]`.
+/// `cin thinking [provider]`.
 pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []const []const u8) !void {
     try w.print("{s:<14} {s:<44} {s}\n", .{ "provider", "levels for its default model", "notes" });
     for (&table, models) |*r, model| {
@@ -553,7 +553,7 @@ pub fn report(arena: Allocator, w: *std.Io.Writer, only: ?[]const u8, models: []
         };
         try w.print("{s:<14} {s:<44} {s}\n", .{ r.id, try list(arena, offered(r.id, wire, model)), r.note });
     }
-    try w.writeAll("\nLevels follow the model, and a provider that publishes them per model\nwins over this table. Use one with --thinking, SAIREN_THINKING, /thinking,\nShift-Tab in the composer or /model, or srn settings set thinking.\n");
+    try w.writeAll("\nLevels follow the model, and a provider that publishes them per model\nwins over this table. Use one with --thinking, SAIREN_THINKING, /thinking,\nShift-Tab in the composer or /model, or cin settings set thinking.\n");
     try w.flush();
 }
 

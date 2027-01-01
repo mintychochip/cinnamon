@@ -68,7 +68,7 @@ jobs:
           zig build --release=small -Dtarget=${{ matrix.target }}
       - name: Run the binary
         if: matrix.smoke
-        run: zig-out/bin/srn --version
+        run: zig-out/bin/cin --version
       - name: Check the binary it cannot run
         if: ${{ !matrix.smoke }}
         run: |
@@ -78,9 +78,9 @@ jobs:
             aarch64-macos) arch=arm64 ;;
             *) echo "no check for ${{ matrix.target }}"; exit 1 ;;
           esac
-          file zig-out/bin/sairen
-          file zig-out/bin/sairen | grep -q Mach-O || { echo 'not a Mach-O binary'; exit 1; }
-          file zig-out/bin/sairen | grep -q "$arch" || { echo "not built for $arch"; exit 1; }
+          file zig-out/bin/cin
+          file zig-out/bin/cin | grep -q Mach-O || { echo 'not a Mach-O binary'; exit 1; }
+          file zig-out/bin/cin | grep -q "$arch" || { echo "not built for $arch"; exit 1; }
       # The binary embeds these icon sets, and their licenses ask for the notice.
       - run: cat src/tui/icons/README.md src/ui/logos/README.md > THIRD_PARTY_NOTICES.md
       # The list comes from the build: Linux installs sairen-vfs and macOS does
@@ -118,7 +118,7 @@ jobs:
       - name: Install the package and run it
         run: |
           npm install --global --prefix "$RUNNER_TEMP/npm" ./dist/*.tgz
-          "$RUNNER_TEMP/npm/bin/srn" --version
+          "$RUNNER_TEMP/npm/bin/cin" --version
       - run: cd dist && sha256sum -- *.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:

@@ -1,4 +1,4 @@
-//! `srn trace list`, `srn trace replay`, and `srn trace capture`: one run as a
+//! `cin trace list`, `cin trace replay`, and `cin trace capture`: one run as a
 //! timeline, the places it lost time, and a redacted JSON fixture export. It
 //! reads the same logs as analyze.zig and never calls a model. Default replay
 //! output is built from known action shapes, so a command, search pattern or
@@ -601,7 +601,7 @@ fn program(a: Allocator, item: Str) !Str {
         "python", "python3", "node",   "deno",     "ruby",    "perl",     "bash",      "sh",      "pytest",  "cmake", "ninja",     "gcc",
         "clang",  "cc",      "tsc",    "npx",      "uv",      "pip",      "java",      "mvn",     "gradle",  "curl",  "wget",      "tar",
         "rm",     "mv",      "cp",     "mkdir",    "touch",   "chmod",    "ln",        "sed",     "awk",     "jq",    "diff",      "cmp",
-        "test",   "sleep",   "kill",   "read",     "echo",    "printf",   "srn",       "patch",   "timeout", "psql",  "sqlite3",   "ssh",
+        "test",   "sleep",   "kill",   "read",     "echo",    "printf",   "cin",       "patch",   "timeout", "psql",  "sqlite3",   "ssh",
         "m.vfs",  "m.batch", "m.term", "m.verify", "m.guide", "m.rename", "m.inspect", "m.tradeoff", "m.context", "m.patch", "m.grep",  "m.lsp", "m.browser", "m.agent",
     }) |tool| if (std.mem.eql(u8, name, tool)) return tool;
     return "command";
@@ -2019,7 +2019,7 @@ const Cli = struct {
             try c.out.writeByte('\n');
         }
         if (shown.items.len == 0) try c.out.writeAll(if (options.all) "No runs recorded.\n" else "No runs recorded for this directory.\n");
-        if (elsewhere > 0) try c.out.print("{d} older runs don't name their directory; srn trace list --all includes them.\n", .{elsewhere});
+        if (elsewhere > 0) try c.out.print("{d} older runs don't name their directory; cin trace list --all includes them.\n", .{elsewhere});
         if (index.skipped_records + index.unreadable_files > 0) try c.out.print("Skipped {d} records; {d} unreadable files.\n", .{ index.skipped_records, index.unreadable_files });
     }
 };
@@ -2087,10 +2087,10 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Env
             options.out_path = path;
         } else if (mode != .list and options.run == null and arg.len > 0 and arg[0] != '-') {
             options.run = arg;
-        } else return c.fail(2, "unexpected argument {s}\nTry srn --help.", .{arg});
+        } else return c.fail(2, "unexpected argument {s}\nTry cin --help.", .{arg});
     }
     if (mode == .capture) {
-        const target = options.run orelse return c.fail(2, "capture needs a trace ID or JSONL file path\nTry srn --help.", .{});
+        const target = options.run orelse return c.fail(2, "capture needs a trace ID or JSONL file path\nTry cin --help.", .{});
         if (c.loadFile(target)) |loaded| {
             const report = try build(arena, loaded.load, loaded.run);
             return c.emitFixture(&report, options);
@@ -2123,10 +2123,10 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Env
             return if (matches > 1)
                 c.fail(1, "{d} runs start with {s}; use more of the ID", .{ matches, wanted })
             else
-                c.fail(1, "no recorded run {s}; srn trace list --all shows them", .{wanted})
+                c.fail(1, "no recorded run {s}; cin trace list --all shows them", .{wanted})
     else for (runs) |r| {
         if (std.mem.eql(u8, r.directory orelse "", here)) break .{ .run = r };
-    } else return c.fail(1, "no recorded run names this directory; srn trace list --all shows every run, including older ones without a directory", .{});
+    } else return c.fail(1, "no recorded run names this directory; cin trace list --all shows every run, including older ones without a directory", .{});
 
     var load: Load = .{
         .arena = arena,

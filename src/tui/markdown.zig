@@ -8,6 +8,7 @@ const reply_accent: canvas.Color = colors.accent;
 const highlight = @import("highlight.zig");
 const language_icons = @import("language_icons.zig");
 const mermaid = @import("mermaid.zig");
+pub const panels = @import("panels.zig");
 const picture = @import("picture.zig");
 const plot = @import("plot.zig");
 const Svg = @import("svg.zig").Svg;
@@ -47,6 +48,8 @@ pub const Markdown = struct {
     image: Svg,
     chart: mermaid.Chart,
     bar_chart: plot.BarChart = .{},
+    panel_layout: panels.Layout = .{},
+    panel_controls: bool = false,
     /// Maximum height of a fenced SVG diagram; zero keeps SVG as code.
     svg_rows: usize = 20,
     /// Where image files come from, and the pictures already decoded.
@@ -207,6 +210,7 @@ pub const Markdown = struct {
             .mermaid => "mermaid\n",
             .mmd => "mmd\n",
             .chart => "chart\n",
+            .panels => "panels\n",
         }, dim_style);
         try o.addSpan(o.source.items, .{});
     }
@@ -228,6 +232,20 @@ pub const Markdown = struct {
         if (source.len > mermaid.max_bytes) try o.addSpan("\n…", dim_style);
         var block = o.finishPlan(cols, code_plan) orelse return null;
         block.spans = o.spans.items;
+        return block;
+    }
+
+    pub fn panelBlock(o: *Markdown, cols: usize, source: []const u8, selection: ?panels.Selection) !?Block {
+        if (cols == 0) return null;
+        o.panel_layout = panels.Layout.render(source, cols, selection) orelse .{};
+        if (o.panel_layout.rows != 0) return .{ .x = 0, .rows = o.panel_layout.rows, .panels_layout = &o.panel_layout };
+        // Retain the fence kind for replay: a wider pane may fit the chart.
+        o.spans.clearRetainingCapacity();
+        try o.addSpan("panels\n", dim_style);
+        try o.addSpan(source, .{});
+        var block = o.finishPlan(cols, code_plan) orelse return null;
+        block.spans = o.spans.items;
+        block.panels_layout = &o.panel_layout;
         return block;
     }
 
@@ -394,6 +412,7 @@ pub const Markdown = struct {
     fn diagram(o: *Markdown, cols: usize, line: []const u8, fence: Fence) !Parsed {
         const kind = fence.diagram.?;
         if (closesFence(line, fence)) {
+            if (kind == .panels) return .{ .plan = try o.panelBlock(cols, o.source.items, if (o.panel_controls) .{} else null) };
             if (kind == .chart) return .{ .plan = try o.barBlock(cols, o.source.items) };
             if (kind != .svg) {
                 if (try o.chart.render(o.source.items, cols)) |rows| {
@@ -421,7 +440,7 @@ pub const Markdown = struct {
         const limit: usize = switch (kind) {
             .svg => Svg.max_bytes,
             .mermaid, .mmd => mermaid.max_bytes,
-            .chart => plot.max_bytes,
+            .chart, .panels => plot.max_bytes,
         };
         if (o.source.items.len + body.len + 1 > limit) {
             try o.diagramCode(kind);
@@ -591,6 +610,8 @@ pub const Markdown = struct {
                 .mermaid
             else if (std.ascii.eqlIgnoreCase(open.info, "mmd"))
                 .mmd
+            else if (std.ascii.eqlIgnoreCase(open.info, "panels"))
+                .panels
             else if (std.ascii.eqlIgnoreCase(open.info, "chart"))
                 .chart
             else
@@ -981,7 +1002,7 @@ const Held = struct {
         return provisional or std.mem.findScalar(u8, row, '|') != null;
     }
 };
-const Diagram = enum { svg, mermaid, mmd, chart };
+const Diagram = enum { svg, mermaid, mmd, chart, panels };
 const Fence = struct { marker: u8, len: usize, indent: usize, diagram: ?Diagram = null, lang: highlight.Lang = .plain, state: highlight.State = .{}, document: bool = false, nested: ?Nested = null };
 /// A code fence inside a Markdown fence.
 const Nested = struct { marker: u8, len: usize, indent: usize, lang: highlight.Lang, state: highlight.State = .{} };
@@ -1036,6 +1057,7 @@ pub const Block = struct {
     max_rows: usize = 0,
     chart: ?*const mermaid.Chart = null,
     bar_chart: ?*const plot.BarChart = null,
+    panels_layout: ?*const panels.Layout = null,
     /// Borrowed from the parser, so the caller can resolve the links
     /// in its cells before drawing it.
     table: ?*table.Grid = null,
@@ -1053,6 +1075,7 @@ pub const Block = struct {
         }
         if (b.chart) |chart| return chart.draw(view);
         if (b.bar_chart) |chart| return chart.draw(view);
+        if (b.panels_layout) |layout| if (layout.rows > 0) return layout.draw(view);
         const rows = @min(view.rows, b.rows);
         for (b.bars) |maybe| if (maybe) |bar| {
             for (0..rows) |r| _ = try view.text(@min(bar.x, view.cols - 1), r, "│", bar.style);
@@ -1614,6 +1637,13 @@ test "chart fences draw bars and bad charts stay readable" {
         try std.testing.expect(std.mem.find(u8, good.bytes, wanted) != null);
     }
     try std.testing.expect(std.mem.find(u8, good.bytes, "better: higher") == null);
+
+    const line = try renderedMarkdown(allocator, 60, 16, "```chart\ntype: line\nunit: %\nMon: 30\nTue: 70\nWed: 50\n```");
+    defer allocator.free(line.bytes);
+    for ([_][]const u8{ "30–70%", "┤", "└", "Mon", "Wed" }) |wanted| {
+        try std.testing.expect(std.mem.find(u8, line.bytes, wanted) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, line.bytes, "type: line") == null);
 
     const bad = try renderedMarkdown(allocator, 60, 12, "```chart\nold: quick\n```");
     defer allocator.free(bad.bytes);

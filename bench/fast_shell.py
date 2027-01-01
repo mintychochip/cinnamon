@@ -10,7 +10,7 @@ import tempfile
 import time
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('binary', type=Path, nargs='?', default=Path('zig-out/bin/sairen'))
+parser.add_argument('binary', type=Path, nargs='?', default=Path('zig-out/bin/cin'))
 parser.add_argument('--baseline', type=Path, help='also verify and time an earlier sairen binary instead of timing stock')
 parser.add_argument('--rounds', type=int, default=7)
 parser.add_argument('--repeat', type=int, default=40, help='calls per shell; 1 includes startup per operation')

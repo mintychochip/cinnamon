@@ -89,17 +89,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <title>__TITLE__ — Docs Engine Viewer</title>
 <style>
   :root {
-    --bg: #fafaf8;
+    --bg: #ffffff;
     --surface: #ffffff;
-    --surface-2: #f3f2ee;
-    --border: #e5e3dc;
-    --border-strong: #cfccc2;
-    --text: #161614;
-    --muted: #5d5c55;
-    --faint: #84827a;
-    --accent: #0f766e;
-    --accent-soft: #e6f4f2;
-    --accent-border: #9ad0c9;
+    --surface-2: #f5f6f5;
+    --border: #e9ebea;
+    --border-strong: #d7dbd9;
+    --text: #121715;
+    --muted: #485450;
+    --faint: #6b7672;
+    --accent: #0a7a4e;
+    --accent-soft: #e9f7ef;
+    --accent-border: #a9dcc2;
     --pass: #166534;
     --pass-bg: #eaf7ee;
     --warn: #92400e;
@@ -112,23 +112,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --ed-bg: #f4ecfd;
     --code-bg: #181a1b;
     --code-text: #f3f4f6;
-    --shadow: 0 1px 2px rgba(0,0,0,0.04), 0 8px 24px rgba(0,0,0,0.03);
-    --radius: 10px;
-    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    --shadow: none;
+    --radius: 12px;
+    --side: #fafbfa; --ink: #121715; --on-ink: #ffffff;
+    --font: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   }
   [data-theme="dark"] {
-    --bg: #0f1112;
-    --surface: #15181a;
-    --surface-2: #1c2023;
-    --border: #262b2f;
-    --border-strong: #373f45;
-    --text: #eceee8;
-    --muted: #a1a7a1;
-    --faint: #737a75;
-    --accent: #2dd4bf;
-    --accent-soft: rgba(45,212,191,0.12);
-    --accent-border: rgba(45,212,191,0.35);
+    --bg: #0d0e0d;
+    --surface: #141615;
+    --surface-2: #1c1f1d;
+    --border: #2e3330;
+    --border-strong: #4a514d;
+    --text: #eef1ef;
+    --muted: #a9b2ae;
+    --faint: #868f8b;
+    --accent: #4cc38a;
+    --accent-soft: rgba(76,195,138,0.13);
+    --accent-border: rgba(76,195,138,0.35);
     --pass: #4ade80;
     --pass-bg: rgba(74,222,128,0.12);
     --warn: #fbbf24;
@@ -139,9 +140,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --gen-bg: rgba(96,165,250,0.14);
     --ed: #c084fc;
     --ed-bg: rgba(192,132,252,0.14);
+    --side: #111312; --ink: #f3f5f4; --on-ink: #111412;
     --code-bg: #090b0c;
     --code-text: #e5e7eb;
-    --shadow: 0 1px 2px rgba(0,0,0,0.25), 0 8px 24px rgba(0,0,0,0.2);
+    --shadow: none;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -150,64 +152,56 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-family: var(--font);
     font-size: 14px;
     line-height: 1.5;
-    height: 100%;
+    min-height: 100%;
   }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
   code, pre { font-family: var(--mono); }
   button { font-family: inherit; cursor: pointer; }
 
-  /* Topbar */
-  .topbar {
-    position: sticky; top: 0; z-index: 40;
-    height: 54px;
-    background: color-mix(in srgb, var(--surface) 92%, transparent);
-    backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; gap: 14px;
-    padding: 0 18px;
+  /* Sidebar */
+  body { display: grid; grid-template-columns: 256px minmax(0, 1fr); }
+  .side {
+    position: sticky; top: 0; height: 100vh; overflow-y: auto; z-index: 40;
+    background: var(--side); border-right: 1px solid var(--border);
+    padding: 14px 12px; display: flex; flex-direction: column; gap: 14px;
   }
-  .brand {
-    display: flex; align-items: center; gap: 9px;
-    font-weight: 650; font-size: 15px; letter-spacing: -0.01em;
-    white-space: nowrap;
-  }
-  .brand-mark {
-    width: 24px; height: 24px; border-radius: 7px;
-    background: linear-gradient(135deg, var(--accent), #0d9488);
-    color: #fff; font-size: 12px; font-weight: 700;
-    display: inline-flex; align-items: center; justify-content: center;
-  }
-  .brand-sub {
-    font-weight: 500; font-size: 12px; color: var(--faint);
-    border-left: 1px solid var(--border); padding-left: 9px;
-  }
-  .tabs {
-    display: flex; align-items: center; gap: 2px;
-    margin-left: 8px;
-    overflow-x: auto;
-  }
+  .brand { display: flex; align-items: center; gap: 9px; padding: 2px 6px; font-weight: 550; font-size: 15px; letter-spacing: -0.01em; }
+  .brand-mark { width: 22px; height: 22px; border-radius: 6px; background: var(--ink); color: var(--on-ink); font-size: 12px; font-weight: 600; display: grid; place-items: center; }
+  .side-btn { margin-left: auto; width: 30px; height: 30px; display: grid; place-items: center; background: none; border: 0; border-radius: 7px; color: var(--faint); }
+  .side-btn:hover { background: var(--surface-2); color: var(--text); }
+  #side-menu { display: none; }
+  .ico { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .search-btn { display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 8px 0 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; color: var(--faint); font-size: 13.5px; }
+  .search-btn:hover { border-color: var(--border-strong); }
+  .kbd { margin-left: auto; font-size: 11px; border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
+  .tabs { display: grid; gap: 2px; }
   .tab {
-    background: transparent; border: none; color: var(--muted);
-    padding: 7px 11px; border-radius: 7px; font-size: 13px; font-weight: 550;
-    white-space: nowrap;
-    transition: background .12s, color .12s;
+    display: flex; align-items: center; gap: 10px; width: 100%; min-height: 34px; padding: 0 8px;
+    background: none; border: 0; border-radius: 8px; color: var(--muted); font-size: 14px; font-weight: 500; text-align: left;
   }
   .tab:hover { background: var(--surface-2); color: var(--text); }
   .tab.active { background: var(--accent-soft); color: var(--accent); }
-  .spacer { flex: 1; }
-  .search-btn {
-    display: flex; align-items: center; gap: 8px;
-    background: var(--surface-2); border: 1px solid var(--border);
-    color: var(--muted); border-radius: 8px; padding: 5px 10px; font-size: 12.5px;
-    min-width: 170px;
+  .tab-more > summary { list-style: none; cursor: pointer; } .tab-more > summary::-webkit-details-marker { display: none; }
+  .tab-more > div { display: grid; gap: 2px; padding-left: 26px; }
+  .tab-more[open] > summary .chev { transform: rotate(90deg); } .chev { margin-left: auto; width: 14px; height: 14px; }
+  body:not([data-view="autopilot"]) #side-list { display: none; }
+  .side-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 4px 4px 8px; font-size: 13px; font-weight: 500; color: var(--faint); }
+  .side-head select { font: inherit; font-size: 13px; color: var(--muted); background: none; border: 0; padding: 4px 2px; border-radius: 6px; cursor: pointer; }
+  .side-day { padding: 8px 8px 4px; font-size: 12px; color: var(--faint); }
+  .side-item { display: grid; gap: 1px; width: 100%; padding: 8px; background: none; border: 0; border-radius: 8px; text-align: left; color: var(--text); }
+  .side-item:hover { background: var(--surface-2); } .side-item.active { background: var(--surface-2); box-shadow: inset 2px 0 0 var(--accent); border-radius: 3px 8px 8px 3px; }
+  .side-item strong { font-size: 13.5px; font-weight: 500; line-height: 1.4; }
+  .side-item span { font-size: 12.5px; color: var(--faint); }
+  .side-none { padding: 4px 8px; font-size: 13px; color: var(--faint); margin: 0; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media (max-width: 860px) {
+    body { display: block; }
+    .side { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); padding: 10px 14px; gap: 10px; }
+    .side-btn, #side-menu { width: 40px; height: 40px; } #side-menu { display: grid; margin-left: 0; }
+    .side:not(.open) > :not(.brand) { display: none; }
   }
-  .search-btn:hover { border-color: var(--border-strong); color: var(--text); }
-  .kbd {
-    margin-left: auto; font-family: var(--mono); font-size: 10.5px;
-    border: 1px solid var(--border-strong); border-radius: 4px; padding: 1px 4px;
-    color: var(--faint);
-  }
+
   .icon-btn {
     background: var(--surface-2); border: 1px solid var(--border);
     color: var(--text); border-radius: 8px; padding: 5px 10px; font-size: 12.5px;
@@ -217,7 +211,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   /* Layout Containers */
   .view { display: none; }
   .view.active { display: block; }
-  .container { max-width: 1240px; margin: 0 auto; padding: 24px 20px 64px; }
+  .container { max-width: 1080px; margin: 0 auto; padding: 36px 28px 64px; }
 
   /* Pills & Badges */
   .pill {
@@ -287,13 +281,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   /* Docs Reader 3-column layout */
   .docs-shell {
     display: grid;
-    grid-template-columns: 260px minmax(0, 1fr) 260px;
-    min-height: calc(100vh - 54px);
+    grid-template-columns: 230px minmax(0, 1fr) 230px;
+    min-height: 100vh;
   }
   .docs-sidebar {
     border-right: 1px solid var(--border);
     padding: 16px 12px 40px;
-    position: sticky; top: 54px; height: calc(100vh - 54px); overflow-y: auto;
+    position: sticky; top: 0; height: 100vh; overflow-y: auto;
     background: var(--surface);
   }
   .nav-filter {
@@ -316,7 +310,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .docs-aside {
     border-left: 1px solid var(--border);
     padding: 22px 16px 40px;
-    position: sticky; top: 54px; height: calc(100vh - 54px); overflow-y: auto;
+    position: sticky; top: 0; height: 100vh; overflow-y: auto;
   }
   .toc-link {
     display: block; font-size: 12.5px; color: var(--muted); padding: 3px 0;
@@ -464,6 +458,76 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .search-hit:hover { background: var(--surface-2); }
   .search-hit small { color: var(--muted); display: block; margin-top: 2px; }
+  #view-autopilot { font-size: 15px; line-height: 1.6; letter-spacing: -0.005em; }
+  #view-autopilot p { margin: 0 0 12px; }
+  .ap-quiet { color: var(--muted); } .ap-faint { color: var(--faint); font-size: 13px; }
+  .ap-b { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 36px; padding: 0 14px; border-radius: 9px; font-size: 14px; font-weight: 500; white-space: nowrap; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); }
+  .ap-b:hover:not(:disabled) { background: var(--surface-2); text-decoration: none; }
+  .ap-b.ink { background: var(--ink); border-color: var(--ink); color: var(--on-ink); } .ap-b.ink:hover:not(:disabled) { background: var(--ink); opacity: 0.88; }
+  .ap-b:disabled, .ap-send:disabled { opacity: 0.45; cursor: default; }
+  .ap-toast { padding: 10px 14px; margin: 0 0 20px !important; border: 1px solid var(--border-strong); border-radius: 10px; font-size: 14px; }
+
+  .ap-head { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 16px; min-height: 64px; padding: 12px 24px; background: var(--bg); border-bottom: 1px solid var(--border); }
+  .ap-head > div:first-child { min-width: 0; flex: 1; }
+  .ap-head strong { display: block; font-weight: 550; font-size: 15px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ap-head span { font-size: 13px; color: var(--faint); }
+  .ap-do { display: flex; gap: 8px; }
+  .ap-state { padding: 4px 10px; border-radius: 7px; font-size: 13px !important; font-weight: 500; background: var(--surface-2); } .ap-state.ok { background: var(--accent-soft); color: var(--accent) !important; }
+
+  .ap-open { min-height: 100vh; display: flex; flex-direction: column; }
+  .ap-thread { flex: 1; width: 100%; max-width: 728px; margin: 0 auto; padding: 36px 24px 40px; }
+  .ap-msg { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 0 12px; margin-bottom: 32px; }
+  .ap-face { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+  .ap-who { font-size: 14px; line-height: 28px; margin-bottom: 6px; } .ap-who b { font-weight: 550; } .ap-who span { color: var(--faint); font-size: 13px; margin-left: 6px; }
+  .ap-where { color: var(--faint); font-size: 14px; margin-bottom: 4px !important; } .ap-where b { font-weight: 500; color: var(--accent); }
+  .ap-msg h1 { margin: 2px 0 16px; font-size: 24px; font-weight: 550; line-height: 1.3; letter-spacing: -0.02em; text-wrap: balance; }
+  .ap-now { font-size: 17px; line-height: 1.55; margin-bottom: 14px !important; text-wrap: pretty; }
+  .ap-aside { color: var(--muted); margin-bottom: 8px !important; text-wrap: pretty; } .ap-aside b { font-weight: 550; color: var(--text); }
+  .ap-exact { margin-top: 22px; } .ap-exact:empty { display: none; }
+  .ap-decide { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 22px 0 26px; } .ap-decide .ap-b { height: 40px; padding: 0 18px; } .ap-decide .ap-faint { margin-left: 4px; }
+  .ap-in h3 { margin: 18px 0 8px; font-size: 13px; font-weight: 550; color: var(--faint); } .ap-in h3:first-child { margin-top: 4px; }
+  .ap-box { border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+  .ap-box > * + * { border-top: 1px solid var(--border); }
+  .ap-box summary { display: flex; align-items: center; gap: 10px; min-height: 46px; padding: 0 14px; cursor: pointer; list-style: none; font-size: 14px; }
+  .ap-box summary::-webkit-details-marker { display: none; } .ap-box summary:hover { background: var(--surface-2); } .ap-box summary .ico { color: var(--faint); }
+  .ap-box details[open] > summary .chev { transform: rotate(90deg); }
+  .ap-box summary b { font-weight: 500; } .ap-num { margin-left: auto; font-size: 13px; color: var(--faint); font-variant-numeric: tabular-nums; } .ap-num + .chev { margin-left: 0; }
+  .ap-num i { font-style: normal; color: var(--pass); } .ap-num u { text-decoration: none; color: var(--fail); margin-left: 6px; }
+  .ap-in { padding: 6px 16px 16px 40px; font-size: 14.5px; }
+  .ap-in ul { margin: 0; padding: 0; list-style: none; } .ap-in li + li { margin-top: 12px; } .ap-in li { overflow-wrap: anywhere; }
+  .ap-change { overflow-wrap: anywhere; }
+  .ap-change ins { text-decoration: none; background: var(--pass-bg); border-radius: 3px; padding: 2px 1px; } .ap-change del { background: var(--fail-bg); color: var(--fail); border-radius: 3px; padding: 2px 1px; } .ap-skip { color: var(--faint); }
+  .ap-you { display: flex; flex-direction: column; align-items: flex-end; margin-bottom: 32px; }
+  .ap-you > div { max-width: 82%; padding: 10px 15px; border-radius: 14px; background: var(--surface-2); white-space: pre-wrap; overflow-wrap: anywhere; } .ap-you span { margin-top: 5px; }
+  .ap-says { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .ap-bar { display: flex; gap: 4px; max-width: 320px; margin: 4px 0 10px; } .ap-bar i { flex: 1; height: 4px; border-radius: 2px; background: var(--border-strong); }
+  .ap-bar i.done, .ap-bar i.active { background: var(--accent); } .ap-bar i.failed { background: var(--fail); } .ap-bar i.active { animation: ap-pulse 1.4s ease-in-out infinite; }
+  @keyframes ap-pulse { 50% { opacity: 0.3; } } @media (prefers-reduced-motion: reduce) { .ap-bar i.active { animation: none; } }
+  .ap-foot { position: sticky; bottom: 0; background: linear-gradient(transparent, var(--bg) 22px); padding: 22px 0 20px; }
+  .ap-foot > form { max-width: 728px; margin: 0 auto; padding: 0 24px 0 64px; }
+  .ap-composer { display: flex; align-items: flex-end; gap: 8px; padding: 8px 8px 8px 16px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 14px; }
+  .ap-composer:focus-within { border-color: var(--accent); }
+  .ap-composer textarea { flex: 1; min-width: 0; height: 36px; max-height: 180px; padding: 6px 0; font: inherit; line-height: 24px; color: var(--text); background: none; border: 0; outline: 0; resize: none; field-sizing: content; }
+  .ap-composer textarea::placeholder { color: var(--faint); }
+  .ap-send { flex: none; width: 36px; height: 36px; display: grid; place-items: center; border: 0; border-radius: 9px; background: var(--ink); color: var(--on-ink); }
+
+  .ap-home { max-width: 824px; margin: 0 auto; padding: 48px 28px 72px; }
+  .ap-title { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 28px; }
+  .ap-home h1 { margin: 0 0 4px; font-size: 26px; font-weight: 550; letter-spacing: -0.02em; line-height: 1.25; }
+  .ap-home h2 { margin: 40px 0 12px; font-size: 16px; font-weight: 550; letter-spacing: -0.01em; }
+  .ap-row { display: flex; align-items: center; gap: 14px; padding: 16px 18px; }
+  .ap-row > div { flex: 1; min-width: 0; } .ap-row b { font-weight: 550; } .ap-row p { margin: 0 !important; font-size: 14px; }
+  .ap-switch { flex: none; width: 42px; height: 24px; padding: 2px; border: 0; border-radius: 99px; background: var(--border-strong); transition: background 0.15s; }
+  .ap-switch::before { content: ""; display: block; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform 0.15s; }
+  .ap-switch[aria-checked="true"] { background: var(--accent); } .ap-switch[aria-checked="true"]::before { transform: translateX(18px); }
+  .ap-badge { padding: 2px 9px; border-radius: 6px; font-size: 12.5px; font-weight: 500; background: var(--surface-2); color: var(--muted); } .ap-badge.ok { background: var(--accent-soft); color: var(--accent); } .ap-badge.bad { background: var(--fail-bg); color: var(--fail); }
+  .ap-rules { margin: 0; padding: 4px 18px 4px 34px; } .ap-rules li { padding: 9px 0; }
+  @media (max-width: 860px) {
+    .ap-open { min-height: calc(100vh - 62px); }
+    .ap-head { flex-wrap: wrap; padding: 12px 16px; gap: 10px; } .ap-head strong { white-space: normal; } .ap-do { width: 100%; } .ap-do .ap-b { flex: 1; height: 42px; }
+    .ap-thread { padding: 24px 16px; } .ap-msg { grid-template-columns: minmax(0, 1fr); } .ap-msg > .ap-face { display: none; } .ap-foot { padding: 20px 0 14px; } .ap-foot > form { padding: 0 16px; } .ap-decide .ap-b { flex: 1; height: 44px; } .ap-decide .ap-faint { flex: 1 1 100%; margin: 0; }
+    .ap-home { padding: 28px 16px 56px; } .ap-in { padding-left: 16px; } .ap-send { width: 40px; height: 40px; }
+  }
   .json-pre {
     background: var(--code-bg); color: var(--code-text);
     padding: 14px; border-radius: 8px; font-size: 12px; overflow-x: auto; margin: 0;
@@ -472,29 +536,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </head>
 <body>
 
-<header class="topbar">
+<aside class="side" aria-label="Main">
   <div class="brand">
-    <span class="brand-mark">S</span>
+    <span class="brand-mark" aria-hidden="true">S</span>
     <span id="brand-name">Docs</span>
-    <span class="brand-sub">docs-engine viewer</span>
+    <button class="side-btn" id="theme-toggle" type="button" aria-label="Switch between light and dark"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.2"/><path d="M10 2.5v1.8M10 15.7v1.8M2.5 10h1.8M15.7 10h1.8M4.7 4.7L6 6M14 14l1.3 1.3M15.3 4.7L14 6M6 14l-1.3 1.3"/></svg></button>
+    <button class="side-btn" id="side-menu" type="button" aria-label="Menu" aria-expanded="false"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
   </div>
+  <button class="search-btn" id="open-search" type="button"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L17 17"/></svg><span>Search</span><span class="kbd">Ctrl K</span></button>
   <nav class="tabs" aria-label="Views">
-    <button class="tab active" data-view="overview">Overview</button>
-    <button class="tab" data-view="docs">Docs</button>
-    <button class="tab" data-view="pipeline">Pipeline</button>
-    <button class="tab" data-view="runs">Runs</button>
-    <button class="tab" data-view="facts">Facts IR</button>
-    <button class="tab" data-view="verify">Verify</button>
+    <button class="tab" data-view="autopilot" type="button"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l1.9 5.6 5.6 1.9-5.6 1.9L10 17.5l-1.9-5.6L2.5 10l5.6-1.9z"/></svg>Autopilot</button>
+    <button class="tab" data-view="docs" type="button"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 5.2C8.3 4 6 3.6 3 3.8v11.4c3-.2 5.3.2 7 1.4 1.7-1.2 4-1.6 7-1.4V3.8c-3-.2-5.3.2-7 1.4zm0 0v11.4"/></svg>Docs</button>
+    <details class="tab-more">
+      <summary class="tab"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h8M15 5.5h2M3 14.5h2M9 14.5h8M13 3.5v4M7 12.5v4"/></svg>Tools<svg class="ico chev" viewBox="0 0 20 20" aria-hidden="true"><path d="M8 5l5 5-5 5"/></svg></summary>
+      <div>
+        <button class="tab" data-view="overview" type="button">Overview</button>
+        <button class="tab" data-view="pipeline" type="button">Pages and sources</button>
+        <button class="tab" data-view="runs" type="button">Local runs</button>
+        <button class="tab" data-view="facts" type="button">Extracted facts</button>
+        <button class="tab" data-view="verify" type="button">Docs checks</button>
+      </div>
+    </details>
   </nav>
-  <div class="spacer"></div>
-  <button class="search-btn" id="open-search" type="button">
-    <span class="lbl">Search docs &amp; facts...</span>
-    <span class="kbd">⌘K</span>
-  </button>
-  <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle theme">Dark</button>
-</header>
+  <div id="side-list"></div>
+</aside>
 
 <main>
+  <section id="view-autopilot" class="view"></section>
   <section id="view-overview" class="view active container"></section>
   <section id="view-docs" class="view">
     <div class="docs-shell">
@@ -562,7 +630,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   const savedTheme = localStorage.getItem('docs-viewer-theme') || 'light';
   const applyTheme = (t) => {
     document.documentElement.dataset.theme = t;
-    document.getElementById('theme-toggle').textContent = t === 'dark' ? 'Light' : 'Dark';
     localStorage.setItem('docs-viewer-theme', t);
   };
   applyTheme(savedTheme);
@@ -578,8 +645,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   const switchView = (view, slug) => {
     currentView = view;
+    document.body.dataset.view = view;
+    closeMenu();
     document.querySelectorAll('.tab').forEach(btn => btn.classList.toggle('active', btn.dataset.view === view));
     document.querySelectorAll('.view').forEach(sec => sec.classList.toggle('active', sec.id === `view-${view}`));
+    if (view === 'autopilot') loadAutopilot();
     if (view === 'docs') renderDocs(slug || currentSlug);
     if (view === 'pipeline') renderPipeline();
     if (view === 'runs') renderRuns();
@@ -588,8 +658,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
   document.querySelectorAll('.tab').forEach(btn => {
-    btn.addEventListener('click', () => switchView(btn.dataset.view));
+    if (btn.dataset.view) btn.addEventListener('click', () => {
+      if (btn.dataset.view === 'autopilot') { apSel = null; apNote = ''; }
+      switchView(btn.dataset.view);
+    });
   });
+  const side = document.querySelector('.side'), menu = document.getElementById('side-menu');
+  function closeMenu() { const m = document.getElementById('side-menu'); document.querySelector('.side').classList.remove('open'); m.setAttribute('aria-expanded', 'false'); }
+  menu.addEventListener('click', () => menu.setAttribute('aria-expanded', String(side.classList.toggle('open'))));
 
   // Overview
   function renderOverview() {
@@ -1067,12 +1143,298 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (_) {}
   }
 
+  // Autopilot: the docs agent on GitHub
+  let apData = null, apError = '', apSeen = '', apDraft = '', apNote = '', apBusy = false, apSel, apFilter = 'OPEN', apQueued = 0;
+  const ago = (iso) => {
+    const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+    return `${Math.floor(s / 86400)} d ago`;
+  };
+  const webUrl = (u) => /^https:\/\/github\.com\//.test(u || '') ? esc(u) : '#';
+
+  async function loadAutopilot() {
+    if (!isHttp) { apError = 'Open this page from the local service to see Autopilot: docsync daemon start'; renderAutopilot(); return; }
+    if (!apData) renderAutopilot();
+    try {
+      const res = await fetch('/api/autopilot');
+      const data = await res.json();
+      if (res.ok) { apData = data; apError = ''; } else apError = data.error || 'GitHub could not be read.';
+    } catch (_) { apError = 'The local service is not answering.'; }
+    renderAutopilot();
+  }
+  setInterval(() => { if (currentView === 'autopilot' && !document.hidden && !apBusy) loadAutopilot(); }, 8000);
+
+  async function apAct(action, body, question) {
+    if (question && !confirm(question)) return;
+    apBusy = true; apNote = 'Working…'; renderAutopilot(true);
+    try {
+      const res = await fetch(`/api/autopilot/${action}`, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body || {}) });
+      const data = await res.json();
+      apNote = data.message || data.error || '';
+      if (res.ok && action === 'run') { apQueued = Date.now(); apNote = ''; }
+      if (res.ok && action === 'comment') apDraft = '';
+      if (res.ok && (action === 'merge' || action === 'close')) apSel = null;
+    } catch (err) { apNote = `Could not reach the local service: ${err.message}`; }
+    apBusy = false;
+    await loadAutopilot();
+    renderAutopilot(true);
+    const shownNote = apNote;
+    setTimeout(() => { if (apNote === shownNote) { apNote = ''; renderAutopilot(); } }, 12000);
+  }
+
+  const ICON = {"spark": "<path d=\"M10 2.5l1.9 5.6 5.6 1.9-5.6 1.9L10 17.5l-1.9-5.6L2.5 10l5.6-1.9z\"/>", "chev": "<path d=\"M8 5l5 5-5 5\"/>", "file": "<path d=\"M5 2.8h6.5L15.5 7v10.2H5zM11.5 2.8V7h4\"/>", "check": "<path d=\"M4 10.5l4 4 8-9\"/>", "eye": "<path d=\"M2.5 10S5.3 5 10 5s7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5z\"/><circle cx=\"10\" cy=\"10\" r=\"2\"/>", "warn": "<path d=\"M10 3l7.5 13.5h-15zM10 8.2v3.6M10 14.2v.1\"/>", "link": "<path d=\"M8.5 11.5l3-3M7.5 9L5 11.5a2.5 2.5 0 003.5 3.5L11 12.5M9 7.500l2.500-2.500A2.500 2.500 0 0115 8.500L12.500 11\"/>", "up": "<path d=\"M10 16V4.500M5 9.500l5-5 5 5\"/>"};
+  const ico = (name, extra = '') => `<svg class="ico ${extra}" viewBox="0 0 20 20" aria-hidden="true">${ICON[name]}</svg>`;
+  const pageName = (path) => {
+    const slug = (path.match(/([^/]+)\.mdx$/) || [])[1];
+    if (!slug) return '';
+    return (docs[slug] && docs[slug].title) || slug.replace(/-/g, ' ').replace(/^./, c => c.toUpperCase());
+  };
+  const listNames = (names) => names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  // Markdown as a reader sees it.
+  const readable = (line) => line
+    .replace(/`|\*\*/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#+\s+/, '')
+    .replace(/^(\s*)[-*]\s+/, '$1• ');
+
+  // Words that differ, with a little of the sentence around them.
+  function wordDiff(before, after) {
+    const a = readable(before).split(/(\s+)/), b = readable(after).split(/(\s+)/);
+    if (a.length * b.length > 4e6) return `<del>${esc(readable(before))}</del> <ins>${esc(readable(after))}</ins>`;
+    const w = b.length + 1, len = new Uint16Array((a.length + 1) * w);
+    for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--)
+      len[i * w + j] = a[i] === b[j] ? len[(i + 1) * w + j + 1] + 1 : Math.max(len[(i + 1) * w + j], len[i * w + j + 1]);
+    const parts = [];
+    const add = (kind, word) => {
+      const last = parts[parts.length - 1];
+      if (last && last.kind === kind) last.words.push(word); else parts.push({ kind, words: [word] });
+    };
+    let i = 0, j = 0;
+    while (i < a.length || j < b.length) {
+      if (i < a.length && j < b.length && a[i] === b[j]) { add('same', a[i]); i++; j++; }
+      else if (i < a.length && (j >= b.length || len[(i + 1) * w + j] >= len[i * w + j + 1])) add('del', a[i++]);
+      else add('ins', b[j++]);
+    }
+    if (!parts.some(p => p.kind !== 'same' && p.words.join('').trim())) return '<span class="ap-quiet">Formatting only.</span>';
+    const keep = 28, skip = '<span class="ap-skip"> … </span>';
+    return parts.map((p, n) => {
+      if (p.kind !== 'same') {
+        const text = p.words.join(''), bare = text.trim();
+        return bare ? `${/^\s/.test(text) ? ' ' : ''}<${p.kind}>${esc(bare)}</${p.kind}>${/\s$/.test(text) ? ' ' : ''}` : ' ';
+      }
+      const first = n === 0, last = n === parts.length - 1;
+      if (p.words.length <= keep * (first || last ? 1 : 2) + 6) return esc(p.words.join(''));
+      const head = first ? '' : esc(p.words.slice(0, keep).join('')), tail = last ? '' : esc(p.words.slice(-keep).join(''));
+      return head + skip + tail;
+    }).join('');
+  }
+
+  function pageChanges(diff) {
+    const pages = [], other = [];
+    String(diff || '').split(/^diff --git /m).slice(1).forEach(part => {
+      const lines = part.replace(/\n$/, '').split('\n');
+      const path = (lines[0].match(/ b\/(.+)$/) || [])[1] || '';
+      const at = lines.findIndex(l => l.startsWith('@@')), body0 = at < 0 ? [] : lines.slice(at);
+      const plus = body0.filter(l => l[0] === '+').length, minus = body0.filter(l => l[0] === '-').length;
+      if (!path.endsWith('.mdx')) { other.push({ path, plus, minus }); return; }
+      const isNew = lines.some(l => l.startsWith('new file')), gone = lines.some(l => l.startsWith('deleted file'));
+      const start = lines.findIndex(l => l.startsWith('@@'));
+      let heading = '', shownHeading = null, del = [], ins = [], count = 0;
+      const out = [];
+      const flush = () => {
+        if (!del.length && !ins.length) return;
+        if (heading !== shownHeading && heading && !isNew) out.push(`<p class="ap-quiet">In “${esc(readable(heading))}”</p>`);
+        shownHeading = heading;
+        for (let k = 0; k < Math.max(del.length, ins.length); k++) {
+          count++;
+          const html = k < del.length && k < ins.length ? wordDiff(del[k], ins[k])
+            : k < ins.length ? `<ins>${esc(readable(ins[k]))}</ins>` : `<del>${esc(readable(del[k]))}</del>`;
+          out.push(`<p class="ap-change">${html}</p>`);
+        }
+        del = []; ins = [];
+      };
+      if (!isNew && !gone) (start < 0 ? [] : lines.slice(start)).forEach(l => {
+        const text = l.slice(1);
+        if (l[0] === '-') { if (ins.length) flush(); if (text.trim()) del.push(text); }
+        else if (l[0] === '+') { if (text.trim()) ins.push(text); }
+        else if (l[0] !== '\\') {
+          flush();
+          const found = l.startsWith('@@') ? (l.match(/@@.*@@ (#+ .+)/) || [])[1] : /^ #{1,4} /.test(l) ? text : '';
+          if (found) heading = found;
+        }
+      });
+      flush();
+      let html = out.slice(0, 16).join('');
+      if (out.length > 16) html += `<details><summary>Show the rest of this page's changes</summary>${out.slice(16).join('')}</details>`;
+      if (isNew) {
+        const body = lines.slice(start + 1).filter(l => l[0] === '+').map(l => l.slice(1)).join('\n');
+        html = `<div class="prose">${renderMdx(body.replace(/^---\n[\s\S]*?\n---\n/, '')).html}</div>`;
+        const title = (body.match(/^title:\s*"?(.+?)"?\s*$/m) || [])[1];
+        pages.push({ name: title || pageName(path), plus, minus, what: 'New page', html });
+      } else pages.push({ name: pageName(path), plus, minus, small: !gone && count < 4, what: gone ? 'This page would be removed' : count === 1 ? '1 change' : `${count} changes`, html });
+    });
+    return { pages, other };
+  }
+
+  function prSections(body) {
+    const out = { intro: '' };
+    String(body || '').split(/^### /m).forEach((part, i) => {
+      if (!i) { out.intro = part; return; }
+      const nl = part.indexOf('\n');
+      out[part.slice(0, nl).trim()] = part.slice(nl + 1);
+    });
+    return out;
+  }
+  const bullets = (text) => (String(text || '').match(/^- .+$/gm) || []).map(l => l.slice(2));
+
+  const suggestionTitle = (p) => (p.plain && p.plain.headline) || p.title;
+  const counts = (f) => `<span class="ap-num"><i>+${f.plus}</i><u>−${f.minus}</u></span>`;
+  const liveRun = () => apData && apData.runs.find(r => r.status !== 'completed');
+
+  function progress(run) {
+    const steps = run.stages || [], at = Math.max(0, steps.findIndex(st => st.state === 'active'));
+    return `<div class="ap-bar" aria-hidden="true">${steps.map(st => `<i class="${esc(st.state)}"></i>`).join('')}</div>
+      <p>${steps.length ? esc(steps[at].label) : 'Starting'}<span class="ap-faint">, step ${at + 1} of ${steps.length || 5}. Usually about 3 minutes. <a href="${webUrl(run.url)}" target="_blank" rel="noreferrer">Watch on GitHub</a></span></p>`;
+  }
+
+  function renderSuggestions() {
+    const box = document.getElementById('side-list');
+    if (!apData) { box.innerHTML = ''; return; }
+    const names = { OPEN: 'Open', MERGED: 'Accepted', CLOSED: 'Dismissed', ALL: 'All' };
+    const list = apData.pulls.filter(p => apFilter === 'ALL' || p.state === apFilter);
+    let day = '';
+    box.innerHTML = `<div class="side-head"><span id="sug-label">Suggestions</span><select id="ap-filter" aria-label="Show suggestions">${Object.entries(names).map(([k, v]) => `<option value="${k}" ${k === apFilter ? 'selected' : ''}>${v}</option>`).join('')}</select></div>`
+      + (list.map(p => {
+        const d = new Date(p.createdAt), today = new Date(), gap = Math.round((new Date(today.toDateString()) - new Date(d.toDateString())) / 864e5);
+        const label = gap === 0 ? 'Today' : gap === 1 ? 'Yesterday' : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+        const head = label === day ? '' : `<div class="side-day">${esc(label)}</div>`; day = label;
+        return `${head}<button class="side-item ${apSel === p.number ? 'active' : ''}" data-sug="${esc(p.number)}" type="button" ${apSel === p.number ? 'aria-current="page"' : ''}><strong>${esc(suggestionTitle(p))}</strong><span>#${esc(p.number)}${p.state === 'OPEN' ? '' : `, ${p.state === 'MERGED' ? 'accepted' : 'dismissed'}`}</span></button>`;
+      }).join('') || `<p class="side-none">${apFilter === 'OPEN' ? 'Nothing is waiting for you.' : 'None yet.'}</p>`);
+    document.getElementById('ap-filter').addEventListener('change', (e) => { apFilter = e.target.value; renderSuggestions(); document.getElementById('ap-filter').focus(); });
+    box.querySelectorAll('[data-sug]').forEach(b => b.addEventListener('click', () => { apSel = Number(b.dataset.sug); apNote = ''; closeMenu(); renderAutopilot(true); window.scrollTo(0, 0); }));
+  }
+
+  function suggestionView(pr, keep) {
+    const open = pr.state === 'OPEN', live = open ? liveRun() : null, s = prSections(pr.body);
+    const change = pageChanges(pr.diff);
+    const proof = bullets(s.Evidence).map(l => l.match(/^[^:]+: (.*?)\s*\(`([^`]+):(\d+)`\)$/)).filter(Boolean);
+    const checked = bullets(s.Checked).map(l => l.match(/^`([^`]+)`(?:: (.*))?$/)).filter(Boolean);
+    const person = bullets(s['Needs a person']);
+    const listed = bullets(s['Changed files']).map(l => l.replace(/`/g, ''));
+    const row = (name, icon, label, count, inside, startOpen) => `<details ${keep(name, startOpen)}><summary>${ico(icon)}<b>${label}</b>${count}${ico('chev', 'chev')}</summary><div class="ap-in">${inside}</div></details>`;
+    const exact = (p) => p.what === 'New page' ? p.html : `${p.html}<p class="ap-faint" style="margin:12px 0 0;">Green is new. Red is removed.</p>`;
+    const files = change.pages.map((p, i) => row(`page${i}`, 'file', p.what === 'New page' ? `New page: ${esc(p.name)}` : 'Exact wording' + (change.pages.length > 1 ? `: ${esc(p.name)}` : ''), `<span class="ap-num">${p.what === 'New page' ? '' : esc(p.what)}</span>`, exact(p), p.small && change.pages.length < 3)).join('')
+      + (!pr.diff && listed.length ? row('files', 'file', `${listed.length} files changed`, '', `<ul>${listed.map(f => `<li>${esc(pageName(f) || f)}</li>`).join('')}</ul>`) : '');
+    const how = (proof.length ? `<h3>Found in your code</h3><ul>${proof.map(([, claim, file, line]) => `<li>${esc(claim.replace(/\s+\./g, '.'))} <a href="https://github.com/${esc(apData.repo)}/blob/${esc(pr.headRefOid)}/${esc(file)}#L${line}" target="_blank" rel="noreferrer">See the code</a></li>`).join('')}</ul>` : '')
+      + (checked.length ? `<h3>Also looked at</h3><ul>${checked.map(([, area, why]) => `<li>${esc(why || '')}<br><span class="ap-faint">${esc(area)}</span></li>`).join('')}</ul>` : '')
+      + (change.other.length ? `<h3>Also updated</h3><p class="ap-quiet" style="margin:0;">The links between docs pages and the code they describe. <span class="ap-faint">${esc(change.other.map(f => f.path).join(', '))}</span></p>` : '');
+    const person1 = person.length ? row('person', 'warn', 'Needs a closer look', `<span class="ap-num">${person.length}</span>`, `<ul>${person.map(l => `<li>${inlineMd(l)}</li>`).join('')}</ul>`, true) : '';
+    const say = (html, when, anchor = '') => `<div class="ap-msg"${anchor}><div class="ap-face">${ico('spark')}</div><div><div class="ap-who"><b>Autopilot</b>${when ? `<span>${when}</span>` : ''}</div>${html}</div></div>`;
+    const where = listNames(change.pages.map(p => p.name)) || listNames([...new Set(listed.map(pageName).filter(Boolean))]);
+    const intro = `${where ? `<p class="ap-where">${open ? 'Suggested edit to' : 'Edit to'} <b>${esc(where)}</b></p>` : ''}` + (pr.plain ? `<h1>${esc(pr.plain.headline)}</h1><p class="ap-now">${esc(pr.plain.now)}</p><p class="ap-aside"><b>Before:</b> ${esc(pr.plain.before)}</p><p class="ap-aside"><b>Why:</b> ${esc(pr.plain.why)}</p>`
+      : `<h1>${esc(pr.title)}</h1>${open ? '<p class="ap-quiet">Writing a short summary…</p>' : ''}`);
+    const clash = pr.mergeable === 'CONFLICTING';
+    const decide = !open ? '' : `<div class="ap-decide">
+        <button class="ap-b ink" id="ap-merge" type="button" ${apBusy || live || clash ? 'disabled' : ''}>Accept and publish</button>
+        <button class="ap-b" id="ap-close" type="button" ${apBusy ? 'disabled' : ''}>Dismiss</button>
+        ${live ? '<span class="ap-faint">You can accept this when the current check finishes.</span>' : ''}</div>`;
+    const actions = `${open ? '' : `<span class="ap-state ${pr.state === 'MERGED' ? 'ok' : ''}">${pr.state === 'MERGED' ? 'Accepted' : 'Dismissed'}</span>`}<a class="ap-b" href="${webUrl(pr.url)}" target="_blank" rel="noreferrer">View on GitHub</a>`;
+    return `<div class="ap-open">
+      <div class="ap-head"><div><strong>${where ? `Edit to ${esc(where)}` : 'Docs update'}</strong><span>Suggestion #${esc(pr.number)} for ${esc(apData.repo)}</span></div><div class="ap-do">${actions}</div></div>
+      <div class="ap-thread">
+        <div role="status">${apNote || apError ? `<p class="ap-toast">${esc(apNote || apError)}</p>` : ''}</div>
+        ${say(`${intro}<div class="ap-box ap-exact">${files}${person1}</div>${decide}${how ? `<div class="ap-box">${row('how', 'check', 'How it checked this', '', how)}</div>` : ''}`, ago(pr.createdAt))}
+        ${pr.comments.map(c => c.agent ? say(`<div class="ap-says">${esc(readable(c.body))}</div>`, ago(c.at))
+          : `<div class="ap-you"><div>${esc(readable(c.body))}</div><span class="ap-faint">${esc(c.author)}, ${ago(c.at)}${c.team ? '' : '. Not on your team, so Autopilot ignores this'}</span></div>`).join('')}
+        ${live ? say(progress(live), live.kind === 'revise' ? 'working on your comment' : 'checking new code') : ''}
+        ${open && clash ? say(`<p>This clashes with newer changes on main. <a href="${webUrl(pr.url)}" target="_blank" rel="noreferrer">Resolve it on GitHub</a>, then you can accept it.</p>`) : ''}
+      </div>
+      ${open ? `<div class="ap-foot"><form id="ap-form"><div class="ap-composer">
+        <textarea id="ap-reply" rows="1" aria-label="Ask for a change" placeholder="Ask for a change"></textarea>
+        <button class="ap-send" type="submit" aria-label="Send" ${apBusy ? 'disabled' : ''}>${ico('up')}</button></div></form></div>` : ''}
+    </div>`;
+  }
+
+  function homeView(keep) {
+    const live = liveRun(), queued = !live && Date.now() - apQueued < 45000, waiting = apData.pulls.filter(p => p.state === 'OPEN'), on = apData.enabled !== false;
+    const done = apData.runs.filter(r => r.status === 'completed' && (r.conclusion !== 'success' || (r.result || {}).decision));
+    const line = (r) => {
+      const res = r.result || {}, names = [...new Set((res.changed_files || []).map(pageName).filter(Boolean))], failed = r.conclusion !== 'success';
+      const [title, badge, tone] = failed ? ['Could not finish', 'Will retry', 'bad']
+        : res.decision === 'no_change' ? [(res.audit_pages || []).length ? 'Fact-checked some pages' : 'Checked new code', 'No change needed', '']
+        : res.decision === 'revised' ? ['Made the change you asked for', 'Revised', 'ok']
+        : res.decision === 'capped' ? ['Stopped after too many revisions', 'Needs you', 'bad']
+        : [`Suggested a change to ${listNames(names) || 'the docs'}`, 'Suggested', 'ok'];
+      const why = r.event === 'push' ? `New code: ${r.displayTitle}` : r.event === 'schedule' ? 'Daily check' : r.event === 'workflow_dispatch' ? 'You started this check' : '';
+      return `<details ${keep(`run${r.databaseId}`)}><summary><b>${esc(title)}</b><span class="ap-badge ${tone}">${esc(badge)}</span><span class="ap-num">${ago(r.createdAt)}</span>${ico('chev', 'chev')}</summary>
+        <div class="ap-in" style="padding-left:16px;">${why ? `<p class="ap-quiet">${esc(why)}</p>` : ''}${res.summary ? `<p>${esc(res.summary)}</p>` : ''}
+        ${(res.checked || []).length ? `<ul>${res.checked.map(c => `<li>${esc(c.reason)}<br><span class="ap-faint">${esc(c.area)}</span></li>`).join('')}</ul>` : ''}
+        <p style="margin:12px 0 0;"><a href="${webUrl(r.url)}" target="_blank" rel="noreferrer">See the log on GitHub</a></p></div></details>`;
+    };
+    return `<div class="ap-home">
+      <div class="ap-title"><div><h1>Autopilot</h1><p class="ap-quiet" style="margin:0;">Keeps your docs in step with your code.</p></div>
+        <button class="ap-b" id="ap-run" type="button" ${apBusy || live || queued || !on ? 'disabled' : ''}>${live ? 'Checking…' : queued ? 'Starting…' : 'Check now'}</button></div>
+      <div role="status">${apNote || apError ? `<p class="ap-toast">${esc(apNote || apError)}</p>` : ''}</div>
+      <div class="ap-box">
+        <div class="ap-row"><div class="ap-face" style="flex:none;">${ico('spark')}</div><div><b id="ap-on">Autopilot is ${on ? 'on' : 'paused'}</b><p class="ap-quiet">${on ? 'Checks every push and once a day. You approve every change.' : 'New code isn’t checked. It catches up when you turn this on.'}</p></div>
+          <button class="ap-switch" id="ap-switch" type="button" role="switch" aria-checked="${on}" aria-labelledby="ap-on" ${apBusy || apData.enabled == null ? 'disabled' : ''}></button></div>
+        ${live ? `<div style="padding:16px 18px 6px;">${progress(live)}</div>` : ''}
+      </div>
+      <h2>Waiting for you</h2>
+      <div class="ap-box">${waiting.map(p => `<div class="ap-row"><div><b>${esc(suggestionTitle(p))}</b><p class="ap-quiet">${esc((p.plain && p.plain.now) || p.title)}</p></div><button class="ap-b ink" data-open-sug="${esc(p.number)}" type="button">Review</button></div>`).join('') || '<div class="ap-row"><p class="ap-quiet">Nothing. Your docs are up to date.</p></div>'}</div>
+      <h2>Activity</h2>
+      <div class="ap-box">${done.map(line).join('') || '<div class="ap-row"><p class="ap-quiet">No checks yet. Push to main to start the first one.</p></div>'}</div>
+      <h2>Writing rules</h2>
+      <div class="ap-box">${apData.preferences.length ? `<ul class="ap-rules">${apData.preferences.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : '<div class="ap-row"><p class="ap-quiet">None yet. Say “always” or “never” when you ask for a change, and Autopilot remembers it.</p></div>'}</div>
+    </div>`;
+  }
+
+  function renderAutopilot(force = false) {
+    const el = document.getElementById('view-autopilot');
+    const key = JSON.stringify([apData, apError, apNote, apSel]);
+    if (!force && key === apSeen) return;
+    apSeen = key;
+    if (!apData) {
+      renderSuggestions();
+      el.innerHTML = `<div class="ap-home"><h1>${apError ? 'Autopilot can’t be shown' : 'Autopilot'}</h1><p class="ap-quiet">${esc(apError || 'Reading from GitHub…')}</p></div>`;
+      return;
+    }
+    if (apSel === undefined) apSel = (apData.pulls.find(p => p.state === 'OPEN') || { number: null }).number;
+    const pr = apData.pulls.find(p => p.number === apSel);
+    renderSuggestions();
+    const was = document.getElementById('ap-reply'), caret = was && document.activeElement === was ? [was.selectionStart, was.selectionEnd] : null;
+    const shown = new Map([...el.querySelectorAll('details[data-keep]')].map(d => [d.dataset.keep, d.open]));
+    const keep = (name, start = false) => { const id = `${apSel}:${name}`; return `data-keep="${esc(id)}" ${(shown.has(id) ? shown.get(id) : start) ? 'open' : ''}`; };
+    el.innerHTML = pr ? suggestionView(pr, keep) : homeView(keep);
+    const on = (id, type, fn) => { const b = document.getElementById(id); if (b) b.addEventListener(type, fn); };
+    on('ap-run', 'click', () => apAct('run', {}));
+    on('ap-switch', 'click', () => apAct(apData.enabled ? 'pause' : 'resume', {}, apData.enabled ? 'Pause Autopilot? New code won’t be checked until you turn it back on.' : ''));
+    el.querySelectorAll('[data-open-sug]').forEach(b => b.addEventListener('click', () => { apSel = Number(b.dataset.openSug); apNote = ''; renderAutopilot(true); window.scrollTo(0, 0); }));
+    if (!pr) return;
+    on('ap-close', 'click', () => apAct('close', { number: pr.number }, 'Dismiss this suggestion without using it?'));
+    on('ap-merge', 'click', () => apAct('merge', { number: pr.number, sha: pr.headRefOid }, 'Accept this and publish it to your docs site?'));
+    const box = document.getElementById('ap-reply');
+    if (!box) return;
+    const send = () => { if (apDraft.trim() && !apBusy) apAct('comment', { number: pr.number, text: apDraft }); };
+    box.value = apDraft;
+    if (caret) { box.focus(); box.setSelectionRange(...caret); }
+    box.addEventListener('input', () => { apDraft = box.value; });
+    box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+    on('ap-form', 'submit', (e) => { e.preventDefault(); send(); });
+  }
+
+  function authHeaders() {
+    const headers = { 'Content-Type': 'application/json' };
+    const token = sessionStorage.getItem('docsync-token');
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return headers;
+  }
+
   async function post(url, body = {}) {
     const send = () => {
-      const headers = { 'Content-Type': 'application/json' };
-      const token = sessionStorage.getItem('docsync-token');
-      if (token) headers.Authorization = `Bearer ${token}`;
-      return fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+      return fetch(url, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) });
     };
     try {
       let res = await send();
@@ -1415,6 +1777,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   renderOverview();
+  if (isHttp) switchView('autopilot');
 })();
 </script>
 </body>

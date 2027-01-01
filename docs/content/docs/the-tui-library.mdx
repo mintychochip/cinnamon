@@ -29,10 +29,15 @@ See the worked session example at the top of `src/tui.zig` to get started quickl
 | `Canvas` | Composes clipped cells with styles and wide characters, resending only rows that changed. Resolves named and indexed colors at write time, so `setPalette` recolors even previously composed rows (default color and exact RGB stay untouched). |
 | `Editor` | Multiline inline prompt with history and completion. `Editor.mouse` reports clicks on finished rows to the transcript's owner, while `Region.patch` and `Region.rewind` redraw rows still on screen. |
 
+`Editor` accepts nested completion choices separated by a single space, such as `/autoresearch pause`. An exact command, with or without a trailing space, shows its direct subcommands without selecting one. `Enter` still submits the draft. Use the arrow keys to select a subcommand and `Enter` to complete it, or press `Tab` to complete the first suggestion. Typing a subcommand prefix filters the list.
+
 ## Layout and overlays
 
 Layout splits fixed, percentage, and flexible areas. Built-in widgets cover wrapped text, panels, scrolling lists, tables, tabs, progress bars, scrollbars, status bars, and checkboxes.
 
+- **`Rect.dock` and `Rect.anchor`** attach fixed bars to any edge (`top`, `bottom`, `left`, `right`) or place overlays at any of nine anchor points with padding and clamping.
+- **`fitColumns` and `grid`** compute responsive column counts and row-major cells, collapsing to one column on narrow panes and expanding into grids such as 2×2 when space allows.
+- **`overlay` and `Layers`** clear a clipped backdrop for elements drawn on top of content and hit-test pointer events front-to-back so topmost controls claim clicks first.
 - **`SplitPane.draw`** returns two child views. Forward axis arrows or divider drags to it, including the mouse release even outside its bounds.
 - **`Breadcrumbs`** navigates a clipped trail.
 - **`Accordion`** toggles caller-owned sections via keyboard or header click.
@@ -54,7 +59,7 @@ Layout splits fixed, percentage, and flexible areas. Built-in widgets cover wrap
 | --- | --- |
 | `TextInput` | Edits a single UTF-8 line. |
 | `SearchPicker` | Filters records by label while leaving row drawing to the caller. |
-| `Toggle` / `RadioGroup` | Commits a choice with `Space` or `Enter`. |
+| `Toggle` / `RadioGroup` / `Segmented` | `Toggle` and `RadioGroup` commit a choice with `Space` or `Enter`; `Segmented` is a compact single-row picker (e.g. `7d │ 30d`) with `width()`, arrow/cycle keys, and click selection. |
 | `Dialog` | `Dialog.draw` returns the body between heading and footer for custom content; `Dialog.handleKey` accepts plain `Enter` and cancels on `Escape` or `Ctrl+C`. |
 | `Button`, `Dropdown.init(labels)`, `ContextMenu.init(labels)` | Return an `ActionResult` from `handleKey` and `handleMouse`. Read the committed index from `selected` on `.commit`; `Escape` cancels a preview. |
 

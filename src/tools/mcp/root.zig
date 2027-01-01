@@ -24,6 +24,7 @@ const wire = @import("wire.zig");
 const http = @import("http.zig");
 const broker = @import("broker.zig");
 const deadline = @import("deadline.zig");
+const serve = @import("serve.zig");
 const field = config.field;
 
 pub const usage = "m.mcp [--timeout S] [--full] SERVER TOOL ['JSON'] (or JSON on stdin) | m.mcp list [SERVER [TOOL]]";
@@ -295,7 +296,7 @@ const Command = struct {
     fn open(c: *Command, name: Str) !void {
         const all = try c.set();
         c.server = all.find(name) orelse {
-            const known = if (all.servers.len == 0) "there are none; the user can add one with srn mcp add" else try std.fmt.allocPrint(c.arena, "configured: {s}", .{try names(c.arena, all.servers)});
+            const known = if (all.servers.len == 0) "there are none; the user can add one with cin mcp add" else try std.fmt.allocPrint(c.arena, "configured: {s}", .{try names(c.arena, all.servers)});
             for (all.problems) |problem| try c.err.print("note: {s}\n", .{problem});
             return c.fail("no MCP server \"{s}\"; {s}", .{ try wire.clean(c.arena, name, 64), known });
         };
@@ -414,7 +415,7 @@ const Command = struct {
 
     fn listServers(c: *Command) !void {
         const all = try c.set();
-        if (all.servers.len == 0) try c.out.writeAll("no MCP servers; the user can add one with srn mcp add\n");
+        if (all.servers.len == 0) try c.out.writeAll("no MCP servers; the user can add one with cin mcp add\n");
         for (all.servers) |*server| {
             try c.out.print("{s}  ", .{server.name});
             // Arguments may be keys, so only their number shows.
@@ -608,13 +609,14 @@ fn script(c: *Command, given: []const Str) !void {
     return c.run(args[0], args[1], if (args.len == 3) args[2] else null);
 }
 
-// -- srn mcp --------------------------------------------------------------
+// -- cin mcp --------------------------------------------------------------
 
 const cli_usage =
-    \\usage: srn mcp [list [SERVER [TOOL]]]
-    \\       srn mcp add NAME [--env NAME=VALUE]... [--timeout S] -- COMMAND [ARG...]
-    \\       srn mcp add NAME [--header 'NAME: VALUE']... [--timeout S] URL
-    \\       srn mcp remove NAME
+    \\usage: cin mcp [list [SERVER [TOOL]]]
+    \\       cin mcp add NAME [--env NAME=VALUE]... [--timeout S] -- COMMAND [ARG...]
+    \\       cin mcp add NAME [--header 'NAME: VALUE']... [--timeout S] URL
+    \\       cin mcp remove NAME
+    \\       cin mcp serve [--allow-agent] [--todo-file PATH] [--goal-file PATH]
     \\
     \\Servers are saved in mcp.json in your config directory. A trusted project's
     \\.mcp.json adds its own. Write secrets as '${VARIABLE}', which is filled in
@@ -626,6 +628,7 @@ pub fn cli(gpa: Allocator, arena: Allocator, io: Io, env: *const Env, out: *Io.W
     var clean_env = try env.clone(arena);
     // In a terminal inside a script, the user means the folder they're in.
     _ = clean_env.swapRemove("SAIREN_AGENT_CWD");
+    if (args.len > 0 and eql(args[0], "serve")) return serve.run(arena, io, out, err, args[1..]);
     var c: Command = .{ .gpa = gpa, .arena = arena, .io = io, .env = &clean_env, .out = out, .err = err, .owner = linux.getpid() };
     if (args.len == 0 or eql(args[0], "list")) return finish(&c, c.list(if (args.len == 0) args else args[1..]));
     if (eql(args[0], "--help") or eql(args[0], "-h") or eql(args[0], "help")) {
@@ -642,7 +645,7 @@ pub fn cli(gpa: Allocator, arena: Allocator, io: Io, env: *const Env, out: *Io.W
 
 fn add(c: *Command, args: []const Str) !void {
     const a = c.arena;
-    if (args.len < 2) return c.fail("expected a name and a command or URL; see srn mcp --help", .{});
+    if (args.len < 2) return c.fail("expected a name and a command or URL; see cin mcp --help", .{});
     const name = args[0];
     if (!config.validName(name)) return c.fail("{s}", .{config.name_rule});
     var server: Value = .{ .object = .empty };
@@ -666,12 +669,12 @@ fn add(c: *Command, args: []const Str) !void {
         } else if (eql(args[i], "--timeout")) {
             seconds = std.fmt.parseInt(i64, value, 10) catch 0;
             if (seconds.? < 1 or seconds.? > config.max_timeout_s) return c.fail("--timeout takes 1 to {d} seconds", .{config.max_timeout_s});
-        } else return c.fail("unknown option {s}; see srn mcp --help", .{args[i]});
+        } else return c.fail("unknown option {s}; see cin mcp --help", .{args[i]});
     }
     var rest = args[i..];
     const command = rest.len > 0 and eql(rest[0], "--");
     if (command) rest = rest[1..];
-    if (rest.len == 0) return c.fail("expected a command or URL; see srn mcp --help", .{});
+    if (rest.len == 0) return c.fail("expected a command or URL; see cin mcp --help", .{});
     if (command) {
         if (headers.count() > 0) return c.fail("--header is for a server with a URL", .{});
         try server.object.put(a, "command", .{ .string = rest[0] });
@@ -690,7 +693,7 @@ fn add(c: *Command, args: []const Str) !void {
     if (seconds) |s| try server.object.put(a, "timeout", .{ .integer = s });
     const path = try files.path(a, c.env, "mcp.json");
     const added = config.change(a, c.io, c.env, name, server) catch |err| return c.fail("can't change {s} ({t})", .{ path, err });
-    if (!added) return c.fail("{s} already exists; srn mcp remove {s} first", .{ name, name });
+    if (!added) return c.fail("{s} already exists; cin mcp remove {s} first", .{ name, name });
     try c.out.print("Saved {s} in {s}\n", .{ name, path });
     try c.out.flush();
     // Now rather than in the middle of someone's work, and `search` knows
@@ -728,6 +731,7 @@ test {
     _ = config;
     _ = wire;
     _ = broker;
+    _ = serve;
 }
 
 test "the prompt has one short line, and only with servers" {

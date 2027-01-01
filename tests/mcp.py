@@ -280,7 +280,7 @@ def serve(handler):
     return f"http://127.0.0.1:{server.server_port}"
 
 
-SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cin").resolve())
 model, web = serve(Provider), serve(Web)
 
 with tempfile.TemporaryDirectory(prefix="sairen-mcp-") as tmp:

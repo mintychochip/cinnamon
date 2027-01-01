@@ -20,6 +20,7 @@ import urllib.request
 from .config import DocsConfig, load_config
 from .extract import sha256_path
 from .gaps import fingerprint
+from .panel import Panel, PanelError
 from .proposals import ProposalError
 from .worker import approve_run, load_memory, load_runs, pending_runs, record_review_decision
 
@@ -183,6 +184,7 @@ class DispatcherDaemon:
         self.last_trigger = ""
         self.last_run: dict[str, Any] | None = None
         self.last_error = ""
+        self.panel = Panel(cfg)
         self.last_gaps: dict[str, Any] = {}
         self._last_hashes = self._snapshot()
         self._last_audit = time.monotonic()
@@ -403,6 +405,13 @@ class DispatcherDaemon:
                     )
                     return
 
+                if path == "/api/autopilot":
+                    try:
+                        self._send_json(200, daemon.panel.snapshot())
+                    except PanelError as exc:
+                        self._send_json(502, {"error": str(exc)})
+                    return
+
                 if path == "/api/runs":
                     self._send_json(200, {"runs": load_runs(daemon.cfg, limit=100), "pending": pending_runs(daemon.cfg), "memory": load_memory(daemon.cfg)})
                     return
@@ -451,6 +460,16 @@ class DispatcherDaemon:
                             daemon=True,
                         ).start()
                         self._send_json(202, {"accepted": True, "trigger": trigger})
+                    return
+
+                if path.startswith("/api/autopilot/"):
+                    if not self._check_auth():
+                        self._send_json(401, {"error": "unauthorized"})
+                        return
+                    try:
+                        self._send_json(200, {"message": daemon.panel.act(path.removeprefix("/api/autopilot/"), body)})
+                    except PanelError as exc:
+                        self._send_json(409, {"error": str(exc)})
                     return
 
                 # Review approval/rejection endpoints (Mintlify PR accept-rate memory)

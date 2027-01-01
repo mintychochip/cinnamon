@@ -696,7 +696,7 @@ def invoke_agent(
     settings = srn_settings or {}
     # Note: deliberately NO --no-tools and NO --system-file (which implies --no-tools),
     # so the agent can actually read source files, tests, docs, and run checks inside the sandbox.
-    cmd = ["srn", "-p"]
+    cmd = ["cin", "-p"]
     if sandbox:
         cmd.extend(["--sandbox", "--sandbox-network", sandbox_network])
     if endpoint:
@@ -822,8 +822,8 @@ When done, end your final message with one fenced JSON block:
 ```json
 {{
   "decision": "no_change",
-  "summary": "Short plain summary of the outcome.",
-  "checked": [{{"area": "src/path or page", "reason": "Why it did or did not need an edit"}}],
+  "summary": "One short sentence, without file names, for someone who hasn't read the code.",
+  "checked": [{{"area": "src/path or page", "reason": "One short, plain sentence: why it did or did not need an edit"}}],
   "evidence": [{{"page": "settings", "claim": "What the page now says", "file": "src/config/settings.zig", "quote": "exact text from that file"}}],
   "needs_review": []
 }}

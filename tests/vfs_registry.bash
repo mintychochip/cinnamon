@@ -2,7 +2,7 @@
 # Linux integration test; requires a built sairen and Bubblewrap with overlay support.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
-__sairen_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/sairen}")
+__sairen_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/cin}")
 [[ -x $__sairen_exe ]]
 source "$repo/src/tools/workspace.bash"
 source "$repo/src/tools/vfs.bash"

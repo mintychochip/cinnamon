@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sairen": {
+      "command": "srn",
+      "args": ["mcp", "serve"]
+    }
+  }
+}

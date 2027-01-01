@@ -1,4 +1,4 @@
-//! `srn watch`: a local page showing how roles get their models, what the
+//! `cin watch`: a local page showing how roles get their models, what the
 //! subagents do, and what `m.decide` answers, as it happens.
 //!
 //! Agents send small JSON datagrams to a socket in the state directory. With
@@ -187,7 +187,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, ope
     try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
     const inbox = dgram() orelse return error.SocketFailed;
     if (linux.errno(linux.connect(inbox, @ptrCast(&un), len)) == .SUCCESS) {
-        try err.writeAll("sairen: another srn watch is already running; use its page or stop it first\n");
+        try err.writeAll("sairen: another cin watch is already running; use its page or stop it first\n");
         try err.flush();
         return 1;
     }

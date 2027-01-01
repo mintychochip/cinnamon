@@ -33,17 +33,17 @@ def main():
     out.mkdir(parents=True)
     for platform in PLATFORMS:
         with tarfile.open(dist / f"sairen-{platform}.tar.gz") as archive:
-            binary = archive.extractfile("sairen").read()
+            binary = archive.extractfile("cin").read()
             notices = archive.extractfile("THIRD_PARTY_NOTICES.md").read()
         if marker not in binary:
             sys.exit(f"{platform}: binary doesn't report {package['version']}; "
                      "update version_string in src/main.zig")
-        target = out / "vendor" / platform / "sairen"
+        target = out / "vendor" / platform / "cin"
         target.parent.mkdir(parents=True)
         target.write_bytes(binary)
         target.chmod(0o755)
     (out / "package.json").write_text(json.dumps(package, indent=2) + "\n")
-    shutil.copy(ROOT / "npm/srn.sh", out)
+    shutil.copy(ROOT / "npm/cin.sh", out)
     shutil.copy(ROOT / "README.md", out)
     shutil.copy(ROOT / "LICENSE", out)
     (out / "THIRD_PARTY_NOTICES.md").write_bytes(notices)

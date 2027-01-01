@@ -1,6 +1,6 @@
 """Offline smoke checks for trusted local models; not a sandbox or fidelity test.
 
-Example: python3 bench/modeling/corpus.py --binary zig-out/bin/sairen \
+Example: python3 bench/modeling/corpus.py --binary zig-out/bin/cin \
     --clips --roundtrip ./fixtures
 
 IDs are 1-based in argument order, then sorted depth-first directory order.

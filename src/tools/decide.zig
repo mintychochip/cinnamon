@@ -609,7 +609,7 @@ pub fn runCli(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
     var saved = try settings.Settings.init(arena, io, env);
     saved.load() catch return .{ .ok = false, .text = saved.message };
     const target = resolve(&saved) orelse
-        return .{ .ok = false, .text = "no decision model is available; decide this yourself. The user can sign in to OpenCode Go for jev-1.16, or name one with srn settings set decider" };
+        return .{ .ok = false, .text = "no decision model is available; decide this yourself. The user can sign in to OpenCode Go for jev-1.16, or name one with cin settings set decider" };
 
     const stdin = Io.File.stdin();
     if (try stdin.isTty(io)) return .{ .ok = false, .text = "pipe in the text to decide about" };

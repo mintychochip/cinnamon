@@ -14,20 +14,22 @@ Servers run as you, without a sandbox unless [yours is on](./sandbox.mdx#sandbox
 ## Manage servers from the CLI
 
 ```bash
-srn mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
-srn mcp add github \
+cin mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+cin mcp add github \
   --header 'Authorization: Bearer ${GITHUB_TOKEN}' \
   https://api.githubcopilot.com/mcp/
-srn mcp list                  # servers, and the tools last seen
-srn mcp list files            # ask the server, and print each tool's arguments
-srn mcp list files read_file  # one tool's full input schema
-srn mcp remove files
+cin mcp list                  # servers, and the tools last seen
+cin mcp list files            # ask the server, and print each tool's arguments
+cin mcp list files read_file  # one tool's full input schema
+cin mcp remove files
 ```
 
-- `add` saves the server before checking it, so a failed check leaves the entry in place. Run `srn mcp list NAME` to retry, or remove it before adding it again.
+- `add` saves the server before checking it, so a failed check leaves the entry in place. Run `cin mcp list NAME` to retry, or remove it before adding it again.
 - For a command server, pass `--env NAME=VALUE` before `--`.
 - For an HTTP server, pass `--header 'NAME: VALUE'` before the URL.
 - Both forms accept `--timeout S`.
+
+To run Sairen as an MCP server, use `cin mcp serve [--allow-agent] [--todo-file PATH] [--goal-file PATH]`.
 
 ## Configuration file
 

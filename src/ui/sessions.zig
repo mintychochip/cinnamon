@@ -1,4 +1,4 @@
-//! Saved conversations, for `srn --continue` and `/resume`.
+//! Saved conversations, for `cin --continue` and `/resume`.
 //!
 //! Each is one private file: a header line that's cheap to list, then the
 //! same state `/reload` carries. Whoever has a conversation open holds a

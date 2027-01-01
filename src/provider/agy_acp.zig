@@ -17,6 +17,7 @@ const json = @import("../core/json.zig");
 const Output = @import("../ui/output.zig").Output;
 const image = @import("../ui/image.zig");
 const change = @import("../tools/change.zig");
+const mcp_serve = @import("../tools/mcp/serve.zig");
 const stopTree = @import("../tools/tools.zig").killTree;
 const antigravity = @import("antigravity.zig");
 const acp_retry = @import("acp_retry.zig");
@@ -51,6 +52,8 @@ pub const Link = struct {
     level: ?[]u8 = null,
     /// Whether this process was started approving everything.
     unasked: bool = false,
+    /// Stdio `cin mcp serve` temp paths synced into Output todos.
+    bridge: ?mcp_serve.Bridge = null,
 
     /// Lets agy end by itself, which closing its input does. Nothing waits:
     /// this runs when sairen exits or moves to another provider.
@@ -61,17 +64,21 @@ pub const Link = struct {
             _ = linux.kill(child.id.?, .TERM);
             l.child = null;
         }
-        l.forget(gpa);
+        l.forget(gpa, io);
     }
 
-    fn forget(l: *Link, gpa: Allocator) void {
+    fn forget(l: *Link, gpa: Allocator, io: Io) void {
         l.line.clearAndFree(gpa);
+        if (l.bridge) |*b| {
+            b.deinit(gpa, io);
+            l.bridge = null;
+        }
         for ([_]*?[]u8{ &l.attached, &l.model, &l.level }) |slot| set(gpa, slot, null) catch unreachable;
     }
 
     /// Kills whatever is left and says how it ended.
     fn stop(l: *Link, gpa: Allocator, arena: Allocator, io: Io) ?std.process.Child.Term {
-        l.forget(gpa);
+        l.forget(gpa, io);
         var child = l.child orelse return null;
         l.child = null;
         interrupt.clearChild();
@@ -108,6 +115,7 @@ pub const Link = struct {
         if (l.hungUp() or l.child != null and l.unasked != unasked) _ = l.stop(gpa, arena, io);
         t.reused_process = l.child != null;
         if (l.child == null) {
+            if (l.bridge == null) l.bridge = mcp_serve.Bridge.init(gpa, io) catch null;
             l.child = try std.process.spawn(io, .{
                 .argv = try turn.command(arena, launch(turn.approval)),
                 .stdin = .pipe,
@@ -136,6 +144,7 @@ pub const Link = struct {
             return;
         };
         settled = true;
+        if (l.bridge) |*b| b.syncTodos(gpa, arena, io, out);
         if (member(reply, "usage")) |u| t.usage(u);
         if (interrupt.requested()) return error.Interrupted;
         const why = string(reply, "stopReason") orelse "end_turn";
@@ -182,7 +191,7 @@ const Exchange = struct {
     /// about reopening the conversation.
     session: ?[]const u8 = null,
     code: i64 = 0,
-    active: std.StringHashMapUnmanaged(void) = .empty,
+    active: std.StringHashMapUnmanaged(bool) = .empty,
     /// Unanswered permission requests and questions; the first is on screen.
     requests: std.ArrayList(Request) = .empty,
     asked: bool = false,
@@ -232,7 +241,8 @@ const Exchange = struct {
         try w.writeAll("{\"cwd\":");
         try json.string(w, t.cwd);
         if (session) |name| try json.field(w, "sessionId", name);
-        try w.writeAll(",\"mcpServers\":[]}");
+        if (t.link.bridge) |*b| try b.writeMcpServers(t.arena, w) else try w.writeAll(",\"mcpServers\":[]");
+        try w.writeByte('}');
         return written.written();
     }
 
@@ -276,14 +286,19 @@ const Exchange = struct {
         return t.call("session/set_config_option", written.written());
     }
 
+    fn pollTick(ctx: *anyopaque) void {
+        const t: *Exchange = @ptrCast(@alignCast(ctx));
+        if (t.link.bridge) |*b| b.syncTodos(t.gpa, t.arena, t.io, t.out);
+    }
+
     fn send(t: *Exchange, message: []const u8) !void {
         const child = &(t.link.child orelse return);
-        _ = acp_retry.sendPipe(t.gpa, t.io, child, &t.link.line, t.out, message, 1000, false, null) catch {};
+        _ = acp_retry.sendPipe(t.gpa, t.io, child, &t.link.line, t.out, message, 1000, false, .{ .ctx = t, .tick = pollTick }) catch {};
     }
 
     fn sendRequest(t: *Exchange, message: []const u8, deadline_ms: u32) !acp_retry.SendStatus {
         const child = &(t.link.child orelse return .closed);
-        return acp_retry.sendPipe(t.gpa, t.io, child, &t.link.line, t.out, message, deadline_ms, true, null);
+        return acp_retry.sendPipe(t.gpa, t.io, child, &t.link.line, t.out, message, deadline_ms, true, .{ .ctx = t, .tick = pollTick });
     }
 
     /// Sends a request and handles everything that arrives before its
@@ -326,7 +341,7 @@ const Exchange = struct {
                     t.code = if (member(e, "code")) |c| (if (c == .integer) c.integer else 0) else 0;
                     const why = std.mem.trim(u8, string(e, "message") orelse "agy refused the request", " \r\n");
                     t.result.failure = if (t.code == -32000)
-                        "Antigravity isn't signed in; run srn login antigravity"
+                        "Antigravity isn't signed in; run cin login antigravity"
                     else
                         why[0 .. std.mem.findAny(u8, why, "\r\n") orelse why.len];
                     const is_resume = eql(method, "session/resume");
@@ -401,6 +416,7 @@ const Exchange = struct {
             undefined, // composer
         };
         if (t.out.composer != null) try t.out.poll(&fds, poll_ms) else _ = try posix.poll(fds[0..1], poll_ms);
+        if (t.link.bridge) |*b| b.syncTodos(t.gpa, t.arena, t.io, t.out);
         if (fds[0].revents == 0) return true;
         var buf: [16 * 1024]u8 = undefined;
         const n = try posix.read(fds[0].fd, &buf);
@@ -584,13 +600,24 @@ const Exchange = struct {
         const raw = string(u, "name") orelse string(u, "kind") orelse "tool";
         const name = antigravity.label(raw);
         const params = member(u, "rawInput");
-        if (!(try t.active.getOrPut(t.arena, id)).found_existing) {
+        const has_args = params != null;
+        const entry = try t.active.getOrPut(t.arena, id);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = has_args;
             t.result.tool_calls += 1;
             t.result.text.clearRetainingCapacity();
             try t.out.emit(.{ .tool_start = .{
                 .id = id,
                 .name = name,
                 .arguments = if (params) |p| try std.json.Stringify.valueAlloc(t.arena, p, .{}) else "",
+                .display = try antigravity.detail(t.arena, t.cwd, params) orelse string(u, "title") orelse name,
+            } });
+        } else if (!entry.value_ptr.* and has_args) {
+            entry.value_ptr.* = true;
+            try t.out.emit(.{ .tool_start = .{
+                .id = id,
+                .name = name,
+                .arguments = try std.json.Stringify.valueAlloc(t.arena, params.?, .{}),
                 .display = try antigravity.detail(t.arena, t.cwd, params) orelse string(u, "title") orelse name,
             } });
         }

@@ -144,7 +144,7 @@ def replay(server, binary, name, script, arm, decider, clauses, report, *, inspe
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'zig-out/bin/sairen').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'zig-out/bin/cin').resolve())
     decider = os.getenv('SAIREN_DECIDER', 'opencode/jev-1.16')
     arms = ('B', 'C') if '--review' in sys.argv else ('A', 'B')
     rows = {arm: [] for arm in arms}

@@ -10,7 +10,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve(strict=True)
+binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve(strict=True)
 barrier = None
 lock = threading.Lock()
 first_children = 0

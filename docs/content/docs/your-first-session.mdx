@@ -9,14 +9,14 @@ Reproduce a failing test, ask Sairen to fix it, and review the change without le
 
 ## Check your setup
 
-Follow the [install instructions](./index.mdx#install), then verify that `srn` is available and check your providers:
+Follow the [install instructions](./index.mdx#install), then verify that `cin` is available and check your providers:
 
 ```sh
-srn --version
-srn providers
+cin --version
+cin providers
 ```
 
-If your shell cannot find `srn`, confirm that the install directory (`~/.local/bin` by default) is on your `PATH`. If you have not chosen a provider yet, run `srn login` to [sign in with an account, add an API key, or connect a local server](./providers.mdx#providers).
+If your shell cannot find `cin`, confirm that the install directory (`~/.local/bin` by default) is on your `PATH`. If you have not chosen a provider yet, run `cin login` to [sign in with an account, add an API key, or connect a local server](./providers.mdx#providers).
 
 ## Reproduce the bug
 
@@ -45,7 +45,7 @@ Expect an `AssertionError` at `shipping(50)`: the rule makes shipping free at $5
 
 ## Ask for a fix
 
-Run `srn` in the same directory. Check the path shown in the [folder trust dialog](./folder-trust.mdx#folder-trust) before choosing **Trust and remember**.
+Run `cin` in the same directory. Check the path shown in the [folder trust dialog](./folder-trust.mdx#folder-trust) before choosing **Trust and remember**.
 
 <Callout type="warn">
 By default, commands run with your permissions and without confirmation. A temporary directory is not a [sandbox](./sandbox.mdx#sandbox).

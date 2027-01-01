@@ -99,7 +99,7 @@ def summarize(text: str) -> str:
     if not header:
         header = re.findall(r"^pub (?:const|fn) (\w+)|^(?:async )?function (\w+)", text, re.M)[:12]
         header = ["declares " + ", ".join(a or b for a, b in header)] if header else []
-    usage = re.findall(r"\\\\\s*((?:usage:)?\s*srn .+)", text)[:4]
+    usage = re.findall(r"\\\\\s*((?:usage:)?\s*cin .+)", text)[:4]
     return (" ".join(header)[:300] + (" | " + " | ".join(usage) if usage else "")).strip()
 
 

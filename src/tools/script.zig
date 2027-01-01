@@ -263,7 +263,7 @@ pub const interactive_prompt = "\n" ++ question.usage ++ " — " ++ question.con
 const drivers = [_]Entry{ .{
     .name = "term",
     .usage = term.usage,
-    .contract = "a terminal that outlives the script and that the user can join with `srn terminal NAME`. send types a line and presses Enter; wait returns the screen once TEXT shows or, without TEXT, once the shell is free. Use it for servers, REPLs and full-screen programs; plain commands stay in Bash. job runs a Bash command in the background and messages you its exit status and last lines when it ends: start a long build or test run with it, keep working or end your turn, and don't poll. For sign-in or verification, use job if the process waits for completion; otherwise watch runs a quoted read-only Bash check every 2s until the deadline (exit 0 ready, 1 retry, other error; output discarded). End your interactive turn with user instructions; the result wakes you, no 'done' needed. Resume only on success, never as approval. A finished job's name can be reused, and stop ends a job without a report. A subagent or one-shot run that needs the result must m.inbox wait for it before its final answer.",
+    .contract = "a terminal that outlives the script and that the user can join with `cin terminal NAME`. send types a line and presses Enter; wait returns the screen once TEXT shows or, without TEXT, once the shell is free. Use it for servers, REPLs and full-screen programs; plain commands stay in Bash. job runs a Bash command in the background and messages you its exit status and last lines when it ends: start a long build or test run with it, keep working or end your turn, and don't poll. For sign-in or verification, use job if the process waits for completion; otherwise watch runs a quoted read-only Bash check every 2s until the deadline (exit 0 ready, 1 retry, other error; output discarded). End your interactive turn with user instructions; the result wakes you, no 'done' needed. Resume only on success, never as approval. A finished job's name can be reused, and stop ends a job without a report. A subagent or one-shot run that needs the result must m.inbox wait for it before its final answer.",
     .description = "Drive a persistent terminal through tmux: type, press keys, wait and read its screen. The user can watch or type in the same one.",
     .example = "m.term job build 'zig build test'\nm.term start dev 'npm run dev'\nm.term wait dev 'ready in' 60\nm.term key dev C-c",
     .concepts = "terminal tty tmux interactive repl server background job jobs async build finish notify daemon long running tui keys keyboard session watch persistent",
@@ -271,14 +271,14 @@ const drivers = [_]Entry{ .{
     .name = "browser",
     .usage = browser.usage,
     .contract = "drives the user's own browser, in tabs you open and tabs they share with the sairen toolbar button. open goes on in the tab you last used of those you opened, and leaves a page that's already showing as it is, so stay in one tab; open URL --reload loads it again, as after you edit the site. Use --new only to keep two pages at once, then name each with -t. Commands without -t stay in your own last tab, never another agent's; when you have one, a tab the user shares needs -t, with its number from tabs. read 'GOAL' returns the parts of a large page that match, each with where it sits, plus any open dialog or alert. It matches words, not meaning, so use words the page itself would show and quote each alternative as its own goal: m.browser read 'first appeared' 'initial release'. The top match isn't always the answer, and a miss doesn't prove something is absent: try other words, open a region with read rN, or search the whole page with m.browser read full | grep. Small pages come back whole, and a bare read outlines a large one. After you act, run changes in the same script rather than reading again: it lists what appeared, changed or went away since your last read or changes. A reply of clicked only means the click was sent. If changes shows nothing, wait for the text you expect or check again before retrying, and never repeat a click that could buy, send, publish or delete until you know the first one didn't work. Controls look like [3 button \"Save\"]; ELEMENT is that number, the name, text=WORDS for anything showing those words, or css=SELECTOR for an attribute or structure, as in css='[data-testid=save]'. When several share a name, say which one by text from its row, card or section heading: m.browser click Delete --in 'Invoice 42'. An element that still matches more than once is an error listing the candidates, never a guess. read css=.price prints just those elements. A new page needs a new read. capture-key PROVIDER ELEMENT [--in TEXT] reads an API key directly from the element into sairen's credential store over the private socket without exposing the key to the model, transcript or argv. The browser carries the user's logins, so ask before you buy, send, publish or delete anything.",
-    .description = "Open, read, click and type in pages in the user's browser. If none is connected, the user can run `srn browser install` once.",
+    .description = "Open, read, click and type in pages in the user's browser. If none is connected, the user can run `cin browser install` once.",
     .example = "m.browser open localhost:3000\nm.browser read 'email' 'sign in'\nm.browser type Email a@example.com\nm.browser click 'Sign in'\nm.browser wait Welcome\nm.browser changes",
     .concepts = "browser web page website tab click form login navigate chrome chromium brave screenshot screenshots dom javascript ui automate automation drive",
 }, .{
     .name = "decide",
     .usage = decide.usage,
     .contract = "asks a fast decision model one question about the text on stdin and prints only its answer: yes or no without options, an option's name, or a 0-based level with --score. It judges the text and explains nothing, so use it to branch or to sort many items inside a script instead of spending a turn; keep hard or risky judgments yourself. --min fails when it's less sure than P: kind=$(m.decide --min 0.8 'What failed?' build='compile error' test='failing test' <<<\"$out\") || m.guide <<<\"$out\"",
-    .description = "Classify, filter or score text with the user's decision (System One) model, such as Jev or Laya. Small ones read only about 512 tokens, so pass the part that matters. auto uses OpenCode Go jev-1.16 when signed in; `srn settings set decider` names another.",
+    .description = "Classify, filter or score text with the user's decision (System One) model, such as Jev or Laya. Small ones read only about 512 tokens, so pass the part that matters. auto uses OpenCode Go jev-1.16 when signed in; `cin settings set decider` names another.",
     .example = "while read -r line; do\n  [[ $(m.decide 'Is this a real error?' <<<\"$line\") == yes ]] && printf '%s\\n' \"$line\"\ndone < build.log",
     .concepts = "decide decision classify classification route routing triage label filter score rate yes no judge laya jev opencode systemone system one fast cheap",
 }, .{
@@ -341,7 +341,7 @@ const failures = " Discovery probes can legitimately miss: put || true on grep, 
 /// tells it to draw with text characters instead.
 pub const mermaid_prompt = "\nPut diagrams in a ```mermaid fence (```mmd works too): sairen's transcript draws it as a terminal flowchart, and the user wants that drawing. Don't hand-draw architecture or data flow with box or ASCII characters in a text fence, whatever a general preference for text diagrams says — it doesn't know this transcript renders Mermaid. Use flowchart LR or TD, A[label], A{choice}, A -->|label| B chains with that ASCII arrow and labels of a few words, with the detail a label can't carry in the prose around it. Only acyclic flowcharts draw, so a feedback loop becomes a note under the chart, and subgraphs and styling flatten away. A diagram still has to earn its place over prose. Panes are often only about fifty columns wide, so a wide Markdown table below one wraps into noise; use a short list unless every cell is brief." ++
     "\nWhen offering a visual choice, show the options in the same reply before asking the user to pick. Use labeled previews with the same content and scale. For a new direction, show 2–3 distinct alternatives; for a single change, show before and after. Prefer actual previews when available; otherwise label them as sketches and use simple ```svg fences, which the terminal renders inline. If the user already specified the change, just make it.";
-const diagrams = mermaid_prompt ++ " When one belongs with a call, the same source can go in execute's optional mmd detail instead.\nWhen the user asks for metric results, or you compare measurements from tests, benchmarks or experiments, draw them with a ```chart fence in the reply: optional title:, unit: and better: lower|higher lines, then one `label: value` line per bar, up to 40, as in `simd scan: 98.2 ±1.5 kept`. The ±noise and short note are optional. With better: the first bar is the baseline and the rest show their change from it. Use one unit per chart and only measured numbers; a single number needs no chart.\nWhen comparing options field by field, use a Markdown table with the fields down the side and one column per option (| Field | A | B |). Start each option cell with ✓, ◐ for partial or ✗, and follow every ◐ with a note of a few words on what's missing. sairen colours the marks and folds the notes behind a click, so put the conclusion in the prose.\nTo show the user a local image, SVG or CAD file (STEP, IGES, STL, OBJ, PLY, OFF, AMF, 3MF, glTF, DXF, bbmodel, Minecraft JSON, VOX), put ![caption](path) on a line of its own; the transcript draws it. Use m.3d inspect|tree|check|ring PATH, diff BEFORE AFTER [NEW.ppm], render|dimensions PATH NEW.ppm, section PATH x|y|z [AT] NEW.ppm or build JOB NEW_DIR.";
+const diagrams = mermaid_prompt ++ " When one belongs with a call, the same source can go in execute's optional mmd detail instead.\nWhen the user asks for metric results, or you compare measurements from tests, benchmarks or experiments, draw them with a ```chart fence in the reply: optional type: bar|line (use line for continuous series or trends, default bar), title:, unit: and better: lower|higher lines, then one `label: value` line per point, up to 40, as in `simd scan: 98.2 ±1.5 kept`. The ±noise and short note are optional. With better: the first point is the baseline and the rest show their change from it. Use one unit per chart and only measured numbers; a single number needs no chart. For related charts or text use one ```panels fence: `## chart: Name` before chart lines or `## Name` before plain text (up to 16 panels, tabs when narrow, grid when wide). Optional `# View` headings group panels under a shared switch.\nWhen comparing options field by field, use a Markdown table with the fields down the side and one column per option (| Field | A | B |). Start each option cell with ✓, ◐ for partial or ✗, and follow every ◐ with a note of a few words on what's missing. sairen colours the marks and folds the notes behind a click, so put the conclusion in the prose.\nTo show the user a local image, SVG or CAD file (STEP, IGES, STL, OBJ, PLY, OFF, AMF, 3MF, glTF, DXF, bbmodel, Minecraft JSON, VOX), put ![caption](path) on a line of its own; the transcript draws it. Use m.3d inspect|tree|check|ring PATH, diff BEFORE AFTER [NEW.ppm], render|dimensions PATH NEW.ppm, section PATH x|y|z [AT] NEW.ppm or build JOB NEW_DIR.";
 fn isDirectFileTool(name: []const u8) bool {
     return std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "write") or
         std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "patch");
@@ -478,6 +478,12 @@ pub const Context = struct {
     /// Without it the shell function refuses, so a plan the loop couldn't
     /// see first can't quietly pass for one it showed.
     plan_accepted: bool = false,
+    /// Disable nested agent delegation (`m.agent`, `m.batch`), used by
+    /// `cin mcp serve` unless `--allow-agent` is passed.
+    disable_agents: bool = false,
+    /// Optional listener for script fd 3 lines when `output` is null (used by
+    /// `cin mcp serve` to capture `m.todo` updates).
+    progress: ?tools.Progress = null,
 };
 
 /// A decoded tool call. The caller can show `display` before running it
@@ -2418,6 +2424,14 @@ fn executeWith(context: Context, arena: Allocator, io: Io, exe: []const u8, scri
             }
         }
     }
+    if (context.disable_agents) {
+        try overrides.appendSlice(arena,
+            \\
+            \\m.agent() { echo 'm.agent is disabled in cin mcp serve (pass --allow-agent to enable).' >&2; return 1; }
+            \\m.batch() { echo 'm.batch is disabled in cin mcp serve (pass --allow-agent to enable).' >&2; return 1; }
+            \\
+        );
+    }
     if (overrides.items.len != 0) prelude = try std.mem.concat(arena, u8, &.{ prelude, overrides.items });
     // Headless output keeps its old contract entirely. The TUI consumes
     // child reports, while a child forwards reports from its own script.
@@ -2438,6 +2452,7 @@ fn executeWith(context: Context, arena: Allocator, io: Io, exe: []const u8, scri
     else
         null;
     var hooks = ui orelse tools.ShellUi{};
+    if (hooks.progress == null) hooks.progress = context.progress;
     hooks.evidence = context.evidence;
     hooks.spending = context.spending;
     hooks.memguard = true;

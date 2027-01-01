@@ -10,7 +10,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cin").resolve())
 # All made up.
 KEYS = dict(env="Zq81mNb72LpXc93Vt", nested="Hy64gTr53WsEd42Rf", vault="Ku97jMn86BvCx75Zl", shell="Pw31oIu20YtRe19Qa", ring="Fd58sAz47XqWe36Rt",
             saved="Bn29vCx48ZaQw73Se", second="Mk65lOp12IuYt98Gh")

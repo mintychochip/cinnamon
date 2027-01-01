@@ -279,7 +279,7 @@ def run_save_restore(binary):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve())
     run_tool_dedupe_and_steer(binary)
     run_rejected_or_unavailable(
         binary, 'misaligned', truncated=False,

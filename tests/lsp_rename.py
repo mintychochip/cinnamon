@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 
-BIN = Path(os.environ.get("SAIREN_BIN", "zig-out/bin/sairen")).resolve()
+BIN = Path(os.environ.get("SAIREN_BIN", "zig-out/bin/cin")).resolve()
 SOURCE = '😀 foo\r\nfoo\r\n'.encode()
 OTHER = b'prefix foo suffix\n'
 

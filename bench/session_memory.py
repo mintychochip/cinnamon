@@ -60,7 +60,7 @@ def sample(pid, turn):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('binary', type=Path, nargs='?', default='zig-out/bin/sairen')
+    parser.add_argument('binary', type=Path, nargs='?', default='zig-out/bin/cin')
     parser.add_argument('--cycles', type=int, default=10)
     parser.add_argument('--turns', type=int, default=25, help='turns between /new commands')
     args = parser.parse_args()

@@ -75,7 +75,7 @@ def replay(server, binary, case, review, decider):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve())
     decider = os.getenv('SAIREN_DECIDER', 'opencode/jev-1.16')
     dataset = sys.argv[2] if len(sys.argv) > 2 else 'goal_cases.json'
     cases = json.loads(Path(__file__).with_name(dataset).read_text())

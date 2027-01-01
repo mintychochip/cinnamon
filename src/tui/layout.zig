@@ -3,6 +3,9 @@
 //! when the screen is short, so moving a region never changes what survives.
 
 const std = @import("std");
+const canvas = @import("canvas.zig");
+const events = @import("events.zig");
+const widgets = @import("widgets.zig");
 
 pub const Region = struct {
     /// Rows it would like.
@@ -68,4 +71,78 @@ test "minimums go by priority before anything grows" {
         allocate(case[0], &regions, &rows);
         try std.testing.expectEqualSlices(usize, &case[1], &rows);
     }
+}
+
+pub const max_layers = 16;
+
+/// A named z-ordered rectangle recorded while drawing a frame.
+pub const Layer = struct {
+    id: u16,
+    rect: widgets.Rect,
+};
+
+/// Fixed-capacity hit-test stack for layered views. Push base regions first
+/// and overlays last; `hit` and `hitMouse` search front-to-back so the
+/// topmost control claims pointer events before whatever sits behind it.
+pub const Layers = struct {
+    items: [max_layers]Layer = undefined,
+    len: usize = 0,
+
+    pub fn clear(l: *Layers) void {
+        l.len = 0;
+    }
+
+    pub fn push(l: *Layers, id: u16, rect: widgets.Rect) bool {
+        if (l.len == max_layers) return false;
+        l.items[l.len] = .{ .id = id, .rect = rect };
+        l.len += 1;
+        return true;
+    }
+
+    /// Record `view` in canvas-absolute coordinates so hits match `events.Mouse`.
+    pub fn pushView(l: *Layers, id: u16, view: canvas.View) bool {
+        return l.push(id, widgets.Rect.fromView(view));
+    }
+
+    pub fn hit(l: *const Layers, col: usize, row: usize) ?u16 {
+        var i = l.len;
+        while (i > 0) {
+            i -= 1;
+            if (l.items[i].rect.contains(col, row)) return l.items[i].id;
+        }
+        return null;
+    }
+
+    pub fn hitMouse(l: *const Layers, mouse: events.Mouse) ?u16 {
+        return l.hit(mouse.col, mouse.row);
+    }
+};
+
+test "layers hit-test topmost overlay before underlying content" {
+    const t = std.testing;
+    var c = canvas.Canvas.init(t.allocator);
+    defer c.deinit();
+    const root = try c.begin(.{ .cols = 40, .rows = 12 });
+    const chart = root.sub(2, 1, 30, 8);
+    const pill_rect = (widgets.Rect{ .cols = chart.cols, .rows = chart.rows }).anchor(.top_center, 10, 1, 1, 0);
+    const pill = try widgets.overlay(chart, pill_rect, .{});
+    const badge_rect = (widgets.Rect{ .cols = chart.cols, .rows = chart.rows }).anchor(.top_right, 4, 1, 1, 0);
+    const badge = try widgets.overlay(chart, badge_rect, .{});
+
+    var layers: Layers = .{};
+    try t.expect(layers.pushView(1, chart));
+    try t.expect(layers.pushView(2, pill));
+    try t.expect(layers.pushView(3, badge));
+
+    try t.expectEqual(@as(?u16, 2), layers.hit(15, 1));
+    try t.expectEqual(@as(?u16, 3), layers.hit(28, 1));
+    try t.expectEqual(@as(?u16, 1), layers.hit(15, 2));
+    try t.expectEqual(@as(?u16, 1), layers.hit(5, 1));
+    try t.expectEqual(@as(?u16, null), layers.hit(0, 0));
+    try t.expectEqual(@as(?u16, 2), layers.hitMouse(.{ .action = .press, .button = .left, .col = 15, .row = 1 }));
+
+    layers.clear();
+    try t.expectEqual(@as(?u16, null), layers.hit(15, 1));
+    for (0..max_layers) |i| try t.expect(layers.push(@intCast(i), .{ .cols = 1, .rows = 1 }));
+    try t.expect(!layers.push(99, .{ .cols = 1, .rows = 1 }));
 }

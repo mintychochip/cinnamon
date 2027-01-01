@@ -26,7 +26,7 @@ const platform = @import("platform");
 const linux = platform.linux;
 
 pub const variable = "SAIREN_SPENDING";
-/// What `srn -p` returns when a limit stopped it.
+/// What `cin -p` returns when a limit stopped it.
 pub const exit_status = 3;
 pub const none = std.math.maxInt(u64);
 

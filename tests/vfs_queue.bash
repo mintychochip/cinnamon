@@ -2,7 +2,7 @@
 # Linux integration test; requires Bubblewrap overlay, Python 3 and git.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
-__sairen_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/sairen}")
+__sairen_exe=$(realpath -e -- "${1:-$repo/zig-out/bin/cin}")
 source "$repo/src/tools/vfs.bash"
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX SAIREN_VFS_ID
 suite=$(mktemp -d /tmp/sairen-queue-test.XXXXXXXXXX)

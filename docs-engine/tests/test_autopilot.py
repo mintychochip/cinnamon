@@ -30,6 +30,7 @@ from docs_engine.autopilot import (
     sanitize_public_text,
 )
 from docs_engine.config import load_config
+from docs_engine.panel import Panel, PanelError
 
 
 def _git(cwd: Path, *args: str, author_email: str = "test@local", author_name: str = "Test") -> None:
@@ -691,7 +692,7 @@ class AgentIsUntrustedTests(unittest.TestCase):
         self.addCleanup(up.shutdown)
         bin_dir = self.side / "bin"
         bin_dir.mkdir()
-        fake = bin_dir / "srn"
+        fake = bin_dir / "cin"
         fake.write_text(
             f"#!{sys.executable}\n"
             "import json, os, sys, urllib.request, urllib.error\n"
@@ -752,6 +753,58 @@ class AgentIsUntrustedTests(unittest.TestCase):
         meta = run_autopilot(self.cfg, "HEAD", runner="command", runner_cmd=agent, out_dir=self.side / "out", is_daily=True)
         self.assertEqual(sorted(meta["audit_pages"]), ["index", "settings"])
         self.assertNotEqual(_audit_pages(self.cfg, 1, date(2027, 1, 1)), _audit_pages(self.cfg, 1, date(2027, 1, 2)))
+
+
+class PanelTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.side = Path(tmp.name)
+        root = self.side / "repo"
+        root.mkdir()
+        cfg = load_config(_make_repo(root), root=root)
+        cfg.raw["repository"] = {"url": "https://github.com/o/r"}
+        self.log = self.side / "log"
+        pr = {"number": 3, "title": "Update docs: x", "state": "OPEN", "body": "b", "url": "u", "headRefOid": "abc", "comments": [], "isCrossRepository": False}
+        jobs = [{"name": "write", "status": "in_progress", "conclusion": "", "steps": [
+            {"name": "Decide whether to run", "status": "completed", "conclusion": "success"},
+            {"name": "Run actions/setup-node@v4", "status": "in_progress", "conclusion": ""},
+        ]}]
+        run = {"databaseId": 7, "status": "in_progress", "conclusion": "", "event": "push", "createdAt": "2027-01-01T00:00:00Z", "displayTitle": "t", "url": "u"}
+        bin_dir = self.side / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "gh"
+        fake.write_text(
+            f"#!{sys.executable}\nimport json, sys\na = sys.argv[1:]\nopen({str(self.log)!r}, 'a').write(' '.join(a) + '|' + sys.stdin.read() + '\\n')\n"
+            f"if a[:2] == ['pr', 'list']: print(json.dumps([{pr!r}, {dict(pr, number=4, isCrossRepository=True)!r}]))\n"
+            f"elif a[:2] == ['run', 'list']: print(json.dumps([{run!r}] if 'docs-update.yml' in a else []))\n"
+            f"elif a[:2] == ['run', 'view']: print(json.dumps({{'jobs': {jobs!r}}}))\n"
+            "elif a[0] == 'api': sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = f"{bin_dir}:{old}"
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        self.panel = Panel(cfg)
+        self.panel._explain = lambda pr: None  # No model in tests.
+
+    def test_shows_live_stage_and_hides_fork_pull_requests(self) -> None:
+        data = self.panel.snapshot()
+        self.assertEqual([p["number"] for p in data["pulls"]], [3])
+        self.assertEqual([s["state"] for s in data["runs"][0]["stages"]], ["done", "active", "waiting", "waiting", "waiting"])
+
+    def test_actions_only_touch_the_reviewed_docs_pull_request(self) -> None:
+        for action, body in (("merge", {"number": 4, "sha": "abc"}), ("close", {"number": 99}), ("merge", {"number": 3, "sha": "old"}), ("comment", {"number": 3, "text": " "}), ("delete", {"number": 3})):
+            with self.subTest(action, **body), self.assertRaises(PanelError):
+                self.panel.act(action, body)
+        self.assertNotRegex(self.log.read_text(), r"pr (merge|close|comment)")
+        self.panel.act("pause", {})
+        self.assertIn("workflow disable docs-revise.yml -R o/r", self.log.read_text())
+        self.panel.act("merge", {"number": 3, "sha": "abc"})
+        self.panel.act("comment", {"number": 3, "text": "Use plain words."})
+        self.assertIn("pr merge 3 -R o/r --merge --delete-branch --match-head-commit abc", self.log.read_text())
+        self.assertIn("pr comment 3 -R o/r --body-file -|Use plain words.", self.log.read_text())
 
 
 if __name__ == "__main__":

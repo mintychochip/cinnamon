@@ -1,7 +1,7 @@
 //! `m.term`: terminals that outlive a script, for programs that need one.
 //!
 //! They live on sairen's own tmux server, so nothing here can reach the
-//! user's other terminals or tmux sessions. `srn terminal` attaches the
+//! user's other terminals or tmux sessions. `cin terminal` attaches the
 //! user to the same ones, which is how a terminal is shared.
 
 const std = @import("std");
@@ -106,7 +106,7 @@ fn command(t: Tmux, script_env: *const std.process.Environ.Map, args: []const []
             }));
             if (!r.term.success()) return failed(a, r);
             if (rest.len > 0) try typeLine(t, pane, try std.mem.join(a, " ", rest));
-            return done(a, "started {s}; the user can watch or type in it with: srn terminal {s}", .{ name, name });
+            return done(a, "started {s}; the user can watch or type in it with: cin terminal {s}", .{ name, name });
         },
         .send => {
             if (rest.len != 1) return tools.failure(a, "usage: m.term send NAME TEXT", .{});
@@ -215,7 +215,7 @@ pub fn shellHasTerminal(t: Tmux, described: []const u8) !bool {
     return std.mem.eql(u8, pgrp, fields.next() orelse return false);
 }
 
-/// `srn terminal [NAME]`: the user's end. Only returns on failure.
+/// `cin terminal [NAME]`: the user's end. Only returns on failure.
 pub fn attach(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !u8 {
     if (!validName(name)) return error.InvalidName;
     const t: Tmux = .{ .arena = arena, .io = io, .env = try cleanEnv(arena, env) };

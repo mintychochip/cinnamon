@@ -14,7 +14,7 @@ Beyond single-script execution, Sairen provides runtime features for coordinatin
 | **Recent-editor lookup** | Spot or message live agents touching the same file | `m.inbox owners` / `send-owner` |
 | **Prompt cache routing** | Send stable provider routing hints for prefix reuse | Automatic (`SAIREN_PROMPT_CACHE_KEY=0` to disable) |
 | **Code inspection** | Fast Zig parser lookup and bounded pre-edit context bundles | `m.inspect`, `m.context` |
-| **Trace analysis** | Offline wall-time, edit, and cache report by task | `srn trace analyze` |
+| **Trace analysis** | Offline wall-time, edit, and cache report by task | `cin trace analyze` |
 | **Cached verification** | Content-fingerprinted pass caching and fast subset selection | `m.verify`, `m.check --fast` |
 | **Edit diagnostics** | Test-change, review, duplicate-function, and LSP notes | Automatic on native edits |
 | **Background jobs** | Launch detached tmux subagents reporting via inbox | `m.agent --async` |
@@ -84,7 +84,7 @@ The result reports the winner's answer, layer ID and size, any test-change warni
 | `m.inbox owners PATH` | Lists other live agents with recent edits to `PATH`. |
 | `m.inbox send-owner PATH TEXT` | Routes a message only to a unique matching editor — never to self or across working directories or VFS IDs. |
 
-Both commands also work from a terminal as `srn inbox ...`.
+Both commands also work from a terminal as `cin inbox ...`.
 
 When the model makes a native `edit`, `write`, or `patch`, Sairen checks the same registry and appends a one-line warning naming the other agent to the tool result — costing no extra turn. A recent editor may already be idle, so neither a warning nor a missing/corrupt registry blocks the edit.
 
@@ -110,13 +110,13 @@ Optional routing hints are restricted to official endpoints. The identifier stay
 To disable optional routing keys, the xAI header, and OpenRouter hints for an A/B comparison:
 
 ```bash
-SAIREN_PROMPT_CACHE_KEY=0 srn --provider chatgpt
-srn trace analyze --last 5
+SAIREN_PROMPT_CACHE_KEY=0 cin --provider chatgpt
+cin trace analyze --last 5
 ```
 
 This does not disable Anthropic breakpoints, OpenCode Go's required header, or automatic provider caching. Cache writes may cost more than standard input tokens, and providers decide whether a prefix qualifies for reuse.
 
-With tracing enabled, `prompt_cache_routed` records only whether the attempt included the key. `srn trace analyze` separates routed and unrouted attempts for parent and children using successful attempts only (older records without the flag stay out of both buckets). Compare similar workloads with routing off and on — a routed attempt alone does not prove the provider served cached tokens.
+With tracing enabled, `prompt_cache_routed` records only whether the attempt included the key. `cin trace analyze` separates routed and unrouted attempts for parent and children using successful attempts only (older records without the flag stay out of both buckets). Compare similar workloads with routing off and on — a routed attempt alone does not prove the provider served cached tokens.
 
 ## m.inspect and m.context
 
@@ -134,8 +134,8 @@ m.inspect switchModel src/agent/agent.zig src/ui/interactive.zig
 ## Analyzing task traces
 
 ```bash
-srn trace analyze --last 5
-srn trace analyze --last 20 --json
+cin trace analyze --last 5
+cin trace analyze --last 20 --json
 ```
 
 This offline report groups requests and tool calls by task (legacy files by run), reading local history across projects newest first (default `20`, maximum `1000`). It omits commands and output, though it may show sensitive file names.

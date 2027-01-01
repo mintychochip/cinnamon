@@ -876,7 +876,7 @@ fn lineMarks(arena: Allocator, text: []const u8, all: []const u8, report: *const
 
 const bins = [_][]const u8{ "bin", "node_modules/.bin" };
 
-/// The user's own server first, then one `srn lsp install` put here.
+/// The user's own server first, then one `cin lsp install` put here.
 fn locate(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !?[]const u8 {
     var dirs = std.mem.tokenizeScalar(u8, env.get("PATH") orelse "", ':');
     while (dirs.next()) |dir| {
@@ -899,7 +899,7 @@ fn renameFailure(err: *Io.Writer, step: []const u8, server: []const u8, why: any
     const hint: []const u8 = switch (why) {
         error.Timeout, error.Stuck => "timed out after 10 seconds; retry after the project is ready",
         error.Closed => "closed the connection; check that the server starts in this project",
-        error.FileNotFound => "not found; check PATH or run srn lsp install",
+        error.FileNotFound => "not found; check PATH or run cin lsp install",
         error.NoRename => "server does not advertise rename support",
         error.BadEncoding => "server selected an unsupported position encoding",
         else => @errorName(why),
@@ -986,7 +986,7 @@ fn renameArgs(args: []const []const u8) ?struct { usize, usize } {
     return if (line == 0 or column == 0) null else .{ line, column };
 }
 
-// -- srn lsp --------------------------------------------------------------
+// -- cin lsp --------------------------------------------------------------
 
 /// What each server is installed with. `$1` is sairen's own directory.
 const Recipe = struct { needs: []const u8, script: []const u8 };
@@ -1078,7 +1078,7 @@ const Cli = struct {
     }
 };
 
-/// `srn lsp` lists the servers; `srn lsp install [LANGUAGE...]` adds the
+/// `cin lsp` lists the servers; `cin lsp install [LANGUAGE...]` adds the
 /// missing ones.
 pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, args: []const []const u8) !u8 {
     const c: Cli = .{ .arena = arena, .io = io, .env = env, .out = out, .dir = try Trace.statePath(arena, env, "lsp") };
@@ -1100,7 +1100,7 @@ pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *
         } else known = false;
     }
     if (!known) {
-        try err.writeAll("sairen: usage: srn lsp [install [zig|rust|go|typescript|python|c]...]\n");
+        try err.writeAll("sairen: usage: cin lsp [install [zig|rust|go|typescript|python|c]...]\n");
         try err.flush();
         return 2;
     }

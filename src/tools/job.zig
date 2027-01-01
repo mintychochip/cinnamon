@@ -94,7 +94,7 @@ pub fn start(t: term.Tmux, script_env: *const std.process.Environ.Map, name: []c
     if (!r.term.success()) return term.failed(a, r);
     for (0..start_tries) |_| {
         Io.Dir.cwd().access(t.io, path, .{}) catch
-            return term.done(a, "job {s} is running; a message will say how it ended. The user can watch it with: srn terminal {s}", .{ name, name });
+            return term.done(a, "job {s} is running; a message will say how it ended. The user can watch it with: cin terminal {s}", .{ name, name });
         try t.io.sleep(.fromMilliseconds(start_poll_ms), .awake);
     }
     _ = try t.run(&.{ "kill-session", "-t", pane });

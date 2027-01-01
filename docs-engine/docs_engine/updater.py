@@ -136,7 +136,7 @@ def ask_srn(settings: dict[str, Any], system_text: str, prompt: str) -> dict[str
     with tempfile.TemporaryDirectory(prefix="docsync-srn-") as tmp:
         system = Path(tmp) / "system.md"
         system.write_text(system_text, encoding="utf-8")
-        cmd = ["srn", "-p", "--system-file", str(system), "--json-object"]
+        cmd = ["cin", "-p", "--system-file", str(system), "--json-object"]
         for key in ("provider", "model", "thinking"):
             if settings.get(key):
                 cmd += [f"--{key}", str(settings[key])]

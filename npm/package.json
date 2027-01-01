@@ -11,10 +11,9 @@
   "license": "MIT",
   "keywords": ["cli", "coding-agent", "ai", "terminal"],
   "bin": {
-    "srn": "srn.sh",
-    "sairen": "srn.sh"
+    "cin": "cin.sh"
   },
-  "files": ["srn.sh", "vendor", "THIRD_PARTY_NOTICES.md"],
+  "files": ["cin.sh", "vendor", "THIRD_PARTY_NOTICES.md"],
   "os": ["linux"],
   "cpu": ["x64", "arm64"]
 }

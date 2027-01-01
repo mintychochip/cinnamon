@@ -76,7 +76,7 @@ def run_case(binary, name, script, report, *, weak=None, truncated=False,
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve())
     both = ("m.verify goal1 python3 -c 'assert 2 + 2 == 4'\n"
             "m.verify goal2 python3 -c 'assert 9 - 4 == 5'")
     report = 'Verified addition and subtraction; both commands passed.'

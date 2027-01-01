@@ -10,4 +10,4 @@ case $(uname -s)-$(uname -m) in
         exit 1
         ;;
 esac
-exec "$root/vendor/$platform/sairen" "$@"
+exec "$root/vendor/$platform/cin" "$@"

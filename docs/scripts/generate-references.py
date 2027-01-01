@@ -112,35 +112,35 @@ def zig_multiline(path, declaration):
 
 
 COMMAND_NOTES = (
-    ('srn login [provider] [--manual]', 'Sign in to a provider account'),
-    ('srn login <provider> --api-key', 'Save an API key from stdin or an env var'),
-    ('srn logout', 'Remove saved credentials, list providers or list models'),
-    ('srn usage', 'Show remaining plan limits or local token history'),
-    ('srn trace analyze', 'Summarize tool calls across recent tasks'),
-    ('srn trace list', 'List recorded task runs'),
-    ('srn trace replay', 'Show a timeline of a run and where it lost time'),
-    ('srn trace capture', 'Export a run or JSONL trace as a JSON fixture'),
-    ('srn modes', 'List inference modes or thinking levels'),
-    ('srn extensions', 'List loaded extensions and plugins'),
-    ('srn acp', 'Run the Agent Client Protocol server on stdio'),
-    ('srn watch', 'Open the live run watcher'),
-    ('srn browser', 'Install or uninstall the browser extension'),
-    ('srn lsp rename', 'Rename a symbol using a language server'),
-    ('srn lsp', 'Show or install language servers'),
-    ('srn mcp add', 'Register an HTTP or stdio MCP server'),
-    ('srn mcp serve', 'Run Sairen as an MCP server on stdio'),
-    ('srn mcp', 'List or remove configured MCP servers'),
-    ('srn modeling tree', 'Inspect, validate, ring-check or build a model'),
-    ('srn modeling band', 'Generate a band STEP file or verify against a spec'),
-    ('srn modeling diff', 'Compare two models or render annotated dimensions'),
-    ('srn modeling section', 'Render a cross-section image or slice mesh'),
-    ('srn modeling export', 'Export a model to OBJ, STL, glTF, GLB or USDA'),
-    ('srn modeling inspect', 'Inspect model details or render a preview image'),
-    ('srn terminal', 'Attach to or open a named terminal'),
-    ('srn inbox', 'List agents, check file owners or send agent mail'),
-    ('srn settings trust', 'Manage trusted project folders'),
-    ('srn settings role', 'Manage model role assignments'),
-    ('srn settings', 'List, read, write or unset saved defaults'),
+    ('cin login [provider] [--manual]', 'Sign in to a provider account'),
+    ('cin login <provider> --api-key', 'Save an API key from stdin or an env var'),
+    ('cin logout', 'Remove saved credentials, list providers or list models'),
+    ('cin usage', 'Show remaining plan limits or local token history'),
+    ('cin trace analyze', 'Summarize tool calls across recent tasks'),
+    ('cin trace list', 'List recorded task runs'),
+    ('cin trace replay', 'Show a timeline of a run and where it lost time'),
+    ('cin trace capture', 'Export a run or JSONL trace as a JSON fixture'),
+    ('cin modes', 'List inference modes or thinking levels'),
+    ('cin extensions', 'List loaded extensions and plugins'),
+    ('cin acp', 'Run the Agent Client Protocol server on stdio'),
+    ('cin watch', 'Open the live run watcher'),
+    ('cin browser', 'Install or uninstall the browser extension'),
+    ('cin lsp rename', 'Rename a symbol using a language server'),
+    ('cin lsp', 'Show or install language servers'),
+    ('cin mcp add', 'Register an HTTP or stdio MCP server'),
+    ('cin mcp serve', 'Run Sairen as an MCP server on stdio'),
+    ('cin mcp', 'List or remove configured MCP servers'),
+    ('cin modeling tree', 'Inspect, validate, ring-check or build a model'),
+    ('cin modeling band', 'Generate a band STEP file or verify against a spec'),
+    ('cin modeling diff', 'Compare two models or render annotated dimensions'),
+    ('cin modeling section', 'Render a cross-section image or slice mesh'),
+    ('cin modeling export', 'Export a model to OBJ, STL, glTF, GLB or USDA'),
+    ('cin modeling inspect', 'Inspect model details or render a preview image'),
+    ('cin terminal', 'Attach to or open a named terminal'),
+    ('cin inbox', 'List agents, check file owners or send agent mail'),
+    ('cin settings trust', 'Manage trusted project folders'),
+    ('cin settings role', 'Manage model role assignments'),
+    ('cin settings', 'List, read, write or unset saved defaults'),
 )
 
 
@@ -263,11 +263,11 @@ def generate_command_line():
                     desc.append(stripped)
             if flag is not None:
                 out.append(f'| {md_table_code(flag)} | {md_table_text(" ".join(desc))} |')
-        elif first.startswith('Run srn providers'):
+        elif first.startswith('Run cin providers'):
             out.extend(['### Providers and tracing', ''])
             prose = format_prose_paragraph(paragraph)
             # Split the long help block into readable, topic-aligned paragraphs without dropping words.
-            sections = re.split(r'(?=(?:srn usage shows |SAIREN_TRACE=0 or trace off ))', prose)
+            sections = re.split(r'(?=(?:cin usage shows |SAIREN_TRACE=0 or trace off ))', prose)
             for idx, section in enumerate(s.strip() for s in sections if s.strip()):
                 if idx > 0:
                     out.append('')

@@ -38,11 +38,11 @@ On Linux x64 or arm64, or macOS on Apple silicon or Intel, the installer downloa
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-srn --version
-srn login
+cin --version
+cin login
 ```
 
-The `export` lasts for this shell. If `srn` isn't found in a new terminal,
+The `export` lasts for this shell. If `cin` isn't found in a new terminal,
 add that line to your shell's startup file.
 
 ### Update an existing installation
@@ -57,10 +57,10 @@ Both scripts verify the archive against `SHA256SUMS`. Export `SAIREN_INSTALL_DIR
 to use a different absolute bin directory for both commands. From a checkout,
 run `scripts/install.sh` or `scripts/update.sh`, optionally followed by a tag
 such as `v0.1.0`. For a manual install, extract the matching archive from
-[Releases](https://github.com/mintychochip/sairen/releases) and keep `srn` and
+[Releases](https://github.com/mintychochip/sairen/releases) and keep `cin` and
 `sairen` together on your `PATH`; the Linux archives also carry `sairen-vfs`.
 
-If the installer reports an unmanaged file, use `command -v srn` to check
+If the installer reports an unmanaged file, use `command -v cin` to check
 which installation you're running. Choose a separate `SAIREN_INSTALL_DIR`
 rather than overwriting another installation. For a source build, rebuild
 from an updated checkout instead.
@@ -78,26 +78,26 @@ git clone https://github.com/mintychochip/sairen
 cd sairen
 zig build --release=small
 export PATH="$PWD/zig-out/bin:$PATH"
-srn login
+cin login
 ```
 
-`srn login` lists the providers. Some use your existing account, others take an
+`cin login` lists the providers. Some use your existing account, others take an
 API key, and Ollama, LM Studio and llama.cpp need neither. See
 [Providers](docs/providers.md).
 
 ## Use
 
 Try [your first session](docs/first-session.md) in a temporary Git repository
-or run `srn` in a project you trust. You can keep typing while it
+or run `cin` in a project you trust. You can keep typing while it
 works: Enter sends a correction into the current run, and starting a message
 with `->` saves it for afterwards. Esc stops the run. `/help` lists the commands.
 
 It also works in scripts and pipes:
 
 ```sh
-srn -p "fix the failing test"
-git diff | srn -p "review this"
-srn --json "summarize src/" | jq .
+cin -p "fix the failing test"
+git diff | cin -p "review this"
+cin --json "summarize src/" | jq .
 ```
 
 Measurements come back as charts and control flow as diagrams, drawn in the
@@ -183,7 +183,7 @@ command-line reference are generated from `README.md` and the Zig source;
 `docs/scripts/generate-references.py --check` keeps them current.
 
 None of these call a model. The experiments in [bench](bench/README.md) can, and
-so does `python3 docs/recordings/record.py zig-out/bin/sairen`, which records
+so does `python3 docs/recordings/record.py zig-out/bin/cin`, which records
 the GIFs above from a real session (needs tmux, ffmpeg, Pillow and fontTools).
 
 ### Release

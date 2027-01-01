@@ -22,7 +22,7 @@ class Feed(BaseHTTPRequestHandler):
 
 
 def main():
-    default = Path(__file__).resolve().parents[1] / 'zig-out/bin/sairen'
+    default = Path(__file__).resolve().parents[1] / 'zig-out/bin/cin'
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else default).resolve()
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(('127.0.0.1', 0), Feed) as server:
         root = Path(folder)

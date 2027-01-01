@@ -21,6 +21,7 @@ const plans = @import("../provider/plans.zig");
 const thinking = @import("../provider/thinking.zig");
 const sandbox = @import("../tools/sandbox.zig");
 const tools = @import("../tools/tools.zig");
+const btw_mod = @import("btw.zig");
 const celestial = @import("celestial.zig");
 const classifier_mod = @import("classifier.zig");
 const image = @import("image.zig");
@@ -32,7 +33,6 @@ const Project = @import("project.zig").Project;
 const reload = @import("reload.zig");
 const Review = @import("review.zig").Review;
 const secrets = @import("secrets.zig");
-const btw_mod = @import("btw.zig");
 const sessions = @import("sessions.zig");
 const SettingsOverlay = @import("settings_overlay.zig").Overlay;
 const theme = @import("theme.zig");
@@ -48,7 +48,7 @@ const prompt: tui.Prompt = .{ .text = "› ", .style = .{ .fg = .green, .bold = 
 const command_style: tui.Style = .{ .fg = tui.colors.command };
 const dim: tui.Style = .{ .dim = true };
 
-pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, modeling, model, mode, wpm, thinking, context, usage, btw, login, settings, extensions, christmas, pet, reload, help, exit };
+pub const Command = enum { new, @"resume", undo, diff, review, compact, shake, handoff, clear, goal, eval, verify, autoresearch, todo, pin, unpin, modeling, model, mode, wpm, thinking, context, usage, btw, login, settings, theme, extensions, christmas, pet, reload, help, exit };
 const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .new, .description = "Start a fresh conversation" },
     .{ .action = .@"resume", .description = "Reopen a saved conversation" },
@@ -76,6 +76,7 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .btw, .description = "Ask a side agent a quick question in a panel" },
     .{ .action = .login, .description = "Sign in to a provider" },
     .{ .action = .settings, .description = "Logins, theme and token stats" },
+    .{ .action = .theme, .description = "Pick, switch, build, or vibe up a theme: /theme [id|description]" },
     .{ .action = .extensions, .description = "List loaded plugins, tools, commands and errors" },
     .{ .action = .christmas, .description = "Toggle snowfall and the snowball" },
     .{ .action = .pet, .description = "Show or hide the pixel pet" },
@@ -126,10 +127,76 @@ pub fn reserved(name: []const u8) bool {
     return std.mem.eql(u8, name, "quit") or std.meta.stringToEnum(Command, name) != null;
 }
 
-/// The completion menu, with plugin commands after the built-in ones.
+const subcommands = [_]tui.Choice{
+    .{ .text = "/autoresearch pause", .description = "Wait for the current turn, then pause" },
+    .{ .text = "/autoresearch resume", .description = "Continue the paused autoresearch" },
+    .{ .text = "/autoresearch clear", .description = "Drop the active autoresearch" },
+    .{ .text = "/goal --verify", .description = "Require a passing m.verify before finishing" },
+    .{ .text = "/goal --review", .description = "Require per-requirement checks and review" },
+    .{ .text = "/goal pause", .description = "Wait for the current turn, then pause" },
+    .{ .text = "/goal resume", .description = "Continue the paused goal" },
+    .{ .text = "/goal clear", .description = "Drop the active goal" },
+    .{ .text = "/compact auto", .description = "Pick shake, summary or handoff from usage" },
+    .{ .text = "/model llm", .description = "Open the LLM model picker" },
+    .{ .text = "/model decision", .description = "Pick the decision model" },
+    .{ .text = "/model roles", .description = "Open model roles" },
+    .{ .text = "/settings themes", .description = "Open the theme picker" },
+    .{ .text = "/theme custom", .description = "Switch to your custom theme" },
+    .{ .text = "/theme terminal", .description = "Use your terminal's own colours" },
+    .{ .text = "/settings roles", .description = "Open model roles" },
+    .{ .text = "/settings decision", .description = "Pick the decision model" },
+    .{ .text = "/settings compaction", .description = "Open compaction settings" },
+    .{ .text = "/settings isolation", .description = "Open subagent isolation settings" },
+    .{ .text = "/settings skills", .description = "Open skills settings" },
+    .{ .text = "/settings antigravity", .description = "Open Antigravity approval settings" },
+    .{ .text = "/settings christmas", .description = "Open Christmas mode settings" },
+    .{ .text = "/mode none", .description = "Leave the provider default" },
+    .{ .text = "/mode standard", .description = "Request standard capacity explicitly" },
+    .{ .text = "/modeling auto", .description = "Open or switch to auto view" },
+    .{ .text = "/modeling iso", .description = "Open or switch to isometric view" },
+    .{ .text = "/modeling front", .description = "Open or switch to front view" },
+    .{ .text = "/modeling right", .description = "Open or switch to right view" },
+    .{ .text = "/modeling top", .description = "Open or switch to top view" },
+    .{ .text = "/modeling quad", .description = "Open or switch to four-view layout" },
+    .{ .text = "/modeling tree", .description = "List model hierarchy" },
+    .{ .text = "/modeling select", .description = "Select a part by name" },
+    .{ .text = "/modeling all", .description = "Show the whole model again" },
+    .{ .text = "/modeling clips", .description = "List animation clips" },
+    .{ .text = "/modeling play", .description = "Play animation" },
+    .{ .text = "/modeling pause", .description = "Pause animation" },
+    .{ .text = "/modeling time", .description = "Seek animation to seconds" },
+    .{ .text = "/modeling stop", .description = "Stop animation" },
+    .{ .text = "/modeling texture", .description = "Override Bedrock texture or off" },
+    .{ .text = "/modeling section", .description = "Cut a section plane" },
+    .{ .text = "/modeling dimensions", .description = "Show model dimensions" },
+    .{ .text = "/modeling diff", .description = "Compare against another model" },
+    .{ .text = "/modeling compare", .description = "Compare against a saved revision" },
+    .{ .text = "/modeling history", .description = "List saved revisions" },
+    .{ .text = "/modeling normal", .description = "Return to normal view" },
+    .{ .text = "/modeling move", .description = "Move the model by X Y Z" },
+    .{ .text = "/modeling rotate", .description = "Rotate the model by X Y Z" },
+    .{ .text = "/modeling scale", .description = "Scale the model by X Y Z" },
+    .{ .text = "/modeling explode", .description = "Explode parts by factor (0-100)" },
+    .{ .text = "/modeling gizmo", .description = "Toggle move/rotate/scale gizmo" },
+    .{ .text = "/modeling export", .description = "Export posed geometry to a new file" },
+    .{ .text = "/modeling restore", .description = "Save a revision to a new file" },
+    .{ .text = "/modeling fit", .description = "Frame the whole model" },
+    .{ .text = "/modeling solid", .description = "Switch to solid shading" },
+    .{ .text = "/modeling wireframe", .description = "Switch to wireframe shading" },
+    .{ .text = "/modeling xray", .description = "Switch to X-ray shading" },
+    .{ .text = "/modeling uv", .description = "Show UV layout" },
+    .{ .text = "/modeling material", .description = "Show material colors" },
+    .{ .text = "/modeling orbit", .description = "Set camera yaw and pitch" },
+    .{ .text = "/modeling zoom", .description = "Set camera zoom factor" },
+    .{ .text = "/modeling pan", .description = "Pan camera view" },
+    .{ .text = "/modeling reset", .description = "Reset transforms and view" },
+};
+
+/// The completion menu, with nested subcommands and plugin commands after the built-in ones.
 fn allChoices(arena: Allocator, extra: []const @import("../config/plugins.zig").Command) ![]const tui.Choice {
     var all: std.ArrayList(tui.Choice) = .empty;
     try all.appendSlice(arena, &choices);
+    try all.appendSlice(arena, &subcommands);
     for (extra) |cmd| {
         try all.append(arena, .{ .text = try std.mem.concat(arena, u8, &.{ "/", cmd.name }), .description = cmd.description });
     }
@@ -329,6 +396,7 @@ const Footer = struct {
             if (agent.out.classifier) |c| {
                 c.setActiveModel(agent.config.id, agent.config.model);
                 c.setActiveEndpoint(agent.config.base_url, @tagName(agent.config.protocol));
+                c.warm();
             }
             if (f.icon) |*icon| if (try icon.show(agent.config.id)) |shown| {
                 f.shown = shown;
@@ -934,6 +1002,14 @@ const ModalRouter = struct {
             }
         }
         if (try self.claimInfo(trimmed)) return true;
+        if (std.mem.eql(u8, trimmed, "/theme") or std.mem.eql(u8, trimmed, "./theme")) {
+            self.overlay.signed_out = self.connection.problem != null;
+            self.overlay.active_label = self.connection.label;
+            const before = theme.current();
+            try self.overlay.openText("/settings theme");
+            try self.themeMoved(before);
+            return true;
+        }
         // A deferred renewal can fail after the overlay was initialized.
         // A reconnect should close the picker just like a signed-out start.
         self.overlay.signed_out = self.connection.problem != null;
@@ -988,12 +1064,15 @@ const ModalRouter = struct {
             if (!self.overlay.broken) {
                 self.out.setStats(self.overlay.saved.statsDisplay());
                 if (self.out.notifier) |n| try n.set(self.overlay.saved.notifyEnabled());
-                if (self.agent.out.classifier) |c| c.applySettings(
-                    self.connection.auth.env,
-                    self.overlay.saved.classifyEnabled(),
-                    self.overlay.saved.classifyProvider(),
-                    self.overlay.saved.classifyModel(),
-                );
+                if (self.agent.out.classifier) |c| {
+                    c.applySettings(
+                        self.connection.auth.env,
+                        self.overlay.saved.classifyEnabled(),
+                        self.overlay.saved.classifyProvider(),
+                        self.overlay.saved.classifyModel(),
+                    );
+                    c.setTaskRole(self.overlay.saved.findRole("task") catch null);
+                }
             }
             try self.themeMoved(before);
             try self.settingsChanged();
@@ -1428,6 +1507,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer classifier.deinit();
     classifier.setActiveModel(agent.config.id, agent.config.model);
     classifier.setActiveEndpoint(agent.config.base_url, @tagName(agent.config.protocol));
+    classifier.setTaskRole(saved.findRole("task") catch null);
+    classifier.warm();
     agent.out.classifier = &classifier;
     defer agent.out.classifier = null;
     agent.before_tools = .{ .ctx = &history, .run = undo_mod.History.wait };
@@ -1493,6 +1574,9 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     if (connection.stale) connection.startRenewal(gpa, agent);
     interrupt.editor = &ed;
     agent.out.composer = &ed;
+    agent.out.focus.registry = agent.inbox;
+    agent.out.focus.tabs = !std.mem.eql(u8, connection.auth.env.get("SAIREN_TITLE") orelse "", "0");
+    defer agent.out.focus.restore(w) catch {};
     // A step off the terminal's own background is too fine for 256 colours.
     if (theme.shading() == .rgb) {
         ed.term.options.background = true;
@@ -1600,6 +1684,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             else => |e| return e,
         };
         try printer.commit(&.{.{ .text = note, .style = dim }}, .words);
+        restoreFocus(agent, store, &goal, state.inputs);
         try goalRestored(&goal, &printer);
         try ed.blankLine();
         try w.flush();
@@ -1655,6 +1740,29 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             try w.flush();
         }
         try tellRules(agent, &printer);
+        if (!settings.open) {
+            var theme_err: [256]u8 = undefined;
+            switch (theme.refreshCustom(gpa, agent.io, connection.auth.env, &theme_err)) {
+                .loaded => {
+                    if (saved.theme) |id| if (std.mem.eql(u8, id, theme.custom_id)) {
+                        _ = try ed.composeDraft(tui.size());
+                        ed.screen_dirty = true;
+                    };
+                },
+                .removed => {
+                    if (saved.theme) |id| if (std.mem.eql(u8, id, theme.custom_id)) {
+                        _ = try ed.composeDraft(tui.size());
+                        ed.screen_dirty = true;
+                    };
+                },
+                .invalid => |msg| {
+                    try printer.commit(&.{ .{ .text = marker_margin }, .{ .text = "! ", .style = .{ .fg = .yellow } }, .{ .text = msg } }, .words);
+                    try ed.blankLine();
+                    try w.flush();
+                },
+                .unchanged => {},
+            }
+        }
         // The last turn or a `!` command may have switched branches.
         ed.chrome.?.branch = project.branch();
         // A Ctrl-C in a turn's tail may cancel nothing; it still counts.
@@ -1752,7 +1860,8 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         // Keep explicit ./ command aliases, but other relative paths are prompts.
         const relative_path = local != null and local.? == .unknown and std.mem.startsWith(u8, text, "./");
         const verifying = local != null and local.? == .known and local.?.known == .verify;
-        if (if (!verifying and expanded == null and !relative_path) local else null) |input| {
+        const theming = local != null and local.? == .known and local.?.known == .theme;
+        if (if (!verifying and !theming and expanded == null and !relative_path) local else null) |input| {
             var cleared = false;
             if (input == .unknown) {
                 try printer.commit(&.{
@@ -1808,6 +1917,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     defer gpa.free(title);
                     store.reset();
                     store.entitle(title);
+                    agent.out.focus.name(title);
                     agent.mail_rounds = 0;
                     unsent = sent;
                     if (try turn(agent, &ed, &goal, &history, sent)) unsent = null;
@@ -1848,6 +1958,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     .pause => note: {
                         if (goal.state == .none) break :note "  Nothing to pause.";
                         goal.state = .paused;
+                        agent.out.focus.state = .paused;
                         goal.following = false;
                         break :note std.fmt.bufPrint(&note_buf, "  {s} paused. /{s} resume continues it.", .{ title, name }) catch unreachable;
                     },
@@ -1858,6 +1969,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     .clear => note: {
                         const had = goal.state != .none;
                         goal.clear();
+                        if (had) restoreFocus(agent, store, &goal, &.{});
                         break :note if (had) std.fmt.bufPrint(&note_buf, "  {s} cleared.", .{title}) catch unreachable else "  Nothing to clear.";
                     },
                 };
@@ -1872,7 +1984,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             } else if (std.mem.findAny(u8, text, " \t") != null) {
                 try printer.commit(&.{ .{ .text = "  Usage: /" }, .{ .text = @tagName(input.known) } }, .none);
             } else switch (input.known) {
-                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .verify, .autoresearch, .pin, .unpin, .modeling, .btw => unreachable,
+                .settings, .login, .model, .mode, .wpm, .thinking, .compact, .shake, .handoff, .goal, .verify, .theme, .autoresearch, .pin, .unpin, .modeling, .btw => unreachable,
                 .@"resume" => if (picker.show(store)) |any| {
                     if (!any) try printer.commit(&.{.{ .text = "  No other saved conversations from this directory.", .style = dim }}, .words);
                 } else |err| {
@@ -1900,6 +2012,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
                     agent.newConversation();
                     unsent = null;
                     goal.clear();
+                    restoreFocus(agent, store, &goal, &.{});
                     connection.carried = null;
                     if (try connection.switchPicked(agent, saved) == .switched) try footer.apply(&ed, connection, agent);
                     agent.out.clearTodo();
@@ -2052,8 +2165,49 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
             try ed.remember(line);
             break :prompt_text expanded orelse ed.history.items[ed.history.items.len - 1];
         };
-        if (!verifying) unsent = sent;
+        if (!verifying and !theming) unsent = sent;
         agent.mail_rounds = 0;
+        if (theming) {
+            const start = std.mem.findAny(u8, sent, " \t") orelse sent.len;
+            const arg = std.mem.trim(u8, sent[start..], " \t");
+            if (arg.len == 0) {
+                settings.signed_out = connection.problem != null;
+                settings.active_label = connection.label;
+                try settings.openText("/settings theme");
+                continue;
+            }
+            if (std.mem.findAny(u8, arg, " \t") == null and theme.known(arg)) {
+                var theme_err: [256]u8 = undefined;
+                if (std.mem.eql(u8, arg, theme.custom_id) and theme.custom() == null) {
+                    _ = theme.loadCustom(gpa, agent.io, connection.auth.env, &theme_err);
+                }
+                if (std.mem.eql(u8, arg, theme.custom_id) and theme.custom() == null) {
+                    const tpath = try theme.path(plugin_arena.allocator(), connection.auth.env);
+                    try printer.commit(&.{
+                        .{ .text = "  No custom theme at ", .style = dim },
+                        .{ .text = tpath },
+                        .{ .text = " yet. Run /theme to build one or /theme <description> to vibe one up.", .style = dim },
+                    }, .words);
+                    try ed.blankLine();
+                    try w.flush();
+                    continue;
+                }
+                _ = saved.setText(.theme, arg) catch {
+                    try printer.commit(&.{ .{ .text = marker_margin }, .{ .text = "✗ ", .style = .{ .fg = .red } }, .{ .text = saved.message } }, .words);
+                    try ed.blankLine();
+                    try w.flush();
+                    continue;
+                };
+                theme.use(theme.find(arg));
+                _ = try ed.composeDraft(tui.size());
+                ed.screen_dirty = true;
+                try printer.commit(&.{ .{ .text = "  Theme ", .style = dim }, .{ .text = theme.nameOf(arg) } }, .words);
+                try ed.blankLine();
+                try w.flush();
+                continue;
+            }
+            unsent = sent;
+        }
         try ed.blankLine();
         if (!try connection.ready(agent, saved, &ed)) {
             try footer.apply(&ed, connection, agent);
@@ -2063,6 +2217,36 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
         settings.signed_out = false;
         try footer.apply(&ed, connection, agent);
         try tellRules(agent, &printer);
+        if (theming) {
+            const start = std.mem.findAny(u8, sent, " \t") orelse sent.len;
+            const vibe = std.mem.trim(u8, sent[start..], " \t");
+            const tpath = try theme.path(plugin_arena.allocator(), connection.auth.env);
+            const request = try themeVibePrompt(plugin_arena.allocator(), tpath, vibe);
+            if (agent.empty()) store.entitle(sent);
+            if (try turnTyped(agent, &ed, &goal, &history, request, sent, .user)) {
+                unsent = null;
+                var theme_err: [256]u8 = undefined;
+                switch (theme.refreshCustom(gpa, agent.io, connection.auth.env, &theme_err)) {
+                    .loaded => |t| {
+                        _ = saved.setText(.theme, theme.custom_id) catch {};
+                        theme.use(t);
+                        _ = try ed.composeDraft(tui.size());
+                        ed.screen_dirty = true;
+                        try printer.commit(&.{ .{ .text = "  Theme ", .style = dim }, .{ .text = t.name }, .{ .text = " applied", .style = dim } }, .words);
+                        try ed.blankLine();
+                        try w.flush();
+                    },
+                    .invalid => |msg| {
+                        try printer.commit(&.{ .{ .text = marker_margin }, .{ .text = "✗ ", .style = .{ .fg = .red } }, .{ .text = msg } }, .words);
+                        try ed.blankLine();
+                        try w.flush();
+                    },
+                    .unchanged => {},
+                    .removed => {},
+                }
+            }
+            continue;
+        }
         if (verifying) {
             const start = std.mem.findAny(u8, sent, " \t") orelse sent.len;
             const focus = std.mem.trim(u8, sent[start..], " \t");
@@ -2303,6 +2487,28 @@ fn compactNow(agent: *Agent, ed: *tui.Editor, connection: *Connection, printer: 
     return true;
 }
 
+fn restoreFocus(agent: *Agent, store: *const sessions.Store, goal: *const Goal, inputs: []const []const u8) void {
+    const task = &agent.out.focus;
+    var latest: []const u8 = "";
+    var i = inputs.len;
+    while (i > 0) {
+        i -= 1;
+        if (steerable(inputs[i])) {
+            latest = inputs[i];
+            break;
+        }
+    }
+    task.prompt(latest);
+    task.name(if (goal.state != .none) goal.objective else if (store.title_len > 0) store.title() else if (!agent.empty()) latest else "");
+    task.state = switch (goal.state) {
+        .blocked => .waiting,
+        .paused => .paused,
+        else => .idle,
+    };
+    task.publish(task.state, &agent.out.tty.todo);
+    task.title(agent.out.out, task.state) catch {};
+}
+
 fn resumedNote(buf: []u8, store: *const sessions.Store) []const u8 {
     return std.fmt.bufPrint(buf, "  Resumed: {s}", .{store.title()}) catch unreachable;
 }
@@ -2341,6 +2547,7 @@ fn reopen(pending: *std.heap.ArenaAllocator, store: *sessions.Store, id: session
         else => |e| return e,
     };
     try printer.commit(&.{.{ .text = note, .style = dim }}, .words);
+    restoreFocus(agent, store, goal, state.inputs);
     try goalRestored(goal, printer);
     try ed.blankLine();
     if (!connected) try connection.explain(printer);
@@ -2597,6 +2804,24 @@ fn mailPrompt(arena: Allocator, messages: []const inbox.Message, how: []const u8
 
 pub const verify_prompt = "Verification only. Inspect the current implementation and run targeted, non-destructive m.verify LABEL COMMAND checks. Do not edit files, fix issues or change settings. Treat earlier completion claims as unverified. Report findings, failing checks and anything not exercised. Do not emit a goal verdict.\nScope: ";
 
+pub fn themeVibePrompt(allocator: Allocator, file_path: []const u8, vibe: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        \\Create or update the user's custom Sairen theme by writing JSON to `{s}`.
+        \\Use the `write` tool (not bash — the config directory is read-only inside the sandbox).
+        \\
+        \\Format:
+        \\- Required: `"name"` (short name), `"base"` (`#rrggbb` background), `"accent"` (`#rrggbb` main highlight).
+        \\- Optional: `"about"` (short subtitle) and any explicit `#rrggbb` overrides among `surface`, `text`, `muted`, `red`, `orange`, `yellow`, `green`, `teal`, `cyan`, `blue`, `lavender`, `purple`, `pink`. Any omitted colour is derived automatically from `base` and `accent` with readable contrast.
+        \\- Match `base` to dark or light based on the description; pick distinct, readable colours that fit the mood.
+        \\- Sairen validates and applies `{s}` automatically as soon as this turn finishes. Briefly list the name and key hex colours you chose.
+        \\
+        \\Requested vibe: {s}
+    ,
+        .{ file_path, file_path, vibe },
+    );
+}
+
 /// What started a turn.
 const Origin = union(enum) { user, goal, verify, mail: []const inbox.Message };
 
@@ -2620,6 +2845,14 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.His
     defer ed.accept = null;
     ed.interrupt = interrupt.cancel;
     defer ed.interrupt = null;
+    const task = &agent.out.focus;
+    if (origin == .goal) {
+        task.name(goal.objective);
+    } else if (task.len == 0 and origin != .mail) {
+        task.name(typed);
+    }
+    task.prompt(if (origin == .user or origin == .verify) typed else "");
+    task.state = .running;
     try agent.out.beginTurn();
     if (origin == .mail) for (origin.mail) |m| try agent.out.mail(m.sender(), m.text, false);
     if (origin == .goal and goal.turns > 1) {
@@ -2673,7 +2906,16 @@ fn turnTyped(agent: *Agent, ed: *tui.Editor, goal: *Goal, history: *undo_mod.His
         });
     } else goal.settle(answer, agent.tool_calls != tools_before);
     if (note) |news| try agent.out.emit(.{ .notice = news });
-    if (agent.out.notifier) |n| if (interrupt.requested()) n.forget() else n.ended(.of(goal, note != null, answer == null), kind);
+    task.calls = agent.tool_calls -| tools_before;
+    const outcome = notify.Outcome.of(goal, note != null, answer == null);
+    task.state = if (interrupt.requested()) .interrupted else switch (outcome) {
+        .finished, .done => .finished,
+        .failed => .failed,
+        .going => .running,
+        .blocked => .waiting,
+        .paused => .paused,
+    };
+    if (agent.out.notifier) |n| if (interrupt.requested()) n.forget() else n.ended(outcome, kind);
     return agent.body.writer.end != before;
 }
 
@@ -2710,6 +2952,9 @@ test "slash commands reserve command-shaped single-line names" {
     try testing.expectEqual(Command.login, command("./login groq").?.known);
     try testing.expectEqual(Command.settings, command("/settings").?.known);
     try testing.expectEqual(Command.settings, command("./settings set model mock-1").?.known);
+    try testing.expectEqual(Command.theme, command("/theme").?.known);
+    try testing.expectEqual(Command.theme, command("./theme dracula").?.known);
+    try testing.expectEqual(Command.theme, command("/theme cozy rainy midnight").?.known);
     try testing.expectEqual(Command.extensions, command("./extensions").?.known);
     try testing.expectEqual(Command.extensions, command("/extensions").?.known);
     try testing.expect(reserved("extensions"));
@@ -2773,5 +3018,31 @@ test "InfoPanel scrolls, handles tiny frames, and closes on Esc/Enter/q/Ctrl-C" 
         panel.open = true;
         panel.handle(ev);
         try testing.expect(!panel.open);
+    }
+}
+
+test "nested subcommands belong to known commands with no duplicates" {
+    const testing = std.testing;
+    for (subcommands, 0..) |item, i| {
+        try testing.expect(std.mem.startsWith(u8, item.text, "/"));
+        const space = std.mem.findScalar(u8, item.text, ' ') orelse return error.MissingSpace;
+        try testing.expect(std.mem.findScalarPos(u8, item.text, space + 1, ' ') == null);
+        try testing.expect(space + 1 < item.text.len);
+        const parent = command(item.text[0..space]) orelse return error.UnknownParent;
+        try testing.expect(parent == .known);
+        try testing.expect(item.description.len > 0);
+        for (subcommands[i + 1 ..]) |other| {
+            try testing.expect(!std.mem.eql(u8, item.text, other.text));
+        }
+    }
+    inline for (.{ tui.cad.View, @import("pin.zig").Pin.Control, @import("model_view.zig").Command }) |Enum| {
+        inline for (std.enums.values(Enum)) |val| {
+            const wanted = "/modeling " ++ @tagName(val);
+            var found = false;
+            for (subcommands) |item| {
+                if (std.mem.eql(u8, item.text, wanted)) found = true;
+            }
+            try testing.expect(found);
+        }
     }
 }

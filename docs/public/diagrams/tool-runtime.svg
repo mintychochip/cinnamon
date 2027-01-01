@@ -56,5 +56,5 @@
   <text class="small" x="330" y="527">Bubblewrap command boundary</text>
   <rect class="box" x="430" y="476" width="200" height="70" rx="9"/>
   <text class="label" x="530" y="504">m.agent child</text>
-  <text class="small" x="530" y="527">Fresh srn process + workspace</text>
+  <text class="small" x="530" y="527">Fresh cin process + workspace</text>
 </svg>

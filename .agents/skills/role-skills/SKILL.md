@@ -10,7 +10,7 @@ A role skill teaches a subagent something it can't work out quickly itself: this
 
 ## Pick the right place
 
-- **Always true for the role, a few lines:** the role's own prompt (`srn settings role set NAME ... --prompt`). Setting a role replaces all of it, so carry over its model and other options. This is the user's setting; ask before changing it.
+- **Always true for the role, a few lines:** the role's own prompt (`cin settings role set NAME ... --prompt`). Setting a role replaces all of it, so carry over its model and other options. This is the user's setting; ask before changing it.
 - **Needed for some of its work, or has steps:** a role skill, as below.
 - **True for every agent here:** `AGENTS.md`, or a skill without `roles`.
 

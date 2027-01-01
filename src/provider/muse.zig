@@ -148,7 +148,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
             result.retry_reason = "Client stalled";
         }
     } else if (ended.missing()) {
-        result.failure = "the muse command isn't installed; get Muse Code from Meta, then run srn login muse-code";
+        result.failure = "the muse command isn't installed; get Muse Code from Meta, then run cin login muse-code";
     } else if (result.failure == null) {
         result.failure = ended.reason() orelse "muse stopped before the turn was complete";
     }

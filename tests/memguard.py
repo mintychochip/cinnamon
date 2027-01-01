@@ -99,7 +99,7 @@ def run_scripts(binary, root, scripts, extra_env=None, extra_args=None, cwd=None
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve())
     with tempfile.TemporaryDirectory() as root:
         # 1. Fast Tier 1 command runs normally with a tight limit set.
         proc, results, fast_ms = run_scripts(

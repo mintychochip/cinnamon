@@ -4,7 +4,7 @@
 # system extension folders, and a stand-in for pkexec writes to the cover.
 # Usage: tests/browser.sh [google-chrome|chromium|brave-browser] [sairen]
 set -euo pipefail
-browser=${1:-google-chrome} sairen=$(realpath "${2:-zig-out/bin/sairen}")
+browser=${1:-google-chrome} sairen=$(realpath "${2:-zig-out/bin/cin}")
 if [[ -z ${SAIREN_BROWSER_TEST-} ]]; then
   d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
   mkdir -p "$d"/{home,bin,chrome,chromium}

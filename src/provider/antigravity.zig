@@ -25,6 +25,7 @@ const platform = @import("platform");
 const Output = @import("../ui/output.zig").Output;
 const inbox = @import("../agent/inbox.zig");
 const json = @import("../core/json.zig");
+const mcp_serve = @import("../tools/mcp/serve.zig");
 const script = @import("../tools/script.zig");
 const acp_retry = @import("acp_retry.zig");
 const muse = @import("muse.zig");
@@ -43,7 +44,7 @@ pub const Approval = enum { ask, auto, full };
 /// agy's own switch for `full`. It only works at launch.
 pub const approve_all = "--dangerously-skip-permissions";
 
-pub const not_installed = "the agy command isn't installed; get the Antigravity CLI from https://antigravity.google, then run srn login antigravity";
+pub const not_installed = "the agy command isn't installed; get the Antigravity CLI from https://antigravity.google, then run cin login antigravity";
 
 /// `agy` with its output captured, or null if it isn't installed.
 fn capture(arena: Allocator, io: Io, args: []const []const u8) !?std.process.RunResult {
@@ -385,7 +386,8 @@ const Stream = struct {
 pub fn detail(arena: Allocator, cwd: []const u8, params: ?std.json.Value) !?[]const u8 {
     const p = params orelse return null;
     if (string(p, "CommandLine")) |command| return try script.summarizeShell(arena, command);
-    for ([_][]const u8{ "Query", "query", "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "Url", "url", "Description", "description", "Prompt", "prompt", "initial_prompt" }) |field| {
+    if (string(p, "script")) |body| return try script.summarizeShell(arena, body);
+    for ([_][]const u8{ "Query", "query", "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "Url", "url", "objective", "action", "Description", "description", "Prompt", "prompt", "initial_prompt" }) |field| {
         const value = string(p, field) orelse continue;
         const text = try muse.cleanLabel(arena, within(cwd, value)) orelse continue;
         const first = count(p, "StartLine");
@@ -427,6 +429,7 @@ pub fn count(v: std.json.Value, name: []const u8) u64 {
 
 /// The names sairen's rows already know; the rest read well as they are.
 pub fn label(tool: []const u8) []const u8 {
+    if (mcp_serve.normalizeToolName(tool)) |canonical| return canonical;
     const names = [_][2][]const u8{
         .{ "run_command", "bash" },
         .{ "multi_replace_file_content", "edit_file" },
@@ -601,7 +604,11 @@ test "every agy tool says what it was pointed at" {
         .{ "{\"N\":1,\"Selector\":\"#go\",\"toolSummary\":\"Press Go\"}", "Press Go" },
         .{ "{\"N\":1,\"Selector\":\"#go\"}", "#go" },
         .{ "{\"questions\":[{\"question\":\"Which color?\"}]}", "Which color?" },
+        .{ "{\"script\":\"echo hi\"}", "echo hi" },
     }) |case| try testing.expectEqualStrings(case[1], (try detail(arena, "/w", try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{}))).?);
+    try testing.expectEqualStrings("execute", label("mcp__sairen__execute"));
+    try testing.expectEqualStrings("execute", label("sairen_execute"));
+    try testing.expectEqualStrings("goal", label("mcp__sairen__goal"));
     try testing.expect(try detail(arena, "/w", try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"N\":1}", .{})) == null);
 
     var written: Io.Writer.Allocating = .init(arena);

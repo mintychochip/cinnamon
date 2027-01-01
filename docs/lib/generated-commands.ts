@@ -131,6 +131,11 @@ export const commands = [
     "href": "#settings"
   },
   {
+    "name": "theme",
+    "description": "Pick, switch, build, or vibe up a theme: /theme [id|description]",
+    "href": "#theme"
+  },
+  {
     "name": "extensions",
     "description": "List loaded plugins, tools, commands and errors",
     "href": "#extensions"

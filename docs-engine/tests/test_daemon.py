@@ -469,7 +469,7 @@ class SrnFixture(RepoFixture):
         self.addCleanup(os.environ.__setitem__, "PATH", old)
 
     def _srn(self, reply: object, code: int = 0) -> None:
-        fake = self.root / "bin/srn"
+        fake = self.root / "bin/cin"
         fake.write_text(
             f"#!{sys.executable}\nimport sys\n"
             f"open({str(self.calls)!r}, 'a').write(sys.stdin.read() + '\\x00')\n"
@@ -557,11 +557,11 @@ class GapTests(SrnFixture):
         self.cfg.raw["extractors"]["gaps"] = {"roots": ["src"], "ignore": ["src/main.zig", "src/ui/*"]}
         self.cfg.config_path.write_text(json.dumps(self.cfg.raw, indent=2), encoding="utf-8")
         (self.root / "src/export.zig").write_text(
-            '//! Saves a session as a web page.\nconst usage =\n    \\\\usage: srn export [--open]\n;\n', encoding="utf-8"
+            '//! Saves a session as a web page.\nconst usage =\n    \\\\usage: cin export [--open]\n;\n', encoding="utf-8"
         )
 
     def _replies(self, files: list[dict], draft: dict) -> None:
-        fake = self.root / "bin/srn"
+        fake = self.root / "bin/cin"
         fake.write_text(
             f"#!{sys.executable}\nimport sys\ntext = sys.stdin.read()\n"
             f"open({str(self.calls)!r}, 'a').write(text + '\\x00')\n"
@@ -570,7 +570,7 @@ class GapTests(SrnFixture):
         )
         fake.chmod(0o755)
 
-    def _new_page(self, body: str = "## Use\n\nRun `srn export --open`.") -> dict:
+    def _new_page(self, body: str = "## Use\n\nRun `cin export --open`.") -> dict:
         return {"status": "NEW_PAGE", "title": "Export", "description": "Save a session.", "group": "Start", "body": body}
 
     SORTED_NEW = [{"path": "src/export.zig", "verdict": "user", "new_page": "export"}]
@@ -591,7 +591,7 @@ class GapTests(SrnFixture):
         self.assertEqual(len(self._pending()), 1)
         self.assertNotEqual(self._pending()[0]["run_id"], first)
         approve_run(self.cfg, self._pending()[0]["run_id"])
-        self.assertIn("srn export --open", page.read_text())
+        self.assertIn("cin export --open", page.read_text())
         cfg = load_config(self.cfg.config_path, root=self.root)
         self.assertEqual(cfg.pages["export"]["sources"], ["src/export.zig"])
         self.assertIn("export", json.loads(cfg.nav_file.read_text())["pages"])
@@ -619,7 +619,7 @@ class GapTests(SrnFixture):
         self.assertEqual(self._call_count(), calls)
 
     def test_section_draft_survives_other_edits_and_refuses_lost_ones(self) -> None:
-        edit = {"status": "UPDATED", "edits": [{"old": "Use `/help` with", "new": "Run `srn export`.\n\nUse `/help` with"}]}
+        edit = {"status": "UPDATED", "edits": [{"old": "Use `/help` with", "new": "Run `cin export`.\n\nUse `/help` with"}]}
         self._replies([{"path": "src/export.zig", "verdict": "user", "page": "settings"}], edit)
         run_gap_cycle(self.cfg)
         run_id = self._pending()[0]["run_id"]
@@ -632,7 +632,7 @@ class GapTests(SrnFixture):
         self.page.write_text(original + "\nAdded meanwhile.\n", encoding="utf-8")
         approve_run(self.cfg, run_id)
         text = self.page.read_text()
-        self.assertIn("Run `srn export`.", text)
+        self.assertIn("Run `cin export`.", text)
         self.assertIn("Added meanwhile.", text)
 
     def test_invented_flags_are_not_staged(self) -> None:

@@ -16,7 +16,7 @@ import tempfile
 
 def find_binary():
     raw = os.environ.get('SAIREN_BIN') or (
-        sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen'
+        sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin'
     )
     return str(Path(raw).resolve())
 

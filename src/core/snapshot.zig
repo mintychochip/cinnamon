@@ -2099,7 +2099,7 @@ pub fn shown(a: Allocator, path: []const u8) ![]const u8 {
 
 // -- The child ------------------------------------------------------------
 
-/// Snapshots run as `srn --sairen-snapshot PHASE DIR [ENDED]`, because sairen has
+/// Snapshots run as `cin --sairen-snapshot PHASE DIR [ENDED]`, because sairen has
 /// one thread and the first one can take a while. The answer goes to a
 /// file; stdout says why there isn't one.
 pub fn worker(arena: Allocator, io: Io, env: *const Env, out: *Io.Writer, args: []const []const u8) !u8 {

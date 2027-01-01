@@ -8,15 +8,15 @@ description: "Track local token history, inspect remaining provider plan limits,
 ```bash
 /usage               # remaining plan limits
 /context             # what fills the context window
-srn usage            # remaining plan limits in the shell
-srn usage --tokens   # recorded token history
-srn usage --json     # recorded token history as JSON
+cin usage            # remaining plan limits in the shell
+cin usage --tokens   # recorded token history
+cin usage --json     # recorded token history as JSON
 ```
 
 | Command | Network / credentials | Local data |
 | --- | --- | --- |
-| `srn usage --tokens` / `--json` | None (unless `--plans` is passed) | Reads private JSONL logs in `sairen/usage/` |
-| `/usage` / `srn usage` | Queries signed-in providers (11s timeout) | Shares 5-minute cache in `sairen/picks/` |
+| `cin usage --tokens` / `--json` | None (unless `--plans` is passed) | Reads private JSONL logs in `sairen/usage/` |
+| `/usage` / `cin usage` | Queries signed-in providers (11s timeout) | Shares 5-minute cache in `sairen/picks/` |
 | `/context` | Never calls the model; may fetch model list (1.5s timeout) | Estimates breakdown from current session |
 
 ## Token history
@@ -35,7 +35,7 @@ Records live in private JSONL files under the state directory in `sairen/usage/`
 
 ## Plan limits
 
-`/usage` and `srn usage` report what providers say remains on your plans: Claude, ChatGPT, Copilot, and Antigravity sign-ins, OpenCode Go's 5-hour, weekly, and monthly meters, and an OpenRouter key's limit and spending. Add `--plans` to `srn usage --tokens` or `srn usage --json` to include limits alongside history.
+`/usage` and `cin usage` report what providers say remains on your plans: Claude, ChatGPT, Copilot, and Antigravity sign-ins, OpenCode Go's 5-hour, weekly, and monthly meters, and an OpenRouter key's limit and spending. Add `--plans` to `cin usage --tokens` or `cin usage --json` to include limits alongside history.
 
 - Sairen queries providers side by side, waits at most 11 seconds, and caches results for five minutes in `sairen/picks/` under the state directory—shared by every session and by roles set to `auto`.
 - When a provider fails, its last answer stays visible with its age and it is not queried again for a minute.

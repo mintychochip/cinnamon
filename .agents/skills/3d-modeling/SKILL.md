@@ -1,6 +1,6 @@
 ---
 name: 3d-modeling
-description: Use when creating, editing, converting, rendering, measuring, or verifying 3D models and scenes with the native scene3d binary, srn modeling, m.3d, or m.pin (STEP, OBJ, STL, glTF/GLB, USDA, PLY, .blend, Blockbench, VOX).
+description: Use when creating, editing, converting, rendering, measuring, or verifying 3D models and scenes with the native scene3d binary, cin modeling, m.3d, or m.pin (STEP, OBJ, STL, glTF/GLB, USDA, PLY, .blend, Blockbench, VOX).
 ---
 
 # 3D modeling with `scene3d` and `m.3d`
@@ -11,9 +11,9 @@ Use the native Zig tools instead of writing ad-hoc mesh generators or calling Bl
 
 - **Author or evaluate a parametric scene (primitives, edits, modifiers, booleans, animation, shaders, path tracing, PNG renders, multi-format export):**
   - `zig-out/bin/scene3d run CASE.json --out NEW_DIR` (standalone; builds with `zig build scene3d`, or `-Doptimize=ReleaseFast` for path tracing)
-  - `m.3d build CASE.json NEW_DIR` (or `srn modeling build`) — runs the same `scene3d` engine and prints `result.json` on stdout
+  - `m.3d build CASE.json NEW_DIR` (or `cin modeling build`) — runs the same `scene3d` engine and prints `result.json` on stdout
 - **Inspect, measure, verify, diff, section, render, or export an existing design file:**
-  - `m.3d` inside Sairen scripts, or `srn modeling` from a shell (same binary; see [reference.md](reference.md) for all flags and formats)
+  - `m.3d` inside Sairen scripts, or `cin modeling` from a shell (same binary; see [reference.md](reference.md) for all flags and formats)
 - **Create a straight circular STEP ring/band in mm:**
   - `m.3d band INNER_DIAMETER WALL WIDTH NEW.step` (`WALL` is radial thickness, not outer − inner)
 - **Watch a changing model live in the terminal (Ghostty/kitty pixels, else half-blocks):**
@@ -23,12 +23,12 @@ Read [reference.md](reference.md) when authoring `scene3d` JSON ops, choosing ex
 
 ## Workflow
 
-1. **Confirm inputs and build if missing.** Check that `zig-out/bin/sairen` and/or `zig-out/bin/scene3d` exist (`zig build` installs `sairen`; `zig build scene3d` installs `scene3d`).
+1. **Confirm inputs and build if missing.** Check that `zig-out/bin/cin` and/or `zig-out/bin/scene3d` exist (`zig build` installs `sairen`; `zig build scene3d` installs `scene3d`).
 2. **Author the scene JSON (`version: 1`).** Start from the smallest working case (`examples/scene3d/orrery.json` for raster/animation, `examples/scene3d/observatory.json` for path tracing + shaders + compositor, or `tests/scene3d/cases/`). Required top-level keys: `version`, `operations`, `inspect` (may be `[]`). Optional: `exports`, `renders`, `sequences`, `bodies`, `physics`.
 3. **Run into a fresh output directory.**
    - `zig-out/bin/scene3d run job.json --out out-1` (always use a new directory name per iteration)
    - On failure, read stderr JSON `{"error":"...","operation":N}` — `operation` is the 0-based index into `operations`, or `null` outside an operation (deferred evaluation failures still report the originating op index).
-4. **Check geometry and requirements with `m.3d` / `srn modeling`.**
+4. **Check geometry and requirements with `m.3d` / `cin modeling`.**
    - `m.3d inspect FILE` — JSON report: `format`, `units` (`null` when unknown), `skipped_faces`, `objects`, `animations`, `mesh` (bounds, extent, area, volume, edge counts, fingerprint)
    - `m.3d check FILE` — same report, exits `1` when `mesh.volume` is `null` (open or inconsistently wound by exact edge coincidence)
    - `m.3d validate FILE` — checks topology, orientation, and intersections; exits `1` if `passed` is `false`

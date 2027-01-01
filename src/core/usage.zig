@@ -1,4 +1,4 @@
-//! Provider-reported token counts and the `srn usage` report.
+//! Provider-reported token counts and the `cin usage` report.
 //!
 //! Input includes cache reads and writes, and output includes reasoning
 //! where the provider reports those subsets. A missing count stays null:
@@ -524,7 +524,7 @@ pub fn writePlansLive(arena: Allocator, w: *Io.Writer, list: []const plans.Plan,
     return writePlansInner(arena, w, list, now_ms, true, pending);
 }
 
-/// Plain-text plan limits for `srn usage --plans` (no transcript ink bytes).
+/// Plain-text plan limits for `cin usage --plans` (no transcript ink bytes).
 pub fn writePlansText(arena: Allocator, w: *Io.Writer, list: []const plans.Plan, now_ms: i64) !void {
     return writePlansInner(arena, w, list, now_ms, false, null);
 }

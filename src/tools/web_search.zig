@@ -483,9 +483,9 @@ fn isAvailable(e: *const Env, id: ProviderId, explicit: bool) bool {
 fn missingCredMessage(id: ProviderId) []const u8 {
     return switch (id) {
         .perplexity => "Set PERPLEXITY_API_KEY.",
-        .anthropic => "Sign in with `srn login claude`, or set ANTHROPIC_SEARCH_API_KEY / ANTHROPIC_API_KEY.",
-        .codex => "Sign in with `srn login chatgpt`.",
-        .xai => "Set XAI_API_KEY or run `srn login xai`.",
+        .anthropic => "Sign in with `cin login claude`, or set ANTHROPIC_SEARCH_API_KEY / ANTHROPIC_API_KEY.",
+        .codex => "Sign in with `cin login chatgpt`.",
+        .xai => "Set XAI_API_KEY or run `cin login xai`.",
         .exa => "Set EXA_API_KEY.",
         .tavily => "Set TAVILY_API_KEY.",
         .brave => "Set BRAVE_API_KEY.",

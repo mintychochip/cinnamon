@@ -49,30 +49,32 @@ const turn_keep_bytes = 64 * 1024; // capacity kept between served turns
 pub const panic = std.debug.FullPanic(interrupt.panic);
 
 const usage =
-    \\usage: srn [options] [prompt...]
-    \\       srn login [provider] [--manual] [--model NAME]  (--manual prints URL without opening browser)
-    \\       srn login <provider> --api-key - | --api-key-env VAR
-    \\       srn logout <provider> | providers | models [provider]
-    \\       srn usage [--tokens] [--plans] [--json]
-    \\       srn trace analyze [--last N] [--json]
-    \\       srn trace list [--all] [--last N] [--json]
-    \\       srn trace replay [RUN] [--full] [--json]
-    \\       srn trace capture [--redact] [--raw] [--out PATH] <RUN|PATH>
-    \\       srn modes [provider] | thinking [provider]
-    \\       srn extensions | plugins
-    \\       srn acp [--provider ID] [--model NAME] [--thinking LEVEL]
-    \\       srn watch [--no-open]
-    \\       srn browser install | uninstall
-    \\       srn lsp [install [language...]]
-    \\       srn lsp rename [--apply] PATH LINE COLUMN NEW_NAME
-    \\       srn mcp [list [SERVER]] | remove NAME
-    \\       srn mcp add NAME [options] URL | -- COMMAND [ARG...]
+    \\usage: cin [options] [prompt...]
+    \\       cin login [provider] [--manual] [--model NAME]  (--manual prints URL without opening browser)
+    \\       cin login <provider> --api-key - | --api-key-env VAR
+    \\       cin logout <provider> | providers | models [provider]
+    \\       cin usage [--tokens] [--plans] [--json]
+    \\       cin trace analyze [--last N] [--json]
+    \\       cin trace list [--all] [--last N] [--json]
+    \\       cin trace replay [RUN] [--full] [--json]
+    \\       cin trace capture [--redact] [--raw] [--out PATH] <RUN|PATH>
+    \\       cin modes [provider] | thinking [provider]
+    \\       cin extensions | plugins
+    \\       cin acp [--provider ID] [--model NAME] [--thinking LEVEL]
+    \\       cin watch [--no-open]
+    \\       cin browser install | uninstall
+    \\       cin lsp [install [language...]]
+    \\       cin lsp rename [--apply] PATH LINE COLUMN NEW_NAME
+    \\       cin mcp [list [SERVER]] | remove NAME
+    \\       cin mcp add NAME [options] URL | -- COMMAND [ARG...]
+    \\       cin mcp serve [--allow-agent] [--todo-file PATH] [--goal-file PATH]
 ++ "\n       " ++ @import("tools/modeling.zig").usage ++ "\n" ++
-    \\       srn terminal [name]
-    \\       srn inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]
-    \\       srn settings [list] | get <key> | set <key> <value> | unset <key>
-    \\       srn settings trust [list|add|remove]
-    \\       srn settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
+    \\       cin terminal [name]
+    \\       cin inbox [list] | owners PATH | send NAME|ID [TEXT] | send-owner PATH [TEXT]
+    \\       cin settings [list] | get <key> | set <key> <value> | unset <key>
+    \\       cin settings trust [list|add|remove]
+    \\       cin settings role [list] | set <name> [<model>] [options] | unset <name> | reset <name>
+    \\       cin theme [check]
     \\
     \\Opens an interactive session, or answers one prompt and exits when -p or
     \\--json is given or when stdin or stdout is not a terminal.
@@ -95,35 +97,35 @@ const usage =
     \\      --limit-cost USD   the same in dollars, where the model's price is known
     \\      --no-thinking      the same as --thinking off
     \\      --serve            persistent headless JSONL mode on stdin/stdout (implies --no-tools --json)
-    \\      --provider ID      claude, chatgpt, copilot, groq, … (srn providers)
+    \\      --provider ID      claude, chatgpt, copilot, groq, … (cin providers)
     \\  -m, --model NAME       model to use (SAIREN_MODEL)
     \\      --mode MODE        none, standard, or a provider mode
-    \\                         (srn modes [provider], SAIREN_MODE)
+    \\                         (cin modes [provider], SAIREN_MODE)
     \\      --thinking LEVEL   auto, off, low, medium, high, xhigh, max and the
-    \\                         rest, as the model offers them (srn thinking)
+    \\                         rest, as the model offers them (cin thinking)
     \\      --base-url URL     custom endpoint (SAIREN_BASE_URL, key in SAIREN_API_KEY)
     \\      --protocol P       chat, anthropic or responses, for a custom endpoint
     \\  -V, --version          show version and exit
     \\  -h, --help             show this help
     \\
-    \\Run srn providers for sign-in methods and key variables. Claude,
+    \\Run cin providers for sign-in methods and key variables. Claude,
     \\ChatGPT, Copilot and OpenRouter support account sign-in. Hosted providers
     \\have default models. For local servers, choose a model; keys are optional.
-    \\Signing in makes a provider the default. srn settings saves provider,
+    \\Signing in makes a provider the default. cin settings saves provider,
     \\model, endpoint, protocol, isolation and tracing defaults; flags and
     \\environment variables win for one run, and credentials aren't settings.
-    \\srn usage shows remaining plan limits, like /usage in a session.
+    \\cin usage shows remaining plan limits, like /usage in a session.
     \\--tokens or --json shows local token history; add --plans to include limits.
     \\SAIREN_TRACE=0 or trace off in settings turns recording off. Trace analysis shows the 20 most recently
     \\active tasks by default; use --last N to select up to 1000. Trace replay
-    \\shows a timeline of the latest run in this directory, or of RUN from srn
+    \\shows a timeline of the latest run in this directory, or of RUN from cin
     \\trace list, and where it lost time. --full adds scripts and their output,
     \\which can hold secrets. Trace capture exports a run or JSONL trace file
     \\as a redacted JSON fixture (pass --raw to skip redaction, --out PATH to
     \\write atomically).
     \\
     \\Commands the model runs are not confirmed, and not sandboxed without
-    \\--sandbox or srn settings set sandbox on.
+    \\--sandbox or cin settings set sandbox on.
     \\
     \\exit status: 0 done, 1 failed, 2 usage, 3 spending limit, 130 interrupted
     \\
@@ -340,6 +342,11 @@ pub fn main(init: std.process.Init) !u8 {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| try rest.append(arena, arg);
         return settings_mod.run(&saved, rest.items, out, err);
+    };
+    if (first) |word| if (eql(word, "theme")) {
+        const sub = args.next();
+        if (args.next()) |arg| return usageError(err, "unexpected argument {s}", .{arg});
+        return runTheme(arena, io, init.environ_map, sub, out, err);
     };
 
     var a = auth.Auth.init(init.gpa, arena, io, init.environ_map) catch |e| switch (e) {
@@ -646,9 +653,9 @@ pub fn main(init: std.process.Init) !u8 {
         } else {
             try err.print("sairen: {s}\n", .{a.message});
             if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("SAIREN_MODE") == null)
-                try err.writeAll("The mode is saved; clear it with srn settings unset mode.\n");
+                try err.writeAll("The mode is saved; clear it with cin settings unset mode.\n");
             if (a.thinking_rejected and options.choice.thinking == null and init.environ_map.get("SAIREN_THINKING") == null)
-                try err.writeAll("The level is saved; clear it with srn settings unset thinking.\n");
+                try err.writeAll("The level is saved; clear it with cin settings unset thinking.\n");
             try err.flush();
             return 1;
         },
@@ -905,7 +912,7 @@ const HedgeResolver = struct {
         if (!stale) return config;
         const renewable = if (self.auth.store.get(config.id)) |c| c.refresh != null else false;
         if (!renewable) {
-            reason.* = std.fmt.allocPrint(self.auth.arena, "the fallback's {s} sign-in has expired; run srn login {s}", .{ config.id, config.id }) catch "the fallback sign-in has expired";
+            reason.* = std.fmt.allocPrint(self.auth.arena, "the fallback's {s} sign-in has expired; run cin login {s}", .{ config.id, config.id }) catch "the fallback sign-in has expired";
             return null;
         }
         if (self.renewal == null) {
@@ -1186,13 +1193,70 @@ fn missingLogin(err: *Io.Writer, arg: []const u8) !login.Options {
 }
 
 fn usageError(err: *Io.Writer, comptime fmt: []const u8, args: anytype) !u8 {
-    try err.print("sairen: " ++ fmt ++ "\nTry srn --help.\n", args);
+    try err.print("sairen: " ++ fmt ++ "\nTry cin --help.\n", args);
     try err.flush();
     return 2;
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+fn runTheme(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, sub: ?[]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+    const file_path = try theme.path(arena, env);
+    var err_buf: [256]u8 = undefined;
+    const checking = if (sub) |word| blk: {
+        if (eql(word, "check")) break :blk true;
+        return usageError(err, "usage: cin theme [check]", .{});
+    } else false;
+    switch (theme.loadCustomAt(arena, io, file_path, &err_buf)) {
+        .loaded => |t| {
+            if (checking) {
+                try out.print("ok: {s} ({s})\n", .{ t.name, file_path });
+            } else {
+                var hex: [7]u8 = undefined;
+                try out.print("{s} ({s})\n", .{ t.name, theme.custom_id });
+                try out.print("  about:    {s}\n", .{t.about});
+                try out.print("  file:     {s}\n", .{file_path});
+                const pairs = [_]struct { []const u8, u24 }{
+                    .{ "base", t.base },
+                    .{ "surface", t.surface },
+                    .{ "text", t.text },
+                    .{ "muted", t.muted },
+                    .{ "red", t.red },
+                    .{ "orange", t.orange },
+                    .{ "yellow", t.yellow },
+                    .{ "green", t.green },
+                    .{ "teal", t.teal },
+                    .{ "cyan", t.cyan },
+                    .{ "blue", t.blue },
+                    .{ "lavender", t.lavender },
+                    .{ "purple", t.purple },
+                    .{ "pink", t.pink },
+                };
+                for (pairs) |pair| {
+                    try out.print("  {s:<9} {s}\n", .{ pair[0], theme.formatHex(pair[1], &hex) });
+                }
+            }
+            try out.flush();
+            return 0;
+        },
+        .missing => {
+            if (checking) {
+                try err.print("sairen: no custom theme at {s}\n", .{file_path});
+                try err.flush();
+                return 2;
+            }
+            try out.print("No custom theme yet.\nFile: {s}\nRun /theme in sairen to build or vibe up your own.\n", .{file_path});
+            try out.flush();
+            return 0;
+        },
+        .invalid => |msg| {
+            try err.print("sairen: {s} ({s})\n", .{ msg, file_path });
+            try err.flush();
+            return 2;
+        },
+    }
 }
 
 test "panics go through the handler that restores the terminal" {

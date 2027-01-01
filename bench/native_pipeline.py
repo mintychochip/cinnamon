@@ -9,7 +9,7 @@ import tempfile
 import time
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('binary', type=Path, nargs='?', default=Path('zig-out/bin/sairen'))
+parser.add_argument('binary', type=Path, nargs='?', default=Path('zig-out/bin/cin'))
 parser.add_argument('--rounds', type=int, default=9)
 parser.add_argument('--check', action='store_true', help='parity only')
 parser.add_argument("--compare-shells", action="store_true", help="compare portable workloads across installed shells")

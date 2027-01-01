@@ -123,7 +123,7 @@ out=$(zig build test 2>&1) || m.guide 'tests failed' <<<"$out"
 
 ### Choosing an isolation mode
 
-Configure the default workspace for new subagents (including async jobs) under `/settings` -> **Isolation** (or `/settings isolation`), or from the terminal with `srn settings set isolation worktree`. This never moves the main session. Choices are `auto` (default), `worktree`, `vfs`, `snapshot`, and `shared`; explicit flags override the setting for one launch.
+Configure the default workspace for new subagents (including async jobs) under `/settings` -> **Isolation** (or `/settings isolation`), or from the terminal with `cin settings set isolation worktree`. This never moves the main session. Choices are `auto` (default), `worktree`, `vfs`, `snapshot`, and `shared`; explicit flags override the setting for one launch.
 
 In `auto`, non-Git directories are shared. In Git, `auto` prefers a live copy-on-write workspace when Bubblewrap advertises `--overlay-src` and falls back to a detached Git worktree otherwise.
 
@@ -306,8 +306,8 @@ The composer steps through up to 16 numbered questions one at a time. `Esc` skip
 `m.inbox` lets running Sairen agents in any directory exchange messages. Each agent is named after its first prompt (for example, `fix-auth-refresh`), and the model can pick a clearer two- or three-word name plus a short status line. You can use it from any shell too:
 
 ```bash
-srn inbox                                  # who's running, and on what
-srn inbox send fix-auth-refresh "rebase before you build"
+cin inbox                                  # who's running, and on what
+cin inbox send fix-auth-refresh "rebase before you build"
 ```
 
 The list groups agents by folder, with your current folder first:

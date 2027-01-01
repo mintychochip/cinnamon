@@ -1,4 +1,4 @@
-//! `srn --sairen-tool vfs-review ID summary|list|take|destroy|info|checkpoint [NAME]|rollback [NAME]`:
+//! `cin --sairen-tool vfs-review ID summary|list|take|destroy|info|checkpoint [NAME]|rollback [NAME]`:
 //! layer functions as a process of their own, so `/review` can wait for them
 //! without holding up the screen. Nothing the model sees mentions it.
 

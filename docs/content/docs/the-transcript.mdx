@@ -11,7 +11,7 @@ Sairen renders replies, diffs, and tool activity in a structured terminal layout
 
 Replies sit one small step off your terminal's own background, with a clear gap above each heading. Sairen asks the terminal for that colour once at startup so the shade keeps its tint; without an answer, or without `COLORTERM=truecolor`, replies stay plain.
 
-Edits and writes highlight added lines in green and removed lines in red, with a stronger tint on the specific words that changed within a replaced line. Unchanged lines keep your terminal's background. If a narrow row would clip a change, both lines skip ahead to it.
+Edits and writes highlight added lines in green and removed lines in red, with a stronger tint on the specific words that changed within a replaced line. Unchanged lines keep your terminal's background. Between sections of a diff, a label like `… 194 lines` counts the unchanged lines that were skipped. If a narrow row would clip a change, both lines skip ahead to it.
 
 Each prompt has a rail in the composer's frame colour along its left edge. Your messages appear in soft grey with blue file names, while the composer stays plain as you type. The model is asked to bold the single phrase worth seeing if you read nothing else.
 
@@ -36,9 +36,12 @@ Replies render as Markdown across the terminal width, wrapping by words as they 
 | Fence tag | Rendered output |
 | --- | --- |
 | `mermaid` / `mmd` | Terminal flowchart when the fence closes (an `execute` call's optional `mmd` detail can carry the same source) |
-| `chart` | Horizontal [bar chart](./bar-charts.mdx#bar-charts) |
+| `chart` | Horizontal [bar or line chart](./bar-charts.mdx#bar-charts) |
+| `panels` | [Text and charts](./bar-charts.mdx#responsive-panels) in tabs or a two-column grid, with an optional shared switch |
 | `md` / `markdown` | Rendered Markdown with highlighted nested code fences |
 | `log` / `traceback` | Diagnostic colours matching failed tool output |
+
+With mouse reporting on, click a panel tab or shared switch to change views. If the panel does not fit, Sairen shows its source instead.
 
 Code fences highlight keywords, types, strings, and comments for common languages—from Go, Odin, Zig, Rust, and C to Python, TypeScript, SQL, and HTML. See `src/tui/languages.zig` for the full list; adding a language is one entry there. In Ghostty and Kitty, the fence label shows the language's colour icon from `src/tui/language_icons.zig`; other terminals and languages without an icon show the language name.
 

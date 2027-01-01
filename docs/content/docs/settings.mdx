@@ -5,7 +5,7 @@ description: "Configure models, themes, compaction, spending limits, roles, hedg
 
 <a id="settings" className="command-anchor" />
 
-Configure Sairen interactively with `/model` and `/settings`, or from the shell with `srn settings`. Most settings persist in `settings.json`, and selected options can be overridden for a single run with flags or environment variables.
+Configure Sairen interactively with `/model` and `/settings`, or from the shell with `cin settings`. Most settings persist in `settings.json`, and selected options can be overridden for a single run with flags or environment variables.
 
 ## Where settings live
 
@@ -14,10 +14,10 @@ Configure Sairen interactively with `/model` and `/settings`, or from the shell 
 | Default model & provider | `/model` | `provider`, `model`, `base-url`, `protocol` | `SAIREN_PROVIDER`, `SAIREN_MODEL`, `SAIREN_BASE_URL` |
 | Speed mode & thinking | `/settings`, `/mode`, Shift-Tab | `mode`, `thinking` | `SAIREN_MODE`, `SAIREN_THINKING` |
 | Decision model | `/model decision`, `/settings decider` | `decider` | `SAIREN_DECIDER` |
-| Subagent roles | `/model roles`, `/settings roles` | `srn settings role ...` | `m.agent --role`, `--provider`, `--model`, `--thinking` |
+| Subagent roles | `/model roles`, `/settings roles` | `cin settings role ...` | `m.agent --role`, `--provider`, `--model`, `--thinking` |
 | Compaction | `./settings compaction` | `compaction` | — |
 | Skills visibility | `/settings skills` | `skills` | `SAIREN_SKILLS` |
-| Theme | `/settings theme` | `theme` | — |
+| Theme | `/theme`, `/settings theme` | `theme`, `cin theme [check]` | — |
 | Token stats & context meter | `/settings` → **Token stats** | `stats`, `stats-*` | — |
 | Desktop notifications | `/settings` → **Notifications** | `notify` | — |
 | Sandbox & isolation | `/settings` | `sandbox`, `sandbox-network`, `isolation` | `--sandbox`, `--sandbox-network`, `--no-sandbox` |
@@ -52,7 +52,7 @@ Sign-in and catalog requests do not block a running turn—its output keeps stre
 
 ## Compaction
 
-Open **Compaction** with `./settings compaction` or by searching for `context` in `/settings`. Use **↑/↓** and press **Enter** to save, or run `srn settings set compaction auto` from the shell.
+Open **Compaction** with `./settings compaction` or by searching for `context` in `/settings`. Use **↑/↓** and press **Enter** to save, or run `cin settings set compaction auto` from the shell.
 
 | Method | Behavior at 80% of a known context window |
 | --- | --- |
@@ -74,17 +74,32 @@ If a provider rejects a request as too long, Sairen trims all tool output, summa
 
 ## Themes
 
-The **Theme** row (or `/settings theme`) offers:
+Run `/theme` (or `/settings theme`) to open the theme picker, `/theme dracula` to switch directly, or `/theme cozy rainy Tokyo midnight` to ask the model to craft a custom palette and apply it as soon as the turn finishes. The picker offers:
 
 - **Dark:** Catppuccin Mocha, Dracula, Tokyo Night, Nord, Rosé Pine, Gruvbox Dark, One Dark, Solarized Dark
 - **Light:** Catppuccin Latte, Solarized Light
+- **Custom:** Your own palette from `theme.json`, plus **Create your own…** to build one step by step (**Name** → **Base** → **Accent**) with a live preview
 - **Default:** Terminal (leaves colours to your terminal)
 
 Use arrow keys to preview a theme live on the session itself—including the transcript above the panel, the panel itself, and a sample transcript beside it. Nothing is saved while browsing: **Enter** saves the choice, **Esc** immediately restores the saved colours, and closing the panel returns the freed rows to the transcript. Older scrollback keeps the colours it was printed with.
 
 A theme is a full palette: the composer, syntax highlighting, links, diffs, usage charts, and the rail beside your prompts all shift together. Replies and diffs get matching shading while the rest of the transcript keeps your terminal's own background (which is why the two light schemes expect a light terminal, and why provider logos and diagrams keep their own colours).
 
-From the shell, run `srn settings set theme dracula` (or `terminal` to hand colours back). Headless text and JSON output never change.
+### Custom theme file
+
+Custom themes live in `theme.json` in the same configuration directory as `settings.json` (respecting `SAIREN_CONFIG_DIR` and `XDG_CONFIG_HOME`). Only `base` and `accent` are required; missing hues are derived automatically with readable contrast:
+
+```json
+{
+  "name": "Midnight Plum",
+  "base": "#1a1026",
+  "accent": "#d9a7ff"
+}
+```
+
+You can also set `"about"` and override any of `surface`, `text`, `muted`, `red`, `orange`, `yellow`, `green`, `teal`, `cyan`, `blue`, `lavender`, `purple`, or `pink` with `#rrggbb` (or `#rgb`) hex values. Edits to `theme.json` are detected and applied automatically while `"theme"` is set to `custom`.
+
+From the shell, run `cin settings set theme dracula` (or `custom`, or `terminal` to hand colours back). Use `cin theme` to print the resolved custom palette and `cin theme check` to validate `theme.json` (exit status 2 when missing or invalid). Headless text and JSON output never change.
 
 ## Token stats and context
 
@@ -95,7 +110,7 @@ File headers such as `Edit src/ui/output.zig  +1 -1` show the model request's us
 - **Limit lookup:** Looked up in the background after the first reply, once per connection, so a session without prompts never requests it and the fill may appear a prompt after a very short first turn. If the provider lists no limit, the edge stays bare. Task progress shares the edge in cyan, keeping a tick in the frame's colour at the end of the context fill so a two-thirds-done task list doesn't hide a one-third-full context.
 - **Subagents:** Each running row shows its context fill as of its latest reply (such as `ctx 17%`, or `ctx 34k` if no limit is listed). Chat endpoints report this only while tracing is on, and terminals narrower than 54 columns omit it.
 
-Open **Token stats** in `/settings` to toggle input, output, rate, file headers, composer total, or the context meter independently. The master switch hides all of them without losing your individual choices. They are on by default and appear only in interactive chat. From the shell, use `srn settings set stats off` for the master switch or `srn settings set stats-rate off` to hide just the rate.
+Open **Token stats** in `/settings` to toggle input, output, rate, file headers, composer total, or the context meter independently. The master switch hides all of them without losing your individual choices. They are on by default and appear only in interactive chat. From the shell, use `cin settings set stats off` for the master switch or `cin settings set stats-rate off` to hide just the rate.
 
 ## Desktop notifications
 
@@ -107,19 +122,19 @@ Notifications travel through the terminal, so they work over SSH, provided your 
 - **Other terminals:** notification plus a terminal bell.
 - **tmux:** requires `set -g focus-events on`; `set -g allow-passthrough on` passes the notification through (otherwise you get tmux's bell).
 
-Press **Enter** on the **Notifications** row or run `srn settings set notify off` to disable them. Notifications are on by default and apply only to interactive sessions.
+Press **Enter** on the **Notifications** row or run `cin settings set notify off` to disable them. Notifications are on by default and apply only to interactive sessions.
 
 ## Shell settings
 
-Run `srn settings` to print effective defaults and where each value came from. For example, to switch to Groq, set a model, and verify it:
+Run `cin settings` to print effective defaults and where each value came from. For example, to switch to Groq, set a model, and verify it:
 
 ```bash
-srn settings set provider groq
-srn settings set model openai/gpt-oss-120b
-srn settings get model
+cin settings set provider groq
+cin settings set model openai/gpt-oss-120b
+cin settings get model
 ```
 
-You can also remove a saved model (`srn settings unset model`) or disable tracing (`srn settings set trace off`).
+You can also remove a saved model (`cin settings unset model`) or disable tracing (`cin settings set trace off`).
 
 ### Settings key reference
 
@@ -129,7 +144,7 @@ You can also remove a saved model (`srn settings unset model`) or disable tracin
 | `mode`, `thinking` | Speed mode and thinking level |
 | `decider` | See [decision models](./settings.mdx#decision-models) |
 | `trace`, `notify`, `secrets`, `sandbox`, `sandbox-network`, `pet` | `on` or `off` |
-| `theme` | Theme name or `terminal` |
+| `theme` | Theme name, `custom`, or `terminal` |
 | `christmas` | `auto`, `on`, or `off` |
 | `stats`, `stats-input`, `stats-output`, `stats-rate`, `stats-headers`, `stats-footer`, `stats-context` | `on` or `off` |
 | `isolation` | `auto`, `worktree`, `vfs`, `snapshot`, or `shared` |
@@ -151,7 +166,7 @@ Flags and these environment variables override saved settings for one run:
 - `SAIREN_SKILLS`, `SAIREN_TRACE`
 - `SAIREN_CLASSIFY`, `SAIREN_CLASSIFY_PROVIDER`, `SAIREN_CLASSIFY_MODEL`
 
-Choosing a provider or endpoint for one run inherits nothing saved, including the model—which is also why subagents keep their parent's exact provider and model unless a role says otherwise. `srn models` without a provider and the active marker in `srn providers` follow the same selection as a normal run.
+Choosing a provider or endpoint for one run inherits nothing saved, including the model—which is also why subagents keep their parent's exact provider and model unless a role says otherwise. `cin models` without a provider and the active marker in `cin providers` follow the same selection as a normal run.
 
 ## Spending limits
 
@@ -159,12 +174,12 @@ Choosing a provider or endpoint for one run inherits nothing saved, including th
 
 | Scope | Example |
 | --- | --- |
-| One run, in tokens | `srn --limit-tokens 500k -p "fix the failing tests"` |
-| One run, in dollars (OpenRouter or OpenCode Go) | `srn --limit-cost 2.50 --json "update the docs"` |
-| Every such run | `srn settings set limit-tokens 2m` |
-| Ignore a saved token limit once | `srn --limit-tokens none -p "..."` |
+| One run, in tokens | `cin --limit-tokens 500k -p "fix the failing tests"` |
+| One run, in dollars (OpenRouter or OpenCode Go) | `cin --limit-cost 2.50 --json "update the docs"` |
+| Every such run | `cin settings set limit-tokens 2m` |
+| Ignore a saved token limit once | `cin --limit-tokens none -p "..."` |
 
-There is no limit by default. One total covers the entire run: every reply, compaction summary, and subagent across any workspace, attempt, fork, background job, or `m.term` terminal. It works with tracing off. A subagent cannot raise the limit, though a `srn` started by a script can set a smaller one with the same flags. As with everything a script does, this is bookkeeping rather than a sandbox.
+There is no limit by default. One total covers the entire run: every reply, compaction summary, and subagent across any workspace, attempt, fork, background job, or `m.term` terminal. It works with tracing off. A subagent cannot raise the limit, though a `cin` started by a script can set a smaller one with the same flags. As with everything a script does, this is bookkeeping rather than a sandbox.
 
 Sairen checks the total before each request. **A request already in flight can go past the limit**, and so can one from each subagent running at the time, because its size is known only when it ends. Nothing is killed: a script runs to completion, and any `m.agent` or `m.web_search` it starts afterward fails.
 
@@ -173,13 +188,13 @@ Sairen checks the total before each request. **A request already in flight can g
 
 Changed files stay on disk, but a headless conversation isn't saved—run again with a higher limit to continue.
 
-A `/goal` pauses instead, and `/goal resume` grants the same allowance again once it's used up. `/goal` shows what it has spent. In an interactive session, the limit applies only to turns taken while a goal or `/autoresearch` is active, not ordinary turns. `srn acp` accepts the same flags. After `/reload`, a goal's counter starts over.
+A `/goal` pauses instead, and `/goal resume` grants the same allowance again once it's used up. `/goal` shows what it has spent. In an interactive session, the limit applies only to turns taken while a goal or `/autoresearch` is active, not ordinary turns. `cin acp` accepts the same flags. After `/reload`, a goal's counter starts over.
 
 ## How spending is counted
 
 Tokens are input plus output as the provider reports them, cache reads included. When a provider reports nothing or zero, or when a request fails or is interrupted after being sent, four bytes count as a token, an image counts as at most 1,600, and the message says "about". Refused requests (such as rate limits) do not count.
 
-Some usage still goes uncounted: a request whose process is killed outright (as `--attempt-timeout` does), a web search that reports no usage, and a `srn` typed into a program (such as a nested shell or SSH) that was already running in a terminal older than the limit. Once a run ends, a `srn` in a terminal it left open refuses to start until you unset `SAIREN_SPENDING` there.
+Some usage still goes uncounted: a request whose process is killed outright (as `--attempt-timeout` does), a web search that reports no usage, and a `cin` typed into a program (such as a nested shell or SSH) that was already running in a terminal older than the limit. Once a run ends, a `cin` in a terminal it left open refuses to start until you unset `SAIREN_SPENDING` there.
 
 The running total is a small file in `/tmp`. The last process using it removes it, and if all of them were killed, the next start with a limit cleans it up.
 
@@ -199,18 +214,18 @@ A cost limit needs a known price, and Sairen never guesses one. Only OpenRouter 
 - `review` for finding bugs
 - `scout` for finding things in the code
 
-List roles with `srn settings role` (`default` appears first). Add a custom role or override a built-in one:
+List roles with `cin settings role` (`default` appears first). Add a custom role or override a built-in one:
 
 ```bash
 # Add a custom role
-srn settings role set fast MODEL --description "simple lookups"
+cin settings role set fast MODEL --description "simple lookups"
 
 # Replace the built-in review role
-srn settings role set review MODEL --provider claude --description "reviewing diffs" \
+cin settings role set review MODEL --provider claude --description "reviewing diffs" \
   --prompt "Report only real bugs, with file and line."
 ```
 
-`srn settings role unset fast` turns off `fast`. For built-in roles, `role unset` turns the role off and `role reset` restores its original definition.
+`cin settings role unset fast` turns off `fast`. For built-in roles, `role unset` turns the role off and `role reset` restores its original definition.
 
 `default` is not stored alongside other roles, and `role set default` says so. The `provider` or `base-url`, `model`, `mode`, and `thinking` keys above *are* `default`, because startup has to move them as one choice (a second copy could send a model to an endpoint it doesn't belong to). Naming it via `m.agent --role default` works and changes nothing, since a subagent without a role already keeps its parent's exact selection.
 
@@ -227,7 +242,7 @@ Changes to `default` apply on the next start; other role changes apply to the ne
 Omit the model and Sairen picks one from what the role says it does:
 
 ```bash
-srn settings role set task --prompt "Small, well-specified edits. Be quick."
+cin settings role set task --prompt "Small, well-specified edits. Be quick."
 ```
 
 Sairen first judges whether the work is light or requires careful reasoning. The configured decision model makes that call from the role's description (or its prompt)—OpenCode Go's `jev-1.16` when signed in—and a word list takes over when there is no decision model or it is unsure.
@@ -236,7 +251,7 @@ Then Sairen ranks every model listed by your signed-in providers by name: size w
 
 A ranking is cached for a day when judged by a decision model and an hour when judged by the word list, or until the role or your providers change. An incomplete catalog reduces that to five minutes.
 
-With multiple candidates, Sairen chooses the first whose plan is under 80% used, or the least used if all are at or above 80%. It checks fresh plan data for Claude, ChatGPT, Antigravity, and OpenCode Go; providers without fresh data count as having room. `srn watch` shows how the pick was made. If no listed model suits, the subagent runs on its parent's model and its row says so. Pass `--provider` to restrict the choice to one provider.
+With multiple candidates, Sairen chooses the first whose plan is under 80% used, or the least used if all are at or above 80%. It checks fresh plan data for Claude, ChatGPT, Antigravity, and OpenCode Go; providers without fresh data count as having room. `cin watch` shows how the pick was made. If no listed model suits, the subagent runs on its parent's model and its row says so. Pass `--provider` to restrict the choice to one provider.
 
 ## Role instructions and overrides
 
@@ -264,12 +279,12 @@ Hedging is **off by default**, because it spends money to save time. When a requ
 To use a fixed Groq model as the fallback:
 
 ```bash
-srn settings role set fast MODEL --provider groq
-srn settings set hedge-role fast
-srn settings set hedge on
+cin settings role set fast MODEL --provider groq
+cin settings set hedge-role fast
+cin settings set hedge on
 ```
 
-Optional: `srn settings set hedge-after 8s` restores the default threshold.
+Optional: `cin settings set hedge-after 8s` restores the default threshold.
 
 The fallback is a [model role](./settings.mdx#model-roles), so it carries its own provider, mode, and thinking (a role without `--provider` runs on the endpoint already in use). It needs a fixed model rather than `auto`, and both settings must be present: the switch alone does nothing, and neither does a role nobody enabled. These are shell settings, like spending limits, read when Sairen starts.
 
@@ -283,7 +298,7 @@ Eight seconds is well past a normal first token (including thinking blocks) and 
 
 [Spending limits](./settings.mdx#spending-limits) bound hedging: the total is rechecked at the threshold (in case other agents spent it meanwhile), an unpriced fallback is skipped under a cost limit, and both requests count (estimated where a provider reported nothing). Cancelling closes the loser's connection, though a provider may still charge for input it already accepted.
 
-The winner streams live in the terminal, over `srn acp`, in `-p` and `--json`, and in subagents. Nothing from the loser reaches the transcript, history, or a tool call, and the next request returns to your primary model. Reasoning stays signed to the model that produced it in both directions, so the fallback receives the conversation without it and history keeps only the winner's text and calls. A secrets-scrubbed request is scrubbed for the fallback too.
+The winner streams live in the terminal, over `cin acp`, in `-p` and `--json`, and in subagents. Nothing from the loser reaches the transcript, history, or a tool call, and the next request returns to your primary model. Reasoning stays signed to the model that produced it in both directions, so the fallback receives the conversation without it and history keeps only the winner's text and calls. A secrets-scrubbed request is scrubbed for the fallback too.
 
 ## When hedging doesn't apply
 
@@ -295,7 +310,7 @@ The winner streams live in the terminal, over `srn acp`, in `-p` and `--json`, a
 
 ## Watching it happen
 
-Run `srn watch` to open the live dashboard in your browser, or `srn watch --no-open` to print its address instead.
+Run `cin watch` to open the live dashboard in your browser, or `cin watch --no-open` to print its address instead.
 
 It shows each subagent as it runs—how its role was judged, the ranked models and winning pick, then its commands and result—plus every `m.decide` answer with its probabilities. Leave it running while using Sairen in another terminal; it observes every session sharing its state directory from the moment it starts. It listens on localhost only at an address with a random token, and keeps everything in memory.
 
@@ -306,11 +321,11 @@ In interactive chat, hovering or clicking any `Execute` row opens its full scrip
 To label with a cheaper model, set its provider and model:
 
 ```bash
-srn settings set classify-provider groq
-srn settings set classify-model MODEL
+cin settings set classify-provider groq
+cin settings set classify-model MODEL
 ```
 
-To disable classification by default, run `srn settings set classify off`.
+To disable classification by default, run `cin settings set classify off`.
 
 Muse Code, Antigravity, and Mistral Vibe cannot run the classifier. On those sessions, unless you've set `classify-provider`, Sairen tries a signed-in chat provider instead—starting with OpenCode Go, then Groq. This can send script excerpts and output tails to a different provider; set `classify-provider` to pick one explicitly, or turn classification off. If no compatible provider is available or the classifier fails repeatedly, it stops with a notice.
 
@@ -322,7 +337,7 @@ Decision ("System One") models such as Jev and Laya answer a typed question with
 
 By default (`auto`), Sairen uses OpenCode Go's `jev-1.16` when you're signed in to OpenCode Go—to judge model roles and to give scripts `m.decide`, so the model can sort or branch without spending a turn. Without one, roles fall back to the word list and `m.decide` is not offered. A local `laya-serve` is no longer probed automatically.
 
-From the shell, run `srn settings set decider VALUE` with one of these values:
+From the shell, run `cin settings set decider VALUE` with one of these values:
 
 | Value | Decision model or service |
 | --- | --- |

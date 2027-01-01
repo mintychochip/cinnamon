@@ -2,7 +2,7 @@
 # Linux integration test; requires Bubblewrap with overlay support.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export __sairen_exe=$(realpath -e -- "${1:-zig-out/bin/sairen}")
+export __sairen_exe=$(realpath -e -- "${1:-zig-out/bin/cin}")
 [[ -x $__sairen_exe ]]
 source src/tools/workspace.bash
 source src/tools/vfs.bash

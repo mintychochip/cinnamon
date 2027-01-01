@@ -446,17 +446,17 @@ pub const Auth = struct {
     fn resolveBase(a: *Auth, choice: Choice) !Config {
         const wanted_model = choice.model orelse a.env.get("SAIREN_MODEL");
         if (choice.base_url orelse a.env.get("SAIREN_BASE_URL")) |url| {
-            if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run srn settings set model NAME", .{}), a.env.get("SAIREN_API_KEY"), false);
+            if (choice.provider == null) return a.config("custom", choice.protocol orelse .chat, std.mem.trimEnd(u8, url, "/"), wanted_model orelse return a.fail("no model for the custom endpoint: pass --model or run cin settings set model NAME", .{}), a.env.get("SAIREN_API_KEY"), false);
         }
         var def: *const Definition = undefined;
         if (choice.provider orelse a.env.get("SAIREN_PROVIDER")) |id| {
-            def = find(id) orelse return a.fail("unknown provider \"{s}\"; run srn providers", .{id});
+            def = find(id) orelse return a.fail("unknown provider \"{s}\"; run cin providers", .{id});
         } else if (a.store.default_provider) |id| {
             def = find(id) orelse return a.fail("saved default \"{s}\" is not a provider", .{id});
         } else {
             def = for (&catalog) |*d| {
                 if (d.env_key) |k| if (a.env.get(k) != null) break d;
-            } else return a.fail("no provider yet: run srn login", .{});
+            } else return a.fail("no provider yet: run cin login", .{});
         }
         return a.resolveDefinition(def, wanted_model, choice.base_url);
     }
@@ -497,17 +497,17 @@ pub const Auth = struct {
         if (key == null and def.kind != .local) {
             if (def.env_key) |k| key = a.env.get(k);
         }
-        if (key == null and def.kind != .local) return a.fail("not signed in to {s}: run srn login {s}", .{ def.name, def.id });
+        if (key == null and def.kind != .local) return a.fail("not signed in to {s}: run cin login {s}", .{ def.name, def.id });
         _ = &credential;
         const model = wanted_model orelse (if (credential) |c| c.model else null) orelse def.default_model orelse
-            return a.fail("no model for {s}: pass --model, or run srn models {s}", .{ def.id, def.id });
+            return a.fail("no model for {s}: pass --model, or run cin models {s}", .{ def.id, def.id });
         var cfg = try a.config(def.id, def.protocol, std.mem.trimEnd(u8, base, "/"), model, key, oauth);
         cfg.session_header = def.session_header;
         if (std.mem.eql(u8, def.id, "xai") and std.mem.eql(u8, cfg.endpoint, "https://api.x.ai/v1/chat/completions") and
             !std.mem.eql(u8, a.env.get("SAIREN_PROMPT_CACHE_KEY") orelse "1", "0"))
             cfg.session_header = "x-grok-conv-id";
         if (def.kind == .chatgpt) {
-            const account = (credential orelse return a.fail("run srn login chatgpt", .{})).account_id orelse
+            const account = (credential orelse return a.fail("run cin login chatgpt", .{})).account_id orelse
                 return a.fail("the ChatGPT sign-in has no account id; log in again", .{});
             cfg.endpoint = try std.fmt.allocPrint(a.arena, "{s}/codex/responses", .{std.mem.trimEnd(u8, base, "/")});
             cfg.models_url = try std.fmt.allocPrint(a.arena, "{s}/codex/models?client_version=1.0.0", .{std.mem.trimEnd(u8, base, "/")});
@@ -637,11 +637,11 @@ pub const Auth = struct {
         defer lock.close(a.io);
         try a.store.load(a.arena, a.io);
         const c = a.store.get(def.id) orelse
-            return a.fail("the {s} sign-in expired; run srn login {s}", .{ def.id, def.id });
+            return a.fail("the {s} sign-in expired; run cin login {s}", .{ def.id, def.id });
         if (!std.mem.eql(u8, c.type, "oauth") or c.expires == 0 or c.expires > a.now() + 60) return c;
-        const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run srn login {s}", .{ def.id, def.id });
+        const refresh = c.refresh orelse return a.fail("the {s} sign-in expired; run cin login {s}", .{ def.id, def.id });
         a.refreshTokens(def, c, refresh) catch |err| switch (err) {
-            error.Auth => return a.fail("couldn't refresh the {s} sign-in ({s}); run srn login {s}", .{ def.id, a.message, def.id }),
+            error.Auth => return a.fail("couldn't refresh the {s} sign-in ({s}); run cin login {s}", .{ def.id, a.message, def.id }),
             else => |e| return e,
         };
         try a.store.save(a.arena, a.io);

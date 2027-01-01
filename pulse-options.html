@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sairen · 30 agent motions</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 24px 40px;
+    background: #141210; color: #ece5dc;
+    font: 15px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  h1 { font-size: 20px; margin: 0 0 6px; font-weight: 700; }
+  .note { color: #b8ab9a; max-width: 72ch; margin: 0 0 24px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 18px; max-width: 1120px; }
+  section { border: 1px solid #3a332b; padding: 16px; background: #1b1815; }
+  h2 { font-size: 15px; margin: 0 0 4px; }
+  h2 .tag { color: #e8825f; }
+  .desc { color: #b8ab9a; font-size: 13px; margin: 0 0 12px; min-height: 3em; }
+  .big { display: block; width: 180px; height: 180px; margin: 0 auto 14px; }
+  .row {
+    display: flex; align-items: center; gap: 2px;
+    border-top: 1px solid #3a332b; padding-top: 10px; font-size: 13px;
+  }
+  .row svg { width: 30px; height: 30px; flex: none; }
+  .row .task { color: #ece5dc; }
+  .rowlabel { color: #8d8073; font-size: 11px; margin-top: 6px; }
+  footer { color: #8d8073; font-size: 13px; margin-top: 24px; max-width: 72ch; }
+  body { max-width: 1168px; margin: auto; }
+  button, summary { cursor: pointer; color: #f4a384; font: inherit; }
+  button { float: right; background: #251e19; border: 1px solid #644637; border-radius: 20px; padding: 6px 16px; }
+  details { margin-top: 24px; }
+  summary { margin-bottom: 16px; }
+  section { border-radius: 14px; }
+  .big { width: 150px; height: 150px; }
+  .desc { min-height: 4.5em; }
+  @media (min-width: 600px) and (max-width: 1100px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+  #fresh { display: block; }
+  .set { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,164px),1fr)); gap:10px; }
+  .set button { float:none; text-align:left; border-radius:12px; padding:12px; background:#1b1815; border-color:#39312a; font-size:13px; color:#ece5dc; }
+  .set button:hover, .set button[aria-pressed=true] { border-color:#e8825f; background:#2b201a; }
+  .set small, .set .row { color:#b8ab9a; font-size:11px; }
+  .set .row { padding-top:6px; min-height:40px; }
+  .set .row svg { width:24px; height:24px; }
+  .set .big { width:84px; height:84px; margin:6px auto 12px; }
+  #fresh h2 { margin:24px 0 10px; font-size:12px; letter-spacing:.1em; text-transform:uppercase; color:#baaa9b; }
+  #stage { position:sticky; top:0; z-index:1; display:flex; align-items:center; gap:8px; background:#201b17; padding:12px; border:1px solid #49382d; border-radius:12px; font-size:14px; }
+  #stage svg { width:44px; flex:none; }
+  #stage button { font-size:12px; padding:6px 10px; }
+  #cycle { margin-left:auto; }
+  @media(max-width:540px) { body { padding:16px 10px; } #stage { flex-wrap:wrap; } #status { width:calc(100% - 60px); } .set { grid-template-columns:repeat(2,minmax(0,1fr)); } .set button { padding:8px; overflow-wrap:anywhere; } }
+</style>
+</head>
+<body>
+<h1>Agent motion · 30 actions</h1>
+<p class="note">Pick a card to hold that action in the task bar. Choose Auto to watch a full run. Each small preview uses the terminal’s 40 ms frame step.</p>
+<div id="stage"><svg viewBox="0 0 640 640" aria-hidden="true"></svg><span id="status"></span><button id="cycle">Auto</button><button id="toggle">Pause</button></div>
+<div class="grid" id="fresh"></div>
+<details><summary>Compare with the original orbit and A–C</summary>
+<div class="grid" id="grid"></div></details>
+
+<script>
+"use strict";
+const SVGNS = "http://www.w3.org/2000/svg";
+const STEP_MS = 40;
+const TAU = Math.PI * 2;
+
+// Draw on a 24-unit grid. Each motion takes a phase in radians.
+const {sin,cos,abs,PI} = Math;
+const wave = t => (1-cos(t))/2;
+const dot = (x,y,r=1.5,o=1) => `<circle cx="${x}" cy="${y}" r="${r}" opacity="${o}"/>`;
+const ring = (x,y,r,w=2) => `<circle cx="${x}" cy="${y}" r="${r}" fill="none" stroke="currentColor" stroke-width="${w}"/>`;
+const path = (d,w=2,o=1) => `<path d="${d}" fill="none" stroke="currentColor" stroke-width="${w}" opacity="${o}"/>`;
+const move = (x,y,art) => `<g transform="translate(${x} ${y})">${art}</g>`;
+const turn = (angle,art) => `<g transform="rotate(${angle} 12 12)">${art}</g>`;
+const repeat = (n,f) => Array.from({length:n},(_,i)=>f(i)).join('');
+const spark = (x,y,r) => move(x,y,`<path d="M0 ${-r} Q0 0 ${r} 0 Q0 0 0 ${r} Q0 0 ${-r} 0 Q0 0 0 ${-r}"/>`);
+const page = path('M5 3H15L19 7V21H5Z M15 3V8H19');
+const box = path('M3 5H21V19H3Z');
+const check = path('M5 12L10 17L19 7',2.6);
+const lens = ring(10,10,5.8,2.4)+path('M14.5 14.5L20 20',3);
+const actions = [
+  ['Thinking','Considering the options',50,t=>repeat(3,i=>dot(5+i*7,13-5*wave(t-i*.85)**3,2.2+.6*wave(t-i*.85)))],
+  ['Pondering','Weighing trade-offs',75,t=>ring(12,11,8.5)+move(1.5*sin(t),-wave(t),dot(9,10,1.25)+dot(15,10,1.25))+path('M7 7L10 6 M11 15L15 14',1.5)+move(0,-wave(t),path('M14 21Q20 22 20 16M17 19L13 19',3))],
+  ['Idea','Finding a simpler way',55,t=>move(0,-wave(t),path('M9 16C9 13 6 13 6 9A6 6 0 0 1 18 9C18 13 15 13 15 16Z M10 20H14')+dot(12,10,1+1.5*wave(t)))+repeat(2,i=>dot(2+i*20,8,1.3,wave(t)**3))],
+  ['Planning','Mapping the steps',60,t=>repeat(3,i=>dot(5,6+i*6,1.7)+path(`M10 ${6+i*6}h${6+4*wave(t-i)}`,2,.35+.65*wave(t-i)))],
+  ['Comparing','Comparing approaches',60,t=>path('M12 4V20M8 20H16')+turn(14*sin(t),path('M4 12H20')+dot(5,9,2.2)+dot(19,9,2.2))],
+  ['Deciding','Choosing a direction',70,t=>path('M12 21V14L5 7M12 14L19 7M3 11V5H9M15 5H21V11',2,.55)+dot(12+7*sin(t),14-7*abs(sin(t)),2.4)],
+  ['Investigating','Tracing the issue',60,t=>move(2*sin(t),1.4*sin(2*t),lens+dot(9,9,1.3))],
+  ['Reading','Reading the source',65,t=>page+repeat(3,i=>path(`M8 ${11+i*3.5}h${8-i}`,1.7,.2+.8*wave(t-i*1.4)**2))],
+  ['Scanning','Scanning the project',50,t=>path('M3 8V4H8M16 4H21V8M3 16V20H8M16 20H21V16')+path(`M4 ${12+6*sin(t)}h16`,2.6)],
+  ['Browsing','Looking up docs',70,t=>ring(12,12,9)+path('M3 12H21')+`<ellipse cx="12" cy="12" rx="${1+4*wave(t)}" ry="9" fill="none" stroke="currentColor" stroke-width="1.7"/>`+dot(12+8*sin(t),12,2)],
+  ['Inspecting','Inspecting the output',80,t=>path(`M2 12Q12 ${-2+13*wave(t)**16} 22 12Q12 ${26-13*wave(t)**16} 2 12Z`)+dot(12+3*sin(t),12,3.4*(1-wave(t)**16))],
+  ['Tracing','Following references',65,t=>path('M5 5Q31 12 9 19',2,.5)+dot(5,5,2.5)+dot(9,19,2.5)+dot(5+52*wave(t)-48*wave(t)**2,5+14*wave(t),2)],
+  ['Coding','Writing code',45,t=>path(`M${8-wave(t)} 7L${3-wave(t)} 12l5 5M${16+wave(t)} 7l5 5-5 5M14 5L10 19`,2.2)],
+  ['Editing','Updating the file',50,t=>path('M3 21H20',2,.45)+move(3*sin(t),-1.4*wave(3*t),path('M7 18L8 14L17 5L20 8L11 17Z M14 8L17 11'))],
+  ['Typing','Drafting a response',50,t=>repeat(3,i=>path(`M4 ${6+i*6}h${i===2?3+10*wave(t):15-i*3}`))+path(`M${10+10*wave(t)} 16v4`)],
+  ['Running','Running a command',35,t=>box+path('M6 9L9 12L6 15')+path('M12 15H17',2,.15+.85*wave(t))],
+  ['Building','Building the project',55,t=>repeat(3,i=>move(0,-i*5-3*wave(t-i)**3,path('M4 17L12 14L20 17L12 20Z',2)))],
+  ['Refactoring','Moving code around',55,t=>turn(180*wave(t),path('M5 11Q6 5 13 6H18L15 3M19 13Q18 19 11 18H6L9 21')+dot(12,12,2))],
+  ['Testing','Running tests',50,t=>path('M9 3H15M10 3V10L4 20H20L14 10V3')+path(`M8 15Q12 ${12+4*sin(t)} 16 15`)+dot(12,14-8*wave(t),1.3,1-wave(t)**4)],
+  ['Debugging','Isolating the bug',48,t=>move(1.3*sin(t),.8*sin(2*t),ring(12,13,6)+path('M9 7L7 4M15 7L17 4M12 11V18')+repeat(3,i=>path(`M6 ${9+i*4}l-3 ${sin(t+i)*2} M18 ${9+i*4}l3 ${-sin(t+i)*2}`)))],
+  ['Reviewing','Reviewing changes',60,t=>page+move(0,1.5*sin(t),path('M8 13L11 16L16 11',2.1))],
+  ['Verifying','Checking the result',50,t=>ring(12,12,8+wave(t))+move(0,-wave(t),path('M8 12L11 15L16 10',2.2))],
+  ['Retrying','Trying again',55,t=>turn(360*(t-sin(t))/TAU,path('M19 10A7.5 7.5 0 1 0 19 15M19 4V10H13',2.4))],
+  ['Waiting','Waiting for input',85,t=>turn(180*wave(t)**4,path('M6 4H18Q18 9 12 12Q6 15 6 20H18Q18 15 12 12Q6 9 6 4Z')+dot(12,14+3*wave(2*t),1.5))],
+  ['Delegating','Assigning subtasks',60,t=>dot(12,5,3)+repeat(3,i=>path(`M12 8L${5+7*i} 17`,1.5,.45)+dot(5+7*i,18,1.8+wave(t-i)))],
+  ['Collaborating','Working with agents',55,t=>repeat(3,i=>turn(120*i,dot(12,6+2*sin(t-i),3)))],
+  ['Merging','Combining results',60,t=>path('M6 4Q6 13 12 13T18 4M12 13V21',2,.5)+repeat(2,i=>dot(12+(i?1:-1)*6*(1-wave(t)**2),4+9*wave(t),2.3))+dot(12,20,1.7+wave(t))],
+  ['Saving','Saving changes',45,t=>path('M4 16V20H20V16')+move(0,3*wave(t),path('M12 3V14M7 9L12 14L17 9',2.4))],
+  ['Polishing','Finishing touches',60,t=>spark(10,13,6+3*wave(t))+spark(18,6,1+4*wave(t+PI))+spark(19,18,1+2*wave(t+1))],
+  ['Done','Changes ready',55,t=>move(0,-2*wave(t)**5,check)+repeat(3,i=>turn(i*45-45,dot(12,5-3*wave(t),1.2,wave(t)**3)))]
+];
+
+// Each variant: given the frame index within its loop, return the two dots
+// as {cx, cy, r, o} in the 640x640 canvas, plus an optional guide ellipse.
+// "now" is pulse.zig's current arithmetic, transcribed exactly.
+const variants = [
+  {
+    id: "now", tag: "Now", name: "spinning twin orbit (current)",
+    desc: "Two dots chase around a tilted ellipse, swelling as they come in front. What ships today.",
+    count: 15, ellipse: { rx: 200, ry: 105 },
+    dots(i) {
+      return [0, 1].map(dot => {
+        const turn = (dot + i / 15) / 2 * TAU;
+        const front = (1 + Math.sin(turn)) / 2;
+        return { cx: 270 + 200 * Math.cos(turn), cy: 320 + 105 * Math.sin(turn),
+                 r: 48 + 42 * front, o: 0.45 + 0.54 * front };
+      });
+    }
+  },
+  {
+    id: "a", tag: "A", name: "seesaw",
+    desc: "Dots bob in opposite phases: one rises while the other falls, crossing mid-way. No ring.",
+    count: 30, ellipse: null,
+    dots(i) {
+      const phase = i / 30 * TAU;
+      return [0, 1].map(dot => {
+        const s = Math.sin(phase + dot * Math.PI);
+        const up = (1 + s) / 2;
+        return { cx: dot ? 370 : 170, cy: 320 - 180 * s,
+                 r: 48 + 42 * up, o: 0.45 + 0.54 * up };
+      });
+    }
+  },
+  {
+    id: "b", tag: "B", name: "upright orbit",
+    desc: "Same loop turned upright: up one side, down the other, ring kept. Closest to current.",
+    count: 15, ellipse: { rx: 95, ry: 210 },
+    dots(i) {
+      return [0, 1].map(dot => {
+        const turn = (dot + i / 15) / 2 * TAU;
+        const front = (1 + Math.sin(turn)) / 2;
+        return { cx: 270 + 95 * Math.cos(turn), cy: 320 + 210 * Math.sin(turn),
+                 r: 48 + 42 * front, o: 0.45 + 0.54 * front };
+      });
+    }
+  },
+  {
+    id: "c", tag: "C", name: "bobbing together",
+    desc: "Both dots rise and fall in sync, swelling near the top. Calmer, more like breathing.",
+    count: 30, ellipse: null,
+    dots(i) {
+      const s = Math.sin(i / 30 * TAU);
+      const up = (1 + s) / 2;
+      return [0, 1].map(dot => ({
+        cx: dot ? 370 : 170, cy: 320 - 140 * s,
+        r: 48 + 42 * up, o: 0.45 + 0.54 * up
+      }));
+    }
+  }
+];
+
+function el(name, attrs) {
+  const n = document.createElementNS(SVGNS, name);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  return n;
+}
+
+// Build one <svg> per variant per size slot; record its two circles.
+const live = [];
+const grid = document.getElementById("grid");
+for (const v of variants) {
+  const section = document.createElement("section");
+  section.innerHTML =
+    '<h2><span class="tag">' + v.tag + "</span> — " + v.name + "</h2>" +
+    '<p class="desc">' + v.desc + "</p>";
+
+  const makeSvg = (cls) => {
+    const svg = el("svg", { viewBox: "0 0 640 640", "aria-label": v.name });
+    if (cls) svg.setAttribute("class", cls);
+    if (v.ellipse) svg.appendChild(el("ellipse", {
+      cx: 270, cy: 320, rx: v.ellipse.rx, ry: v.ellipse.ry, fill: "none",
+      stroke: "#e8825f", "stroke-opacity": 0.24, "stroke-width": 22
+    }));
+    const g = el("g", { fill: "#e8825f" });
+    const circles = [el("circle", {}), el("circle", {})];
+    circles.forEach(c => g.appendChild(c));
+    svg.appendChild(g);
+    live.push({ v, circles });
+    return svg;
+  };
+
+  section.appendChild(makeSvg("big"));
+
+  const row = document.createElement("div");
+  row.className = "row";
+  row.appendChild(makeSvg(""));
+  const task = document.createElement("span");
+  task.className = "task";
+  task.textContent = "Fixing the auth refresh";
+  row.appendChild(task);
+  section.appendChild(row);
+
+  const rowlabel = document.createElement("div");
+  rowlabel.className = "rowlabel";
+  rowlabel.textContent = "at in-row size, beside a task name";
+  section.appendChild(rowlabel);
+
+  grid.appendChild(section);
+}
+
+function paint(elapsed) {
+  for (const { v, circles } of live) {
+    const i = Math.floor(elapsed / STEP_MS) % v.count;
+    // Dimmer (smaller) dot first, so the bright one draws on top at a crossing.
+    const dots = v.dots(i).sort((x, y) => x.r - y.r);
+    dots.forEach((d, k) => {
+      circles[k].setAttribute("cx", Math.round(d.cx));
+      circles[k].setAttribute("cy", Math.round(d.cy));
+      circles[k].setAttribute("r", Math.round(d.r));
+      circles[k].setAttribute("fill-opacity", d.o.toFixed(2));
+    });
+  }
+}
+
+const groups = ['Reasoning', 'Investigation', 'Development', 'Checks & recovery', 'Teamwork & delivery'];
+const fresh = document.querySelector('#fresh');
+const stage = document.querySelector('#stage svg');
+const cycle = document.querySelector('#cycle');
+const toggle = document.querySelector('#toggle');
+let frame = 0, selected = 6, since = 0;
+let playing = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+let auto = playing;
+const cards = actions.map(([name, task, count, draw], index) => {
+  if (index % 6 === 0) fresh.insertAdjacentHTML('beforeend', `<h2>${groups[index/6]}</h2><div class="set"></div>`);
+  const button = document.createElement('button');
+  const icon = '<svg aria-hidden="true" viewBox="0 0 640 640"></svg>';
+  button.innerHTML = `<small>${String(index+1).padStart(2,'0')}</small> ${name}<div class="big">${icon}</div><div class="row">${icon}${task}</div>`;
+  fresh.lastElementChild.append(button);
+  button.onclick = () => select(index,false);
+  return {button, icons:button.querySelectorAll('svg'), count, draw};
+});
+function select(index, follow) {
+  selected = index;
+  auto = follow;
+  since = frame;
+  cards.forEach(({button},i)=>button.setAttribute('aria-pressed',String(i===index)));
+  document.querySelector('#status').textContent = actions[index][1];
+  cycle.textContent = auto ? 'Hold' : 'Auto';
+  render();
+}
+function render() {
+  cards.forEach(({icons,count,draw},i)=>{
+    const art = `<g transform="translate(6 56) scale(22)" color="#e8825f" fill="currentColor" stroke-linecap="round" stroke-linejoin="round">${draw(TAU*(frame%count)/count)}</g>`;
+    for (const svg of icons) svg.innerHTML = art;
+    if (i===selected) stage.innerHTML = art;
+  });
+  if (document.querySelector('details').open) paint(frame*STEP_MS);
+}
+function play(on) {
+  playing = on;
+  toggle.textContent = on ? 'Pause' : 'Play';
+}
+cycle.onclick = () => { if (!auto) play(true); select(selected,!auto); };
+toggle.onclick = () => play(!playing);
+document.querySelector('details').ontoggle = render;
+play(playing);
+select(selected,auto);
+setInterval(()=>{
+  if (!playing || document.hidden) return;
+  frame++;
+  if (auto && frame-since>=75) select((selected+1)%cards.length,true);
+  else render();
+},STEP_MS);
+</script>
+</body>
+</html>

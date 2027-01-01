@@ -232,7 +232,7 @@ def run(binary, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, nargs='?',
-                        default=Path(__file__).resolve().parents[2] / 'zig-out/bin/sairen')
+                        default=Path(__file__).resolve().parents[2] / 'zig-out/bin/cin')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='sairen-modeling-') as folder:
         run(args.binary.resolve(), Path(folder))

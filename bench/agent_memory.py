@@ -112,7 +112,7 @@ def reply(model, messages):
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('binary', type=Path, nargs='?', default=os.getenv('SOAK_EXE', 'zig-out/bin/sairen'))
+parser.add_argument('binary', type=Path, nargs='?', default=os.getenv('SOAK_EXE', 'zig-out/bin/cin'))
 parser.add_argument('--waves', type=int, default=12)
 parser.add_argument('--children', type=int, default=4)
 parser.add_argument('--calls', type=int, default=3, help='execute calls per child')

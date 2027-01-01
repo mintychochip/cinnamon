@@ -49,7 +49,7 @@ m.tradeoff --search autoresearch.metrics"""
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve())
     with tempfile.TemporaryDirectory() as root, ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
         server.chats = []
         env = dict(PATH=os.environ['PATH'], HOME=root, SAIREN_CONFIG_DIR=root,

@@ -488,7 +488,7 @@ pub const Agent = struct {
         if (rules.unread.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, can't be read: {s}", .{try std.mem.join(arena, ", ", rules.unread)}));
         if (rules.untrusted.len > 0)
-            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run srn settings trust add in its folder, then start sairen again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run cin settings trust add in its folder, then start sairen again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
         const skills: skills_mod.Set = if (a.skills == .off) .{} else try skills_mod.load(arena, a.io, cwd, if (a.skills == .all) a.skills_dirs else &.{}, a.trust, a.role.name);
         if (skills.skipped.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Skills left out: {s}", .{try std.mem.join(arena, ", ", skills.skipped)}));
@@ -1530,7 +1530,7 @@ pub const Agent = struct {
             // split its tool loop into requests, so this is the finest
             // evidence it offers; guidance counts as its own request.
             a.out.finishThinking(result.settled_thinking, result.reasoning_tokens);
-            if (!a.usesAgy() and !a.usesVibe() and !result.model_used) a.out.warn("muse didn't report using {s}; srn models muse-code lists its models", .{a.config.model});
+            if (!a.usesAgy() and !a.usesVibe() and !result.model_used) a.out.warn("muse didn't report using {s}; cin models muse-code lists its models", .{a.config.model});
             if (a.out.composer != null) a.out.modelDone(result.context orelse result.tokens.input, result.tokens.output);
             // It can't be steered mid-turn, so guidance is the next turn,
             // and waiting mail rides along with it. Without guidance a

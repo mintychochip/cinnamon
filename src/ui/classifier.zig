@@ -12,6 +12,7 @@ const Io = std.Io;
 const Writer = std.Io.Writer;
 const json = @import("../core/json.zig");
 const auth = @import("../provider/auth.zig");
+const thinking = @import("../provider/thinking.zig");
 const config_file = @import("../config/config.zig");
 
 pub const Phase = enum { start, end };
@@ -127,17 +128,21 @@ pub const Config = struct {
 };
 
 const system_prompt =
-    "You classify shell tool calls for a terminal UI. Reply with strict JSON only, no markdown fences.\n" ++
-    "- For PHASE: start, return {\"label\":\"<3-8 word plain phrase of what the command does>\"}\n" ++
-    "- For PHASE: end, return {\"label\":\"<3-8 word plain phrase>\",\"outcome\":\"<3-10 word plain phrase of what happened>\"}\n" ++
-    "Be concrete and brief. Never repeat secrets, API keys, or tokens.";
+    "Classify shell tool calls for a terminal UI. Reply with strict JSON only, no markdown.\n" ++
+    "- PHASE: start -> {\"label\":\"<3-8 word phrase>\"}\n" ++
+    "- PHASE: end with LABEL -> {\"outcome\":\"<3-10 word phrase>\"}\n" ++
+    "- PHASE: end without LABEL -> {\"label\":\"<3-8 word phrase>\",\"outcome\":\"<3-10 word phrase>\"}\n" ++
+    "Be concrete and brief. Never repeat secrets.";
 
 const max_queue = 32;
+const max_workers = 2;
+const max_cache = 64;
+const max_cache_key = 240;
 const max_label_bytes = 120;
 const max_outcome_bytes = 160;
-const max_script_start = 2400;
-const max_script_end = 1400;
-const max_output_end = 1800;
+const max_script_start = 900;
+const max_script_end = 600;
+const max_output_end = 800;
 const max_line_bytes = 64 * 1024;
 const max_failures = 3;
 
@@ -145,6 +150,62 @@ const Request = struct {
     id: u64,
     phase: Phase,
     payload: []u8,
+    key: ?[]u8 = null,
+};
+
+const Inflight = struct { id: u64, phase: Phase, key: ?[]u8 = null };
+
+const CacheEntry = struct {
+    key: []u8,
+    label: []u8,
+};
+
+const CachedResult = struct {
+    id: u64,
+    label: []u8,
+};
+
+const Worker = struct {
+    child: ?std.process.Child = null,
+    spawn_provider: std.ArrayList(u8) = .empty,
+    spawn_model: std.ArrayList(u8) = .empty,
+    spawn_base: std.ArrayList(u8) = .empty,
+    spawn_protocol: std.ArrayList(u8) = .empty,
+    stdout_buf: std.ArrayList(u8) = .empty,
+    stderr_buf: std.ArrayList(u8) = .empty,
+    stdout_closed: bool = false,
+    stderr_closed: bool = false,
+    inflight: ?Inflight = null,
+    system_sent: bool = false,
+
+    fn stop(w: *Worker, gpa: Allocator, io: Io) void {
+        if (w.inflight) |inf| {
+            if (inf.key) |k| gpa.free(k);
+            w.inflight = null;
+        }
+        if (w.child) |*child| {
+            // The serve loop catches SIGTERM and waits on stdin, so TERM
+            // alone would leave kill() waiting forever for it.
+            if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+            child.kill(io);
+            w.child = null;
+        }
+        w.stdout_closed = true;
+        w.stderr_closed = true;
+        w.system_sent = false;
+        w.stdout_buf.clearRetainingCapacity();
+        w.stderr_buf.clearRetainingCapacity();
+    }
+
+    fn deinit(w: *Worker, gpa: Allocator, io: Io) void {
+        w.stop(gpa, io);
+        w.stdout_buf.deinit(gpa);
+        w.stderr_buf.deinit(gpa);
+        w.spawn_provider.deinit(gpa);
+        w.spawn_model.deinit(gpa);
+        w.spawn_base.deinit(gpa);
+        w.spawn_protocol.deinit(gpa);
+    }
 };
 
 pub const Classifier = struct {
@@ -159,20 +220,16 @@ pub const Classifier = struct {
     /// protocol reaches the classifier child too.
     active_base: []const u8 = "",
     active_protocol: []const u8 = "",
+    /// Optional model override from the `task` role (ignoring its prompt).
+    task_provider: std.ArrayList(u8) = .empty,
+    task_model: std.ArrayList(u8) = .empty,
+    task_thinking: ?thinking.Level = null,
     fallback_checked: bool = false,
     fallback_value: ?Fallback = null,
-    child: ?std.process.Child = null,
-    spawn_provider: std.ArrayList(u8) = .empty,
-    spawn_model: std.ArrayList(u8) = .empty,
-    spawn_base: std.ArrayList(u8) = .empty,
-    spawn_protocol: std.ArrayList(u8) = .empty,
-    stdout_buf: std.ArrayList(u8) = .empty,
-    stderr_buf: std.ArrayList(u8) = .empty,
-    stdout_closed: bool = false,
-    stderr_closed: bool = false,
+    workers: [max_workers]Worker = @splat(.{}),
     queue: std.ArrayList(Request) = .empty,
-    inflight: ?struct { id: u64, phase: Phase } = null,
-    system_sent: bool = false,
+    label_cache: std.ArrayList(CacheEntry) = .empty,
+    ready: std.ArrayList(CachedResult) = .empty,
     failures: usize = 0,
     disabled: bool = false,
     warning: ?[]const u8 = null,
@@ -190,15 +247,21 @@ pub const Classifier = struct {
     }
 
     pub fn deinit(c: *Classifier) void {
-        c.stopChild();
-        for (c.queue.items) |req| c.gpa.free(req.payload);
+        for (&c.workers) |*w| w.deinit(c.gpa, c.io);
+        for (c.queue.items) |req| {
+            c.gpa.free(req.payload);
+            if (req.key) |k| c.gpa.free(k);
+        }
         c.queue.deinit(c.gpa);
-        c.stdout_buf.deinit(c.gpa);
-        c.stderr_buf.deinit(c.gpa);
-        c.spawn_provider.deinit(c.gpa);
-        c.spawn_model.deinit(c.gpa);
-        c.spawn_base.deinit(c.gpa);
-        c.spawn_protocol.deinit(c.gpa);
+        for (c.label_cache.items) |entry| {
+            c.gpa.free(entry.key);
+            c.gpa.free(entry.label);
+        }
+        c.label_cache.deinit(c.gpa);
+        for (c.ready.items) |r| c.gpa.free(r.label);
+        c.ready.deinit(c.gpa);
+        c.task_provider.deinit(c.gpa);
+        c.task_model.deinit(c.gpa);
     }
 
     pub fn active(c: *const Classifier) bool {
@@ -206,7 +269,61 @@ pub const Classifier = struct {
     }
 
     pub fn inFlight(c: *const Classifier) bool {
-        return c.inflight != null or c.queue.items.len > 0;
+        if (c.queue.items.len > 0 or c.ready.items.len > 0) return true;
+        for (&c.workers) |*w| if (w.inflight != null) return true;
+        return false;
+    }
+
+    fn cacheKey(c: *const Classifier, raw_args: []const u8) ?[]u8 {
+        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
+        defer scratch.deinit();
+        const s = extractScript(scratch.allocator(), raw_args);
+        if (s.len == 0 or s.len > max_cache_key) return null;
+        if (@import("secrets.zig").hasMarker(s)) return null;
+        return c.gpa.dupe(u8, s) catch null;
+    }
+
+    fn lookupLabel(c: *const Classifier, key: []const u8) ?[]const u8 {
+        for (c.label_cache.items) |entry| {
+            if (std.mem.eql(u8, entry.key, key)) return entry.label;
+        }
+        return null;
+    }
+
+    fn rememberLabel(c: *Classifier, key: []const u8, label: []const u8) void {
+        if (key.len == 0 or label.len == 0) return;
+        for (c.label_cache.items) |*entry| {
+            if (std.mem.eql(u8, entry.key, key)) {
+                const copy = c.gpa.dupe(u8, label) catch return;
+                c.gpa.free(entry.label);
+                entry.label = copy;
+                return;
+            }
+        }
+        if (c.label_cache.items.len >= max_cache) {
+            const oldest = c.label_cache.orderedRemove(0);
+            c.gpa.free(oldest.key);
+            c.gpa.free(oldest.label);
+        }
+        const key_copy = c.gpa.dupe(u8, key) catch return;
+        const label_copy = c.gpa.dupe(u8, label) catch {
+            c.gpa.free(key_copy);
+            return;
+        };
+        c.label_cache.append(c.gpa, .{ .key = key_copy, .label = label_copy }) catch {
+            c.gpa.free(key_copy);
+            c.gpa.free(label_copy);
+        };
+    }
+
+    fn anyChild(c: *const Classifier) bool {
+        for (&c.workers) |*w| if (w.child != null) return true;
+        return false;
+    }
+
+    fn anyInflight(c: *const Classifier) bool {
+        for (&c.workers) |*w| if (w.inflight != null) return true;
+        return false;
     }
 
     pub fn takeWarning(c: *Classifier) ?[]const u8 {
@@ -243,6 +360,28 @@ pub const Classifier = struct {
         }
     }
 
+    /// Binds the classifier's default model to the `task` role when that role
+    /// pins a concrete model (not `auto`). The role's editing prompt is never
+    /// used; the classifier keeps its own strict JSON system prompt.
+    pub fn setTaskRole(c: *Classifier, maybe_role: ?@import("../config/settings.zig").Role) void {
+        const next_provider: []const u8 = if (maybe_role) |r| (if (!r.auto()) (r.provider orelse "") else "") else "";
+        const next_model: []const u8 = if (maybe_role) |r| (if (!r.auto()) r.model else "") else "";
+        const next_thinking: ?thinking.Level = if (maybe_role) |r| (if (!r.auto()) r.thinking else null) else null;
+        if (std.mem.eql(u8, c.task_provider.items, next_provider) and
+            std.mem.eql(u8, c.task_model.items, next_model) and
+            c.task_thinking == next_thinking) return;
+        c.task_provider.clearRetainingCapacity();
+        c.task_provider.appendSlice(c.gpa, next_provider) catch {};
+        c.task_model.clearRetainingCapacity();
+        c.task_model.appendSlice(c.gpa, next_model) catch {};
+        c.task_thinking = next_thinking;
+        if (c.disabled and c.failures == 0) {
+            c.disabled = false;
+            c.warning = null;
+            c.warning_sent = false;
+        }
+    }
+
     pub fn setActiveEndpoint(c: *Classifier, base_url: []const u8, protocol: []const u8) void {
         c.active_base = base_url;
         c.active_protocol = protocol;
@@ -266,42 +405,83 @@ pub const Classifier = struct {
         c.warning_sent = false;
         c.fallback_checked = false;
         c.fallback_value = null;
-        if (!c.config.enabled and c.inflight == null) c.stopChild();
+        if (!c.config.enabled and !c.anyInflight()) {
+            for (&c.workers) |*w| w.stop(c.gpa, c.io);
+        }
+    }
+
+    /// Pre-spawns the first headless `--serve` worker for client-only sessions
+    /// (`antigravity`, `mistral-vibe`, `muse-code`) so the first tool call
+    /// classifies immediately without paying process/auth startup lag.
+    pub fn warm(c: *Classifier) void {
+        if (!c.active() or c.config.command != null) return;
+        if (!isClientOnlyProvider(c.active_provider)) return;
+        _ = c.ensureWorker(&c.workers[0]);
     }
 
     pub fn enqueueStart(c: *Classifier, id: u64, summary: []const u8, raw_args: []const u8) void {
         if (!c.active()) return;
-        const payload = buildStartRequest(c.gpa, summary, raw_args) catch return;
-        c.enqueue(id, .start, payload);
+        const key = c.cacheKey(raw_args);
+        if (key) |k| if (c.lookupLabel(k)) |cached| {
+            defer c.gpa.free(k);
+            const copy = c.gpa.dupe(u8, cached) catch return;
+            c.ready.append(c.gpa, .{ .id = id, .label = copy }) catch c.gpa.free(copy);
+            return;
+        };
+        const payload = buildStartRequest(c.gpa, summary, raw_args) catch {
+            if (key) |k| c.gpa.free(k);
+            return;
+        };
+        c.enqueue(id, .start, payload, key);
     }
 
     pub fn enqueueEnd(c: *Classifier, id: u64, ok: bool, elapsed_ms: ?u64, summary: []const u8, label: []const u8, raw_args: []const u8, output: []const u8) void {
         if (!c.active()) return;
-        const payload = buildEndRequest(c.gpa, ok, elapsed_ms, summary, label, raw_args, output) catch return;
-        c.enqueue(id, .end, payload);
+        const key = if (label.len == 0) c.cacheKey(raw_args) else null;
+        const payload = buildEndRequest(c.gpa, ok, elapsed_ms, summary, label, raw_args, output) catch {
+            if (key) |k| c.gpa.free(k);
+            return;
+        };
+        c.enqueue(id, .end, payload, key);
     }
 
-    fn enqueue(c: *Classifier, id: u64, phase: Phase, payload: []u8) void {
+    fn enqueue(c: *Classifier, id: u64, phase: Phase, payload: []u8, key: ?[]u8) void {
         // If an un-sent start request for this call is still queued when
         // the call already finished, drop the stale start.
         if (phase == .end) {
             var i: usize = 0;
             while (i < c.queue.items.len) {
                 if (c.queue.items[i].id == id and c.queue.items[i].phase == .start) {
-                    c.gpa.free(c.queue.items[i].payload);
-                    _ = c.queue.orderedRemove(i);
+                    const dropped = c.queue.orderedRemove(i);
+                    c.gpa.free(dropped.payload);
+                    if (dropped.key) |k| c.gpa.free(k);
                 } else i += 1;
             }
         }
         // Keep the queue bounded by dropping the oldest queued request.
         if (c.queue.items.len >= max_queue) {
-            c.gpa.free(c.queue.items[0].payload);
-            _ = c.queue.orderedRemove(0);
+            const oldest = c.queue.orderedRemove(0);
+            c.gpa.free(oldest.payload);
+            if (oldest.key) |k| c.gpa.free(k);
         }
-        c.queue.append(c.gpa, .{ .id = id, .phase = phase, .payload = payload }) catch {
-            c.gpa.free(payload);
-            return;
-        };
+        // Finished tool rows matter more than in-flight starts: insert `.end`
+        // ahead of queued `.start` requests while preserving FIFO within each.
+        const req: Request = .{ .id = id, .phase = phase, .payload = payload, .key = key };
+        if (phase == .end) {
+            var pos: usize = 0;
+            while (pos < c.queue.items.len and c.queue.items[pos].phase == .end) pos += 1;
+            c.queue.insert(c.gpa, pos, req) catch {
+                c.gpa.free(payload);
+                if (key) |k| c.gpa.free(k);
+                return;
+            };
+        } else {
+            c.queue.append(c.gpa, req) catch {
+                c.gpa.free(payload);
+                if (key) |k| c.gpa.free(k);
+                return;
+            };
+        }
         c.pumpSend();
     }
 
@@ -310,24 +490,32 @@ pub const Classifier = struct {
     /// Caller owns `label` and `outcome` slices in `out` when allocated
     /// via `arena`.
     pub fn poll(c: *Classifier, arena: Allocator, out: *std.ArrayList(Result)) void {
-        if (!c.active() and c.child == null) return;
-        if (c.child != null) {
-            c.readAvailable();
-            while (c.takeLine()) |line| {
+        while (c.ready.items.len > 0) {
+            const hit = c.ready.orderedRemove(0);
+            defer c.gpa.free(hit.label);
+            const copy = arena.dupe(u8, hit.label) catch continue;
+            out.append(arena, .{ .id = hit.id, .phase = .start, .label = copy, .ok = true }) catch {};
+        }
+        if (!c.active() and !c.anyChild()) return;
+        for (&c.workers) |*w| {
+            if (w.child == null) continue;
+            c.readAvailable(w);
+            while (c.takeLine(w)) |line| {
                 defer c.gpa.free(line);
-                if (c.handleLine(arena, line)) |res| {
+                if (c.handleLine(w, arena, line)) |res| {
                     out.append(arena, res) catch {};
                 }
             }
-            if (c.stdout_closed) {
+            if (w.stdout_closed) {
                 // The child's last words are still in stderr_buf until
-                // stopChild clears it, so note the failure first.
-                if (c.inflight) |req| {
-                    c.inflight = null;
-                    c.noteFailure();
+                // stop() clears it, so note the failure first.
+                if (w.inflight) |req| {
+                    w.inflight = null;
+                    if (req.key) |k| c.gpa.free(k);
+                    c.noteFailure(w);
                     out.append(arena, .{ .id = req.id, .phase = req.phase, .ok = false }) catch {};
                 }
-                c.stopChild();
+                w.stop(c.gpa, c.io);
             }
         }
         c.pumpSend();
@@ -338,6 +526,7 @@ pub const Classifier = struct {
         model: []const u8,
         use_active_endpoint: bool,
         client_only: bool = false,
+        thinking_override: ?thinking.Level = null,
     };
 
     fn resolveTarget(c: *Classifier) Target {
@@ -347,6 +536,19 @@ pub const Classifier = struct {
                 .model = c.config.model,
                 .use_active_endpoint = false,
                 .client_only = isClientOnlyProvider(c.config.provider),
+            };
+        }
+        // Reuse the user's `task` role when it names a concrete model instead
+        // of `auto` (explicit `classify-provider` above still wins).
+        if (c.task_model.items.len > 0) {
+            const has_provider = c.task_provider.items.len > 0;
+            const prov = if (has_provider) c.task_provider.items else c.active_provider;
+            return .{
+                .provider = prov,
+                .model = if (c.config.model.len > 0) c.config.model else c.task_model.items,
+                .use_active_endpoint = !has_provider,
+                .client_only = isClientOnlyProvider(prov),
+                .thinking_override = c.task_thinking,
             };
         }
         if (isClientOnlyProvider(c.active_provider)) {
@@ -375,10 +577,26 @@ pub const Classifier = struct {
         };
     }
 
+    /// Picks the lowest supported thinking level so reasoning models (such as
+    /// `glm-5.3-flash`, where `auto` is `max`) don't spend seconds thinking to
+    /// emit a 5-word JSON label.
+    fn fastestThinking(provider: []const u8, protocol: []const u8, model: []const u8) ?[]const u8 {
+        if (provider.len == 0 or std.mem.eql(u8, provider, "custom")) return null;
+        const wire: thinking.Wire = .{
+            .anthropic = std.mem.eql(u8, protocol, "anthropic"),
+            .responses = std.mem.eql(u8, protocol, "responses"),
+        };
+        const levels = thinking.offered(provider, wire, model);
+        if (thinking.supports(levels, .off)) return "off";
+        if (thinking.supports(levels, .minimal)) return "minimal";
+        if (thinking.supports(levels, .low)) return "low";
+        return null;
+    }
+
     /// The `--serve` argv for one classifier child. A session on a custom
     /// endpoint passes its base URL and protocol, since `--provider custom`
     /// is not a catalog id the child could resolve.
-    fn childArgs(c: *Classifier, provider: []const u8, model: []const u8, use_active_endpoint: bool, buf: *[16][]const u8) []const []const u8 {
+    fn childArgs(c: *Classifier, provider: []const u8, model: []const u8, use_active_endpoint: bool, thinking_override: ?thinking.Level, buf: *[20][]const u8) []const []const u8 {
         var n: usize = 0;
         buf[n] = @import("platform").ownExe();
         n += 1;
@@ -388,8 +606,16 @@ pub const Classifier = struct {
         n += 1;
         buf[n] = "--max-tokens";
         n += 1;
-        buf[n] = "256";
+        const want_protocol = if (use_active_endpoint) c.active_protocol else "chat";
+        const fast_level = if (thinking_override) |lvl| (if (lvl != .auto) @tagName(lvl) else fastestThinking(provider, want_protocol, model)) else fastestThinking(provider, want_protocol, model);
+        buf[n] = if (fast_level != null and std.mem.eql(u8, fast_level.?, "off")) "128" else "256";
         n += 1;
+        if (fast_level) |level| {
+            buf[n] = "--thinking";
+            n += 1;
+            buf[n] = level;
+            n += 1;
+        }
         if (provider.len > 0 and !std.mem.eql(u8, provider, "custom")) {
             buf[n] = "--provider";
             n += 1;
@@ -420,7 +646,7 @@ pub const Classifier = struct {
         return buf[0..n];
     }
 
-    fn ensureChild(c: *Classifier) bool {
+    fn ensureWorker(c: *Classifier, w: *Worker) bool {
         if (!c.active()) return false;
         const target = if (c.config.command == null) c.resolveTarget() else Target{
             .provider = c.config.provider,
@@ -429,24 +655,24 @@ pub const Classifier = struct {
         };
         if (c.config.command == null and target.client_only) {
             c.disabled = true;
-            c.warning = "classify: this provider can't run headless without tools; set srn settings set classify-provider <id> (and classify-model)";
+            c.warning = "classify: this provider can't run headless without tools; set cin settings set classify-provider <id> (and classify-model)";
             return false;
         }
         const want_provider = target.provider;
         const want_model = target.model;
         const want_base = if (target.use_active_endpoint) c.active_base else "";
         const want_protocol = if (target.use_active_endpoint) c.active_protocol else "";
-        if (c.child != null) {
+        if (w.child != null) {
             // Restart only between requests when the user switched models
             // or the session's endpoint moved.
-            if (c.inflight == null and
+            if (w.inflight == null and
                 c.config.command == null and
-                (!std.mem.eql(u8, c.spawn_provider.items, want_provider) or
-                    !std.mem.eql(u8, c.spawn_model.items, want_model) or
-                    !std.mem.eql(u8, c.spawn_base.items, want_base) or
-                    !std.mem.eql(u8, c.spawn_protocol.items, want_protocol)))
+                (!std.mem.eql(u8, w.spawn_provider.items, want_provider) or
+                    !std.mem.eql(u8, w.spawn_model.items, want_model) or
+                    !std.mem.eql(u8, w.spawn_base.items, want_base) or
+                    !std.mem.eql(u8, w.spawn_protocol.items, want_protocol)))
             {
-                c.stopChild();
+                w.stop(c.gpa, c.io);
             } else return true;
         }
 
@@ -455,10 +681,10 @@ pub const Classifier = struct {
         child_env.put("SAIREN_TRACE", "0") catch {};
         child_env.put("SAIREN_CLASSIFY", "0") catch {};
 
-        var argv_buf: [16][]const u8 = undefined;
-        const argv: []const []const u8 = if (c.config.command) |cmd| cmd else childArgs(c, want_provider, want_model, target.use_active_endpoint, &argv_buf);
+        var argv_buf: [20][]const u8 = undefined;
+        const argv: []const []const u8 = if (c.config.command) |cmd| cmd else childArgs(c, want_provider, want_model, target.use_active_endpoint, target.thinking_override, &argv_buf);
 
-        c.child = std.process.spawn(c.io, .{
+        w.child = std.process.spawn(c.io, .{
             .argv = argv,
             .environ_map = &child_env,
             .stdin = .pipe,
@@ -466,47 +692,32 @@ pub const Classifier = struct {
             .stderr = .pipe,
             .pgid = 0,
         }) catch {
-            c.noteFailure();
+            c.noteFailure(w);
             return false;
         };
-        c.stdout_closed = false;
-        c.stderr_closed = false;
-        c.system_sent = false;
-        c.stdout_buf.clearRetainingCapacity();
-        c.stderr_buf.clearRetainingCapacity();
-        c.spawn_provider.clearRetainingCapacity();
-        c.spawn_provider.appendSlice(c.gpa, want_provider) catch {};
-        c.spawn_model.clearRetainingCapacity();
-        c.spawn_model.appendSlice(c.gpa, want_model) catch {};
-        c.spawn_base.clearRetainingCapacity();
-        c.spawn_base.appendSlice(c.gpa, want_base) catch {};
-        c.spawn_protocol.clearRetainingCapacity();
-        c.spawn_protocol.appendSlice(c.gpa, want_protocol) catch {};
+        w.stdout_closed = false;
+        w.stderr_closed = false;
+        w.system_sent = false;
+        w.stdout_buf.clearRetainingCapacity();
+        w.stderr_buf.clearRetainingCapacity();
+        w.spawn_provider.clearRetainingCapacity();
+        w.spawn_provider.appendSlice(c.gpa, want_provider) catch {};
+        w.spawn_model.clearRetainingCapacity();
+        w.spawn_model.appendSlice(c.gpa, want_model) catch {};
+        w.spawn_base.clearRetainingCapacity();
+        w.spawn_base.appendSlice(c.gpa, want_base) catch {};
+        w.spawn_protocol.clearRetainingCapacity();
+        w.spawn_protocol.appendSlice(c.gpa, want_protocol) catch {};
         return true;
     }
 
-    fn stopChild(c: *Classifier) void {
-        if (c.child) |*child| {
-            // The serve loop catches SIGTERM and waits on stdin, so TERM
-            // alone would leave kill() waiting forever for it.
-            if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
-            child.kill(c.io);
-            c.child = null;
-        }
-        c.stdout_closed = true;
-        c.stderr_closed = true;
-        c.system_sent = false;
-        c.stdout_buf.clearRetainingCapacity();
-        c.stderr_buf.clearRetainingCapacity();
-    }
-
-    fn noteFailure(c: *Classifier) void {
+    fn noteFailure(c: *Classifier, w: *const Worker) void {
         c.failures += 1;
         if (c.failures < max_failures or c.disabled) return;
         c.disabled = true;
         // Silence here would look like the feature never existed: name what
         // the child said once, then stop asking.
-        const raw = std.mem.trim(u8, c.stderr_buf.items, " \t\r\n");
+        const raw = std.mem.trim(u8, w.stderr_buf.items, " \t\r\n");
         const line = std.mem.trim(u8, raw[0 .. std.mem.findScalar(u8, raw, '\n') orelse raw.len], " \t\r");
         const said = clipHead(line, 200);
         c.warning = if (said.len > 0)
@@ -516,53 +727,86 @@ pub const Classifier = struct {
             "classify: stopped after repeated failures; set classify-provider and classify-model, or turn classify off";
     }
 
-    fn pumpSend(c: *Classifier) void {
-        if (!c.active()) {
-            // Turned off mid-session: drop what was waiting and let the
-            // child go once its current reply lands.
-            for (c.queue.items) |req| c.gpa.free(req.payload);
-            c.queue.clearRetainingCapacity();
-            if (c.inflight == null) c.stopChild();
-            return;
+    /// Picks an idle worker, preferring an already-spawned one before lazily
+    /// starting a second worker for overlapping tool calls.
+    fn pickIdleWorker(c: *Classifier) ?*Worker {
+        for (&c.workers) |*w| {
+            if (w.child != null and w.inflight == null) return w;
         }
-        if (c.inflight != null or c.queue.items.len == 0) return;
-        if (!c.ensureChild()) {
-            // Drain queued items when permanently disabled.
-            if (c.disabled) {
-                for (c.queue.items) |req| c.gpa.free(req.payload);
-                c.queue.clearRetainingCapacity();
-            }
-            return;
+        for (&c.workers) |*w| {
+            if (w.inflight == null) return w;
         }
-        const req = c.queue.orderedRemove(0);
-        defer c.gpa.free(req.payload);
-        var line: Writer.Allocating = .init(c.gpa);
-        defer line.deinit();
-        const w = &line.writer;
-        w.writeAll("{\"reset\":true") catch return;
-        if (!c.system_sent) json.field(w, "system", system_prompt) catch return;
-        json.field(w, "prompt", req.payload) catch return;
-        w.writeAll("}\n") catch return;
-
-        const stdin = c.child.?.stdin orelse {
-            c.stopChild();
-            c.noteFailure();
-            return;
-        };
-        stdin.writeStreamingAll(c.io, line.written()) catch {
-            c.stopChild();
-            c.noteFailure();
-            return;
-        };
-        c.system_sent = true;
-        c.inflight = .{ .id = req.id, .phase = req.phase };
+        return null;
     }
 
-    fn readAvailable(c: *Classifier) void {
-        const child = &(c.child orelse return);
+    fn pumpSend(c: *Classifier) void {
+        if (!c.active()) {
+            // Turned off mid-session: drop what was waiting and let idle
+            // children go; busy ones stop after their reply lands.
+            for (c.queue.items) |req| {
+                c.gpa.free(req.payload);
+                if (req.key) |k| c.gpa.free(k);
+            }
+            c.queue.clearRetainingCapacity();
+            for (&c.workers) |*w| if (w.inflight == null) w.stop(c.gpa, c.io);
+            return;
+        }
+        while (c.queue.items.len > 0) {
+            const w = c.pickIdleWorker() orelse return;
+            if (!c.ensureWorker(w)) {
+                if (c.disabled) {
+                    for (c.queue.items) |req| {
+                        c.gpa.free(req.payload);
+                        if (req.key) |k| c.gpa.free(k);
+                    }
+                    c.queue.clearRetainingCapacity();
+                }
+                return;
+            }
+            const req = c.queue.orderedRemove(0);
+            defer c.gpa.free(req.payload);
+            var line: Writer.Allocating = .init(c.gpa);
+            defer line.deinit();
+            const out = &line.writer;
+            out.writeAll("{\"reset\":true") catch {
+                if (req.key) |k| c.gpa.free(k);
+                return;
+            };
+            if (!w.system_sent) json.field(out, "system", system_prompt) catch {
+                if (req.key) |k| c.gpa.free(k);
+                return;
+            };
+            json.field(out, "prompt", req.payload) catch {
+                if (req.key) |k| c.gpa.free(k);
+                return;
+            };
+            out.writeAll("}\n") catch {
+                if (req.key) |k| c.gpa.free(k);
+                return;
+            };
+
+            const stdin = w.child.?.stdin orelse {
+                if (req.key) |k| c.gpa.free(k);
+                w.stop(c.gpa, c.io);
+                c.noteFailure(w);
+                continue;
+            };
+            stdin.writeStreamingAll(c.io, line.written()) catch {
+                if (req.key) |k| c.gpa.free(k);
+                w.stop(c.gpa, c.io);
+                c.noteFailure(w);
+                continue;
+            };
+            w.system_sent = true;
+            w.inflight = .{ .id = req.id, .phase = req.phase, .key = req.key };
+        }
+    }
+
+    fn readAvailable(c: *Classifier, w: *Worker) void {
+        const child = &(w.child orelse return);
         var fds: [2]posix.pollfd = .{
-            .{ .fd = if (!c.stdout_closed and child.stdout != null) child.stdout.?.handle else -1, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (!c.stderr_closed and child.stderr != null) child.stderr.?.handle else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (!w.stdout_closed and child.stdout != null) child.stdout.?.handle else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (!w.stderr_closed and child.stderr != null) child.stderr.?.handle else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         if (fds[0].fd < 0 and fds[1].fd < 0) return;
         // Loop while data is immediately readable so a full reply arrives in one poll.
@@ -576,14 +820,14 @@ pub const Classifier = struct {
                 var buf: [4096]u8 = undefined;
                 const n = posix.read(fds[0].fd, &buf) catch 0;
                 if (n == 0) {
-                    c.stdout_closed = true;
+                    w.stdout_closed = true;
                     fds[0].fd = -1;
                 } else {
                     progressed = true;
-                    if (c.stdout_buf.items.len + n <= max_line_bytes) {
-                        c.stdout_buf.appendSlice(c.gpa, buf[0..n]) catch {};
+                    if (w.stdout_buf.items.len + n <= max_line_bytes) {
+                        w.stdout_buf.appendSlice(c.gpa, buf[0..n]) catch {};
                     } else {
-                        c.stdout_buf.clearRetainingCapacity();
+                        w.stdout_buf.clearRetainingCapacity();
                     }
                 }
             }
@@ -591,14 +835,14 @@ pub const Classifier = struct {
                 var buf: [1024]u8 = undefined;
                 const n = posix.read(fds[1].fd, &buf) catch 0;
                 if (n == 0) {
-                    c.stderr_closed = true;
+                    w.stderr_closed = true;
                     fds[1].fd = -1;
                 } else {
                     progressed = true;
                     // Discard stderr after a small cap so the pipe never blocks the child.
-                    if (c.stderr_buf.items.len < 4096) {
-                        const keep = @min(n, 4096 - c.stderr_buf.items.len);
-                        c.stderr_buf.appendSlice(c.gpa, buf[0..keep]) catch {};
+                    if (w.stderr_buf.items.len < 4096) {
+                        const keep = @min(n, 4096 - w.stderr_buf.items.len);
+                        w.stderr_buf.appendSlice(c.gpa, buf[0..keep]) catch {};
                     }
                 }
             }
@@ -606,14 +850,14 @@ pub const Classifier = struct {
         }
     }
 
-    fn takeLine(c: *Classifier) ?[]u8 {
-        const nl = std.mem.findScalar(u8, c.stdout_buf.items, '\n') orelse return null;
-        const line = c.gpa.dupe(u8, c.stdout_buf.items[0..nl]) catch return null;
-        c.stdout_buf.replaceRangeAssumeCapacity(0, nl + 1, &.{});
+    fn takeLine(c: *Classifier, w: *Worker) ?[]u8 {
+        const nl = std.mem.findScalar(u8, w.stdout_buf.items, '\n') orelse return null;
+        const line = c.gpa.dupe(u8, w.stdout_buf.items[0..nl]) catch return null;
+        w.stdout_buf.replaceRangeAssumeCapacity(0, nl + 1, &.{});
         return line;
     }
 
-    fn handleLine(c: *Classifier, arena: Allocator, raw: []const u8) ?Result {
+    fn handleLine(c: *Classifier, w: *Worker, arena: Allocator, raw: []const u8) ?Result {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) return null;
         const ServeEvent = struct {
@@ -622,10 +866,12 @@ pub const Classifier = struct {
         };
         const ev = std.json.parseFromSliceLeaky(ServeEvent, arena, line, .{ .ignore_unknown_fields = true }) catch return null;
         if (std.mem.eql(u8, ev.type, "turn")) {
-            const req = c.inflight orelse return null;
-            c.inflight = null;
+            const req = w.inflight orelse return null;
+            w.inflight = null;
+            defer if (req.key) |k| c.gpa.free(k);
             c.failures = 0;
             const parsed = parseReply(arena, ev.text);
+            if (req.key) |k| if (parsed.label.len > 0) c.rememberLabel(k, parsed.label);
             return .{
                 .id = req.id,
                 .phase = req.phase,
@@ -635,9 +881,10 @@ pub const Classifier = struct {
             };
         }
         if (std.mem.eql(u8, ev.type, "error")) {
-            const req = c.inflight orelse return null;
-            c.inflight = null;
-            c.noteFailure();
+            const req = w.inflight orelse return null;
+            w.inflight = null;
+            if (req.key) |k| c.gpa.free(k);
+            c.noteFailure(w);
             return .{ .id = req.id, .phase = req.phase, .ok = false };
         }
         return null;
@@ -672,21 +919,23 @@ pub fn buildStartRequest(gpa: Allocator, summary: []const u8, raw_args: []const 
     errdefer out.deinit();
     const w = &out.writer;
     try w.writeAll("PHASE: start\nTOOL: execute\n");
-    if (summary.len > 0) try w.print("SUMMARY: {s}\n", .{clipHead(summary, 320)});
-    if (script.len > 0) try w.print("SCRIPT:\n{s}", .{clipHead(script, max_script_start)});
+    if (summary.len > 0) try w.print("SUMMARY: {s}\n", .{clipHead(summary, 240)});
+    if (script.len > 0 and !std.mem.eql(u8, std.mem.trim(u8, summary, " \t\r\n"), script)) {
+        try w.print("SCRIPT:\n{s}", .{clipHead(script, max_script_start)});
+    }
     return out.toOwnedSlice();
 }
 
 pub fn buildEndRequest(gpa: Allocator, ok: bool, elapsed_ms: ?u64, summary: []const u8, label: []const u8, raw_args: []const u8, output: []const u8) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const script = extractScript(arena.allocator(), raw_args);
+    const script = if (label.len == 0) extractScript(arena.allocator(), raw_args) else "";
     var out: Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const w = &out.writer;
     try w.print("PHASE: end\nTOOL: execute\nSTATUS: {s}\n", .{if (ok) "ok" else "failed"});
     if (elapsed_ms) |ms| try w.print("DURATION: {d}ms\n", .{ms});
-    if (summary.len > 0) try w.print("SUMMARY: {s}\n", .{clipHead(summary, 320)});
+    if (summary.len > 0 and label.len == 0) try w.print("SUMMARY: {s}\n", .{clipHead(summary, 240)});
     if (label.len > 0) try w.print("LABEL: {s}\n", .{clipHead(label, max_label_bytes)});
     if (script.len > 0) try w.print("SCRIPT:\n{s}\n", .{clipHead(script, max_script_end)});
     if (output.len > 0) try w.print("OUTPUT:\n{s}", .{clipTail(output, max_output_end)});
@@ -1053,10 +1302,10 @@ test "a custom endpoint reaches the classifier child instead of an unknown provi
     defer c.deinit();
     c.setActiveModel("custom", "mock-1");
     c.setActiveEndpoint("http://127.0.0.1:9/v1", "anthropic");
-    var buf: [16][]const u8 = undefined;
+    var buf: [20][]const u8 = undefined;
     const custom = c.resolveTarget();
     try testing.expect(custom.use_active_endpoint);
-    const args = c.childArgs(custom.provider, custom.model, custom.use_active_endpoint, &buf);
+    const args = c.childArgs(custom.provider, custom.model, custom.use_active_endpoint, custom.thinking_override, &buf);
     try testing.expect(argAfter(args, "--provider") == null);
     try testing.expectEqualStrings("http://127.0.0.1:9/v1", argAfter(args, "--base-url").?);
     try testing.expectEqualStrings("anthropic", argAfter(args, "--protocol").?);
@@ -1065,7 +1314,7 @@ test "a custom endpoint reaches the classifier child instead of an unknown provi
     c.setActiveModel("claude", "claude-sonnet-5-6");
     c.setActiveEndpoint("https://api.anthropic.com/v1", "anthropic");
     const catalog_t = c.resolveTarget();
-    const catalog = c.childArgs(catalog_t.provider, catalog_t.model, catalog_t.use_active_endpoint, &buf);
+    const catalog = c.childArgs(catalog_t.provider, catalog_t.model, catalog_t.use_active_endpoint, catalog_t.thinking_override, &buf);
     try testing.expectEqualStrings("claude", argAfter(catalog, "--provider").?);
     try testing.expectEqualStrings("https://api.anthropic.com/v1", argAfter(catalog, "--base-url").?);
     // An explicit classify-provider replaces the session's endpoint and model.
@@ -1073,7 +1322,7 @@ test "a custom endpoint reaches the classifier child instead of an unknown provi
     const chosen_t = c.resolveTarget();
     try testing.expect(!chosen_t.use_active_endpoint);
     try testing.expectEqualStrings("", chosen_t.model);
-    const chosen = c.childArgs(chosen_t.provider, chosen_t.model, chosen_t.use_active_endpoint, &buf);
+    const chosen = c.childArgs(chosen_t.provider, chosen_t.model, chosen_t.use_active_endpoint, chosen_t.thinking_override, &buf);
     try testing.expectEqualStrings("groq", argAfter(chosen, "--provider").?);
     try testing.expect(argAfter(chosen, "--base-url") == null);
     try testing.expect(argAfter(chosen, "--model") == null);
@@ -1097,10 +1346,13 @@ test "client-only session falls back to a signed-in direct provider without leak
     try testing.expectEqualStrings("opencode-go", t.provider);
     try testing.expectEqualStrings("glm-5.3-flash", t.model);
 
-    var buf: [16][]const u8 = undefined;
-    const args = c.childArgs(t.provider, t.model, t.use_active_endpoint, &buf);
+    var buf: [20][]const u8 = undefined;
+    const args = c.childArgs(t.provider, t.model, t.use_active_endpoint, t.thinking_override, &buf);
     try testing.expectEqualStrings("opencode-go", argAfter(args, "--provider").?);
     try testing.expectEqualStrings("glm-5.3-flash", argAfter(args, "--model").?);
+    try testing.expectEqualStrings("low", argAfter(args, "--thinking").?);
+    try testing.expectEqualStrings("off", Classifier.fastestThinking("deepseek", "chat", "deepseek-flash").?);
+    try testing.expectEqualStrings("low", Classifier.fastestThinking("google", "chat", "gemini-flash-latest").?);
     try testing.expect(argAfter(args, "--base-url") == null);
 
     // An explicit client-only classify-provider is never overridden by fallback.
@@ -1156,7 +1408,7 @@ test "defaultFallback picks opencode-go and skips heavy plan and client-only pro
 test "classifier warns once with the child's words after repeated failures" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
-    const mock = [_][]const u8{ "/bin/sh", "-c", "echo 'not signed in to claude: run srn login claude' >&2; exit 1" };
+    const mock = [_][]const u8{ "/bin/sh", "-c", "echo 'not signed in to claude: run cin login claude' >&2; exit 1" };
     var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .command = &mock });
     defer c.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1194,20 +1446,53 @@ test "build requests include phase, status, summary, and clipped tail" {
     try testing.expect(std.mem.find(u8, end, "+- run python3 failure") != null);
 }
 
-test "enqueueEnd supersedes queued start for the same call id" {
+test "enqueueEnd supersedes queued start and jumps ahead of other starts" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
-    // Keep disabled so no child spawns; test queue logic directly.
+    // Mark all worker slots busy so requests stay queued for inspection.
     var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = false });
     defer c.deinit();
-    c.inflight = .{ .id = 1, .phase = .start };
+    for (&c.workers, 1..) |*w, i| w.inflight = .{ .id = i, .phase = .start };
     c.config.enabled = true;
-    c.enqueueStart(2, "cmd", "{\"script\":\"echo hi\"}");
-    try testing.expectEqual(@as(usize, 1), c.queue.items.len);
-    try testing.expectEqual(Phase.start, c.queue.items[0].phase);
-    c.enqueueEnd(2, true, 500, "cmd", "", "{\"script\":\"echo hi\"}", "hi");
-    try testing.expectEqual(@as(usize, 1), c.queue.items.len);
+    c.enqueueStart(10, "cmd-a", "{\"script\":\"echo a\"}");
+    c.enqueueStart(11, "cmd-b", "{\"script\":\"echo b\"}");
+    try testing.expectEqual(@as(usize, 2), c.queue.items.len);
+    c.enqueueEnd(10, true, 500, "cmd-a", "", "{\"script\":\"echo a\"}", "a");
+    try testing.expectEqual(@as(usize, 2), c.queue.items.len);
     try testing.expectEqual(Phase.end, c.queue.items[0].phase);
+    try testing.expectEqual(@as(u64, 10), c.queue.items[0].id);
+    try testing.expectEqual(Phase.start, c.queue.items[1].phase);
+    try testing.expectEqual(@as(u64, 11), c.queue.items[1].id);
+}
+
+test "two-worker pool overlaps slow mock classification requests" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    const mock = [_][]const u8{
+        "/bin/sh",
+        "-c",
+        \\while IFS= read -r line; do
+        \\  sleep 0.25
+        \\  printf '%s\n' '{"type":"turn","text":"{\"label\":\"Mocked check\"}"}'
+        \\done
+        ,
+    };
+    var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .command = &mock });
+    defer c.deinit();
+    const t0 = std.Io.Clock.awake.now(testing.io);
+    c.enqueueStart(1, "job 1", "{\"script\":\"echo 1\"}");
+    c.enqueueStart(2, "job 2", "{\"script\":\"echo 2\"}");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Result) = .empty;
+    while (results.items.len < 2) {
+        c.poll(arena.allocator(), &results);
+        if (results.items.len < 2) try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const elapsed_ms = t0.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds();
+    // Serial 1-worker would take >= 500ms; 2 workers finish near ~250ms.
+    try testing.expect(elapsed_ms < 450);
+    try testing.expect(c.workers[0].child != null and c.workers[1].child != null);
 }
 
 test "Config.fromSettings respects saved values and env overrides" {
@@ -1280,4 +1565,63 @@ test "persistent classifier communicates with a mock --serve JSONL subprocess" {
 fn argAfter(args: []const []const u8, flag: []const u8) ?[]const u8 {
     for (args, 0..) |arg, i| if (std.mem.eql(u8, arg, flag)) return args[i + 1];
     return null;
+}
+
+test "task role supplies classifier provider, model, and thinking unless classify-provider overrides" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .fallback = stubFallback });
+    defer c.deinit();
+    c.setActiveModel("antigravity", "gemini-helium");
+    c.setTaskRole(.{ .name = "task", .model = "auto", .builtin = true });
+    // `auto` task role keeps the existing fallback.
+    try testing.expectEqualStrings("opencode-go", c.resolveTarget().provider);
+
+    c.setTaskRole(.{
+        .name = "task",
+        .provider = "opencode-go",
+        .model = "deepseek-v4.1-flash-fast",
+        .thinking = .off,
+    });
+    const rt = c.resolveTarget();
+    try testing.expectEqualStrings("opencode-go", rt.provider);
+    try testing.expectEqualStrings("deepseek-v4.1-flash-fast", rt.model);
+    try testing.expectEqual(thinking.Level.off, rt.thinking_override.?);
+    var buf: [20][]const u8 = undefined;
+    const args = c.childArgs(rt.provider, rt.model, rt.use_active_endpoint, rt.thinking_override, &buf);
+    try testing.expectEqualStrings("off", argAfter(args, "--thinking").?);
+    try testing.expectEqualStrings("128", argAfter(args, "--max-tokens").?);
+
+    // Explicit classify-provider still wins over task role.
+    c.config.provider = "groq";
+    try testing.expectEqualStrings("groq", c.resolveTarget().provider);
+}
+
+test "label cache returns repeat start calls immediately without spawning a worker" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true });
+    defer c.deinit();
+    c.rememberLabel("zig build test", "Run Zig unit tests");
+    c.enqueueStart(99, "zig build test", "{\"script\":\"zig build test\"}");
+    try testing.expect(!c.anyChild());
+    try testing.expect(c.inFlight());
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Result) = .empty;
+    c.poll(arena.allocator(), &results);
+    try testing.expectEqual(@as(usize, 1), results.items.len);
+    try testing.expectEqual(@as(u64, 99), results.items[0].id);
+    try testing.expectEqual(Phase.start, results.items[0].phase);
+    try testing.expectEqualStrings("Run Zig unit tests", results.items[0].label);
+
+    const start_dup = try buildStartRequest(testing.allocator, "git status", "{\"script\":\"git status\"}");
+    defer testing.allocator.free(start_dup);
+    try testing.expect(std.mem.find(u8, start_dup, "SCRIPT:") == null);
+
+    const end_labeled = try buildEndRequest(testing.allocator, true, 120, "git status", "Check git status", "{\"script\":\"git status\"}", "clean");
+    defer testing.allocator.free(end_labeled);
+    try testing.expect(std.mem.find(u8, end_labeled, "SCRIPT:") == null);
+    try testing.expect(std.mem.find(u8, end_labeled, "SUMMARY:") == null);
 }

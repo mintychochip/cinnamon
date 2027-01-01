@@ -201,7 +201,7 @@ fn plain(text: []const u8) bool {
     return true;
 }
 
-/// `srn plugins`
+/// `cin plugins`
 pub fn report(set: Set, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (set.plugins.len == 0 and set.problems.len == 0) try out.print("No plugins in {s}\n", .{set.path});
     for (set.plugins) |plugin| {

@@ -1,4 +1,4 @@
-//! User defaults in `settings.json`, shared by startup, `srn settings`,
+//! User defaults in `settings.json`, shared by startup, `cin settings`,
 //! and `/settings`. Credentials deliberately stay in `auth.json`.
 
 const std = @import("std");
@@ -355,6 +355,8 @@ pub const Settings = struct {
         s.classify_model = null;
         s.extra = .empty;
         s.roles = .empty;
+        var theme_err: [256]u8 = undefined;
+        _ = themes.loadCustom(s.arena, s.io, s.env, &theme_err);
 
         const text = Io.Dir.cwd().readFileAlloc(s.io, s.path, s.arena, .limited(max_file_bytes)) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -766,7 +768,7 @@ pub const Settings = struct {
         switch (key) {
             .provider => {
                 if (auth.find(text) == null)
-                    return s.fail("unknown provider \"{s}\"; run srn providers", .{shown(text)});
+                    return s.fail("unknown provider \"{s}\"; run cin providers", .{shown(text)});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .model => {
@@ -813,7 +815,7 @@ pub const Settings = struct {
             },
             .classify_provider => {
                 if (auth.find(text) == null)
-                    return s.fail("unknown provider \"{s}\"; run srn providers", .{shown(text)});
+                    return s.fail("unknown provider \"{s}\"; run cin providers", .{shown(text)});
                 return .{ .text = try s.arena.dupe(u8, text) };
             },
             .classify_model => {
@@ -1111,7 +1113,7 @@ pub const Settings = struct {
     }
 
     /// The catalog provider settings or the environment select, for the
-    /// marker in `srn providers`. Null means a custom endpoint or the
+    /// marker in `cin providers`. Null means a custom endpoint or the
     /// login default decides.
     pub fn selectedProvider(s: *const Settings) ?[]const u8 {
         if (s.env.get("SAIREN_BASE_URL") != null) return null;
@@ -1222,7 +1224,7 @@ pub const Settings = struct {
             if (eql(value.text, default_role)) return s.fail("default is the model already running, so it can't be the fallback", .{});
             const role = for (s.roles.items) |role| {
                 if (eql(role.name, value.text)) break role;
-            } else return s.fail("no role \"{s}\"; add one with srn settings role set {s} MODEL", .{ shown(value.text), shown(value.text) });
+            } else return s.fail("no role \"{s}\"; add one with cin settings role set {s} MODEL", .{ shown(value.text), shown(value.text) });
             if (role.auto()) return s.fail("role \"{s}\" picks its model when it's launched, so it can't be the fallback; give it a model first", .{shown(value.text)});
         }
         s.assign(key, value);
@@ -1402,13 +1404,13 @@ const Ui = struct {
 
     fn problem(ui: Ui, message: []const u8, status: u8, hint: bool) !u8 {
         try ui.err.print("sairen: {s}\n", .{message});
-        if (hint) try ui.err.writeAll("Try srn settings --help.\n");
+        if (hint) try ui.err.writeAll("Try cin settings --help.\n");
         try ui.err.flush();
         return status;
     }
 };
 
-/// `srn settings [list|get <key>|set <key> <value>|unset <key>]`.
+/// `cin settings [list|get <key>|set <key> <value>|unset <key>]`.
 /// Chat gets the overlay in settings_overlay.zig instead of text.
 pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     const ui: Ui = .{ .out = out, .err = err };
@@ -1473,7 +1475,7 @@ pub fn run(s: *Settings, args: []const []const u8, out: *Io.Writer, err: *Io.Wri
         try out.flush();
         return 0;
     }
-    return ui.problem("usage: srn settings [list] | get <key> | set <key> <value> | unset <key>", 2, true);
+    return ui.problem("usage: cin settings [list] | get <key> | set <key> <value> | unset <key>", 2, true);
 }
 
 /// The choice a subagent launches with once a role is laid over its
@@ -1494,7 +1496,7 @@ pub fn movesEndpoint(role: Role, parent: auth.Auth.Choice) bool {
     return parent.provider == null or !eql(parent.provider.?, id);
 }
 
-const role_usage = "usage: srn settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--thinking LEVEL] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
+const role_usage = "usage: cin settings role | role set <name> [<model>] [--provider ID] [--mode MODE] [--thinking LEVEL] [--description TEXT] [--prompt TEXT] | role unset <name> | role reset <name>";
 
 fn roleCommand(s: *Settings, ui: Ui, args: []const []const u8) !u8 {
     if (args.len == 0 or (args.len == 1 and eql(args[0], "list"))) {
@@ -1564,7 +1566,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
     if (s.effective(.thinking).value) |level| if (!eql(level, "auto")) try ui.out.print(", {s} thinking", .{level});
     try ui.out.writeAll(") — what sairen starts on\n");
     if (s.roles.items.len == 0)
-        try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with srn settings role set <name> --prompt TEXT.\n");
+        try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with cin settings role set <name> --prompt TEXT.\n");
     for (s.roles.items) |role| {
         try ui.out.print("role {s}: {s} ({s}", .{ role.name, role.model, role.provider orelse if (role.auto()) "any signed-in provider" else "parent's provider" });
         if (role.mode) |mode| try ui.out.print(", {s} mode", .{mode.name()});
@@ -1593,31 +1595,31 @@ fn list(s: *Settings, ui: Ui) !u8 {
         });
     }
     try listRoles(s, ui);
-    try ui.out.print("\nFile: {s}\nChange one with srn settings set <key> <value>, or clear it with unset <key>.\n", .{s.path});
+    try ui.out.print("\nFile: {s}\nChange one with cin settings set <key> <value>, or clear it with unset <key>.\n", .{s.path});
     try ui.out.flush();
     return 0;
 }
 
 fn help(s: *Settings, ui: Ui) !u8 {
     try ui.out.writeAll(
-        \\Usage: srn settings [list]
-        \\       srn settings get <key>
-        \\       srn settings set <key> <value>
-        \\       srn settings unset <key>
-        \\       srn settings trust [list|add|remove]   (add/remove the current folder)
-        \\       srn settings role [list]
-        \\       srn settings role set <name> [<model>] [--provider ID]
+        \\Usage: cin settings [list]
+        \\       cin settings get <key>
+        \\       cin settings set <key> <value>
+        \\       cin settings unset <key>
+        \\       cin settings trust [list|add|remove]   (add/remove the current folder)
+        \\       cin settings role [list]
+        \\       cin settings role set <name> [<model>] [--provider ID]
         \\                               [--mode MODE] [--thinking LEVEL] [--description TEXT]
         \\                               [--prompt TEXT]
-        \\       srn settings role unset <name>
-        \\       srn settings role reset <name>
+        \\       cin settings role unset <name>
+        \\       cin settings role reset <name>
         \\
-        \\  provider   catalog provider id (srn providers)
+        \\  provider   catalog provider id (cin providers)
         \\  model      model name, saved for the current provider or endpoint
         \\  base-url   custom http(s) endpoint, replacing the provider
         \\  protocol   chat, anthropic, or responses, for a custom endpoint
-        \\  mode       inference mode for the current provider (srn modes)
-        \\  thinking   how hard the saved model reasons (srn thinking)
+        \\  mode       inference mode for the current provider (cin modes)
+        \\  thinking   how hard the saved model reasons (cin thinking)
         \\  trace      on or off
         \\  compaction  automatic context cleanup: auto, shake, compact, handoff, or off
         \\  sandbox    on or off: limit commands' writes to the project and /tmp
@@ -1645,7 +1647,8 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\  hedge-after   how long the first model gets alone: 500ms, 8s (the default), 1m
         \\  theme      chat colours: terminal, catppuccin-mocha, dracula,
         \\             tokyo-night, nord, rose-pine, gruvbox-dark, one-dark,
-        \\             solarized-dark, catppuccin-latte, or solarized-light
+        \\             solarized-dark, catppuccin-latte, solarized-light, or
+        \\             custom (reads theme.json in the config directory)
         \\
         \\Default is the role sairen starts in, so provider, base-url, model
         \\mode and thinking above are default rather than a role you can set or remove.
@@ -1669,6 +1672,31 @@ fn help(s: *Settings, ui: Ui) !u8 {
 
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+test "custom theme id loads cleanly with or without theme.json" {
+    const t = std.testing;
+    defer {
+        themes.clearCustom();
+        themes.use(null);
+    }
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/cfg", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(alloc);
+    try env.put("SAIREN_CONFIG_DIR", dir);
+    var s = try Settings.init(alloc, t.io, &env);
+    _ = try s.set(.theme, try s.parseValue(.theme, themes.custom_id));
+    try s.load();
+    try t.expectEqualStrings(themes.custom_id, s.theme.?);
+    try t.expect(themes.find(themes.custom_id) == null);
+    _ = try themes.saveCustom(alloc, t.io, &env, .{ .name = "Midnight Plum", .base = 0x17121e, .accent = 0xd9a7ff });
+    try s.load();
+    try t.expectEqualStrings("Midnight Plum", themes.find(themes.custom_id).?.name);
+    try t.expectEqualStrings("Midnight Plum", themes.nameOf(s.theme));
 }
 
 test "a hedge threshold takes a unit and stays sane" {

@@ -1,11 +1,11 @@
 ---
 title: "Inside Paseo and other clients"
-description: "Run Sairen inside Paseo or any Agent Client Protocol client using srn acp, and optionally add a terminal profile."
+description: "Run Sairen inside Paseo or any Agent Client Protocol client using cin acp, and optionally add a terminal profile."
 ---
 
 <a id="inside-paseo-and-other-clients" className="command-anchor" />
 
-`srn acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) over stdin and stdout so another application can act as Sairen's interface. Pass `--provider ID`, `--model NAME`, and `--thinking LEVEL` after `acp` to choose the starting selection.
+`cin acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) over stdin and stdout so another application can act as Sairen's interface. Pass `--provider ID`, `--model NAME`, and `--thinking LEVEL` after `acp` to choose the starting selection.
 
 ## Configure Paseo
 
@@ -25,7 +25,7 @@ Add Sairen to `~/.paseo/config.json`, then run `paseo reload`:
 }
 ```
 
-Sign in with `srn login` first. Any API key that lives only in your shell environment must also be exported to the client's process.
+Sign in with `cin login` first. Any API key that lives only in your shell environment must also be exported to the client's process.
 
 To add Sairen's own terminal interface to Paseo's new-tab menu, include it in `daemon.terminalProfiles`. Because that list replaces Paseo's defaults, keep the other profiles you use:
 
@@ -41,6 +41,10 @@ To add Sairen's own terminal interface to Paseo's new-tab menu, include it in `d
 ## What clients receive
 
 ACP clients receive streamed responses and thinking, each script with its output, the task list, edits as diffs, a row per subagent, context usage, cancellation, image attachments, model and thinking pickers, and saved sessions that resume in a new process.
+
+When you use Antigravity or Vibe, the task list also shows todos updated through Sairen's MCP tools.
+
+If Antigravity or Vibe stops responding during a turn, Sairen can time out the turn. Time spent running a tool or waiting for a permission decision or an answer does not count toward this timeout.
 
 ## Slash commands
 

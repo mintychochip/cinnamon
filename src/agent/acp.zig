@@ -1,4 +1,4 @@
-//! `srn acp`: an agent another program drives over the Agent Client
+//! `cin acp`: an agent another program drives over the Agent Client
 //! Protocol, such as Paseo or Zed. JSON-RPC, one message per line, on stdin
 //! and stdout. One process holds one conversation at a time.
 //!
@@ -714,10 +714,10 @@ pub const Server = struct {
             },
             .review => try s.say("Review subagent layers from a terminal: run sairen in this directory and use /review."),
             .@"resume" => try s.say("Each saved conversation is its own agent here. To reopen one from the terminal, run sairen in this directory and use /resume."),
-            .login => try s.say("Sign in from a terminal on this machine with `srn login`. New agents use it right away."),
-            .settings => try s.say("Change settings from a terminal on this machine: `srn settings`, or /settings inside sairen. New agents pick them up."),
+            .login => try s.say("Sign in from a terminal on this machine with `cin login`. New agents use it right away."),
+            .settings => try s.say("Change settings from a terminal on this machine: `cin settings`, or /settings inside sairen. New agents pick them up."),
             .reload => try s.say("Reload the agent from your client to restart it on the installed sairen."),
-            .clear, .pin, .unpin, .modeling, .wpm, .christmas, .pet => try s.sayf(arena, "/{t} changes the terminal's screen, so it does nothing here.", .{c}),
+            .clear, .pin, .unpin, .modeling, .wpm, .theme, .christmas, .pet => try s.sayf(arena, "/{t} changes the terminal's screen, so it does nothing here.", .{c}),
             .exit => try s.say("Archive or stop the agent from your client."),
         }
     }

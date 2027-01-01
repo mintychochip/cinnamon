@@ -92,25 +92,25 @@ Controls affect all four quad tiles and persist across saves. With mouse reporti
 
 ## Offline checks
 
-`srn modeling` and the agent's `m.3d` use the same preview geometry without modifying the original file:
+`cin modeling` and the agent's `m.3d` use the same preview geometry without modifying the original file:
 
 ```bash
-srn modeling band 18.2 1.8 6 ring.step
-srn modeling inspect ring.step
-srn modeling validate ring.step
-srn modeling slice ring.step z
-srn modeling verify ring.step fit.json
-srn modeling export ring.step posed.glb --rotate 0,90,0
-srn modeling check ring.step
-srn modeling ring ring.step
-srn modeling diff before.step after.step changes.ppm
-srn modeling dimensions ring.step sizes.ppm
-srn modeling section ring.step z 3 cut.ppm
-srn modeling render ring.step new-preview.ppm
-srn modeling tree arm.bbmodel
-srn modeling inspect arm.bbmodel --select arm --clip wave --time 1
-srn modeling render cube.geo.json skin.ppm --texture skin.png --mode uv --view front
-srn modeling build examples/scene3d/orrery.json new-output
+cin modeling band 18.2 1.8 6 ring.step
+cin modeling inspect ring.step
+cin modeling validate ring.step
+cin modeling slice ring.step z
+cin modeling verify ring.step fit.json
+cin modeling export ring.step posed.glb --rotate 0,90,0
+cin modeling check ring.step
+cin modeling ring ring.step
+cin modeling diff before.step after.step changes.ppm
+cin modeling dimensions ring.step sizes.ppm
+cin modeling section ring.step z 3 cut.ppm
+cin modeling render ring.step new-preview.ppm
+cin modeling tree arm.bbmodel
+cin modeling inspect arm.bbmodel --select arm --clip wave --time 1
+cin modeling render cube.geo.json skin.ppm --texture skin.png --mode uv --view front
+cin modeling build examples/scene3d/orrery.json new-output
 ```
 
 - `band` creates a straight circular STEP band from inner diameter, wall, and width in mm.

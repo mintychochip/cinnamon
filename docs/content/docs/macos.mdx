@@ -21,7 +21,7 @@ git clone https://github.com/mintychochip/sairen
 cd sairen
 zig build --release=small
 export PATH="$PWD/zig-out/bin:$PATH"
-srn --version
+cin --version
 ```
 
 Sairen picks the first non-system Bash on `PATH`, then checks Homebrew and MacPorts directories. Set `SAIREN_BASH=/path/to/bash` to override the path. If no recent Bash is found, Sairen exits at startup with an error unless `--no-tools` is passed.
@@ -35,7 +35,7 @@ These features are refused with an explicit message:
 - `m.vfs`, `m.batch`, `--attempts`, and `--vfs`, `--snapshot`, or `--source` on `m.agent` — they require Bubblewrap and OverlayFS. Subagents fall back to a Git worktree at `HEAD`, so they do not see uncommitted edits.
 <a id="review" className="command-anchor" />
 - `/review`, which applies changes left in those layers.
-- Calling MCP servers and running `srn browser`.
+- Calling MCP servers and running `cin browser`.
 
 These behaviors differ from Linux or are limited:
 
@@ -56,16 +56,16 @@ Automated checks (run from the repo checkout; no model or key required):
 
 Manual checks (ordered roughly from most to least likely to break):
 
-1. A script finishes when expected: `srn -p 'run true, then sleep 1'`.
+1. A script finishes when expected: `cin -p 'run true, then sleep 1'`.
 2. `Ctrl-C`, `Esc`, and a timeout all stop `sleep 60`, leaving nothing in `ps` (also test inside a subagent).
 3. Resize the terminal while idle and while running.
-4. `srn login`, confirming the browser opens and the callback arrives.
+4. `cin login`, confirming the browser opens and the callback arrives.
 5. `/undo` after an edit, a new file, and a deletion — including on a case-insensitive filesystem and with accented filenames.
 6. `/reload`, confirming the conversation stays intact.
 7. `m.agent` in a Git repository: two subagents at once, plus messaging between agents.
-8. Quit an editor connected via `srn acp` and confirm no `sairen` process remains.
+8. Quit an editor connected via `cin acp` and confirm no `sairen` process remains.
 9. Paste an image with `Ctrl-V`, and let a 10-second turn finish while another window is focused.
-10. `m.web_search`, `m.ask`, `m.term job`, and `srn watch`.
+10. `m.web_search`, `m.ask`, `m.term job`, and `cin watch`.
 11. Run once with only `/bin/bash` available and read the error message.
 
 ## Keeping it building

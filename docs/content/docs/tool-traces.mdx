@@ -11,10 +11,10 @@ Sairen records local JSONL traces of tool calls and HTTP request attempts so you
   In v1, tool tracing is **on by default** while the format settles. Scripts, arguments, and tool output can contain secrets, and Sairen stores them locally on disk until you delete them.
 </Callout>
 
-Disable tracing and usage recording for one run with `SAIREN_TRACE=0`, or globally with `srn settings set trace off`:
+Disable tracing and usage recording for one run with `SAIREN_TRACE=0`, or globally with `cin settings set trace off`:
 
 ```bash
-SAIREN_TRACE=0 srn -p "fix the failing test"
+SAIREN_TRACE=0 cin -p "fix the failing test"
 ```
 
 ## What gets recorded
@@ -32,16 +32,16 @@ Subagents write to separate files so parallel runs never interleave lines. Their
 
 ## Replaying a run
 
-`srn trace replay` turns local logs into an offline timeline of model turns, tool calls, and subagents, splits wall time between model and tools, and highlights where time may have been lost. It never calls a model.
+`cin trace replay` turns local logs into an offline timeline of model turns, tool calls, and subagents, splits wall time between model and tools, and highlights where time may have been lost. It never calls a model.
 
 ```bash
-srn trace list                  # runs from this directory, newest first
-srn trace list --all --last 50  # every directory
-srn trace replay                # the latest run from this directory
-srn trace replay 3f2a91 --json  # one from the list
+cin trace list                  # runs from this directory, newest first
+cin trace list --all --last 50  # every directory
+cin trace replay                # the latest run from this directory
+cin trace replay 3f2a91 --json  # one from the list
 ```
 
-`RUN` matches the start of a task ID (as printed by `srn trace list`) or a `run_id`, which covers everything that process did. Records written before Sairen stored directories appear only with `--all` and must be replayed by ID. Direct file calls and `search` are counted as scripts in the report.
+`RUN` matches the start of a task ID (as printed by `cin trace list`) or a `run_id`, which covers everything that process did. Records written before Sairen stored directories appear only with `--all` and must be replayed by ID. Direct file calls and `search` are counted as scripts in the report.
 
 ### Findings explained
 
@@ -66,7 +66,7 @@ Default output names files, directories, and familiar programs without arguments
 To export a JSON fixture from a run ID or a JSONL file:
 
 ```bash
-srn trace capture 3f2a91 --out run.json
+cin trace capture 3f2a91 --out run.json
 ```
 
 Omit `--out` to write to stdout. Redaction is enabled by default; pass `--raw` to disable it. Always inspect a fixture before sharing it — pattern matching cannot catch every secret or know which source files are private.

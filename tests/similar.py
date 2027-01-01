@@ -70,7 +70,7 @@ def git(root, *args):
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve())
     with HTTPServer(('127.0.0.1', 0), Recorder) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         server.report = 'Done.'

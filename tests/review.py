@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "zig-out/bin/sairen").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "zig-out/bin/cin").resolve())
 passed = 0
 
 

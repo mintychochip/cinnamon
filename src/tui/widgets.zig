@@ -7,26 +7,134 @@ const events = @import("events.zig");
 const View = canvas.View;
 const Style = canvas.Style;
 
+pub const Edge = enum { top, bottom, left, right };
+pub const Dock = struct { bar: Rect, body: Rect };
+pub const Anchor = enum {
+    top_left,
+    top_center,
+    top_right,
+    center_left,
+    center,
+    center_right,
+    bottom_left,
+    bottom_center,
+    bottom_right,
+};
+
 pub const Rect = struct {
     x: usize = 0,
     y: usize = 0,
     cols: usize = 0,
     rows: usize = 0,
 
+    pub fn fromView(v: View) Rect {
+        return .{ .x = v.x, .y = v.y, .cols = v.cols, .rows = v.rows };
+    }
+    pub fn contains(r: Rect, col: usize, row: usize) bool {
+        return col >= r.x and row >= r.y and col - r.x < r.cols and row - r.y < r.rows;
+    }
     pub fn inset(r: Rect, x: usize, y: usize) Rect {
         const ix = @min(x, r.cols / 2);
         const iy = @min(y, r.rows / 2);
         return .{ .x = r.x + ix, .y = r.y + iy, .cols = r.cols - ix * 2, .rows = r.rows - iy * 2 };
     }
+    /// Attach a fixed-size bar to one edge and return it alongside the remaining body.
+    pub fn dock(r: Rect, edge: Edge, size: usize, gap: usize) Dock {
+        const horizontal = edge == .top or edge == .bottom;
+        const extent = if (horizontal) r.rows else r.cols;
+        const bar_size = @min(size, extent);
+        const rem = extent - bar_size;
+        const used_gap = @min(gap, rem);
+        const body_size = rem - used_gap;
+        return switch (edge) {
+            .top => .{
+                .bar = .{ .x = r.x, .y = r.y, .cols = r.cols, .rows = bar_size },
+                .body = .{ .x = r.x, .y = r.y + bar_size + used_gap, .cols = r.cols, .rows = body_size },
+            },
+            .bottom => .{
+                .body = .{ .x = r.x, .y = r.y, .cols = r.cols, .rows = body_size },
+                .bar = .{ .x = r.x, .y = r.y + body_size + used_gap, .cols = r.cols, .rows = bar_size },
+            },
+            .left => .{
+                .bar = .{ .x = r.x, .y = r.y, .cols = bar_size, .rows = r.rows },
+                .body = .{ .x = r.x + bar_size + used_gap, .y = r.y, .cols = body_size, .rows = r.rows },
+            },
+            .right => .{
+                .body = .{ .x = r.x, .y = r.y, .cols = body_size, .rows = r.rows },
+                .bar = .{ .x = r.x + body_size + used_gap, .y = r.y, .cols = bar_size, .rows = r.rows },
+            },
+        };
+    }
+    /// Place a `cols × rows` box inside `r` at `pos`, inset by `pad_x` / `pad_y`.
+    pub fn anchor(r: Rect, pos: Anchor, cols: usize, rows: usize, pad_x: usize, pad_y: usize) Rect {
+        const inner = r.inset(pad_x, pad_y);
+        const c = @min(cols, inner.cols);
+        const n = @min(rows, inner.rows);
+        const x = switch (pos) {
+            .top_left, .center_left, .bottom_left => inner.x,
+            .top_center, .center, .bottom_center => inner.x + (inner.cols - c) / 2,
+            .top_right, .center_right, .bottom_right => inner.x + inner.cols - c,
+        };
+        const y = switch (pos) {
+            .top_left, .top_center, .top_right => inner.y,
+            .center_left, .center, .center_right => inner.y + (inner.rows - n) / 2,
+            .bottom_left, .bottom_center, .bottom_right => inner.y + inner.rows - n,
+        };
+        return .{ .x = x, .y = y, .cols = c, .rows = n };
+    }
     pub fn centered(r: Rect, cols: usize, rows: usize) Rect {
-        const c = @min(cols, r.cols);
-        const n = @min(rows, r.rows);
-        return .{ .x = r.x + (r.cols - c) / 2, .y = r.y + (r.rows - n) / 2, .cols = c, .rows = n };
+        return r.anchor(.center, cols, rows, 0, 0);
     }
     pub fn view(r: Rect, parent: View) View {
         return parent.sub(r.x, r.y, r.cols, r.rows);
     }
 };
+
+/// Return a clipped subview for drawing over `parent`, optionally filling
+/// the backdrop so underlying content doesn't bleed through.
+pub fn overlay(parent: View, rect: Rect, bg: ?Style) !View {
+    const sub = rect.view(parent);
+    if (bg) |style| try sub.fill(style);
+    return sub;
+}
+
+/// How many columns of at least `min_cell` cells fit in `avail`, up to `max_cols`.
+pub fn fitColumns(avail: usize, min_cell: usize, gap: usize, max_cols: usize) usize {
+    if (max_cols == 0) return 0;
+    if (min_cell == 0) return max_cols;
+    if (avail < min_cell) return 1;
+    const stride = min_cell +| gap;
+    const fit = 1 + (avail - min_cell) / stride;
+    return @min(fit, max_cols);
+}
+
+fn distributeCell(start: usize, extent: usize, count: usize, gap: usize, i: usize) struct { pos: usize, size: usize } {
+    const total_gaps = @min(extent, gap *| (count - 1));
+    const avail = extent - total_gaps;
+    const base = avail / count;
+    const extra = avail % count;
+    const size = base + @intFromBool(i < extra);
+    const gap_offset = if (total_gaps == gap *| (count - 1)) i *| gap else @min(extent, i *| gap);
+    const pos = start + i * base + @min(i, extra) + gap_offset;
+    return .{ .pos = pos, .size = size };
+}
+
+/// Divide `area` into `col_count × row_count` cells in row-major order.
+/// Remainder cells go to leading columns and rows, matching `split(.flex)`.
+pub fn grid(area: Rect, col_count: usize, row_count: usize, col_gap: usize, row_gap: usize, out: []Rect) []Rect {
+    if (col_count == 0 or row_count == 0 or out.len == 0) return out[0..0];
+    var filled: usize = 0;
+    for (0..row_count) |row| {
+        const y = distributeCell(area.y, area.rows, row_count, row_gap, row);
+        for (0..col_count) |col| {
+            if (filled == out.len) return out[0..filled];
+            const x = distributeCell(area.x, area.cols, col_count, col_gap, col);
+            out[filled] = .{ .x = x.pos, .y = y.pos, .cols = x.size, .rows = y.size };
+            filled += 1;
+        }
+    }
+    return out[0..filled];
+}
 
 pub const Direction = enum { horizontal, vertical };
 pub const Constraint = union(enum) { fixed: usize, percent: usize, flex: usize };
@@ -631,6 +739,13 @@ pub const Tabs = struct {
     fn tabWidth(item: []const u8) usize {
         return terminal.textWidth(item) + 2;
     }
+    /// Natural single-row width including one-cell gaps between tabs.
+    pub fn width(t: Tabs) usize {
+        if (t.items.len == 0) return 0;
+        var total: usize = t.items.len - 1;
+        for (t.items) |item| total += tabWidth(item);
+        return total;
+    }
     pub fn handleMouse(t: *Tabs, view: View, mouse: events.Mouse) bool {
         const hit = mouseIn(view, mouse) orelse return false;
         if (hit.action != .press or hit.button != .left or hit.row != 0) return false;
@@ -732,6 +847,71 @@ test "layout reserves fixed areas, then shares the remainder" {
     const tiny = split(.{ .cols = 4, .rows = 1 }, .horizontal, &.{ .{ .fixed = 99 }, .{ .flex = 1 } }, 1, &out);
     try std.testing.expectEqual(@as(usize, 3), tiny[0].cols);
     try std.testing.expectEqual(@as(usize, 0), tiny[1].cols);
+}
+
+test "dock, anchor, fitColumns, grid and overlay compose cleanly" {
+    const t = std.testing;
+    const area: Rect = .{ .x = 2, .y = 1, .cols = 20, .rows = 10 };
+
+    const top = area.dock(.top, 2, 1);
+    try t.expectEqual(Rect{ .x = 2, .y = 1, .cols = 20, .rows = 2 }, top.bar);
+    try t.expectEqual(Rect{ .x = 2, .y = 4, .cols = 20, .rows = 7 }, top.body);
+    const bot = top.body.dock(.bottom, 1, 0);
+    try t.expectEqual(Rect{ .x = 2, .y = 4, .cols = 20, .rows = 6 }, bot.body);
+    try t.expectEqual(Rect{ .x = 2, .y = 10, .cols = 20, .rows = 1 }, bot.bar);
+    const left = area.dock(.left, 5, 1);
+    try t.expectEqual(Rect{ .x = 2, .y = 1, .cols = 5, .rows = 10 }, left.bar);
+    try t.expectEqual(Rect{ .x = 8, .y = 1, .cols = 14, .rows = 10 }, left.body);
+    const right = area.dock(.right, 99, 5);
+    try t.expectEqual(Rect{ .x = 2, .y = 1, .cols = 20, .rows = 10 }, right.bar);
+    try t.expectEqual(Rect{ .x = 2, .y = 1, .cols = 0, .rows = 10 }, right.body);
+
+    try t.expectEqual(Rect{ .x = 3, .y = 2, .cols = 6, .rows = 1 }, area.anchor(.top_left, 6, 1, 1, 1));
+    try t.expectEqual(Rect{ .x = 9, .y = 2, .cols = 6, .rows = 1 }, area.anchor(.top_center, 6, 1, 1, 1));
+    try t.expectEqual(Rect{ .x = 15, .y = 2, .cols = 6, .rows = 1 }, area.anchor(.top_right, 6, 1, 1, 1));
+    try t.expectEqual(Rect{ .x = 3, .y = 5, .cols = 6, .rows = 2 }, area.anchor(.center_left, 6, 2, 1, 1));
+    try t.expectEqual(Rect{ .x = 9, .y = 5, .cols = 6, .rows = 2 }, area.anchor(.center, 6, 2, 1, 1));
+    try t.expectEqual(Rect{ .x = 15, .y = 5, .cols = 6, .rows = 2 }, area.anchor(.center_right, 6, 2, 1, 1));
+    try t.expectEqual(Rect{ .x = 3, .y = 9, .cols = 6, .rows = 1 }, area.anchor(.bottom_left, 6, 1, 1, 1));
+    try t.expectEqual(Rect{ .x = 9, .y = 9, .cols = 6, .rows = 1 }, area.anchor(.bottom_center, 6, 1, 1, 1));
+    try t.expectEqual(Rect{ .x = 15, .y = 9, .cols = 6, .rows = 1 }, area.anchor(.bottom_right, 6, 1, 1, 1));
+    // Oversized overlays clamp to the inset bounds.
+    try t.expectEqual(Rect{ .x = 3, .y = 2, .cols = 18, .rows = 8 }, area.anchor(.top_right, 99, 99, 1, 1));
+
+    try t.expect(area.contains(2, 1) and area.contains(21, 10));
+    try t.expect(!area.contains(1, 1) and !area.contains(22, 10) and !area.contains(2, 11));
+
+    try t.expectEqual(@as(usize, 0), fitColumns(20, 10, 1, 0));
+    try t.expectEqual(@as(usize, 1), fitColumns(9, 10, 1, 4));
+    try t.expectEqual(@as(usize, 1), fitColumns(20, 10, 1, 4));
+    try t.expectEqual(@as(usize, 2), fitColumns(21, 10, 1, 4));
+    try t.expectEqual(@as(usize, 2), fitColumns(50, 10, 1, 2));
+
+    var cells: [4]Rect = undefined;
+    const got = grid(.{ .x = 0, .y = 0, .cols = 10, .rows = 5 }, 2, 2, 1, 1, &cells);
+    try t.expectEqual(@as(usize, 4), got.len);
+    // 10 - 1 gap = 9 -> cols 5, 4; 5 - 1 gap = 4 -> rows 2, 2
+    try t.expectEqual(Rect{ .x = 0, .y = 0, .cols = 5, .rows = 2 }, got[0]);
+    try t.expectEqual(Rect{ .x = 6, .y = 0, .cols = 4, .rows = 2 }, got[1]);
+    try t.expectEqual(Rect{ .x = 0, .y = 3, .cols = 5, .rows = 2 }, got[2]);
+    try t.expectEqual(Rect{ .x = 6, .y = 3, .cols = 4, .rows = 2 }, got[3]);
+    try t.expectEqual(@as(usize, 0), grid(area, 0, 2, 0, 0, &cells).len);
+    try t.expectEqual(@as(usize, 2), grid(area, 2, 2, 0, 0, cells[0..2]).len);
+
+    var c = canvas.Canvas.init(t.allocator);
+    defer c.deinit();
+    const base = try c.begin(.{ .cols = 6, .rows = 3 });
+    try base.fill(.{});
+    _ = try base.text(0, 1, "######", .{});
+    const pill = try overlay(base, (Rect{ .cols = 6, .rows = 3 }).anchor(.center, 2, 1, 0, 0), .{});
+    try t.expectEqual(Rect{ .x = 2, .y = 1, .cols = 2, .rows = 1 }, Rect.fromView(pill));
+    _ = try pill.text(0, 0, "ok", .{});
+    var out = try render(&c);
+    defer out.deinit();
+    try t.expectEqualStrings("\n##ok##\n", out.written());
+
+    const tabs = Tabs{ .items = &.{ "Rev", "MRR" } };
+    try t.expectEqual(@as(usize, 11), tabs.width());
 }
 
 fn render(c: *canvas.Canvas) !std.Io.Writer.Allocating {

@@ -2,7 +2,7 @@
 # Use this checkout's build, not whatever is on PATH.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ ! -x "$root/zig-out/bin/sairen" ]; then
+if [ ! -x "$root/zig-out/bin/cin" ]; then
     (cd "$root" && zig build)
 fi
-exec "$root/zig-out/bin/sairen" extensions "$@"
+exec "$root/zig-out/bin/cin" extensions "$@"

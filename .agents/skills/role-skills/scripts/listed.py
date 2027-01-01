@@ -17,7 +17,7 @@ if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
     sys.exit(__doc__)
 skill = sys.argv[1]
 roles = list(dict.fromkeys(["default", "task", "designer", "review", "scout", *sys.argv[2:]]))
-binary = str(Path(os.environ.get("SAIREN", "zig-out/bin/sairen")).resolve())
+binary = str(Path(os.environ.get("SAIREN", "zig-out/bin/cin")).resolve())
 systems = []
 
 

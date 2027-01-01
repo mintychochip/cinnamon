@@ -17,11 +17,11 @@ When the sandbox is active, the composer footer displays both the sandbox and ne
 
 | Scope | Command |
 | --- | --- |
-| Enable for one run | `srn --sandbox` |
-| Enable without network access | `srn --sandbox --sandbox-network off` |
-| Ignore a saved sandbox setting | `srn --no-sandbox` |
-| Enable by default | `srn settings set sandbox on` |
-| Disable network by default | `srn settings set sandbox-network off` |
+| Enable for one run | `cin --sandbox` |
+| Enable without network access | `cin --sandbox --sandbox-network off` |
+| Ignore a saved sandbox setting | `cin --no-sandbox` |
+| Enable by default | `cin settings set sandbox on` |
+| Disable network by default | `cin settings set sandbox-network off` |
 
 ## Project and system requirements
 
@@ -29,7 +29,7 @@ Inside the sandbox, scripts and `!` commands can write only to the project (the 
 
 - **System requirements:** [Bubblewrap](https://github.com/containers/bubblewrap) and unprivileged user namespaces. While networking is enabled, **Linux 6.12 with Landlock** is also required.
 - **Fail-closed startup:** If the sandbox cannot start, or if you launch Sairen in your home directory, `/tmp`, or another shared directory, Sairen explains why and exits. It never falls back to running commands unsandboxed.
-- **ACP sessions:** With [`srn acp`](./inside-paseo-and-other-clients.mdx#inside-paseo-and-other-clients), the sandbox follows each session's folder and refuses any session where it cannot start. The client must start Sairen in a project folder as well.
+- **ACP sessions:** With [`cin acp`](./inside-paseo-and-other-clients.mdx#inside-paseo-and-other-clients), the sandbox follows each session's folder and refuses any session where it cannot start. The client must start Sairen in a project folder as well.
 
 ## Subagents and tools
 

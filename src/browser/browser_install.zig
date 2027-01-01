@@ -1,4 +1,4 @@
-//! `srn browser install`: one password prompt, no developer mode.
+//! `cin browser install`: one password prompt, no developer mode.
 //!
 //! Chrome on Linux ignores --load-extension and per-user registration, but
 //! installs a packed extension named in its system folder. The browser packs
@@ -156,7 +156,7 @@ const Install = struct {
         if (targets.items.len > 1) {
             try s.out.writeAll("Registering the extension needs your password once.\n");
             if (!try s.asRoot("umask 022; entry=$1; shift; for f; do mkdir -p \"${f%/*}\" && printf %s \"$entry\" >\"$f\" || exit 1; done", targets.items))
-                return s.problem("the extension wasn't registered; run srn browser install again to retry", .{});
+                return s.problem("the extension wasn't registered; run cin browser install again to retry", .{});
         }
         try config.save(s.io, try s.at("id"), id);
         for (found.items) |b| try s.out.print("Installed for {s}.\n", .{b.name});
@@ -173,7 +173,7 @@ const Install = struct {
             if (try s.read(target) != null) try targets.append(s.arena, target);
         }
         if (targets.items.len > 0 and !try s.asRoot("rm -f -- \"$@\"", targets.items))
-            return s.problem("the extension is still registered; run srn browser uninstall again to retry", .{});
+            return s.problem("the extension is still registered; run cin browser uninstall again to retry", .{});
         for (browsers) |b| Io.Dir.cwd().deleteFile(s.io, try s.hostManifest(b)) catch {};
         try Io.Dir.cwd().deleteTree(s.io, s.dir);
         try s.out.writeAll("Removed. The browser drops the extension when it next starts.\n");
@@ -210,10 +210,10 @@ pub fn installed(arena: Allocator, io: Io, env: *const std.process.Environ.Map) 
 
 pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, verb: []const u8) !u8 {
     const s: Install = .{ .arena = arena, .io = io, .env = env, .out = out, .err = err, .dir = try Trace.statePath(arena, env, "browser") };
-    if (@import("platform").is_macos) return s.problem("driving a browser needs Linux for now; srn browser is unavailable on macOS", .{});
+    if (@import("platform").is_macos) return s.problem("driving a browser needs Linux for now; cin browser is unavailable on macOS", .{});
     if (std.mem.eql(u8, verb, "install")) return s.install();
     if (std.mem.eql(u8, verb, "uninstall")) return s.uninstall();
-    return s.problem("usage: srn browser install | uninstall", .{});
+    return s.problem("usage: cin browser install | uninstall", .{});
 }
 
 test "a packed extension's ID is read from its header" {

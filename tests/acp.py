@@ -17,7 +17,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cin").resolve())
 passed = 0
 
 
@@ -241,7 +241,7 @@ try:
 
     # Commands answer without a model request.
     count = len(requests)
-    for words, expect in (("/help", "/goal"), ("/clear", "terminal's screen"), ("/login", "srn login"), ("/wat now", "Unknown command: /wat"),
+    for words, expect in (("/help", "/goal"), ("/clear", "terminal's screen"), ("/login", "cin login"), ("/wat now", "Unknown command: /wat"),
                           ("/model", "custom/mock-1"), ("/thinking", "Thinking: auto"), ("/mode", "Mode: none"), ("/context", "**Context:**"), ("/usage", "Plan limits"),
                           ("/goal", "Nothing running"), ("/eval", "No current goal"), ("/extensions", "greet"), ("/diff", "marker.txt")):
         r = c.ask(sid, words)

@@ -63,12 +63,15 @@ pub const Mouse = events.Mouse;
 pub const Decoder = events.Decoder;
 pub const Toggle = @import("tui/forms.zig").Toggle;
 pub const RadioGroup = @import("tui/forms.zig").RadioGroup;
+pub const Segmented = @import("tui/forms.zig").Segmented;
 pub const frames = @import("tui/frames.zig");
 /// Wrap stdout's writer in this so each flush reaches the screen at once.
 pub const Frames = frames.Frames;
 pub const highlight = @import("tui/highlight.zig");
 pub const languages = @import("tui/languages.zig");
 pub const layout = @import("tui/layout.zig");
+pub const Layer = layout.Layer;
+pub const Layers = layout.Layers;
 pub const markdown = @import("tui/markdown.zig");
 pub const Markdown = markdown.Markdown;
 pub const mermaid = @import("tui/mermaid.zig");
@@ -106,9 +109,15 @@ pub const TextInput = @import("tui/text_input.zig").TextInput;
 pub const TreeView = @import("tui/tree_view.zig").TreeView;
 pub const widgets = @import("tui/widgets.zig");
 pub const Rect = widgets.Rect;
+pub const Edge = widgets.Edge;
+pub const Dock = widgets.Dock;
+pub const Anchor = widgets.Anchor;
 pub const Direction = widgets.Direction;
 pub const Constraint = widgets.Constraint;
 pub const split = widgets.split;
+pub const grid = widgets.grid;
+pub const fitColumns = widgets.fitColumns;
+pub const overlay = widgets.overlay;
 pub const Alignment = widgets.Alignment;
 pub const Wrap = widgets.Wrap;
 pub const TextOptions = widgets.TextOptions;
@@ -145,9 +154,11 @@ pub fn styled(w: *Writer, style: Style, text: []const u8) !void {
     try style.end(w);
 }
 
-/// A whole-draft completion. It appears while it's a prefix match for a
-/// single token at the cursor; an exact match closes the menu, so Enter can
-/// submit it.
+/// A command completion, including nested subcommands separated by a single
+/// space (e.g. `/autoresearch pause`). Top-level matches appear while typing a
+/// single token; once a command matches exactly or a space follows it, its
+/// direct nested subcommands appear. Typing an exact command without pressing
+/// arrows or Tab keeps Enter submitting the parent command.
 pub const Choice = struct {
     text: []const u8,
     description: []const u8,
@@ -490,6 +501,7 @@ pub const Editor = struct {
     path_io: ?std.Io = null,
     paths: @import("tui/paths.zig").Menu = .{},
     choice: usize = 0,
+    menu_navigated: bool = false,
     menu_dismissed: bool = false,
     /// First wrapped row in the viewport. It only moves when it must, so
     /// editing the middle of a long prompt doesn't make the screen jump.
@@ -1021,6 +1033,7 @@ pub const Editor = struct {
         e.palette.open = false;
         e.choices = choices;
         e.choice = 0;
+        e.menu_navigated = false;
     }
 
     pub fn remember(e: *Editor, line: []const u8) !void {
@@ -1201,6 +1214,7 @@ pub const Editor = struct {
         e.cursor = 0;
         e.draft_cursor = 0;
         e.choice = 0;
+        e.menu_navigated = false;
         e.menu_dismissed = false;
         e.view_start = 0;
         e.at = e.history.items.len;
@@ -1273,7 +1287,7 @@ pub const Editor = struct {
             .key => |key| {
                 e.notice = null;
                 const action = try e.handleKey(key);
-                if (action == .submit and try e.completeChoice()) return null;
+                if (action == .submit and try e.completeChoiceFor(true)) return null;
                 // A key that was typed, or split across pastes, is whole now.
                 if (action == .submit) try e.hideSecrets();
                 // A command queued behind a turn waits, except side commands
@@ -1530,6 +1544,8 @@ pub const Editor = struct {
 
     pub const IdlePanel = struct {
         ctx: *anyopaque,
+        /// Draw even without a timer when the app has static content.
+        visible: ?*const fn (*anyopaque) bool = null,
         interval: *const fn (*anyopaque) i32,
         draw: *const fn (*anyopaque, Size) anyerror!void,
         /// Return true to consume the event. Null cancels any active drag.
@@ -1741,6 +1757,7 @@ pub const Editor = struct {
         e.leaveMarker();
         e.enterQueue();
         e.choice = 0;
+        e.menu_navigated = false;
         e.menu_dismissed = false;
     }
 
@@ -1749,7 +1766,40 @@ pub const Editor = struct {
         e.cursor = from;
         e.leaveMarker();
         e.choice = 0;
+        e.menu_navigated = false;
         e.menu_dismissed = false;
+    }
+
+    fn exactChoice(e: *const Editor, text: []const u8) bool {
+        for (e.choices) |choice| {
+            if (std.mem.eql(u8, choice.text, text)) return true;
+        }
+        return false;
+    }
+
+    fn choiceMatches(choice_text: []const u8, text: []const u8, nested_only: bool) bool {
+        if (nested_only) {
+            return choice_text.len > text.len and
+                std.mem.startsWith(u8, choice_text, text) and
+                choice_text[text.len] == ' ' and
+                std.mem.findScalarPos(u8, choice_text, text.len + 1, ' ') == null;
+        }
+        if (std.mem.findScalar(u8, text, ' ') != null) {
+            if (!std.mem.startsWith(u8, choice_text, text) or choice_text.len == text.len) return false;
+            return std.mem.findScalarPos(u8, choice_text, text.len, ' ') == null;
+        }
+        return std.mem.findScalar(u8, choice_text, ' ') == null and std.mem.startsWith(u8, choice_text, text);
+    }
+
+    /// True when the menu is showing nested subcommands without an active
+    /// selection yet, so Enter submits the draft while Tab or arrows pick one.
+    fn menuPassive(e: *const Editor) bool {
+        if (e.menu_navigated or e.menu_dismissed) return false;
+        if (e.paths.names.items.len != 0) return false;
+        const text = e.text.items;
+        if (text.len == 0 or e.cursor != text.len) return false;
+        if (std.mem.findAny(u8, text, "\t\n") != null) return false;
+        return std.mem.endsWith(u8, text, " ") or e.exactChoice(text);
     }
 
     fn menuCount(e: *Editor) usize {
@@ -1761,20 +1811,21 @@ pub const Editor = struct {
             if (token.len != 0) return e.paths.names.items.len;
         }
         if (text.len == 0 or e.cursor != text.len) return 0;
-        if (std.mem.findAny(u8, text, " \t\n") != null) return 0;
+        if (std.mem.findAny(u8, text, "\t\n") != null) return 0;
+        const nested_only = e.exactChoice(text);
         var count: usize = 0;
         for (e.choices) |choice| {
-            if (std.mem.eql(u8, choice.text, text)) return 0;
-            if (std.mem.startsWith(u8, choice.text, text)) count += 1;
+            if (choiceMatches(choice.text, text, nested_only)) count += 1;
         }
         return count;
     }
 
     fn choiceAt(e: *Editor, index: usize) Choice {
         if (e.paths.names.items.len != 0) return .{ .text = e.paths.names.items[index], .description = "" };
+        const nested_only = e.exactChoice(e.text.items);
         var seen: usize = 0;
         for (e.choices) |choice| {
-            if (!std.mem.startsWith(u8, choice.text, e.text.items)) continue;
+            if (!choiceMatches(choice.text, e.text.items, nested_only)) continue;
             if (seen == index) return choice;
             seen += 1;
         }
@@ -1784,12 +1835,22 @@ pub const Editor = struct {
     fn moveChoice(e: *Editor, up: bool) bool {
         const count = e.menuCount();
         if (count == 0) return false;
+        if (e.menuPassive()) {
+            e.menu_navigated = true;
+            e.choice = if (up) count - 1 else 0;
+            return true;
+        }
         e.choice = @min(e.choice, count - 1);
         e.choice = if (up) (e.choice + count - 1) % count else (e.choice + 1) % count;
         return true;
     }
 
     fn completeChoice(e: *Editor) !bool {
+        return e.completeChoiceFor(false);
+    }
+
+    fn completeChoiceFor(e: *Editor, from_submit: bool) !bool {
+        if (from_submit and e.menuPassive()) return false;
         const count = e.menuCount();
         if (count == 0) return false;
         const choice = e.choiceAt(@min(e.choice, count - 1));
@@ -1804,6 +1865,7 @@ pub const Editor = struct {
         try e.text.appendSlice(e.gpa, choice.text);
         e.cursor = e.text.items.len;
         e.choice = 0;
+        e.menu_navigated = false;
         return true;
     }
 
@@ -1845,6 +1907,7 @@ pub const Editor = struct {
             e.cursor = @min(e.draft_cursor, e.text.items.len);
         }
         e.choice = 0;
+        e.menu_navigated = false;
         e.menu_dismissed = false;
     }
 
@@ -2108,7 +2171,7 @@ pub const Editor = struct {
         e.drawn_cols = screen.cols;
         e.drawn_rows = screen.rows;
         if (!full and !e.modalActive()) if (e.idle_panel) |panel| {
-            if (panel.interval(panel.ctx) > 0) return panel.draw(panel.ctx, screen);
+            if (panel.interval(panel.ctx) > 0 or (panel.visible != null and panel.visible.?(panel.ctx))) return panel.draw(panel.ctx, screen);
         };
         // After a resize, which may have cleared the images away, and
         // only for a screen that's about to show the composer.
@@ -2407,15 +2470,27 @@ pub const Editor = struct {
     }
 
     fn drawMenu(e: *Editor, view: View, matches: usize) !void {
+        const passive = e.menuPassive();
         const first = @min(e.choice -| (view.rows - 1), matches - view.rows);
         var name_width: usize = 0;
-        for (0..matches) |i| name_width = @max(name_width, textWidth(e.choiceAt(i).text));
+        for (0..matches) |i| name_width = @max(name_width, textWidth(menuLabel(e.text.items, e.choiceAt(i).text)));
         for (0..view.rows) |y| {
             const i = first + y;
-            try drawChoice(view, y, e.choiceAt(i), name_width, i == e.choice);
+            var item = e.choiceAt(i);
+            item.text = menuLabel(e.text.items, item.text);
+            try drawChoice(view, y, item, name_width, !passive and i == e.choice);
         }
     }
 };
+
+fn menuLabel(text: []const u8, choice_text: []const u8) []const u8 {
+    if (std.mem.findScalarLast(u8, text, ' ')) |space| {
+        if (std.mem.startsWith(u8, choice_text, text[0 .. space + 1])) return choice_text[space + 1 ..];
+    } else if (choice_text.len > text.len and std.mem.startsWith(u8, choice_text, text) and choice_text[text.len] == ' ') {
+        return choice_text[text.len + 1 ..];
+    }
+    return choice_text;
+}
 
 fn drawChoice(view: View, y: usize, choice: Choice, name_width: usize, selected: bool) !void {
     const style: Style = if (selected) .{ .fg = .cyan, .bold = true } else .{};
@@ -2880,6 +2955,7 @@ fn setText(e: *Editor, text: []const u8) !void {
     e.cursor = text.len;
     e.view_start = 0;
     e.choice = 0;
+    e.menu_navigated = false;
     e.menu_dismissed = false;
 }
 
@@ -4138,6 +4214,73 @@ test "completion filters spellings and closes on an exact command" {
     try e.remember("same");
     try e.remember("same");
     try std.testing.expectEqual(@as(usize, 1), e.history.items.len);
+}
+
+test "nested subcommands show passively on exact command or space without blocking Enter" {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var e = testEditor(&out.writer);
+    defer e.freeAllocations();
+    e.setChoices(&.{
+        .{ .text = "/autoresearch", .description = "Improve metrics by experiments" },
+        .{ .text = "/help", .description = "List commands" },
+        .{ .text = "/autoresearch pause", .description = "Wait for the current turn, then pause" },
+        .{ .text = "/autoresearch resume", .description = "Continue the paused autoresearch" },
+        .{ .text = "/autoresearch clear", .description = "Drop the active autoresearch" },
+    });
+
+    // Top-level typing does not list nested subcommands.
+    try setText(&e, "/");
+    try std.testing.expectEqual(@as(usize, 2), e.menuCount());
+    try std.testing.expect(!e.menuPassive());
+
+    // Exact match shows direct subcommands passively, labeled without parent prefix.
+    try setText(&e, "/autoresearch");
+    try std.testing.expectEqual(@as(usize, 3), e.menuCount());
+    try std.testing.expect(e.menuPassive());
+    _ = try e.render(.{ .cols = 50, .rows = 8 }, false);
+    const exact_frame = try frameText(&e);
+    defer std.testing.allocator.free(exact_frame);
+    try std.testing.expect(std.mem.find(u8, exact_frame, "  pause   ") != null);
+    try std.testing.expect(std.mem.find(u8, exact_frame, "› pause") == null);
+    try std.testing.expect(std.mem.find(u8, exact_frame, "/autoresearch pause") == null);
+    try std.testing.expectEqual(Editor.Action.submit, (try e.applyEvent(.{ .key = .{ .code = .enter } })).?);
+
+    // Trailing space keeps the passive list open and still lets Enter submit.
+    try setText(&e, "/autoresearch ");
+    try std.testing.expectEqual(@as(usize, 3), e.menuCount());
+    try std.testing.expect(e.menuPassive());
+    try std.testing.expectEqual(Editor.Action.submit, (try e.applyEvent(.{ .key = .{ .code = .enter } })).?);
+
+    // First Down highlights index 0 so Enter completes it.
+    try std.testing.expect((try e.applyEvent(.{ .key = .{ .code = .down } })) == null);
+    try std.testing.expect(!e.menuPassive());
+    try std.testing.expectEqual(@as(usize, 0), e.choice);
+    try std.testing.expect((try e.applyEvent(.{ .key = .{ .code = .enter } })) == null);
+    try std.testing.expectEqualStrings("/autoresearch pause", e.text.items);
+    try std.testing.expectEqual(@as(usize, 0), e.menuCount());
+    try std.testing.expectEqual(Editor.Action.submit, (try e.applyEvent(.{ .key = .{ .code = .enter } })).?);
+
+    // Tab completes immediately from the passive menu.
+    try setText(&e, "/autoresearch");
+    try std.testing.expect((try e.applyEvent(.{ .key = .{ .code = .tab } })) == null);
+    try std.testing.expectEqualStrings("/autoresearch pause", e.text.items);
+
+    // Typing a subcommand prefix activates filtering and completion; free text closes the menu.
+    try setText(&e, "/autoresearch r");
+    try std.testing.expectEqual(@as(usize, 1), e.menuCount());
+    try std.testing.expect(!e.menuPassive());
+    try std.testing.expect((try e.applyEvent(.{ .key = .{ .code = .enter } })) == null);
+    try std.testing.expectEqualStrings("/autoresearch resume", e.text.items);
+
+    try setText(&e, "/autoresearch make fast");
+    try std.testing.expectEqual(@as(usize, 0), e.menuCount());
+    try setText(&e, "/autoresearch clear the warnings");
+    try std.testing.expectEqual(@as(usize, 0), e.menuCount());
+
+    // Exact command with no nested subcommands closes the menu.
+    try setText(&e, "/help");
+    try std.testing.expectEqual(@as(usize, 0), e.menuCount());
 }
 
 test "clusters move and clip as terminal cells" {

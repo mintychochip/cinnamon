@@ -28,8 +28,8 @@ results to arbitrary shell syntax or general interpreter performance.
 Build with `zig build -Doptimize=ReleaseFast`. These run against a loopback
 mock provider in temporary workspaces with no provider credentials:
 
-    python3 bench/session_memory.py zig-out/bin/sairen --cycles 10 --turns 25
-    python3 bench/agent_memory.py zig-out/bin/sairen --waves 12 --children 4
+    python3 bench/session_memory.py zig-out/bin/cin --cycles 10 --turns 25
+    python3 bench/agent_memory.py zig-out/bin/cin --waves 12 --children 4
 
 The session soak needs Python `pexpect` and `zls` on PATH. It samples the
 interactive process after each group of edits, then starts a new conversation.
@@ -43,7 +43,7 @@ With Python `pexpect` installed and the user's OpenCode Go sign-in (or `SAIREN_D
 
     zig build
     python3 bench/goal_ab.py
-    python3 bench/goal_ab.py zig-out/bin/sairen goal_holdout.json
+    python3 bench/goal_ab.py zig-out/bin/cin goal_holdout.json
 
 `SAIREN_DECIDER` overrides the default `opencode/jev-1.16`; the harness copies
 the user's credential file into its temporary config without their settings or
@@ -365,9 +365,9 @@ An edit to a shared prompt or tool description changes arm A too, so one
 binary can't measure it. Keep a copy of each build and compare them:
 
 ```sh
-cp zig-out/bin/sairen /tmp/sairen-before   # before the change
+cp zig-out/bin/cin /tmp/sairen-before   # before the change
 zig build --release=small
-cp zig-out/bin/sairen /tmp/sairen-after
+cp zig-out/bin/cin /tmp/sairen-after
 python3 bench/ab_test.py --sairen /tmp/sairen-before \
   --candidate-sairen /tmp/sairen-after --tasks quality --dry-run
 ```
@@ -443,7 +443,7 @@ long wait and an unfinished edit.
 ```sh
 python3 bench/inbox_eval.py --old /tmp/sairen-before --dry-run
 python3 bench/inbox_eval.py --old /tmp/sairen-before \
-  --new zig-out/bin/sairen --thinking medium \
+  --new zig-out/bin/cin --thinking medium \
   --output bench/results/inbox-1
 ```
 
@@ -471,10 +471,10 @@ back by itself; what it buys is a decision the agent couldn't make before.
 After `zig build`, run from the root:
 
 ```sh
-python3 bench/research_history.py /path/to/pre-history/sairen zig-out/bin/sairen
-python3 bench/research_search.py zig-out/bin/sairen
-python3 bench/research_confidence.py zig-out/bin/sairen
-python3 bench/research_gates.py zig-out/bin/sairen
+python3 bench/research_history.py /path/to/pre-history/sairen zig-out/bin/cin
+python3 bench/research_search.py zig-out/bin/cin
+python3 bench/research_confidence.py zig-out/bin/cin
+python3 bench/research_gates.py zig-out/bin/cin
 ```
 
 Only history requires an old binary. The others ablate policies on identical synthetic inputs, not live model sessions. The search oracle enumerates 36 points per landscape. Greedy is a simulated single-axis incumbent, not an old agent trace. Each policy gets at most 14 observations including baseline; stopping is replayed against its own fixed trace. Hit means the minimum sum was observed, coverage counts distinct true Pareto vectors, regret is excess sum over the optimum. The ten cases include two orderings of each of five landscapes, not independent random trials. The archive replay measures both mistaken deletions and extra survivors. Proxy cost counts examples, not wall time; the shifted case deliberately breaks proxy representativeness. Challenge selection uses separate held-out sorter inputs.

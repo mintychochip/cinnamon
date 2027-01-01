@@ -1363,7 +1363,7 @@ print(Path.cwd())
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sairen", default="zig-out/bin/sairen")
+    parser.add_argument("--sairen", default="zig-out/bin/cin")
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--base-url", help="don't put credentials in this URL; it is recorded")

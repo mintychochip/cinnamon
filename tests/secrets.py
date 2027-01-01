@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pexpect
 
-SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/sairen").resolve())
+SAIREN = str(Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/cin").resolve())
 KEY = "sk-ant-api03-Ab12Cd34Ef56Gh78Ij90Kl"  # made up
 TYPED = "ghp_Zz98Yy76Xx54Ww32Vv10UuTt98Ss76Rr54Qq"  # made up
 requests, scripts = [], []

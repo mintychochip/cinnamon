@@ -53,7 +53,7 @@ PPMs on exit. A failed check exits nonzero. This checks correctness, not speed.
 For additional trusted local samples, stage a directory including sidecars:
 
 ```sh
-python3 -B bench/modeling/corpus.py --binary zig-out/bin/sairen --clips --roundtrip --format glb ./fixtures
+python3 -B bench/modeling/corpus.py --binary zig-out/bin/cin --clips --roundtrip --format glb ./fixtures
 ```
 
 The report uses numeric IDs rather than filenames. This checks load, render

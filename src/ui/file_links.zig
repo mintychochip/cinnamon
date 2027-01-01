@@ -100,7 +100,7 @@ test "local targets open files and folders, but never programs" {
     try dir.dir.writeFile(t.io, .{ .sub_path = "src/my file-test.zig", .data = "" });
     try dir.dir.setFilePermissions(t.io, "src/run-test", .executable_file, .{});
     const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
-    const links = Links.init(t.io, root, try std.fs.path.join(a, &.{ root, "zig-out/bin/sairen" }));
+    const links = Links.init(t.io, root, try std.fs.path.join(a, &.{ root, "zig-out/bin/cin" }));
     try t.expectEqualStrings("file:///a%20b/%23test.zig", try uri(a, "/a b/#test.zig"));
     try t.expectEqualStrings(links.resolve(a, "~/src/example-test.zig").?, links.resolve(a, "src/example-test.zig:12:9").?);
     try t.expectEqualStrings(links.resolve(a, "~/src/example-test.zig").?, links.resolve(a, "~/src/example-test.zig#heading").?);

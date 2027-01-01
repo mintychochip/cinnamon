@@ -1,4 +1,4 @@
-"""Offline paired A/B: python3 bench/research_confidence.py [zig-out/bin/sairen]
+"""Offline paired A/B: python3 bench/research_confidence.py [zig-out/bin/cin]
 
 Compare point Pareto on observed means to the native confidence archive on
 exactly the same blocks. Independent symmetric integer jitter plus a common
@@ -68,5 +68,5 @@ def main(binary):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('binary', nargs='?', default='zig-out/bin/sairen')
+    parser.add_argument('binary', nargs='?', default='zig-out/bin/cin')
     main(parser.parse_args().binary)

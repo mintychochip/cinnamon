@@ -93,7 +93,7 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/srn.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/bin"
           tar -xzf "$RUNNER_TEMP/srn.tar.gz" -C "$RUNNER_TEMP/bin"
-          ln -s "$(find "$RUNNER_TEMP/bin" -type f -name cinnamon | head -1)" "$RUNNER_TEMP/bin/srn"
+          ln -s "$(find "$RUNNER_TEMP/bin" -type f -name cinnamon | head -1)" "$RUNNER_TEMP/bin/cin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Collect merged PR discussions
         if: steps.gate.outputs.base

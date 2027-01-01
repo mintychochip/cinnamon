@@ -10,7 +10,7 @@
 //! same panel at the sign-in step.
 //! Login and catalog requests run as child commands, so a
 //! browser callback or slow endpoint never blocks the agent behind it.
-//! Custom endpoints, protocols and tracing stay in `srn settings`.
+//! Custom endpoints, protocols and tracing stay in `cin settings`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -38,7 +38,7 @@ const dim: tui.Style = .{ .dim = true };
 const bad: tui.Style = .{ .fg = .red };
 const good: tui.Style = .{ .fg = .green };
 
-const Mode = enum { browse, providers, key, login, models, decision, roles, role, field, themes, isolation, compaction, stats, christmas, skills, approval };
+const Mode = enum { browse, providers, key, login, models, decision, roles, role, field, themes, theme_build, isolation, compaction, stats, christmas, skills, approval };
 const christmas_choices = std.enums.values(settings_mod.Christmas);
 const compaction_modes = std.enums.values(settings_mod.Compaction);
 const isolation_modes = std.enums.values(settings_mod.Isolation);
@@ -231,6 +231,14 @@ pub const Overlay = struct {
     /// previews for real, so Esc has to know where to go back to.
     theme_index: usize = 0,
     theme_home: usize = 0,
+    theme_step: ThemeStep = .name,
+    theme_name_buf: [theme.max_name_len]u8 = undefined,
+    theme_name_len: usize = 0,
+    theme_base_buf: [16]u8 = undefined,
+    theme_base_len: usize = 0,
+    theme_accent_buf: [16]u8 = undefined,
+    theme_accent_len: usize = 0,
+    theme_draft: theme.Theme = theme.themes[0],
     compaction_index: usize = 0,
     isolation_index: usize = 0,
     skills_index: usize = 0,
@@ -242,6 +250,8 @@ pub const Overlay = struct {
     /// the panel; the session clears this once it has repainted the
     /// visible transcript in the saved one.
     theme_changed: bool = false,
+
+    const ThemeStep = enum { name, base, accent };
 
     const Field = enum {
         name,
@@ -1145,6 +1155,10 @@ pub const Overlay = struct {
                     o.decision_index = 0;
                 },
                 .field => try o.insert(text),
+                .theme_build => {
+                    try o.insertThemeText(text);
+                    o.previewThemeDraft();
+                },
                 else => {},
             },
             .key => |pressed| {
@@ -1162,6 +1176,7 @@ pub const Overlay = struct {
                     .role => try o.editingRole(pressed),
                     .field => try o.editingField(pressed),
                     .themes => try o.pickingTheme(pressed),
+                    .theme_build => try o.editingThemeBuild(pressed),
                     .compaction => try o.pickingCompaction(pressed),
                     .isolation => try o.pickingIsolation(pressed),
                     .skills => try o.pickingSkills(pressed),
@@ -1217,6 +1232,15 @@ pub const Overlay = struct {
             .themes => {
                 theme.use(themeAt(o.theme_home));
                 o.mode = .browse;
+            },
+            .theme_build => switch (o.theme_step) {
+                .accent => o.openThemeStep(.base),
+                .base => o.openThemeStep(.name),
+                .name => {
+                    o.clearInput();
+                    o.mode = .themes;
+                    o.previewTheme();
+                },
             },
             .isolation, .compaction, .stats, .christmas, .skills, .approval => o.mode = .browse,
             .role => o.mode = .roles,
@@ -1490,7 +1514,7 @@ pub const Overlay = struct {
     /// panel, the preview and any work landing behind them all show the
     /// real thing, and Esc puts the saved one back.
     fn pickingTheme(o: *Overlay, pressed: tui.Key) !void {
-        const count = theme.themes.len + 1;
+        const count = themeCount();
         if (move(&o.theme_index, count, pressed)) return o.previewTheme();
         switch (pressed.code) {
             .enter => try o.keepTheme(),
@@ -1511,6 +1535,10 @@ pub const Overlay = struct {
     }
 
     fn previewTheme(o: *Overlay) void {
+        if (isThemeBuilder(o.theme_index)) {
+            theme.use(themeAt(o.theme_home));
+            return;
+        }
         theme.use(themeAt(o.theme_index));
         // Work landing behind the panel takes these colours, so even a
         // preview somebody escapes from earns one repaint on the way out.
@@ -1518,6 +1546,7 @@ pub const Overlay = struct {
     }
 
     fn keepTheme(o: *Overlay) !void {
+        if (isThemeBuilder(o.theme_index)) return o.beginThemeBuild();
         const chosen = themeAt(o.theme_index);
         _ = o.saved.setText(.theme, if (chosen) |t| t.id else theme.terminal_id) catch
             return o.setStatus(true, o.saved.message);
@@ -1528,6 +1557,159 @@ pub const Overlay = struct {
         o.status.clearRetainingCapacity();
         o.status_bad = false;
         try o.status.print(o.gpa, "Theme {s}", .{theme.nameOf(o.saved.theme)});
+    }
+
+    fn beginThemeBuild(o: *Overlay) !void {
+        var hex: [7]u8 = undefined;
+        const base_default: u24 = if (theme.customSpec()) |s| s.base else if (theme.current()) |t| t.base else 0x1e1e2e;
+        const accent_default: u24 = if (theme.customSpec()) |s| s.accent else if (theme.current()) |t| t.lavender else 0xcba6f7;
+        const name_default: []const u8 = if (theme.customSpec()) |s| s.name else "";
+        const nlen = @min(name_default.len, o.theme_name_buf.len);
+        @memcpy(o.theme_name_buf[0..nlen], name_default[0..nlen]);
+        o.theme_name_len = nlen;
+        const b = theme.formatHex(base_default, &hex);
+        @memcpy(o.theme_base_buf[0..b.len], b);
+        o.theme_base_len = b.len;
+        const a = theme.formatHex(accent_default, &hex);
+        @memcpy(o.theme_accent_buf[0..a.len], a);
+        o.theme_accent_len = a.len;
+        o.mode = .theme_build;
+        o.openThemeStep(.name);
+        o.previewThemeDraft();
+    }
+
+    fn openThemeStep(o: *Overlay, step: ThemeStep) void {
+        o.theme_step = step;
+        o.status.clearRetainingCapacity();
+        o.clearInput();
+        const seed: []const u8 = switch (step) {
+            .name => o.theme_name_buf[0..o.theme_name_len],
+            .base => o.theme_base_buf[0..o.theme_base_len],
+            .accent => o.theme_accent_buf[0..o.theme_accent_len],
+        };
+        o.input.appendSlice(o.gpa, seed) catch {};
+        o.field_at = o.input.items.len;
+    }
+
+    fn insertThemeText(o: *Overlay, text: []const u8) !void {
+        const limit: usize = if (o.theme_step == .name) theme.max_name_len else 16;
+        var clean: std.ArrayList(u8) = .empty;
+        defer clean.deinit(o.gpa);
+        for (text) |c| {
+            if (c == '\n' or c == '\r') break;
+            if (c >= 0x20 and c != 0x7f) try clean.append(o.gpa, c);
+        }
+        if (o.input.items.len + clean.items.len > limit) return;
+        try o.input.insertSlice(o.gpa, o.field_at, clean.items);
+        o.field_at += clean.items.len;
+        o.status.clearRetainingCapacity();
+    }
+
+    fn previewThemeDraft(o: *Overlay) void {
+        const base_raw = if (o.theme_step == .base) o.input.items else o.theme_base_buf[0..o.theme_base_len];
+        const accent_raw = if (o.theme_step == .accent) o.input.items else o.theme_accent_buf[0..o.theme_accent_len];
+        const base = theme.parseHex(base_raw) orelse return;
+        const accent_color = theme.parseHex(accent_raw) orelse return;
+        const name_raw = std.mem.trim(u8, if (o.theme_step == .name) o.input.items else o.theme_name_buf[0..o.theme_name_len], " \t\r\n");
+        var spec: theme.Spec = if (theme.customSpec()) |existing| existing else .{ .base = base, .accent = accent_color };
+        spec.base = base;
+        spec.accent = accent_color;
+        spec.name = if (name_raw.len > 0) name_raw else "Custom";
+        spec.lavender = null;
+        spec.surface = null;
+        spec.text = null;
+        spec.muted = null;
+        o.theme_draft = theme.derive(spec);
+        theme.use(&o.theme_draft);
+        o.theme_changed = true;
+    }
+
+    fn editingThemeBuild(o: *Overlay, pressed: tui.Key) !void {
+        const text = o.input.items;
+        var before = o.field_at -| 1;
+        while (before > 0 and text[before] & 0xC0 == 0x80) before -= 1;
+        var after = @min(o.field_at + 1, text.len);
+        while (after < text.len and text[after] & 0xC0 == 0x80) after += 1;
+        switch (pressed.code) {
+            .enter => return o.advanceThemeBuild(),
+            .left => o.field_at = before,
+            .right => o.field_at = after,
+            .home => o.field_at = 0,
+            .end => o.field_at = text.len,
+            .backspace => {
+                o.input.replaceRangeAssumeCapacity(before, o.field_at - before, "");
+                o.field_at = before;
+                o.previewThemeDraft();
+            },
+            .delete => {
+                o.input.replaceRangeAssumeCapacity(o.field_at, after - o.field_at, "");
+                o.previewThemeDraft();
+            },
+            .character => if (pressed.ctrl) switch (pressed.char) {
+                'a' => o.field_at = 0,
+                'e' => o.field_at = text.len,
+                'u' => {
+                    o.clearInput();
+                    o.field_at = 0;
+                    o.previewThemeDraft();
+                },
+                else => {},
+            } else if (!pressed.alt) {
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(pressed.char, &buf) catch return;
+                try o.insertThemeText(buf[0..n]);
+                o.previewThemeDraft();
+            },
+            else => {},
+        }
+    }
+
+    fn advanceThemeBuild(o: *Overlay) !void {
+        const trimmed = std.mem.trim(u8, o.input.items, " \t\r\n");
+        switch (o.theme_step) {
+            .name => {
+                const chosen = if (trimmed.len > 0) trimmed else "Custom";
+                const nlen = @min(chosen.len, o.theme_name_buf.len);
+                @memcpy(o.theme_name_buf[0..nlen], chosen[0..nlen]);
+                o.theme_name_len = nlen;
+                o.openThemeStep(.base);
+                o.previewThemeDraft();
+            },
+            .base => {
+                const base = theme.parseHex(trimmed) orelse
+                    return o.setStatus(true, "Use a hex colour like #1e1e2e or #fff");
+                var hex: [7]u8 = undefined;
+                const s = theme.formatHex(base, &hex);
+                @memcpy(o.theme_base_buf[0..s.len], s);
+                o.theme_base_len = s.len;
+                o.openThemeStep(.accent);
+                o.previewThemeDraft();
+            },
+            .accent => {
+                const accent_color = theme.parseHex(trimmed) orelse
+                    return o.setStatus(true, "Use a hex colour like #cba6f7 or #f0a");
+                var hex: [7]u8 = undefined;
+                const s = theme.formatHex(accent_color, &hex);
+                @memcpy(o.theme_accent_buf[0..s.len], s);
+                o.theme_accent_len = s.len;
+                const base = theme.parseHex(o.theme_base_buf[0..o.theme_base_len]) orelse 0x1e1e2e;
+                const name = if (o.theme_name_len > 0) o.theme_name_buf[0..o.theme_name_len] else "Custom";
+                const spec: theme.Spec = .{ .name = name, .base = base, .accent = accent_color };
+                const installed = theme.saveCustom(o.saved.arena, o.saved.io, o.saved.env, spec) catch
+                    return o.setStatus(true, "Couldn't save theme.json");
+                _ = o.saved.setText(.theme, theme.custom_id) catch
+                    return o.setStatus(true, o.saved.message);
+                theme.use(installed);
+                o.theme_index = themeIndex(theme.custom_id);
+                o.theme_home = o.theme_index;
+                o.theme_changed = true;
+                o.clearInput();
+                o.mode = .browse;
+                o.status.clearRetainingCapacity();
+                o.status_bad = false;
+                try o.status.print(o.gpa, "Theme {s} saved", .{installed.name});
+            },
+        }
     }
 
     // -- Roles ----------------------------------------------------------
@@ -2465,7 +2647,8 @@ pub const Overlay = struct {
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
                 .decision => o.decisionSubtitle(&buf),
                 .roles => "Default is what sairen starts on · decision judges roles and m.decide",
-                .themes => if (themeAt(o.theme_index)) |t| t.about else theme.terminal_about,
+                .themes => if (isThemeBuilder(o.theme_index)) "Build a custom theme from base and accent colours" else if (themeAt(o.theme_index)) |t| t.about else theme.terminal_about,
+                .theme_build => "Create your own theme · live preview",
                 .role => if (o.onDefault()) "Role default · what sairen starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
                 .field => if (o.field == .decider) "Decision model · judges roles and answers m.decide" else if (o.field == .name) "Add a role" else std.fmt.bufPrint(&buf, "{s} {s}", .{ if (o.adding) "Add role" else "Role", o.draft.name }) catch "Role",
                 .models => o.modelsSubtitle(&buf),
@@ -2488,6 +2671,7 @@ pub const Overlay = struct {
             .role => cursor = try o.drawRole(body, x, y),
             .field => cursor = try o.drawField(body, x, y),
             .themes => cursor = try o.drawThemes(body, x, y),
+            .theme_build => cursor = try o.drawThemeBuild(body, x, y),
             .compaction => cursor = try o.drawPolicy(body, x, y, true),
             .isolation => cursor = try o.drawPolicy(body, x, y, false),
             .skills => cursor = try o.drawSkills(body, x, y),
@@ -2515,7 +2699,8 @@ pub const Overlay = struct {
             else
                 "↑↓ move · type to filter · Enter choose · Tab roles · Esc close",
             .roles => if (o.roles_return != null or o.home == .model) "↑↓ move · Enter open · A add · Tab LLM · Esc" else "↑↓ move · Enter open · A add · Esc close",
-            .themes => "↑↓ preview · Enter keep · Esc back without keeping it",
+            .themes => if (isThemeBuilder(o.theme_index)) "↑↓ move · Enter build · Esc back" else "↑↓ preview · Enter keep · Esc back without keeping it",
+            .theme_build => if (o.theme_step == .accent) "Enter save · Esc back" else "Enter next · Esc back",
             .isolation, .compaction, .christmas, .skills, .approval => "↑↓ move · Enter save · Esc back",
             .stats => "↑↓ move · Space/Enter toggle · Esc back",
             .role => "↑↓ move · Enter change · Esc back",
@@ -2751,7 +2936,7 @@ pub const Overlay = struct {
     }
 
     fn drawThemes(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
-        const total = theme.themes.len + 1;
+        const total = themeCount();
         const first = firstRow(o.theme_index, total, body.rows);
         // A sample transcript needs real room. Narrower panels keep the
         // list and put each scheme's own colours beside its name, since
@@ -2765,15 +2950,77 @@ pub const Overlay = struct {
                 _ = try list.text(0, row, "›", accent);
                 cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 };
             }
-            const candidate = themeAt(i);
-            _ = try tui.drawPreview(list.sub(2, row, list.cols -| 2, 1), if (candidate) |c| c.name else "Terminal", if (selected) accent else .{});
-            if (i == o.theme_home and list.cols > 20) _ = try list.text(20, row, "✓", good);
-            if (!preview) if (candidate) |c| if (body.cols > 30) {
-                for ([_]u24{ c.cyan, c.lavender, c.pink, c.green, c.yellow, c.red }, 0..) |color, n|
-                    _ = try body.text(24 + n * 2, row, "●", .{ .fg = theme.ink(color) });
-            };
+            if (isThemeBuilder(i)) {
+                const label = if (theme.custom() != null) "Edit your theme…" else "Create your own…";
+                _ = try tui.drawPreview(list.sub(2, row, list.cols -| 2, 1), label, if (selected) accent else dim);
+            } else {
+                const candidate = themeAt(i);
+                _ = try tui.drawPreview(list.sub(2, row, list.cols -| 2, 1), if (candidate) |c| c.name else "Terminal", if (selected) accent else .{});
+                if (i == o.theme_home and list.cols > 20) _ = try list.text(20, row, "✓", good);
+                if (!preview) if (candidate) |c| if (body.cols > 30) {
+                    for ([_]u24{ c.cyan, c.lavender, c.pink, c.green, c.yellow, c.red }, 0..) |color, n|
+                        _ = try body.text(24 + n * 2, row, "●", .{ .fg = theme.ink(color) });
+                };
+            }
         }
-        if (preview) try drawThemePreview(body.sub(25, 0, body.cols - 25, body.rows), themeAt(o.theme_index));
+        if (preview) {
+            const shown = if (isThemeBuilder(o.theme_index)) themeAt(o.theme_home) else themeAt(o.theme_index);
+            try drawThemePreview(body.sub(25, 0, body.cols - 25, body.rows), shown);
+        }
+        return cursor;
+    }
+
+    fn drawThemeBuild(o: *Overlay, body: tui.View, panel_x: usize, body_y: usize) !tui.Position {
+        const preview = body.cols >= 60;
+        const left = body.sub(0, 0, if (preview) 28 else body.cols, body.rows);
+        const steps = [_]struct { step: ThemeStep, label: []const u8, hint: []const u8 }{
+            .{ .step = .name, .label = "Name", .hint = "e.g. Midnight Plum" },
+            .{ .step = .base, .label = "Base", .hint = "hex background, e.g. #1e1e2e" },
+            .{ .step = .accent, .label = "Accent", .hint = "hex highlight, e.g. #cba6f7" },
+        };
+        var cursor: tui.Position = .{ .row = 1 + body_y, .col = panel_x + 3 };
+        for (steps, 0..) |item, i| {
+            const row = i * 2;
+            if (row >= left.rows) break;
+            const active_step = o.theme_step == item.step;
+            const done = @intFromEnum(o.theme_step) > @intFromEnum(item.step);
+            const value = if (active_step) o.input.items else switch (item.step) {
+                .name => o.theme_name_buf[0..o.theme_name_len],
+                .base => o.theme_base_buf[0..o.theme_base_len],
+                .accent => o.theme_accent_buf[0..o.theme_accent_len],
+            };
+            if (active_step) _ = try left.text(0, row, "›", accent) else if (done) _ = try left.text(0, row, "✓", good);
+            _ = try left.text(2, row, item.label, if (active_step) accent else dim);
+            const field_x: usize = 10;
+            if (item.step != .name) if (theme.parseHex(value)) |color| if (left.cols > field_x + 2) {
+                _ = try left.text(field_x, row, "●", .{ .fg = theme.ink(color) });
+            };
+            const text_x: usize = if (item.step == .name) field_x else field_x + 2;
+            const room = left.cols -| text_x;
+            if (room > 0) {
+                if (active_step) {
+                    const area = left.sub(text_x, row, room, 1);
+                    const at = try flow(null, room, value, o.field_at, 0);
+                    _ = try flow(area, room, value, o.field_at, 0);
+                    cursor = .{ .row = 1 + body_y + row, .col = panel_x + 3 + text_x + @min(at.col, room -| 1) };
+                } else {
+                    const shown = if (value.len > 0) value else item.hint;
+                    _ = try tui.drawPreview(left.sub(text_x, row, room, 1), shown, if (value.len > 0) .{} else dim);
+                }
+            }
+            if (active_step and row + 1 < left.rows) {
+                _ = try tui.drawPreview(left.sub(2, row + 1, left.cols -| 2, 1), item.hint, dim);
+            }
+        }
+        const swatch_row = steps.len * 2 + 1;
+        if (swatch_row < left.rows) {
+            const d = &o.theme_draft;
+            for ([_]u24{ d.red, d.orange, d.yellow, d.green, d.teal, d.cyan, d.blue, d.lavender, d.purple, d.pink }, 0..) |color, n| {
+                const col = 2 + n * 2;
+                if (col < left.cols) _ = try left.text(col, swatch_row, "●", .{ .fg = theme.ink(color) });
+            }
+        }
+        if (preview) try drawThemePreview(body.sub(30, 0, body.cols - 30, body.rows), &o.theme_draft);
         return cursor;
     }
 
@@ -3208,13 +3455,26 @@ pub const Overlay = struct {
     }
 };
 
-/// Zero is the terminal's own colours; the schemes follow it.
+/// Zero is the terminal's own colours; the predefined schemes follow,
+/// then the saved custom theme when one exists, then the builder row.
+fn themeCount() usize {
+    return 1 + theme.themes.len + @intFromBool(theme.custom() != null) + 1;
+}
+
+fn isThemeBuilder(index: usize) bool {
+    return index + 1 == themeCount();
+}
+
 fn themeAt(index: usize) ?*const theme.Theme {
-    return if (index == 0) null else &theme.themes[index - 1];
+    if (index == 0) return null;
+    if (index <= theme.themes.len) return &theme.themes[index - 1];
+    if (index == theme.themes.len + 1 and theme.custom() != null) return theme.custom();
+    return null;
 }
 
 fn themeIndex(id: ?[]const u8) usize {
     const saved = id orelse return 0;
+    if (eql(saved, theme.custom_id)) return if (theme.custom() != null) theme.themes.len + 1 else 0;
     for (theme.themes, 1..) |t, i| if (eql(t.id, saved)) return i;
     return 0;
 }
@@ -4386,6 +4646,8 @@ test "Themes preview for real, Esc puts the saved one back, and Enter keeps one"
     // Enter keeps one, and the session hears it owes a repaint.
     try o.openText("/settings themes");
     try Do.press(&o, .end);
+    try testing.expect(isThemeBuilder(o.theme_index));
+    try Do.press(&o, .up);
     try Do.press(&o, .enter);
     try testing.expect(o.mode == .browse and o.theme_changed);
     try testing.expectEqualStrings("solarized-light", saved.theme.?);
@@ -4415,4 +4677,27 @@ test "Themes preview for real, Esc puts the saved one back, and Enter keeps one"
     const narrow = try Do.shown(&o, &canvas, alloc, .{ .cols = 44, .rows = 24 });
     try testing.expect(std.mem.find(u8, narrow, "Solarized Light") != null);
     try testing.expect(std.mem.find(u8, narrow, "●") != null);
+
+    // The guided builder writes theme.json, previews live and saves custom.
+    defer theme.clearCustom();
+    try o.openText("/settings theme");
+    try Do.press(&o, .end);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .theme_build and o.theme_step == .name);
+    for ("Plum Dusk") |ch| try o.handle(.{ .key = .{ .code = .character, .char = ch } });
+    try Do.press(&o, .enter);
+    try testing.expect(o.theme_step == .base);
+    try o.handle(.{ .key = .{ .code = .character, .char = 'u', .ctrl = true } });
+    for ("#1a1026") |ch| try o.handle(.{ .key = .{ .code = .character, .char = ch } });
+    try Do.press(&o, .enter);
+    try testing.expect(o.theme_step == .accent);
+    try o.handle(.{ .key = .{ .code = .character, .char = 'u', .ctrl = true } });
+    for ("#d9a7ff") |ch| try o.handle(.{ .key = .{ .code = .character, .char = ch } });
+    const build_view = try Do.shown(&o, &canvas, alloc, .{ .cols = 90, .rows = 24 });
+    try testing.expect(std.mem.find(u8, build_view, "48;2;26;16;38") != null);
+    try Do.press(&o, .enter);
+    try testing.expect(o.mode == .browse);
+    try testing.expectEqualStrings(theme.custom_id, saved.theme.?);
+    try testing.expectEqualStrings("Plum Dusk", theme.current().?.name);
+    try testing.expect(theme.custom() != null);
 }

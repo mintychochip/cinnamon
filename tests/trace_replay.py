@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-BINARY = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/sairen').resolve())
+BINARY = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'zig-out/bin/cin').resolve())
 T0 = 1_700_000_000_000
 ROOT, CHILD, GRANDCHILD = 'a' * 32, 'b' * 32, 'c' * 32
 RUN = '1' * 32
@@ -205,7 +205,7 @@ def listing_and_choosing(t):
     assert '2 runs start with 1' in t.srn('replay', '1', code=1)
     assert 'no recorded run nope' in t.srn('replay', 'nope', code=1)
     for bad in (('replay', '--wat'), ('replay', 'a', 'b'), ('list', '--last', '0'), ('list', '--full'), ('wat',), ()):
-        assert 'Try srn --help' in t.srn(*bad, code=2) or bad[1:2] == ('--last',), bad
+        assert 'Try cin --help' in t.srn(*bad, code=2) or bad[1:2] == ('--last',), bad
 
 
 def damaged_and_large_logs(t):

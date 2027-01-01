@@ -91,7 +91,7 @@ def criticism(binary):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('binary', nargs='?', default='zig-out/bin/sairen')
+    parser.add_argument('binary', nargs='?', default='zig-out/bin/cin')
     parser.add_argument('--case', choices=['fidelity', 'criticism'])
     args = parser.parse_args()
     if args.case != 'criticism':

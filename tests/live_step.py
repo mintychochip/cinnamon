@@ -285,6 +285,6 @@ def run(binary, graphics):
 
 
 if __name__ == '__main__':
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'zig-out/bin/sairen').resolve()
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'zig-out/bin/cin').resolve()
     run(binary, False)
     run(binary, True)

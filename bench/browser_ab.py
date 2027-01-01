@@ -369,7 +369,7 @@ def show(runs: list[dict]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sairen", default="zig-out/bin/sairen")
+    parser.add_argument("--sairen", default="zig-out/bin/cin")
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--repeats", type=int, default=2)
