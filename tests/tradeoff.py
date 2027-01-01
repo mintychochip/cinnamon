@@ -6,6 +6,7 @@ deduplication, 3-cycle dominance protection, chart capping, option parsing,
 and error handling with no model or network calls.
 """
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
@@ -88,6 +89,49 @@ def main():
         assert 'verdict: keep exp1' in out_stdin, out_stdin
         assert '[autoresearch/p-exp1]' in out_stdin, out_stdin
         print('ok stdin, dash, and file-path invocation')
+
+        journal = basic + (
+            '#trial broken baseline try indexing\n#result broken failed wrong answer\n'
+            '#trial mix baseline,exp1 try both\nmix 95\n#result mix dropped\n'
+            '#trial next exp1 try again\n'
+        )
+        records = json.loads(assert_ok(run_tradeoff(binary, '--history', stdin_text=journal), 'history'))
+        assert [r['status'] for r in records] == ['measured', 'measured', 'failed', 'dropped', 'pending']
+        assert records[1]['parents'] == [] and records[2]['row'] is None
+        assert records[3]['parents'] == ['baseline', 'exp1']
+        for bad in ['#trial bad next unknown', '#result next kept', '#result mix kept', 'broken 50']:
+            assert_fail(run_tradeoff(binary, stdin_text=journal + bad), bad)
+        assert_fail(run_tradeoff(binary, '--history', '--charts', stdin_text=journal), 'mixed modes')
+        print('ok trial history, legacy rows and invalid transitions')
+
+        def search(log):
+            return json.loads(assert_ok(run_tradeoff(binary, '--search', stdin_text=log), 'search'))
+
+        mesh = ('metric time lower\nbaseline 50\n#axis run cold warm\n#axis size s l\n'
+                '#point baseline 0\n#require unicode\n#challenge baseline unicode pass\n')
+        plan = search(mesh)
+        assert plan['next_id'] == 1 and [c['value'] for c in plan['config']] == ['cold', 'l']
+        for bad in ('#point unknown 1', '#point baseline 2', '#axis size a b', '#budget 0',
+                    '#policy unknown', '#trial bad baseline x\n#point bad 0', '#sample baseline 50'):
+            assert_fail(run_tradeoff(binary, '--search', stdin_text=mesh + bad), bad)
+        log = mesh + '#trial fast baseline batch\n#point fast 1\n'
+        assert search(log)['pending'] == ['fast']
+        log += 'fast 10\n#challenge fast unicode fail\n'
+        assert search(log)['status'] == 'PENDING'
+        charts = assert_ok(run_tradeoff(binary, '--charts', stdin_text=log), 'challenge')
+        assert 'verdict: drop fast' in charts and 'recommended: baseline' in charts, charts
+        log += '#result fast dropped\n#trial other baseline cache\n#point other 2\n#result other failed build\n'
+        assert search(log)['next_id'] == 3 and search(log + '#budget 3')['status'] == 'BUDGET'
+        log += '#trial last baseline both\n#point last 3\nlast 5\n#challenge last unicode pass\n#result last dropped\n'
+        plan = search(log)
+        assert plan['status'] == 'EXHAUSTED' and plan['measured'] == 3 and plan['attempted'] == 4
+        assert plan['archive'] == ['last'] and plan['validated'] == ['baseline'], plan
+        batch = mesh + '#fidelity lower 0.2\n#proxy p 1\n#point p 1\n#proxy q 2\n#point q 2\n#proxy r 3\n#point r 3\n'
+        for _ in range(2):
+            name = search(batch)['promote']
+            batch += f'#trial {name} baseline test\n#result {name} failed build\n'
+        assert search(batch)['status'] == 'SCREENED'
+        print('ok finite search replay, protected fallback and proxy promotion')
 
         # 2. Multi-metric keep / frontier / drop / over-limit verdicts and dominates:.
         pareto = (

@@ -14,9 +14,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+
+const History = @import("research_history.zig").History;
 const Result = @import("tools.zig").Result;
 
-pub const usage = "m.tradeoff [--charts] [--svg] [--obj PATH] [--x NAME] [--y NAME] [--z NAME] [--current NAME] [--check NAME] [FILE]";
+pub const usage = "m.tradeoff [--history | --search | [--charts] [--svg] [--obj PATH] [--x NAME] [--y NAME] [--z NAME] [--current NAME] [--check NAME]] [FILE]";
 const max_bytes = 64 * 1024;
 const max_metrics = 16;
 const max_candidates = 128;
@@ -47,6 +49,7 @@ pub const Candidate = struct {
     ref: []const u8 = "",
     note: []const u8 = "",
     eligible: bool = true,
+    exclusion: ?[]const u8 = null,
     violation_metric: usize = 0,
     violation_is_min: bool = false,
     violation_limit: f64 = 0,
@@ -61,9 +64,12 @@ pub const Dataset = struct {
     candidates: []Candidate,
     baseline_idx: usize,
     has_weights: bool,
+    history: History,
 };
 
 pub const Options = struct {
+    history: bool = false,
+    search: bool = false,
     charts: bool = false,
     svg: bool = false,
     obj: ?[]const u8 = null,
@@ -107,7 +113,11 @@ fn parseArgs(args: []const []const u8) ?Options {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--charts")) {
+        if (std.mem.eql(u8, arg, "--history")) {
+            opts.history = true;
+        } else if (std.mem.eql(u8, arg, "--search")) {
+            opts.search = true;
+        } else if (std.mem.eql(u8, arg, "--charts")) {
             opts.charts = true;
         } else if (std.mem.eql(u8, arg, "--svg")) {
             opts.svg = true;
@@ -142,6 +152,7 @@ fn parseArgs(args: []const []const u8) ?Options {
             opts.path = arg;
         }
     }
+    if ((opts.history or opts.search) and args.len != 1 + @as(usize, @intFromBool(opts.path != null))) return null;
     return opts;
 }
 
@@ -153,6 +164,20 @@ fn errorMessage(err: anyerror) []const u8 {
         error.TooManyCandidates => "too many candidates (max 128)",
         error.DuplicateMetric => "duplicate metric name",
         error.DuplicateCandidate => "duplicate candidate name",
+        error.InvalidAxis => "expected #axis NAME VALUE VALUE ... with distinct names and distinct values",
+        error.MeshTooLarge => "search supports at most 12 axes and 4096 combinations",
+        error.InvalidPoint => "each trial and proxy needs one unique in-range #point NAME ID (zero-based)",
+        error.MissingAxes => "declare #axis before using points or a search policy",
+        error.InvalidPolicy => "expected one #policy grid|population|surrogate",
+        error.InvalidBudget => "#budget and #patience each take one count from 1 to 128, once",
+        error.InvalidSample => "expected #sample MEASURED_NAME VAL... (one finite number per metric)",
+        error.UnalignedSamples => "all eligible candidates need equal counts of at least three paired samples",
+        error.InvalidChallenge => "declare independent #require CHECK before one #challenge NAME CHECK pass|fail per measured row and check",
+        error.InvalidFidelity => "declare #fidelity lower|higher FRACTION (0 < fraction <= 1) before unique #proxy NAME SCORE rows",
+        error.InvalidTrial => "expected #trial NAME PARENT[,PARENT...] IDEA",
+        error.DuplicateTrial => "trial name already used",
+        error.InvalidParent => "trial parents must be distinct earlier measured rows",
+        error.InvalidResult => "expected one #result NAME kept|frontier|dropped after measurement or #result NAME failed REASON before it",
         error.InvalidMetric => "invalid metric line (expected: metric NAME lower|higher [UNIT] [min=X] [max=X] [weight=W])",
         error.InvalidCandidate => "invalid candidate line (expected: NAME VALUE[±NOISE]... [ref=REF] [note=TEXT])",
         error.InvalidNumber => "invalid number (must be finite; noise must be >= 0; weight must be > 0)",
@@ -174,10 +199,13 @@ pub fn parse(arena: Allocator, input: []const u8) !Dataset {
     var candidates: std.ArrayList(Candidate) = .empty;
     var has_weights = false;
     var baseline_idx: ?usize = null;
+    var history = History{};
 
     var lines = std.mem.splitScalar(u8, input, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (startsWithWord(line, "#trial")) try history.start(arena, line[6..]);
+        if (startsWithWord(line, "#result")) try history.finish(line[7..]);
         if (line.len == 0 or line[0] == '#') continue;
 
         if (startsWithWord(line, "metric")) {
@@ -198,6 +226,7 @@ pub fn parse(arena: Allocator, input: []const u8) !Dataset {
             }
             if (std.mem.eql(u8, cand.name, "baseline")) baseline_idx = candidates.items.len;
             try candidates.append(arena, cand);
+            try history.measure(arena, cand.name, line);
         }
     }
 
@@ -209,6 +238,7 @@ pub fn parse(arena: Allocator, input: []const u8) !Dataset {
         .candidates = candidates.items,
         .baseline_idx = baseline_idx orelse 0,
         .has_weights = has_weights,
+        .history = history,
     };
 }
 
@@ -410,6 +440,15 @@ pub fn analyze(arena: Allocator, input: []const u8, opts: Options) ![]const u8 {
 
 fn analyzeCore(arena: Allocator, input: []const u8, opts: Options, emit_obj: bool) !AnalyzeResult {
     const ds = try parse(arena, input);
+    if (opts.history) return .{ .text = try ds.history.json(arena) };
+    if (opts.search) return .{ .text = try @import("research_search.zig").plan(arena, input, ds) };
+    // In planned runs a failed challenge or a discarded implementation
+    // must not displace the best retained version in the human report.
+    var gated = false;
+    if (std.mem.find(u8, input, "#require") != null or std.mem.find(u8, input, "#challenge") != null or std.mem.find(u8, input, "#axis") != null or std.mem.find(u8, input, "#fidelity") != null) {
+        const report = try @import("research_gates.zig").assess(arena, input, ds);
+        gated = report.filter(ds);
+    }
     const metrics = ds.metrics;
     const candidates = ds.candidates;
     const baseline = candidates[ds.baseline_idx];
@@ -475,7 +514,7 @@ fn analyzeCore(arena: Allocator, input: []const u8, opts: Options, emit_obj: boo
 
     // 2. Frontier / dominated / over-limit summary.
     if (frontier.items.len == 0) {
-        try out.appendSlice(arena, "frontier: none (all candidates violate a hard limit)\n");
+        try out.appendSlice(arena, if (gated) "frontier: none (no retained candidate passed all requirements)\n" else "frontier: none (all candidates violate a hard limit)\n");
     } else {
         try out.appendSlice(arena, "frontier:\n");
         for (frontier.items) |fi| {
@@ -502,7 +541,9 @@ fn analyzeCore(arena: Allocator, input: []const u8, opts: Options, emit_obj: boo
             printed_dropped = true;
         }
         try out.print(arena, "- {s}: ", .{c.name});
-        if (!c.eligible) {
+        if (c.exclusion) |reason| {
+            try out.print(arena, "{s}\n", .{reason});
+        } else if (!c.eligible) {
             const m = metrics[c.violation_metric];
             const meas = c.values[c.violation_metric];
             const op = if (c.violation_is_min) "<" else ">";
@@ -753,6 +794,10 @@ fn writeVerdict(arena: Allocator, out: *std.ArrayList(u8), ds: Dataset, ci: usiz
     const cand = candidates[ci];
     const current = candidates[current_idx];
 
+    if (cand.exclusion) |reason| {
+        try out.print(arena, "verdict: drop {s} ({s})\n", .{ cand.name, reason });
+        return;
+    }
     if (!cand.eligible) {
         const m = metrics[cand.violation_metric];
         const meas = cand.values[cand.violation_metric];
@@ -806,7 +851,7 @@ fn writeVerdict(arena: Allocator, out: *std.ArrayList(u8), ds: Dataset, ci: usiz
     if (ci == current_idx) {
         try out.appendSlice(arena, " (is current)\n");
     } else if (v == .keep and !current.eligible) {
-        try out.print(arena, " (eligible; {s} is over limit)\n", .{current.name});
+        try out.print(arena, " (eligible; {s} is {s})\n", .{ current.name, if (current.exclusion != null) "excluded" else "over limit" });
     } else if (v == .keep and losses.items.len == 0) {
         try out.appendSlice(arena, " (improves ");
         try writeNames(arena, out, wins.items);
@@ -1137,7 +1182,7 @@ fn writeChartRow(arena: Allocator, out: *std.ArrayList(u8), c: Candidate, mi: us
     try out.print(arena, "{s}: {s}", .{ c.name, v.value_text });
     if (v.noise_text.len != 0) try out.print(arena, " ±{s}", .{v.noise_text});
     if (!c.eligible) {
-        try out.appendSlice(arena, " over-limit");
+        try out.appendSlice(arena, if (c.exclusion != null) " excluded" else " over-limit");
     } else if (dominated_by[ci] != null) {
         try out.appendSlice(arena, " dropped");
     } else if (rec_idx != null and ci == rec_idx.?) {

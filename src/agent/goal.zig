@@ -98,26 +98,29 @@ const research_rules =
     \\
     \\
     \\Set up once:
-    \\- If an autoresearch/* branch already has a log for this objective, continue from it.
+    \\- If an autoresearch/* branch already has a log for this objective, continue from it. Run `m.tradeoff --history autoresearch.metrics` and reconcile pending (no measurement) or measured (no recorded outcome) trials against the worktree and log before starting another. Legacy rows have no recorded parents.
     \\- Otherwise make a new autoresearch/NAME branch in its own git worktree, and work only there. Leave the user's checkout and uncommitted changes alone; if the objective depends on those changes, copy them into the worktree and commit them first. Without git, work in a copy of the directory and save each best version.
     \\- Choose the metrics that matter: one if the objective is single-minded, more when it implies a tradeoff (such as speed vs memory or accuracy vs size). For each, note lower or higher is better, unit, exact command, and any hard limit or priority the user gave. List the checks that must keep passing.
     \\- Measure the unchanged code several times to get each metric's baseline and noise. Record all of this at the top of autoresearch.md in the worktree and keep a structured metric log in autoresearch.metrics (lines of `metric NAME lower|higher [UNIT] [min=X] [max=X] [weight=W]`, then `baseline VAL[±NOISE]...`), then commit both.
     \\
+    \\For a finite design space, freeze `#axis NAME VALUE VALUE ...` lines (baseline choices first; ≤12 axes, product ≤4096), `#point baseline 0`, `#budget N` (total full attempts incl baseline, ≤128), and `#policy grid` for exhaustive runs (surrogate for limited budgets, population for crossover) in autoresearch.metrics. IDs start at 0, last axis varies fastest. Run `m.tradeoff --search autoresearch.metrics` with setup and after each result. Reconcile PENDING first. Try next_id/config; append `#point NAME ID` with #trial unless promoting an existing proxy (reuse its name and point). End this search at EXHAUSTED, BUDGET, SCREENED or optional `#patience N` PLATEAU; report coverage, not global optimality.
+    \\Freeze at least one blind spot as `#require CHECK DESCRIPTION` when possible. Record independent `#challenge NAME CHECK pass|fail` for baseline and each measured trial before charting. Use --search validated, not charts alone; missing or failed required checks block promotion. Keep close archive alternatives for retest; optional `#sample NAME VAL...` rows require equal aligned repeats for all eligible measurements. Only with a representative cheap proxy, screen a frozen batch before #trial with `#fidelity lower FRACTION` and `#proxy NAME SCORE` (+ #point for each if using axes); only run promoted names at full fidelity, never rank proxies as measurements.
+    \\
     \\For each experiment:
-    \\1. Pick one idea the log hasn't tried (starting from the current best or a frontier branch) and make only that change.
-    \\2. Run the checks and all measurements in one script, with a timeout that fits. Append the new row (`NAME VAL[±NOISE]... [ref=...] [note=...]`) to autoresearch.metrics and run `m.tradeoff --charts autoresearch.metrics` (add `--current REF` if the branch head moved) to get the deterministic keep/frontier/drop verdict, Pareto frontier, tradeoff choices and chart blocks.
+    \\1. Pick one untried idea. Before editing, append `#trial NAME PARENT[,PARENT...] IDEA` to autoresearch.metrics with a fresh name and actual earlier measured parent names (e.g. baseline). Preserve that line on rollback. If checks fail, append `#result NAME failed REASON` instead of a measurement, restore code and log the failure.
+    \\2. Run the checks and all measurements in one script, with a timeout that fits. Append the new row (`NAME VAL[±NOISE]... [ref=...] [note=...]`) to autoresearch.metrics and run `m.tradeoff --charts autoresearch.metrics` (add `--current NAME` for the current best row if the branch head moved) to get the deterministic keep/frontier/drop verdict, Pareto frontier, tradeoff choices and chart blocks.
     \\3. Repeat close results, then act on the verdict:
     \\   - Keep on autoresearch/NAME if checks pass and it wins cleanly or leads the user's weighted objective.
     \\   - Frontier if checks pass and it wins on one metric while regressing another without being dominated: commit it on a side branch autoresearch/NAME-expN (or a saved copy) and switch back to autoresearch/NAME, updating its ref= in autoresearch.metrics.
     \\   - Drop otherwise, and restore the changed files.
-    \\4. Add a line to autoresearch.md with the idea, each metric, status (kept, frontier + branch, or dropped), and the tradeoff in plain words; note any earlier frontier version it now dominates. Commit the logs, along with the change if you kept it.
+    \\4. After measurement append `#result NAME kept|frontier|dropped [DETAIL]` (choose one status) to autoresearch.metrics. Add a line to autoresearch.md with the idea, each metric, status (kept, frontier + branch, or dropped), and the tradeoff in plain words; note any earlier frontier version it now dominates. Commit the logs, along with the change if you kept it.
     \\
     \\Never change the measurements, their inputs or the checks to get better numbers. Run experiments that share a machine's resources one at a time. Failed ideas are normal: when you run out, reread the log and the code, combine frontier ideas or near misses, or try something bolder.
     \\
     \\After keeping a change or saving a frontier version, paste the ```chart fences from `m.tradeoff --charts` (baseline first, one per metric) in the text before your next tool call, so it costs no extra turn. Include the final charts when you finish.
     \\
-    \\Keep going without stopping to report progress or to ask permission for the next experiment. When you finish, run `m.tradeoff --charts autoresearch.metrics` and recommend one version like a pragmatic engineer: explain why it best fits the objective, give baselines and gains, and list the branch and kept commits. If tradeoffs produced other worthwhile frontier versions, lay them out as concrete choices ("if you prioritize X / can accept Y, use REF — you get ..., costing ...") and call out any knee or diminishing return. If the objective leaves the winner genuinely open, state which preference would flip your pick. End that reply with one of these alone on its last line:
-    \\GOAL: DONE only when the objective's own target or limit is reached and checked. Without one, keep experimenting.
+    \\Keep going without stopping to report progress or to ask permission for the next experiment. When you finish, run `m.tradeoff --charts autoresearch.metrics` and recommend only a retained --search validated version (if none, say so): explain why it best fits the objective, give baselines and gains, and list the branch and kept commits. If tradeoffs produced other worthwhile frontier versions, lay them out as concrete choices ("if you prioritize X / can accept Y, use REF — you get ..., costing ...") and call out any knee or diminishing return. If the objective leaves the winner genuinely open, state which preference would flip your pick. End that reply with one of these alone on its last line:
+    \\GOAL: DONE only when the objective's own target or limit is reached and checked. Without one, finish after checking and reporting a declared finite search's stopping condition and validated results, otherwise keep experimenting.
     \\GOAL: BLOCKED when only the user can unblock it; say what you need first.
 ;
 
@@ -685,7 +688,8 @@ test "autoresearch shares the loop but not the wording" {
     const first = try g.message(arena.allocator());
     try t.expect(std.mem.find(u8, first, "Autoresearch mode is on.") != null);
     try t.expect(std.mem.find(u8, first, "make parsing faster") != null);
-    try t.expect(std.mem.find(u8, first, "m.tradeoff") != null);
+    try t.expect(std.mem.find(u8, first, "m.tradeoff --search") != null);
+    try t.expect(std.mem.find(u8, first, "#point") != null);
     try t.expect(std.mem.find(u8, first, "Frontier") != null);
     try t.expect(std.mem.find(u8, first, "autoresearch/NAME-expN") != null);
     try t.expect(std.mem.find(u8, first, "if you prioritize X") != null);

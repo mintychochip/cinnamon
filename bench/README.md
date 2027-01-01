@@ -465,3 +465,16 @@ already listed agents on their own when the user asked them to coordinate.
 Median requests on correct sends stayed at three, while the listing grew by
 about a quarter. That growth happens once per lookup, so it doesn't buy a turn
 back by itself; what it buys is a decision the agent couldn't make before.
+
+## Autoresearch: offline feature comparisons
+
+After `zig build`, run from the root:
+
+```sh
+python3 bench/research_history.py /path/to/pre-history/sairen zig-out/bin/sairen
+python3 bench/research_search.py zig-out/bin/sairen
+python3 bench/research_confidence.py zig-out/bin/sairen
+python3 bench/research_gates.py zig-out/bin/sairen
+```
+
+Only history requires an old binary. The others ablate policies on identical synthetic inputs, not live model sessions. The search oracle enumerates 36 points per landscape. Greedy is a simulated single-axis incumbent, not an old agent trace. Each policy gets at most 14 observations including baseline; stopping is replayed against its own fixed trace. Hit means the minimum sum was observed, coverage counts distinct true Pareto vectors, regret is excess sum over the optimum. The ten cases include two orderings of each of five landscapes, not independent random trials. The archive replay measures both mistaken deletions and extra survivors. Proxy cost counts examples, not wall time; the shifted case deliberately breaks proxy representativeness. Challenge selection uses separate held-out sorter inputs.

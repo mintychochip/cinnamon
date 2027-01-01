@@ -164,13 +164,35 @@ Goal metadata stores the objective, statuses, and file baseline hashes—not exp
 - **`/autoresearch TEXT`** improves something measurable, such as `/autoresearch make the parser benchmark faster without breaking the tests`. The model tracks one metric or several when there is a tradeoff (such as speed vs memory), measures baselines with noise, and tries one idea at a time.
 
   - `autoresearch.metrics` stores structured results. `m.tradeoff` computes the Pareto frontier, keep/frontier/drop verdicts, and tradeoff recommendations deterministically. With at least 4 eligible candidates, it deduplicates correlated metrics. It caps `--charts` blocks at 40 rows, retaining the baseline, recommended, and frontier entries.
+  - `m.tradeoff --history autoresearch.metrics` returns JSON in trial order. A `#trial exp3 exp1,exp2 combine both changes` comment records the parents and idea before work starts. After the measurement row, `#result exp3 kept` records the outcome (`kept`, `frontier`, or `dropped`). For a failed check, write `#result exp3 failed REASON` instead of a measurement. An interrupted trial is `pending` before measurement or `measured` before its outcome. Older rows appear as measured without inferred parents. When resuming an existing run, the model checks pending trials and measurements without outcomes against the worktree and log before starting another trial. This recovers the log, not uncommitted code.
   - The model keeps clear wins on an `autoresearch/` branch in its own git worktree and saves non-dominated tradeoff versions on side branches (`autoresearch/NAME-expN`). It logs every result, including failures, in `autoresearch.md` there.
 
-  When it finishes, it recommends one version and lays out worthwhile alternatives as concrete parameter-to-outcome choices.
+  For a finite search, `m.tradeoff --search autoresearch.metrics` returns a JSON plan from the log. For example:
+
+  ```text
+  metric latency lower ms
+  metric memory lower MB max=128
+  baseline 100±2 40
+  #axis worker cold warm
+  #axis batch one four eight
+  #point baseline 0
+  #policy surrogate
+  #budget 5
+  #require unicode Test non-ASCII inputs separately
+  #challenge baseline unicode pass
+  ```
+
+  - The planner suggests `next_id` and `config`. IDs start at zero with the last axis changing fastest. Freeze axis order and values (up to 12 axes and 4,096 combinations). Record exactly one `#point NAME ID` per trial including failures. `grid` (default) visits IDs in order. `population` combines diverse Pareto parents with mutations. `surrogate` adds a prediction from similar measured configurations and a bonus for unexplored regions. None guarantees a global optimum.
+  - `PENDING` means finish the logged trial or record its outcome. `SEARCH` offers another attempt. `EXHAUSTED` means every ID was attempted, possibly unsuccessfully. `BUDGET` counts the baseline and failed full attempts too (default and maximum 128; log limit 64 KiB). Optional `#patience N` reports `PLATEAU` after N consecutive full observations without a new nondominated metric vector. It can stop too early. `ARCHIVE` is analysis without a mesh.
+  - `archive` conservatively keeps eligible measurements. For a fixed comparison, append `#sample NAME VAL...` for each replicate, in metric order. Use at least three independent blocks and the same block order and count for all eligible candidates. Removing a candidate requires point dominance and significant paired wins on every metric (one-sided sign tests, ties against, Bonferroni 5% across ordered pairs). This is not a guarantee across repeated adaptive looks. Without samples, ± values are treated as bounds, not confidence intervals.
+  - `gates.blind_spots` flags missing checks. Freeze independent `#require CHECK DESCRIPTION` cases and record `#challenge NAME CHECK pass` or `fail` before selecting a winner. `validated` recomputes the archive without discarded implementations or missing/failed challenges. It does not verify the truth of logged evidence.
+  - Optional screening: declare `#fidelity lower 0.25` (or `higher`) before a fixed batch of `#proxy NAME SCORE` records. Add a point per proxy if using axes. Before starting trials, inspect `gates.promote`: the best quarter rounded up plus one deterministic exploration pick if available. Reuse the promoted name and point in the full trial. Only full rows enter the archive. `SCREENED` means the batch is finished without measuring every proxy. A biased proxy can hide the optimum.
+
+  When it finishes, it lays out worthwhile alternatives as concrete parameter-to-outcome choices. It records independent challenge results before recommending a version; a missing or failed required check blocks the recommendation.
 
   It shares the `/goal` loop: use `/autoresearch pause`, `/autoresearch resume`, or `/autoresearch clear`. Esc and the 50-turn pause work the same, and only one loop can be active at a time. Steering guides the work without updating the objective through the goal classifier.
 
-  Without a target or limit in `TEXT`, it keeps experimenting until paused. These rules are instructions to the model, not a sandbox, and every turn consumes tokens.
+  Outside a bounded search, without a target or limit in `TEXT`, it keeps experimenting until paused. These rules are instructions to the model, not a sandbox, and every turn consumes tokens.
 
 ## Models, settings, and display
 
