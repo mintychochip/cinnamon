@@ -1,19 +1,21 @@
 //! Line-oriented Markdown for both complete documents and live streams.
 const std = @import("std");
-const canvas = @import("canvas.zig");
-const colors = @import("colors.zig");
-const widgets = @import("widgets.zig");
-const terminal = @import("terminal.zig");
-const highlight = @import("highlight.zig");
-const Svg = @import("svg.zig").Svg;
-const mermaid = @import("mermaid.zig");
-const plot = @import("plot.zig");
-const table = @import("table.zig");
-const picture = @import("picture.zig");
-const language_icons = @import("language_icons.zig");
-const dim_style: canvas.Style = .{ .dim = true };
-const reply_accent: canvas.Color = colors.accent;
 
+const canvas = @import("canvas.zig");
+const webUrl = canvas.webUrl;
+const colors = @import("colors.zig");
+const reply_accent: canvas.Color = colors.accent;
+const highlight = @import("highlight.zig");
+const language_icons = @import("language_icons.zig");
+const mermaid = @import("mermaid.zig");
+const picture = @import("picture.zig");
+const plot = @import("plot.zig");
+const Svg = @import("svg.zig").Svg;
+const table = @import("table.zig");
+const terminal = @import("terminal.zig");
+const widgets = @import("widgets.zig");
+
+const dim_style: canvas.Style = .{ .dim = true };
 /// Reusable parser and layout buffers. A block borrows its input and the
 /// renderer until the next call. Draw it before advancing the stream.
 pub const Markdown = struct {
@@ -242,8 +244,7 @@ pub const Markdown = struct {
         return block;
     }
 
-    /// A table laid out from its source at this width. Rows without a
-    /// separator under the first, or a pane too narrow, show the source.
+    /// Ambiguous rows or a pane too narrow show the original source.
     pub fn tableBlock(o: *Markdown, cols: usize, source: []const u8, x: usize, bars: [2]?Bar) !?Block {
         if (cols == 0) return null;
         var block: Block = .{ .x = @min(x, cols - 1), .bars = bars, .wrap = .cells };
@@ -267,12 +268,24 @@ pub const Markdown = struct {
     fn fillGrid(o: *Markdown, source: []const u8) !bool {
         var lines = std.mem.tokenizeScalar(u8, source, '\n');
         const header = lines.next() orelse return false;
-        const separator = lines.next() orelse return false;
-        if (tableSeparator(header) or !tableSeparator(separator)) return false;
-        var count: usize = 0;
-        var cells = table.Cells.init(header, table.max_columns + 1);
-        while (cells.next() != null) count += 1;
+        if (tableSeparator(header)) return false;
+        const count = columnCount(header);
         if (count > table.max_columns) return false;
+        const second = lines.peek() orelse return false;
+        const separator = if (tableSeparator(second)) lines.next().? else inferred: {
+            // Without a rule, require a bordered header and at least two
+            // matching data rows. Leave the first data row in the iterator.
+            if (count < 2 or !bordered(header)) return false;
+            var check = lines;
+            var rows: usize = 0;
+            while (check.next()) |line| {
+                if (!bordered(line) or tableSeparator(line) or columnCount(line) != count) return false;
+                rows += 1;
+            }
+            if (rows < 2) return false;
+            break :inferred "";
+        };
+        var cells: table.Cells = undefined;
 
         o.spans.clearRetainingCapacity();
         o.scratch.clearRetainingCapacity();
@@ -1187,6 +1200,18 @@ fn parseList(line: []const u8) ?ListItem {
     return .{ .ordered = ordered, .marker = rest[0..marker_len], .content = content, .checkbox = checkbox };
 }
 
+fn columnCount(line: []const u8) usize {
+    var cells = table.Cells.init(line, table.max_columns + 1);
+    var count: usize = 0;
+    while (cells.next() != null) count += 1;
+    return count;
+}
+
+fn bordered(line: []const u8) bool {
+    const s = std.mem.trim(u8, line, " \t\r");
+    return s.len >= 3 and s[0] == '|' and s[s.len - 1] == '|' and s[s.len - 2] != '\\';
+}
+
 fn tableSeparator(s: []const u8) bool {
     if (std.mem.findScalar(u8, s, '-') == null or std.mem.findScalar(u8, s, '|') == null) return false;
     for (s) |c| if (c != '|' and c != '-' and c != ':' and c != ' ' and c != '\t') return false;
@@ -1334,8 +1359,6 @@ fn parseEntity(s: []const u8) ?struct { text: []const u8, len: usize } {
     for (entities) |e| if (std.mem.startsWith(u8, s, e[0])) return .{ .text = e[1], .len = e[0].len };
     return null;
 }
-
-const webUrl = canvas.webUrl;
 
 /// What a link the model wrote on purpose may point at. A local target
 /// stays raw here, because only the transcript knows what's on disk;
@@ -1706,6 +1729,16 @@ test "narrow tables wrap their widest column, then become cards" {
         \\Language  c
         \\Owner     me
     );
+}
+
+test "consistent pipe rows can omit the separator without losing the first data row" {
+    const rows = "| GPU transcode | measured, unused |\n| Cast / AirPlay | absent |";
+    const header = "| Missing | State |\n";
+    const expected = try plainMarkdown(50, header ++ "|---|---|\n" ++ rows);
+    defer std.testing.allocator.free(expected);
+    try expectMarkdown(50, header ++ rows, std.mem.trimEnd(u8, expected, "\n"));
+    const uneven = header ++ rows ++ "\n| extra | cell | here |";
+    try expectMarkdown(50, uneven, uneven);
 }
 
 test "pipes without a separator, in quotes and in code stay as written" {
