@@ -26,6 +26,7 @@ const Output = @import("../ui/output.zig").Output;
 const inbox = @import("../agent/inbox.zig");
 const json = @import("../core/json.zig");
 const script = @import("../tools/script.zig");
+const acp_retry = @import("acp_retry.zig");
 const muse = @import("muse.zig");
 const Level = @import("thinking.zig").Level;
 const encodeLevels = @import("thinking.zig").encode;
@@ -172,6 +173,8 @@ pub const Turn = struct {
     agent_id: []const u8 = "",
     level: Level = .auto,
     approval: Approval = .full,
+    /// Idle silence watchdog in ms; 0 disables.
+    stall_ms: u32 = acp_retry.default_stall_ms,
 
     /// sairen's own binary and this agent's name, for agy's shell to reach
     /// the inbox with, then `agy` itself.
@@ -206,9 +209,16 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
 
     var stream: Stream = .{ .arena = arena, .out = out, .result = result };
     const stdin: Io.File = .{ .handle = prompt.fd, .flags = .{ .nonblocking = false } };
-    const ended = try muse.drive(arena, io, argv.items, stdin, turn.own_group, out, &stream);
+    const ended = try muse.drive(arena, io, argv.items, stdin, turn.own_group, out, &stream, turn.stall_ms);
     if (result.completed) return;
-    if (ended.missing()) {
+    if (ended.stalled) {
+        const secs = @max(@as(u32, 1), (turn.stall_ms + 999) / 1000);
+        result.failure = try std.fmt.allocPrint(arena, "agy stopped responding: no activity for {d}s", .{secs});
+        if (result.tool_calls == 0 and result.text.items.len == 0) {
+            result.retryable = true;
+            result.retry_reason = "Client stalled";
+        }
+    } else if (ended.missing()) {
         result.failure = not_installed;
     } else if (result.failure == null) {
         result.failure = ended.reason() orelse "agy stopped before the turn was complete";
@@ -242,6 +252,10 @@ const Stream = struct {
     cwd: []const u8 = "",
     /// Running tools, by step.
     active: std.AutoHashMapUnmanaged(i64, void) = .empty,
+
+    pub fn isBusy(s: *const Stream) bool {
+        return s.active.count() > 0;
+    }
 
     pub fn feed(s: *Stream, bytes: []const u8) !void {
         var rest = bytes;

@@ -1287,6 +1287,8 @@ pub const Provider = struct {
     /// abandoned; 0 waits forever. Only the response is covered: name
     /// lookup and TCP connect have no reader to interpose on.
     stall_ms: u32 = default_stall_ms,
+    /// True when `SAIREN_STALL_MS` explicitly overrode `stall_ms`.
+    stall_ms_set: bool = false,
     cache_key_refused: bool = false,
     /// The last request didn't fit the model's context, and nothing came back.
     too_long: bool = false,
@@ -1295,11 +1297,17 @@ pub const Provider = struct {
 
     pub const default_retries = 5;
     /// Past this much waiting on one request, the error is more useful.
-    const max_wait_ms = 120_000;
+    pub const max_wait_ms = 120_000;
     /// Five minutes of streaming silence. Generous on purpose: a gateway
     /// that buffers a whole reply and flushes it at the end looks silent
     /// for as long as the model takes, and the env override is for those.
     pub const default_stall_ms = 300_000;
+
+    /// Silence watchdog for ACP / external clients: uses the shorter ACP
+    /// default unless `SAIREN_STALL_MS` was set explicitly.
+    pub fn acpStallMs(p: *const Provider) u32 {
+        return if (p.stall_ms_set) p.stall_ms else @import("acp_retry.zig").default_stall_ms;
+    }
 
     /// `arena` must outlive the provider.
     pub fn init(gpa: Allocator, arena: Allocator, io: std.Io, config: Config) !Provider {
@@ -1521,8 +1529,13 @@ pub const Provider = struct {
     }
 
     fn waitToRetry(p: *Provider, delay: u64, attempt: u8, out: *Output) !void {
+        const reason = if (p.status.? == 429) "Rate limited" else "Provider overloaded";
+        try p.waitToRetryReason(reason, p.status.?, delay, attempt, out);
+    }
+
+    pub fn waitToRetryReason(p: *Provider, reason: []const u8, status_code: ?u16, delay: u64, attempt: u8, out: *Output) !void {
         const until = tui.session.milliseconds() + @as(i64, @intCast(delay));
-        try out.beginRetry(p.status.?, until, delay, attempt, p.retries);
+        try out.beginRetryReason(reason, status_code, until, delay, attempt, p.retries);
         // std's poll resumes after EINTR, so short slices keep Ctrl-C prompt.
         while (!interrupt.requested()) {
             const left = until - tui.session.milliseconds();
@@ -1769,7 +1782,7 @@ fn wholeNumber(value: []const u8) ?u64 {
 
 /// The server's wait, or 1s doubling. Jitter only adds to it, so parallel
 /// subagents spread out without resending before the server allows it.
-fn retryDelay(attempt: u8, retry_after_ms: ?u64, random: u16) u64 {
+pub fn retryDelay(attempt: u8, retry_after_ms: ?u64, random: u16) u64 {
     const backoff = @as(u64, backoff_base_ms) << @intCast(@min(attempt, max_backoff_doublings));
     const asked = retry_after_ms orelse 0;
     const wait = if (asked > 0) asked else backoff;

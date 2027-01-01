@@ -24,6 +24,7 @@ const image = @import("../ui/image.zig");
 const change = @import("../tools/change.zig");
 const stopTree = @import("../tools/tools.zig").killTree;
 const antigravity = @import("antigravity.zig");
+const acp_retry = @import("acp_retry.zig");
 const thinking = @import("thinking.zig");
 const muse = @import("muse.zig");
 const member = muse.member;
@@ -46,6 +47,8 @@ pub const Turn = struct {
     images: []const []const u8 = &.{},
     level: thinking.Level = .auto,
     env: ?*const std.process.Environ.Map = null,
+    /// Idle silence watchdog in ms; 0 disables.
+    stall_ms: u32 = acp_retry.default_stall_ms,
 };
 
 pub const Stats = struct {
@@ -280,6 +283,7 @@ pub const Link = struct {
             .result = result,
             .cwd = cwd,
             .env = turn.env,
+            .stall_ms = turn.stall_ms,
         };
         var settled = false;
         defer {
@@ -288,6 +292,7 @@ pub const Link = struct {
             interrupt.clearChild();
         }
         if (l.hungUp()) _ = l.stop(gpa, arena, io);
+        t.reused_process = l.child != null;
         if (l.child == null) {
             const exe = command(turn.env);
             l.child = try std.process.spawn(io, .{
@@ -384,8 +389,18 @@ const Exchange = struct {
     requests: std.ArrayList(Request) = .empty,
     asked: bool = false,
     cancelled_at: ?i64 = null,
+    stall_ms: u32 = acp_retry.default_stall_ms,
+    last_activity: i64 = 0,
+    reused_process: bool = false,
+    emitted_reasoning: bool = false,
 
     const Request = struct { id: Value, call: ?Value = null, options: []const Value = &.{} };
+
+    fn canRetry(t: *const Exchange) bool {
+        if (t.result.tool_calls > 0 or t.result.text.items.len > 0) return false;
+        if (t.emitted_reasoning and t.out.mode != .tty) return false;
+        return true;
+    }
 
     fn open(t: *Exchange, wanted: ?[]const u8) !?[]const u8 {
         const l = t.link;
@@ -454,14 +469,33 @@ const Exchange = struct {
 
     fn send(t: *Exchange, message: []const u8) !void {
         const child = &(t.link.child orelse return);
-        child.stdin.?.writeStreamingAll(t.io, message) catch {};
+        _ = acp_retry.sendPipe(t.gpa, t.io, child, &t.link.line, t.out, message, 1000, false, null) catch {};
+    }
+
+    fn sendRequest(t: *Exchange, message: []const u8, deadline_ms: u32) !acp_retry.SendStatus {
+        const child = &(t.link.child orelse return .closed);
+        return acp_retry.sendPipe(t.gpa, t.io, child, &t.link.line, t.out, message, deadline_ms, true, null);
     }
 
     fn call(t: *Exchange, method: []const u8, params: []const u8) !?Value {
         const l = t.link;
         l.next_id += 1;
         const req_id = l.next_id;
-        try t.send(try std.fmt.allocPrint(t.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n", .{ req_id, method, params }));
+        const deadline_ms = if (t.session != null) t.stall_ms else acp_retry.setupTimeoutMs(t.stall_ms);
+        t.last_activity = tui.session.milliseconds();
+        const msg = try std.fmt.allocPrint(t.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n", .{ req_id, method, params });
+        switch (try t.sendRequest(msg, deadline_ms)) {
+            .ok => {},
+            .stalled => {
+                try t.abortStall(deadline_ms);
+                return null;
+            },
+            .closed => {
+                t.handleClosed();
+                return null;
+            },
+        }
+        t.last_activity = tui.session.milliseconds();
         while (true) {
             while (std.mem.findScalar(u8, l.line.items, '\n')) |end| {
                 const text = try t.arena.dupe(u8, l.line.items[0..end]);
@@ -470,6 +504,7 @@ const Exchange = struct {
                     error.OutOfMemory => |e| return e,
                     else => continue,
                 };
+                t.last_activity = tui.session.milliseconds();
                 if (string(root, "method")) |name| {
                     try t.receive(name, root);
                     continue;
@@ -483,20 +518,67 @@ const Exchange = struct {
                         "Mistral Vibe isn't signed in; run srn login mistral-vibe"
                     else
                         why[0 .. std.mem.findAny(u8, why, "\r\n") orelse why.len];
+                    const is_load = eql(method, "session/load");
+                    if (!(is_load and (t.code == -32002 or t.code == -32603)) and t.canRetry()) {
+                        if (acp_retry.classifyError(t.code, why)) |reason| {
+                            t.result.retryable = true;
+                            t.result.retry_reason = reason;
+                            t.result.retry_after_ms = acp_retry.retryAfterMs(why);
+                            _ = l.stop(t.gpa, t.arena, t.io);
+                        }
+                    }
                     return null;
                 }
                 return member(root, "result") orelse .{ .object = .empty };
             }
             try t.askNext();
             if (interrupt.requested()) try t.cancel();
-            if (!try t.read()) {
-                const term = l.stop(t.gpa, t.arena, t.io);
-                t.result.failure = if (term != null and term.? == .exited and term.?.exited == 127)
-                    not_installed
-                else
-                    "vibe-acp stopped before the turn completed";
+            if (t.active.count() > 0 or t.requests.items.len > 0 or t.asked) {
+                t.last_activity = tui.session.milliseconds();
+            } else if (deadline_ms != 0 and t.cancelled_at == null and tui.session.milliseconds() - t.last_activity > deadline_ms) {
+                try t.abortStall(deadline_ms);
                 return null;
             }
+            if (!try t.read()) {
+                t.handleClosed();
+                return null;
+            }
+        }
+    }
+
+    fn handleClosed(t: *Exchange) void {
+        const term = t.link.stop(t.gpa, t.arena, t.io);
+        const missing = term != null and term.? == .exited and term.?.exited == 127;
+        t.result.failure = if (missing)
+            not_installed
+        else
+            "vibe-acp stopped before the turn completed";
+        if (!missing and t.session == null and t.reused_process and t.canRetry()) {
+            t.result.retryable = true;
+            t.result.retry_reason = "ACP restarted";
+        }
+    }
+
+    fn abortStall(t: *Exchange, deadline_ms: u32) !void {
+        if (t.session) |session| {
+            var written: Io.Writer.Allocating = .init(t.arena);
+            const w = &written.writer;
+            try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":");
+            try json.string(w, session);
+            try w.writeAll("}}\n");
+            try t.send(written.written());
+            const until = tui.session.milliseconds() + acp_retry.cancelGraceMs(deadline_ms);
+            while (!interrupt.requested() and tui.session.milliseconds() < until) {
+                if (!try t.read()) break;
+                if (std.mem.findScalar(u8, t.link.line.items, '\n') != null) break;
+            }
+        }
+        _ = t.link.stop(t.gpa, t.arena, t.io);
+        const secs = @max(@as(u32, 1), (deadline_ms + 999) / 1000);
+        t.result.failure = try std.fmt.allocPrint(t.arena, "vibe-acp stopped responding: no activity for {d}s", .{secs});
+        if (t.canRetry()) {
+            t.result.retryable = true;
+            t.result.retry_reason = "ACP stalled";
         }
     }
 
@@ -510,7 +592,10 @@ const Exchange = struct {
         if (fds[0].revents == 0) return true;
         var chunk: [16 * 1024]u8 = undefined;
         const n = try posix.read(fds[0].fd, &chunk);
-        try t.link.line.appendSlice(t.gpa, chunk[0..n]);
+        if (n > 0) {
+            t.last_activity = tui.session.milliseconds();
+            try t.link.line.appendSlice(t.gpa, chunk[0..n]);
+        }
         return n > 0;
     }
 
@@ -608,6 +693,7 @@ const Exchange = struct {
             try t.out.emit(.{ .text = text });
         } else if (eql(kind, "agent_thought_chunk")) {
             const text = string(member(u, "content") orelse return, "text") orelse return;
+            if (text.len > 0) t.emitted_reasoning = true;
             try t.out.emit(.{ .reasoning = text });
         } else if (eql(kind, "tool_call") or eql(kind, "tool_call_update")) {
             try t.tool(u);
@@ -627,7 +713,7 @@ const Exchange = struct {
     fn tool(t: *Exchange, u: Value) !void {
         const call_id = string(u, "toolCallId") orelse return;
         const status = string(u, "status") orelse "";
-        const done = eql(status, "completed") or eql(status, "failed");
+        const done = eql(status, "completed") or eql(status, "failed") or eql(status, "cancelled") or eql(status, "error");
         const raw = string(u, "name") orelse string(u, "kind") orelse "tool";
         const name = label(raw);
         const params = member(u, "rawInput");

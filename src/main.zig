@@ -675,9 +675,11 @@ pub fn main(init: std.process.Init) !u8 {
     if (init.environ_map.get("SAIREN_RETRIES")) |text|
         provider.retries = std.fmt.parseInt(u8, text, 10) catch
             return usageError(err, "SAIREN_RETRIES must be a number from 0 to 255, not {s}", .{text});
-    if (init.environ_map.get("SAIREN_STALL_MS")) |text|
+    if (init.environ_map.get("SAIREN_STALL_MS")) |text| {
         provider.stall_ms = std.fmt.parseInt(u32, text, 10) catch
             return usageError(err, "SAIREN_STALL_MS must be a number of milliseconds, not {s}", .{text});
+        provider.stall_ms_set = true;
+    }
     const depth = if (init.environ_map.get("SAIREN_AGENT_DEPTH")) |text|
         std.fmt.parseInt(u8, text, 10) catch 0
     else
@@ -1217,6 +1219,7 @@ test {
     _ = @import("provider/limits.zig");
     _ = @import("provider/plans.zig");
     _ = @import("provider/muse.zig");
+    _ = @import("provider/acp_retry.zig");
     _ = @import("provider/antigravity.zig");
     _ = @import("provider/agy_acp.zig");
     _ = @import("tools/secret.zig");

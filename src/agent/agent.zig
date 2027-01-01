@@ -1472,7 +1472,10 @@ pub const Agent = struct {
             a.model_requests += 1;
             if (a.out.composer != null) try a.out.beginRequest();
             var result: muse.Result = .{};
-            for (0..2) |_| {
+            var attempt: u8 = 0;
+            var waited: u64 = 0;
+            var recovered_lost = false;
+            while (true) {
                 a.askClient(arena, session, prompt, images, &result) catch |err| switch (err) {
                     error.Interrupted => {
                         try a.keepSession(arena, session, result.session);
@@ -1482,10 +1485,34 @@ pub const Agent = struct {
                     error.OutOfMemory, error.WriteFailed => |e| return e,
                     else => result.failure = try std.fmt.allocPrint(arena, "couldn't run {s} ({t})", .{ if (a.usesAgy()) "agy" else if (a.usesVibe()) "vibe-acp" else "muse", err }),
                 };
-                if (!result.lost) break;
-                try a.out.emit(.{ .notice = if (a.usesVibe()) "vibe-acp no longer has this session, so it starts a new one without the earlier context" else "agy no longer has this conversation, so it starts a new one without the earlier context" });
-                session, prompt = try a.unsentPrompt(arena, true);
-                result = .{};
+                if (result.completed) break;
+                if (result.lost and !recovered_lost) {
+                    recovered_lost = true;
+                    try a.out.emit(.{ .notice = if (a.usesVibe()) "vibe-acp no longer has this session, so it starts a new one without the earlier context" else "agy no longer has this conversation, so it starts a new one without the earlier context" });
+                    session, prompt = try a.unsentPrompt(arena, true);
+                    result = .{};
+                    continue;
+                }
+                if (result.retryable and attempt < a.provider.retries and result.tool_calls == 0 and result.text.items.len == 0) {
+                    var random: [2]u8 = undefined;
+                    a.io.random(&random);
+                    const delay = provider_mod.retryDelay(attempt, result.retry_after_ms, std.mem.readInt(u16, &random, .little));
+                    if (waited +| delay <= provider_mod.Provider.max_wait_ms) {
+                        waited += delay;
+                        attempt += 1;
+                        a.provider.waitToRetryReason(result.retry_reason orelse "Client stalled", null, delay, attempt, a.out) catch |err| switch (err) {
+                            error.Interrupted => {
+                                try a.message("assistant", "\n[interrupted by the user]");
+                                return err;
+                            },
+                            else => return err,
+                        };
+                        if (a.out.composer != null) try a.out.beginRequest();
+                        result = .{};
+                        continue;
+                    }
+                }
+                break;
             }
             try a.keepSession(arena, session, result.session);
             a.tool_calls += result.tool_calls;
@@ -1534,6 +1561,7 @@ pub const Agent = struct {
             return;
         }
         const agent_id = if (a.inbox) |box| box.id else "";
+        const stall_ms = a.provider.acpStallMs();
         if (a.usesVibe()) return a.vibe.run(a.gpa, arena, a.io, .{
             .conversation = session,
             .model = a.config.model,
@@ -1541,6 +1569,7 @@ pub const Agent = struct {
             .images = images,
             .level = a.config.thinking,
             .env = a.review_env,
+            .stall_ms = stall_ms,
         }, a.out, result);
         if (!a.usesAgy()) return muse.run(arena, a.io, .{
             .session = session.?,
@@ -1551,6 +1580,7 @@ pub const Agent = struct {
             .sessions = a.muse_sessions,
             .effort = thinking.museEffort(a.config.thinking),
             .agent_id = agent_id,
+            .stall_ms = stall_ms,
         }, a.out, result);
         const turn: antigravity.Turn = .{
             .conversation = session,
@@ -1561,6 +1591,7 @@ pub const Agent = struct {
             .agent_id = agent_id,
             .level = a.config.thinking,
             .approval = if (a.agy_approval) |setting| setting.* orelse .full else .full,
+            .stall_ms = stall_ms,
         };
         // agy asks permission over ACP, which takes someone to answer.
         if (a.depth == 0 and a.out.mode == .tty and a.out.composer != null)

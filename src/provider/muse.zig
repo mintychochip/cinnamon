@@ -18,6 +18,7 @@ const stopTree = @import("../tools/tools.zig").killTree;
 const inbox = @import("../agent/inbox.zig");
 const json = @import("../core/json.zig");
 const diff = @import("muse_diff.zig");
+const acp_retry = @import("acp_retry.zig");
 const script = @import("../tools/script.zig");
 
 pub const id = "muse-code";
@@ -82,6 +83,8 @@ pub const Turn = struct {
     /// Muse's own spelling of a thinking level; null leaves the turn
     /// to the tier the user saved in Muse itself.
     effort: ?[]const u8 = null,
+    /// Idle silence watchdog in ms; 0 disables.
+    stall_ms: u32 = acp_retry.default_stall_ms,
 };
 
 /// What one turn produced. Lives in the caller's arena.
@@ -102,6 +105,13 @@ pub const Result = struct {
     /// How much the model can hold, where the client says.
     window: ?u64 = null,
     failure: ?[]const u8 = null,
+    /// Failure occurred before any output/tool side effects and can be retried
+    /// on a fresh process or request.
+    retryable: bool = false,
+    /// Static short label for the retry countdown footer.
+    retry_reason: ?[]const u8 = null,
+    /// Optional delay requested by the upstream error, in milliseconds.
+    retry_after_ms: ?u64 = null,
     /// The level the client settled on, where it names one (agy over
     /// ACP does; Muse doesn't).
     settled_thinking: ?thinking.Level = null,
@@ -128,9 +138,16 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
     if (turn.effort) |effort| try argv.appendSlice(arena, &.{ "--reasoning-effort", effort });
     for (turn.images) |picture| try argv.appendSlice(arena, &.{ "--image", picture });
     var stream: Stream = .{ .arena = arena, .model = turn.model, .out = out, .result = result, .io = io, .turn = turn };
-    const ended = try drive(arena, io, argv.items, null, turn.own_group, out, &stream);
+    const ended = try drive(arena, io, argv.items, null, turn.own_group, out, &stream, turn.stall_ms);
     if (result.completed) return;
-    if (ended.missing()) {
+    if (ended.stalled) {
+        const secs = @max(@as(u32, 1), (turn.stall_ms + 999) / 1000);
+        result.failure = try std.fmt.allocPrint(arena, "muse stopped responding: no activity for {d}s", .{secs});
+        if (result.tool_calls == 0 and result.text.items.len == 0) {
+            result.retryable = true;
+            result.retry_reason = "Client stalled";
+        }
+    } else if (ended.missing()) {
         result.failure = "the muse command isn't installed; get Muse Code from Meta, then run srn login muse-code";
     } else if (result.failure == null) {
         result.failure = ended.reason() orelse "muse stopped before the turn was complete";
@@ -141,6 +158,7 @@ pub fn run(arena: Allocator, io: Io, turn: Turn, out: *Output, result: *Result) 
 pub const Ended = struct {
     term: std.process.Child.Term,
     errors: []const u8,
+    stalled: bool = false,
 
     /// What `env` reports for a command it can't find.
     pub fn missing(e: Ended) bool {
@@ -157,7 +175,7 @@ pub const Ended = struct {
 
 /// Runs a client that does a whole turn by itself, feeding its stdout to
 /// `stream` while the composer stays live and Ctrl-C still works.
-pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File, own_group: bool, out: *Output, stream: anytype) !Ended {
+pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File, own_group: bool, out: *Output, stream: anytype, stall_ms: u32) !Ended {
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .environ_map = @import("../ui/secrets.zig").environment(),
@@ -182,6 +200,8 @@ pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File
     };
     // It stops its own tools on SIGINT, so it gets a moment to do that.
     var stopping: ?i64 = null;
+    var last_activity = tui.session.milliseconds();
+    var stalled = false;
     while (fds[0].fd >= 0 or fds[1].fd >= 0) {
         if (interrupt.requested()) {
             const now = tui.session.milliseconds();
@@ -195,15 +215,25 @@ pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File
                 break;
             }
         }
+        if (stream.isBusy()) {
+            last_activity = tui.session.milliseconds();
+        } else if (stall_ms != 0 and stopping == null and tui.session.milliseconds() - last_activity > stall_ms) {
+            stalled = true;
+            stopTree(arena, io, pid);
+            break;
+        }
         if (out.composer != null) try out.poll(&fds, poll_ms) else _ = try posix.poll(fds[0..2], poll_ms);
         var buf: [16 * 1024]u8 = undefined;
         if (fds[0].fd >= 0 and fds[0].revents != 0) {
             const n = try posix.read(fds[0].fd, &buf);
-            if (n == 0) fds[0].fd = -1 else try stream.feed(buf[0..n]);
+            if (n == 0) fds[0].fd = -1 else {
+                last_activity = tui.session.milliseconds();
+                try stream.feed(buf[0..n]);
+            }
         }
         if (fds[1].fd >= 0 and fds[1].revents != 0) {
             const n = try posix.read(fds[1].fd, &buf);
-            if (n == 0) fds[1].fd = -1;
+            if (n == 0) fds[1].fd = -1 else last_activity = tui.session.milliseconds();
             // Only the end can explain a failure.
             if (errors.items.len > max_error_bytes) errors.clearRetainingCapacity();
             try errors.appendSlice(arena, buf[0..n]);
@@ -213,7 +243,7 @@ pub fn drive(arena: Allocator, io: Io, argv: []const []const u8, stdin: ?Io.File
     const term = try child.wait(io);
     reaped = true;
     if (interrupt.requested()) return error.Interrupted;
-    return .{ .term = term, .errors = errors.items };
+    return .{ .term = term, .errors = errors.items, .stalled = stalled };
 }
 
 /// Reads `muse exec --json`: one event per line, most of them bookkeeping.
@@ -230,6 +260,10 @@ const Stream = struct {
     active: usize = 0,
     /// Tool tasks by id, since only the proposal names the tool.
     tools: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    pub fn isBusy(s: *const Stream) bool {
+        return s.active > 0;
+    }
 
     fn feed(s: *Stream, bytes: []const u8) !void {
         var rest = bytes;

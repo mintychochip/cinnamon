@@ -1128,6 +1128,11 @@ pub const Output = struct {
     /// their progress row: their stderr would end up in the parent's context.
     pub fn beginRetry(o: *Output, status_code: u16, until: i64, delay_ms: u64, attempt: u8, limit: u8) Writer.Error!void {
         const reason = if (status_code == 429) "Rate limited" else "Provider overloaded";
+        try o.beginRetryReason(reason, status_code, until, delay_ms, attempt, limit);
+    }
+
+    /// Show a retry countdown with a static reason label and optional HTTP code.
+    pub fn beginRetryReason(o: *Output, reason: []const u8, status_code: ?u16, until: i64, delay_ms: u64, attempt: u8, limit: u8) Writer.Error!void {
         const seconds = (delay_ms + 999) / 1000;
         switch (o.mode) {
             .tty => {
@@ -1138,7 +1143,10 @@ pub const Output = struct {
                 try o.out.flush();
             },
             .agent => forward("tool\t{d}\t{s}, retrying in {d}s\n", .{ linux.getpid(), reason, seconds }),
-            .text, .json, .acp => o.warn("{s} (HTTP {d}), retrying in {d}s ({d}/{d})", .{ reason, status_code, seconds, attempt, limit }),
+            .text, .json, .acp => if (status_code) |code|
+                o.warn("{s} (HTTP {d}), retrying in {d}s ({d}/{d})", .{ reason, code, seconds, attempt, limit })
+            else
+                o.warn("{s}, retrying in {d}s ({d}/{d})", .{ reason, seconds, attempt, limit }),
         }
     }
 

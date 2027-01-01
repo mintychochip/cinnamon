@@ -220,7 +220,7 @@ Sairen retries HTTP `408`, `429`, `498`, `503`, and `529` up to five times. Set 
 - **Wait:** honors numeric `Retry-After` (seconds) or `retry-after-ms` (milliseconds). Otherwise it backs off from 1 second, doubling up to 64 seconds with jitter to stagger parallel subagents.
 - **Stop:** gives up if total wait time would exceed 2 minutes or if the error contains `insufficient_quota`. Requests are never resent once streaming starts.
 - **Cancel:** press `Esc` or `Ctrl-C` during a retry wait. The composer footer counts down, and headless runs log waits to stderr. For subagents, wait time counts against the script timeout.
-- **Stall:** if a streaming reply goes silent for 5 minutes, Sairen aborts it. Override with `SAIREN_STALL_MS` in milliseconds (`0` waits forever). If nothing streamed yet, it retries normally; once streaming began, the turn ends with the stall reason.
+- **Stall:** if a streaming HTTP reply goes silent for 5 minutes — or an ACP/client turn (`antigravity`, `mistral-vibe`, `muse-code`) goes silent for 90 seconds while waiting on the model (30 seconds for ACP setup RPCs; paused while a tool or user prompt is active) — Sairen aborts it and restarts a wedged ACP subprocess. Override with `SAIREN_STALL_MS` in milliseconds (`0` waits forever). If nothing streamed and no tools ran yet, Sairen retries automatically using `SAIREN_RETRIES` backoff (including transient ACP rate-limit/overload/connection errors); once streaming or tool execution began, the turn ends with the stall reason.
 
 ## Output limits
 
