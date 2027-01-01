@@ -12,16 +12,16 @@ on:
       - .github/workflows/docs.yml
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
-concurrency:
-  group: pages
-  cancel-in-progress: false
 jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -38,8 +38,10 @@ jobs:
       - run: npm --prefix docs run build
         env:
           NEXT_PUBLIC_BASE_PATH: /sairen
+      - name: Combine production site with active PR previews
+        run: docs/scripts/site-store.sh publish-prod zig-out/docs "$RUNNER_TEMP/site"
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: zig-out/docs
+          path: ${{ runner.temp }}/site
       - id: deploy
         uses: actions/deploy-pages@v4

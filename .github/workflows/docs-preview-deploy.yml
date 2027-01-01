@@ -1,0 +1,220 @@
+name: Docs preview deploy
+# Publishes verified PR preview artifacts onto GitHub Pages under /pr/<number>/
+# and removes them when the pull request closes. Never executes PR code.
+on:
+  workflow_run:
+    workflows: [Docs preview build]
+    types: [completed]
+  pull_request_target:
+    types: [closed]
+permissions: {}
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      deploy: ${{ steps.check.outputs.deploy }}
+      pr: ${{ steps.check.outputs.pr }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs-preview-meta
+          path: ${{ runner.temp }}/preview-meta
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          meta="$RUNNER_TEMP/preview-meta/pr-number"
+          if [[ ! -f $meta ]]; then
+            echo "::notice::Skipped: missing pr-number metadata"; exit 0
+          fi
+          pr=$(tr -d '\r' < "$meta")
+          if [[ ! $pr =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number in preview metadata"; exit 1
+          fi
+          info=$(gh api "repos/$REPO/pulls/$pr" --jq '{
+            state,
+            sha: .head.sha,
+            head_repo: .head.repo.full_name,
+            association: .author_association
+          }')
+          state=$(jq -r '.state' <<< "$info")
+          sha=$(jq -r '.sha' <<< "$info")
+          head_repo=$(jq -r '.head_repo' <<< "$info")
+          assoc=$(jq -r '.association' <<< "$info")
+
+          if [[ $state != open ]]; then
+            echo "::notice::Skipped: PR #$pr is $state"; exit 0
+          fi
+          if [[ $sha != "$RUN_SHA" ]]; then
+            echo "::notice::Skipped: PR #$pr moved past $RUN_SHA"; exit 0
+          fi
+          if [[ -z $head_repo || $head_repo == null || $head_repo != "$RUN_HEAD_REPO" ]]; then
+            echo "::error::Artifact repo $RUN_HEAD_REPO does not match PR head repo $head_repo"; exit 1
+          fi
+          if [[ $head_repo != "$REPO" && $assoc != OWNER && $assoc != MEMBER && $assoc != COLLABORATOR ]]; then
+            echo "::notice::Skipped preview deploy for external fork PR #$pr (build passed; GitHub Pages shares origin with production)"
+            exit 0
+          fi
+
+          {
+            echo "deploy=true"
+            echo "pr=$pr"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: verify
+    if: needs.verify.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+      pull-requests: write
+      actions: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs-preview
+          path: ${{ runner.temp }}/preview
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Bootstrap production site if branch is empty
+        id: prod
+        run: |
+          if docs/scripts/site-store.sh has-prod; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.prod.outputs.exists == 'false'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - if: steps.prod.outputs.exists == 'false'
+        run: npm --prefix docs ci
+      - if: steps.prod.outputs.exists == 'false'
+        run: npm --prefix docs run build
+        env:
+          NEXT_PUBLIC_BASE_PATH: /sairen
+      - if: steps.prod.outputs.exists == 'false'
+        run: docs/scripts/site-store.sh publish-prod zig-out/docs "$RUNNER_TEMP/site"
+      - name: Add PR preview to site store
+        env:
+          PR_NUMBER: ${{ needs.verify.outputs.pr }}
+        run: docs/scripts/site-store.sh publish-preview "$PR_NUMBER" "$RUNNER_TEMP/preview" "$RUNNER_TEMP/site"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Comment preview URL on pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.verify.outputs.pr }}
+          HEAD_SHA: ${{ needs.verify.outputs.sha }}
+          PAGE_URL: ${{ steps.deploy.outputs.page_url }}
+        run: |
+          short_sha=${HEAD_SHA:0:7}
+          url="${PAGE_URL%/}/pr/${PR_NUMBER}/"
+          marker='<!-- sairen-docs-preview -->'
+          body=$(printf '%s\n**Docs preview:** %s\n\nBuilt for `%s`. Updates on push and is removed when this PR closes.' "$marker" "$url" "$short_sha")
+          comment_id=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.type == "Bot" and (.body | contains("<!-- sairen-docs-preview -->"))) | .id' | tail -n1)
+          if [[ -n $comment_id ]]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$comment_id" -f body="$body" >/dev/null
+          else
+            gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null
+          fi
+
+  check-cleanup:
+    if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/scripts
+      - id: check
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if docs/scripts/site-store.sh has-preview "$PR_NUMBER"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  cleanup:
+    needs: check-cleanup
+    if: needs.check-cleanup.outputs.present == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+      pull-requests: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: remove
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: docs/scripts/site-store.sh remove-preview "$PR_NUMBER" "$RUNNER_TEMP/site"
+      - if: steps.remove.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+      - id: deploy
+        if: steps.remove.outputs.changed == 'true'
+        uses: actions/deploy-pages@v4
+      - name: Mark preview removed in comment
+        if: steps.remove.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          comment_id=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.type == "Bot" and (.body | contains("<!-- sairen-docs-preview -->"))) | .id' | tail -n1)
+          if [[ -n $comment_id ]]; then
+            body=$(printf '<!-- sairen-docs-preview -->\n**Docs preview:** removed when this PR closed.')
+            gh api -X PATCH "repos/$REPO/issues/comments/$comment_id" -f body="$body" >/dev/null
+          fi

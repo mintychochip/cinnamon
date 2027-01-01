@@ -1,0 +1,58 @@
+name: Docs preview build
+# Builds a pull request's docs site with no write permissions or secrets.
+# Docs preview deploy publishes the uploaded artifact from main.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - README.md
+      - docs/**
+      - src/main.zig
+      - src/tools/modeling.zig
+      - src/ui/interactive.zig
+      - src/ui/typing.zig
+      - .github/workflows/docs.yml
+      - .github/workflows/docs-preview.yml
+      - .github/workflows/docs-preview-deploy.yml
+permissions:
+  contents: read
+concurrency:
+  group: docs-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - run: npm --prefix docs ci
+      - run: npm --prefix docs run check
+      - run: npm --prefix docs run types:check
+      - run: npm --prefix docs run build
+        env:
+          NEXT_PUBLIC_BASE_PATH: /sairen/pr/${{ github.event.pull_request.number }}
+      - name: Record pull request number
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/preview-meta"
+          printf '%s\n' "$PR_NUMBER" > "$RUNNER_TEMP/preview-meta/pr-number"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs-preview
+          path: zig-out/docs
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs-preview-meta
+          path: ${{ runner.temp }}/preview-meta
+          retention-days: 1
+          if-no-files-found: error
