@@ -31,10 +31,25 @@ of the files, so nothing they change reaches yours until it's merged.
 
 ## Install
 
-On Linux x64 or arm64, download the matching archive from
-[Releases](https://github.com/mintychochip/cinnamon/releases), extract it, and
-keep `cmn` and `cinnamon` together on your `PATH`. Run `cmn login` to start.
-`npm install -g cinnamon-agent` works too, once that package is published.
+On Linux x64 or arm64, install the latest release into `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mintychochip/cinnamon/main/scripts/install.sh | sh
+cmn login
+```
+
+Make sure `~/.local/bin` is on your `PATH`. To update, run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mintychochip/cinnamon/main/scripts/update.sh | sh
+```
+
+Both scripts verify the archive against `SHA256SUMS`. Export `CINNAMON_INSTALL_DIR`
+to use a different absolute bin directory for both commands. From a checkout,
+run `scripts/install.sh` or `scripts/update.sh`, optionally followed by a tag
+such as `v0.0.1`. For a manual install, extract the matching archive from
+[Releases](https://github.com/mintychochip/cinnamon/releases) and keep `cmn`,
+`cinnamon` and `cinnamon-vfs` together on your `PATH`.
 
 There is no native Windows build, and the [macOS port](docs/macos.md) compiles
 but has never been run on a Mac.
