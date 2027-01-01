@@ -23,10 +23,10 @@ export default async function Page(props: PageProps<'/[[...slug]]'>) {
   const description = page.data.description?.trim();
 
   return (
-    <DocsPage toc={toc} full={page.data.full}>
+    <DocsPage toc={toc} full={page.data.full} className={page.url === '/' ? 'docs-home' : undefined}>
       <DocsTitle>{page.data.title}</DocsTitle>
       {description ? <DocsDescription className="mb-0 mt-2">{description}</DocsDescription> : null}
-      <div className="mt-4 mb-2 flex flex-row flex-wrap items-center gap-2 border-b border-fd-border pb-4">
+      <div className="mt-1 mb-2 flex flex-row flex-wrap items-center gap-2">
         <MarkdownCopyButton markdownUrl={markdownUrl} />
         <ViewOptionsPopover
           markdownUrl={markdownUrl}

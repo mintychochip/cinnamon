@@ -1,0 +1,243 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Docs theme",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string",
+      "description": "Site name beside the logo and in page titles."
+    },
+    "preset": {
+      "enum": [
+        "tide",
+        "ember",
+        "moss",
+        "iris",
+        "rose",
+        "mono"
+      ],
+      "default": "tide",
+      "description": "Starting palette. Anything in colors overrides it."
+    },
+    "colors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "primary": {
+          "type": "string",
+          "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$",
+          "description": "Accent for links, buttons and the current page."
+        },
+        "dark": {
+          "type": "string",
+          "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$",
+          "description": "Accent in dark mode. Derived from primary when omitted."
+        },
+        "backgroundLight": {
+          "type": "string",
+          "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+        },
+        "backgroundDark": {
+          "type": "string",
+          "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+        }
+      }
+    },
+    "fonts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "heading": {
+          "description": "Headings. Defaults to the body font.",
+          "anyOf": [
+            {
+              "enum": [
+                "system",
+                "serif",
+                "rounded",
+                "mono"
+              ]
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "family": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string",
+                  "pattern": "^(/(?!/)|https?://)",
+                  "description": "Font file in docs/public, such as /fonts/inter.woff2, or a URL."
+                }
+              },
+              "required": [
+                "family"
+              ]
+            }
+          ]
+        },
+        "body": {
+          "description": "Body text and navigation.",
+          "anyOf": [
+            {
+              "enum": [
+                "system",
+                "serif",
+                "rounded",
+                "mono"
+              ]
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "family": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string",
+                  "pattern": "^(/(?!/)|https?://)",
+                  "description": "Font file in docs/public, such as /fonts/inter.woff2, or a URL."
+                }
+              },
+              "required": [
+                "family"
+              ]
+            }
+          ]
+        },
+        "code": {
+          "description": "Code.",
+          "anyOf": [
+            {
+              "enum": [
+                "system",
+                "serif",
+                "rounded",
+                "mono"
+              ]
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "family": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string",
+                  "pattern": "^(/(?!/)|https?://)",
+                  "description": "Font file in docs/public, such as /fonts/inter.woff2, or a URL."
+                }
+              },
+              "required": [
+                "family"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "corners": {
+      "enum": [
+        "none",
+        "small",
+        "medium",
+        "large"
+      ],
+      "default": "medium"
+    },
+    "width": {
+      "enum": [
+        "narrow",
+        "normal",
+        "wide"
+      ],
+      "default": "normal",
+      "description": "Width of the reading column."
+    },
+    "appearance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "enum": [
+            "system",
+            "light",
+            "dark"
+          ]
+        },
+        "toggle": {
+          "type": "boolean",
+          "description": "Let readers switch between light and dark."
+        }
+      }
+    },
+    "logo": {
+      "description": "Image in docs/public or a URL. Replaces the built-in mark.",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^(/(?!/)|https?://)"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "light": {
+              "type": "string",
+              "pattern": "^(/(?!/)|https?://)"
+            },
+            "dark": {
+              "type": "string",
+              "pattern": "^(/(?!/)|https?://)"
+            }
+          },
+          "required": [
+            "light",
+            "dark"
+          ]
+        }
+      ]
+    },
+    "favicon": {
+      "type": "string",
+      "pattern": "^(/(?!/)|https?://)"
+    },
+    "links": {
+      "type": "array",
+      "description": "Extra links in the sidebar.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^(/(?!/)|https?://)"
+          }
+        },
+        "required": [
+          "text",
+          "url"
+        ]
+      }
+    }
+  }
+}

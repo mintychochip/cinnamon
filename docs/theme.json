@@ -1,0 +1,17 @@
+{
+  "$schema": "./theme.schema.json",
+  "name": "Sairen",
+  "preset": "tide",
+  "fonts": {
+    "heading": "system",
+    "body": "system",
+    "code": "mono"
+  },
+  "corners": "medium",
+  "width": "normal",
+  "appearance": {
+    "default": "system",
+    "toggle": true
+  },
+  "links": []
+}

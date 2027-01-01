@@ -2,6 +2,8 @@
 @import 'fumadocs-ui/css/neutral.css';
 @import 'fumadocs-ui/css/preset.css';
 
+/* Colors, fonts, corners and width come from theme.json through lib/theme.ts. */
+
 html {
   scrollbar-gutter: stable;
 }
@@ -11,43 +13,175 @@ html > body[data-scroll-locked] {
   --removed-body-scroll-bar-size: 0 !important;
 }
 
-/* Reading rhythm and headings */
+/* Brand and sidebar */
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.brand svg {
+  flex-shrink: 0;
+  color: var(--color-fd-primary);
+}
+
+.brand img {
+  height: 1.5rem;
+  width: auto;
+}
+
+.brand-suffix {
+  font-weight: 400;
+  color: var(--color-fd-muted-foreground);
+}
+
+:is(#nd-sidebar, #nd-sidebar-mobile) p {
+  margin-top: 1.6rem;
+  font-size: 0.8125rem;
+  font-weight: 650;
+  color: var(--color-fd-foreground);
+}
+
+:is(#nd-sidebar, #nd-sidebar-mobile) p:first-child {
+  margin-top: 0;
+}
+
+:is(#nd-sidebar, #nd-sidebar-mobile) a[data-active='true'] {
+  font-weight: 550;
+}
+
+#nd-sidebar a[data-active] {
+  padding-block: 0.35rem;
+  border-radius: var(--radius-md);
+}
+
+/* Page heading and reading column */
+#nd-page > h1,
+.prose :is(h2, h3, h4) {
+  font-family: var(--docs-font-heading);
+}
+
+#nd-page {
+  max-width: var(--docs-width);
+}
+
+#nd-page > h1 {
+  font-size: clamp(1.8rem, 1.5rem + 1.2vw, 2.25rem);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.028em;
+  text-wrap: balance;
+}
+
 .prose {
   overflow-wrap: break-word;
+  line-height: 1.7;
+}
+
+.prose p {
+  text-wrap: pretty;
 }
 
 .prose :is(h2, h3, h4) {
   scroll-margin-top: 5.5rem;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.018em;
+  text-wrap: balance;
 }
 
 .prose h2 {
-  margin-top: 2.4rem;
-  padding-bottom: 0.45rem;
-  border-bottom: 1px solid var(--color-fd-border);
+  margin-top: 3rem;
+  margin-bottom: 0.9rem;
+  font-size: 1.5rem;
+  font-weight: 680;
 }
 
 .prose h3 {
-  margin-top: 1.85rem;
+  margin-top: 2.1rem;
+  margin-bottom: 0.6rem;
+  font-size: 1.15rem;
 }
 
-.prose a {
+.prose li::marker {
+  color: var(--color-fd-muted-foreground);
+}
+
+.prose :is(p, li, td) a:not([data-card]) {
+  color: var(--color-fd-primary);
+  font-weight: 500;
+  text-decoration-line: underline;
+  text-decoration-thickness: 1px;
   text-underline-offset: 0.22em;
-  text-decoration-color: color-mix(in oklab, currentColor 32%, transparent);
-  transition: text-decoration-color 150ms ease, color 150ms ease;
+  text-decoration-color: color-mix(in oklab, currentColor 35%, transparent);
+  transition: text-decoration-color 150ms ease;
 }
 
-.prose a:hover {
+.prose :is(p, li, td) a:not([data-card]):hover {
   text-decoration-color: currentColor;
 }
 
-/* Soft inline code pills without doubling borders inside code blocks or links */
+/* Home page: the README's first row of links becomes the calls to action. */
+#nd-page.docs-home > h1 {
+  font-size: clamp(2.5rem, 1.9rem + 2.6vw, 3.5rem);
+  letter-spacing: -0.04em;
+  line-height: 1.05;
+}
+
+.docs-home > h1 + p {
+  font-size: clamp(1.15rem, 1.05rem + 0.5vw, 1.375rem);
+  line-height: 1.4;
+}
+
+.docs-home .prose > p:has(> a[href='#install']:first-child) {
+  margin-block: 1.5rem 1.25rem;
+  /* hides the dots between the links */
+  font-size: 0;
+}
+
+.docs-home .prose > p > a[href='#install']:first-child,
+.docs-home .prose > p > a[href='#install']:first-child ~ a {
+  display: inline-block;
+  margin: 0 0.6rem 0.6rem 0;
+  padding: 0.55rem 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-fd-card);
+  color: var(--color-fd-foreground);
+  font-size: 0.9375rem;
+  line-height: 1.4;
+  text-decoration-line: none;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.docs-home .prose > p > a[href='#install']:first-child ~ a:hover {
+  background: var(--color-fd-accent);
+  border-color: var(--color-fd-primary);
+}
+
+.docs-home .prose > p > a[href='#install']:first-child {
+  background: var(--color-fd-primary);
+  border-color: var(--color-fd-primary);
+  color: var(--color-fd-primary-foreground);
+}
+
+.docs-home .prose > p > a[href='#install']:first-child:hover {
+  background: color-mix(in oklab, var(--color-fd-primary) 88%, var(--color-fd-foreground));
+}
+
+.prose a:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* Inline code, without touching code blocks */
 .prose :not(pre) > code {
   background: var(--color-fd-muted);
-  border: 1px solid var(--color-fd-border);
-  border-radius: 0.35rem;
-  padding: 0.1rem 0.35rem;
-  font-size: 0.85em;
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: 0.14rem 0.36rem;
+  font-size: 0.865em;
   font-weight: 450;
   overflow-wrap: anywhere;
 }
@@ -56,42 +190,59 @@ html > body[data-scroll-locked] {
   color: inherit;
 }
 
-/* Scannable, horizontally scrollable tables on narrow screens */
+#nd-page figure.shiki {
+  margin-block: 1.35rem;
+  border-radius: var(--radius-xl);
+}
+
+/* Callouts carry a light tint of their own color */
+.prose div[style*='--callout-color'] {
+  margin-block: 1.5rem;
+  background: color-mix(in oklab, var(--callout-color) 8%, var(--color-fd-background));
+  border-color: color-mix(in oklab, var(--callout-color) 32%, var(--color-fd-border));
+}
+
+.prose div[style*='--callout-color'] p {
+  color: var(--color-fd-foreground);
+}
+
+/* Tables scroll sideways on narrow screens */
 .prose div:has(> table) {
   max-width: 100%;
   overflow-x: auto;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.65rem;
-  background: var(--color-fd-background);
+  border-radius: var(--radius-xl);
 }
 
 .prose table {
   width: 100%;
   margin: 0;
+  border: 0;
   border-collapse: collapse;
-  font-size: 0.875rem;
+  background: transparent;
+  font-size: 0.9rem;
   line-height: 1.55;
 }
 
 .prose thead {
-  background: var(--color-fd-muted);
+  background: var(--color-fd-card);
 }
 
 .prose thead th {
-  padding: 0.65rem 0.875rem;
-  font-size: 0.78rem;
+  padding: 0.65rem 0.95rem;
+  font-size: 0.85rem;
   font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: var(--color-fd-muted-foreground);
+  color: var(--color-fd-foreground);
   text-align: left;
+  border: 0;
   border-bottom: 1px solid var(--color-fd-border);
   white-space: nowrap;
 }
 
 .prose tbody td {
-  padding: 0.625rem 0.875rem;
+  padding: 0.65rem 0.95rem;
   vertical-align: top;
+  border: 0;
   border-bottom: 1px solid var(--color-fd-border);
 }
 
@@ -99,38 +250,30 @@ html > body[data-scroll-locked] {
   border-bottom: 0;
 }
 
-.prose tbody tr:nth-child(even) {
-  background: color-mix(in oklab, var(--color-fd-muted) 42%, transparent);
-}
-
 .prose td > code:first-child {
   white-space: normal;
   overflow-wrap: anywhere;
 }
 
-/* Keep diagrams and terminal recordings framed and readable without widening the page. */
+/* Diagrams and terminal recordings */
 .prose img {
   max-width: 100%;
   height: auto;
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   border: 1px solid var(--color-fd-border);
 }
 
 .prose img[src$='.svg'] {
   display: block;
-  margin: 1.5rem auto;
+  margin: 1.75rem auto;
   padding: 0.75rem;
   background: var(--color-fd-card);
 }
 
 .prose img[src$='.gif'] {
   display: block;
-  margin: 1.5rem auto;
-  box-shadow: 0 8px 28px -12px rgba(0, 0, 0, 0.22);
-}
-
-.dark .prose img[src$='.gif'] {
-  box-shadow: 0 10px 32px -12px rgba(0, 0, 0, 0.6);
+  margin: 1.75rem auto;
+  box-shadow: 0 14px 36px -20px rgb(0 0 0 / 0.4);
 }
 
 /* Anchor targets without dead vertical whitespace */
@@ -154,7 +297,7 @@ html > body[data-scroll-locked] {
 .command-catalog {
   margin: 1.25rem 0 1.75rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   background: var(--color-fd-card);
   overflow: hidden;
   max-width: 100%;
@@ -237,7 +380,7 @@ html > body[data-scroll-locked] {
   gap: 0.25rem;
   min-width: 0;
   padding: 0.6rem 0.75rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   border: 1px solid transparent;
   text-decoration: none;
   transition: background-color 140ms ease, border-color 140ms ease;
@@ -258,11 +401,7 @@ html > body[data-scroll-locked] {
   font-family: var(--font-mono);
   font-size: 0.8125rem;
   font-weight: 600;
-  color: var(--color-fd-foreground);
-  background: var(--color-fd-muted);
-  border: 1px solid var(--color-fd-border);
-  border-radius: 0.35rem;
-  padding: 0.1rem 0.4rem;
+  color: var(--color-fd-primary);
   overflow-wrap: anywhere;
 }
 

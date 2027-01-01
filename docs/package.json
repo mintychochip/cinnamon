@@ -10,6 +10,7 @@
     "prebuild": "python3 scripts/generate-references.py",
     "build": "next build && node scripts/copy-out.mjs",
     "start": "serve out",
+    "test:theme": "node --test scripts/theme.test.mjs",
     "types:check": "next typegen && tsc --noEmit"
   },
   "dependencies": {
