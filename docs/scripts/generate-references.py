@@ -128,6 +128,7 @@ COMMAND_NOTES = (
     ('srn lsp rename', 'Rename a symbol using a language server'),
     ('srn lsp', 'Show or install language servers'),
     ('srn mcp add', 'Register an HTTP or stdio MCP server'),
+    ('srn mcp serve', 'Run Sairen as an MCP server on stdio'),
     ('srn mcp', 'List or remove configured MCP servers'),
     ('srn modeling tree', 'Inspect, validate, ring-check or build a model'),
     ('srn modeling band', 'Generate a band STEP file or verify against a spec'),
