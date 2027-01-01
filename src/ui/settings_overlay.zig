@@ -834,12 +834,12 @@ pub const Overlay = struct {
             \\1. If the env key is already set, say so and stop.
             \\2. Otherwise open the setup page with `m.browser open <url>` (ignore any tab the user may have opened earlier).
             \\3. Stop and ask the user for any login/password, MFA, CAPTCHA, payment, subscription, plan change, terms acceptance, or ambiguous workspace/project/team choice.
-            \\4. When signed in and the workspace is clear, create an API key named `sairen`.
+            \\4. When signed in and the workspace is clear, create an API key named `cinnamon`.
             \\5. Capture the created key ONLY with `m.browser capture-key 
         );
         try out.appendSlice(gpa, def.id);
         try out.appendSlice(gpa,
-            \\ ELEMENT [--in TEXT]` so it goes straight into sairen's credential store over the private socket. Never run `m.browser eval`, `m.browser shot`, clipboard tools, or print the key.
+            \\ ELEMENT [--in TEXT]` so it goes straight into cinnamon's credential store over the private socket. Never run `m.browser eval`, `m.browser shot`, clipboard tools, or print the key.
             \\6. If the page prevents sealed capture, ask the user to paste the key into `/login 
         );
         try out.appendSlice(gpa, def.id);
@@ -1869,7 +1869,7 @@ pub const Overlay = struct {
             .mode = o.saved.mode,
             .thinking = o.saved.thinking,
             .thinking_levels = o.saved.thinking_levels,
-            .description = "what sairen starts on",
+            .description = "what cinnamon starts on",
         };
     }
 
@@ -2055,7 +2055,7 @@ pub const Overlay = struct {
             .name => {
                 o.saved.checkRoleName(text) catch return o.setStatus(true, "Use 1 to 32 letters, digits, - or _");
                 if (eql(text, settings_mod.default_role))
-                    return o.setStatus(true, "default is already there · it's the model sairen starts on");
+                    return o.setStatus(true, "default is already there · it's the model cinnamon starts on");
                 for (o.saved.roles.items) |known| if (eql(known.name, text))
                     return o.setStatus(true, "There's already a role with that name");
                 o.draft = .{ .name = text, .model = "auto" };
@@ -2653,10 +2653,10 @@ pub const Overlay = struct {
                 .providers => if (o.signing_in) "Choose a provider to sign in to" else "Choose a provider · Enter signs in when needed",
                 .key, .login => std.fmt.bufPrint(&buf, "Sign in to {s}", .{o.login_provider.?.name}) catch "Sign in",
                 .decision => o.decisionSubtitle(&buf),
-                .roles => "Default is what sairen starts on · decision judges roles and m.decide",
+                .roles => "Default is what cinnamon starts on · decision judges roles and m.decide",
                 .themes => if (isThemeBuilder(o.theme_index)) "Build a custom theme from base and accent colours" else if (themeAt(o.theme_index)) |t| t.about else theme.terminal_about,
                 .theme_build => "Create your own theme · live preview",
-                .role => if (o.onDefault()) "Role default · what sairen starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
+                .role => if (o.onDefault()) "Role default · what cinnamon starts on" else std.fmt.bufPrint(&buf, "Role {s}", .{o.draft.name}) catch "Role",
                 .field => if (o.field == .decider) "Decision model · judges roles and answers m.decide" else if (o.field == .name) "Add a role" else std.fmt.bufPrint(&buf, "{s} {s}", .{ if (o.adding) "Add role" else "Role", o.draft.name }) catch "Role",
                 .models => o.modelsSubtitle(&buf),
             };
@@ -3455,7 +3455,7 @@ pub const Overlay = struct {
         else if (!o.browser_ok)
             "Agent setup needs the browser extension."
         else
-            "Ctrl-A: Let sairen create the key in your browser.";
+            "Ctrl-A: Let cinnamon create the key in your browser.";
         if (used < body.rows)
             used += try tui.drawText(body.sub(0, used, body.cols, body.rows -| used), agent_line, .{ .style = dim });
         if (used < body.rows)
@@ -3555,7 +3555,7 @@ fn drawThemePreview(view: tui.View, candidate: ?*const theme.Theme) !void {
         try line(view, 8, &.{
             .{ .text = " │", .style = frame },
             .{ .text = " › ", .style = .{ .fg = .green, .bold = true } },
-            .{ .text = "Ask sairen…", .style = .{ .italic = true } },
+            .{ .text = "Ask cinnamon…", .style = .{ .italic = true } },
         });
         if (view.rows > 8) _ = try view.text(view.cols - 1, 8, "│", frame);
     }
@@ -4145,7 +4145,7 @@ test "Default is the first model role, and its picker spans providers without au
     try o.openText("/model roles");
     try testing.expect(o.mode == .roles and o.role_index == 0);
     try Do.shows(&o, &canvas, alloc, "custom/mock-1");
-    try Do.shows(&o, &canvas, alloc, "what sairen starts on");
+    try Do.shows(&o, &canvas, alloc, "what cinnamon starts on");
 
     // Default edits only what belongs to it: the concrete model, its
     // thinking and its inference mode. Delegation text and removal

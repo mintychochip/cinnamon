@@ -117,7 +117,7 @@ def run_tool_dedupe_and_steer(binary):
             with pexpect.spawn(binary, ['--base-url', url + '/v1', '--model', 'mock-1'],
                                env=env, cwd=root, dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
                 proc.delaybeforesend = None
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('/goal Fix parser\r')
                 proc.expect_exact('Goal clarified and aligned.')
                 proc.expect_exact('Goal blocked.')
@@ -192,7 +192,7 @@ def run_rejected_or_unavailable(binary, mode, *, truncated, expected_notice, exp
             with pexpect.spawn(binary, ['--base-url', url + '/v1', '--model', 'mock-1'],
                                env=env, cwd=root, dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
                 proc.delaybeforesend = None
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('/goal Fix parser\r')
                 proc.expect_exact(expected_notice)
                 proc.expect_exact('Goal blocked.')
@@ -234,7 +234,7 @@ def run_save_restore(binary):
             with pexpect.spawn(binary, ['--base-url', url + '/v1', '--model', 'mock-1'],
                                env=env, cwd=root, dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
                 proc.delaybeforesend = None
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.send(f'/goal --review {objective}\r')
                 proc.expect_exact('Goal clarified and aligned.')
                 proc.expect_exact('Goal blocked.')
@@ -262,7 +262,7 @@ def run_save_restore(binary):
             with pexpect.spawn(binary, ['--continue'],
                                env=env, cwd=root, dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
                 proc.delaybeforesend = None
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('/goal\r')
                 proc.expect_exact('Goal paused;')
                 proc.expect_exact(objective)

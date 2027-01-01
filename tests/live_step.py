@@ -212,7 +212,7 @@ def run(binary, graphics):
         try:
             with pexpect.spawn(str(binary), args, env=env, cwd=root, dimensions=(32, 90),
                                encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('Pin and revise the bracket.\r')
                 proc.expect_exact('Waiting for draft bracket.step…')
                 (root / 'start-export').touch()

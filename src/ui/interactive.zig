@@ -82,7 +82,7 @@ const commands = [_]struct { action: Command, description: []const u8 }{
     .{ .action = .pet, .description = "Show or hide the pixel pet" },
     .{ .action = .reload, .description = "Restart into the build on disk" },
     .{ .action = .help, .description = "List commands" },
-    .{ .action = .exit, .description = "Exit sairen (also /quit)" },
+    .{ .action = .exit, .description = "Exit cinnamon (also /quit)" },
 };
 
 const choices = blk: {
@@ -91,7 +91,7 @@ const choices = blk: {
     for (commands, 0..) |cmd, i| {
         items[i] = .{ .text = "/" ++ @tagName(cmd.action), .description = cmd.description };
     }
-    items[commands.len] = .{ .text = "/quit", .description = "Exit sairen" };
+    items[commands.len] = .{ .text = "/quit", .description = "Exit cinnamon" };
     break :blk items;
 };
 
@@ -860,7 +860,7 @@ const InfoPanel = struct {
     }
 };
 
-const help_notes = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping wins and saving tradeoff versions.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while sairen works.\n  /model, /login and /settings open over the composer, even while sairen works.\n  /btw QUESTION asks a side agent about this session, in a panel.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While sairen works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.";
+const help_notes = "\n\n  /goal TEXT keeps starting turns until the goal is met; /goal shows it, and\n  /goal pause, resume or clear controls it. Esc pauses it right away.\n  /autoresearch TEXT runs the same way, keeping wins and saving tradeoff versions.\n  /handoff [next task] continues in a fresh conversation with a summary.\n  /shake trims older tool output locally, keeping the last two batches.\n  /compact auto chooses a trim, summary or handoff brief.\n  /compact summarizes older context now; add what to keep after it.\n  /undo puts back files the last turn changed, after asking; again goes further back.\n  /todo toggles the task panel, even while cinnamon works.\n  /model, /login and /settings open over the composer, even while cinnamon works.\n  /btw QUESTION asks a side agent about this session, in a panel.\n  Typing filters models in /model (Tab for roles) and searches settings in /settings.\n  . continues; !command runs in Bash and shares its output with the model.\n  While cinnamon works, Enter steers it; start a prompt with -> to queue it as the next task, and Backspace at its start to undo that.\n  Shift-Tab cycles thinking (Alt-T too, Alt-Shift-T goes back); /model saves a level.\n  Ctrl-G on an empty prompt searches commands; Enter inserts one.\n  Alt-Enter adds a line; Ctrl-V pastes an image.\n  Esc or Ctrl-C stops the current turn; double Ctrl-C exits.\n  Type ./ or ../ for paths; use arrows and Tab to complete, Esc to dismiss.";
 
 const ModalRouter = struct {
     settings: tui.Modal,
@@ -1563,7 +1563,7 @@ pub fn run(gpa: Allocator, agent: *Agent, w: *Writer, connection: *Connection, f
     defer project_arena.deinit();
     var project = try Project.init(project_arena.allocator(), agent.io, connection.auth.env.get("HOME"));
     ed.chrome = .{
-        .placeholder = "Ask sairen…",
+        .placeholder = "Ask cinnamon…",
         .project = project.path,
         .branch = project.branch(),
         .border_style = .{ .fg = tui.colors.accent },
@@ -2867,14 +2867,14 @@ pub fn themeVibePromptFor(
 
     return std.fmt.allocPrint(
         allocator,
-        \\Create or update the user's custom Sairen theme by writing JSON to `{s}`.
+        \\Create or update the user's custom Cinnamon theme by writing JSON to `{s}`.
         \\Use the `write` tool (not bash — the config directory is read-only inside the sandbox).
         \\
         \\Format:
         \\- Required: `"name"` (short name), `"base"` (`#rrggbb` background), `"accent"` (`#rrggbb` main highlight).
         \\- Optional: `"about"` (short subtitle) and any explicit `#rrggbb` overrides among `surface`, `text`, `muted`, `red`, `orange`, `yellow`, `green`, `teal`, `cyan`, `blue`, `lavender`, `purple`, `pink`. Any omitted colour is derived automatically from `base` and `accent` to meet WCAG AA contrast.
         \\{s}- WCAG AA requirement: keep `text`, `muted`, and every explicit foreground hue at >= 4.5:1 contrast ratio (aim for >= 7:1 for `text`).
-        \\- Sairen validates and applies `{s}` automatically as soon as this turn finishes. Briefly list the name, key hex colours, and contrast check.
+        \\- Cinnamon validates and applies `{s}` automatically as soon as this turn finishes. Briefly list the name, key hex colours, and contrast check.
         \\
         \\Requested vibe: {s}
     ,

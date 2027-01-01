@@ -151,7 +151,7 @@ def session(server, binary, steps, *flags):
             subprocess.run([binary, *args, 'go'], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL, timeout=30)
         else:
             with pexpect.spawn(binary, args, env=env, cwd=str(root), dimensions=(40, 160), encoding='utf8', timeout=20) as chat:
-                chat.expect_exact('Ask sairen')
+                chat.expect_exact('Ask cinnamon')
                 chat.send('go\r')
                 chat.expect_exact('All-finished.')
                 chat.send('/exit\r')

@@ -61,7 +61,7 @@ def replay(server, binary, case, review, decider):
         subprocess.run([binary, "settings", "trust", "add"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
         with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                            encoding='utf8', timeout=8) as proc:
-            proc.expect_exact('Ask sairen')
+            proc.expect_exact('Ask cinnamon')
             proc.delaybeforesend = None
             start = time.monotonic()
             proc.send('/goal ' + case['objective'] + '\r')

@@ -129,7 +129,7 @@ pub const Focus = struct {
             try w.writeAll("\x1b[22;2t");
             f.pushed = true;
         }
-        try w.print("\x1b]2;{s} {s}\x1b\\", .{ mark(state), if (f.len == 0) "Sairen" else f.buf[0..f.len] });
+        try w.print("\x1b]2;{s} {s}\x1b\\", .{ mark(state), if (f.len == 0) "Cinnamon" else f.buf[0..f.len] });
         f.sent = state;
     }
 

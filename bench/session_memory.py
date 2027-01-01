@@ -83,16 +83,16 @@ def main():
             with pexpect.spawn(exe, ['--base-url', url, '--model', 'mock-1'], env=env, cwd=str(cwd),
                                dimensions=(40, 160), encoding='utf8', timeout=12) as p:
                 p.delaybeforesend = None
-                p.expect_exact('Ask sairen')
+                p.expect_exact('Ask cinnamon')
                 for cycle in range(args.cycles):
                     if cycle:
                         p.send('/new\r')
-                        p.expect_exact('Ask sairen')
+                        p.expect_exact('Ask cinnamon')
                     for i in range(args.turns):
                         turn = cycle * args.turns + i + 1
                         p.send(f'change value to {turn}\r')
                         p.expect_exact(f'CompletedTurn{turn:06d}.')
-                        p.expect_exact('Ask sairen')
+                        p.expect_exact('Ask cinnamon')
                     samples.append(sample(p.pid, turn))
                 p.send('/exit\r')
                 p.expect(pexpect.EOF)

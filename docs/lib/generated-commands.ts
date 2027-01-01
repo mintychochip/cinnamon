@@ -162,7 +162,7 @@ export const commands = [
   },
   {
     "name": "exit",
-    "description": "Exit sairen (also /quit)",
+    "description": "Exit cinnamon (also /quit)",
     "href": "#exit"
   }
 ] as const;

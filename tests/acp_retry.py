@@ -290,7 +290,7 @@ def run_agy_tests():
             return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
         try:
-            assert until(lambda s: "Ask sairen" in s, 10), f"TUI did not start: {clean(bytes(seen))[-600:]!r}"
+            assert until(lambda s: "Ask cinnamon" in s, 10), f"TUI did not start: {clean(bytes(seen))[-600:]!r}"
 
             # 1) First turn triggers init stall -> retry -> succeeds.
             os.write(master, b"hello first\r")

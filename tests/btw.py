@@ -92,19 +92,19 @@ def main():
 
             with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 120),
                                encoding="utf8", timeout=10) as proc:
-                proc.expect_exact("Ask sairen")
+                proc.expect_exact("Ask cinnamon")
                 # A bare /btw explains itself and closes like any panel.
                 proc.send("/btw\r")
                 proc.expect_exact("asks a little side agent")
                 proc.send("\x1b")
-                proc.expect_exact("Ask sairen")
+                proc.expect_exact("Ask cinnamon")
 
                 # The panel answers from the conversation, in the session's
                 # own model, without the session sending anything itself.
                 server.steps.append("Read src/parser.py.")
                 proc.send("read parser.py\r")
                 proc.expect_exact("Read src/parser.py.")
-                proc.expect_exact("Ask sairen")
+                proc.expect_exact("Ask cinnamon")
                 before = len(server.requests)
                 server.steps.append("src/parser.py.")
                 proc.send("/btw which file did you read?\r")
@@ -117,7 +117,7 @@ def main():
                 assert "tools" not in asked, asked.keys()
                 assert "Read src/parser.py." in text and "which file did you read?" in text, text
                 proc.send("\x1b")
-                proc.expect_exact("Ask sairen")
+                proc.expect_exact("Ask cinnamon")
 
                 # A turn in flight keeps going while the side question is put
                 # and answered over the top of it.
@@ -152,7 +152,7 @@ def main():
                 proc.send("\x1b")
                 release.set()
                 proc.expect_exact("done.")
-                proc.expect_exact("Ask sairen")
+                proc.expect_exact("Ask cinnamon")
                 proc.send("/exit\r")
                 proc.expect(pexpect.EOF)
                 assert proc.exitstatus == 0, proc.exitstatus

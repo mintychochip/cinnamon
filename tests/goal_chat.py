@@ -91,7 +91,7 @@ def main():
         try:
             with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                                encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.delaybeforesend = None
                 proc.send('Please create alpha.txt and write beta.txt\r')
                 proc.expect_exact('Goal paused: evidence')
@@ -115,7 +115,7 @@ def main():
                 assert all(name in review['state'] for name in ('alpha.txt', 'beta.txt')), review
 
                 proc.send('/new\r')
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('What does this project do?\r')
                 proc.expect_exact('This project creates text files.')
                 proc.send('/goal\r')

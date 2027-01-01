@@ -67,7 +67,7 @@ def run(local):
         try:
             with pexpect.spawn(binary, ['--base-url', url + '/v1', '--model', 'mock-1'],
                                env=env, cwd=root, dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 quiet = 'Leave me out of the decisions from here on'
                 extra = 'Also cover empty input and do the work yourself'
                 for text in ('/goal Test parser', quiet, '8080'):

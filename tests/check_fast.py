@@ -176,7 +176,7 @@ def main():
                                             '--model', 'mock-1'],
                                    env=goal_env, cwd=str(goal_repo), dimensions=(40, 160),
                                    encoding='utf8', timeout=20) as proc:
-                    proc.expect_exact('Ask sairen')
+                    proc.expect_exact('Ask cinnamon')
                     proc.send('/goal --verify Check calc\r')
                     proc.expect_exact('Goal paused: no passing verification')
                     proc.send('/eval\r')

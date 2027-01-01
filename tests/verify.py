@@ -27,7 +27,7 @@ def main():
         try:
             with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                                encoding='utf8', timeout=10) as proc:
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('/verify\r')
                 proc.expect_exact('Usage: /verify')
                 assert server.calls == 0

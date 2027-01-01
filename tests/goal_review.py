@@ -53,7 +53,7 @@ def run_case(binary, name, script, report, *, weak=None, truncated=False,
             try:
                 with pexpect.spawn(binary, args, env=env, cwd=root,
                                    dimensions=(40, 160), encoding='utf8', timeout=10) as proc:
-                    proc.expect_exact('Ask sairen')
+                    proc.expect_exact('Ask cinnamon')
                     proc.delaybeforesend = None
                     proc.send('/goal --review ' + goal + '\r')
                     proc.expect_exact(expected)

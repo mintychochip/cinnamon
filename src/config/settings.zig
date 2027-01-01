@@ -474,7 +474,7 @@ pub const Settings = struct {
 
     pub fn setRole(s: *Settings, role: Role) !void {
         if (eql(role.name, default_role))
-            return s.fail("default is the model sairen starts on; change provider and model, or pick it in /settings roles", .{});
+            return s.fail("default is the model cinnamon starts on; change provider and model, or pick it in /settings roles", .{});
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
@@ -511,7 +511,7 @@ pub const Settings = struct {
         if (eql(name, default_role)) {
             // Only an ignored entry from before can be cleared here.
             if (!roles.orderedRemove(name))
-                return s.fail("default is the model sairen starts on, so it can't be removed", .{});
+                return s.fail("default is the model cinnamon starts on, so it can't be removed", .{});
             try s.extra.put(s.arena, "roles", .{ .object = roles });
             try s.save();
             return true;
@@ -530,8 +530,8 @@ pub const Settings = struct {
     /// Puts a role that ships with sairen back the way it came.
     fn resetRole(s: *Settings, name: []const u8) !void {
         if (eql(name, default_role))
-            return s.fail("default is the model sairen starts on, so there's no shipped one to go back to", .{});
-        if (builtinRole(name) == null) return s.fail("\"{s}\" doesn't ship with sairen, so there's no default to go back to", .{shown(name)});
+            return s.fail("default is the model cinnamon starts on, so there's no shipped one to go back to", .{});
+        if (builtinRole(name) == null) return s.fail("\"{s}\" doesn't ship with cinnamon, so there's no default to go back to", .{shown(name)});
         const lock = try s.locked();
         defer lock.close(s.io);
         try s.load();
@@ -1564,7 +1564,7 @@ fn listRoles(s: *Settings, ui: Ui) !void {
     });
     if (s.effective(.mode).value) |mode| if (!eql(mode, "none")) try ui.out.print(", {s} mode", .{mode});
     if (s.effective(.thinking).value) |level| if (!eql(level, "auto")) try ui.out.print(", {s} thinking", .{level});
-    try ui.out.writeAll(") — what sairen starts on\n");
+    try ui.out.writeAll(") — what cinnamon starts on\n");
     if (s.roles.items.len == 0)
         try ui.out.writeAll("No other roles; subagents use their parent's model. Add one with cin settings role set <name> --prompt TEXT.\n");
     for (s.roles.items) |role| {
@@ -1650,11 +1650,11 @@ fn help(s: *Settings, ui: Ui) !u8 {
         \\             solarized-dark, catppuccin-latte, solarized-light, or
         \\             custom (reads theme.json in the config directory)
         \\
-        \\Default is the role sairen starts in, so provider, base-url, model
+        \\Default is the role cinnamon starts in, so provider, base-url, model
         \\mode and thinking above are default rather than a role you can set or remove.
         \\The other roles name a model that subagents can be given for one kind
         \\of work. Without --provider one runs on the endpoint of the agent
-        \\that starts it. Leave its model out and sairen picks one from its
+        \\that starts it. Leave its model out and cinnamon picks one from its
         \\description and prompt.
         \\
         \\Changing the provider or endpoint clears a model saved for the old

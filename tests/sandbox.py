@@ -847,7 +847,7 @@ TASK
         for flags in (['--sandbox'], ['--no-sandbox']):
             with pexpect.spawn(str(binary), ['--base-url', url, '--model', 'mock', *flags], env=live, cwd=str(project),
                                dimensions=(40, 160), encoding='utf8', timeout=15) as chat:
-                chat.expect_exact('Ask sairen')
+                chat.expect_exact('Ask cinnamon')
                 chat.send(f'!touch {outside}/bang; echo bang-$((40+2))\r')
                 chat.expect_exact('bang-42')
                 chat.send(f"Run printf 'const a = 1;\\n' > x.zig; echo wrote-$((40+2))\r")
@@ -926,7 +926,7 @@ TASK
                                dimensions=(40, 160), encoding='utf8', timeout=20) as chat:
                 log = tempfile.TemporaryFile('w+')
                 chat.logfile_read = log
-                chat.expect_exact('Ask sairen')
+                chat.expect_exact('Ask cinnamon')
                 # The file is replaced, and scripts still get the binary that's running.
                 shutil.copy2(binary, base / 'next')
                 (base / 'next').rename(own)

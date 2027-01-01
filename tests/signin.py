@@ -124,7 +124,7 @@ try:
 
     save("old", 1)
     s = Session()
-    s.until("Ask sairen")
+    s.until("Ask cinnamon")
     check("the composer opens while the sign-in is still being renewed", time.monotonic() - s.started < 3)
     s.send("first\r")
     s.until("Renewing sign-in")
@@ -168,7 +168,7 @@ try:
 
     save("old", 1)
     s = Session()
-    s.until("Ask sairen")
+    s.until("Ask cinnamon")
     check("quitting doesn't wait for the renewal", s.exit() == 0)
     s.release()
 finally:

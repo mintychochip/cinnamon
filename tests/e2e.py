@@ -519,7 +519,7 @@ try:
         r = roles(*args, stdin=stdin)
         assert r.returncode == 0, (args, r.stdout, r.stderr)
     r = roles("settings", "role")
-    check("settings lists roles", r.stdout.startswith("role default: the provider's default model (groq) — what sairen starts on")
+    check("settings lists roles", r.stdout.startswith("role default: the provider's default model (groq) — what cinnamon starts on")
           and "role fast: mock-2 (parent's provider) — simple lookups" in r.stdout
           and "role deep: big-1 (groq)" in r.stdout, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "default", "other")
@@ -1583,7 +1583,7 @@ read_until("Esc Quit")
 send(b"\x1b[A")
 read_until("› Trust and remember")
 send("\r")
-startup = read_until("Ask sairen…")
+startup = read_until("Ask cinnamon…")
 check("approval remembers the exact folder", folder_trust("list", picker_env).splitlines() == [str(tmp.resolve())])
 folder_trust("add")  # Subsequent terminal cases use the default test config.
 collect(.1)                          # a read can end partway through a frame
@@ -1595,13 +1595,13 @@ while time.time() < deadline:
     ready, _, _ = select.select([master], [], [], .05)
     if ready: animated += os.read(master, 65536)
 check("interactive startup clears before a composer that holds still",
-      startup.index(b"\x1b[H\x1b[2J") < startup.index(b"Ask sairen")
+      startup.index(b"\x1b[H\x1b[2J") < startup.index(b"Ask cinnamon")
       and b"\x1b[3J" not in startup and not animated,
       (startup, animated))
 send("asd")
 read_until("asd")
 send(b"\x03")
-cleared = read_until("Ask sairen…")
+cleared = read_until("Ask cinnamon…")
 check("Ctrl-C clears the draft without echoing it into scrollback", b"asd" not in cleared, cleared)
 send("hellp\x7fo\r")                 # backspace before submitting
 read_until("Hello there.")
@@ -1640,7 +1640,7 @@ seen = read_until("Type ./ or ../ for paths")
 send("./model\r")
 model_panel = read_until("session custom/mock-1") + collect(.2)
 send(b"\x1b")                              # the picker is the first page, so Esc closes it
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/new please\r")
 read_until("Usage: /new")
 send("/comamnd\r")
@@ -1653,7 +1653,7 @@ check("/help, ./model, bad usage and unknown commands stay local",
                                   b"Pick a model and edit", b"Logins, theme and token",
                                   b"Show what fills the", b"for roles) and searches settings",
                                   b"List commands",
-                                  b"Exit sairen (also /quit)")), seen)
+                                  b"Exit cinnamon (also /quit)")), seen)
 
 send("/tmp/file\r")
 read_until("Path kept.")
@@ -1666,7 +1666,7 @@ time.sleep(0.1)
 send(" ./new \r")                    # waits for the running turn, then resets
 read_until("Clear kept context.")
 read_until("\x1b[H\x1b[2J")          # /new clears back to the composer
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 check("paths, pasted commands and /clear keep context",
       mock.requests[6][0]["messages"][-1]["content"] == "/tmp/file"
       and mock.requests[7][0]["messages"][-1]["content"] == "/new\nplease explain"
@@ -1678,10 +1678,10 @@ send("./wat fresh one\r")            # not a command, so a path in a prompt
 read_until("Fresh one.")
 send("/new\r")
 read_until("\x1b[H\x1b[2J")          # /new clears back to the composer
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/new\r")                       # resetting an empty conversation is fine
 read_until("\x1b[H\x1b[2J")          # /new clears back to the composer
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("fresh two\r")
 read_until("Fresh two.")
 first, fresh = mock.requests[0][0], mock.requests[10][0]
@@ -1720,7 +1720,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "PATH": f"{clip}:{env['PATH']}", "WAYLAND_DISPLAY": "wayland-test", "DISPLAY": ""})
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send(b"\x16")
 read_until("No supported image in the clipboard")
 (clip / "types").write_text("text/html\nimage/png\n")
@@ -1744,7 +1744,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send(".\r")
 read_until("Nothing to continue yet.")
 send("!\r")
@@ -1811,7 +1811,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 cooked = termios.tcgetattr(slave)
 proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("remember me\r")
 read_until("Before reload.")
 install_reload(b"#!/bin/sh\necho broken build >&2\nexit 1\n")
@@ -1852,7 +1852,7 @@ master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, argv=[str(reload_bin)] + base[1:])
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("forget me\r")
 read_until("Old talk.")
 buf = b""
@@ -1902,7 +1902,7 @@ check("--continue refuses model flags", proc.wait(timeout=5) == 2)
 os.close(slave)
 
 proc = resume_tty()
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("alpha topic\r")
 read_until("\x1b]2;◉ alpha topic\x1b\\")
 read_until("First answer.")
@@ -1934,7 +1934,7 @@ check("--continue leaves a conversation open elsewhere alone", proc.wait(timeout
 os.close(slave)
 
 proc = resume_tty()
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("beta topic\r")
 read_until("Other answer.")
 send("/resume\r")
@@ -1984,7 +1984,7 @@ mock.reset([
     sized(reply("SUMMARY-THREE mid-turn"), 9000), sized(reply("Turn finished."), 6000),
 ])
 proc = resume_tty()
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/compact\r")
 read_until("Nothing to compact yet.")
 check("/compact with no conversation costs no request", not mock.requests)
@@ -2040,7 +2040,7 @@ mock.reset([execute("h1", "echo RAW-ONLY"), reply("Original answer."),
             execute("invalid", "echo not-a-summary"), reply("BRIEF-ONE"),
             reply("Next answer."), reply("BRIEF-TWO"), reply("Continued work.")])
 proc = resume_tty()
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/handoff\r")
 read_until("Nothing to hand off yet.")
 check("empty handoff makes no request", not mock.requests)
@@ -2083,7 +2083,7 @@ mock.reset([execute("a1", noisy), execute("a2", noisy), execute("a3", "echo thir
             execute("a4", noisy), reply("More numbers."), sized(reply("RAW-RECENT"), 190000),
             sized(reply("PRESSURE-BRIEF"), 3000), reply("Kept working.")])
 proc = resume_tty()
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("read some numbers\r")
 read_until("Ready for cleanup.")
 send("/compact auto\r")
@@ -2142,7 +2142,7 @@ proc = spawn_tty(slave, argv=["env", "-C", str(deep)] + base)
 os.close(slave)
 buf = b""
 seen = read_until("folder not trusted")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("hi\r")
 read_until("Asked.")
 send("/quit\r")
@@ -2182,7 +2182,7 @@ proc = spawn_tty(slave, argv=["env", "-C", str(deep)] + base)
 os.close(slave)
 buf = b""
 read_until("Left out")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("first\r")
 read_until("Before the edit.")
 (nested / "AGENTS.md").write_text("Rule from the root.\n")
@@ -2240,7 +2240,7 @@ mock.reset([
     reply("Other talk."), reply("Back again."), reply("Still here."),
 ])
 proc = rough_tty()
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("count for me\r")
 read_until("Numbers read.")
 full = rough_saves(1)
@@ -2263,7 +2263,7 @@ check("a summary never replaces the full conversation when that couldn't be save
       and sum("SHORT-SUMMARY" in body for body in saves.values()) == 1
       and [json.loads(body.split("\n")[0])["title"] for body in saves.values()] == ["count for me"] * 2, list(saves))
 send("/new\r")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("other topic\r")
 read_until("Other talk.")
 rough_saves(3)
@@ -2310,7 +2310,7 @@ for sig, codes in ((signal.SIGTERM, (130,)), (signal.SIGSEGV, (-signal.SIGSEGV, 
     cooked = termios.tcgetattr(slave)
     buf = b""
     proc = spawn_tty(slave, environ={**env, "SAIREN_MOUSE": "1"})
-    seen = read_until("Ask sairen…") + collect(.2)
+    seen = read_until("Ask cinnamon…") + collect(.2)
     raw_mode = termios.tcgetattr(slave) != cooked
     proc.send_signal(sig)
     code = proc.wait(timeout=20)
@@ -2336,7 +2336,7 @@ class Away:
         self.proc = spawn_tty(slave, environ={**away_env, **(extra or {})})
         os.close(slave)
         self.sessions.append(self)
-        self.until("Ask sairen…")
+        self.until("Ask cinnamon…")
         count = len(mock.requests)
         self.send(prompt + "\r")
         wait_requests(count + 1)
@@ -2416,16 +2416,16 @@ Away.drain(.5)
 stopped.gate.set()
 here = f" · {tmp.name}"
 check("a long turn tells a user who looked away, once",
-      len(away.alerts()) == 1 and re.fullmatch(r"sairen: finished in 1\ds" + re.escape(here), away.alerts()[0])
+      len(away.alerts()) == 1 and re.fullmatch(r"cinnamon: finished in 1\ds" + re.escape(here), away.alerts()[0])
       and b"\x07" not in away.raw, away.alerts())
 check("no notification when focused, unknown, stopped or turned off",
       not any(s.alerts() for s in (back, unsure, stopped, quiet)),
       [s.alerts() for s in (back, unsure, stopped, quiet)])
 check("the setting also stops focus reports", b"\x1b[?1004h" in away.raw and b"\x1b[?1004" not in quiet.raw)
 check("tmux gets a wrapped notification and a bell",
-      re.search(rb"\x1bPtmux;\x1b\x1b\]9;sairen: failed after 1\ds.*?\x1b\x1b\\\x1b\\\x07", failing.raw), failing.raw[-600:])
+      re.search(rb"\x1bPtmux;\x1b\x1b\]9;cinnamon: failed after 1\ds.*?\x1b\x1b\\\x1b\\\x07", failing.raw), failing.raw[-600:])
 check("a goal notifies at its end, not between turns",
-      len(looping.alerts()) == 1 and looping.alerts()[0].startswith("sairen: goal done in 1"), looping.alerts())
+      len(looping.alerts()) == 1 and looping.alerts()[0].startswith("cinnamon: goal done in 1"), looping.alerts())
 check("queued prompts notify once, after the last",
       len(queueing.alerts()) == 1 and queueing.raw.index(b"Second done.") < queueing.raw.index(b"\x1b]9;"),
       queueing.alerts())
@@ -2437,7 +2437,7 @@ check("focus reports don't redraw an idle prompt", len(away.raw) == before, away
 mock.steps += [execute("n1", "x=$(m.ask 'Ship it?' yes no); echo \"got $x\""), reply("Asked.")]
 away.send("ask me\r")
 away.until("Ship it?")
-away.until("\x1b]9;sairen has a question" + here)
+away.until("\x1b]9;cinnamon has a question" + here)
 away.send("\x1b[I\x1b[O\r")
 away.until("Asked.")
 Away.drain(.3)
@@ -2474,7 +2474,7 @@ for answer, colorterm in ((b"\x1b]11;rgb:1010/1414/1515\x1b\\", "truecolor"), (b
     proc = spawn_tty(slave, environ={**env, "COLORTERM": colorterm})
     os.close(slave)
     buf = b""
-    startup = read_until("Ask sairen…") + collect(.2)
+    startup = read_until("Ask cinnamon…") + collect(.2)
     os.write(master, b"shade " + answer + b"it\r")
     seen = read_until("Soft reply.") + collect(.4)
     shaded = b"48;2;23;29;30" in seen
@@ -2507,7 +2507,7 @@ def undo_tty(argv=base):
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     started = subprocess.Popen(argv, cwd=undo_repo / "sub", env=undo_env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=claim)
-    read_until("Ask sairen…")
+    read_until("Ask cinnamon…")
     return started
 
 
@@ -2534,10 +2534,10 @@ send("first\r")
 read_until("First pass.")
 # Streamed text precedes the end of a turn. Wait for the idle prompt so
 # the next input starts a new undo record instead of steering this one.
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("second\r")
 read_until("Second pass.")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("talk\r")
 read_until("Only talk.")
 undo_asked = len(mock.requests)
@@ -2612,7 +2612,7 @@ check("a session deletes its own snapshots", proc.wait(timeout=5) == 0 and not l
 os.close(slave)
 mock.reset([reply("Fine.")])
 proc = resume_tty()
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("hello\r")
 read_until("Fine.")
 for name in ("undo", "diff"):
@@ -2869,18 +2869,18 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, environ={**env, "XDG_STATE_HOME": str(usage_tty_state)})
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/us")
 completion = read_until("Show plan limits")
 send(b"\x03")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/context\r")
 empty_context = read_until("Estimated at 4 bytes per token")
 def usage_modal(command):
     send(command + "\r")
     panel = read_until("Esc close", timeout=3)
     send(b"\x1b")
-    read_until("Ask sairen…")
+    read_until("Ask cinnamon…")
     return panel
 
 empty_usage = usage_modal("/usage")
@@ -2925,11 +2925,11 @@ def plan_usage():
     child = spawn_tty(slave, environ=plan_env)
     os.close(slave)
     buf = b""
-    read_until("Ask sairen…")
+    read_until("Ask cinnamon…")
     send("/usage\r")
     seen = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", read_until("50% left") + collect(.1))
     send(b"\x1b")
-    read_until("Ask sairen…")
+    read_until("Ask cinnamon…")
     send("/exit\r")
     child.wait(timeout=5)
     return seen.decode(errors="replace")
@@ -2984,7 +2984,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("start\r")
 read_until("Enter steers")
 send("\x1b[200~use blue\nwith care\x1b[201~\rand keep testx\x7fs\runsent draft")
@@ -3056,7 +3056,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("show the work\r")
 seen = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]", b"", read_until("Inline done."))
 check("reads and edits show inline, a subagent's edits included",
@@ -3102,7 +3102,7 @@ for kind in ("works", "silent"):
     proc = spawn_tty(slave, environ={**env, "PATH": f"{lsp_bin}:{env['PATH']}", "FAKE_LSP": kind, "FAKE_LSP_PID": str(lsp_pid)})
     os.close(slave)
     buf = b""
-    read_until("Ask sairen…")
+    read_until("Ask cinnamon…")
     send("colour it\r")
     seen = read_until("Coloured.")
     check(f"a language server that {kind} leaves the card readable, coloured when it answers",
@@ -3179,7 +3179,7 @@ if shutil.which("tmux"):
         proc = spawn_tty(slave, environ=term_env)
         os.close(slave)
         buf = b""
-        read_until("Ask sairen…")
+        read_until("Ask cinnamon…")
         send("start the build\r")
         read_until("Started it.")
         read_until("NIGHTLY > finished after")
@@ -3265,7 +3265,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("delegate quietly\r")
 seen = read_until("inspect auth")
 read_until("inspect tools")
@@ -3306,7 +3306,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("start\r")
 read_until("-> queues")
 send("-> second task")
@@ -3700,7 +3700,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("one\r")
 read_until("First answer.")
 send("/mode flex\r")
@@ -3810,7 +3810,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("one")
 send("\x1b[Z\x1b[Z")          # auto -> off -> minimal
 read_until("Thinking: minimal")
@@ -4037,11 +4037,11 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, [SAIREN], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/set")
 seen = read_until("Logins, theme and token stats")
 send(b"\x03")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 # Both panels open from the composer's own input poll while the request
 # is gated. Typing in settings searches settings — roles aren't there
 # to find — and the model catalog comes from the endpoints in a child,
@@ -4067,7 +4067,7 @@ catalog_in_flight = (not settings_gate.is_set() and len(mock.gets) == 2
 send("\t")                                # decision category
 read_until("SAIREN_DECIDER overrides the saved value")
 send("\t")                                # roles, with the catalog kept
-screens += read_until("what sairen starts on") + collect(.2)
+screens += read_until("what cinnamon starts on") + collect(.2)
 send("\t")                                # and back to the picker
 read_until("Type to filter")
 collect(.2)
@@ -4097,7 +4097,7 @@ login_output = read_until("Type to filter")
 send("\x1b[B\r")
 read_until("Saved groq/mock-2")
 send(b"\x1b")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("which model?\r")
 read_until("After overlay.")
 read_until("↑1.2k ↓80")
@@ -4115,7 +4115,7 @@ read_until("Search: token")
 send(b"\x1b")                              # clears "token"
 read_until("Provider login")
 send(b"\x1b")
-settled = (read_until("Ask sairen…") + collect(.3)).decode(errors="replace")
+settled = (read_until("Ask cinnamon…") + collect(.3)).decode(errors="replace")
 stats_hidden = "↑1.2k" not in settled and "━" not in settled
 interactive_asked = all("stream_options" in body for body, _ in mock.requests)
 send("/exit\r")
@@ -4127,7 +4127,7 @@ settings_checks = {
     "panel": all(x in panel for x in (b"Provider login", b"Search: type a setting", b"/model picks models and roles")),
     "no_roles_row": b"Model roles" not in panel,
     "searched": b"Search: roles" in searched,
-    "screens": b"what sairen starts on" in screens and b"custom/mock-1" in screens,
+    "screens": b"what cinnamon starts on" in screens and b"custom/mock-1" in screens,
     "grouped": all(x in catalog for x in (b"Custom endpoint", b"Groq", b"All", b"LLM", b"Decision", b"Roles", b"Tab decision", b"mock-1", b"mock-2")),
     "no_repeated_provider": b"groq/mock-1" not in catalog,
     "no_auto": b"picks one to suit" not in catalog and b"Thinking" in catalog,
@@ -4153,7 +4153,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave, [SAIREN], environ=settings_env)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")          # stats are off, so there's no meter to wait for
+read_until("Ask cinnamon…")          # stats are off, so there's no meter to wait for
 send("/settings roles\r")
 read_until("Add a role")
 send("a")
@@ -4169,7 +4169,7 @@ read_until("Saved groq/mock-1")
 send(b"\x1b")
 read_until("Add a role")
 send(b"\x1b")                              # /settings roles opened /model, so this closes
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("hello\r")
 read_until("Knows roles.")
 send("/exit\r")
@@ -4201,7 +4201,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
 proc = spawn_tty(slave, [SAIREN], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("!echo shell before the theme\r")
 read_until("shell before the theme")
 collect(.4)        # let the command settle before opening the panel
@@ -4212,7 +4212,7 @@ preview = read_until("Dark and vivid") + collect(.25)
 send(b"\x1b")                              # back without keeping it
 restored = read_until("colours for the chat") + collect(.25)
 send(b"\x1b")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/settings theme\r")
 read_until("fix the failing test")
 send("\x1b[B\x1b[B")
@@ -4222,7 +4222,7 @@ send("\r")
 read_until("Theme Dracula")
 collect(.25)
 send(b"\x1b")
-repainted = read_until("Ask sairen…") + collect(.25)
+repainted = read_until("Ask cinnamon…") + collect(.25)
 send("/exit\r")
 theme_exit = proc.wait(timeout=5)
 master, slave = pty.openpty()
@@ -4230,7 +4230,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
 proc = spawn_tty(slave, [SAIREN], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-restarted = read_until("Ask sairen…")
+restarted = read_until("Ask cinnamon…")
 send("/exit\r")
 headless_themed = configured("-p", "go")
 # The submitted prompt is the real session, not the sample beside the
@@ -4272,12 +4272,12 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
 proc = spawn_tty(slave, [SAIREN], environ={**settings_env, "COLORTERM": "truecolor"})
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/theme dracula\r")
 direct_out = read_until("Theme Dracula")
 send("/theme warm amber CRT glow\r")
 vibe_out = read_until("Theme Amber CRT applied")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/exit\r")
 vibe_exit = proc.wait(timeout=5)
 vibe_req = json.dumps(mock.requests[0][0])
@@ -4401,10 +4401,10 @@ def pump(needle=None, settle=.2):
         if time.time() > deadline:
             if needle: raise AssertionError(f"no {needle!r} on screen: {screen.lines()}")
             return screen.lines()
-lines = pump("Ask sairen…")
+lines = pump("Ask cinnamon…")
 check("a fresh session shows only the idle composer",
       not any(x.strip() for x in lines[:12])
-      and lines[12].startswith("╭") and "Ask sairen…" in lines[13]
+      and lines[12].startswith("╭") and "Ask cinnamon…" in lines[13]
       and lines[14].startswith("╰") and "━" not in lines[14]
       and "Ctrl-C" not in lines[15] and "/help" not in lines[15], lines)
 send("go wide\r")
@@ -4446,18 +4446,18 @@ opened = pump("Esc close")
 check("usage starts at the top with the latest conversation below",
       "Usage" in opened[1] and any("tall line 29" in x for x in opened[6:]), opened)
 send(b"\x1b")
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("/settings\r")
 opened = pump(settle=.6)
 send(b"\x1b")
-lines = pump("Ask sairen…", settle=.6)
+lines = pump("Ask cinnamon…", settle=.6)
 check("settings leaves conversation below and Esc restores the composer",
       "Settings" in opened[0] and any("tall line 29" in x for x in opened[-4:])
       and any("tall line 29" in x for x in lines[8:12]) and lines[12].startswith("╭"), (opened, lines))
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 80, 0, 0))
 screen.resize(10)
 proc.send_signal(signal.SIGWINCH)
-lines = pump("Ask sairen…")
+lines = pump("Ask cinnamon…")
 check("a height-only resize re-anchors the composer",
       lines[6].startswith("╭") and "━" in lines[8], lines)
 check("a resize keeps the end of the transcript above the composer",
@@ -4465,13 +4465,13 @@ check("a resize keeps the end of the transcript above the composer",
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 screen.resize(16)
 proc.send_signal(signal.SIGWINCH)
-pump("Ask sairen…", settle=.4)
+pump("Ask cinnamon…", settle=.4)
 send("/christmas\r")
 pump("Christmas mode", settle=.6)
 send("/settings\r")
 pump(settle=.6)
 send(b"\x1b")
-lines = pump("Ask sairen…", settle=.6)
+lines = pump("Ask cinnamon…", settle=.6)
 check("snow leaves the transcript its rows after a full-screen panel closes",
       any("tall line 2" in x for x in lines[:12]) and lines[12].startswith("╭"), lines)
 send("/christmas\r")
@@ -4518,7 +4518,7 @@ def click(needle):
     row = row_of(needle)
     mouse(0, row)
     mouse(0, row, up=True)
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send(b"\x07settings")
 pump("Commands: settings")
 send("\r")
@@ -4534,7 +4534,7 @@ mouse(64, row_of("Token stats"))
 lines = pump()
 check("the settings wheel moves selection", "›" not in lines[row_of("Token stats")], lines)
 send(b"\x1b")
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("write it\r")
 folded = pump("After the fold.", settle=.5)
 check("a long write folds", any("… 24 more lines" in x for x in folded), folded)
@@ -4649,7 +4649,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave, [SAIREN, "--base-url", mock.url, "--protocol", "anthropic", "--model", "claude-mock"])
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("first turn\r")
 wait_requests(2)
 send("stale guidance\r")
@@ -4879,7 +4879,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 90, 0, 0))
 proc = spawn_tty(slave, [SAIREN], muse_env)
 os.close(slave)
 screen = Screen(20, 90)
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("first question\r")
 lines = pump("Muse answer.")
 check("the TUI shows what muse ran", any("Read the data file" in x for x in screen.scrollback + lines)
@@ -5067,7 +5067,7 @@ def agy_tty(*args):
     proc = spawn_tty(slave, [SAIREN, *args], agy_env)
     os.close(slave)
     screen = Screen(24, 100)
-    pump("Ask sairen…")
+    pump("Ask cinnamon…")
 def agy_seen(key):
     return [c for c in agy_calls() if key in c]
 def agy_until(ready):
@@ -5164,7 +5164,7 @@ shown = [x for x in screen.scrollback + lines if "left" in x or "tokens" in x an
 check("/context shows agy's own count and /usage its plan limits", any("18k of 1m tokens" in x for x in shown)
       and any("40% left · refreshes in 3 days, 2 hours" in x for x in shown) and any("100% left" in x for x in shown), shown[-30:])
 send(b"\x1b")
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("vanish now\r")
 pump("agy stopped before the turn was complete")
 pump(settle=.5)
@@ -5241,7 +5241,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("start tasks\r")
 lines = pump("Add refresh")
 # The progress line is the frame's bottom edge, so the composer sits
@@ -5274,7 +5274,7 @@ proc.send_signal(signal.SIGWINCH)
 lines = pump("Tasks 1/3")
 check("short screen compacts the task panel cleanly",
       any("Tasks 1/3 · Add refresh" in x for x in lines)
-      and any("Ask sairen…" in x for x in lines)
+      and any("Ask cinnamon…" in x for x in lines)
       and any(" 1/3 · 33% ─╯" in x for x in lines),
       lines)
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
@@ -5353,7 +5353,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(18, 80)
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("buy it\r")
 lines = pump("clicking control 3")
 at = next(i for i, x in enumerate(lines) if "clicking control 3" in x)
@@ -5390,7 +5390,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(18, 80)
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("release it\r")
 lines = pump("2 running")
 check("independent tasks are in progress together",
@@ -5436,7 +5436,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(16, 80)
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("run parent\r")
 deadline = time.time() + 10
 while not (tmp / "todo-int").exists() and time.time() < deadline:
@@ -5522,7 +5522,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(20, 80)
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("ask me\r")
 lines = pump("Which release should I prepare?")
 check("m.ask stays at the bottom of the terminal",
@@ -5538,7 +5538,7 @@ lines = pump("Release done.")
 check("a choice resumes the same script and answering time doesn't time it out",
       "selected=preview" in ask_tools()[-1]
       and any("› preview" in x for x in screen.scrollback + lines)
-      and any("Ask sairen…" in x for x in lines),
+      and any("Ask cinnamon…" in x for x in lines),
       (ask_tools(), lines, screen.scrollback))
 
 send("color\r")
@@ -5700,7 +5700,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("go\r")
 read_until("Rate limited, retrying in")
 send("draft kept")
@@ -5727,7 +5727,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 screen = Screen(30, 100)
-pump("Ask sairen…")
+pump("Ask cinnamon…")
 send("/goal tidy up\r")
 lines = pump("Goal done in 2 turns.")
 nudged = [json.dumps(b["messages"][-1]) for b, _ in mock.requests]
@@ -5770,7 +5770,7 @@ def goal_prompt(i):
     return mock.requests[i][0]["messages"][-1]["content"]
 
 
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/goal\r")
 read_until("No goal.")
 check("/goal alone costs no request", not mock.requests, mock.requests)
@@ -5833,7 +5833,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("/autoresearch\r")
 read_until("No autoresearch.")
 check("/autoresearch alone costs no request", not mock.requests, mock.requests)
@@ -5868,7 +5868,7 @@ proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
 read_until("plugin broken skipped")
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 for spelling in ("./extensions", "/extensions"):
     send(spelling + "\r")
     read_until("Extensions")
@@ -5921,7 +5921,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("please fix the auth refresh\r")
 read_until("Ready.")
 collect(.3)
@@ -5992,7 +5992,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc = spawn_tty(slave)
 os.close(slave)
 buf = b""
-read_until("Ask sairen…")
+read_until("Ask cinnamon…")
 send("please fix the auth refresh\r")
 read_until("Ready again.")
 collect(.3)
@@ -6028,7 +6028,7 @@ for term, drawn in (("xterm-ghostty", True), ("xterm-256color", False)):
                      environ=graphics_env)
     os.close(slave)
     buf = b""
-    startup = read_until("Ask sairen…") + collect(.2)
+    startup = read_until("Ask cinnamon…") + collect(.2)
     if drawn:
         check("ghostty footer draws the logo beside a readable name",
               b"\x1b_Ga=T,U=1,q=2,f=32,s=64,v=64,c=2,r=1,i=" in startup

@@ -473,7 +473,7 @@ pub const History = struct {
     /// Why neither command can work here, or null.
     fn unavailable(h: *History, a: Allocator) !?[]const Row {
         if (sandbox.active != null) return try message(a, "/undo and /diff are off in the sandbox, because they run git outside it.");
-        if (!h.inRepository()) return try message(a, "This folder isn't in a git repository, so sairen can't track file changes here.");
+        if (!h.inRepository()) return try message(a, "This folder isn't in a git repository, so cinnamon can't track file changes here.");
         if (!h.settle()) return try message(a, "This repository is still being read. Try again in a moment.");
         if (h.base == null) return try message(a, try std.fmt.allocPrint(a, "File changes aren't being tracked: {s}.", .{h.failure orelse "the first snapshot comes with your next prompt"}));
         return null;
@@ -615,7 +615,7 @@ pub const History = struct {
         const now = if (h.now) |*s| s else return message(a, try std.fmt.allocPrint(a, "The files couldn't be read: {s}.", .{h.failure orelse "git stopped"}));
         const base = &h.base.?;
         var repo = snapshot.Repo.open(a, h.io, h.env, h.dir.?) catch |err| return trouble(a, err);
-        const since: []const u8 = if (h.base_late) "since the first turn sairen could track" else "since this session started";
+        const since: []const u8 = if (h.base_late) "since the first turn cinnamon could track" else "since this session started";
         const items = repo.changes(base.tree, now.tree) catch |err| return trouble(a, err);
         const skipped = try snapshot.skippedChanges(a, base, now);
         var rows: std.ArrayList(Row) = .empty;

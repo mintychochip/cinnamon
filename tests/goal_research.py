@@ -62,7 +62,7 @@ def main():
         try:
             with pexpect.spawn(binary, args, env=env, cwd=root, dimensions=(40, 160),
                                encoding='utf8', timeout=15) as proc:
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('/autoresearch minimize squared error for constant zero or two\r')
                 proc.expect_exact('Autoresearch done in')
                 assert len(server.chats) == 3

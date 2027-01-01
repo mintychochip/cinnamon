@@ -42,7 +42,7 @@ def main():
         try:
             with pexpect.spawn(str(binary), ['--base-url', 'http://127.0.0.1:9/v1', '--model', 'mock-1'],
                                cwd=root, env=env, dimensions=(36, 90), encoding='utf8', timeout=8) as proc:
-                proc.expect_exact('Ask sairen')
+                proc.expect_exact('Ask cinnamon')
                 proc.send('/pin my clip.mp4\r')
                 proc.expect_exact('Waiting for video')
                 clip.rename(root / 'my clip.mp4')
@@ -73,7 +73,7 @@ def main():
             env["TERM"] = "xterm-kitty"
             with pexpect.spawn(str(binary), ["--base-url", "http://127.0.0.1:9/v1", "--model", "mock-1"],
                                cwd=root, env=env, dimensions=(36, 90), encoding="utf8", timeout=8) as proc:
-                proc.expect_exact("Ask sairen")
+                proc.expect_exact("Ask cinnamon")
                 proc.send("/pin my clip.mp4\r")
                 upload = r"\x1b_Ga=t,q=2,f=24,s=384,v=192,o=z,i=(\d+),m=[01];"
                 proc.expect(upload)
