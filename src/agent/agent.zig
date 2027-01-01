@@ -3214,6 +3214,7 @@ test "a muse agent learns the transcript draws mermaid" {
 }
 
 test "ChatGPT cache refusal retries unkeyed once and records only routing flags" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // mock python3 loopback helper uses POSIX line endings/port
     const t = std.testing;
     var scratch = std.heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();

@@ -1109,6 +1109,7 @@ test "bash returns when the shell exits though a background process holds the pi
 }
 
 test "a timeout kills grandchildren, in a group or a subagent's tree" {
+    if (platform.is_windows) return error.SkipZigTest; // no POSIX process groups / kill(pid, 0) on Windows
     var t: TestDir = .init();
     defer t.deinit();
     for ([_]bool{ true, false }) |own_group| {

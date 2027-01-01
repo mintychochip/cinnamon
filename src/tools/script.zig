@@ -3388,6 +3388,7 @@ test "include native VFS registry tests" {
 }
 
 test "agent workspaces isolate parallel edits and retain failed work" {
+    if (platform.is_windows) return error.SkipZigTest; // expects POSIX /tmp/sairen-agent.* git worktree paths
     var t: TestArena = .init();
     defer t.arena.deinit();
     const r = try executeWith(.{ .isolation = .worktree }, t.allocator(), testing.io, "fake_child",

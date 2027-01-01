@@ -58,6 +58,14 @@ fn resolveName(links: Links, arena: Allocator, name: []const u8) ?[]const u8 {
 fn uri(arena: Allocator, path: []const u8) ![]const u8 {
     var buf: std.Io.Writer.Allocating = .init(arena);
     const norm = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, arena, path, "\\", "/") else path;
+    if (comptime platform.is_windows) {
+        if (norm.len >= 2 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':') {
+            try buf.writer.writeAll("file:///");
+            try buf.writer.writeAll(norm[0..2]);
+            try (std.Uri.Component{ .raw = norm[2..] }).formatPath(&buf.writer);
+            return buf.written();
+        }
+    }
     try buf.writer.writeAll(if (std.mem.startsWith(u8, norm, "/")) "file://" else "file:///");
     try (std.Uri.Component{ .raw = norm }).formatPath(&buf.writer);
     return buf.written();
@@ -89,6 +97,7 @@ pub fn attach(links: Links, arena: Allocator, spans: []const tui.Span) ![]const 
 }
 
 test "local targets open files and folders, but never programs" {
+    if (platform.is_windows) return error.SkipZigTest; // Zig 0.17 dirSetFilePermissions TODO on Windows
     const t = std.testing;
     var dir = t.tmpDir(.{});
     defer dir.cleanup();

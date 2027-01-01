@@ -1159,7 +1159,7 @@ test "defaultFallback picks opencode-go and skips heavy plan and client-only pro
 test "classifier warns once with the child's words after repeated failures" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
-    const mock = [_][]const u8{ "/bin/sh", "-c", "echo 'not signed in to claude: run srn login claude' >&2; exit 1" };
+    const mock = [_][]const u8{ if (comptime platform.is_windows) platform.bash(testing.io) else "/bin/sh", "-c", "echo 'not signed in to claude: run srn login claude' >&2; exit 1" };
     var c = Classifier.init(testing.allocator, testing.io, &env, .{ .enabled = true, .command = &mock });
     defer c.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1237,7 +1237,7 @@ test "persistent classifier communicates with a mock --serve JSONL subprocess" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     const mock = [_][]const u8{
-        "/bin/sh",
+        if (comptime platform.is_windows) platform.bash(testing.io) else "/bin/sh",
         "-c",
         \\while IFS= read -r line; do
         \\  case "$line" in
