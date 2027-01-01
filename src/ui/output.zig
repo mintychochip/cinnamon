@@ -4984,6 +4984,17 @@ fn isShellLabel(label: []const u8) bool {
         std.mem.eql(u8, label, "Run Command");
 }
 
+fn isFileLabel(label: []const u8) bool {
+    return std.mem.eql(u8, label, "Read") or
+        std.mem.eql(u8, label, "Edit") or
+        std.mem.eql(u8, label, "Write") or
+        std.mem.eql(u8, label, "Patch") or
+        std.mem.eql(u8, label, "Delete") or
+        std.mem.eql(u8, label, "List") or
+        std.mem.eql(u8, label, "List Dir") or
+        std.mem.eql(u8, label, "View");
+}
+
 fn isInspectable(entry: *const Activity) bool {
     if (entry.kind != .tool or entry.classify_id == 0) return false;
     if (!isShellLabel(std.mem.trim(u8, entry.name.items, " \t\r\n"))) return false;
@@ -5546,10 +5557,17 @@ fn drawDetail(view: tui.View, entry: *const Activity, detail: []const u8, line: 
         _ = try view.text(at, 0, "…", dim_style);
         used = @max(used, at + 1);
     }
-    // Task labels and search queries are writing, not commands.
-    const prose = entry.kind == .agent or std.mem.eql(u8, std.mem.trim(u8, entry.name.items, " \t\r\n"), "Search");
+    const name = std.mem.trim(u8, entry.name.items, " \t\r\n");
+    // Only shell tools lead with a command; file tools name paths and
+    // everything else is writing.
+    const lang: tui.highlight.Lang = if (entry.kind == .tool and (name.len == 0 or isShellLabel(name)))
+        .action
+    else if (entry.kind == .tool and isFileLabel(name))
+        .path
+    else
+        .prose;
     const from = @intFromPtr(line.ptr) - @intFromPtr(detail.ptr);
-    var tokens: tui.highlight.Tokens = .{ .text = detail, .lang = if (prose) .prose else .action };
+    var tokens: tui.highlight.Tokens = .{ .text = detail, .lang = lang };
     var x: usize = 0;
     while (tokens.next()) |token| {
         const start = @max(tokens.i - token.text.len, from);
@@ -7069,6 +7087,23 @@ test "activity details highlight commands and files, wrapped or clipped" {
     try surface.write(&out);
     for ([_][]const u8{ "\x1b[1;32mcat", "\x1b[38;5;75ma.zig", "\x1b[38;5;75mb.\x1b[0m…" }) |wanted| {
         try testing.expect(std.mem.find(u8, out.buffered(), wanted) != null);
+    }
+
+    // Direct Read and Edit rows dim the folder and line range and keep the
+    // file name in the path colour rather than taking it for a shell command.
+    for ([_][]const u8{ "Read", "Edit" }) |verb| {
+        var file_entry: Activity = .{};
+        defer file_entry.name.deinit(testing.allocator);
+        try file_entry.name.appendSlice(testing.allocator, verb);
+        const target = "src/tui/panels.zig:1-800";
+        const file_view = try surface.begin(.{ .cols = 30, .rows = 1 });
+        _ = try drawDetail(file_view, &file_entry, target, target);
+        out = .fixed(&buf);
+        try surface.write(&out);
+        try testing.expect(std.mem.find(u8, out.buffered(), "\x1b[1;32m") == null);
+        for ([_][]const u8{ "\x1b[2msrc/tui/", "\x1b[38;5;75mpanels.zig", "\x1b[2m:1-800" }) |wanted| {
+            try testing.expect(std.mem.find(u8, out.buffered(), wanted) != null);
+        }
     }
 }
 

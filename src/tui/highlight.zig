@@ -38,6 +38,8 @@ pub const Lang = union(enum) {
     plain,
     /// Ordinary writing: only unmistakable file names.
     prose,
+    /// File-tool details: paths and line ranges without command highlighting.
+    path,
     shell,
     /// An activity row: shell, plus the verbs a summary puts in its place.
     action,
@@ -113,7 +115,8 @@ pub const Tokens = struct {
         }
         const style = switch (t.lang) {
             .plain => t.all(.{}),
-            .prose => t.prose(),
+            .prose => t.prose(.prose),
+            .path => t.prose(.shell),
             .shell, .action => t.shell(),
             .trace => t.trace(),
             .console => blk: {
@@ -174,7 +177,7 @@ pub const Tokens = struct {
         return false;
     }
 
-    fn prose(t: *Tokens) Style {
+    fn prose(t: *Tokens, context: Context) Style {
         const breaks = " \t\r\n()[]{}<>\"'`,;|*";
         const c = t.text[t.i];
         if (std.mem.findScalar(u8, breaks, c) != null) {
@@ -185,7 +188,7 @@ pub const Tokens = struct {
         var end = std.mem.findAnyPos(u8, t.text, start, breaks) orelse t.text.len;
         while (end > start + 1 and std.mem.findScalar(u8, ".:!?", t.text[end - 1]) != null) end -= 1;
         t.i = end;
-        return t.file(start, .prose) orelse .{};
+        return t.file(start, context) orelse .{};
     }
 
     fn shell(t: *Tokens) Style {
@@ -646,6 +649,20 @@ test "activity rows tell looking, changing and running apart" {
     try expect(change_style, try styleOf(.action, line, "sed"));
     try expect(run_style, try styleOf(.action, line, "zig"));
     try expect(Style{}, try styleOf(.action, line, "test"));
+}
+
+test "path mode dims folders and line ranges while colouring file names" {
+    const expect = std.testing.expectEqual;
+    const read = "src/tui/panels.zig:1-800";
+    try expect(comment_style, try styleOf(.path, read, "src/tui/"));
+    try expect(path_style, try styleOf(.path, read, "panels.zig"));
+    try expect(comment_style, try styleOf(.path, read, ":1-800"));
+
+    // Extensionless paths and directories still highlight, and notes stay plain.
+    const extra = "src/tui/README (empty)";
+    try expect(comment_style, try styleOf(.path, extra, "src/tui/"));
+    try expect(path_style, try styleOf(.path, extra, "README"));
+    try expect(Style{}, try styleOf(.path, extra, "empty"));
 }
 
 test "a path's parts all know the whole path" {
