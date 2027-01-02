@@ -124,7 +124,8 @@ const Fetch = struct {
         const refused = "m.secret can't reach sairen to hide the values, so it did nothing; use it directly in a script, with fd 3 untouched";
         const pipe: Io.File = .{ .handle = platform.fileHandle(3), .flags = .{ .nonblocking = false } };
         const stat = pipe.stat(f.io) catch return f.fail(refused, .{});
-        if (stat.kind != .named_pipe) return f.fail(refused, .{});
+        // On Windows it's the file that `platform.Progress` opens.
+        if (!platform.is_windows and stat.kind != .named_pipe) return f.fail(refused, .{});
         // Whole lines at a time: jobs in m.parallel share the pipe.
         var rest = std.mem.splitScalar(u8, lines, '\n');
         while (rest.next()) |line| if (line.len > 0)
@@ -419,6 +420,9 @@ fn start(f: Fetch, out: *Io.Writer, args: []const Str) !u8 {
         try f.announce(&lines, name, spec, text);
     }
     try f.report(lines.items);
-    const failed = std.process.replace(f.io, .{ .argv = args[split + 1 ..], .environ_map = &child });
+    const command = args[split + 1 ..];
+    // Windows itself doesn't know scripts, nor the programs in Git's /usr/bin.
+    const argv = if (platform.is_windows) try std.mem.concat(f.arena, Str, &.{ &.{ platform.bash(f.io), "-c", "exec \"$@\"", "sairen" }, command }) else command;
+    const failed = platform.replace(f.io, .{ .argv = argv, .environ_map = &child });
     return f.fail("can't run {s} ({t})", .{ args[split + 1], failed });
 }

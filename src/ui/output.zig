@@ -3160,13 +3160,28 @@ pub const Output = struct {
     // Wait only for the launcher. The opener itself can live as long as
     // the browser. The URL is a positional argument, never shell source.
     fn openLink(io: std.Io, url: []const u8) void {
+        var select: [Pin.max_path + 16]u8 = undefined;
         var child = std.process.spawn(io, .{
-            .argv = &.{ "/bin/sh", "-c", @import("platform").open_command ++ " \"$1\" &", "open-link", url },
+            .argv = if (comptime platform.is_windows) argv: {
+                if (webLink(url)) break :argv platform.open_argv ++ [_][]const u8{url};
+                // Opening a program or a script would run it, and the model
+                // writes these links, so show where the file is instead.
+                var path_buf: [Pin.max_path]u8 = undefined;
+                const path = localLinkPath(&path_buf, url) orelse return;
+                const arg = std.fmt.bufPrint(&select, "/select,{s}", .{path}) catch return;
+                std.mem.replaceScalar(u8, arg["/select,".len..], '/', '\\');
+                break :argv &.{ "explorer.exe", arg };
+            } else &.{ "/bin/sh", "-c", comptime platform.open_argv[0] ++ " \"$1\" &", "open-link", url },
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
         }) catch return;
         _ = child.wait(io) catch return;
+    }
+
+    fn webLink(url: []const u8) bool {
+        for ([_][]const u8{ "https://", "http://", "mailto:" }) |scheme| if (std.ascii.startsWithIgnoreCase(url, scheme)) return true;
+        return false;
     }
 
     /// Decode a local path or `file://` URL into `buf`, returning null for

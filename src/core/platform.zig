@@ -25,8 +25,15 @@ comptime {
     if (!is_windows and !is_macos and builtin.os.tag != .linux) @compileError("sairen supports Linux and, experimentally, macOS and Windows");
 }
 
-/// Opens a URL in the user's browser.
-pub const open_command = if (is_windows) win.open_command else if (is_macos) "open" else "xdg-open";
+/// Opens a URL in the user's browser. The URL goes after these arguments.
+pub const open_argv: []const []const u8 = if (is_windows) &win.open_argv else if (is_macos) &.{"open"} else &.{"xdg-open"};
+
+/// Becomes another program, or returns why it couldn't. Windows can't replace
+/// a process, so there this one waits for the other and ends as it did.
+pub fn replace(io: Io, options: std.process.ReplaceOptions) (std.process.ReplaceError || std.process.SpawnError) {
+    if (is_windows) return win.replace(io, options);
+    return std.process.replace(io, options);
+}
 
 /// Before any output: Windows consoles start without UTF-8 or escape sequences.
 pub fn start() void {
@@ -311,6 +318,11 @@ pub fn unstash(arena: Allocator, io: Io, fd: i32, limit: usize) ![]const u8 {
     return Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{fd}), arena, .limited(limit));
 }
 
+/// For a stash nobody took. Elsewhere closing the descriptor is enough.
+pub fn dropStash(io: Io, fd: i32) void {
+    if (is_windows) win.dropStash(io, fd);
+}
+
 /// A file with a path for another program to read. Linux keeps it in memory.
 /// macOS can't, so there it's in the user's private temporary directory
 /// until `deinit`.
@@ -391,6 +403,14 @@ pub fn selfCgroupPath(arena: Allocator, io: Io) ?[]const u8 {
         return std.fmt.allocPrint(arena, "/sys/fs/cgroup{s}", .{rel}) catch return null;
     }
     return null;
+}
+
+/// Best-effort adjustment of Linux `/proc/self/oom_score_adj` (no-op on macOS).
+pub fn setOomScoreAdj(io: Io, value: []const u8) void {
+    if (is_macos or is_windows) return;
+    const file = Io.Dir.openFileAbsolute(io, "/proc/self/oom_score_adj", .{ .mode = .write_only }) catch return;
+    defer file.close(io);
+    file.writeStreamingAll(io, value) catch {};
 }
 
 /// Sum of resident memory (bytes) for `root` and its descendants via /proc.

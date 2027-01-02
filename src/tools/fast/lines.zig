@@ -311,6 +311,7 @@ test "decline uncertain options, operands and collation before reading" {
 }
 
 test "line stages accept files or stdin but never both" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // the helpers are off there
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

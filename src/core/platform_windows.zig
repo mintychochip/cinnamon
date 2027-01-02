@@ -42,7 +42,6 @@ extern "kernel32" fn GetFinalPathNameByHandleW(handle: windows.HANDLE, buf: [*]u
 extern "kernel32" fn CreatePipe(read: *windows.HANDLE, write: *windows.HANDLE, attrs: ?*anyopaque, size: windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: windows.DWORD, share: windows.DWORD, attrs: ?*anyopaque, disposition: windows.DWORD, flags: windows.DWORD, template: ?windows.HANDLE) callconv(.winapi) windows.HANDLE;
 extern "kernel32" fn Sleep(ms: windows.DWORD) callconv(.winapi) void;
-extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "kernel32" fn SetFilePointerEx(handle: windows.HANDLE, distance: i64, new_pos: ?*i64, move_method: windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn DuplicateHandle(src_proc: windows.HANDLE, src_handle: windows.HANDLE, dst_proc: windows.HANDLE, dst_handle: *windows.HANDLE, access: windows.DWORD, inherit: windows.DWORD, options: windows.DWORD) callconv(.winapi) windows.DWORD;
 extern "kernel32" fn GetCurrentProcess() callconv(.winapi) windows.HANDLE;
@@ -567,8 +566,15 @@ pub const posix = struct {
         return socketReady(handle, AFD_OUT) orelse true;
     }
 
+    /// Milliseconds. GetTickCount64 moves 16 at a time, which ends waits early.
+    fn uptime() u64 {
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @intCast(@divFloor(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec, std.time.ns_per_ms));
+    }
+
     pub fn poll(fds: []pollfd, timeout_ms: i32) PollError!usize {
-        const began = GetTickCount64();
+        const began = uptime() + 1; // rounded up, so that no wait is short
         var sized: u64 = 0;
         while (true) {
             var count: usize = 0;
@@ -576,7 +582,7 @@ pub const posix = struct {
                 p.revents = 0;
                 if (p.fd < 0) continue;
                 if (p.fd == Console.resize_fd) {
-                    const now = GetTickCount64();
+                    const now = uptime();
                     if (now - sized >= 50) {
                         sized = now;
                         if (Console.resized()) p.revents = POLL.IN;
@@ -594,7 +600,7 @@ pub const posix = struct {
                 if (p.revents != 0) count += 1;
             }
             if (count > 0 or timeout_ms == 0) return count;
-            const waited = GetTickCount64() - began;
+            const waited = uptime() -| began;
             if (timeout_ms > 0 and waited >= timeout_ms) return 0;
             Sleep(if (timeout_ms > 0) @intCast(@min(5, @as(u64, @intCast(timeout_ms)) - waited)) else 5);
         }
@@ -897,7 +903,11 @@ pub const posix = struct {
             var mode = t.input_mode;
             if (!t.lflag.ICANON) {
                 mode = mode & ~@as(u32, processed | edited | pointer) | vt | extended;
-                if (t.lflag.ISIG) mode |= processed;
+                if (t.lflag.ISIG) {
+                    mode |= processed;
+                    // Ignoring Ctrl-C is inherited, from sshd for one.
+                    _ = SetConsoleCtrlHandler(null, 0);
+                }
             } else if (!t.lflag.ECHO) mode &= ~@as(u32, 0x4);
             _ = SetConsoleMode(in, mode);
             Console.raw = !t.lflag.ICANON;
@@ -1664,15 +1674,17 @@ pub fn bashProblem(arena: Allocator, io: Io) !?[]const u8 {
 /// Appended to the script prelude: what needs Linux, refused before it starts.
 pub const shell_overrides =
     \\m.vfs() { printf 'm.vfs: needs Linux (Bubblewrap and OverlayFS), so it is unavailable on Windows\n' >&2; return 2; }
+    \\m.term() { printf 'm.term: needs tmux, so terminals, jobs and m.agent --async are unavailable on Windows\n' >&2; return 2; }
     \\m.batch() { printf 'm.batch: needs Linux (Bubblewrap and OverlayFS), so it is unavailable on Windows\n' >&2; return 2; }
     \\__sairen_vfs() { printf 'm.agent: --vfs, --snapshot and --source need Linux (Bubblewrap and OverlayFS)\n' >&2; return 2; }
     \\__sairen_attempts_options() { printf 'm.agent: --attempts needs Linux (Bubblewrap and OverlayFS), so it is unavailable on Windows\n' >&2; return 2; }
     \\
 ;
 
-pub const orientation = "Windows: no m.vfs, m.batch or --attempts (they need Linux); subagents use Git worktrees. Paths use backslashes\n";
+pub const orientation = "Windows: no m.vfs, m.batch, m.term, m.agent --async or --attempts; subagents use Git worktrees. Paths use backslashes\n";
 
-pub const open_command = "explorer";
+/// Explorer takes some URLs with a query for a folder; this hands any to the browser.
+pub const open_argv = [_][]const u8{ "rundll32.exe", "url.dll,FileProtocolHandler" };
 
 pub const Process = struct { pid: i32, parent: i32 };
 
@@ -1755,32 +1767,59 @@ pub fn processTreeRss(_: Io, _: i32) u64 {
     return 0;
 }
 
-pub fn stash(arena: Allocator, io: Io, data: []const u8) !i32 {
-    const h = try Handoff.init(arena, io, "sairen-reload", data);
-    return h.fd;
+/// Descriptors aren't inherited by number here, so the number names a file in
+/// the user's own temp folder, and reading it takes it away.
+pub fn stash(_: Allocator, io: Io, data: []const u8) !i32 {
+    var raw: [4]u8 = undefined;
+    io.random(&raw);
+    // Past every descriptor, so closing one does nothing.
+    const id: i32 = @intCast(std.mem.readInt(u32, &raw, .little) >> 2 | 1 << 30);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fd = try posix.openPath(try stashPath(&buf, id), .{ .write = true, .create = true, .exclusive = true, .truncate = true });
+    errdefer dropStash(io, id);
+    defer posix.close(fd);
+    try Handoff.writeAll(io, fd, data);
+    return id;
 }
 
-pub fn unstash(arena: Allocator, io: Io, fd: i32, limit: usize) ![]const u8 {
-    _ = io;
-    const handle = handleOf(fd) orelse return error.InvalidStash;
-    if (SetFilePointerEx(handle, 0, null, FILE_BEGIN) == 0) return error.InvalidStash;
-    var out: std.ArrayList(u8) = .empty;
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = posix.read(fd, &buf) catch return error.InvalidStash;
-        if (n == 0) break;
-        if (out.items.len + n > limit) return error.StreamTooLong;
-        try out.appendSlice(arena, buf[0..n]);
-    }
-    return out.toOwnedSlice(arena);
+fn stashPath(buf: []u8, id: i32) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}sairen-stash-{d}.tmp", .{ tempDir(), id });
+}
+
+pub fn dropStash(io: Io, id: i32) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    Io.Dir.cwd().deleteFile(io, stashPath(&buf, id) catch return) catch {};
+}
+
+pub fn unstash(arena: Allocator, io: Io, id: i32, limit: usize) ![]const u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    defer dropStash(io, id);
+    return Io.Dir.cwd().readFileAlloc(io, try stashPath(&buf, id), arena, .limited(limit));
+}
+
+/// Ctrl-C is for the program that took over.
+fn leaveControl(event: windows.DWORD) callconv(.winapi) windows.DWORD {
+    return @intFromBool(event <= 1);
+}
+
+pub fn replace(io: Io, options: std.process.ReplaceOptions) std.process.SpawnError {
+    var child = std.process.spawn(io, .{ .argv = options.argv, .environ_map = options.environ_map }) catch |err| return err;
+    _ = SetConsoleCtrlHandler(&leaveControl, 1);
+    const term = child.wait(io) catch std.process.exit(1);
+    finish();
+    std.process.exit(switch (term) {
+        .exited => |code| @truncate(code),
+        else => 1,
+    });
 }
 
 /// A file with a path for another program to read, in the user's temp folder.
-/// The directory Windows hands out for temporary files, as UTF-8.
+/// The directory Windows hands out for temporary files, as UTF-8 and ending in
+/// a separator.
 pub fn tempPath(arena: Allocator) ![]const u8 {
     var wbuf: [std.fs.max_path_bytes]u16 = undefined;
     const n = GetTempPathW(wbuf.len, &wbuf);
-    if (n == 0 or n > wbuf.len) return arena.dupe(u8, "C:\\Windows\\Temp");
+    if (n == 0 or n > wbuf.len) return arena.dupe(u8, "C:\\Windows\\Temp\\");
     return std.unicode.utf16LeToUtf8Alloc(arena, wbuf[0..n]);
 }
 
@@ -1870,7 +1909,7 @@ pub const Handoff = struct {
 
     pub fn init(arena: Allocator, io: Io, comptime name: [:0]const u8, data: []const u8) !Handoff {
         const tmp = try tempPath(arena);
-        const path = try std.fmt.allocPrint(arena, "{s}\\{s}-{d}-{d}.tmp", .{ tmp, name, selfPid(), @atomicRmw(u32, &handoff_seq, .Add, 1, .monotonic) });
+        const path = try std.fmt.allocPrint(arena, "{s}{s}-{d}-{d}.tmp", .{ tmp, name, selfPid(), @atomicRmw(u32, &handoff_seq, .Add, 1, .monotonic) });
         const fd = try posix.openPath(path, .{ .write = true, .create = true, .exclusive = true, .truncate = true });
         const h: Handoff = .{ .fd = fd, .path = path };
         errdefer h.deinit(io);

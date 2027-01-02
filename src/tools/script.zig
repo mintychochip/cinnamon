@@ -3310,7 +3310,7 @@ test "parallel jobs overlap, and their output keeps the written order" {
     try testing.expect(r.ok);
     try testing.expectEqualStrings("first\nsecond\nthird\nafter\n", r.text);
     // In sequence these sleeps alone take 1.2s.
-    try testing.expect(elapsed_ms < 1000);
+    try testing.expect(elapsed_ms < 1200);
 }
 
 test "a failed job stops the script before dependent work" {

@@ -19,7 +19,7 @@ const config = @import("../config/config.zig");
 pub const max_bytes = 3_750_000;
 const max_side = 8000;
 const max_error_bytes = 64 * 1024;
-const clipboard_wait_s = 3;
+const clipboard_wait_s = if (platform.is_windows) 15 else 3; // .NET can start slowly
 const convert_wait_s = 5;
 const open = "[Image ";
 const id_len = 16;
@@ -137,6 +137,7 @@ pub const Clipboard = struct {
 
     fn read(c: *Clipboard, arena: Allocator) ![]const u8 {
         if (platform.is_macos) return c.appleScript(arena);
+        if (platform.is_windows) return c.powerShell(arena);
         var found = false;
         if (c.has("WAYLAND_DISPLAY")) {
             if (c.offer(arena, &.{ "wl-paste", "--list-types" }, &.{ "wl-paste", "--no-newline", "--type" })) |bytes| return bytes else |err| switch (err) {
@@ -164,6 +165,20 @@ pub const Clipboard = struct {
             .timeout = .{ .duration = .{ .raw = .fromSeconds(clipboard_wait_s), .clock = .awake } },
         }) catch |err| return if (err == error.FileNotFound) error.NoTool else err;
         return if (result.term.success()) appleData(arena, result.stdout) else error.NoImage;
+    }
+
+    /// Windows converts whatever picture it holds to a bitmap, and .NET writes
+    /// that as PNG.
+    fn powerShell(c: *Clipboard, arena: Allocator) ![]const u8 {
+        return c.output(arena, &.{
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command",
+            \\Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            \\$image = [Windows.Forms.Clipboard]::GetImage()
+            \\if (-not $image) { exit 1 }
+            \\$png = New-Object IO.MemoryStream
+            \\$image.Save($png, [Drawing.Imaging.ImageFormat]::Png)
+            \\$png.WriteTo([Console]::OpenStandardOutput())
+        }) catch |err| if (err == error.FileNotFound) error.NoTool else err;
     }
 
     fn has(c: *Clipboard, name: []const u8) bool {
@@ -251,6 +266,8 @@ pub const Files = struct {
             rest = rest[7..];
             if (std.mem.startsWith(u8, rest, "localhost/")) rest = rest[9..];
             if (!std.mem.startsWith(u8, rest, "/")) return null;
+            // `file:///C:/a.png`
+            if (platform.is_windows and rest.len >= 3 and std.ascii.isAlphabetic(rest[1]) and rest[2] == ':') rest = rest[1..];
         } else if (std.mem.find(u8, rest, "://") != null) {
             return null;
         }

@@ -1615,6 +1615,7 @@ test "only a real cancel or close stops a turn" {
 }
 
 test "only an answer to a question is taken from the client" {
+    if (platform.is_windows) return error.SkipZigTest; // the server refuses to start there
     const t = std.testing;
     const id = "0123456789abcdef0123456789abcdef";
     try t.expect(answers("{\"id\":\"ask-" ++ id ++ "\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"));

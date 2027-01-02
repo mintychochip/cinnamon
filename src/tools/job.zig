@@ -266,7 +266,8 @@ test "a report says how a job ended and how long it took" {
     try std.testing.expectEqualStrings("finished after 1.2s", try describe(a, .{ .exited = 0 }, null, 1250));
     try std.testing.expectEqualStrings("failed with exit 2 after 3m12s", try describe(a, .{ .exited = 2 }, null, 192_000));
     try std.testing.expectEqualStrings("was killed by TERM after 1h1m", try describe(a, .{ .signal = .TERM }, null, 3_660_000));
-    const mem_msg = try describe(a, .{ .signal = .KILL }, .{
+    const ended: std.process.Child.Term = if (comptime platform.is_windows) .{ .exited = 137 } else .{ .signal = .KILL };
+    const mem_msg = try describe(a, ended, .{
         .killed = true,
         .limit_bytes = 512 * 1024 * 1024,
         .peak_bytes = 520 * 1024 * 1024,

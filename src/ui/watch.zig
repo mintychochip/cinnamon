@@ -168,12 +168,17 @@ fn writeAll(to: i32, bytes: []const u8) bool {
 }
 
 fn openBrowser(arena: Allocator, io: Io, url: []const u8) ?linux.pid_t {
-    const argv = @import("../core/optional_tool.zig").argv(arena, io, &.{ platform.open_command, url }) catch return null;
+    const argv = @import("../core/optional_tool.zig").argv(arena, io, platform.open_argv ++ [_][]const u8{url}) catch return null;
     const child = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return null;
     return platform.fdOfHandle(child.id);
 }
 
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, open: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
+    if (platform.is_windows) {
+        try err.writeAll("sairen: cin watch isn't available on Windows yet\n");
+        try err.flush();
+        return 1;
+    }
     const path = Trace.statePath(arena, saved.env, "watch.sock") catch {
         try err.writeAll("sairen: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
         try err.flush();

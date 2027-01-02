@@ -579,6 +579,7 @@ test "text stages filter stdin without consuming file operands" {
 }
 
 test "stream newline counts without staging large files or counting a partial line" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // the helpers are off there
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

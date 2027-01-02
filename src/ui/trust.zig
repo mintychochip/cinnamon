@@ -1,9 +1,10 @@
 //! A separate session so opening the dialog never starts the agent.
 const std = @import("std");
 const tui = @import("tui");
+const platform = @import("platform");
 
 pub fn confirm(gpa: std.mem.Allocator, out: *std.Io.Writer, cwd: []const u8) !bool {
-    const path = try std.fmt.allocPrint(gpa, "{f}", .{std.zig.fmtString(cwd)});
+    const path = try shown(gpa, cwd);
     defer gpa.free(path);
     var session = try tui.Session.init(gpa, out, .{ .alternate_screen = true, .hide_cursor = true });
     defer session.deinit();
@@ -34,6 +35,16 @@ pub fn confirm(gpa: std.mem.Allocator, out: *std.Io.Writer, cwd: []const u8) !bo
             else => {}, // Pasted text is never a trust decision.
         }
     }
+}
+
+/// Escaped, so that no folder's name can steer the terminal or pose as another.
+/// Windows allows neither control characters nor quotes in names, and its
+/// separators are easier to recognise single.
+fn shown(gpa: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const path = try std.fmt.allocPrint(gpa, "{f}", .{std.zig.fmtString(cwd)});
+    if (!platform.is_windows) return path;
+    defer gpa.free(path);
+    return std.mem.replaceOwned(u8, gpa, path, "\\\\", "\\");
 }
 
 fn draw(view: tui.View, path: []const u8, trust: bool) !bool {

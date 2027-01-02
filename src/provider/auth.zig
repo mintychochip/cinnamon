@@ -101,7 +101,7 @@ pub const catalog = [_]Definition{
 
 pub fn openUrl(io: Io, url: []const u8) void {
     var child = std.process.spawn(io, .{
-        .argv = &.{ @import("platform").open_command, url },
+        .argv = @import("platform").open_argv ++ [_][]const u8{url},
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,

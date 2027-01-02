@@ -61,6 +61,7 @@ pub fn prompt(arena: Allocator, payload: Payload) ![]const u8 {
 fn spawnChild(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, pinned: ?auth.Auth.Choice, question: []const u8, context: []const u8) !Job {
     const fd = try store(arena, io, .{ .question = question, .context = context, .pinned = pinned });
     defer _ = platform.linux.close(fd);
+    errdefer platform.dropStash(io, fd);
     var fd_text: [24]u8 = undefined;
     const fd_arg = std.fmt.bufPrint(&fd_text, "{d}", .{fd}) catch unreachable;
     var child_env = try env.clone(gpa);

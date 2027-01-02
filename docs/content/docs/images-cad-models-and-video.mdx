@@ -11,16 +11,16 @@ Sairen renders images, 3D/CAD models, and video directly in the transcript or in
 
 | Feature | How to use | Formats | Size / limit |
 | --- | --- | --- | --- |
-| Send an image to the model | Ctrl-V in the composer | PNG, JPEG, WebP, GIF | 3.75 MB each; PNGs up to 8,000 px per side |
+| Send an image to the model | Ctrl-V in the composer (Alt-V on Windows) | PNG, JPEG, WebP, GIF | 3.75 MB each; PNGs up to 8,000 px per side |
 | Inline transcript image | `![caption](path)` on its own line | PNG, JPEG, GIF, BMP, SVG natively; others (e.g. WebP) via `ffmpeg` | 16 MiB |
 | CAD & 3D preview | `/modeling [VIEW] PATH` or `/pin PATH` | STEP, IGES, STL, OBJ, PLY, OFF, AMF, 3MF, glTF, DXF, Blockbench, Minecraft, VOX, FBX, COLLADA, USD, Rhino `.3dm` | 64 MiB (8 MiB for Minecraft JSON) |
 | Video & live feeds | `/pin PATH` or `/pin URL` | MP4, WebM, MOV, MKV, AVI, TS, M4V, animated GIF, HTTP(S) media URLs | 8 fps, silent; requires `ffmpeg` |
 
 ## Send an image to the model
 
-Ctrl-V reads from `wl-paste` on Wayland, `xclip` on X11, or `osascript` on macOS. Each pasted image appears as a picture icon in your draft (requires a Nerd Font, built into Ghostty). You can paste several images, and Backspace removes one whole. The active model must accept images.
+Ctrl-V reads from `wl-paste` on Wayland, `xclip` on X11, or `osascript` on macOS. On Windows press Alt-V, because Windows Terminal keeps Ctrl-V for text; PowerShell reads the picture. Each pasted image appears as a picture icon in your draft (requires a Nerd Font, built into Ghostty). You can paste several images, and Backspace removes one whole. The active model must accept images.
 
-- PNG, JPEG, WebP, and GIF work up to 3.75 MB each. macOS converts the clipboard to PNG first.
+- PNG, JPEG, WebP, and GIF work up to 3.75 MB each. macOS and Windows convert the clipboard to PNG first.
 - PNGs must fit within 8,000 pixels per side.
 - Copies stay in `~/.local/state/sairen/images` (under `$XDG_STATE_HOME` if set) until you delete them.
 - Your terminal's own paste shortcut continues to paste text.

@@ -10,6 +10,7 @@ on:
       - src/**
       - npm/**
       - scripts/npm_pack.py
+      - tests/windows.py
       - .github/workflows/release.yml
   workflow_dispatch:
 permissions:
@@ -87,6 +88,10 @@ jobs:
       - name: Run the binary
         if: matrix.smoke
         run: zig-out/bin/${{ matrix.bin }} --version
+      - name: Drive it on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        run: python tests/windows.py zig-out/bin/cin.exe
       - name: Check the binary it cannot run
         if: ${{ !matrix.smoke }}
         run: |

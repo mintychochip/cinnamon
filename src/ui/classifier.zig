@@ -1472,7 +1472,7 @@ test "two-worker pool overlaps slow mock classification requests" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     const mock = [_][]const u8{
-        "/bin/sh",
+        if (comptime platform.is_windows) platform.bash(testing.io) else "/bin/sh",
         "-c",
         \\while IFS= read -r line; do
         \\  sleep 0.25

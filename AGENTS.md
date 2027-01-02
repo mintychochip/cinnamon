@@ -79,6 +79,9 @@ docs-only change needs just the last one.
 - Platform code or an OS conditional: `zig build check-macos`. It audits
   for Linux-only code outside the platform layer, then cross-compiles
   the program and its tests for both kinds of Mac. It runs nothing.
+- Windows: `tests/windows.py` runs only on Windows, with Python and Git for
+  Windows, and CI runs it there. From Linux, cross-compile with
+  `zig build -Dtarget=x86_64-windows-gnu`; Wine can't run its networking.
 - The terminal UI: `e2e.py`, the broad suite that drives the real terminal
   and CLI against a mock provider. Focused checks need pexpect, so run the
   matching one among `skills.py`, `secrets.py`, `goal_chat.py`,

@@ -977,6 +977,7 @@ test "undo skips a talk-only turn and steps back one recorded turn at a time" {
 }
 
 test "a snapshot nobody can wait for leaves a gap, not a wrong turn" {
+    if (platform.is_windows) return error.SkipZigTest; // /undo is off there, and `sleep` isn't a Windows program
     var b: Bench = undefined;
     try b.init();
     defer b.deinit();

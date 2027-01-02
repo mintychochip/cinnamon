@@ -1640,6 +1640,8 @@ pub const Editor = struct {
                     '>' => try e.recall(e.history.items.len),
                     't' => e.runCycle(false),
                     'T' => e.runCycle(true),
+                    // Windows Terminal keeps Ctrl-V for itself.
+                    'v' => if (platform.is_windows) try e.pasteImage(),
                     else => {},
                 } else {
                     var buf: [4]u8 = undefined;

@@ -14,6 +14,7 @@ PAGE_FOR_LINK = {
     'docs/first-session.md': 'your-first-session',
     'docs/providers.md': 'providers',
     'docs/macos.md': 'macos',
+    'docs/windows.md': 'windows',
     'docs/settings.md': 'settings',
     'docs/terminal.md': 'using-the-terminal',
     'docs/extending.md': 'skills',

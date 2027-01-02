@@ -68,8 +68,8 @@ from an updated checkout instead.
 ### Build from source
 
 The macOS binaries compile and start, but nothing has been run on a Mac yet, so
-treat them as experimental; see [macOS](docs/macos.md). Windows x64 builds
-need Git for Windows and leave out some features; see [Windows](docs/windows.md).
+treat them as experimental; see [macOS](docs/macos.md). On Windows x64 you need
+Git for Windows, and some features are missing; see [Windows](docs/windows.md).
 
 To build it yourself you need Linux and Zig 0.17:
 
@@ -123,7 +123,7 @@ the list before it does. It can't take back anything else a command did.
 ![/undo lists the file it would restore and waits for confirmation](docs/recordings/undo.gif)
 
 Sairen is also young, and Linux is the only system it gets real use on. Windows
-has passed its build and unit tests in CI; macOS has not been run.
+passes its unit and end-to-end tests on Windows Server 2025; macOS has not been run.
 
 ## Documentation
 

@@ -93,7 +93,7 @@ class Mock:
 
     def env(self, **extra):
         return {**os.environ, 'HOME': self.root, 'USERPROFILE': self.root, 'SAIREN_CONFIG_DIR': self.root,
-                'XDG_STATE_HOME': self.root, 'SAIREN_DECIDER': 'off', **extra}
+                'XDG_STATE_HOME': self.root, 'SAIREN_DECIDER': 'off', 'SAIREN_CLASSIFY': '0', **extra}
 
     def args(self, *more):
         return [EXE, *more, '--base-url', f'http://127.0.0.1:{self.server.server_port}/v1', '--model', 'mock-1']
@@ -155,11 +155,13 @@ def test_timeout_kills_tree():
         check(before == [Path(m.cwd, f).read_text() for f in ('beat', 'beat2')], 'a stopped script kept running')
 
 
-def test_progress():
-    # Workers report edits over fd 3, which native programs can't inherit from Bash.
-    with Mock(script("m.todo <<'LIST'\nfirst thing\nsecond thing\nLIST\nm.todo 1")) as m:
+def test_secret():
+    # The value reaches the command and is hidden from what the model reads.
+    with Mock(script("m.secret run API_KEY=.env -- bash -c 'echo \"got:$API_KEY:${#API_KEY}\"; exit 4'")) as m:
+        Path(m.cwd, '.env').write_text('API_KEY=s3cr3t-Value-98765\n')
         r = m.run()
-        check(r.returncode == 0 and 'first thing' in m.server.results[0], r, m.server.results)
+        got = m.server.results[0]
+        check('got:' in got and ':18' in got and 's3cr3t' not in got and '4' in got.splitlines()[-1], r, got)
 
 
 def test_subagent():
@@ -239,6 +241,15 @@ class Screen:
             time.sleep(0.05)
         raise AssertionError(f'no {want!r} on the screen; last:\n{self.text()[-3000:]}')
 
+    def ready(self):
+        """Answers the folder question, which starts on Exit."""
+        self.wait('Do you trust this folder?')
+        self.type('y')
+        self.wait('› Trust and remember')
+        self.type('\r')
+        self.wait('mock-1')
+        time.sleep(0.5)
+
     def exited(self, timeout=10):
         if self.k.WaitForSingleObject(self.proc.process, int(timeout * 1000)) != 0:
             return None
@@ -256,14 +267,13 @@ def test_screen():
     with Mock('Hello from the mock.', 'Second answer.') as m:
         s = Screen(m)
         try:
-            s.wait('mock-1')
-            time.sleep(0.5)
+            s.ready()
             s.type('hi thére 世界')
             s.wait('thére 世界')
             s.type('\x7f\x7f')
             s.type('\r')
             s.wait('Hello from the mock.')
-            check(m.server.requests[0]['messages'][-1]['content'].endswith('hi thére '.strip()), m.server.requests[0]['messages'][-1])
+            check(m.server.requests[0]['messages'][-1]['content'].strip().endswith('hi thére'), m.server.requests[0]['messages'][-1])
             mark = len(s.seen)
             check(s.k.ResizePseudoConsole(s.pc, COORD(60, 20)) == 0, 'resize')
             end = time.monotonic() + 5
@@ -278,27 +288,118 @@ def test_screen():
             s.close()
 
 
-def test_cancel():
-    with Mock(script('echo going > started; while :; do date +%s%N > beat; sleep 0.2; done'), 'After the cancel.') as m:
+def stop_with(key):
+    with session(script('echo going > started; while :; do date +%s%N > beat; sleep 0.2; done'), 'After the cancel.') as (m, s):
+        beat = Path(m.cwd, 'beat')
+        s.type('loop\r')
+        end = time.monotonic() + 20
+        while not beat.exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        check(beat.exists(), 'the script never ran', s.text()[-2000:])
+        s.type(key)
+        time.sleep(2)
+        before = beat.read_text()
+        time.sleep(1)
+        check(before == beat.read_text(), 'the script kept running')
+        check(s.exited(0) is None, 'stopping the turn ended the program')
+        s.type('next\r')
+        s.wait('After the cancel.')
+
+
+def test_ctrl_c():
+    stop_with('\x03')
+
+
+def test_escape():
+    stop_with('\x1b')
+
+
+def session(*steps):
+    """A screen that's past the folder question, closed at the end."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def opened():
+        with Mock(*steps) as m:
+            s = Screen(m)
+            try:
+                s.ready()
+                yield m, s
+            finally:
+                s.close()
+    return opened()
+
+
+def test_trust_path():
+    with Mock() as m:
         s = Screen(m)
         try:
-            s.wait('mock-1')
-            time.sleep(0.5)
-            s.type('loop\r')
-            end = time.monotonic() + 20
-            while not Path(m.cwd, 'beat').exists() and time.monotonic() < end:
-                time.sleep(0.05)
-            check(Path(m.cwd, 'beat').exists(), 'the script never ran', s.text()[-2000:])
-            s.type('\x03')
-            time.sleep(2)
-            before = Path(m.cwd, 'beat').read_text()
-            time.sleep(1)
-            check(before == Path(m.cwd, 'beat').read_text(), 'Ctrl-C left the script running')
-            check(s.exited(0) is None, 'one Ctrl-C ended the program')
-            s.type('next\r')
-            s.wait('After the cancel.')
+            s.wait('Do you trust this folder?')
+            check('C:\\Users' in s.text() and 'C:\\\\Users' not in s.text(), s.text()[-1500:])
+            s.type('\r')
+            check(s.exited() == 1, 'the default answer is to exit', s.exited(0))
         finally:
             s.close()
+
+
+def test_tasks():
+    # Bash sends these over fd 3.
+    with session(script("m.todo <<'LIST'\nfirst thing\nsecond thing\nLIST\nm.todo 1\nsleep 1"), 'All done.') as (m, s):
+        s.type('go\r')
+        s.wait('first thing')
+        s.wait('All done.')
+
+
+def test_ask():
+    # And this one comes from cin.exe, which can't inherit fd 3 from Bash.
+    with session(script("m.ask 'Which colour?' red green"), 'Thanks.') as (m, s):
+        s.type('go\r')
+        s.wait('Which colour?')
+        time.sleep(0.3)
+        s.type('\x1b[B')
+        time.sleep(0.3)
+        s.type('\r')
+        s.wait('Thanks.')
+        check('green' in m.server.results[0] or 'red' in m.server.results[0], m.server.results)
+
+
+def test_btw():
+    with session('First answer.', 'Side answer.') as (m, s):
+        s.type('hello\r')
+        s.wait('First answer.')
+        s.type('/btw what was that\r')
+        s.wait('Side answer.')
+        check('First answer.' in json.dumps(m.server.requests[-1]), m.server.requests[-1]['messages'][-1])
+
+
+def test_paste_image():
+    draw = ('Add-Type -AssemblyName System.Windows.Forms, System.Drawing; '
+            '[Windows.Forms.Clipboard]::SetImage((New-Object Drawing.Bitmap 20, 10))')
+    if subprocess.run(['powershell', '-NoProfile', '-STA', '-Command', draw], timeout=60).returncode != 0:
+        return print('      (no clipboard here, so nothing was pasted)')
+    with session('A picture.') as (m, s):
+        s.type('look \x1bv')
+        # Typed while the clipboard is being read, so it waits its turn.
+        s.type('\r')
+        s.wait('A picture.')
+        check('data:image/png;base64,iVBOR' in json.dumps(m.server.requests[0]), s.text()[-1500:])
+
+
+def test_reload():
+    with session('First answer.', 'After the reload.') as (m, s):
+        s.type('hello\r')
+        s.wait('First answer.')
+        mark = len(s.seen)
+        s.type('/reload\r')
+        s.wait('mock-1', since=mark)
+        time.sleep(1)
+        s.type('and now\r')
+        s.wait('After the reload.', since=mark)
+        check('First answer.' in json.dumps(m.server.requests[-1]), 'the conversation was lost')
+        s.type('/exit\r')
+        check(s.exited() == 0, 'exit', s.exited(0), s.text()[-1500:])
+        left = list(Path(tempfile.gettempdir()).glob('sairen-stash-*'))
+        check(not left, left)
 
 
 def main():

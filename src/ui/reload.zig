@@ -114,7 +114,7 @@ pub fn exec(arena: Allocator, io: Io, exe: []const u8, fd: i32, launch: auth.Aut
     // The next process takes every repository it finds as an old one.
     sandbox.report(io);
     @import("../tools/memguard.zig").finishSession(io);
-    return std.process.replace(io, .{ .argv = argv.items, .environ_map = env });
+    return platform.replace(io, .{ .argv = argv.items, .environ_map = env });
 }
 
 test "reload state survives the trip, whatever bytes it holds" {

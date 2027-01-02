@@ -937,7 +937,7 @@ pub fn runExec(io: Io, err: *Io.Writer, args: []const Str) !u8 {
         return 126;
     }
     if (oom_adj) |adj| {
-        writeSmallFile(io, "/proc/self/oom_score_adj", adj);
+        platform.setOomScoreAdj(io, adj);
     }
     const failed = std.process.replace(io, .{ .argv = argv });
     try err.print("[memguard: exec failed: {s}]\n", .{@errorName(failed)});
