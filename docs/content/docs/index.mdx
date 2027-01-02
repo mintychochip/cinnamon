@@ -1,25 +1,149 @@
 ---
-title: "Sairen"
+title: "Cinnamon"
 description: "A coding agent that runs in your terminal."
 ---
 
-Sairen is a coding agent that runs in your terminal. You describe a change; it
-reads the project, edits files and runs your tests. It's written in Zig and
-works with Claude, ChatGPT, Copilot, most hosted APIs and local models.
+Cinnamon (`cin`) is a coding agent for your terminal. Describe a change and it
+reads the project, edits files and runs your tests. It works with Claude,
+ChatGPT, Copilot, hosted APIs and local models. The repository, release files
+and some settings still use the name Sairen.
 
-[Install Sairen](#install) · [Try a first session](./your-first-session.mdx) · [Choose a provider](./providers.mdx#providers)
+[macOS](#macos) · [Linux](#linux) · [First session](./your-first-session.mdx) · [Providers](./providers.mdx)
 
-![Sairen fixes an off-by-one bug in a small Python project and reruns its tests](/recordings/fix.gif)
+## Install
 
-## Why another one
+The installer picks the right [release](https://github.com/mintychochip/sairen/releases)
+for your processor, checks its SHA-256 digest and installs `cin` in
+`~/.local/bin`. No `sudo` or Zig required.
 
-Most of the time you spend waiting on a coding agent goes to round trips. It
-asks to read a file, waits, asks to edit it, waits, asks to run the tests, and
-each step is another request to the model.
+### macOS
 
-Sairen gives the model a Bash script to write instead of a menu of tools. In the
-recording above, the fix, the test run and the diff were a single step, along
-these lines:
+Apple silicon and Intel builds are **experimental**. They are cross-compiled
+on Linux, not tested on a Mac. See [Mac limitations and troubleshooting](./macos.mdx).
+
+Open Terminal. **Keep zsh**: Cinnamon uses Bash internally, and Apple's Bash
+3.2 is too old. If you don't have [Homebrew](https://brew.sh/), install it
+first and follow its “Next steps” so `brew` works. Then run:
+
+```sh
+brew install bash
+curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+cin --version
+```
+
+To keep `cin` available in new zsh windows, run this once:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+Continue to [sign in](#sign-in-and-start).
+
+### Linux
+
+On x64 or arm64, you need Bash 4.4+, `curl`, `tar` and either `sha256sum` or `shasum`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+cin --version
+```
+
+Add the `export` line to `~/.bashrc` (or your shell's startup file) for future terminals.
+
+### Sign in and start
+
+`cin --version` may print `sairen` or `cinnamon`. Even if older help says
+`cmn`, use `cin` after a script install. Run `cin login` to choose a
+[provider](./providers.mdx). Use an account, an API key or a
+local server such as Ollama.
+
+<Callout type="warn">
+Commands run with your permissions without confirmation by default. Start
+in a trusted project and commit your work first. On Linux you can restrict
+writes with [`--sandbox`](./sandbox.mdx).
+</Callout>
+
+Open a project directory, run `cin` and try: “How do I run the tests here?
+Show me where you found the instructions.” Or follow the
+[first session](./your-first-session.mdx) in a temporary Git repository.
+
+### Update an existing installation
+
+For a script install on macOS or Linux, run this in Terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/update.sh | sh
+command -v cin
+cin --version
+```
+
+The updater verifies the latest release before replacing `cin` and, on Linux,
+`sairen-vfs`. If it reports `Updated`, restart `cin`. `Already up to date`
+means the installed files match the release.
+
+- **Wrong version?** `command -v cin` should point to `~/.local/bin/cin`.
+  For a custom install, export `SAIREN_INSTALL_DIR` with the same absolute
+  directory you used for installation before running the update.
+- **Still using `cmn`?** The updater recognizes the original `cmn` → `cinnamon`
+  link and installs `cin` alongside it. Use `cin` from now on; `cmn` stays on
+  the old version.
+- **Built from source?** Rebuild from an updated checkout instead.
+
+From a checkout, run `sh scripts/install.sh` or `sh scripts/update.sh`,
+optionally followed by a release tag such as `v0.1.0`.
+
+### Build from source
+
+For the current code rather than a release, install Git, Zig 0.17 and
+Bash 4.4+ on Linux or macOS. There is no Windows build.
+
+```sh
+git clone https://github.com/mintychochip/sairen
+cd sairen
+zig build --release=small
+export PATH="$PWD/zig-out/bin:$PATH"
+cin --version
+cin login
+```
+
+To update a source build, rebuild from an updated checkout.
+
+## Use
+
+![Cinnamon fixes an off-by-one bug and reruns the tests](/recordings/fix.gif)
+
+You can keep typing while Cinnamon works. Enter sends a correction into the
+current run, and starting a message with `->` saves it for afterwards.
+Esc stops the run. `/help` lists the commands.
+
+It also works in scripts and pipes:
+
+```sh
+cin -p "fix the failing test"
+git diff | cin -p "review this"
+cin --json "summarize src/" | jq .
+```
+
+Measurements come back as charts and control flow as diagrams, drawn in the terminal:
+
+![Cinnamon times two Python functions and charts the results](/recordings/chart.gif)
+
+![Cinnamon draws the branches of a checkout function as a flowchart](/recordings/diagram.gif)
+
+In a Git project, `/undo` puts back the files the last turn changed and shows you
+the list before it does. It can't take back anything else a command did.
+
+![/undo lists the file it would restore and waits for confirmation](/recordings/undo.gif)
+
+All the recordings are real sessions, with model turns played at double speed.
+
+## How it works
+
+Cinnamon can edit a file, run the tests and show the diff in one model turn
+instead of waiting for a separate request for each step. Here's an example
+of a script the agent runs:
 
 ```bash
 m.edit pricing.py 'if qty > BULK_QTY:' 'if qty >= BULK_QTY:'
@@ -34,107 +158,12 @@ a live view of your project when supported, otherwise a worktree at `HEAD`.
 Outside Git, subagents edit your files directly by default.
 [How it works](./two-tools-and-where-the-turns-go.mdx) covers the details.
 
-## Install
-
-On Linux x64 or arm64, or macOS on Apple silicon or Intel, the installer downloads the latest release into `~/.local/bin`. It needs `curl`, `tar` and either `sha256sum` or `shasum`. Sairen uses Bash 4.4 or newer to run commands.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-cin --version
-cin login
-```
-
-The `export` lasts for this shell. If `cin` isn't found in a new terminal,
-add that line to your shell's startup file.
-
-### Update an existing installation
-
-To update a script installation, run:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/update.sh | sh
-```
-
-Both scripts verify the archive against `SHA256SUMS`. Export `SAIREN_INSTALL_DIR`
-to use a different absolute bin directory for both commands. From a checkout,
-run `scripts/install.sh` or `scripts/update.sh`, optionally followed by a tag
-such as `v0.1.0`. For a manual install, extract the matching archive from
-[Releases](https://github.com/mintychochip/sairen/releases) and keep `cin` and
-`sairen` together on your `PATH`; the Linux archives also carry `sairen-vfs`.
-
-If the installer reports an unmanaged file, use `command -v cin` to check
-which installation you're running. Choose a separate `SAIREN_INSTALL_DIR`
-rather than overwriting another installation. For a source build, rebuild
-from an updated checkout instead.
-
-### Build from source
-
-The macOS binaries compile and start, but nothing has been run on a Mac yet, so
-treat them as experimental; see [macOS](./macos.mdx). There is no Windows
-build.
-
-To build it yourself you need Linux and Zig 0.17:
-
-```sh
-git clone https://github.com/mintychochip/sairen
-cd sairen
-zig build --release=small
-export PATH="$PWD/zig-out/bin:$PATH"
-cin login
-```
-
-`cin login` lists the providers. Some use your existing account, others take an
-API key, and Ollama, LM Studio and llama.cpp need neither. See
-[Providers](./providers.mdx).
-
-## Use
-
-Try [your first session](./your-first-session.mdx) in a temporary Git repository
-or run `cin` in a project you trust. You can keep typing while it
-works: Enter sends a correction into the current run, and starting a message
-with `->` saves it for afterwards. Esc stops the run. `/help` lists the commands.
-
-It also works in scripts and pipes:
-
-```sh
-cin -p "fix the failing test"
-git diff | cin -p "review this"
-cin --json "summarize src/" | jq .
-```
-
-Measurements come back as charts and control flow as diagrams, drawn in the
-terminal:
-
-![Sairen times two Python functions and charts the results](/recordings/chart.gif)
-
-![Sairen draws the branches of a checkout function as a flowchart](/recordings/diagram.gif)
-
-All the recordings are real sessions, with model turns played at double speed.
-
-## Before you run it
-
-<Callout type="warn">
-By default, commands run with your permissions, without a sandbox or
-confirmation. Only use Sairen on projects you trust. Commit your work
-first. Use [`--sandbox`](./sandbox.mdx#sandbox) to restrict writes
-to the project and private temporary files.
-</Callout>
-
-In a Git project, `/undo` puts back the files the last turn changed and shows you
-the list before it does. It can't take back anything else a command did.
-
-![/undo lists the file it would restore and waits for confirmation](/recordings/undo.gif)
-
-Sairen is also young, and Linux is the only system it has been run on.
-
 ## Documentation
 
 - [Using the terminal](./using-the-terminal.mdx)
 - [Providers and models](./providers.mdx)
-- [Settings and folder trust](./settings.mdx)
-- [Skills, plugins, MCP servers, language servers, editors and the browser](./skills.mdx)
-- [How it works](./two-tools-and-where-the-turns-go.mdx)
+- [Settings](./settings.mdx) and [folder trust](./folder-trust.mdx)
+- [Skills](./skills.mdx)
 - [macOS, experimental](./macos.mdx)
 
 ## Development
@@ -153,6 +182,7 @@ running the binaries, use `zig build check-macos`.
 
 | Area | Command |
 | --- | --- |
+| Offline install and update | `sh tests/install.sh` |
 | Terminal UI with a mock provider | `python3 tests/e2e.py` |
 | Editor protocol | `python3 tests/acp.py` |
 | Compaction in `-p`, `--json` and subagents | `python3 tests/headless_compact.py` |

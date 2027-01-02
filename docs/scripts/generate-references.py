@@ -73,7 +73,9 @@ def home_link(url):
     suffix = separator + fragment if separator else ''
     if not path:
         return url
-    if path.startswith('docs/recordings/'):
+    if path.startswith('docs/content/docs/') and path.endswith('.mdx'):
+        return f'./{Path(path).name}{suffix}'
+    if path.startswith('docs/public/recordings/'):
         return '/recordings/' + Path(path).name
     normalized = path.removeprefix('./')
     target = SECTION_PAGES.get((normalized, fragment), PAGE_FOR_LINK.get(normalized))
@@ -85,11 +87,12 @@ def home_link(url):
 def generate_home():
     text = (ROOT / 'README.md').read_text()
     lines = text.splitlines()
-    assert lines[0] == '# Sairen'
+    assert lines[0].startswith('# ')
+    name = lines[0][2:].strip()
     body = '\n'.join(lines[1:]).strip()
     body = re.sub(r'(!?\[[^]]*\])\(([^)\s]+)\)', lambda m: m.group(1) + '(' + home_link(m.group(2)) + ')', body)
     body = callouts(body)
-    return '---\ntitle: "Sairen"\ndescription: "A coding agent that runs in your terminal."\n---\n\n' + body + '\n'
+    return f'---\ntitle: "{name}"\ndescription: "A coding agent that runs in your terminal."\n---\n\n' + body + '\n'
 
 
 def zig_multiline(path, declaration):
