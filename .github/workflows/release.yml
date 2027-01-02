@@ -62,6 +62,13 @@ jobs:
             smoke: true
             archive: zip
             bin: cin.exe
+          - platform: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-windows-gnu
+            test: true
+            smoke: true
+            archive: zip
+            bin: cin.exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     defaults:

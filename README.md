@@ -51,7 +51,7 @@ Add the `export` line to `~/.bashrc` (or your shell's startup file) for future t
 
 ### Windows
 
-On 64-bit Windows, install [Git for Windows](https://gitforwindows.org), which provides
+On x64 or ARM64 Windows, install [Git for Windows](https://gitforwindows.org), which provides
 the Bash that runs commands. Then, in PowerShell:
 
 ```powershell

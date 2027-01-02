@@ -5,7 +5,7 @@ description: "Install Sairen on Windows, and what works differently there."
 
 <a id="windows" className="command-anchor" />
 
-Sairen runs natively on 64-bit Windows, in Windows Terminal or any console with
+Sairen runs natively on 64-bit Windows, on x64 and ARM64, in Windows Terminal or any console with
 ANSI support. Its scripts are Bash scripts, so install
 [Git for Windows](https://gitforwindows.org) too, unless you run with `--no-tools`.
 
@@ -17,12 +17,14 @@ In PowerShell:
 irm https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/install.ps1 | iex
 ```
 
-The installer checks the download's SHA-256, puts `cin.exe` in
+The installer picks the x64 or ARM64 build, checks the download's SHA-256, puts `cin.exe` in
 `%LOCALAPPDATA%\Programs\sairen` and adds that folder to your `PATH`. Open a new
 terminal, then run `cin`. Run the installer again to update, even while Sairen is open.
 
 Set `$env:SAIREN_VERSION` to pick a release or `$env:SAIREN_INSTALL_DIR` to pick
-another folder. You can also unpack `sairen-windows-x64.zip` from the
+another folder. Version 1.0.0 has no ARM64 build, so on
+ARM it installs the x64 one, which Windows 11 emulates. You can also unpack
+`sairen-windows-x64.zip` or `sairen-windows-arm64.zip` from the
 [releases page](https://github.com/mintychochip/sairen/releases) yourself.
 To uninstall, delete the folder and remove it from your `PATH`.
 
@@ -71,7 +73,7 @@ The last line runs the end-to-end tests against a mock provider. From Linux,
 cross-compile with:
 
 ```sh
-zig build -Dtarget=x86_64-windows-gnu --release=small
+zig build -Dtarget=x86_64-windows-gnu --release=small   # or aarch64-windows-gnu
 ```
 
 The program is written against POSIX descriptors, and

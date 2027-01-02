@@ -1,13 +1,17 @@
 name: Windows
-# The port's state, on a real Windows host. Both build/smoke and unit tests run
-# natively on windows-latest.
+# The port's state, on real Windows hosts. Both build/smoke and unit tests run
+# natively on x64 and ARM64.
 on:
   push:
     branches: ['windows-port', 'windows-release']
   workflow_dispatch:
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +40,11 @@ jobs:
         timeout-minutes: 10
         run: python tests/windows.py zig-out/bin/cin.exe
   tests:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

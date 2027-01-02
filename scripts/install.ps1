@@ -10,13 +10,21 @@
     if ($tag -and $tag -notmatch '^v[0-9][a-zA-Z0-9._-]*$') { throw 'sairen: SAIREN_VERSION must look like v0.1.0' }
     $base = 'https://github.com/mintychochip/sairen/releases'
     $url = if ($tag) { "$base/download/$tag" } else { "$base/latest/download" }
-    $archive = 'sairen-windows-x64.zip'
+    # The machine's own value: an emulated x64 PowerShell on ARM calls itself AMD64.
+    $arm = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE', 'Machine') -eq 'ARM64'
+    $archive = if ($arm) { 'sairen-windows-arm64.zip' } else { 'sairen-windows-x64.zip' }
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "sairen-install-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory $tmp | Out-Null
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         Invoke-WebRequest -UseBasicParsing "$url/SHA256SUMS" -OutFile "$tmp\SHA256SUMS"
-        $line = Get-Content "$tmp\SHA256SUMS" | Where-Object { ($_ -split '\s+\*?', 2)[1] -eq $archive }
+        $sums = Get-Content "$tmp\SHA256SUMS"
+        $line = $sums | Where-Object { ($_ -split '\s+\*?', 2)[1] -eq $archive }
+        if (-not $line -and $arm) {
+            Write-Host 'This release has no ARM64 build, so this is the x64 one, which Windows 11 emulates.'
+            $archive = 'sairen-windows-x64.zip'
+            $line = $sums | Where-Object { ($_ -split '\s+\*?', 2)[1] -eq $archive }
+        }
         if (-not $line) { throw "sairen: this release has no $archive" }
         Invoke-WebRequest -UseBasicParsing "$url/$archive" -OutFile "$tmp\$archive"
         if ((Get-FileHash "$tmp\$archive" -Algorithm SHA256).Hash -ne ($line -split '\s+')[0]) { throw "sairen: checksum mismatch for $archive" }
