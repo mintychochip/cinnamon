@@ -1,9 +1,9 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
   "mcpServers": {
-    "sairen": {
+    "cinnamon": {
       "type": "stdio",
-      "command": "srn",
+      "command": "cin",
       "args": ["mcp", "serve"]
     }
   }

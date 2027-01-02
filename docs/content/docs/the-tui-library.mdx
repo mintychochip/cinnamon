@@ -1,22 +1,22 @@
 ---
 title: "Terminal UI library"
-description: "How to embed Sairen's standalone, dependency-free Zig tui module for raw terminal sessions, clipped canvases, widgets, markdown, and diagrams."
+description: "How to embed Cinnamon's standalone, dependency-free Zig tui module for raw terminal sessions, clipped canvases, widgets, markdown, and diagrams."
 ---
 
 <a id="the-tui-library" className="command-anchor" />
 
-Sairen's terminal UI is a standalone Zig library exported as `tui` from `build.zig`, powering both the inline prompt and live streaming output. Everything runs on Linux using only the Zig standard library: no libc, no threads, and no allocation per frame once the largest frame has been drawn.
+Cinnamon's terminal UI is a standalone Zig library exported as `tui` from `build.zig`, powering both the inline prompt and live streaming output. Everything runs on Linux using only the Zig standard library: no libc, no threads, and no allocation per frame once the largest frame has been drawn.
 
 ## Adding the dependency
 
 Add this repository to `build.zig.zon`, then import the `tui` module in `build.zig`:
 
 ```zig
-const sairen = b.dependency("sairen", .{
+const cinnamon = b.dependency("sairen", .{
     .target = target,
     .optimize = optimize,
 });
-exe.root_module.addImport("tui", sairen.module("tui"));
+exe.root_module.addImport("tui", cinnamon.module("tui"));
 ```
 
 See the worked session example at the top of `src/tui.zig` to get started quickly.

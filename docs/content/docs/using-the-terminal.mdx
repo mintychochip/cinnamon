@@ -11,7 +11,7 @@ Use slash commands at the interactive prompt to manage your session, reload upda
 
 - `/new` and `./new` start a fresh conversation with the same model and project instructions, clearing the screen and any active task list. Previous prompts stay available via `Up`, but the model no longer sees earlier turns.
 - `/todo` toggles the live task panel on or off, even while a turn is running.
-- If the `sairen` binary was rebuilt or reinstalled since startup, `/new` restarts into the new binary. After `/new` or `/reload`, a status line reports whether the build changed and how long ago it was installed.
+- If the `cin` binary was rebuilt or reinstalled since startup, `/new` restarts into the new binary. After `/new` or `/reload`, a status line reports whether the build changed and how long ago it was installed.
 
 ## Transcript panels
 
@@ -21,5 +21,5 @@ When mouse support is enabled, click a tab in a transcript panel to switch views
 
 Selecting another model in `/model` keeps your conversation:
 
-- **Compatible API:** Sairen trims older tool output and drops the previous model's reasoning when managing the history itself.
-- **Different API, or moving to/from Muse Code, Antigravity, or Mistral Vibe:** the conversation transfers as a plain-text transcript with long tool calls and results shortened. Sairen attempts to save the original conversation for `/resume` before switching.
+- **Compatible API:** Cinnamon trims older tool output and drops the previous model's reasoning when managing the history itself.
+- **Different API, or moving to/from Muse Code, Antigravity, or Mistral Vibe:** the conversation transfers as a plain-text transcript with long tool calls and results shortened. Cinnamon attempts to save the original conversation for `/resume` before switching.

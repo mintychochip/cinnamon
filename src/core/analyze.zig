@@ -362,7 +362,7 @@ fn collect(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Env
 
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, err: *Io.Writer, last: usize, as_json: bool) !u8 {
     const report = collect(gpa, arena, io, env, last) catch |e| {
-        try err.print("sairen: cannot read trace history ({t})\n", .{e});
+        try err.print("cinnamon: cannot read trace history ({t})\n", .{e});
         try err.flush();
         return 1;
     };

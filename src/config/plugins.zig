@@ -216,7 +216,7 @@ pub fn report(set: Set, out: *Io.Writer, err: *Io.Writer) !u8 {
 }
 
 pub fn warn(set: Set, err: *Io.Writer) !void {
-    for (set.problems) |problem| try err.print("sairen: {s}\n", .{problem});
+    for (set.problems) |problem| try err.print("cinnamon: {s}\n", .{problem});
     try err.flush();
 }
 

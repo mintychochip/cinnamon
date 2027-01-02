@@ -1,4 +1,4 @@
-# Sairen internal browser E2E
+# Cinnamon internal browser E2E
 
 Run from the repository root with Python 3.11+, `websocket-client` and a
 local Chrome or Chromium executable (`google-chrome` by default; set

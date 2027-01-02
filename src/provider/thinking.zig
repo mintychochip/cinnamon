@@ -68,7 +68,7 @@ const Row = struct {
 /// the providers' own documentation, December 2026.
 pub const table = [_]Row{
     .{ .id = "claude", .levels = &.{ .off, .low, .medium, .high, .xhigh, .max }, .note = "adaptive thinking plus effort; 4.6 doesn't think on auto, 5+ always does" },
-    .{ .id = "chatgpt", .levels = five, .note = "the Codex catalog names each model's levels; ultra is a client mode, so sairen stops at max" },
+    .{ .id = "chatgpt", .levels = five, .note = "the Codex catalog names each model's levels; ultra is a client mode, so cinnamon stops at max" },
     .{ .id = "copilot", .levels = &.{ .low, .medium, .high, .xhigh, .max }, .note = "the catalog names each model's levels" },
     .{ .id = "muse-code", .levels = &.{ .off, .minimal, .low, .medium, .high, .xhigh, .max, .ultra }, .note = "Muse Code's own --reasoning-effort" },
     .{ .id = "antigravity", .levels = &.{ .low, .medium, .high, .xhigh }, .note = "agy's own --effort; its model list names each model's levels" },

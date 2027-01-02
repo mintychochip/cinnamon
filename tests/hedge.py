@@ -262,7 +262,7 @@ try:
             return
         seen["mock-1"] += 1
         if seen["mock-1"] == 1:
-            wait_gone(h, "mock-1")  # stalled until sairen closes it
+            wait_gone(h, "mock-1")  # stalled until cinnamon closes it
         else:
             h.sse(reply("finished", 700))
 

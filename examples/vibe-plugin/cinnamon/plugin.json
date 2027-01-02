@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "cinnamon-codemode",
+  "version": "0.1.0",
+  "description": "Expose Cinnamon's codemode script helpers (execute and search) over stdio MCP."
+}

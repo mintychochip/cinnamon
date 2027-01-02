@@ -501,7 +501,7 @@ const Command = struct {
                 const uri = field(item, "uri");
                 const title = field(item, "name");
                 try out.print(c.arena, "[resource link {s} {s}]", .{ if (uri == .string) try wire.clean(c.arena, uri.string, 500) else "?", if (title == .string) try wire.clean(c.arena, title.string, 200) else "" });
-            } else try out.print(c.arena, "[{s} content, which sairen can't show]", .{try wire.clean(c.arena, t, 40)});
+            } else try out.print(c.arena, "[{s} content, which cinnamon can't show]", .{try wire.clean(c.arena, t, 40)});
         };
         // Servers repeat structured results as text, so this is for the rest.
         if (out.items.len == 0) if (field(result, "structuredContent") != .null)

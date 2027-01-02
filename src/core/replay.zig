@@ -1330,7 +1330,7 @@ fn writeJson(r: *const Report, out: *Io.Writer, full: bool) !void {
 
 const fixture_format = "sairen.trace.fixture.v1";
 const fixture_note =
-    "Sairen traces record requests, timing, token counts, scripts, and tool outputs " ++
+    "Cinnamon traces record requests, timing, token counts, scripts, and tool outputs " ++
     "(not system prompts or assistant prose). This fixture replays tool timelines and " ++
     "regression checks rather than full chat prompts.";
 
@@ -1904,7 +1904,7 @@ const Cli = struct {
     traces: Str = "",
 
     fn fail(c: Cli, code: u8, comptime fmt: Str, args: anytype) !u8 {
-        try c.err.print("sairen: " ++ fmt ++ "\n", args);
+        try c.err.print("cinnamon: " ++ fmt ++ "\n", args);
         try c.err.flush();
         return code;
     }

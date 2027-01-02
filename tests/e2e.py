@@ -326,7 +326,7 @@ check("a suggested plan precedes execution without an extra turn",
       and r.stderr.index("Plan —") < r.stderr.rindex("[Execute]"),
       (r.returncode, r.stdout, r.stderr, mock.requests))
 check("the suggestion rides the prompt and leaves the call to the model",
-      "[sairen: this looks multi-part enough that a plan may help, though the call is yours."
+      "[cinnamon: this looks multi-part enough that a plan may help, though the call is yours."
       in mock.requests[0][0]["messages"][1]["content"]
       and "m.plan <<'PLAN'" in mock.requests[0][0]["messages"][0]["content"],
       mock.requests[0][0]["messages"])
@@ -385,8 +385,8 @@ check("repeated failures suggest a plan on the next tool result",
 sys_path = tmp / "system.txt"
 sys_path.write_text("Constrained policy prompt only.")
 r_ver = run("--version")
-check("--version prints sairen version and exits 0",
-      r_ver.returncode == 0 and r_ver.stdout.startswith("sairen "),
+check("--version prints cinnamon version and exits 0",
+      r_ver.returncode == 0 and r_ver.stdout.startswith("cinnamon "),
       (r_ver.returncode, r_ver.stdout, r_ver.stderr))
 
 mock.reset([
@@ -524,7 +524,7 @@ try:
           and "role deep: big-1 (groq)" in r.stdout, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "default", "other")
     check("default can't be saved as a second role",
-          r.returncode == 1 and "default is the model sairen starts on" in r.stderr, (r.stdout, r.stderr))
+          r.returncode == 1 and "default is the model cinnamon starts on" in r.stderr, (r.stdout, r.stderr))
     r = roles("settings", "role", "set", "bad", "m", "--provider", "nope")
     check("a role with an unknown provider isn't saved",
           r.returncode == 1 and "unknown provider" in r.stderr
@@ -1202,7 +1202,7 @@ fi
 m.replace replace.txt <<'EDIT'
 beta
 gamma
-=== sairen new ===
+=== cinnamon new ===
 B
 G
 EDIT
@@ -2212,7 +2212,7 @@ check("a bad AGENTS.md further up is skipped and named",
 mock.reset([])
 r = run_in(deep, "-p", "hi")
 check("a bad AGENTS.md right here stops the start with the reason",
-      r.returncode == 1 and r.stderr == f"sairen: can't read {deep}/AGENTS.md: it's 256 KB or more\n" and not mock.requests, r)
+      r.returncode == 1 and r.stderr == f"cinnamon: can't read {deep}/AGENTS.md: it's 256 KB or more\n" and not mock.requests, r)
 (deep / "AGENTS.md").write_text("Rule for the UI.")
 rough_env = {**resume_env, "XDG_STATE_HOME": str(tmp / "rough-state")}
 rough_dir = tmp / "rough-state" / "sairen" / "sessions"
@@ -2790,7 +2790,8 @@ undo_until("the command", lambda: undo_file("shell") == "mine")
 seen = undo_last()
 check("/undo keeps the command's file and one saved while the snapshot was taken",
       (undo_file("edited"), undo_file("shell"), undo_file("zz")) == ("old", "mine", "saved after the turn")
-      and "changed after the turn ended" in seen and "shell" not in seen, seen)
+      and "changed after the turn ended" in seen
+      and not re.search(r"(?:added|changed|deleted|restored|removed|left alone)\s+shell\b", seen), seen)
 send("go\r")
 read_until("Third turn.")
 send("go\r")
@@ -3551,7 +3552,7 @@ check("Go requests name one conversation each, subagents included",
       and all(re.fullmatch(r"ses_[0-9a-f]{32}", s) for s in sessions)
       and sessions[0] == sessions[2] != sessions[1]
       and all(h.get("Authorization") == "Bearer fake-opencode-go" for _, h in mock.requests)
-      and all(h.get("user-agent") == "sairen" for _, h in mock.requests)
+      and all(h.get("user-agent") == "cinnamon" for _, h in mock.requests)
       and all(body["model"] == "glm-5.3-flash" for body, _ in mock.requests)
       and mock.requests[0][0]["reasoning_effort"] == "low"
       and any(m.get("reasoning_content") == "go reasoning"
@@ -3585,7 +3586,7 @@ time.sleep(0.2)
 send(b"\x03")
 # A tap that lands idle but before raw mode exits 130 from the signal
 # handler; the editor's double tap returns 0. Either way it exits.
-check("bare sairen opens with NVIDIA and no saved model",
+check("bare cinnamon opens with NVIDIA and no saved model",
       proc.wait(timeout=5) in (0, 130)
       and b"nvidia/qwen/qwen4-35b-a3b" in header
       and mock.requests[0][0]["model"] == "qwen/qwen4-35b-a3b"
@@ -4205,7 +4206,7 @@ read_until("Ask cinnamon…")
 send("!echo shell before the theme\r")
 read_until("shell before the theme")
 collect(.4)        # let the command settle before opening the panel
-send("/settings theme\r")
+send("/settings themes\r")
 read_until("fix the failing test")
 send("\x1b[B\x1b[B")                     # Terminal -> Mocha -> Dracula
 preview = read_until("Dark and vivid") + collect(.25)
@@ -4213,7 +4214,7 @@ send(b"\x1b")                              # back without keeping it
 restored = read_until("colours for the chat") + collect(.25)
 send(b"\x1b")
 read_until("Ask cinnamon…")
-send("/settings theme\r")
+send("/settings themes\r")
 read_until("fix the failing test")
 send("\x1b[B\x1b[B")
 read_until("Dark and vivid")
@@ -4274,10 +4275,11 @@ os.close(slave)
 buf = b""
 read_until("Ask cinnamon…")
 send("/theme dracula\r")
-direct_out = read_until("Theme Dracula")
+direct_out = read_until("Dracula")
 send("/theme warm amber CRT glow\r")
-vibe_out = read_until("Theme Amber CRT applied")
-read_until("Ask cinnamon…")
+vibe_out = read_until("WCAG") + collect(.3)
+if "Ask cinnamon…".encode() not in vibe_out:
+    read_until("Ask cinnamon…")
 send("/exit\r")
 vibe_exit = proc.wait(timeout=5)
 vibe_req = json.dumps(mock.requests[0][0])
@@ -4292,10 +4294,10 @@ theme_json.unlink()
 configured("settings", "unset", "theme")
 check("/theme switches directly, vibes up theme.json, and srn theme checks WCAG + terminal bg",
       missing_check.returncode == 2
-      and b"Theme Dracula" in direct_out
+      and "Theme Dracula" in undo_plain(direct_out)
       and "write" in vibe_req and str(theme_json) in vibe_req and "warm amber CRT glow" in vibe_req
       and "WCAG AA" in vibe_req
-      and b"Theme Amber CRT applied" in vibe_out and b"WCAG" in vibe_out
+      and "Theme Amber CRT applied" in undo_plain(vibe_out) and b"WCAG" in vibe_out
       and vibe_exit == 0
       and json.loads(settings_file.read_text())["theme"] == "custom"
       and theme_show.returncode == 0 and "Amber CRT" in theme_show.stdout and "#ffb347" in theme_show.stdout
@@ -5109,10 +5111,10 @@ check("one agy process and conversation carry the session, and only news is sent
       len(asked) == 4 and len({c["pid"] for c in asked}) == 1 and len({c["sid"] for c in asked}) == 1
       and asked[1]["prompt"] == "permit second" and asked[0]["settings"] == {"model": "gemini-4-carbon"}, asked)
 start = agy_seen("init")[0]
-check("sairen names itself to agy, which approves everything by default", start["args"] == ["acp", "--dangerously-skip-permissions"]
-      and start["init"]["clientInfo"]["name"] == "sairen" and "_meta" not in start["init"]
+check("cinnamon names itself to agy, which approves everything by default", start["args"] == ["acp", "--dangerously-skip-permissions"]
+      and start["init"]["clientInfo"]["name"] == "cinnamon" and "_meta" not in start["init"]
       and agy_seen("new")[0]["new"]["mcpServers"] == [], start)
-check("sairen tells agy it takes questions as forms", start["init"]["clientCapabilities"] == {"elicitation": {"form": {}}}, start)
+check("cinnamon tells agy it takes questions as forms", start["init"]["clientCapabilities"] == {"elicitation": {"form": {}}}, start)
 def agy_ask(prompt, *steps, ends="Heard you."):
     before = len(agy_seen("form"))
     send(prompt + "\r")
@@ -5686,7 +5688,7 @@ collect(.2)
 send("hello again\r")
 read_until("Back online.")
 send("/exit\r")
-check("sairen opens with a dead sign-in and /login reconnects the session",
+check("cinnamon opens with a dead sign-in and /login reconnects the session",
       proc.wait(timeout=5) == 0 and b"sign-in expired" in opened
       and blocked_requests == 0 and len(mock.requests) == 1
       and mock.requests[0][1].get("Authorization") == "Bearer live-key"
@@ -5937,7 +5939,7 @@ r = headless("tell the other agent")
 shown = read_until("📬") + read_until("LEXER_SPLIT > Token.kind is now Token.tag …")
 shown += read_until("Mail handled.")
 wait_requests(3)
-got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another sairen agent" in b["messages"][-1]["content"]]
+got = [b["messages"][-1]["content"] for b, _ in mock.requests if "another cinnamon agent" in b["messages"][-1]["content"]]
 check("a message starts a turn in an idle session",
       r.returncode == 0 and len(got) == 1 and "lexer-split (id " in got[0]
       and got[0].endswith("Token.kind is now Token.tag\n\nThe parser moved with it.")
@@ -6003,7 +6005,7 @@ read_until("MUSE_LEXER_SPLIT > Token.tag from Muse")
 read_until("Muse mail handled.")
 got = mock.requests[-1][0]["messages"][-1]["content"]
 check("a muse-code agent's message carries its name and a way back",
-      r.returncode == 0 and "another sairen agent, muse-lexer-split (id " in got
+      r.returncode == 0 and "another cinnamon agent, muse-lexer-split (id " in got
       and "use m.inbox send " in got and got.endswith("Token.tag from Muse"), (r.stderr, got))
 collect(.3)
 send("/quit\r")

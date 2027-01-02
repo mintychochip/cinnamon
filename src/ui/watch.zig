@@ -175,31 +175,31 @@ fn openBrowser(arena: Allocator, io: Io, url: []const u8) ?linux.pid_t {
 
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, saved: *const Settings, open: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (platform.is_windows) {
-        try err.writeAll("sairen: cin watch isn't available on Windows yet\n");
+        try err.writeAll("cinnamon: cin watch isn't available on Windows yet\n");
         try err.flush();
         return 1;
     }
     const path = Trace.statePath(arena, saved.env, "watch.sock") catch {
-        try err.writeAll("sairen: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
+        try err.writeAll("cinnamon: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
         try err.flush();
         return 1;
     };
     const un, const len = socketAddress(path) orelse {
-        try err.print("sairen: {s} is too long for a socket path\n", .{path});
+        try err.print("cinnamon: {s} is too long for a socket path\n", .{path});
         try err.flush();
         return 1;
     };
     try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
     const inbox = dgram() orelse return error.SocketFailed;
     if (linux.errno(linux.connect(inbox, @ptrCast(&un), len)) == .SUCCESS) {
-        try err.writeAll("sairen: another cin watch is already running; use its page or stop it first\n");
+        try err.writeAll("cinnamon: another cin watch is already running; use its page or stop it first\n");
         try err.flush();
         return 1;
     }
     // Whatever is there was left behind by a watcher that stopped.
     Io.Dir.cwd().deleteFile(io, path) catch {};
     if (linux.errno(linux.bind(inbox, @ptrCast(&un), len)) != .SUCCESS) {
-        try err.print("sairen: can't listen on {s}\n", .{path});
+        try err.print("cinnamon: can't listen on {s}\n", .{path});
         try err.flush();
         return 1;
     }

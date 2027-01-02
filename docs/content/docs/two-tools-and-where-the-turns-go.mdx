@@ -1,11 +1,11 @@
 ---
 title: "Script tool reference"
-description: "How Sairen's script-first tool model, hash-anchored file edits, native Bash fast paths, and m.* helpers cut model round trips while keeping isolation explicit."
+description: "How Cinnamon's script-first tool model, hash-anchored file edits, native Bash fast paths, and m.* helpers cut model round trips while keeping isolation explicit."
 ---
 
 <a id="two-tools-and-where-the-turns-go" className="command-anchor" />
 
-Every model round trip is expensive. Sairen keeps its tool surface small — two script tools (`execute` and `search`) plus four structured file tools (`read`, `write`, `edit`, and `patch`) in the default harness — so related work runs together in one script instead of one turn per call.
+Every model round trip is expensive. Cinnamon keeps its tool surface small — two script tools (`execute` and `search`) plus four structured file tools (`read`, `write`, `edit`, and `patch`) in the default harness — so related work runs together in one script instead of one turn per call.
 
 The prompt lists only the script helpers' signatures, which is usually enough to write the script immediately. When it is not, `search` ranks the same catalog by name and by meaning (for example, `"fix a typo"` finds `edit`) and returns the usage, example, and argument schema omitted from the prompt. Adding a capability grows the prompt by one signature instead of a full schema, and history stores only the output the script prints rather than every intermediate result.
 
@@ -17,7 +17,7 @@ The prompt lists only the script helpers' signatures, which is usually enough to
 | `execute` | Script tool | Runs one fail-fast Bash script with `m.*` helpers beside ordinary commands |
 | `search` | Read-only catalog tool | Finds helper documentation by name and meaning; never executes helpers |
 | `m.parallel`, `m.guide` | Scheduling helpers | Run independent commands together, or stop early with evidence for a turn |
-| `m.agent` | Delegation helper | Spawns a fresh Sairen child process with explicit workspace isolation |
+| `m.agent` | Delegation helper | Spawns a fresh Cinnamon child process with explicit workspace isolation |
 | `m.vfs` / `sairen-vfs` | Workspace helper & CLI | Lists, diffs, merges, queues, forks, checkpoints, and destroys layers |
 | `m.todo`, `m.plan` | Progress & planning | Live task panel and in-script plans validated before mutating commands run |
 | `m.ask`, `m.inbox` | Interaction & mail | Pause an interactive script for user input, or message other live agents |
@@ -45,7 +45,7 @@ For line-based edits, call `read` with `hash: true` (`path`, `offset`, `limit`) 
 
 ### Stale-read tracking
 
-Sairen remembers line reads (both plain and `hash: true`) along with whole files the model wrote. Before making a request it was already going to send, it checks whether any tracked file changed — so an edit from your editor or another agent does not cost an extra turn of rereading.
+Cinnamon remembers line reads (both plain and `hash: true`) along with whole files the model wrote. Before making a request it was already going to send, it checks whether any tracked file changed — so an edit from your editor or another agent does not cost an extra turn of rereading.
 
 - **Small change to read lines:** Arrives as a unified diff with a bit of context.
 - **Change elsewhere in the file:** Named without its text, since line numbers may have shifted even though the lines the model read did not.
@@ -53,7 +53,7 @@ Sairen remembers line reads (both plain and `hash: true`) along with whole files
 - **Large, binary, unreadable, env, or secret-bearing file:** Gets a plain instruction to reread instead of raw bytes.
 - **Model's own `edit`, `patch`, and rename edits:** Advance the baseline so they never bounce back as external edits.
 
-Tracking covers only what Sairen can honestly observe: `cat`, `grep`, and `sed` inside a script do **not** count, nor do `m.inspect`, `m.context`, or the experimental symbol, outline, and match reads. Edits made outside native tools inside a script can therefore show up as external changes.
+Tracking covers only what Cinnamon can honestly observe: `cat`, `grep`, and `sed` inside a script do **not** count, nor do `m.inspect`, `m.context`, or the experimental symbol, outline, and match reads. Edits made outside native tools inside a script can therefore show up as external changes.
 
 | Limit | Value |
 | --- | --- |
@@ -81,7 +81,7 @@ Before running, the child checks the environment and command resolution. If any 
 | `head`, `tail`, `sed -n` (larger files) | Read only the requested edge for finite numeric ranges. Line reads start at 4 KiB and grow to 128 KiB; if the window cannot prove the answer, the original command takes over. |
 | `wc -l file`, `cat file \| wc -l`, `tail -n +N file \| wc -l` | Count newlines in 32 KiB chunks for regular files up to 64 MiB without buffering the full intermediate stream. |
 
-Unsupported forms (including streams and complex regexes) fall back to system commands, and workers can fall back only before writing output. Existing shell functions and custom executables on `PATH` always win. Use `command ls` to bypass once, or start Sairen with `SAIREN_FAST_SHELL=0` to disable command wrappers entirely.
+Unsupported forms (including streams and complex regexes) fall back to system commands, and workers can fall back only before writing output. Existing shell functions and custom executables on `PATH` always win. Use `command ls` to bypass once, or start Cinnamon with `SAIREN_FAST_SHELL=0` to disable command wrappers entirely.
 
 ### Checking parity and running the A/B benchmark
 
@@ -162,7 +162,7 @@ m.vfs destroy ID                           # permanently discard all private cha
 
 ### Merging and `/review`
 
-In chat, [`/review`](./slash-commands.mdx#slash-commands) shows these same layers as diffs and applies them hunk by hunk. It runs the merge helper in a child of Sairen (`src/tools/vfs_review.bash`), costs no model turn, and is not in the script catalog. For live layers it uses `baseline` — a list of inodes and change times captured when the layer is created (about 0.4 s at most) and shared by forks (`src/tools/vfs_baseline.zig`). Dirty pages are flushed first, write-protecting them so later edits through an old memory mapping still advance the change time.
+In chat, [`/review`](./slash-commands.mdx#slash-commands) shows these same layers as diffs and applies them hunk by hunk. It runs the merge helper in a child of Cinnamon (`src/tools/vfs_review.bash`), costs no model turn, and is not in the script catalog. For live layers it uses `baseline` — a list of inodes and change times captured when the layer is created (about 0.4 s at most) and shared by forks (`src/tools/vfs_baseline.zig`). Dirty pages are flushed first, write-protecting them so later edits through an old memory mapping still advance the change time.
 
 `merge` runs a Python 3 and Git three-way merge from a snapshot into its original parent:
 
@@ -258,9 +258,9 @@ Running tasks animate with three circling dots in Ghostty and Kitty (matching th
 
 ### In-script plans (`m.plan`)
 
-Planning is not a separate mode — there is no `/plan` command. The model puts `m.plan` at the top of a script when work looks complex, risky, or ambiguous. Sairen suggests one locally when a prompt looks multi-part or risky, explicitly asks for a plan before execution, or hits two failing scripts in a turn without a plan (questions, reviews, routine fixes, and plan-only requests do not trigger suggestions).
+Planning is not a separate mode — there is no `/plan` command. The model puts `m.plan` at the top of a script when work looks complex, risky, or ambiguous. Cinnamon suggests one locally when a prompt looks multi-part or risky, explicitly asks for a plan before execution, or hits two failing scripts in a turn without a plan (questions, reviews, routine fixes, and plan-only requests do not trigger suggestions).
 
-If the model needs facts first, its initial script performs read-only exploration. `m.plan` then tops the first mutating script, and Sairen validates it before running anything below:
+If the model needs facts first, its initial script performs read-only exploration. `m.plan` then tops the first mutating script, and Cinnamon validates it before running anything below:
 
 - A valid plan appears in the transcript and populates the task list.
 - A plan missing an approach, concrete steps, or a verification method runs nothing that follows it.
@@ -303,7 +303,7 @@ The composer steps through up to 16 numbered questions one at a time. `Esc` skip
 
 ### Cross-agent messaging (`m.inbox`)
 
-`m.inbox` lets running Sairen agents in any directory exchange messages. Each agent is named after its first prompt (for example, `fix-auth-refresh`), and the model can pick a clearer two- or three-word name plus a short status line. You can use it from any shell too:
+`m.inbox` lets running Cinnamon agents in any directory exchange messages. Each agent is named after its first prompt (for example, `fix-auth-refresh`), and the model can pick a clearer two- or three-word name plus a short status line. You can use it from any shell too:
 
 ```bash
 cin inbox                                  # who's running, and on what
@@ -324,7 +324,7 @@ mcode — /home/jo/dev/mcode · main · your folder
 Each folder heading shows its name, full path, and branch (or short commit when detached) so identically named folders stay distinct. Each agent row displays its ID and name, working or idle duration, status line, recent edits, and any VFS layer or parent. Your own row, parent, and subagents are labeled, with working agents listed before idle ones. Recent edits require tracing to be enabled, so an empty list does not guarantee nothing was touched. `owners` formats its candidates the same way.
 
 - **Delivery:** A busy agent reads incoming mail on its next request after a tool call (zero extra turns). An idle session starts a new turn while preserving your draft. After 10 automatic turns in a row, new messages wait for your next prompt so two agents cannot loop forever. The model is told mail is not from you and cannot approve anything, though nothing enforces that. The transcript shows a compact row (`[mailbox] LEXER_SPLIT > Token.kind is now Token.tag …`) while the model receives the full text.
-- **Transport:** Each agent listens on a private Unix socket in `$XDG_RUNTIME_DIR/sairen/agents` (or Sairen's state directory if unset) — no background daemon. Unread messages are lost on exit or reload. Muse Code runs its own tools, so its agents call `"$SAIREN_EXE" inbox …` with their identity in the environment; mail arrives once their turn ends (interactive or headless). Agents started with `--no-tools`, `--serve`, or `--system-file` have no inbox.
+- **Transport:** Each agent listens on a private Unix socket in `$XDG_RUNTIME_DIR/sairen/agents` (or Cinnamon's state directory if unset) — no background daemon. Unread messages are lost on exit or reload. Muse Code runs its own tools, so its agents call `"$SAIREN_EXE" inbox …` with their identity in the environment; mail arrives once their turn ends (interactive or headless). Agents started with `--no-tools`, `--serve`, or `--system-file` have no inbox.
 
 ## m.web_search providers and filters
 
@@ -353,12 +353,12 @@ Google-style directives (`site:`, `-site:`, `inurl:`, `intitle:`, `filetype:`, `
 
 ## Project instructions and permissions
 
-At startup, Sairen reads every `AGENTS.md` from the repository root down to the working directory — provided its folder is [trusted](./folder-trust.mdx#folder-trust) or is the working directory itself — and includes them in system context across every protocol. Multiple files are labeled with their paths from outermost to innermost, and the model is told that deeper files win on conflict. Outside a repository, only the working directory counts; subfolders are not scanned.
+At startup, Cinnamon reads every `AGENTS.md` from the repository root down to the working directory — provided its folder is [trusted](./folder-trust.mdx#folder-trust) or is the working directory itself — and includes them in system context across every protocol. Multiple files are labeled with their paths from outermost to innermost, and the model is told that deeper files win on conflict. Outside a repository, only the working directory counts; subfolders are not scanned.
 
 - **Size limits:** Each file must be under **256 KB**, and together they share a **256 KB** budget (nearest files first; omitted files are named at startup).
 - **Read errors:** An unreadable file in the working directory is an error; higher up, it is omitted and named.
 - **Reloading:** Switching models, signing in, and `/resume` reread these files. If the working directory's copy cannot be read at that point, the session keeps its previous version and warns.
-- **Fallback:** In a directory with no `AGENTS.md` (or an empty one), Sairen reads `CLAUDE.md` under the same rules. When both have text, only `AGENTS.md` is loaded. `@path` imports inside `CLAUDE.md` are not expanded, and `.claude/CLAUDE.md`, `CLAUDE.local.md`, and `~/.claude/CLAUDE.md` are not read.
+- **Fallback:** In a directory with no `AGENTS.md` (or an empty one), Cinnamon reads `CLAUDE.md` under the same rules. When both have text, only `AGENTS.md` is loaded. `@path` imports inside `CLAUDE.md` are not expanded, and `.claude/CLAUDE.md`, `CLAUDE.local.md`, and `~/.claude/CLAUDE.md` are not read.
 
 This repository's own `AGENTS.md` summarizes the design principle behind the tools: a model turn is the expensive unit, so independent work batches, dependent work waits for its join, and the next turn is saved for evidence that changes a decision.
 

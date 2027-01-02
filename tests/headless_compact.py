@@ -114,7 +114,7 @@ def check(name, ok, detail=""):
         raise SystemExit(f"{kinds}\n{gets}\n{str(detail)[-3000:]}")
 
 
-def sairen(mode, calls, setting=None, listed=None, accepts=None, does=READ, says="SUMMARY-MARK state", task=TASK, protocol="chat"):
+def cinnamon(mode, calls, setting=None, listed=None, accepts=None, does=READ, says="SUMMARY-MARK state", task=TASK, protocol="chat"):
     global window, limit, rounds, script, summary
     window, limit, rounds, script, summary = listed, accepts, calls, does, says
     requests.clear()
@@ -150,22 +150,22 @@ with tempfile.TemporaryDirectory(prefix="sairen-headless-") as tmp, ThreadingHTT
     env.update(HOME=f"{tmp}/home", SAIREN_CONFIG_DIR=str(settings.parent), XDG_STATE_HOME=f"{tmp}/state",
                XDG_RUNTIME_DIR=f"{tmp}/runtime", SAIREN_TRACE="0", TERM="xterm-256color")
 
-    r = sairen(PRINT, 1, listed=60000, does="echo hi")
+    r = cinnamon(PRINT, 1, listed=60000, does="echo hi")
     check("a short run asks for no window and sends nothing extra",
           r.returncode == 0 and r.stdout == "FINAL-ANSWER\n" and len(requests) == 2 and not gets, r)
 
-    r = sairen(PRINT, 8, listed=60000)
+    r = cinnamon(PRINT, 8, listed=60000)
     check("-p trims old output before the window fills, without a model request",
           r.returncode == 0 and r.stdout == "FINAL-ANSWER\n" and len(requests) == 9 and len(gets) == 1
           and "trimmed older tool output" in r.stderr and valid(r)
           and max(q["size"] for q in requests) < 4 * 60000, r)
 
-    r = sairen(PRINT, 12, listed=60000, does=BULKY)
+    r = cinnamon(PRINT, 12, listed=60000, does=BULKY)
     check("-p summarizes when trimming can't help, more than once, and keeps the task",
           r.returncode == 0 and r.stdout == "FINAL-ANSWER\n" and r.summaries >= 2 and "SUMMARY-MARK" in r.last
           and "compacted from about" in r.stderr and valid(r), r)
 
-    r = sairen(JSON, 7, setting="compact", listed=60000)
+    r = cinnamon(JSON, 7, setting="compact", listed=60000)
     lines = [json.loads(line) for line in r.stdout.splitlines()]
     check("--json reports it as a notice event", r.returncode == 0 and r.summaries == 1 and valid(r)
           and any(e["type"] == "notice" and "compacted from" in e["message"] for e in lines)
@@ -173,45 +173,45 @@ with tempfile.TemporaryDirectory(prefix="sairen-headless-") as tmp, ThreadingHTT
 
     # The last step is the one that compacts, so its notice comes after every tool.
     for calls in (4, 5, 6):
-        r = sairen(AGENT, calls, setting="compact", listed=60000)
+        r = cinnamon(AGENT, calls, setting="compact", listed=60000)
         if r.summaries:
             break
     check("a subagent's answer carries no notice", r.returncode == 0 and r.summaries == 1 and valid(r)
           and r.stdout == "FINAL-ANSWER\n" and "compacted from" in r.stderr, r)
 
     long = TASK + "\n" + "z" * 30000 + "\nEND-MARK"
-    r = sairen(PRINT, 7, setting="handoff", listed=60000, task=long)
+    r = cinnamon(PRINT, 7, setting="handoff", listed=60000, task=long)
     check("a long task survives word for word", r.returncode == 0 and r.summaries == 1
           and json.dumps(long)[1:-1] in r.last, r)
 
-    r = sairen(PRINT, 7, setting="off", listed=60000)
+    r = cinnamon(PRINT, 7, setting="off", listed=60000)
     check("off neither looks up the window nor compacts",
           r.returncode == 0 and len(requests) == 8 and not gets and "trimmed" not in r.last, r)
-    r = sairen(PRINT, 7, setting="off", accepts=200000)
+    r = cinnamon(PRINT, 7, setting="off", accepts=200000)
     check("off leaves a refusal alone", r.returncode == 1 and r.refusals == 1 and r.summaries == 0
           and "maximum context length" in r.stderr and r.stdout == "", r)
 
-    r = sairen(PRINT, 6, setting="compact", listed=60000, says=None)
+    r = cinnamon(PRINT, 6, setting="compact", listed=60000, says=None)
     check("a failed summary leaves the run going", r.returncode == 0 and r.stdout == "FINAL-ANSWER\n"
           and r.summaries >= 1 and "couldn't compact" in r.stderr and valid(r), r)
 
-    r = sairen(PRINT, 12, accepts=200000)
+    r = cinnamon(PRINT, 12, accepts=200000)
     check("an unlisted window: one refusal is recovered, then its size is remembered",
           r.returncode == 0 and r.stdout == "FINAL-ANSWER\n" and r.refusals == 1 and r.summaries == 0
           and len(requests) == 14 and len(gets) == 1 and "no longer fits" in r.stderr and valid(r), r)
 
     for protocol in ("anthropic", "responses"):
-        r = sairen(PRINT, 7, accepts=200000, protocol=protocol)
+        r = cinnamon(PRINT, 7, accepts=200000, protocol=protocol)
         check(f"{protocol}: a refusal is recovered by trimming", r.returncode == 0 and r.stdout == "FINAL-ANSWER\n"
               and r.refusals == 1 and r.summaries == 0 and "TASK-MARK" in r.last, r)
     in_stream = True
-    r = sairen(PRINT, 7, accepts=200000, protocol="responses")
+    r = cinnamon(PRINT, 7, accepts=200000, protocol="responses")
     check("a refusal inside a 200 stream counts too", r.returncode == 0 and r.stdout == "FINAL-ANSWER\n" and r.refusals == 1, r)
     in_stream = False
 
     # Nothing here can shrink but the model's own calls, so the summary
     # request is refused too.
-    r = sairen(JSON, 7, accepts=200000, does=BULKY)
+    r = cinnamon(JSON, 7, accepts=200000, does=BULKY)
     lines = [json.loads(line) for line in r.stdout.splitlines()]
     check("a refused summary ends the run with the first refusal, once", r.returncode == 1 and r.refusals == 2
           and lines[-1]["type"] == "error" and "maximum context length" in lines[-1]["message"]
@@ -219,16 +219,16 @@ with tempfile.TemporaryDirectory(prefix="sairen-headless-") as tmp, ThreadingHTT
 
     stall = 8
     started = time.monotonic()
-    r = sairen(PRINT, 4, listed=60000)
+    r = cinnamon(PRINT, 4, listed=60000)
     check("a catalog that doesn't answer holds nothing up", r.returncode == 0 and len(gets) == 1
           and time.monotonic() - started < 6, r)
     stall = 0
 
-    r = sairen(PRINT, 7, setting="compact", accepts=200000)
+    r = cinnamon(PRINT, 7, setting="compact", accepts=200000)
     check("an unlisted window with compact summarizes what trimming left",
           r.returncode == 0 and r.refusals == 1 and r.summaries == 1 and "SUMMARY-MARK" in r.last and valid(r), r)
 
-    r = sairen(PRINT, 7, setting="compact", accepts=200000, says=None)
+    r = cinnamon(PRINT, 7, setting="compact", accepts=200000, says=None)
     check("a summary that fails after a refusal reports the refusal", r.returncode == 1 and r.refusals == 1
           and r.summaries == 1 and "couldn't compact: HTTP 400: no summary today" in r.stderr
           and r.stderr.rstrip().endswith("maximum context length is exceeded."), r)
@@ -237,7 +237,7 @@ with tempfile.TemporaryDirectory(prefix="sairen-headless-") as tmp, ThreadingHTT
     env["SAIREN_TRACE"] = "1"
     quirk = lambda body: (422, "application/json", json.dumps({"detail": [{
         "loc": ["body", "stream_options"], "msg": "Extra inputs are not permitted", "input": body}]}).encode()) if "stream_options" in body else None
-    r = sairen(PRINT, 1, does="echo hi", task=TASK + " Explain the context window.")
+    r = cinnamon(PRINT, 1, does="echo hi", task=TASK + " Explain the context window.")
     check("a refused stream_options that echoes the task is still dropped", r.returncode == 0
           and r.stdout == "FINAL-ANSWER\n" and r.refusals == 1 and "no longer fits" not in r.stderr, r)
     env["SAIREN_TRACE"] = "0"
@@ -251,32 +251,32 @@ with tempfile.TemporaryDirectory(prefix="sairen-headless-") as tmp, ThreadingHTT
             ("a per-minute 413", "chat", (413, "application/json",
              json.dumps({"error": {"code": "rate_limit_exceeded", "message": tpm}}).encode()))):
         quirk = lambda body: answer if len(requests) == 5 else None
-        r = sairen(PRINT, 7, protocol=protocol)
+        r = cinnamon(PRINT, 7, protocol=protocol)
         check(f"{name} never compacts", r.returncode == 1 and r.refusals == 1 and len(requests) == 6
               and "trimmed" not in r.last + r.stderr and "no longer fits" not in r.stderr, r)
     quirk = None
 
     long = TASK + "\n" + "z" * 40000 + "\nEND-MARK"
-    r = sairen(PRINT, 8, setting="compact", accepts=280000, task=long)
+    r = cinnamon(PRINT, 8, setting="compact", accepts=280000, task=long)
     check("after a refusal a long task is measured against the untrimmed conversation", r.returncode == 0
           and r.refusals == 1 and r.summaries == 1 and json.dumps(long)[1:-1] in r.last, r)
 
     # The refused size is well past the limit, so trimming only the older
     # output looks like enough and isn't.
     steps = [READ, "echo hi", "head -c 49000 /dev/zero | tr '\\0' x"]
-    sairen(PRINT, 3, setting="off", does=steps)
-    r = sairen(PRINT, 3, accepts=requests[2]["size"] + 2000, does=steps)
+    cinnamon(PRINT, 3, setting="off", does=steps)
+    r = cinnamon(PRINT, 3, accepts=requests[2]["size"] + 2000, does=steps)
     check("the one retry trims the newest output too", r.returncode == 0 and r.refusals == 1
           and r.summaries == 0 and valid(r), r)
 
-    r = sairen(PRINT, 1, setting="shake", accepts=45000)
+    r = cinnamon(PRINT, 1, setting="shake", accepts=45000)
     check("shake trims the only result after a refusal", r.returncode == 0 and r.refusals == 1
           and r.summaries == 0 and "trimmed" in r.last and valid(r), r)
 
     # A lower max_tokens is tried first, since that loses nothing.
     refusal = {"type": "error", "error": {"type": "invalid_request_error", "message": "input length and `max_tokens` exceed "
                "context limit: 190000 + 16384 > 200000, decrease input length or `max_tokens` and try again"}}
-    r = sairen(PRINT, 7, accepts=200000, protocol="anthropic")
+    r = cinnamon(PRINT, 7, accepts=200000, protocol="anthropic")
     check("Anthropic's input plus max_tokens refusal is recovered", r.returncode == 0 and r.stdout == "FINAL-ANSWER\n"
           and r.summaries == 0 and "no longer fits" in r.stderr and "TASK-MARK" in r.last, r)
     refusal = TOO_LONG
@@ -324,5 +324,5 @@ with tempfile.TemporaryDirectory(prefix="sairen-headless-") as tmp, ThreadingHTT
     check("a killed run takes its window lookup with it", began and ended, (began, ended))
     stall = 0
 
-    r = sairen(PRINT, 3, accepts=1000)
+    r = cinnamon(PRINT, 3, accepts=1000)
     check("a prompt that never fit isn't retried", r.returncode == 1 and len(requests) == 1, r)

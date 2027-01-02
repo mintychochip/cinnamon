@@ -1,14 +1,14 @@
 ---
 title: "Activity logs and privacy"
-description: "What Sairen records locally for tool calls and HTTP request attempts, how to turn tracing off, and how to replay or export runs offline."
+description: "What Cinnamon records locally for tool calls and HTTP request attempts, how to turn tracing off, and how to replay or export runs offline."
 ---
 
 <a id="tool-traces" className="command-anchor" />
 
-Sairen records local JSONL traces of tool calls and HTTP request attempts so you can inspect failures, timing, and wasted turns offline.
+Cinnamon records local JSONL traces of tool calls and HTTP request attempts so you can inspect failures, timing, and wasted turns offline.
 
 <Callout type="warn">
-  In v1, tool tracing is **on by default** while the format settles. Scripts, arguments, and tool output can contain secrets, and Sairen stores them locally on disk until you delete them.
+  In v1, tool tracing is **on by default** while the format settles. Scripts, arguments, and tool output can contain secrets, and Cinnamon stores them locally on disk until you delete them.
 </Callout>
 
 Disable tracing and usage recording for one run with `SAIREN_TRACE=0`, or globally with `cin settings set trace off`:
@@ -28,7 +28,7 @@ Each agent process that completes a tool call writes its own private (`0600`) JS
 
 Helpers inside an `execute` script do not receive separate tool records.
 
-Subagents write to separate files so parallel runs never interleave lines. Their records share the root `run_id` and point to the spawning call via `parent_id`. Logs stay local until you delete them; if Sairen cannot write a trace, it warns once on stderr and continues the run.
+Subagents write to separate files so parallel runs never interleave lines. Their records share the root `run_id` and point to the spawning call via `parent_id`. Logs stay local until you delete them; if Cinnamon cannot write a trace, it warns once on stderr and continues the run.
 
 ## Replaying a run
 
@@ -41,7 +41,7 @@ cin trace replay                # the latest run from this directory
 cin trace replay 3f2a91 --json  # one from the list
 ```
 
-`RUN` matches the start of a task ID (as printed by `cin trace list`) or a `run_id`, which covers everything that process did. Records written before Sairen stored directories appear only with `--all` and must be replayed by ID. Direct file calls and `search` are counted as scripts in the report.
+`RUN` matches the start of a task ID (as printed by `cin trace list`) or a `run_id`, which covers everything that process did. Records written before Cinnamon stored directories appear only with `--all` and must be replayed by ID. Direct file calls and `search` are counted as scripts in the report.
 
 ### Findings explained
 

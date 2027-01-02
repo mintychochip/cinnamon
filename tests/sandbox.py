@@ -507,7 +507,7 @@ with tempfile.TemporaryDirectory(dir=place, prefix='sairen-sandbox-') as tmp, \
               echo tried
             done; "$__sairen_exe" --version''')
         exe_after = binary.stat()
-        assert 'WROTE' not in text and 'tried' in text and 'sairen ' in text, text
+        assert 'WROTE' not in text and 'tried' in text and 'cinnamon ' in text, text
         assert (exe_before.st_mode, exe_before.st_mtime_ns, exe_before.st_ctime_ns) == (exe_after.st_mode, exe_after.st_mtime_ns, exe_after.st_ctime_ns)
         assert os.listxattr(binary) == xattrs
         section("the binary's metadata")
@@ -673,7 +673,7 @@ PY'''
             subprocess.run(['tmux', '-L', name, '-f', '/dev/null', 'new-session', '-d', 'sleep 60'], env=clean, check=True)
             text = boxed(f'''
                 tmux -S {short}/tmux-$UID/{name} run-shell 'touch {outside}/tmux' 2>/dev/null && echo RAN
-                tmux -L sairen new-session -d 'sleep 1; touch {outside}/tmux; touch late' 2>/dev/null; echo end''')
+                tmux -L cinnamon new-session -d 'sleep 1; touch {outside}/tmux; touch late' 2>/dev/null; echo end''')
             time.sleep(1.5)
             subprocess.run(['tmux', '-L', name, 'kill-server'], env=clean)
             assert 'RAN' not in text and not escaped('tmux') and not (project / 'late').exists(), text

@@ -23,15 +23,15 @@ STYLE = f"""Writing (readers scan; they don't read):
    - Keep every command, name, number and warning that is still true. Shorter must not mean less correct.
 
    Example. Too dense:
-     Sairen retries failed requests up to five times, honoring Retry-After when the provider sends one and otherwise backing off from 1 second up to 64, and gives up if the total wait would exceed 2 minutes, which you can change with `SAIREN_RETRIES`.
+     Cinnamon retries failed requests up to five times, honoring Retry-After when the provider sends one and otherwise backing off from 1 second up to 64, and gives up if the total wait would exceed 2 minutes, which you can change with `SAIREN_RETRIES`.
    Better:
-     Sairen retries a failed request up to five times. Change that with `SAIREN_RETRIES`.
+     Cinnamon retries a failed request up to five times. Change that with `SAIREN_RETRIES`.
 
      | Situation | Wait |
      | --- | --- |
      | The provider says how long | That long |
      | It doesn't | 1 second, doubling up to 64 |
-     | More than 2 minutes in total | Sairen gives up |"""
+     | More than 2 minutes in total | Cinnamon gives up |"""
 
 
 def _docs_outline(cfg: DocsConfig) -> str:

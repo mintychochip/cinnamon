@@ -131,7 +131,7 @@ const usage =
     \\
 ;
 
-const version_string = "sairen 1.0.0\n";
+const version_string = "cinnamon 1.0.1\n";
 
 const Options = struct {
     print: bool = false,
@@ -249,7 +249,7 @@ pub fn main(init: std.process.Init) !u8 {
             error.InvalidName => "a terminal name is 1 to 32 letters, digits, - or _",
             else => @errorName(e),
         };
-        try err.print("sairen: can't open the terminal: {s}\n", .{why});
+        try err.print("cinnamon: can't open the terminal: {s}\n", .{why});
         try err.flush();
         return 1;
     };
@@ -292,7 +292,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
         const path = if (tokens or as_json) Trace.statePath(arena, init.environ_map, "usage") catch |e| switch (e) {
             error.NoStateDirectory => {
-                try err.writeAll("sairen: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
+                try err.writeAll("cinnamon: no state directory; set HOME or an absolute XDG_STATE_HOME\n");
                 try err.flush();
                 return 1;
             },
@@ -371,7 +371,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var a = auth.Auth.init(init.gpa, arena, io, init.environ_map) catch |e| switch (e) {
         error.InvalidAuthFile => {
-            try err.writeAll("sairen: the credential file isn't valid JSON; fix or remove it\n");
+            try err.writeAll("cinnamon: the credential file isn't valid JSON; fix or remove it\n");
             try err.flush();
             return 1;
         },
@@ -466,7 +466,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (!try loadSettings(&saved, err)) return 1;
         return login.run(&a, &ui, command, options, &saved) catch |e| switch (e) {
             error.Auth => {
-                try err.print("sairen: {s}\n", .{a.message});
+                try err.print("cinnamon: {s}\n", .{a.message});
                 try err.flush();
                 return 1;
             },
@@ -508,7 +508,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (!eql(name, settings_mod.default_role)) {
             const role = saved.findRole(name) catch |e| switch (e) {
                 error.Settings => {
-                    try err.print("sairen: {s}\n", .{saved.message});
+                    try err.print("cinnamon: {s}\n", .{saved.message});
                     try err.flush();
                     return 1;
                 },
@@ -531,7 +531,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (!options.agent) return usageError(err, "--sairen-model is internal; use --model", .{});
         const model = options.agent_model orelse "";
         if (model.len == 0) {
-            try err.writeAll("sairen: m.agent --provider needs --model NAME; list them with \"$__sairen_exe\" models ID\n");
+            try err.writeAll("cinnamon: m.agent --provider needs --model NAME; list them with \"$__sairen_exe\" models ID\n");
             try err.flush();
             return 1;
         }
@@ -565,7 +565,7 @@ pub fn main(init: std.process.Init) !u8 {
     // An editor's `!` commands run even without tools.
     if (!options.no_tools or options.acp) if (try startSandbox(arena, io, init.environ_map, &options, &saved)) |why| {
         sandbox.finish(io);
-        try err.print("sairen: no commands can run, because the sandbox can't start: {s}\n", .{why});
+        try err.print("cinnamon: no commands can run, because the sandbox can't start: {s}\n", .{why});
         try err.flush();
         return 1;
     };
@@ -598,7 +598,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (interactive and !saved.trusts(store.cwd)) {
         if (!try @import("ui/trust.zig").confirm(init.gpa, screen, store.cwd)) return 1;
         saved.setTrust(store.cwd, true) catch |e| {
-            try err.print("sairen: {s}\n", .{if (e == error.Settings) saved.message else @errorName(e)});
+            try err.print("cinnamon: {s}\n", .{if (e == error.Settings) saved.message else @errorName(e)});
             try err.flush();
             return 1;
         };
@@ -610,12 +610,12 @@ pub fn main(init: std.process.Init) !u8 {
             return usageError(err, "--continue keeps the conversation's own model; change it with /model once it's open", .{});
         const latest = store.openLatest(arena) catch |e| {
             if (e == error.OutOfMemory) return e;
-            try err.print("sairen: can't list the saved conversations in {s} ({t})\n", .{ store.dir.?, e });
+            try err.print("cinnamon: can't list the saved conversations in {s} ({t})\n", .{ store.dir.?, e });
             try err.flush();
             return 1;
         };
         carried = latest orelse {
-            try err.writeAll("sairen: no saved conversation to continue in this directory\n");
+            try err.writeAll("cinnamon: no saved conversation to continue in this directory\n");
             try err.flush();
             return 1;
         };
@@ -624,7 +624,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (side != null) system_prompt = btw.system_prompt;
     if (options.system_file) |sf| {
         system_prompt = Io.Dir.cwd().readFileAlloc(io, sf, arena, .limited(max_system_file)) catch |e| {
-            try err.print("sairen: cannot read system file {s}: {t}\n", .{ sf, e });
+            try err.print("cinnamon: cannot read system file {s}: {t}\n", .{ sf, e });
             try err.flush();
             return 1;
         };
@@ -671,7 +671,7 @@ pub fn main(init: std.process.Init) !u8 {
             problem = a.message;
             break :signed_out auth.Config.signed_out;
         } else {
-            try err.print("sairen: {s}\n", .{a.message});
+            try err.print("cinnamon: {s}\n", .{a.message});
             if (a.mode_rejected and options.choice.mode == null and init.environ_map.get("SAIREN_MODE") == null)
                 try err.writeAll("The mode is saved; clear it with cin settings unset mode.\n");
             if (a.thinking_rejected and options.choice.thinking == null and init.environ_map.get("SAIREN_THINKING") == null)
@@ -779,7 +779,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer hedge_resolver.deinit();
     agent.hedge = .{ .context = &hedge_resolver, .after_ms = HedgeResolver.afterMs, .resolve = HedgeResolver.resolve };
     if (!interactive and !options.agent) if (agent.takeRulesNote()) |note| {
-        try err.print("sairen: {s}\n", .{note});
+        try err.print("cinnamon: {s}\n", .{note});
         try err.flush();
     };
 
@@ -813,7 +813,7 @@ pub fn main(init: std.process.Init) !u8 {
             .auth = &a,
             .agent = &agent,
             .w = out,
-            .version = std.mem.trim(u8, version_string["sairen ".len..], "\n"),
+            .version = std.mem.trim(u8, version_string["cinnamon ".len..], "\n"),
             .launch = reload.pin(&config),
             .children_arena = .init(init.gpa),
             .goal = .{ .gpa = init.gpa },
@@ -939,7 +939,7 @@ const HedgeResolver = struct {
             self.renewal = @import("config/settings_job.zig").Job.start(self.gpa, self.io, self.auth.env, &.{ "--sairen-renew", config.id }) catch null;
             if (self.renewal) |*job| job.closeInput(self.io);
         }
-        reason.* = "the fallback sign-in has expired, so sairen is renewing it in a child and won't race it until that's done";
+        reason.* = "the fallback sign-in has expired, so cinnamon is renewing it in a child and won't race it until that's done";
         return null;
     }
 };
@@ -1044,7 +1044,7 @@ fn serveLoop(gpa: std.mem.Allocator, io: Io, agent: *Agent, provider: *provider_
 fn loadSettings(saved: *Settings, err: *Io.Writer) !bool {
     saved.load() catch |e| switch (e) {
         error.Settings => {
-            try err.print("sairen: {s}\n", .{saved.message});
+            try err.print("cinnamon: {s}\n", .{saved.message});
             try err.flush();
             return false;
         },
@@ -1213,7 +1213,7 @@ fn missingLogin(err: *Io.Writer, arg: []const u8) !login.Options {
 }
 
 fn usageError(err: *Io.Writer, comptime fmt: []const u8, args: anytype) !u8 {
-    try err.print("sairen: " ++ fmt ++ "\nTry cin --help.\n", args);
+    try err.print("cinnamon: " ++ fmt ++ "\nTry cin --help.\n", args);
     try err.flush();
     return 2;
 }
@@ -1235,7 +1235,7 @@ fn runTheme(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Ma
             var hex: [7]u8 = undefined;
             if (checking) {
                 if (mismatch) {
-                    try err.print("sairen: polarity mismatch: {t} theme ({s}) on {t} terminal {s}\n", .{
+                    try err.print("cinnamon: polarity mismatch: {t} theme ({s}) on {t} terminal {s}\n", .{
                         theme.polarityOf(t.base),
                         t.name,
                         theme.polarityOf(bg_opt.?),
@@ -1245,7 +1245,7 @@ fn runTheme(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Ma
                     return 2;
                 }
                 if (!report.passesAA()) {
-                    try err.print("sairen: WCAG AA failed for {s}: {s} is {d:.2}:1 (need 4.5:1)\n", .{
+                    try err.print("cinnamon: WCAG AA failed for {s}: {s} is {d:.2}:1 (need 4.5:1)\n", .{
                         t.name,
                         report.worstName(),
                         report.worstRatio(),
@@ -1297,16 +1297,16 @@ fn runTheme(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Ma
         },
         .missing => {
             if (checking) {
-                try err.print("sairen: no custom theme at {s}\n", .{file_path});
+                try err.print("cinnamon: no custom theme at {s}\n", .{file_path});
                 try err.flush();
                 return 2;
             }
-            try out.print("No custom theme yet.\nFile: {s}\nRun /theme in sairen to build or vibe up your own.\n", .{file_path});
+            try out.print("No custom theme yet.\nFile: {s}\nRun /theme in cinnamon to build or vibe up your own.\n", .{file_path});
             try out.flush();
             return 0;
         },
         .invalid => |msg| {
-            try err.print("sairen: {s} ({s})\n", .{ msg, file_path });
+            try err.print("cinnamon: {s} ({s})\n", .{ msg, file_path });
             try err.flush();
             return 2;
         },

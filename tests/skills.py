@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The skills setting, checked against the requests sairen really sends."""
+"""The skills setting, checked against the requests cinnamon really sends."""
 import http.server
 import json
 import os
@@ -73,40 +73,40 @@ with tempfile.TemporaryDirectory(prefix="sairen-skills-") as tmp:
     env.update(HOME=str(tmp / "home"), SAIREN_CONFIG_DIR=str(config), XDG_STATE_HOME=str(tmp / "state"),
                TERM="xterm-256color", SAIREN_CLASSIFY="off")
 
-    def sairen(*args, **extra):
+    def cinnamon(*args, **extra):
         return subprocess.run([SAIREN, *args], cwd=project, env={**env, **extra}, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=20)
 
     def asked(**extra):
-        r = sairen("-p", "hi", **extra)
+        r = cinnamon("-p", "hi", **extra)
         assert r.returncode == 0, r.stderr
         return has(systems[-1])
 
     check("project skills are listed by default, personal ones aren't", asked() == (True, False), systems)
     check("SAIREN_SKILLS wins for one run", asked(SAIREN_SKILLS="all") == (True, True)
           and asked(SAIREN_SKILLS="off") == (False, False) and "skills" not in json.loads(settings.read_text()))
-    r = sairen("-p", "hi", SAIREN_SKILLS="personal")
+    r = cinnamon("-p", "hi", SAIREN_SKILLS="personal")
     check("a misspelled SAIREN_SKILLS is an error", r.returncode == 2 and "SAIREN_SKILLS" in r.stderr, r)
-    check("the saved choice applies", sairen("settings", "set", "skills", "all").returncode == 0
+    check("the saved choice applies", cinnamon("settings", "set", "skills", "all").returncode == 0
           and asked() == (True, True))
-    sairen("settings", "set", "skills", "off")
+    cinnamon("settings", "set", "skills", "off")
     check("off lists none", asked() == (False, False))
-    check("a wrong value is refused", sairen("settings", "set", "skills", "mine").returncode != 0)
-    sairen("settings", "unset", "skills")
-    check("unset returns to project", sairen("settings", "get", "skills").stdout == "project\n")
+    check("a wrong value is refused", cinnamon("settings", "set", "skills", "mine").returncode != 0)
+    cinnamon("settings", "unset", "skills")
+    check("unset returns to project", cinnamon("settings", "get", "skills").stdout == "project\n")
 
     strict = project / ".agents/skills/strict"
     strict.mkdir()
     (strict / "SKILL.md").write_text("---\nroles: [review]\ndescription: review only\n---\nBODY OF strict\n")
 
     def strict_listed(*args):
-        r = sairen(*args, "-p", "hi")
+        r = cinnamon(*args, "-p", "hi")
         assert r.returncode == 0, r.stderr
         assert has(systems[-1]) == (True, False)
         return "- strict: review only" in systems[-1]
 
-    sairen("settings", "role", "set", "review", "m")
-    sairen("settings", "role", "set", "scout", "m")
+    cinnamon("settings", "role", "set", "review", "m")
+    cinnamon("settings", "role", "set", "scout", "m")
     check("a skill for one role reaches only that role", strict_listed("--sairen-agent", "--sairen-role", "review")
           and not strict_listed("--sairen-agent", "--sairen-role", "scout")
           and not strict_listed("--sairen-agent") and not strict_listed(), systems)

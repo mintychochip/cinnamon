@@ -356,7 +356,7 @@ pub const Output = struct {
         if (o.mode == .tty or o.mode == .acp) {
             o.emit(.{ .notice = text }) catch {};
         } else {
-            o.err.print("sairen: {s}\n", .{text}) catch {};
+            o.err.print("cinnamon: {s}\n", .{text}) catch {};
             o.err.flush() catch {};
         }
     }
@@ -421,11 +421,11 @@ pub const Output = struct {
             },
             .notice => |m| {
                 try o.endLine();
-                try o.err.print("sairen: {s}\n", .{m});
+                try o.err.print("cinnamon: {s}\n", .{m});
             },
             .@"error" => |m| {
                 try o.endLine();
-                try o.err.writeAll("sairen: ");
+                try o.err.writeAll("cinnamon: ");
                 try printable(o.err, m);
                 try o.err.writeByte('\n');
             },
@@ -486,7 +486,7 @@ pub const Output = struct {
             .plan => {},
             .notice => |m| o.answer.print(o.allocator, "\n[{s}]", .{m}) catch return error.WriteFailed,
             .@"error" => |m| {
-                try o.err.writeAll("sairen: ");
+                try o.err.writeAll("cinnamon: ");
                 try printable(o.err, m);
                 try o.err.writeByte('\n');
             },
@@ -1040,10 +1040,10 @@ pub const Output = struct {
         list.idle += 1;
         if (list.idle < 2 or !std.math.isPowerOfTwo(list.idle)) return null;
         const at = list.focus();
-        if (list.branched()) return try std.fmt.allocPrint(arena, "\n[sairen: the task list still shows {d}/{d} done, with \"{s}\" {s}. If that changed, put m.todo N, m.todo done N or m.todo done in your next script; don't spend a turn only on this.]", .{
+        if (list.branched()) return try std.fmt.allocPrint(arena, "\n[cinnamon: the task list still shows {d}/{d} done, with \"{s}\" {s}. If that changed, put m.todo N, m.todo done N or m.todo done in your next script; don't spend a turn only on this.]", .{
             list.doneCount(), list.count, list.items[at].slice(), if (list.active != 0) "in progress" else "ready to start",
         });
-        return try std.fmt.allocPrint(arena, "\n[sairen: the task list still shows {d}/{d}, \"{s}\". If that step is finished, put m.todo N or m.todo done in your next script; don't spend a turn only on this.]", .{
+        return try std.fmt.allocPrint(arena, "\n[cinnamon: the task list still shows {d}/{d}, \"{s}\". If that step is finished, put m.todo N or m.todo done in your next script; don't spend a turn only on this.]", .{
             at + 1, list.count, list.items[at].slice(),
         });
     }
@@ -9116,7 +9116,7 @@ test "storage warnings stay on stderr outside the terminal" {
         defer o.deinit();
         o.warn("usage not saved ({t})", .{error.AccessDenied});
         try testing.expectEqualStrings("", out.buffered());
-        try testing.expectEqualStrings("sairen: usage not saved (AccessDenied)\n", err.buffered());
+        try testing.expectEqualStrings("cinnamon: usage not saved (AccessDenied)\n", err.buffered());
     }
 }
 

@@ -379,13 +379,23 @@ fn configureSliceLocked(io: Io, env: ?*const Env, slice_dir: ?Str) void {
     slice_configured = true;
 }
 
+fn userBusAvailable(io: Io, env: ?*const Env) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = if (getEnv(env, "XDG_RUNTIME_DIR")) |runtime|
+        std.fmt.bufPrint(&buf, "{s}/bus", .{runtime}) catch return false
+    else
+        std.fmt.bufPrint(&buf, "/run/user/{d}/bus", .{platform.linux.getuid()}) catch return false;
+    Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
 /// Wrap an independent long-lived daemon (such as `tmux -L sairen`) so it
 /// starts in its own scope directly under `app-sairen.slice`, outside any
 /// ephemeral `cmd-*` cgroup that gets killed when a script finishes.
 pub fn wrapSliceArgv(arena: Allocator, io: Io, env: ?*const Env, argv: []const Str) ![]const Str {
     if (platform.is_macos or builtin.is_test or sandbox.inside(io) != null) return argv;
     const cfg = configFromEnv(env);
-    if (!cfg.enabled) return argv;
+    if (!cfg.enabled or !userBusAvailable(io, env)) return argv;
     const systemd_run = findSystemdRun(io) orelse return argv;
     ensureSlice(io, env);
     var out: std.ArrayList(Str) = .empty;
@@ -841,7 +851,7 @@ pub fn formatFooter(arena: Allocator, outcome: Outcome) !Str {
         ),
         .aggregate => std.fmt.allocPrint(
             arena,
-            "[killed: shared sairen memory ceiling exceeded (peak {d} MiB); reduce concurrent builds/sessions or raise SAIREN_TOTAL_MEMORY_LIMIT]",
+            "[killed: shared cinnamon memory ceiling exceeded (peak {d} MiB); reduce concurrent builds/sessions or raise SAIREN_TOTAL_MEMORY_LIMIT]",
             .{peak_mib},
         ),
         .cgroup, .watchdog => std.fmt.allocPrint(
@@ -1039,7 +1049,7 @@ test "parseMemoryEvents and formatFooter report per-command, aggregate, and host
         .source = .aggregate,
     });
     defer a.free(agg);
-    try std.testing.expect(std.mem.find(u8, agg, "shared sairen memory ceiling") != null);
+    try std.testing.expect(std.mem.find(u8, agg, "shared cinnamon memory ceiling") != null);
     try std.testing.expect(std.mem.find(u8, agg, "SAIREN_TOTAL_MEMORY_LIMIT") != null);
 
     const hp = try formatFooter(a, .{

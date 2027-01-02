@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="590" viewBox="0 0 760 590" role="img" aria-labelledby="title desc">
   <title id="title">Tool dispatch and execution paths</title>
-  <desc id="desc">Model calls are parsed and dispatched to native file tools, execute scripts, or the tool catalog. Scripts use Bash and helpers, with optional Bubblewrap sandboxing for commands and fresh Sairen processes for subagents.</desc>
+  <desc id="desc">Model calls are parsed and dispatched to native file tools, execute scripts, or the tool catalog. Scripts use Bash and helpers, with optional Bubblewrap sandboxing for commands and fresh Cinnamon processes for subagents.</desc>
   <style>
     :root { color-scheme: light dark; }
     .box { fill: light-dark(#f1f1ed, #1e2022); stroke: light-dark(#c9c9c2, #42464b); stroke-width: 1.5; }

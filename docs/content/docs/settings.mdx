@@ -1,11 +1,11 @@
 ---
 title: "Settings"
-description: "Configure models, themes, compaction, spending limits, roles, hedging, tool classification, and decision models in Sairen."
+description: "Configure models, themes, compaction, spending limits, roles, hedging, tool classification, and decision models in Cinnamon."
 ---
 
 <a id="settings" className="command-anchor" />
 
-Configure Sairen interactively with `/model` and `/settings`, or from the shell with `cin settings`. Most settings persist in `settings.json`, and selected options can be overridden for a single run with flags or environment variables.
+Configure Cinnamon interactively with `/model` and `/settings`, or from the shell with `cin settings`. Most settings persist in `settings.json`, and selected options can be overridden for a single run with flags or environment variables.
 
 ## Where settings live
 
@@ -28,7 +28,7 @@ Configure Sairen interactively with `/model` and `/settings`, or from the shell 
 
 ## Choose a model
 
-`/model` opens the picker for `default`, the model Sairen starts on. Press **Tab** to cycle through three categories without losing the LLM catalog or your filter:
+`/model` opens the picker for `default`, the model Cinnamon starts on. Press **Tab** to cycle through three categories without losing the LLM catalog or your filter:
 
 - **LLM:** Groups all models by signed-in provider and custom endpoint. Pick a model to switch providers without signing in again. With multiple providers, use **←/→** to switch between **All** and individual providers. Type words in any order to filter.
 - **Decision** (`/model decision`): Choose `auto`, a listed OpenCode Go model, `laya`, `typesafe`, `openrouter/typesafe/jev-1.16`, `Custom…` (System One URL or model ID), or `off`, then press **Enter**. `auto` uses OpenCode Go's `jev-1.16` when signed in. Without a [decision model](./settings.mdx#decision-models), role judging falls back to a word list and `m.decide` has no model to call.
@@ -66,7 +66,7 @@ With `shake` or `off`, the window can fill up; manual commands still work. Chang
 
 This setting also covers `-p`, `--json`, and subagents. They look up the model's window in the background once a conversation passes about 16k tokens, so short runs send no extra request.
 
-If a provider rejects a request as too long, Sairen trims all tool output, summarizes if that isn't enough (`shake` never summarizes), and retries once. The task stays verbatim up to 8 KiB, or a quarter of the conversation up to 64 KiB; a longer task keeps its start and end. Notices go to stderr, or to a `notice` event with `--json`. Headless runs save no full conversation for `/resume`.
+If a provider rejects a request as too long, Cinnamon trims all tool output, summarizes if that isn't enough (`shake` never summarizes), and retries once. The task stays verbatim up to 8 KiB, or a quarter of the conversation up to 64 KiB; a longer task keeps its start and end. Notices go to stderr, or to a `notice` event with `--json`. Headless runs save no full conversation for `/resume`.
 
 ## Skills
 
@@ -114,9 +114,9 @@ Open **Token stats** in `/settings` to toggle input, output, rate, file headers,
 
 ## Desktop notifications
 
-If you switch to another window, Sairen sends a desktop notification when at least ten seconds of work finishes, or as soon as a script asks you a question: `sairen: finished in 2m 10s`, with the project directory's name. A `/goal`, an `/autoresearch`, or a run of queued prompts sends one notification at its end; work you stop yourself sends none.
+If you switch to another window, Cinnamon sends a desktop notification when at least ten seconds of work finishes, or as soon as a script asks you a question: `cinnamon: finished in 2m 10s`, with the project directory's name. A `/goal`, an `/autoresearch`, or a run of queued prompts sends one notification at its end; work you stop yourself sends none.
 
-Notifications travel through the terminal, so they work over SSH, provided your terminal reports focus (otherwise Sairen stays quiet):
+Notifications travel through the terminal, so they work over SSH, provided your terminal reports focus (otherwise Cinnamon stays quiet):
 
 - **kitty, Ghostty, WezTerm, iTerm2, Warp, foot, and urxvt:** desktop notification.
 - **Other terminals:** notification plus a terminal bell.
@@ -181,7 +181,7 @@ Choosing a provider or endpoint for one run inherits nothing saved, including th
 
 There is no limit by default. One total covers the entire run: every reply, compaction summary, and subagent across any workspace, attempt, fork, background job, or `m.term` terminal. It works with tracing off. A subagent cannot raise the limit, though a `cin` started by a script can set a smaller one with the same flags. As with everything a script does, this is bookkeeping rather than a sandbox.
 
-Sairen checks the total before each request. **A request already in flight can go past the limit**, and so can one from each subagent running at the time, because its size is known only when it ends. Nothing is killed: a script runs to completion, and any `m.agent` or `m.web_search` it starts afterward fails.
+Cinnamon checks the total before each request. **A request already in flight can go past the limit**, and so can one from each subagent running at the time, because its size is known only when it ends. Nothing is killed: a script runs to completion, and any `m.agent` or `m.web_search` it starts afterward fails.
 
 - **Exit status 3:** the limit blocked the next headless request. A message shows what the run used.
 - **Exit status 0:** the final answer itself went over the limit, and you still receive the answer.
@@ -198,7 +198,7 @@ Some usage still goes uncounted: a request whose process is killed outright (as 
 
 The running total is a small file in `/tmp`. The last process using it removes it, and if all of them were killed, the next start with a limit cleans it up.
 
-A cost limit needs a known price, and Sairen never guesses one. Only OpenRouter and OpenCode Go list prices and report what each reply cost (Go uses its list cost, since a reply inside the allowance charges nothing). Anywhere else, `--limit-cost` is refused before the first request—use `--limit-tokens` there. Under a cost limit, a subagent on a model without a known price is also refused.
+A cost limit needs a known price, and Cinnamon never guesses one. Only OpenRouter and OpenCode Go list prices and report what each reply cost (Go uses its list cost, since a reply inside the allowance charges nothing). Anywhere else, `--limit-cost` is refused before the first request—use `--limit-tokens` there. Under a cost limit, a subagent on a model without a known price is also refused.
 
 - Model-backed web searches count toward tokens, not dollars.
 - `m.decide` counts toward neither.
@@ -207,7 +207,7 @@ A cost limit needs a known price, and Sairen never guesses one. Only OpenRouter 
 
 ## Model roles
 
-`default` is what Sairen starts on. Every other role names a model for one kind of delegated work so a subagent can run on something cheaper or stronger than its parent. Four built-in roles come with instructions and automatically picked models:
+`default` is what Cinnamon starts on. Every other role names a model for one kind of delegated work so a subagent can run on something cheaper or stronger than its parent. Four built-in roles come with instructions and automatically picked models:
 
 - `task` for small edits
 - `designer` for user interfaces
@@ -233,25 +233,25 @@ In a session, press **Tab** in `/model`, or open `/model roles` (or the legacy `
 
 To add another role, give it a name and description, then change its model, instructions, thinking, or mode, or remove it. Every role shares the same model picker across all signed-in providers: **←/→** switches provider, typing filters by words in any order, and role names already using a model appear beside it.
 
-`default` has no `auto` option, because `auto` picks delegated work and falls back to the parent when nothing suits—it cannot be the model Sairen starts on. Selecting `auto` for another role on a provider's tab restricts the pick to that provider.
+`default` has no `auto` option, because `auto` picks delegated work and falls back to the parent when nothing suits—it cannot be the model Cinnamon starts on. Selecting `auto` for another role on a provider's tab restricts the pick to that provider.
 
 Changes to `default` apply on the next start; other role changes apply to the next subagent. The model hears about new roles in the next conversation, or immediately if this one hasn't started yet.
 
 ## Automatic role selection
 
-Omit the model and Sairen picks one from what the role says it does:
+Omit the model and Cinnamon picks one from what the role says it does:
 
 ```bash
 cin settings role set task --prompt "Small, well-specified edits. Be quick."
 ```
 
-Sairen first judges whether the work is light or requires careful reasoning. The configured decision model makes that call from the role's description (or its prompt)—OpenCode Go's `jev-1.16` when signed in—and a word list takes over when there is no decision model or it is unsure.
+Cinnamon first judges whether the work is light or requires careful reasoning. The configured decision model makes that call from the role's description (or its prompt)—OpenCode Go's `jev-1.16` when signed in—and a word list takes over when there is no decision model or it is unsure.
 
-Then Sairen ranks every model listed by your signed-in providers by name: size words such as `Haiku`, `Flash`, or `Opus`, parameter counts, and version numbers. Light work picks a small model and the rest pick a large one, preferring your current provider when it has one that fits. Ranking names is local; judging the role can use decision-model tokens. Names Sairen doesn't recognize count as medium-sized.
+Then Cinnamon ranks every model listed by your signed-in providers by name: size words such as `Haiku`, `Flash`, or `Opus`, parameter counts, and version numbers. Light work picks a small model and the rest pick a large one, preferring your current provider when it has one that fits. Ranking names is local; judging the role can use decision-model tokens. Names Cinnamon doesn't recognize count as medium-sized.
 
 A ranking is cached for a day when judged by a decision model and an hour when judged by the word list, or until the role or your providers change. An incomplete catalog reduces that to five minutes.
 
-With multiple candidates, Sairen chooses the first whose plan is under 80% used, or the least used if all are at or above 80%. It checks fresh plan data for Claude, ChatGPT, Antigravity, and OpenCode Go; providers without fresh data count as having room. `cin watch` shows how the pick was made. If no listed model suits, the subagent runs on its parent's model and its row says so. Pass `--provider` to restrict the choice to one provider.
+With multiple candidates, Cinnamon chooses the first whose plan is under 80% used, or the least used if all are at or above 80%. It checks fresh plan data for Claude, ChatGPT, Antigravity, and OpenCode Go; providers without fresh data count as having room. `cin watch` shows how the pick was made. If no listed model suits, the subagent runs on its parent's model and its row says so. Pass `--provider` to restrict the choice to one provider.
 
 ## Role instructions and overrides
 
@@ -270,11 +270,11 @@ To try a model once without saving a role, the model runs `m.agent --provider ch
 
 `m.agent --thinking LEVEL` overrides the thinking level for one subagent—also how an `auto` role gets a level, since saving one requires a fixed model.
 
-New roles reach the system prompt the next time Sairen starts. When every other role is turned off, the prompt doesn't mention roles.
+New roles reach the system prompt the next time Cinnamon starts. When every other role is turned off, the prompt doesn't mention roles.
 
 ## Hedging a slow first token
 
-Hedging is **off by default**, because it spends money to save time. When a request hasn't produced its first token within a threshold, Sairen sends the same request to a fallback model too, keeps whichever answers first, and cancels the other. Both requests genuinely run at once, so a primary that wakes up a moment later still keeps the turn.
+Hedging is **off by default**, because it spends money to save time. When a request hasn't produced its first token within a threshold, Cinnamon sends the same request to a fallback model too, keeps whichever answers first, and cancels the other. Both requests genuinely run at once, so a primary that wakes up a moment later still keeps the turn.
 
 To use a fixed Groq model as the fallback:
 
@@ -286,7 +286,7 @@ cin settings set hedge on
 
 Optional: `cin settings set hedge-after 8s` restores the default threshold.
 
-The fallback is a [model role](./settings.mdx#model-roles), so it carries its own provider, mode, and thinking (a role without `--provider` runs on the endpoint already in use). It needs a fixed model rather than `auto`, and both settings must be present: the switch alone does nothing, and neither does a role nobody enabled. These are shell settings, like spending limits, read when Sairen starts.
+The fallback is a [model role](./settings.mdx#model-roles), so it carries its own provider, mode, and thinking (a role without `--provider` runs on the endpoint already in use). It needs a fixed model rather than `auto`, and both settings must be present: the switch alone does nothing, and neither does a role nobody enabled. These are shell settings, like spending limits, read when Cinnamon starts.
 
 Text, reasoning, and tool calls all count as a first token; bookkeeping such as Anthropic's `message_start` does not, since a queued request sends that immediately and then stalls. The race ends at the first token—after that, the model is working and a second stream cannot be merged. A request that answers promptly pays nothing extra, because the fallback isn't resolved until the threshold passes, and the primary keeps its pooled connection either way.
 
@@ -302,21 +302,21 @@ The winner streams live in the terminal, over `cin acp`, in `-p` and `--json`, a
 
 ## When hedging doesn't apply
 
-- **Another protocol:** The conversation is formatted for `chat`, `anthropic`, or `responses`; moving between them is what `/model` does between turns, as text. With Anthropic, both requests must also use the same sign-in method (OAuth or API key). Sairen warns once about an incompatible fallback and skips racing the same model at the same endpoint.
+- **Another protocol:** The conversation is formatted for `chat`, `anthropic`, or `responses`; moving between them is what `/model` does between turns, as text. With Anthropic, both requests must also use the same sign-in method (OAuth or API key). Cinnamon warns once about an incompatible fallback and skips racing the same model at the same endpoint.
 - **Native clients:** Muse Code, Antigravity, and Mistral Vibe on either side, because they run their own clients.
 - **Connection setup:** The socket wait catches every later stall (including waiting for headers), but a connect or TLS handshake that never finishes still waits for the operating system.
 - **A refusal on its own:** [Rate limits](./providers.mdx#rate-limits) still back off and resend, though a fallback already running when the primary fails before a first token gets to finish the job.
-- **An expired fallback sign-in (for that request):** Renewing a token can wait on a lock and then a token server, so Sairen never does it inside a stalled request. It renews the fallback in a child process instead and races it once renewal finishes.
+- **An expired fallback sign-in (for that request):** Renewing a token can wait on a lock and then a token server, so Cinnamon never does it inside a stalled request. It renews the fallback in a child process instead and races it once renewal finishes.
 
 ## Watching it happen
 
 Run `cin watch` to open the live dashboard in your browser, or `cin watch --no-open` to print its address instead.
 
-It shows each subagent as it runs—how its role was judged, the ranked models and winning pick, then its commands and result—plus every `m.decide` answer with its probabilities. Leave it running while using Sairen in another terminal; it observes every session sharing its state directory from the moment it starts. It listens on localhost only at an address with a random token, and keeps everything in memory.
+It shows each subagent as it runs—how its role was judged, the ranked models and winning pick, then its commands and result—plus every `m.decide` answer with its probabilities. Leave it running while using Cinnamon in another terminal; it observes every session sharing its state directory from the moment it starts. It listens on localhost only at an address with a random token, and keeps everything in memory.
 
 ## Tool classification
 
-In interactive chat, hovering or clicking any `Execute` row opens its full script, summary, and output tail with no extra setup or model calls. A separate headless `sairen --serve` process also labels each `Execute` call when it starts and summarizes its outcome when it finishes. That is on by default using the session's active model (following `/model` switches and custom endpoints). `/settings` lists it as **Tool classifier** (searchable as `classify`), and that row's toggle turns it off or on for the running session immediately.
+In interactive chat, hovering or clicking any `Execute` row opens its full script, summary, and output tail with no extra setup or model calls. A separate headless `cin --serve` process also labels each `Execute` call when it starts and summarizes its outcome when it finishes. That is on by default using the session's active model (following `/model` switches and custom endpoints). `/settings` lists it as **Tool classifier** (searchable as `classify`), and that row's toggle turns it off or on for the running session immediately.
 
 To label with a cheaper model, set its provider and model:
 
@@ -327,7 +327,7 @@ cin settings set classify-model MODEL
 
 To disable classification by default, run `cin settings set classify off`.
 
-Muse Code, Antigravity, and Mistral Vibe cannot run the classifier. On those sessions, unless you've set `classify-provider`, Sairen tries a signed-in chat provider instead—starting with OpenCode Go, then Groq. This can send script excerpts and output tails to a different provider; set `classify-provider` to pick one explicitly, or turn classification off. If no compatible provider is available or the classifier fails repeatedly, it stops with a notice.
+Muse Code, Antigravity, and Mistral Vibe cannot run the classifier. On those sessions, unless you've set `classify-provider`, Cinnamon tries a signed-in chat provider instead—starting with OpenCode Go, then Groq. This can send script excerpts and output tails to a different provider; set `classify-provider` to pick one explicitly, or turn classification off. If no compatible provider is available or the classifier fails repeatedly, it stops with a notice.
 
 `SAIREN_CLASSIFY`, `SAIREN_CLASSIFY_PROVIDER`, and `SAIREN_CLASSIFY_MODEL` override the saved values for a single run. Setting either provider or model in the environment also enables classification unless `SAIREN_CLASSIFY` explicitly turns it off.
 
@@ -335,7 +335,7 @@ Muse Code, Antigravity, and Mistral Vibe cannot run the classifier. On those ses
 
 Decision ("System One") models such as Jev and Laya answer a typed question with a pick and its probability instead of prose. Choose one in `/model` under **Decision** (`/model decision`, or `/settings decider`).
 
-By default (`auto`), Sairen uses OpenCode Go's `jev-1.16` when you're signed in to OpenCode Go—to judge model roles and to give scripts `m.decide`, so the model can sort or branch without spending a turn. Without one, roles fall back to the word list and `m.decide` is not offered. A local `laya-serve` is no longer probed automatically.
+By default (`auto`), Cinnamon uses OpenCode Go's `jev-1.16` when you're signed in to OpenCode Go—to judge model roles and to give scripts `m.decide`, so the model can sort or branch without spending a turn. Without one, roles fall back to the word list and `m.decide` is not offered. A local `laya-serve` is no longer probed automatically.
 
 From the shell, run `cin settings set decider VALUE` with one of these values:
 
@@ -362,7 +362,7 @@ Without options it answers yes or no; `--score` rates against ordered levels. It
 - `LAYA_API_BASE` and `LAYA_API_KEY` point at and unlock an explicitly named Laya server.
 - `SAIREN_DECIDER_API_KEY` is the key for a custom URL.
 
-**What the service receives:** the text you ask about. Goal evidence reviews send criteria and shell-expanded check arguments, and the browser shortlist sends redacted candidate text. Jev reads up to its 64k context; a smaller model such as Laya reads about 512 tokens (and Sairen says when it truncates the rest). For roles it judges only the kind of work—it judges text well, not model names.
+**What the service receives:** the text you ask about. Goal evidence reviews send criteria and shell-expanded check arguments, and the browser shortlist sends redacted candidate text. Jev reads up to its 64k context; a smaller model such as Laya reads about 512 tokens (and Cinnamon says when it truncates the rest). For roles it judges only the kind of work—it judges text well, not model names.
 
 ## Settings file
 

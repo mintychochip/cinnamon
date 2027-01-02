@@ -56,7 +56,7 @@ function mark(tabId, state, at) {
 // Navigating clears a tab's badge, so renewing the mark renews that too.
 function badge(tabId, on) {
   chrome.action.setBadgeText({ tabId, text: on ? 'ON' : '' }).catch(() => {});
-  chrome.action.setTitle({ tabId, title: on ? 'Sairen controls this tab. Click to take it back' : '' }).catch(() => {});
+  chrome.action.setTitle({ tabId, title: on ? 'Cinnamon controls this tab. Click to take it back' : '' }).catch(() => {});
   if (on) chrome.action.setBadgeBackgroundColor({ tabId, color: '#b5541c' }).catch(() => {});
 }
 function busy(tabId, op) {
@@ -154,7 +154,7 @@ async function goBack(tabId) {
 chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
   const tab = driven.get(tabId);
   if (!tab) return;
-  if (reason !== 'target_closed') return forget(tabId, reason === 'canceled_by_user' ? 'the user took it back' : `the browser detached sairen from it: ${reason}`);
+  if (reason !== 'target_closed') return forget(tabId, reason === 'canceled_by_user' ? 'the user took it back' : `the browser detached cinnamon from it: ${reason}`);
   tab.dropped = true;
   tab.worlds.clear(); tab.sessions.clear(); tab.focus = undefined;
 });
@@ -180,7 +180,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
   if (method === 'Page.javascriptDialogOpening') {
     // An open dialog freezes the page. Saying no to a question is the safe answer.
     const accept = params.type === 'alert' || params.type === 'beforeunload';
-    tab.note = `The page showed ${params.type} "${params.message.slice(0, 300)}"; sairen ${accept ? 'accepted' : 'dismissed'} it.`;
+    tab.note = `The page showed ${params.type} "${params.message.slice(0, 300)}"; cinnamon ${accept ? 'accepted' : 'dismissed'} it.`;
     void cdp(tabId, 'Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => {});
   }
 });
@@ -281,7 +281,7 @@ function webURL(value) {
 
 function notDriven(owner, tabId) {
   const [id, lost] = [...gone].findLast(([id, tab]) => tabId === undefined ? tab.agents.includes(owner) : id === tabId) ?? [];
-  return new Error(`no such driven tab${lost ? ` (tab ${id}: ${lost.why})` : ''}; use m.browser open URL, or ask the user to click the sairen button on theirs`);
+  return new Error(`no such driven tab${lost ? ` (tab ${id}: ${lost.why})` : ''}; use m.browser open URL, or ask the user to click the cinnamon button on theirs`);
 }
 const KEYS = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, PageUp: 33, PageDown: 34, Home: 36, End: 35 };
 const COUNT = { open: 1, tabs: 0, read: 0, nread: 0, shortlist: 1, changes: 0, click: 1, click_in: 2, type: 2, type_in: 3, capture: 1, capture_in: 2, key: 1, wait: 1, shot: 1, eval: 1, back: 0, close: 0 };
@@ -388,7 +388,7 @@ async function run(args) {
   const inside = within === undefined ? '' : ` in "${within}"`;
   if (op === 'tabs') {
     const list = (await Promise.all([...driven.keys()].map(id => chrome.tabs.get(id).catch(() => null)))).filter(Boolean);
-    return { text: list.map(t => `${t.id}${t.id === tabId ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the sairen button on theirs' };
+    return { text: list.map(t => `${t.id}${t.id === tabId ? ' (current)' : ''}: ${t.title} ${t.url}`).join('\n') || 'no tabs; open one, or ask the user to click the cinnamon button on theirs' };
   }
   if (op === 'open') {
     // Without an owner there's no tab to go on in, so it gets a new one.

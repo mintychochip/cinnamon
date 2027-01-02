@@ -41,7 +41,7 @@ const scratch_keep_bytes = 64 * 1024;
 const body_keep_bytes = 64 * 1024;
 
 const preamble =
-    \\You are sairen, a coding agent working in the user's terminal.
+    \\You are cinnamon, a coding agent working in the user's terminal.
     \\Look at the relevant code before changing it. Prefer edit over write for existing files. Check your work when a quick check exists. For a bug fix, reproduce it with a failing test first when practical, then fix it and run that same test.
     \\Let the request set how far you go. Do what it needs without asking, but before anything that reaches beyond the local work or is hard to undo, have the user's go-ahead for that step; approval covers what it was given for, not later work. Otherwise finish locally, show the result and offer the next step.
     \\When the scope is unclear, first say in your own words what you think the user wants and where you will stop, then carry on with that reading. Ask instead only when a wrong guess would be costly or hard to undo.
@@ -474,7 +474,7 @@ pub const Agent = struct {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const why = rules_mod.reason(err);
             if (a.project == null) {
-                try a.out.err.print("sairen: can't read {s}: {s}\n", .{ failed, why });
+                try a.out.err.print("cinnamon: can't read {s}: {s}\n", .{ failed, why });
                 try a.out.err.flush();
                 return error.BadRules;
             }
@@ -488,7 +488,7 @@ pub const Agent = struct {
         if (rules.unread.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, can't be read: {s}", .{try std.mem.join(arena, ", ", rules.unread)}));
         if (rules.untrusted.len > 0)
-            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run cin settings trust add in its folder, then start sairen again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
+            try notes.append(arena, try std.fmt.allocPrint(arena, "Left out, folder not trusted: {s} (to use it, run cin settings trust add in its folder, then start cinnamon again)", .{try std.mem.join(arena, ", ", rules.untrusted)}));
         const skills: skills_mod.Set = if (a.skills == .off) .{} else try skills_mod.load(arena, a.io, cwd, if (a.skills == .all) a.skills_dirs else &.{}, a.trust, a.role.name);
         if (skills.skipped.len > 0)
             try notes.append(arena, try std.fmt.allocPrint(arena, "Skills left out: {s}", .{try std.mem.join(arena, ", ", skills.skipped)}));
@@ -1024,7 +1024,7 @@ pub const Agent = struct {
             if (results.items.len != 0 and !interrupt.requested()) {
                 const last = &results.items[results.items.len - 1];
                 if (checklist_closed and a.planning.plans_this_turn > 0) if (a.planning.current) |plan| {
-                    if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[sairen: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
+                    if (plan.verify.len <= 512) last.text = try std.mem.concat(arena, u8, &.{ last.text, "\n[cinnamon: compare the actual result with the original request before claiming completion. Report any gaps. Planned verification: ", plan.verify, "]" });
                 };
                 // A failed script already has the model's attention, and an
                 // active goal or a check-only turn has its own gate.
@@ -1559,7 +1559,7 @@ pub const Agent = struct {
 
     fn askClient(a: *Agent, arena: Allocator, session: ?[]const u8, prompt: []const u8, images: []const []const u8, result: *muse.Result) !void {
         if (@import("../tools/sandbox.zig").active != null) {
-            result.failure = "this client runs its own commands, which sairen can't sandbox; choose another provider or start with --no-sandbox";
+            result.failure = "this client runs its own commands, which cinnamon can't sandbox; choose another provider or start with --no-sandbox";
             return;
         }
         const agent_id = if (a.inbox) |box| box.id else "";
@@ -1784,7 +1784,7 @@ pub const Agent = struct {
                 // between protocols is what /model does between turns, as
                 // text, which isn't something to do quietly mid-request.
                 if (isClient(config.id)) {
-                    a.noHedge("the fallback runs its own client, so sairen can't race it");
+                    a.noHedge("the fallback runs its own client, so cinnamon can't race it");
                     return null;
                 }
                 if (config.protocol != a.config.protocol) {

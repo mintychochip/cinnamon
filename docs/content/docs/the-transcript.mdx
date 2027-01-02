@@ -1,15 +1,15 @@
 ---
 title: "Understand the screen"
-description: "How Sairen renders replies, diffs, tool rows, diagrams, file previews, links, and mouse selection in the terminal."
+description: "How Cinnamon renders replies, diffs, tool rows, diagrams, file previews, links, and mouse selection in the terminal."
 ---
 
 <a id="the-transcript" className="command-anchor" />
 
-Sairen renders replies, diffs, and tool activity in a structured terminal layout designed to stay compact and easy to scan.
+Cinnamon renders replies, diffs, and tool activity in a structured terminal layout designed to stay compact and easy to scan.
 
 ## Reading changes
 
-Replies sit one small step off your terminal's own background, with a clear gap above each heading. Sairen asks the terminal for that colour once at startup so the shade keeps its tint; without an answer, or without `COLORTERM=truecolor`, replies stay plain.
+Replies sit one small step off your terminal's own background, with a clear gap above each heading. Cinnamon asks the terminal for that colour once at startup so the shade keeps its tint; without an answer, or without `COLORTERM=truecolor`, replies stay plain.
 
 Edits and writes highlight added lines in green and removed lines in red, with a stronger tint on the specific words that changed within a replaced line. Unchanged lines keep your terminal's background. Between sections of a diff, a label like `… 194 lines` counts the unchanged lines that were skipped. If a narrow row would clip a change, both lines skip ahead to it.
 
@@ -41,7 +41,7 @@ Replies render as Markdown across the terminal width, wrapping by words as they 
 | `md` / `markdown` | Rendered Markdown with highlighted nested code fences |
 | `log` / `traceback` | Diagnostic colours matching failed tool output |
 
-With mouse reporting on, click a panel tab or shared switch to change views. If the panel does not fit, Sairen shows its source instead.
+With mouse reporting on, click a panel tab or shared switch to change views. If the panel does not fit, Cinnamon shows its source instead.
 
 Code fences highlight keywords, types, strings, and comments for common languages—from Go, Odin, Zig, Rust, and C to Python, TypeScript, SQL, and HTML. See `src/tui/languages.zig` for the full list; adding a language is one entry there. In Ghostty and Kitty, the fence label shows the language's colour icon from `src/tui/language_icons.zig`; other terminals and languages without an icon show the language name.
 
@@ -53,7 +53,7 @@ Shell rows describe the work instead of echoing the raw command:
 
 - **Classifier labels:** When enabled in `/settings`, the tool classifier gives otherwise unlabeled `Execute` calls a short title.
 - **Muse Code Bash rows:** Muse Code sends the model's short label with each Bash result, so the row settles with `Inspect footer metrics` as its title, the actions it ran underneath, and the first two output lines. Click the title or `+12 lines` to expand up to 200 lines. Because Muse only sends the label with the result, the row stays generic while running.
-- **Sairen scripts and unlabeled calls:** Actions display inline, such as `read src/tui.zig:2002–2145 · search "metrics" in src · zig build test`.
+- **Cinnamon scripts and unlabeled calls:** Actions display inline, such as `read src/tui.zig:2002–2145 · search "metrics" in src · zig build test`.
 - **Grouped reads, searches, and listings:** These settle under `Read`, `Search`, and `List`—one per line—leaving only other actions under `Execute`. Multiple slices of one file collapse onto one line (for example, `src/tui.zig  5 parts, 702 lines`), counting the requested lines, while a single slice keeps its range.
 - **Web searches:** `Web` lists linked titles and sites—five per search, or three if a script runs more than two searches—pulled directly from the search even when a script pipes or captures the text. Subagent searches stay with the subagent.
 

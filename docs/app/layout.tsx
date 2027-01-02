@@ -10,7 +10,7 @@ import './global.css';
 export const metadata: Metadata = {
   title: { default: `${theme.name} docs`, template: `%s | ${theme.name} docs` },
   icons: { icon: theme.favicon },
-  description: 'Documentation for Sairen, a fast coding agent for your terminal written in Zig.',
+  description: 'Documentation for Cinnamon, a fast coding agent for your terminal written in Zig.',
 };
 
 export default function Layout({ children }: { children: ReactNode }) {

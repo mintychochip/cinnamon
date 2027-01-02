@@ -5,33 +5,33 @@ description: "Drive Chrome, Chromium, or Brave with m.browser and share persiste
 
 <a id="browser-and-terminal" className="command-anchor" />
 
-Sairen provides two interactive bridges for scripts: `m.browser` for driving a real browser on Linux, and `m.term` for persistent `tmux` terminals and background jobs.
+Cinnamon provides two interactive bridges for scripts: `m.browser` for driving a real browser on Linux, and `m.term` for persistent `tmux` terminals and background jobs.
 
 ```bash
 cin browser install      # once; asks for your password
 cin browser uninstall
-cin terminal [name]      # join a terminal Sairen is using
+cin terminal [name]      # join a terminal Cinnamon is using
 ```
 
 <Callout type="info">
-Sairen advertises `m.browser` only when the extension is installed, and `m.term` only when `tmux` is available. The [sandbox](./sandbox.mdx#sandbox) disables both.
+Cinnamon advertises `m.browser` only when the extension is installed, and `m.term` only when `tmux` is available. The [sandbox](./sandbox.mdx#sandbox) disables both.
 </Callout>
 
 ## Browser (`m.browser`)
 
-On Linux, `m.browser` drives your own Chrome, Chromium, or Brave without developer mode or the Chrome Web Store: the browser packs Sairen's extension with a key generated on your machine.
+On Linux, `m.browser` drives your own Chrome, Chromium, or Brave without developer mode or the Chrome Web Store: the browser packs Cinnamon's extension with a key generated on your machine.
 
-- The password prompt covers system-wide registration for the supported browsers Sairen finds.
-- Restart your browser, then start a new Sairen session.
-- Re-run `cin browser install` after updating Sairen to pick up new browser abilities (it asks for your password only when registration needs updating).
+- The password prompt covers system-wide registration for the supported browsers Cinnamon finds.
+- Restart your browser, then start a new Cinnamon session.
+- Re-run `cin browser install` after updating Cinnamon to pick up new browser abilities (it asks for your password only when registration needs updating).
 
-The extension talks to Sairen over a private Unix socket, with no open network port. The terminal [shows the page and each action](./while-it-drives-a-browser.mdx#while-it-drives-a-browser) as it happens.
+The extension talks to Cinnamon over a private Unix socket, with no open network port. The terminal [shows the page and each action](./while-it-drives-a-browser.mdx#while-it-drives-a-browser) as it happens.
 
 ### Tabs and visual indicators
 
-Sairen can control only tabs it opens (in its own window) and tabs you explicitly share by clicking its toolbar button. Click the toolbar button again—or press **Cancel** in the browser's debugging bar—to take a tab back.
+Cinnamon can control only tabs it opens (in its own window) and tabs you explicitly share by clicking its toolbar button. Click the toolbar button again—or press **Cancel** in the browser's debugging bar—to take a tab back.
 
-While Sairen holds a tab, a coloured frame and status label show what it is doing: the frame glows during actions, a ring marks each click, and both settle down while waiting. They disappear when you take the tab back (within a few seconds after Cancel) and are excluded from screenshots and page reads.
+While Cinnamon holds a tab, a coloured frame and status label show what it is doing: the frame glows during actions, a ring marks each click, and both settle down while waiting. They disappear when you take the tab back (within a few seconds after Cancel) and are excluded from screenshots and page reads.
 
 - `open` reuses the tab the agent last used of those it opened. If a page is already showing, it is left intact with its form state; pass `--reload` to reload or `--new` to open another tab.
 - Each agent gets its own tab. A tab you shared is navigated only when the agent names it with `-t`.
@@ -64,19 +64,19 @@ m.browser wait css=.toast
 
 ### Capturing API keys
 
-For API-key providers and OpenRouter, `m.browser capture-key PROVIDER ELEMENT` reads a key from the page without printing it for the model. Sairen validates it against the provider's `/models` endpoint before saving it and selecting that provider as the default. Public endpoints cannot confirm a key.
+For API-key providers and OpenRouter, `m.browser capture-key PROVIDER ELEMENT` reads a key from the page without printing it for the model. Cinnamon validates it against the provider's `/models` endpoint before saving it and selecting that provider as the default. Public endpoints cannot confirm a key.
 
 ### Taking over to sign in
 
 When a page needs your password, a one-time code, or a CAPTCHA, the agent runs `m.browser handoff`. Your terminal (or editor) then shows a link, and the model never receives it. Open it and press **Take over the browser** to see the tab, tap in it, and type. At the computer itself, you can take over there and then use the browser window as usual.
 
 - While you have the tab, **no agent can use the browser at all**, including its other tabs. Press **Done** to hand it back; the agent is told and continues by itself.
-- Before any agent gets back in, Sairen empties the page's password fields. If it can't, it closes the tab. Fields inside frames from other sites aren't emptied, though page reads still leave out their password values.
-- A link opens once, within 10 minutes. After 5 minutes without activity, or 20 in total, Sairen takes the tab back.
+- Before any agent gets back in, Cinnamon empties the page's password fields. If it can't, it closes the tab. Fields inside frames from other sites aren't emptied, though page reads still leave out their password values.
+- A link opens once, within 10 minutes. After 5 minutes without activity, or 20 in total, Cinnamon takes the tab back.
 - What you type goes to the page and is not logged or saved. The site stays signed in afterwards, so the agent can act in your account.
 - Subagents and headless runs can't ask for a handoff.
 
-The link works only on this computer unless you provide an HTTPS address that leads to `127.0.0.1:18791`, such as a Tailscale or Cloudflare tunnel. Start Sairen with that address to use your phone:
+The link works only on this computer unless you provide an HTTPS address that leads to `127.0.0.1:18791`, such as a Tailscale or Cloudflare tunnel. Start Cinnamon with that address to use your phone:
 
 ```bash
 export SAIREN_HANDOFF_URL=https://my-computer.example.ts.net
@@ -86,7 +86,7 @@ export SAIREN_HANDOFF_URL=https://my-computer.example.ts.net
 Anyone who opens the link first controls that tab, so don't forward it. Handoffs keep agents out through `m.browser`; they are not a sandbox against other programs running as you.
 </Callout>
 
-After updating Sairen, restart your browser once so it picks up this ability.
+After updating Cinnamon, restart your browser once so it picks up this ability.
 
 ### Browser limitations
 
@@ -95,7 +95,7 @@ After updating Sairen, restart your browser once so it picks up this ability.
 
 ## Persistent terminals (`m.term`)
 
-`m.term` keeps terminals alive between scripts for servers, REPLs, and full-screen programs. They run on Sairen's own `tmux` server—separate from your own `tmux` sessions—and stay up until stopped, even after Sairen exits.
+`m.term` keeps terminals alive between scripts for servers, REPLs, and full-screen programs. They run on Cinnamon's own `tmux` server—separate from your own `tmux` sessions—and stay up until stopped, even after Cinnamon exits.
 
 | Command | Purpose |
 | --- | --- |

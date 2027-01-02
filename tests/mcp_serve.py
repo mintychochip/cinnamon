@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for `sairen mcp serve` over stdio JSON-RPC 2.0."""
+"""Integration tests for `cinnamon mcp serve` over stdio JSON-RPC 2.0."""
 
 import json
 import os
@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(os.environ.get("SAIREN_BIN", ROOT / "zig-out" / "bin" / "sairen"))
+BIN = Path(os.environ.get("SAIREN_BIN", ROOT / "zig-out" / "bin" / "cin"))
 
 
 class McpClient:
@@ -77,7 +77,7 @@ def test_default_server():
             assert init["id"] == 1
             assert init["result"]["protocolVersion"] == "2025-06-18"
             assert "tools" in init["result"]["capabilities"]
-            assert init["result"]["serverInfo"]["name"] == "sairen-codemode"
+            assert init["result"]["serverInfo"]["name"] == "cinnamon-codemode"
 
             # Notification must not elicit any reply.
             c.send({"jsonrpc": "2.0", "method": "notifications/initialized"})

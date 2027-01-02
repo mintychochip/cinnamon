@@ -195,7 +195,7 @@ const May = struct {
 pub fn note(s: *Stakes, arena: Allocator, may: May) !?Str {
     if (!s.tests_noted and s.code) if (s.tested) |path| {
         s.tests_noted = true;
-        return try std.fmt.allocPrint(arena, "\n[sairen: besides code, this turn changed or removed lines in an existing test file{f}. Confirm that the request calls for the test change and that it doesn't weaken the check, and mention it in your answer.]", .{named(&path)});
+        return try std.fmt.allocPrint(arena, "\n[cinnamon: besides code, this turn changed or removed lines in an existing test file{f}. Confirm that the request calls for the test change and that it doesn't weaken the check, and mention it in your answer.]", .{named(&path)});
     };
     if (!may.review or s.review_noted or s.reviewed or !s.code) return null;
     if (s.lines < large and s.risky == null) return null;
@@ -204,7 +204,7 @@ pub fn note(s: *Stakes, arena: Allocator, may: May) !?Str {
     if (s.risky) |path| {
         try why.print(arena, "touched a sensitive area{f}", .{named(&path)});
     } else try why.print(arena, "changed about {d} lines of code", .{s.lines});
-    return try std.fmt.allocPrint(arena, "\n[sairen: this turn {s}, and its checks pass. Consider a review with fresh eyes before you finish: m.agent{s} with the original request and the diff, asking only for bugs it can reproduce. This is optional; skip it when the change is simple.]", .{ why.items, if (may.role) " --role review" else "" });
+    return try std.fmt.allocPrint(arena, "\n[cinnamon: this turn {s}, and its checks pass. Consider a review with fresh eyes before you finish: m.agent{s} with the original request and the diff, asking only for bugs it can reproduce. This is optional; skip it when the change is simple.]", .{ why.items, if (may.role) " --role review" else "" });
 }
 
 fn named(path: *const Path) std.fmt.Alt(*const Path, writeName) {

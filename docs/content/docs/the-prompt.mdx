@@ -1,6 +1,6 @@
 ---
 title: "Write prompts"
-description: "Use the command palette, edit multiline drafts, steer or queue turns, and read the live composer indicators while Sairen runs."
+description: "Use the command palette, edit multiline drafts, steer or queue turns, and read the live composer indicators while Cinnamon runs."
 ---
 
 <a id="the-prompt" className="command-anchor" />
@@ -34,7 +34,7 @@ Queued tasks appear above the frame and run in order after the current turn fini
 
 While running, the composer footer shows a spinner with the current phase or command, elapsed time, and live token rate (estimated from streamed text until the provider reports final counts).
 
-In Ghostty and kitty outside `tmux`, the live mark changes with the activity (for example, a page for reading, a flask for testing, or an hourglass while waiting), and parallel tasks can display different marks. Sairen selects from 30 animations based on phase, tool name, and visible labels without making an extra model call. Other terminals use the text spinner.
+In Ghostty and kitty outside `tmux`, the live mark changes with the activity (for example, a page for reading, a flask for testing, or an hourglass while waiting), and parallel tasks can display different marks. Cinnamon selects from 30 animations based on phase, tool name, and visible labels without making an extra model call. Other terminals use the text spinner.
 
 Tools and subagents show live rows above the composer. The spacing that holds the composer down never enters scrollback. The top border displays the project directory and Git branch, and unsent drafts stay intact when the run ends.
 

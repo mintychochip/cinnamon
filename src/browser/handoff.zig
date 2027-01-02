@@ -323,7 +323,7 @@ pub fn start(arena: Allocator, io: Io, env: *const std.process.Environ.Map, dir:
     }) orelse return tools.failure(arena, no_browser, .{});
     // An older host passes this on, and the extension can't make sense of it.
     if (!got.ok and std.mem.find(u8, got.text, "iterable") != null)
-        return tools.failure(arena, "the running browser still uses an older sairen; ask the user to restart the browser", .{});
+        return tools.failure(arena, "the running browser still uses an older cinnamon; ask the user to restart the browser", .{});
     if (!got.ok) return tools.failure(arena, "{s}", .{got.text});
 
     var line: std.ArrayList(u8) = .empty;
@@ -520,7 +520,7 @@ const Page = struct {
             },
             .look => {
                 const tabs = try p.drive(arena, &.{"tabs"});
-                const site = if (current(tabs.text)) |tab| tab.site else return .{ .ok = false, .text = "The tab was closed. Press Stop to let sairen know." };
+                const site = if (current(tabs.text)) |tab| tab.site else return .{ .ok = false, .text = "The tab was closed. Press Stop to let cinnamon know." };
                 const got = try p.drive(arena, &.{ "shot", "handoff.png" });
                 if (!got.ok or got.image.len == 0) return .{ .ok = false, .text = "This page can't be shown here. Use the browser window itself." };
                 return .{ .ok = true, .site = site, .image = got.image };
@@ -555,7 +555,7 @@ const Page = struct {
                     "the user is done in the browser and handed the tab back. Read the page to see where it stands, and go on"
                 else
                     "the user handed the tab back without finishing. Ask how they'd like to go on")) return .{ .ok = true };
-                return .{ .ok = true, .text = "The browser is sairen's again, but the agent that asked is gone." };
+                return .{ .ok = true, .text = "The browser is cinnamon's again, but the agent that asked is gone." };
             },
         }
     }
@@ -617,7 +617,7 @@ const Page = struct {
         if (!p.taken) return;
         // Should this fail, the host still cleans up before any agent's request.
         _ = p.host(arena, .{ .op = .end }) catch {};
-        _ = p.tell(arena, "the handoff ran out of time and sairen took the tab back. Ask how they'd like to go on");
+        _ = p.tell(arena, "the handoff ran out of time and cinnamon took the tab back. Ask how they'd like to go on");
     }
 
     /// Whether the connection has more to say.

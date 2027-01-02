@@ -98,7 +98,7 @@ jobs:
           want=$(sed -n 's/^ *\.version = "\(.*\)",.*/\1/p' build.zig.zon)
           got=$(zig-out/bin/${{ matrix.bin }} --version)
           echo "$got"
-          [ "$got" = "sairen $want" ] || { echo "build.zig.zon says $want"; exit 1; }
+          [ "$got" = "cinnamon $want" ] || { echo "build.zig.zon says $want"; exit 1; }
       - name: Drive it on Windows
         if: runner.os == 'Windows'
         timeout-minutes: 10
@@ -125,7 +125,7 @@ jobs:
             pwsh -NoProfile -Command '
               $ErrorActionPreference = "Stop"
               $files = @(Get-ChildItem -File zig-out/bin | ForEach-Object { $_.FullName })
-              $dest = "sairen-${{ matrix.platform }}.zip"
+              $dest = "cinnamon-${{ matrix.platform }}.zip"
               Compress-Archive -Force -Path ($files + @("LICENSE", "THIRD_PARTY_NOTICES.md")) -DestinationPath $dest
               Add-Type -AssemblyName System.IO.Compression.FileSystem
               $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $dest).Path)
@@ -134,10 +134,10 @@ jobs:
             '
           else
             files=$(cd zig-out/bin && ls)
-            tar -czf sairen-${{ matrix.platform }}.tar.gz -C zig-out/bin $files \
+            tar -czf cinnamon-${{ matrix.platform }}.tar.gz -C zig-out/bin $files \
               -C "$PWD" LICENSE THIRD_PARTY_NOTICES.md
             # Listed first: grep -q would close the pipe on tar, and pipefail notices.
-            packed=$(tar -tzf sairen-${{ matrix.platform }}.tar.gz)
+            packed=$(tar -tzf cinnamon-${{ matrix.platform }}.tar.gz)
             for f in $files; do
               grep -qxF "$f" <<<"$packed" ||
                 { echo "archive is missing $f"; exit 1; }
@@ -145,8 +145,8 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: sairen-${{ matrix.platform }}
-          path: sairen-${{ matrix.platform }}.${{ matrix.archive }}
+          name: cinnamon-${{ matrix.platform }}
+          path: cinnamon-${{ matrix.platform }}.${{ matrix.archive }}
           if-no-files-found: error
 
   pack:
@@ -196,7 +196,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && exit 0
-          flags=(--verify-tag --generate-notes)
+          flags=(--verify-tag --generate-notes --title "Cinnamon ${GITHUB_REF_NAME#v}")
           case $GITHUB_REF_NAME in *-*) flags+=(--prerelease) ;; esac
           shopt -s nullglob
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/SHA256SUMS "${flags[@]}"

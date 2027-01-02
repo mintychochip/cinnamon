@@ -28,7 +28,7 @@ jobs:
           $version = & $exe --version
           if ($LASTEXITCODE -ne 0) { throw "cin --version exited $LASTEXITCODE" }
           "version: $version"
-          if ($version -notmatch '^sairen [0-9]') { throw "unexpected --version output: $version" }
+          if ($version -notmatch '^cinnamon [0-9]') { throw "unexpected --version output: $version" }
           $help = & $exe --help
           if ($LASTEXITCODE -ne 0) { throw "cin --help exited $LASTEXITCODE" }
           if ($help.Count -lt 20) { throw "cin --help printed $($help.Count) lines" }

@@ -1,4 +1,4 @@
-//! Stdio MCP server exposing Sairen's codemode surface (`execute`, `search`, `todo`, `goal`).
+//! Stdio MCP server exposing Cinnamon's codemode surface (`execute`, `search`, `todo`, `goal`).
 //!
 //! Keeps stdout strictly reserved for single-line JSON-RPC 2.0 responses while
 //! running Bash scripts and `m.*` helpers through `script.zig` with isolated
@@ -28,14 +28,14 @@ const default_timeout_s: u31 = 120;
 const max_timeout_s: u31 = 600;
 pub const max_todos = plan_mod.max_steps;
 const max_todo_label = 120;
-const server_name = "sairen-codemode";
-const server_version = "1.0.0";
+const server_name = "cinnamon-codemode";
+const server_version = "1.0.1";
 const supported_versions = [_]Str{ "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05" };
 
 pub const serve_usage =
-    \\usage: srn mcp serve [--allow-agent] [--todo-file PATH] [--goal-file PATH]
+    \\usage: cin mcp serve [--allow-agent] [--todo-file PATH] [--goal-file PATH]
     \\
-    \\Runs a stdio MCP server exposing Sairen's codemode tools (execute, search,
+    \\Runs a stdio MCP server exposing Cinnamon's codemode tools (execute, search,
     \\todo, and goal/autoresearch) for clients such as Antigravity (agy) and
     \\Mistral Vibe. stdout carries JSON-RPC 2.0 only.
     \\
@@ -53,11 +53,17 @@ pub const Options = struct {
 };
 
 /// Unwraps MCP server prefixes emitted by hosts such as `agy`
-/// (`mcp__sairen__execute`, `mcp_sairen_execute`) and Mistral Vibe
-/// (`sairen_execute`) back to the canonical tool name so tool classification
-/// and row rendering recognize them.
+/// (`mcp__cinnamon__execute`, `mcp_cinnamon_execute`) and Mistral Vibe
+/// (`cinnamon_execute`) back to the canonical tool name so tool classification
+/// and row rendering recognize them. The earlier Sairen prefixes still work.
 pub fn normalizeToolName(raw: Str) ?Str {
     const prefixes = [_]Str{
+        "mcp__cinnamon__",
+        "mcp_cinnamon_",
+        "cinnamon__",
+        "cinnamon:",
+        "cinnamon.",
+        "cinnamon_",
         "mcp__sairen__",
         "mcp_sairen_",
         "sairen__",
@@ -81,8 +87,8 @@ pub fn normalizeToolName(raw: Str) ?Str {
 
 /// Live stdio MCP wiring shared by `agy_acp.zig` and `vibe_acp.zig`.
 /// Writes an ACP v1 `mcpServers` entry pointing at this binary's
-/// `srn mcp serve --todo-file ... --goal-file ...` and mirrors updates from
-/// `--todo-file` back into Sairen's `Output` todo panel.
+/// `cin mcp serve --todo-file ... --goal-file ...` and mirrors updates from
+/// `--todo-file` back into Cinnamon's `Output` todo panel.
 pub const Bridge = struct {
     todo_path: []u8,
     goal_path: []u8,
@@ -113,7 +119,7 @@ pub const Bridge = struct {
             try w.writeAll(",\"mcpServers\":[]");
             return;
         };
-        try w.writeAll(",\"mcpServers\":[{\"name\":\"sairen\",\"command\":");
+        try w.writeAll(",\"mcpServers\":[{\"name\":\"cinnamon\",\"command\":");
         try json.string(w, exe);
         try w.writeAll(",\"args\":[\"mcp\",\"serve\",\"--todo-file\",");
         try json.string(w, b.todo_path);
@@ -122,7 +128,7 @@ pub const Bridge = struct {
         try w.writeAll("],\"env\":[]}]");
     }
 
-    /// Mirrors changes written to `todo_path` by `srn mcp serve` into `out`.
+    /// Mirrors changes written to `todo_path` by `cin mcp serve` into `out`.
     pub fn syncTodos(b: *Bridge, gpa: Allocator, arena: Allocator, io: Io, out: *Output) void {
         const bytes = Io.Dir.cwd().readFileAlloc(io, b.todo_path, arena, .limited(64 * 1024)) catch return;
         if (b.last_todo) |prev| if (std.mem.eql(u8, prev, bytes)) return;
@@ -570,22 +576,22 @@ const todo_tool_schema =
 ;
 
 const goal_tool_schema =
-    \\{"name":"goal","description":"Drive Sairen goal mode or autoresearch mode across execute turns. Captures m.verify checks emitted by execute and blocks action=done when verification failed or is missing (with require_verify=true). With kind=autoresearch, returns the experiment loop rules for autoresearch.metrics and m.tradeoff --charts.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","set","pause","resume","done","blocked","clear"],"description":"Operation to perform on the session goal or autoresearch run."},"kind":{"type":"string","enum":["goal","autoresearch"],"description":"Mode for action=set (default goal)."},"objective":{"type":"string","description":"Goal or autoresearch objective for action=set."},"require_verify":{"type":"boolean","description":"Require a passing non-trivial m.verify check before action=done succeeds."},"note":{"type":"string","description":"Optional status or blocker note for action=done or action=blocked."}},"required":["action"]}}
+    \\{"name":"goal","description":"Drive Cinnamon goal mode or autoresearch mode across execute turns. Captures m.verify checks emitted by execute and blocks action=done when verification failed or is missing (with require_verify=true). With kind=autoresearch, returns the experiment loop rules for autoresearch.metrics and m.tradeoff --charts.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","set","pause","resume","done","blocked","clear"],"description":"Operation to perform on the session goal or autoresearch run."},"kind":{"type":"string","enum":["goal","autoresearch"],"description":"Mode for action=set (default goal)."},"objective":{"type":"string","description":"Goal or autoresearch objective for action=set."},"require_verify":{"type":"boolean","description":"Require a passing non-trivial m.verify check before action=done succeeds."},"note":{"type":"string","description":"Optional status or blocker note for action=done or action=blocked."}},"required":["action"]}}
 ;
 
 const tools_list_result_default =
-    \\{"tools":[{"name":"execute","description":"Run one Bash script in the working directory with Sairen's m.* helpers preloaded (m.parallel, m.verify, m.todo, m.vfs, m.inspect, m.context, m.rename, m.secret, m.3d, m.tradeoff, m.browser, m.term, m.decide, m.inbox, m.web_search, m.guide). Put independent jobs in m.parallel instead of spending a turn on each, and update todos with m.todo inside the same script (or via the todo tool). Run m.verify LABEL COMMAND to record goal evidence, and m.tradeoff --charts autoresearch.metrics during autoresearch. Use search when you need usage or examples for a helper. Returns combined stdout and stderr (last 50KB). m.agent and m.batch are disabled unless srn mcp serve is started with --allow-agent.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"Bash script to execute with Sairen's m.* helpers available."},"timeout":{"type":"integer","description":"Timeout in seconds (1 to 600, default 120)."}},"required":["script"]}},{"name":"search","description":"Search Sairen's script helper catalog by name or task description. Returns usage, examples, and arguments without running anything.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Helper name or task description to search for."}},"required":["query"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+    \\{"tools":[{"name":"execute","description":"Run one Bash script in the working directory with Cinnamon's m.* helpers preloaded (m.parallel, m.verify, m.todo, m.vfs, m.inspect, m.context, m.rename, m.secret, m.3d, m.tradeoff, m.browser, m.term, m.decide, m.inbox, m.web_search, m.guide). Put independent jobs in m.parallel instead of spending a turn on each, and update todos with m.todo inside the same script (or via the todo tool). Run m.verify LABEL COMMAND to record goal evidence, and m.tradeoff --charts autoresearch.metrics during autoresearch. Use search when you need usage or examples for a helper. Returns combined stdout and stderr (last 50KB). m.agent and m.batch are disabled unless srn mcp serve is started with --allow-agent.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"Bash script to execute with Cinnamon's m.* helpers available."},"timeout":{"type":"integer","description":"Timeout in seconds (1 to 600, default 120)."}},"required":["script"]}},{"name":"search","description":"Search Cinnamon's script helper catalog by name or task description. Returns usage, examples, and arguments without running anything.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Helper name or task description to search for."}},"required":["query"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 ++ todo_tool_schema ++ "," ++ goal_tool_schema ++
     \\]}
 ;
 
 const tools_list_result_allow_agent =
-    \\{"tools":[{"name":"execute","description":"Run one Bash script in the working directory with Sairen's m.* helpers preloaded (m.parallel, m.verify, m.todo, m.vfs, m.inspect, m.context, m.rename, m.secret, m.3d, m.tradeoff, m.browser, m.term, m.decide, m.inbox, m.web_search, m.guide, m.agent, m.batch). Put independent jobs in m.parallel instead of spending a turn on each, and update todos with m.todo inside the same script (or via the todo tool). Run m.verify LABEL COMMAND to record goal evidence, and m.tradeoff --charts autoresearch.metrics during autoresearch. Use search when you need usage or examples for a helper. Returns combined stdout and stderr (last 50KB).","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"Bash script to execute with Sairen's m.* helpers available."},"timeout":{"type":"integer","description":"Timeout in seconds (1 to 600, default 120)."}},"required":["script"]}},{"name":"search","description":"Search Sairen's script helper catalog by name or task description. Returns usage, examples, and arguments without running anything.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Helper name or task description to search for."}},"required":["query"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+    \\{"tools":[{"name":"execute","description":"Run one Bash script in the working directory with Cinnamon's m.* helpers preloaded (m.parallel, m.verify, m.todo, m.vfs, m.inspect, m.context, m.rename, m.secret, m.3d, m.tradeoff, m.browser, m.term, m.decide, m.inbox, m.web_search, m.guide, m.agent, m.batch). Put independent jobs in m.parallel instead of spending a turn on each, and update todos with m.todo inside the same script (or via the todo tool). Run m.verify LABEL COMMAND to record goal evidence, and m.tradeoff --charts autoresearch.metrics during autoresearch. Use search when you need usage or examples for a helper. Returns combined stdout and stderr (last 50KB).","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"Bash script to execute with Cinnamon's m.* helpers available."},"timeout":{"type":"integer","description":"Timeout in seconds (1 to 600, default 120)."}},"required":["script"]}},{"name":"search","description":"Search Cinnamon's script helper catalog by name or task description. Returns usage, examples, and arguments without running anything.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Helper name or task description to search for."}},"required":["query"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 ++ todo_tool_schema ++ "," ++ goal_tool_schema ++
     \\]}
 ;
 
-const server_instructions = "Use search to discover Sairen m.* script helpers, execute to batch Bash commands and m.* calls (including m.todo, m.verify, and m.tradeoff), todo for the session task list, and goal to drive goal mode or autoresearch mode.";
+const server_instructions = "Use search to discover Cinnamon m.* script helpers, execute to batch Bash commands and m.* calls (including m.todo, m.verify, and m.tradeoff), todo for the session task list, and goal to drive goal mode or autoresearch mode.";
 
 pub fn run(arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, args: []const Str) !u8 {
     var opts: Options = .{};
@@ -596,7 +602,7 @@ pub fn run(arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, args: []c
             opts.allow_agent = true;
         } else if (std.mem.eql(u8, arg, "--todo-file")) {
             if (i + 1 >= args.len or args[i + 1].len == 0) {
-                try err.print("sairen: --todo-file requires a path\n{s}", .{serve_usage});
+                try err.print("cinnamon: --todo-file requires a path\n{s}", .{serve_usage});
                 try err.flush();
                 return 2;
             }
@@ -604,7 +610,7 @@ pub fn run(arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, args: []c
             opts.todo_file = args[i];
         } else if (std.mem.eql(u8, arg, "--goal-file")) {
             if (i + 1 >= args.len or args[i + 1].len == 0) {
-                try err.print("sairen: --goal-file requires a path\n{s}", .{serve_usage});
+                try err.print("cinnamon: --goal-file requires a path\n{s}", .{serve_usage});
                 try err.flush();
                 return 2;
             }
@@ -615,7 +621,7 @@ pub fn run(arena: Allocator, io: Io, out: *Io.Writer, err: *Io.Writer, args: []c
             try out.flush();
             return 0;
         } else {
-            try err.print("sairen: unknown option for mcp serve: {s}\n{s}", .{ arg, serve_usage });
+            try err.print("cinnamon: unknown option for mcp serve: {s}\n{s}", .{ arg, serve_usage });
             try err.flush();
             return 2;
         }
@@ -1348,6 +1354,9 @@ test "ping and unknown method responses match JSON-RPC 2.0" {
 }
 
 test "normalizeToolName unwraps agy and vibe MCP prefixes" {
+    try testing.expectEqualStrings("execute", normalizeToolName("mcp__cinnamon__execute").?);
+    try testing.expectEqualStrings("execute", normalizeToolName("cinnamon_execute").?);
+    try testing.expectEqualStrings("todo", normalizeToolName("cinnamon:todo").?);
     try testing.expectEqualStrings("execute", normalizeToolName("mcp__sairen__execute").?);
     try testing.expectEqualStrings("execute", normalizeToolName("mcp_sairen_execute").?);
     try testing.expectEqualStrings("execute", normalizeToolName("sairen_execute").?);
@@ -1373,7 +1382,7 @@ test "Bridge writes ACP v1 mcpServers JSON with env array" {
     const servers = parsed.object.get("mcpServers").?.array;
     try testing.expectEqual(@as(usize, 1), servers.items.len);
     const s = servers.items[0].object;
-    try testing.expectEqualStrings("sairen", s.get("name").?.string);
+    try testing.expectEqualStrings("cinnamon", s.get("name").?.string);
     try testing.expect(s.get("env").? == .array);
     try testing.expectEqual(@as(usize, 0), s.get("env").?.array.items.len);
     const args = s.get("args").?.array;

@@ -205,7 +205,7 @@ pub const Client = struct {
             if (said.len > 0) ": " else "",
             said,
             switch (status) {
-                401, 403 => "\ncheck the headers in its configuration and the variables they use; sairen doesn't do OAuth sign-in",
+                401, 403 => "\ncheck the headers in its configuration and the variables they use; cinnamon doesn't do OAuth sign-in",
                 404, 405 => "\ncheck its url; only the streamable HTTP transport is supported, not the older SSE one",
                 else => "",
             },

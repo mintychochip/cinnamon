@@ -2394,7 +2394,7 @@ test "files in a folder the snapshot couldn't open aren't taken for new ones" {
     try expectPaths(&.{"tracked/f"}, shut.left);
 }
 
-test "a listing with a warning sairen doesn't know fails the snapshot" {
+test "a listing with a warning cinnamon doesn't know fails the snapshot" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

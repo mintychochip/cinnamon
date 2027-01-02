@@ -440,7 +440,7 @@ pub const Plan = struct {
     }
 
     pub fn failure(p: Plan, path: []const u8, why: anyerror) !u8 {
-        try p.err.print("sairen: {s}: ", .{p.label});
+        try p.err.print("cinnamon: {s}: ", .{p.label});
         try std.json.Stringify.value(path, .{}, p.err);
         try p.err.writeAll(": ");
         switch (why) {
@@ -503,7 +503,7 @@ pub const Plan = struct {
                         change.send(scratch.allocator(), p.io, env, change.ofEdit(file.orig.path, file.orig.text, file.result, start, old_len, new_len));
                     }
                 } else |why| {
-                    try p.err.print("sairen: {s}: stopped after replacing {d} file(s)\n", .{ p.label, replaced });
+                    try p.err.print("cinnamon: {s}: stopped after replacing {d} file(s)\n", .{ p.label, replaced });
                     return p.failure(file.orig.path, why);
                 }
             }
@@ -548,7 +548,7 @@ test "Plan uses parameterized label in failure messages" {
     };
     try testing.expectEqual(@as(u8, 1), try plan.failure("a.zig", error.FileChanged));
     try testing.expectEqualStrings(
-        "sairen: quick-fix: \"a.zig\": file changed during quick-fix; retry with the current contents\n",
+        "cinnamon: quick-fix: \"a.zig\": file changed during quick-fix; retry with the current contents\n",
         w.buffered(),
     );
 
@@ -563,7 +563,7 @@ test "Plan uses parameterized label in failure messages" {
     };
     try testing.expectEqual(@as(u8, 1), try allow_plan.failure("b.zig", error.FileNotAllowed));
     try testing.expectEqualStrings(
-        "sairen: quick-fix: \"b.zig\": edit touches a file outside the allowed set\n",
+        "cinnamon: quick-fix: \"b.zig\": edit touches a file outside the allowed set\n",
         w.buffered(),
     );
 }

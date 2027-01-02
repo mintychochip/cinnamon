@@ -1,4 +1,4 @@
-# Sairen
+# Cinnamon
 
 ## Latency first
 

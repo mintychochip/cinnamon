@@ -226,7 +226,7 @@ fn key(f: *Fingerprint, cache: Str, executable: Str, umask: Str, argv: []const S
     const arena = f.arena;
     const io = f.io;
     var h: Hasher = .{};
-    h.field("version", "sairen check cache 1");
+    h.field("version", "cinnamon check cache 1");
     h.field("os", @tagName(builtin.os.tag));
     h.field("cpu", @tagName(builtin.cpu.arch));
     h.field("umask", umask);

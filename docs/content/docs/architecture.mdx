@@ -1,11 +1,11 @@
 ---
 title: "Architecture"
-description: "How Sairen combines a single Zig binary, one agent loop, three wire protocols, and two separate isolation layers across terminal, headless, and editor front ends."
+description: "How Cinnamon combines a single Zig binary, one agent loop, three wire protocols, and two separate isolation layers across terminal, headless, and editor front ends."
 ---
 
 <a id="architecture" className="command-anchor" />
 
-Sairen ships as one Zig binary with several front ends. `src/main.zig` wires the process together, the agent owns the conversation and tool loop, providers handle the wire protocols, and tools run local work. That same agent core powers the interactive terminal, one-shot and persistent headless runs, editor clients, and delegated subagents.
+Cinnamon ships as one Zig binary with several front ends. `src/main.zig` wires the process together, the agent owns the conversation and tool loop, providers handle the wire protocols, and tools run local work. That same agent core powers the interactive terminal, one-shot and persistent headless runs, editor clients, and delegated subagents.
 
 ![Interactive, headless and editor front ends share main.zig and the agent loop, which connect to providers and local tools](/diagrams/architecture-overview.svg)
 
@@ -47,7 +47,7 @@ The default harness exposes native `read`, `write`, `edit`, and `patch` calls al
 
 ![Model calls dispatch to native file tools, an execute script, or the read-only helper catalog](/diagrams/tool-runtime.svg)
 
-Simple literal shell commands can take native fast paths, falling back to the system command for unsupported forms. Scripts cannot recursively call the model-visible `execute` or `search` tools. Delegation goes through `m.agent`, which spawns a fresh Sairen process; MCP servers, language servers, the browser host, and terminals remain external integrations behind explicit process boundaries.
+Simple literal shell commands can take native fast paths, falling back to the system command for unsupported forms. Scripts cannot recursively call the model-visible `execute` or `search` tools. Delegation goes through `m.agent`, which spawns a fresh Cinnamon process; MCP servers, language servers, the browser host, and terminals remain external integrations behind explicit process boundaries.
 
 Tool results also feed traces, edited-file evidence, stale-read tracking, planning, and verification notes. Those observations ride alongside the result without replacing its exit status or output.
 

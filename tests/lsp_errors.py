@@ -15,7 +15,7 @@ import pexpect
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bench'))
 from goal_evidence import Chat
 
-NOTE = '[sairen: language server:'
+NOTE = '[cinnamon: language server:'
 # A word like BADx is an error, and `mode` in the project says how to answer.
 SERVER = r'''#!/usr/bin/env python3
 import json, os, re, sys, threading, time

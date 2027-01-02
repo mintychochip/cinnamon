@@ -288,7 +288,7 @@ m.vfs destroy "$fork"; m.vfs destroy "$base\""""
         }.items():
             queue(say([script], 100), say(["true"], 950), say("never"), say("never"))
             r = run("--limit-tokens", "1000", "-p", "root")
-            check(f"sairen started through {how} counts toward the run",
+            check(f"cinnamon started through {how} counts toward the run",
                   r.returncode == 3 and len(Mock.requests) == 2 and "1,050 of 1,000" in r.stderr, (r, len(Mock.requests)))
         queue(say(["m.term start old\nm.term wait old"], 100), say("done", 100))
         run("-p", "root")

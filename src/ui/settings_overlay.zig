@@ -975,7 +975,7 @@ pub const Overlay = struct {
     fn jobError(o: *Overlay, job: *const Job) !void {
         const raw = if (std.mem.trim(u8, job.errors.items, " \t\r\n").len > 0) job.errors.items else job.output.items;
         var text = std.mem.trim(u8, raw, " \t\r\n");
-        if (std.mem.startsWith(u8, text, "sairen: ")) text = text["sairen: ".len..];
+        if (std.mem.startsWith(u8, text, "cinnamon: ")) text = text["cinnamon: ".len..];
         o.status_bad = true;
         o.status.clearRetainingCapacity();
         if (text.len == 0) return o.status.appendSlice(o.gpa, "That didn't work; try again");

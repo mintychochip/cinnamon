@@ -230,7 +230,7 @@ pub const Config = struct {
     model: []const u8,
     headers: []const http.Header,
     oauth: bool = false,
-    user_agent: []const u8 = "sairen",
+    user_agent: []const u8 = "cinnamon",
     /// The header this provider wants the conversation named in, and
     /// the conversation itself where a caller already knows it. A
     /// resolved provider normally doesn't: the agent fills the session
@@ -516,7 +516,7 @@ pub const Auth = struct {
             cfg.headers = try a.joinHeaders(cfg.headers, &.{
                 .{ .name = "chatgpt-account-id", .value = account },
                 .{ .name = "OpenAI-Beta", .value = "responses=experimental" },
-                .{ .name = "originator", .value = "sairen" },
+                .{ .name = "originator", .value = "cinnamon" },
             });
         } else if (def.kind == .copilot) {
             // Inference must present the same identity the token was issued to.
@@ -566,7 +566,7 @@ pub const Auth = struct {
         headers: []const http.Header = &.{},
         body: ?[]const u8 = null,
         content_type: []const u8 = "application/json",
-        user_agent: []const u8 = "sairen",
+        user_agent: []const u8 = "cinnamon",
         allow_error: bool = false,
     };
 
@@ -633,7 +633,7 @@ pub const Auth = struct {
         }
         const lock = a.store.lock(a.arena, a.io) catch |err| switch (err) {
             // Before the refresh token is spent, not after.
-            error.ReadOnlyFileSystem => return a.fail("the {s} sign-in has to be renewed, which can't be saved from inside the sandbox; start a new sairen session to renew it", .{def.id}),
+            error.ReadOnlyFileSystem => return a.fail("the {s} sign-in has to be renewed, which can't be saved from inside the sandbox; start a new cinnamon session to renew it", .{def.id}),
             else => |e| return e,
         };
         defer lock.close(a.io);
@@ -742,7 +742,7 @@ pub const Auth = struct {
             .{ "response_type", "code" },                        .{ "client_id", chatgpt_client },          .{ "redirect_uri", redirect },
             .{ "scope", "openid profile email offline_access" }, .{ "code_challenge", pkce.challenge },     .{ "code_challenge_method", "S256" },
             .{ "state", state },                                 .{ "id_token_add_organizations", "true" }, .{ "codex_cli_simplified_flow", "true" },
-            .{ "originator", "sairen" },
+            .{ "originator", "cinnamon" },
         })});
         const code = try a.authorize(ui, url, if (server) |*s| s else null, state);
         const v = try a.postForm("https://auth.openai.com/oauth/token", &.{
@@ -887,10 +887,10 @@ const Callback = struct {
             }
             const params = parseAuthorization(try arena.dupe(u8, target));
             if (params.code == null) {
-                respond(platform.fdOfHandle(stream.socket.handle), "400 Bad Request", "No code in the redirect. Return to sairen and try again.");
+                respond(platform.fdOfHandle(stream.socket.handle), "400 Bad Request", "No code in the redirect. Return to cinnamon and try again.");
                 return error.NoCode;
             }
-            respond(platform.fdOfHandle(stream.socket.handle), "200 OK", "Signed in. You can close this tab and return to sairen.");
+            respond(platform.fdOfHandle(stream.socket.handle), "200 OK", "Signed in. You can close this tab and return to cinnamon.");
             return .{ .code = params.code.?, .state = params.state };
         }
         return error.TimedOut;
@@ -1208,7 +1208,7 @@ test "every catalog provider resolves credentials, model and endpoints" {
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1/chat/completions", go.endpoint);
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1/models", go.models_url);
     try std.testing.expectEqualStrings("x-opencode-session", go.session_header.?);
-    try std.testing.expectEqualStrings("sairen", go.user_agent);
+    try std.testing.expectEqualStrings("cinnamon", go.user_agent);
     try std.testing.expect(go.session == null);
     for (&catalog) |*d| if (!std.mem.eql(u8, d.id, "opencode-go"))
         try std.testing.expect(d.session_header == null);

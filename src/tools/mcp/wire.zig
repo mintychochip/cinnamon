@@ -19,7 +19,7 @@ const max_batch = 4096;
 /// Asked for first; a server may answer with any of the others.
 pub const version = "2025-06-18";
 const versions = [_]Str{ version, "2025-11-25", "2025-03-26", "2024-11-05" };
-pub const initialize_params = "{\"protocolVersion\":\"" ++ version ++ "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"sairen\",\"version\":\"0.0.1\"}}";
+pub const initialize_params = "{\"protocolVersion\":\"" ++ version ++ "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cinnamon\",\"version\":\"0.0.1\"}}";
 pub const initialized = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
 
 /// `params` is raw JSON, so its numbers reach the server as they were
@@ -71,7 +71,7 @@ pub const Head = struct {
         return if (std.mem.eql(u8, method, "ping"))
             try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{id})
         else
-            try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"sairen doesn't support this request\"}}}}", .{id});
+            try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"cinnamon doesn't support this request\"}}}}", .{id});
     }
 };
 
@@ -141,7 +141,7 @@ pub fn negotiate(arena: Allocator, reply: Str, why: *Str) error{ OutOfMemory, Re
         return error.Refused;
     }
     for (versions) |known| if (std.mem.eql(u8, known, chosen.string)) return known;
-    why.* = try std.fmt.allocPrint(arena, "speaks MCP version {s}, which sairen doesn't", .{try clean(arena, chosen.string, 40)});
+    why.* = try std.fmt.allocPrint(arena, "speaks MCP version {s}, which cinnamon doesn't", .{try clean(arena, chosen.string, 40)});
     return error.Refused;
 }
 

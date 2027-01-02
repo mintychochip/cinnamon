@@ -333,7 +333,7 @@ test "a side question carries the conversation as text and the question last" {
 }
 
 test "the panel shows the last thing the side agent said on stderr" {
-    try std.testing.expectEqualStrings("sairen: no provider is signed in", failureText("\nwarning: stale\nsairen: no provider is signed in\n\n"));
+    try std.testing.expectEqualStrings("cinnamon: no provider is signed in", failureText("\nwarning: stale\ncinnamon: no provider is signed in\n\n"));
     try std.testing.expectEqualStrings("The side agent couldn't answer.", failureText(" \n\t\n"));
     var long: [900]u8 = @splat('x');
     long[400] = '\n';

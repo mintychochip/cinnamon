@@ -308,7 +308,7 @@ pub const Server = struct {
             s.agent.newConversation();
             s.store.reset();
             try s.reply(id, "{}");
-        } else try s.fail(id, code.method, "sairen doesn't support that method");
+        } else try s.fail(id, code.method, "cinnamon doesn't support that method");
         return true;
     }
 
@@ -317,7 +317,7 @@ pub const Server = struct {
         try s.w.writeAll("{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true," ++
             "\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true}," ++
             "\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{\"close\":{}}}," ++
-            "\"agentInfo\":{\"name\":\"sairen\",\"title\":\"Sairen\"");
+            "\"agentInfo\":{\"name\":\"cinnamon\",\"title\":\"Cinnamon\"");
         try json.field(s.w, "version", s.version);
         try s.w.writeAll("},\"authMethods\":[]}");
         try s.close();
@@ -624,7 +624,7 @@ pub const Server = struct {
                 agent.newConversation();
                 s.goal.clear();
                 agent.out.clearTodo();
-                try s.say(if (kept) "Started fresh. The earlier conversation is saved: run sairen here and use /resume." else "Started fresh.");
+                try s.say(if (kept) "Started fresh. The earlier conversation is saved: run cin here and use /resume." else "Started fresh.");
             },
             .diff => try s.showRows(arena, try s.history.?.diff(arena)),
             .undo => {
@@ -719,11 +719,11 @@ pub const Server = struct {
                 try text.appendSlice(arena, "- `!command` Run a command yourself and share its output with the model\n- `.` Continue\n");
                 try s.say(text.items);
             },
-            .review => try s.say("Review subagent layers from a terminal: run sairen in this directory and use /review."),
-            .@"resume" => try s.say("Each saved conversation is its own agent here. To reopen one from the terminal, run sairen in this directory and use /resume."),
+            .review => try s.say("Review subagent layers from a terminal: run cin in this directory and use /review."),
+            .@"resume" => try s.say("Each saved conversation is its own agent here. To reopen one from the terminal, run cin in this directory and use /resume."),
             .login => try s.say("Sign in from a terminal on this machine with `cin login`. New agents use it right away."),
-            .settings => try s.say("Change settings from a terminal on this machine: `cin settings`, or /settings inside sairen. New agents pick them up."),
-            .reload => try s.say("Reload the agent from your client to restart it on the installed sairen."),
+            .settings => try s.say("Change settings from a terminal on this machine: `cin settings`, or /settings inside cinnamon. New agents pick them up."),
+            .reload => try s.say("Reload the agent from your client to restart it on the installed cinnamon."),
             .clear, .pin, .unpin, .modeling, .wpm, .theme, .christmas, .pet => try s.sayf(arena, "/{t} changes the terminal's screen, so it does nothing here.", .{c}),
             .exit => try s.say("Archive or stop the agent from your client."),
         }
@@ -1576,8 +1576,9 @@ fn parseModels(arena: Allocator, text: []const u8) ![]const Model {
 
 /// A saved prompt without what sairen put around it.
 fn asTyped(text: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, text, compaction.context_mark)) return "";
-    return text[0 .. std.mem.find(u8, text, "\n\n[sairen: ") orelse text.len];
+    if (compaction.added(text)) return "";
+    const end = std.mem.find(u8, text, "\n\n[cinnamon: ") orelse std.mem.find(u8, text, "\n\n[sairen: ") orelse text.len;
+    return text[0..end];
 }
 
 fn plain(arena: Allocator, content: ?Value) ![]const u8 {

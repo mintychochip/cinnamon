@@ -40,7 +40,7 @@ const Install = struct {
     dir: []const u8,
 
     fn problem(s: Install, comptime fmt: []const u8, args: anytype) !u8 {
-        try s.err.print("sairen: " ++ fmt ++ "\n", args);
+        try s.err.print("cinnamon: " ++ fmt ++ "\n", args);
         try s.err.flush();
         return 1;
     }
@@ -137,7 +137,7 @@ const Install = struct {
         try Io.Dir.cwd().setFilePermissions(s.io, launcher, @fromBackingInt(@as(posix.mode_t, 0o700)), .{});
         const manifest = try std.json.Stringify.valueAlloc(s.arena, .{
             .name = host_name,
-            .description = "Connects sairen to this browser",
+            .description = "Connects cinnamon to this browser",
             .path = launcher,
             .type = "stdio",
             .allowed_origins = [_][]const u8{try std.fmt.allocPrint(s.arena, "chrome-extension://{s}/", .{id})},
@@ -162,7 +162,7 @@ const Install = struct {
         }
         try config.save(s.io, try s.at("id"), id);
         for (found.items) |b| try s.out.print("Installed for {s}.\n", .{b.name});
-        try s.out.writeAll("Restart the browser if it's open, then start a new sairen session.\nsairen drives only tabs it opens, plus any you share with its toolbar button.\n");
+        try s.out.writeAll("Restart the browser if it's open, then start a new cinnamon session.\ncinnamon drives only tabs it opens, plus any you share with its toolbar button.\n");
         try s.out.flush();
         return 0;
     }

@@ -1665,7 +1665,7 @@ pub fn bashProblem(arena: Allocator, io: Io) !?[]const u8 {
         if (result.term.success()) return null;
     } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     return try std.fmt.allocPrint(arena,
-        \\sairen's tools are Bash scripts, and none was found. Install Git for
+        \\cinnamon's tools are Bash scripts, and none was found. Install Git for
         \\Windows (https://gitforwindows.org) and its bash.exe will be used, or set
         \\SAIREN_BASH to the path of one. --no-tools works without it.
     , .{});

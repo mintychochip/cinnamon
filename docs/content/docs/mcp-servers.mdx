@@ -1,11 +1,11 @@
 ---
 title: "MCP servers"
-description: "Connect stdio and HTTP Model Context Protocol servers so Sairen scripts can call external tools via m.mcp."
+description: "Connect stdio and HTTP Model Context Protocol servers so Cinnamon scripts can call external tools via m.mcp."
 ---
 
 <a id="mcp-servers" className="command-anchor" />
 
-Sairen connects to stdio and HTTP Model Context Protocol (MCP) servers and exposes their tools to scripts through `m.mcp`—without bloating every request with full JSON tool schemas.
+Cinnamon connects to stdio and HTTP Model Context Protocol (MCP) servers and exposes their tools to scripts through `m.mcp`—without bloating every request with full JSON tool schemas.
 
 <Callout type="warn">
 Servers run as you, without a sandbox unless [yours is on](./sandbox.mdx#sandbox), and inherit the script's environment. Tool descriptions and outputs are marked as untrusted, but they still reach the model. Add only servers you trust.
@@ -29,7 +29,7 @@ cin mcp remove files
 - For an HTTP server, pass `--header 'NAME: VALUE'` before the URL.
 - Both forms accept `--timeout S`.
 
-To run Sairen as an MCP server, use `cin mcp serve [--allow-agent] [--todo-file PATH] [--goal-file PATH]`.
+To run Cinnamon as an MCP server, use `cin mcp serve [--allow-agent] [--todo-file PATH] [--goal-file PATH]`.
 
 ## Configuration file
 
@@ -81,8 +81,8 @@ JSON
 
 - **Prompt overhead:** Tools are not sent as schemas. The system prompt includes a single line listing server names (and only when at least one server is configured).
 - **Discovery:** `search` finds tools and their arguments from the remembered list without starting any server. `m.mcp list SERVER` and the first call to a server refresh that cached list.
-- **Lifecycle:** Calls within one script share a live server (including across `m.parallel`), preserving state between calls. When the script ends, is cancelled, or times out, Sairen closes the server's input, waits 1 second, stops it and its child processes, then kills them. If a server crashes, the next call restarts it and reports that its state is gone. Calls are never automatically retried.
-- **Output and errors:** Control characters other than tabs and line breaks are stripped from text. Binary content (images, audio, and other files) is written to `mcp-files` in Sairen's state directory (kept for 7 days) and its path is printed. Results over 32 KB are truncated with the full output saved to a file; pass `--full` to print everything (for example, when piping). Tool errors go to stderr and fail the command.
+- **Lifecycle:** Calls within one script share a live server (including across `m.parallel`), preserving state between calls. When the script ends, is cancelled, or times out, Cinnamon closes the server's input, waits 1 second, stops it and its child processes, then kills them. If a server crashes, the next call restarts it and reports that its state is gone. Calls are never automatically retried.
+- **Output and errors:** Control characters other than tabs and line breaks are stripped from text. Binary content (images, audio, and other files) is written to `mcp-files` in Cinnamon's state directory (kept for 7 days) and its path is printed. Results over 32 KB are truncated with the full output saved to a file; pass `--full` to print everything (for example, when piping). Tool errors go to stderr and fail the command.
 - **Per-call timeout:** Pass `--timeout S` to limit a single call (including listing the server's tools first).
 
 ## Limitations

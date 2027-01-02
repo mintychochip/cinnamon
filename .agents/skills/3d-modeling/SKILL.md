@@ -13,7 +13,7 @@ Use the native Zig tools instead of writing ad-hoc mesh generators or calling Bl
   - `zig-out/bin/scene3d run CASE.json --out NEW_DIR` (standalone; builds with `zig build scene3d`, or `-Doptimize=ReleaseFast` for path tracing)
   - `m.3d build CASE.json NEW_DIR` (or `cin modeling build`) — runs the same `scene3d` engine and prints `result.json` on stdout
 - **Inspect, measure, verify, diff, section, render, or export an existing design file:**
-  - `m.3d` inside Sairen scripts, or `cin modeling` from a shell (same binary; see [reference.md](reference.md) for all flags and formats)
+  - `m.3d` inside Cinnamon scripts, or `cin modeling` from a shell (same binary; see [reference.md](reference.md) for all flags and formats)
 - **Create a straight circular STEP ring/band in mm:**
   - `m.3d band INNER_DIAMETER WALL WIDTH NEW.step` (`WALL` is radial thickness, not outer − inner)
 - **Watch a changing model live in the terminal (Ghostty/kitty pixels, else half-blocks):**

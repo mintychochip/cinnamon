@@ -1,11 +1,11 @@
 ---
 title: "Skills"
-description: "Package reusable task instructions in SKILL.md folders that Sairen lists in the system prompt and loads on demand."
+description: "Package reusable task instructions in SKILL.md folders that Cinnamon lists in the system prompt and loads on demand."
 ---
 
 <a id="skills" className="command-anchor" />
 
-A skill is a folder containing a `SKILL.md` file whose frontmatter describes when to use it. Sairen lists each skill's name and description in the system prompt, and the model reads the full file with `read` when a task matches.
+A skill is a folder containing a `SKILL.md` file whose frontmatter describes when to use it. Cinnamon lists each skill's name and description in the system prompt, and the model reads the full file with `read` when a task matches.
 
 For example, create `.agents/skills/add-migration/SKILL.md`:
 
@@ -19,7 +19,7 @@ description: Use when changing the database schema.
 
 ## Discovery and search order
 
-By default, Sairen discovers project skills from the current directory up to the repository root. As with `AGENTS.md`, ancestor directories above the current folder are included only if you have trusted them, and the nearest skill wins when two share a name.
+By default, Cinnamon discovers project skills from the current directory up to the repository root. As with `AGENTS.md`, ancestor directories above the current folder are included only if you have trusted them, and the nearest skill wins when two share a name.
 
 Skills written for other coding agents work out of the box. When a name repeats at the same level, the first folder in this order wins:
 
@@ -69,5 +69,5 @@ roles: review, scout
 ## Hiding skills and provider caveats
 
 - Set `disable-model-invocation: true` in frontmatter to omit a skill from the listing.
-- Sairen reports any skills it skipped because `SKILL.md` could not be read or had no description.
-- Muse Code, Antigravity, and Mistral Vibe use their own tools, so Sairen omits the skill list, plugin instructions, and script helpers from their prompts.
+- Cinnamon reports any skills it skipped because `SKILL.md` could not be read or had no description.
+- Muse Code, Antigravity, and Mistral Vibe use their own tools, so Cinnamon omits the skill list, plugin instructions, and script helpers from their prompts.

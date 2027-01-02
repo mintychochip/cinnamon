@@ -5,7 +5,7 @@ description: "Reference secrets in .env files, keyrings, or password managers wi
 
 <a id="keys-that-already-live-somewhere" className="command-anchor" />
 
-You do not need to paste keys that already live in `.env` or a password manager. Name the key or its location and Sairen fetches it only for the command that needs it:
+You do not need to paste keys that already live in `.env` or a password manager. Name the key or its location and Cinnamon fetches it only for the command that needs it:
 
 ```bash
 m.secret run STRIPE_KEY -- bash -c 'curl -u "$STRIPE_KEY:" https://api.stripe.com/v1/balance'
@@ -25,7 +25,7 @@ The model works with names and locations instead of raw values using four comman
 A bare name is resolved in this order:
 
 1. Current folder's `.env.local`, `.env`, `.dev.vars`, and `.envrc`
-2. The folder Sairen started in
+2. The folder Cinnamon started in
 3. Your saved keys
 4. The environment
 
@@ -45,9 +45,9 @@ GITHUB_TOKEN=op://Private/GitHub/token
 NPM_TOKEN=keyring:service=npm
 ```
 
-## What Sairen hides
+## What Cinnamon hides
 
-Sairen scans project env files and exported variables with names like `API_KEY`, replacing recognized values in script output with markers. It also hides values fetched by `m.secret` (subject to the limits below), including Base64, hex, URL-encoded, and JSON-escaped variants, as well as long substrings left by truncated or wrapped output.
+Cinnamon scans project env files and exported variables with names like `API_KEY`, replacing recognized values in script output with markers. It also hides values fetched by `m.secret` (subject to the limits below), including Base64, hex, URL-encoded, and JSON-escaped variants, as well as long substrings left by truncated or wrapped output.
 
 Each request is scanned once more before sending to catch non-script text such as `AGENTS.md` or background job messages. `write`, `edit`, and `patch` refuse edits that would replace a key with a marker. This works in the composer, with `-p`, for subagents, and over ACP. Disabling **Hide secrets** turns off the automatic scan; `m.secret` still masks values it fetches.
 
@@ -58,6 +58,6 @@ Known limits:
 - Fragments shorter than 8 to 16 characters (depending on key length) remain visible.
 - A script can intentionally defeat masking by reversing, encrypting, or transmitting a key directly.
 - Env files outside the project are hidden only when referenced in the script or after `m.secret` uses them. Inside the project, dependency folders, hidden directories, files beyond six levels deep, and trees past 20,000 entries are skipped. Other credential files such as `~/.aws/credentials` are not scanned.
-- Secrets fetched from a password manager are forgotten when Sairen exits. If a script writes one outside an env file, a later session may display it.
+- Secrets fetched from a password manager are forgotten when Cinnamon exits. If a script writes one outside an env file, a later session may display it.
 - Automatic scanning skips env files larger than 1 MiB. The store for location-based values holds up to 1,024 distinct lines.
 - Muse Code, Antigravity, and Mistral Vibe run their own tools, so this does not cover them.

@@ -37,7 +37,7 @@ const count = antigravity.count;
 pub const id = "mistral-vibe";
 pub const not_installed = "the vibe-acp command isn't installed; install Mistral Vibe, then run cin login mistral-vibe";
 
-const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"sairen\",\"title\":\"Sairen\",\"version\":\"0.0.1\"}}";
+const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"cinnamon\",\"title\":\"Cinnamon\",\"version\":\"0.0.1\"}}";
 const grace_ms = 4000;
 const poll_ms = 50;
 const discovery_wait_ms = 10_000;
@@ -921,7 +921,7 @@ test "pickAllow prefers allow_always over allow_once" {
     try testing.expectEqual(@as(?usize, 2), pickDenyIndex(val.array.items));
 }
 
-test "vibe normalizes sairen MCP tool names for classification" {
+test "vibe normalizes cinnamon MCP tool names for classification" {
     try testing.expectEqualStrings("execute", label("sairen_execute"));
     try testing.expectEqualStrings("execute", label("mcp__sairen__execute"));
     try testing.expectEqualStrings("search", label("sairen_search"));

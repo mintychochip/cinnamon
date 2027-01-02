@@ -34,7 +34,7 @@ fn launch(approval: antigravity.Approval) []const []const u8 {
 }
 
 /// Without `elicitation`, agy writes its questions out as chat.
-const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{\"elicitation\":{\"form\":{}}},\"clientInfo\":{\"name\":\"sairen\",\"title\":\"Sairen\",\"version\":\"1\"}}";
+const initialize = "{\"protocolVersion\":1,\"clientCapabilities\":{\"elicitation\":{\"form\":{}}},\"clientInfo\":{\"name\":\"cinnamon\",\"title\":\"Cinnamon\",\"version\":\"1\"}}";
 
 /// How long agy gets to wind a cancelled turn down.
 const grace_ms = 4000;

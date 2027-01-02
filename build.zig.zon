@@ -1,6 +1,6 @@
 .{
     .name = .sairen,
-    .version = "1.0.0",
+    .version = "1.0.1",
     .minimum_zig_version = "0.17.0",
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "LICENSE" },
     .fingerprint = 0x3bfd573bc7caa27b,

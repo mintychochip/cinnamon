@@ -1,6 +1,6 @@
 {
   "$schema": "./theme.schema.json",
-  "name": "Sairen",
+  "name": "Cinnamon",
   "preset": "tide",
   "fonts": {
     "heading": "system",

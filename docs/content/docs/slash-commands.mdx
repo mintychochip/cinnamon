@@ -1,6 +1,6 @@
 ---
 title: "Slash commands"
-description: "Reference for every built-in Sairen slash command, goal mode, review workflow, and prompt shortcut."
+description: "Reference for every built-in Cinnamon slash command, goal mode, review workflow, and prompt shortcut."
 ---
 
 <a id="slash-commands" className="command-anchor" />
@@ -11,7 +11,7 @@ import { CommandCatalog } from '@/components/command-catalog';
 
 <CommandCatalog />
 
-Interactive commands accept `/` or `./`. Sairen handles command parsing locally, though several commands start model requests. A typo such as `/comamnd` produces a local error, and a bare path like `./Makefile` that looks like a command does too—write `Read ./Makefile` instead. Paths such as `/tmp/file` or `./README.md` are treated as prompts. Only `/goal` and `/autoresearch` accept multiline slash commands; other multiline drafts beginning with `/` or `./` are sent as prompts. Slash commands in command-line or piped prompts are not interpreted.
+Interactive commands accept `/` or `./`. Cinnamon handles command parsing locally, though several commands start model requests. A typo such as `/comamnd` produces a local error, and a bare path like `./Makefile` that looks like a command does too—write `Read ./Makefile` instead. Paths such as `/tmp/file` or `./README.md` are treated as prompts. Only `/goal` and `/autoresearch` accept multiline slash commands; other multiline drafts beginning with `/` or `./` are sent as prompts. Slash commands in command-line or piped prompts are not interpreted.
 
 ## Conversation and context
 
@@ -21,7 +21,7 @@ Interactive commands accept `/` or `./`. Sairen handles command parsing locally,
 
 <a id="new" className="command-anchor" />
 
-- **`/new`** clears the screen, chat context, goal, and task panel while keeping your model and prompt history. If the binary changed on disk, it also restarts Sairen.
+- **`/new`** clears the screen, chat context, goal, and task panel while keeping your model and prompt history. If the binary changed on disk, it also restarts Cinnamon.
 
 <a id="clear" className="command-anchor" />
 
@@ -37,13 +37,13 @@ Interactive commands accept `/` or `./`. Sairen handles command parsing locally,
 
 <a id="handoff" className="command-anchor" />
 
-- **`/handoff [next task]`** starts a fresh conversation and immediately continues the work. For example, `/handoff test the parser on empty files` requests a summary focused on that task, then sends the task as your next prompt. Without a task, Sairen sends `continue`.
+- **`/handoff [next task]`** starts a fresh conversation and immediately continues the work. For example, `/handoff test the parser on empty files` requests a summary focused on that task, then sends the task as your next prompt. Without a task, Cinnamon sends `continue`.
 
-  The new conversation receives the summary and the last request (up to 8 KiB), not raw tool results or old turns. Files and the working directory stay the same. This costs one summary request plus the normal work turn. The original stays in `/resume`; if it cannot be saved or the summary fails, Sairen does not switch.
+  The new conversation receives the summary and the last request (up to 8 KiB), not raw tool results or old turns. Files and the working directory stay the same. This costs one summary request plus the normal work turn. The original stays in `/resume`; if it cannot be saved or the summary fails, Cinnamon does not switch.
 
 <a id="shake" className="command-anchor" />
 
-- **`/shake`** trims older tool output locally without a model request. It keeps the two newest batches intact. For older results of at least 4 KiB, it keeps the beginning and end and marks the gap. Prompts, replies, and tool calls stay intact. Trimming can invalidate the prompt cache, so Sairen tries to save the full conversation for `/resume` first, just like `/compact`.
+- **`/shake`** trims older tool output locally without a model request. It keeps the two newest batches intact. For older results of at least 4 KiB, it keeps the beginning and end and marks the gap. Prompts, replies, and tool calls stay intact. Trimming can invalidate the prompt cache, so Cinnamon tries to save the full conversation for `/resume` first, just like `/compact`.
 
 <a id="compact" className="command-anchor" />
 
@@ -60,7 +60,7 @@ Interactive commands accept `/` or `./`. Sairen handles command parsing locally,
   | 90% usage or above | Uses a handoff brief without replaying old turns. Unlike `/handoff`, this does not launch a new task. |
   | Unknown context window | Trims locally if possible; otherwise uses a normal summary. |
 
-  Each summary costs one request and a prompt cache miss. Because a summary can lose details, Sairen saves the full conversation first and lists it in `/resume`. If that save fails, Sairen warns you and leaves any earlier save intact. If the summary fails, the conversation stays unchanged.
+  Each summary costs one request and a prompt cache miss. Because a summary can lose details, Cinnamon saves the full conversation first and lists it in `/resume`. If that save fails, Cinnamon warns you and leaves any earlier save intact. If the summary fails, the conversation stays unchanged.
 
 ## Goals and verification
 
@@ -75,17 +75,17 @@ Pick the level of checking you want:
 
 <a id="goal" className="command-anchor" />
 
-- **`/goal TEXT`** starts an automatic loop. When the model stops without declaring the goal done or blocked, Sairen starts the next turn. Steer it as usual by typing.
+- **`/goal TEXT`** starts an automatic loop. When the model stops without declaring the goal done or blocked, Cinnamon starts the next turn. Steer it as usual by typing.
 
   Esc or Ctrl-C pauses right away; `/goal pause` waits for the current turn to finish. `/goal resume` or `.` continues, `/goal` displays the active goal, and `/goal clear` drops it. If the model is blocked on you, your next prompt continues the goal.
 
   A goal also pauses after a provider error, two consecutive turns without a tool call, 50 turns since starting or resuming, or a [spending limit](./settings.mdx#spending-limits). The model normally judges completion itself, but an unresolved failed `m.verify` pauses a completion claim—rerun the same label to resolve it.
 
-  On the first turn, the model may propose one inline `GOAL: DEFINE` / `END GOAL` clarification block (including alongside tool calls). Sairen asks the configured [decision model](./settings.mdx#decision-models) whether it is both aligned with the original objective and concrete enough to verify (both scores ≥ 0.7, experimental). An accepted clarification never replaces your original objective, is shown in `/goal`, blocks further `GOAL: DEFINE` proposals until cleared by a semantic update, and is preserved across `/reload` and session restore for goals with numbered checks. Misaligned or unavailable reviews keep the original goal and report that status in `/goal`.
+  On the first turn, the model may propose one inline `GOAL: DEFINE` / `END GOAL` clarification block (including alongside tool calls). Cinnamon asks the configured [decision model](./settings.mdx#decision-models) whether it is both aligned with the original objective and concrete enough to verify (both scores ≥ 0.7, experimental). An accepted clarification never replaces your original objective, is shown in `/goal`, blocks further `GOAL: DEFINE` proposals until cleared by a semantic update, and is preserved across `/reload` and session restore for goals with numbered checks. Misaligned or unavailable reviews keep the original goal and report that status in `/goal`.
 
 ### Changing a goal
 
-While a goal is running or blocked on your reply, type a lasting change such as "also test empty input". Except for the exact local rules below, Sairen asks the configured [decision model](./settings.mdx#decision-models) (which may be remote) to classify the goal, existing updates, and new message.
+While a goal is running or blocked on your reply, type a lasting change such as "also test empty input". Except for the exact local rules below, Cinnamon asks the configured [decision model](./settings.mdx#decision-models) (which may be remote) to classify the goal, existing updates, and new message.
 
 <Callout type="warn">
 Keep secrets out of goal objectives, updates, commands, and reports whenever a remote decision model may review them.
@@ -117,7 +117,7 @@ For example, "test empty input and do the work yourself" can add a review requir
 
 - **`/goal --verify TEXT`** requires at least one fresh passing `m.verify` from the parent after the last observed edit. Up to 32 distinct labels are tracked per goal; exceeding that pauses completion. Direct `true`, `:`, `echo`, and `printf` do not count as evidence. This verifies execution, not whether the command tests the right behavior.
 
-  For a single explicit file objective such as `/goal --verify Create result.txt`, Sairen also checks the requested transition and compares file contents at verification and completion. Run `m.verify file test -s result.txt` from the project root, passing the path as a separate argument. This uses the same simple relative regular file limits as evidence mode below. Other raw shell edits can go undetected. For one check per requirement, use `--review` or evidence mode instead.
+  For a single explicit file objective such as `/goal --verify Create result.txt`, Cinnamon also checks the requested transition and compares file contents at verification and completion. Run `m.verify file test -s result.txt` from the project root, passing the path as a separate argument. This uses the same simple relative regular file limits as evidence mode below. Other raw shell edits can go undetected. For one check per requirement, use `--review` or evidence mode instead.
 
 <a id="goal-review" className="command-anchor" />
 
@@ -127,7 +127,7 @@ For example, "test empty input and do the work yourself" can add a review requir
   /goal --review Search returns relevant matches; empty queries show no results
   ```
 
-  Separate up to eight requirements with semicolons or newlines. Sairen requires a fresh `m.verify goalN` per requirement and settles direct file checks locally as in evidence mode below. Missing, failed, stale, and trivial checks pause before model review.
+  Separate up to eight requirements with semicolons or newlines. Cinnamon requires a fresh `m.verify goalN` per requirement and settles direct file checks locally as in evidence mode below. Missing, failed, stale, and trivial checks pause before model review.
 
   For other checks, one request to the configured decision model asks whether each command exercises the requested behavior and whether the report accounts for it. Both scores must reach 0.7 (an experimental threshold). The reviewer receives the criteria, shell-expanded commands, final report, and any accepted clarification that fits within the input limit—not stdout, source code, or chat history. The clarification is advisory and does not replace the original objective. Keep secrets out of those fields. `/eval` shows the first weak check or report gap; `/goal resume` continues. A missing reviewer, timeout, oversized input, or incomplete response pauses the goal. A passing review is not independent execution of the tests.
 
@@ -147,7 +147,7 @@ For example, "test empty input and do the work yourself" can add a review requir
 
   Separate up to eight requirements with semicolons or newlines, e.g. `/goal Verify registry creation; verify merge conflict detection`. The agent gets stable labels `goal1`, `goal2`, and so on, and `/goal` shows the latest status for each. `m.verify goal1 COMMAND ...` must exit zero; later observed edits (`edit`, `write`, `patch`) or failed tool calls invalidate prior passes. Missing checks pause completion without a model call.
 
-  For a direct file instruction such as `Update README.md` or `Delete old.txt`, Sairen compares the original file, its state at check exit, and its current contents. Only simple relative regular files up to 16 MiB are supported; symlinks are not followed. A matching `test -s`, `test -f`, `test -e`, or negated deletion check can be settled locally.
+  For a direct file instruction such as `Update README.md` or `Delete old.txt`, Cinnamon compares the original file, its state at check exit, and its current contents. Only simple relative regular files up to 16 MiB are supported; symlinks are not followed. A matching `test -s`, `test -f`, `test -e`, or negated deletion check can be settled locally.
 
   Other checks use one batched request to the configured decision model to judge relevance—not to establish that the command ran. This sends criteria and shell-expanded check arguments, not stdout or the final report. Keep secrets out of arguments. The configured model may be remote; unavailable or truncated reviews pause.
 
@@ -230,11 +230,11 @@ Goal metadata stores the objective, statuses, and file baseline hashes—not exp
 
 - **`/login`** picks a provider to sign in to; `/login claude` goes straight to that provider. Type to search the list, and press Ctrl-L there to sign in again. Both use the same panel as `/settings`.
 
-  If a saved sign-in expires or is revoked, Sairen still opens and says so—sign in with `/login` to reconnect immediately. When the panel is wide enough, the highlighted provider's logo appears beside the list and its sign-in screen.
+  If a saved sign-in expires or is revoked, Cinnamon still opens and says so—sign in with `/login` to reconnect immediately. When the panel is wide enough, the highlighted provider's logo appears beside the list and its sign-in screen.
 
 <a id="settings" className="command-anchor" />
 
-- **`/settings`** opens a panel over the composer, even while Sairen is working. It covers provider logins, themes, and switches for token stats, notifications, and other options, with typing to search. Models, decision models, and roles live in `/model` instead.
+- **`/settings`** opens a panel over the composer, even while Cinnamon is working. It covers provider logins, themes, and switches for token stats, notifications, and other options, with typing to search. Models, decision models, and roles live in `/model` instead.
 
 <a id="theme" className="command-anchor" />
 
@@ -270,7 +270,7 @@ Goal metadata stores the objective, statuses, and file baseline hashes—not exp
 
 - **`/resume`** lists other conversations saved from this directory. Enter reopens one with its model and prompts. Type to filter by title, use ↑/↓ or Page Up/Down to choose, and press Ctrl-U to clear the filter. `cin --continue` (`-c`) reopens the latest from the shell, skipping any open in another terminal.
 
-  Sairen saves after each turn, so closing the terminal mid-turn loses only the turn in progress. The transcript is not redrawn. Goals with numbered checks reopen paused; ordinary goals and task panels do not.
+  Cinnamon saves after each turn, so closing the terminal mid-turn loses only the turn in progress. The transcript is not redrawn. Goals with numbered checks reopen paused; ordinary goals and task panels do not.
 
   Sessions live in `~/.local/state/sairen/sessions` (under `$XDG_STATE_HOME` if set), including whatever the model read. Sessions untouched for 30 days are deleted. Turning tracing off (`SAIREN_TRACE=0` or in settings) also stops saving. After a format-changing update, older sessions are no longer offered.
 
@@ -280,13 +280,13 @@ Goal metadata stores the objective, statuses, and file baseline hashes—not exp
 
   Check the list carefully. `/undo` cannot tell who changed a file after the first tool call or, with Muse Code (which runs its own tools), after your prompt went out.
 
-  - Sairen names and skips files changed since the turn by you or another program, checking each file again as it is taken out.
+  - Cinnamon names and skips files changed since the turn by you or another program, checking each file again as it is taken out.
   - It leaves new files alone in folders it could not read before the turn.
   - It also leaves files older than the turn's first tool call alone, unless it had a copy to restore under the old name. This can include a file you saved meanwhile, an ignored file the turn moved, or a file it unpacked with its old timestamp. A renamed file is removed only once its old name is back.
 
   Before a file is replaced or removed, it moves to a private backup in `~/.local/state/sairen/undo-backup` at the same relative repository path; `/undo` prints where. Anything that could not be put back is kept there too.
 
-  `.sairen-undo.txt` in each backup lists original file modes. Without a backup, a file is never touched. Backups are deleted after 30 days. If Sairen is killed mid-swap, a file named `.sairen-undo-` followed by digits may be left beside the original.
+  `.sairen-undo.txt` in each backup lists original file modes. Without a backup, a file is never touched. Backups are deleted after 30 days. If Cinnamon is killed mid-swap, a file named `.sairen-undo-` followed by digits may be left beside the original.
 
   If some files cannot be restored, you can retry once before `/undo` advances to the turn before. Your next prompt tells the model what was undone. A `!command` run between turns is not part of a turn, so its changes stay.
 
@@ -304,9 +304,9 @@ Goal metadata stores the objective, statuses, and file baseline hashes—not exp
 - A snapshot can fail if it needs to copy more than 1 GiB or 200,000 files at once.
 - Contents, the executable bit, and symlinks are restored exactly; other permissions, empty folders, and Git state (such as commits) are not.
 
-Sairen stores copies in `~/.local/state/sairen/undo` (under `$XDG_STATE_HOME` if set)—never inside `.git`—and deletes them when the session ends. If Sairen was killed, the next session in that repository cleans them up.
+Cinnamon stores copies in `~/.local/state/sairen/undo` (under `$XDG_STATE_HOME` if set)—never inside `.git`—and deletes them when the session ends. If Cinnamon was killed, the next session in that repository cleans them up.
 
-`/new` and `/resume` do not reset file history unless Sairen restarts. `/reload` starts over, so earlier turns cannot be undone after it and `/diff` begins from that point.
+`/new` and `/resume` do not reset file history unless Cinnamon restarts. `/reload` starts over, so earlier turns cannot be undone after it and `/diff` begins from that point.
 
 ## Reviewing subagent work
 
@@ -334,7 +334,7 @@ Sairen stores copies in `~/.local/state/sairen/undo` (under `$XDG_STATE_HOME` if
   <Callout type="info">
   **Live layers** (from `--vfs`, the usual kind in Git) keep no copy of the files they started from—only each file's inode and change time. A file that still has both in the same folder acts as its own baseline and can be reviewed by hunk.
 
-  Any other file is view-only and explains why—including the rest of a file you applied part of, even after `/undo`. The same applies to the whole layer if an older Sairen made it, the clock changed or the computer restarted since, or the project is not on ext4, XFS, or Btrfs. On tmpfs, a memory-mapped file can change without updating its timestamps. In very large projects, this also applies to files there was no time to note. Snapshot layers (`--source`, `--snapshot`) do not have these limits.
+  Any other file is view-only and explains why—including the rest of a file you applied part of, even after `/undo`. The same applies to the whole layer if an older Cinnamon made it, the clock changed or the computer restarted since, or the project is not on ext4, XFS, or Btrfs. On tmpfs, a memory-mapped file can change without updating its timestamps. In very large projects, this also applies to files there was no time to note. Snapshot layers (`--source`, `--snapshot`) do not have these limits.
   </Callout>
 
   Applying is undone with `/undo` like a turn in a Git repository, except for items `/undo` does not copy (such as new untracked files over 10 MiB); the confirmation and result tell you when that applies.
@@ -345,11 +345,11 @@ Sairen stores copies in `~/.local/state/sairen/undo` (under `$XDG_STATE_HOME` if
 
 <a id="reload" className="command-anchor" />
 
-- **`/reload`** restarts into the Sairen binary currently on disk, in the same terminal, keeping your conversation, model, and prompt history. When working on Sairen itself, run `!zig build --release=small`, then `/reload`. The system prompt, tools, and `AGENTS.md` are read fresh, so the next request misses the provider's prompt cache once. If the new build fails to start, the running session stays intact. The task panel is not carried over.
+- **`/reload`** restarts into the Cinnamon binary currently on disk, in the same terminal, keeping your conversation, model, and prompt history. When working on Cinnamon itself, run `!zig build --release=small`, then `/reload`. The system prompt, tools, and `AGENTS.md` are read fresh, so the next request misses the provider's prompt cache once. If the new build fails to start, the running session stays intact. The task panel is not carried over.
 
 <a id="exit" className="command-anchor" />
 
-- **`/exit`** or **`/quit`** closes Sairen. Esc or Ctrl-C stops the current turn; two Ctrl-C presses less than two seconds apart also exit.
+- **`/exit`** or **`/quit`** closes Cinnamon. Esc or Ctrl-C stops the current turn; two Ctrl-C presses less than two seconds apart also exit.
 
 ## Shortcuts
 
@@ -358,4 +358,4 @@ Two shortcuts work without a leading slash. If typed during a turn, both wait un
 | Shortcut | Action |
 | --- | --- |
 | `.` | Retries a prompt that never reached the conversation. Otherwise resumes a paused or blocked goal, or sends `continue` in a nonempty chat. |
-| `!command` | Runs in Bash without a model turn. Output appears in the transcript and joins the conversation so your next prompt can refer to it. No timeout; Esc or Ctrl-C cancels. Each command starts in Sairen's directory with no stdin, so `cd` does not persist and full-screen programs do not work. |
+| `!command` | Runs in Bash without a model turn. Output appears in the transcript and joins the conversation so your next prompt can refer to it. No timeout; Esc or Ctrl-C cancels. Each command starts in Cinnamon's directory with no stdin, so `cd` does not persist and full-screen programs do not work. |

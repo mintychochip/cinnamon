@@ -1,11 +1,11 @@
 ---
 title: "Windows"
-description: "Install Sairen on Windows, and what works differently there."
+description: "Install Cinnamon on Windows, and what works differently there."
 ---
 
 <a id="windows" className="command-anchor" />
 
-Sairen runs natively on 64-bit Windows, on x64 and ARM64, in Windows Terminal or any console with
+Cinnamon runs natively on 64-bit Windows, on x64 and ARM64, in Windows Terminal or any console with
 ANSI support. Its scripts are Bash scripts, so install
 [Git for Windows](https://gitforwindows.org) too, unless you run with `--no-tools`.
 
@@ -18,13 +18,13 @@ irm https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/install.p
 ```
 
 The installer picks the x64 or ARM64 build, checks the download's SHA-256, puts `cin.exe` in
-`%LOCALAPPDATA%\Programs\sairen` and adds that folder to your `PATH`. Open a new
-terminal, then run `cin`. Run the installer again to update, even while Sairen is open.
+`%LOCALAPPDATA%\Programs\cinnamon` and adds that folder to your `PATH`. Open a new
+terminal, then run `cin`. Run the installer again to update, even while Cinnamon is open.
 
 Set `$env:SAIREN_VERSION` to pick a release or `$env:SAIREN_INSTALL_DIR` to pick
 another folder. Version 1.0.0 has no ARM64 build, so on
 ARM it installs the x64 one, which Windows 11 emulates. You can also unpack
-`sairen-windows-x64.zip` or `sairen-windows-arm64.zip` from the
+`cinnamon-windows-x64.zip` or `cinnamon-windows-arm64.zip` from the
 [releases page](https://github.com/mintychochip/sairen/releases) yourself.
 To uninstall, delete the folder and remove it from your `PATH`.
 
@@ -32,7 +32,7 @@ To uninstall, delete the folder and remove it from your `PATH`.
 
 ### Which Bash it uses
 
-Sairen checks `SAIREN_BASH` first, then the standard Git for Windows locations
+Cinnamon checks `SAIREN_BASH` first, then the standard Git for Windows locations
 (`C:\Program Files\Git\bin\bash.exe`, `C:\Program Files (x86)\Git\bin\bash.exe`
 and `C:\Program Files\Git\usr\bin\bash.exe`). Set `SAIREN_BASH` if Git is somewhere else.
 

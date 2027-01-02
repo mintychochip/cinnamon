@@ -59,7 +59,7 @@ function sairenMark(state, label, x, y) {
   mark.modal = modal;
   if (!mark.host.matches(':popover-open')) mark.host.showPopover();
   mark.body.className = `body ${state}`;
-  const text = state === 'busy' ? `Sairen is controlling this tab: ${label}` : 'Sairen has control of this tab: waiting';
+  const text = state === 'busy' ? `Cinnamon is controlling this tab: ${label}` : 'Cinnamon has control of this tab: waiting';
   if (mark.pill.textContent !== text) mark.pill.textContent = text;
   if (x === undefined || x === null) return;
   const ring = document.createElement('div');

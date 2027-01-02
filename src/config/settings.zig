@@ -1403,7 +1403,7 @@ const Ui = struct {
     err: *Io.Writer,
 
     fn problem(ui: Ui, message: []const u8, status: u8, hint: bool) !u8 {
-        try ui.err.print("sairen: {s}\n", .{message});
+        try ui.err.print("cinnamon: {s}\n", .{message});
         if (hint) try ui.err.writeAll("Try cin settings --help.\n");
         try ui.err.flush();
         return status;

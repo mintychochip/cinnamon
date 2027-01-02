@@ -67,7 +67,7 @@ pub fn note(u: *Unchecked, arena: std.mem.Allocator) !?Str {
     if (!u.dirty or u.noted) return null;
     u.noted = true;
     const path: Str = if (u.len > 0) u.path[0..u.len] else "code";
-    return try std.fmt.allocPrint(arena, "\n[sairen: {f} changed and no m.verify has passed since. A subset check doesn't settle this. Run the relevant check with m.verify in the same script as your next edit, or before you finish. If nothing useful can check it, say so.]", .{std.json.fmt(path, .{})});
+    return try std.fmt.allocPrint(arena, "\n[cinnamon: {f} changed and no m.verify has passed since. A subset check doesn't settle this. Run the relevant check with m.verify in the same script as your next edit, or before you finish. If nothing useful can check it, say so.]", .{std.json.fmt(path, .{})});
 }
 
 test "only a check that started after the last edit settles it" {

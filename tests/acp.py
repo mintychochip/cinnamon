@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -183,7 +184,9 @@ try:
     c = Client()
     r = c.call("initialize", protocolVersion=1, clientCapabilities={})["result"]
     check("initialize offers resuming and images", r["protocolVersion"] == 1 and r["agentCapabilities"]["loadSession"]
-          and r["agentCapabilities"]["promptCapabilities"]["image"], r)
+          and r["agentCapabilities"]["promptCapabilities"]["image"]
+          and r["agentInfo"]["name"] == "cinnamon"
+          and re.fullmatch(r"\d+\.\d+\.\d+", r["agentInfo"]["version"]), r)
 
     r = c.call("session/new", cwd=str(tmp / "b"), mcpServers=[])["result"]
     sid = r["sessionId"]

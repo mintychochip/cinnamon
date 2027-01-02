@@ -79,11 +79,13 @@ fn restoreTerminal() void {
 }
 
 fn handler(_: posix.SIG) callconv(.c) void {
+    // First: on Windows this runs beside the turn it stops, which can end and
+    // leave the prompt idle before this is done.
+    const idle_now = idle.load(.seq_cst);
     // A Ctrl-C after Esc is still the first one, not a request to exit.
     const again = flag.swap(true, .seq_cst) and !by_key;
     by_key = false;
     killChild();
-    const idle_now = idle.load(.seq_cst);
     if (again and !idle_now and quicklyAgain()) {
         restoreTerminal();
         linux.exit_group(130);

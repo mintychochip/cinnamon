@@ -22,7 +22,7 @@ pub const linux = if (is_windows) win.linux else if (is_macos) darwin.linux else
 pub const posix = if (is_windows) win.posix else if (is_macos) darwin.posix else std.posix;
 
 comptime {
-    if (!is_windows and !is_macos and builtin.os.tag != .linux) @compileError("sairen supports Linux and, experimentally, macOS and Windows");
+    if (!is_windows and !is_macos and builtin.os.tag != .linux) @compileError("cinnamon supports Linux and, experimentally, macOS and Windows");
 }
 
 /// Opens a URL in the user's browser. The URL goes after these arguments.
@@ -191,7 +191,7 @@ pub fn bashProblem(arena: Allocator, io: Io) !?[]const u8 {
         if (result.term.success()) return null;
     } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     return try std.fmt.allocPrint(arena,
-        \\sairen's scripts need Bash {s} or newer, and the one found here ({s}) isn't. macOS comes with 3.2.
+        \\cinnamon's scripts need Bash {s} or newer, and the one found here ({s}) isn't. macOS comes with 3.2.
         \\Install one with `brew install bash`, or set SAIREN_BASH to the path of yours. --no-tools works without it.
     , .{ bash_needed, path });
 }

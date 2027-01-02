@@ -16,7 +16,7 @@ async function call(action, body = {}) {
       body: JSON.stringify(body),
     });
     got = await reply.json();
-  } catch { return { ok: false, text: "Couldn't reach sairen. Check your connection." }; }
+  } catch { return { ok: false, text: "Couldn't reach Cinnamon. Check your connection." }; }
   if (got.over) finish(got.text);
   return got;
 }
@@ -145,8 +145,8 @@ $('up').onclick = () => act('scroll', { y: -.6 });
 $('down').onclick = () => act('scroll', { y: .6 });
 $('tab').onclick = () => act('key', { text: 'Tab' });
 $('enter').onclick = () => act('key', { text: 'Enter' }, 'Submitting…');
-for (const [id, said] of [['done', 'Sairen has the browser back and is carrying on. You can close this page.'], ['stop', 'Sairen has the browser back. You can close this page.']])
+for (const [id, said] of [['done', 'Cinnamon has the browser back and is carrying on. You can close this page.'], ['stop', 'Cinnamon has the browser back. You can close this page.']])
   $(id).onclick = async () => { const got = await act(id, {}, 'Handing it back…'); if (got.ok) finish(got.text || said); };
 
 if (session) begin('');
-else if (!key) finish('Open the link sairen showed you.');
+else if (!key) finish('Open the link Cinnamon showed you.');

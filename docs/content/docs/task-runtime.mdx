@@ -1,11 +1,11 @@
 ---
 title: "Run work in parallel"
-description: "How Sairen runs parallel patch batches, best-of-N attempts, cached verification, prompt cache routing, static code inspection, and offline task trace analysis."
+description: "How Cinnamon runs parallel patch batches, best-of-N attempts, cached verification, prompt cache routing, static code inspection, and offline task trace analysis."
 ---
 
 <a id="task-runtime" className="command-anchor" />
 
-Beyond single-script execution, Sairen provides runtime features for coordinating parallel edits, comparing competing patches, avoiding redundant checks, steering provider prompt caches, and analyzing finished tasks offline.
+Beyond single-script execution, Cinnamon provides runtime features for coordinating parallel edits, comparing competing patches, avoiding redundant checks, steering provider prompt caches, and analyzing finished tasks offline.
 
 | Capability | Purpose | Key command |
 | --- | --- | --- |
@@ -55,13 +55,13 @@ Fix the race in src/pool.zig.
 TASK
 ```
 
-Sairen takes one copy of the project — a `--source` snapshot in Git or a `--snapshot` elsewhere (pass `--snapshot` explicitly when the check needs `.git` or ignored dependencies) — and forks it 2 to 5 times. `--vfs`, `--worktree`, and `--shared` are refused because they do not give every attempt the same fixed starting point. Up to four attempts run concurrently (as in `m.batch`); a fifth takes the first free slot.
+Cinnamon takes one copy of the project — a `--source` snapshot in Git or a `--snapshot` elsewhere (pass `--snapshot` explicitly when the check needs `.git` or ignored dependencies) — and forks it 2 to 5 times. `--vfs`, `--worktree`, and `--shared` are refused because they do not give every attempt the same fixed starting point. Up to four attempts run concurrently (as in `m.batch`); a fifth takes the first free slot.
 
 Each attempt's check runs in a separate fork of its finished layer from the same directory as the script. That fork is discarded afterward, so build outputs and other side effects never enter the patch. Each attempt passes, fails, or times out independently.
 
 ### How winners are ranked
 
-Among passing patches, Sairen prioritizes in this order:
+Among passing patches, Cinnamon prioritizes in this order:
 
 1. Leaving existing tests untouched.
 2. Changing fewer binary files.
@@ -86,13 +86,13 @@ The result reports the winner's answer, layer ID and size, any test-change warni
 
 Both commands also work from a terminal as `cin inbox ...`.
 
-When the model makes a native `edit`, `write`, or `patch`, Sairen checks the same registry and appends a one-line warning naming the other agent to the tool result — costing no extra turn. A recent editor may already be idle, so neither a warning nor a missing/corrupt registry blocks the edit.
+When the model makes a native `edit`, `write`, or `patch`, Cinnamon checks the same registry and appends a one-line warning naming the other agent to the tool result — costing no extra turn. A recent editor may already be idle, so neither a warning nor a missing/corrupt registry blocks the edit.
 
 This is best-effort history, not a lock. With tracing enabled, native edits and applied merges publish up to eight recent entries. Changes inside unmerged VFS layers are not reported by the registry.
 
 ## Prompt cache routing
 
-Sairen requests native prompt caching by default. The exact mechanism depends on which provider handles the request (including fallback models during hedging):
+Cinnamon requests native prompt caching by default. The exact mechanism depends on which provider handles the request (including fallback models during hedging):
 
 | Provider | Routing hint |
 | --- | --- |
@@ -101,11 +101,11 @@ Sairen requests native prompt caching by default. The exact mechanism depends on
 | OpenCode Go | Required `x-opencode-session` header |
 | Claude subscriptions & Anthropic API | Marks system prompt, last tool (if present), and latest eligible message block for ephemeral caching |
 | Anthropic-compatible custom endpoints | Keeps existing message and tool markers and plain system string for API keys |
-| Other providers | Rely on their own automatic caching where available; Sairen does not create stored caches or request extended retention |
+| Other providers | Rely on their own automatic caching where available; Cinnamon does not create stored caches or request extended retention |
 
 Changing the [thinking level](./providers.mdx#thinking) can alter request fields even when the conversation ID stays the same. Whether a prefix is actually reused is always up to the provider.
 
-Optional routing hints are restricted to official endpoints. The identifier stays stable across turns and compatible model switches at one endpoint; new conversations, provider changes, and restored sessions generate fresh IDs. They are never saved in conversation history or request logs. If a primary request receives HTTP `400` or `422` naming a cache hint in the request body, Sairen retries without optional hints, warns once after a successful retry, and omits them for that connection configuration.
+Optional routing hints are restricted to official endpoints. The identifier stays stable across turns and compatible model switches at one endpoint; new conversations, provider changes, and restored sessions generate fresh IDs. They are never saved in conversation history or request logs. If a primary request receives HTTP `400` or `422` naming a cache hint in the request body, Cinnamon retries without optional hints, warns once after a successful retry, and omits them for that connection configuration.
 
 To disable optional routing keys, the xAI header, and OpenRouter hints for an A/B comparison:
 
@@ -192,7 +192,7 @@ When selection is not sound, `m.check --fast` runs the full suite and explains w
 
 ## Script memory limit
 
-On Linux, Sairen stops a script that uses too much memory and says so in its output. The default limit is half of the machine's memory or three quarters of what is free, whichever is lower, and never below 256 MiB.
+On Linux, Cinnamon stops a script that uses too much memory and says so in its output. The default limit is half of the machine's memory or three quarters of what is free, whichever is lower, and never below 256 MiB.
 
 - `SAIREN_MEMORY_LIMIT=8G` sets the limit, with a `K`, `M`, `G`, or `T` suffix. `off` or `0` removes it.
 - `SAIREN_MEMORY_GUARD=off` turns the guard off entirely.

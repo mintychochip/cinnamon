@@ -513,7 +513,7 @@ pub const Budget = struct {
         if (b.broken) |why| return why;
         if (b.in_goal and b.goal == null) return "a spending total couldn't be created in the temporary directory";
         if (config) |c| if (std.mem.eql(u8, c.id, "muse-code") or std.mem.eql(u8, c.id, "antigravity"))
-            return b.say("{s} sends its own requests, so sairen can't hold it to a spending limit. Use another provider.", .{c.id});
+            return b.say("{s} sends its own requests, so cinnamon can't hold it to a spending limit. Use another provider.", .{c.id});
         var i: usize = 0;
         while (b.at(i)) |l| : (i += 1) {
             const r = l.read(b.io) catch return "the spending total can't be read";
@@ -522,7 +522,7 @@ pub const Budget = struct {
                 return b.explain(&r, l.ours, i == b.count);
             }
             if (r.max_cost != none) if (config) |c| if (!b.priced(l, &r, c))
-                return b.say("a cost limit needs the model's price, and sairen has none for {s}/{s}. Use a token limit instead: --limit-tokens N with --limit-cost none.", .{ c.id, c.model });
+                return b.say("a cost limit needs the model's price, and cinnamon has none for {s}/{s}. Use a token limit instead: --limit-tokens N with --limit-cost none.", .{ c.id, c.model });
         }
         return null;
     }

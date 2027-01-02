@@ -81,13 +81,13 @@ pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Set
         defer lock.close(a.io);
         try a.store.load(a.arena, a.io);
         if (!a.store.remove(id)) {
-            try ui.err.print("sairen: no saved sign-in for {s}\n", .{id});
+            try ui.err.print("cinnamon: no saved sign-in for {s}\n", .{id});
             try ui.err.flush();
             return 1;
         }
         try a.store.save(a.arena, a.io);
         saved.forgetProvider(id) catch {
-            try ui.err.print("sairen: signed out of {s}, but settings couldn't be updated: {s}\n", .{ id, saved.message });
+            try ui.err.print("cinnamon: signed out of {s}, but settings couldn't be updated: {s}\n", .{ id, saved.message });
             try ui.err.flush();
             return 1;
         };
@@ -100,7 +100,7 @@ pub fn run(a: *Auth, ui: *Ui, command: []const u8, options: Options, saved: *Set
 }
 
 fn usage(ui: *Ui, text: []const u8) !u8 {
-    try ui.err.print("sairen: {s}\nTry cin --help.\n", .{text});
+    try ui.err.print("cinnamon: {s}\nTry cin --help.\n", .{text});
     try ui.err.flush();
     return 2;
 }
@@ -157,7 +157,7 @@ fn pick(a: *Auth, ui: *Ui) !?*const auth.Definition {
 fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
     const def: *const auth.Definition = if (options.id) |id|
         auth.find(id) orelse {
-            try ui.err.print("sairen: unknown provider \"{s}\"; run cin providers\n", .{id});
+            try ui.err.print("cinnamon: unknown provider \"{s}\"; run cin providers\n", .{id});
             try ui.err.flush();
             return 2;
         }
@@ -225,7 +225,7 @@ fn login(a: *Auth, ui: *Ui, options: Options, saved: *Settings) !u8 {
     // The claim below has to be true on the next run, so settings move
     // with the sign-in: a saved endpoint and its model don't outrank it.
     saved.selectProvider(def.id) catch {
-        try ui.err.print("sairen: signed in to {s}, but settings couldn't select it: {s}\n", .{ def.name, saved.message });
+        try ui.err.print("cinnamon: signed in to {s}, but settings couldn't select it: {s}\n", .{ def.name, saved.message });
         try ui.err.flush();
         return 1;
     };
@@ -299,7 +299,7 @@ fn readKey(a: *Auth, ui: *Ui, options: Options, def: *const auth.Definition) ![]
 fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
     const cfg = if (options.id) |id| cfg: {
         const def = auth.find(id) orelse {
-            try ui.err.print("sairen: unknown provider \"{s}\"\n", .{id});
+            try ui.err.print("cinnamon: unknown provider \"{s}\"\n", .{id});
             try ui.err.flush();
             return 2;
         };
@@ -347,7 +347,7 @@ fn models(a: *Auth, ui: *Ui, options: Options, saved: *const Settings) !u8 {
     try ui.out.flush();
     if (count == 0) {
         if (options.decision) return 0;
-        try ui.err.print("sairen: {s} listed no models\n", .{cfg.models_url});
+        try ui.err.print("cinnamon: {s} listed no models\n", .{cfg.models_url});
         try ui.err.flush();
         return 1;
     }

@@ -2,8 +2,8 @@
 
 Cinnamon (`cin`) is a coding agent for your terminal. Describe a change and it
 reads the project, edits files and runs your tests. It works with Claude,
-ChatGPT, Copilot, hosted APIs and local models. The repository, release files
-and some settings still use the name Sairen.
+ChatGPT, Copilot, hosted APIs and local models. The repository, settings folders
+and `SAIREN_*` variables still use its earlier name, Sairen.
 
 [macOS](#macos) · [Linux](#linux) · [Windows](#windows) · [First session](docs/content/docs/your-first-session.mdx) · [Providers](docs/content/docs/providers.mdx)
 
@@ -64,8 +64,7 @@ such as the sandbox, `/undo` and MCP servers, don't work on Windows yet; see
 
 ### Sign in and start
 
-`cin --version` may print `sairen` or `cinnamon`. Even if older help says
-`cmn`, use `cin` after a script install. Run `cin login` to choose a
+Run `cin login` to choose a
 [provider](docs/content/docs/providers.mdx). Use an account, an API key or a
 local server such as Ollama.
 
@@ -101,7 +100,7 @@ means the installed files match the release.
 - **Built from source?** Rebuild from an updated checkout instead.
 
 From a checkout, run `sh scripts/install.sh` or `sh scripts/update.sh`,
-optionally followed by a release tag such as `v1.0.0`.
+optionally followed by a release tag such as `v1.0.1`.
 
 ### Build from source
 

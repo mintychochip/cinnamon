@@ -121,7 +121,7 @@ const Fetch = struct {
     /// Without the agent's pipe nothing would hide the values, so the
     /// command doesn't run. A script may have pointed fd 3 at a file.
     fn report(f: Fetch, lines: Str) !void {
-        const refused = "m.secret can't reach sairen to hide the values, so it did nothing; use it directly in a script, with fd 3 untouched";
+        const refused = "m.secret can't reach cinnamon to hide the values, so it did nothing; use it directly in a script, with fd 3 untouched";
         const pipe: Io.File = .{ .handle = platform.fileHandle(3), .flags = .{ .nonblocking = false } };
         const stat = pipe.stat(f.io) catch return f.fail(refused, .{});
         // On Windows it's the file that `platform.Progress` opens.
@@ -351,7 +351,7 @@ const Fetch = struct {
     /// Into the desktop keyring, and read back to be sure. A locked one asks
     /// the user, for up to 30 seconds.
     fn keep(f: Fetch, name: Str, text: Str) !bool {
-        const label = try std.fmt.allocPrint(f.arena, "--label=Sairen: {s}", .{name});
+        const label = try std.fmt.allocPrint(f.arena, "--label=Cinnamon: {s}", .{name});
         var child = std.process.spawn(f.io, .{
             .argv = &.{ "timeout", "30", "secret-tool", "store", label, "service", service, "name", name },
             .environ_map = f.env,

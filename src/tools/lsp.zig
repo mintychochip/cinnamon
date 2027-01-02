@@ -768,7 +768,7 @@ fn formatAppliedFixes(arena: Allocator, applied: []const AppliedFix) !?[]const u
     const max_shown = 5;
     var out: std.ArrayList(u8) = .empty;
     const suffix: []const u8 = if (applied.len == 1) "" else "es";
-    try out.print(arena, "\n[sairen: language server auto-fix: applied {d} quick-fix{s}:", .{ applied.len, suffix });
+    try out.print(arena, "\n[cinnamon: language server auto-fix: applied {d} quick-fix{s}:", .{ applied.len, suffix });
     const shown = applied[0..@min(applied.len, max_shown)];
     for (shown, 0..) |fix, idx| {
         const sep: []const u8 = if (idx == 0) " " else ", ";
@@ -914,13 +914,13 @@ fn renameFailure(err: *Io.Writer, step: []const u8, server: []const u8, why: any
         error.BadEncoding => "server selected an unsupported position encoding",
         else => @errorName(why),
     };
-    try err.print("sairen: rename: {s} ({s}): {s}\n", .{ step, server, hint });
+    try err.print("cinnamon: rename: {s} ({s}): {s}\n", .{ step, server, hint });
     try err.flush();
     return 1;
 }
 
 fn serverRejection(err: *Io.Writer, server: []const u8, rejection: Value) !u8 {
-    try err.print("sairen: rename: {s} rejected the request: ", .{server});
+    try err.print("cinnamon: rename: {s} rejected the request: ", .{server});
     try std.json.Stringify.value(if (field(rejection, "message") == .null) rejection else field(rejection, "message"), .{}, err);
     try err.writeByte('\n');
     try err.flush();
@@ -932,7 +932,7 @@ pub fn runRename(gpa: Allocator, arena: Allocator, io: Io, env: *const std.proce
     const apply = args.len > 0 and std.mem.eql(u8, args[0], "--apply");
     const operands = args[@intFromBool(apply)..];
     const line, const column = renameArgs(operands) orelse {
-        try err.writeAll("sairen: usage: lsp rename [--apply] PATH LINE COLUMN NEW_NAME (line and UTF-8 byte column are 1-based)\n");
+        try err.writeAll("cinnamon: usage: lsp rename [--apply] PATH LINE COLUMN NEW_NAME (line and UTF-8 byte column are 1-based)\n");
         try err.flush();
         return 2;
     };
@@ -940,12 +940,12 @@ pub fn runRename(gpa: Allocator, arena: Allocator, io: Io, env: *const std.proce
     var plan: rename.Plan = .{ .a = arena, .gpa = gpa, .io = io, .cwd = cwd, .root = .cwd(), .err = err };
     const target = plan.target(operands[0]) catch |why| return plan.failure(operands[0], why);
     const i, const language = serverFor(target.path) orelse {
-        try err.writeAll("sairen: rename: no language server configured for this file extension\n");
+        try err.writeAll("cinnamon: rename: no language server configured for this file extension\n");
         try err.flush();
         return 1;
     };
     const position = rename.requestPosition(target.text, line, column) catch |why| {
-        try err.print("sairen: rename: line {d}, UTF-8 byte column {d} is not on a character boundary in the file ({t})\n", .{ line, column, why });
+        try err.print("cinnamon: rename: line {d}, UTF-8 byte column {d} is not on a character boundary in the file ({t})\n", .{ line, column, why });
         try err.flush();
         return 2;
     };
@@ -976,7 +976,7 @@ pub fn runRename(gpa: Allocator, arena: Allocator, io: Io, env: *const std.proce
     pool.stop();
     if (reply.@"error" != .null) return serverRejection(err, server, reply.@"error");
     const edit = reply.result orelse {
-        try err.print("sairen: rename: {s} returned no workspace edit; check that the position names a renamable symbol\n", .{server});
+        try err.print("cinnamon: rename: {s} returned no workspace edit; check that the position names a renamable symbol\n", .{server});
         try err.flush();
         return 1;
     };
@@ -1110,7 +1110,7 @@ pub fn run(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *
         } else known = false;
     }
     if (!known) {
-        try err.writeAll("sairen: usage: cin lsp [install [zig|rust|go|typescript|python|c]...]\n");
+        try err.writeAll("cinnamon: usage: cin lsp [install [zig|rust|go|typescript|python|c]...]\n");
         try err.flush();
         return 2;
     }
@@ -1259,5 +1259,5 @@ test "selectSafeAction filters quick-fix and organizeImports actions strictly" {
 
     // Formatting note.
     const note = (try formatAppliedFixes(a, &.{.{ .title = "Add\nimport", .path = "a.ts" }})).?;
-    try testing.expectEqualStrings("\n[sairen: language server auto-fix: applied 1 quick-fix: \"Add\" (\"a.ts\")]", note);
+    try testing.expectEqualStrings("\n[cinnamon: language server auto-fix: applied 1 quick-fix: \"Add\" (\"a.ts\")]", note);
 }

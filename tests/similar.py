@@ -47,7 +47,7 @@ PROJECT = {
 }
 WRITE = [('write', {'path': 'api.py', 'content': f'import time\n\n{AGAIN}'})]
 EDIT = [('edit', {'path': 'client.py', 'old': '# end', 'new': AGAIN.rstrip('\n')})]
-FULL = '\\n[sairen: Similar existing code: "net/retry.py":3 with_retry, used in "billing.py", tested in "tests/test_retry.py". Reuse it if it fits.]'
+FULL = '\\n[cinnamon: Similar existing code: "net/retry.py":3 with_retry, used in "billing.py", tested in "tests/test_retry.py". Reuse it if it fits.]'
 
 # name, files, script, expected text or None, use Git
 CASES = [
@@ -104,7 +104,7 @@ def main():
                 text, _, _ = ask(name, files, script, in_git)
                 assert text.count(NOTE) == (wanted is not None), (name, text)
                 if wanted:
-                    assert wanted.replace('\\n[sairen', '\n[sairen') in text, (name, text)
+                    assert wanted.replace('\\n[cinnamon', '\n[cinnamon') in text, (name, text)
                 print('ok', name)
 
             # A repository's settings can name a program for Git to run.

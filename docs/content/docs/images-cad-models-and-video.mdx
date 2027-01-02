@@ -5,7 +5,7 @@ description: "Paste images, render inline graphics, preview and inspect 3D/CAD m
 
 <a id="images-cad-models-and-video" className="command-anchor" />
 
-Sairen renders images, 3D/CAD models, and video directly in the transcript or in a pinned preview area above the composer. Ghostty and kitty outside tmux draw real pixels; other terminals use half-block cells.
+Cinnamon renders images, 3D/CAD models, and video directly in the transcript or in a pinned preview area above the composer. Ghostty and kitty outside tmux draw real pixels; other terminals use half-block cells.
 
 ## Format overview
 
@@ -29,7 +29,7 @@ Ctrl-V reads from `wl-paste` on Wayland, `xclip` on X11, or `osascript` on macOS
 
 Put `![caption](path)` on its own line to draw a local file in the transcript. Ghostty and kitty outside tmux show real pixels; other terminals use half-block cells.
 
-PNG, JPEG, GIF, BMP, and SVG work natively up to 16 MiB. For other formats such as WebP, Sairen tries `ffmpeg` if installed. For playback instead of a still frame, use `/pin demo.gif`, and remove a pin with `/unpin`.
+PNG, JPEG, GIF, BMP, and SVG work natively up to 16 MiB. For other formats such as WebP, Cinnamon tries `ffmpeg` if installed. For playback instead of a still frame, use `/pin demo.gif`, and remove a pin with `/unpin`.
 
 ## CAD formats
 

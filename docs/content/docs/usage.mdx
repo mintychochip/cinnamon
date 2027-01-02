@@ -21,7 +21,7 @@ cin usage --json     # recorded token history as JSON
 
 ## Token history
 
-Sairen records the token counts each provider reports for every completed model response, including plain answers, tool turns, and subagents. Reports group the last 24 hours, the last seven days, and all recorded history, broken down by provider, model, inference mode, and thinking level (with a separate row whenever the provider reported serving a different tier).
+Cinnamon records the token counts each provider reports for every completed model response, including plain answers, tool turns, and subagents. Reports group the last 24 hours, the last seven days, and all recorded history, broken down by provider, model, inference mode, and thinking level (with a separate row whenever the provider reported serving a different tier).
 
 - Cache reads and writes sit inside input, and reasoning sits inside output, so subsets are not double-counted.
 - When a response omits a count, the affected figure is marked with `+` instead of treating the request as free. `--json` also includes the request count behind every figure.
@@ -37,7 +37,7 @@ Records live in private JSONL files under the state directory in `sairen/usage/`
 
 `/usage` and `cin usage` report what providers say remains on your plans: Claude, ChatGPT, Copilot, and Antigravity sign-ins, OpenCode Go's 5-hour, weekly, and monthly meters, and an OpenRouter key's limit and spending. Add `--plans` to `cin usage --tokens` or `cin usage --json` to include limits alongside history.
 
-- Sairen queries providers side by side, waits at most 11 seconds, and caches results for five minutes in `sairen/picks/` under the state directory—shared by every session and by roles set to `auto`.
+- Cinnamon queries providers side by side, waits at most 11 seconds, and caches results for five minutes in `sairen/picks/` under the state directory—shared by every session and by roles set to `auto`.
 - When a provider fails, its last answer stays visible with its age and it is not queried again for a minute.
 - Muse Code and other API keys are not queried.
 
@@ -53,4 +53,4 @@ Records live in private JSONL files under the state directory in `sairen/usage/`
 
 `SAIREN_TRACE=0`, or setting `trace` to `off` in settings, disables usage recording along with tool traces.
 
-Chat Completions can still request usage when a [spending limit](./settings.mdx#spending-limits) requires it, when showing token stats, for interactive replies with `auto` thinking, or in `--no-tools --json` mode. Some strict chat endpoints reject that optional request field; if one returns 400 or 422, Sairen retries once without it and, if the retry succeeds, remembers the rejection for that process and its subagents.
+Chat Completions can still request usage when a [spending limit](./settings.mdx#spending-limits) requires it, when showing token stats, for interactive replies with `auto` thinking, or in `--no-tools --json` mode. Some strict chat endpoints reject that optional request field; if one returns 400 or 422, Cinnamon retries once without it and, if the retry succeeds, remembers the rejection for that process and its subagents.

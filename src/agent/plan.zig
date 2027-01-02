@@ -415,9 +415,9 @@ pub const Session = struct {
         if (s.failures < 2 or s.nudged) return null;
         s.nudged = true;
         return if (s.plans_this_turn > 0)
-            "\n[sairen: scripts have failed twice since the plan. If the evidence changed the approach, put a revised m.plan first in the next script that changes anything instead of drifting from the old one; ignore this if the next step is obvious.]"
+            "\n[cinnamon: scripts have failed twice since the plan. If the evidence changed the approach, put a revised m.plan first in the next script that changes anything instead of drifting from the old one; ignore this if the next step is obvious.]"
         else
-            "\n[sairen: two scripts have failed without a plan, so this may be harder than it looked. If the next step isn't obvious, stop and read what you're missing, then put m.plan first in the next script that changes anything.]";
+            "\n[cinnamon: two scripts have failed without a plan, so this may be harder than it looked. If the next step isn't obvious, stop and read what you're missing, then put m.plan first in the next script that changes anything.]";
     }
 };
 
@@ -426,9 +426,9 @@ pub const Reason = enum { asked, complex, risky };
 pub fn suggestion(reason: Reason) []const u8 {
     const tail = " Explore read-only first if you need facts, then put m.plan first in the first script that changes anything, with the work itself after it in that same script. Skip it if exploration shows the change is smaller than the prompt made it look.]";
     return switch (reason) {
-        .asked => "\n\n[sairen: the user asked for a plan before execution." ++ tail,
-        .complex => "\n\n[sairen: this looks multi-part enough that a plan may help, though the call is yours." ++ tail,
-        .risky => "\n\n[sairen: this touches something risky enough that a plan may help, though the call is yours." ++ tail,
+        .asked => "\n\n[cinnamon: the user asked for a plan before execution." ++ tail,
+        .complex => "\n\n[cinnamon: this looks multi-part enough that a plan may help, though the call is yours." ++ tail,
+        .risky => "\n\n[cinnamon: this touches something risky enough that a plan may help, though the call is yours." ++ tail,
     };
 }
 

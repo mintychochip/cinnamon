@@ -275,7 +275,7 @@ fn verifyKeyAt(gpa: Allocator, arena: Allocator, io: Io, protocol: auth.Protocol
         .method = .GET,
         .response_writer = &body.writer,
         .redirect_behavior = .not_allowed,
-        .headers = .{ .authorization = .omit, .accept_encoding = .{ .override = "identity" }, .user_agent = .{ .override = "sairen" } },
+        .headers = .{ .authorization = .omit, .accept_encoding = .{ .override = "identity" }, .user_agent = .{ .override = "cinnamon" } },
         .extra_headers = headers_buf[0..header_count],
     }) catch return .unverified;
     const code = @backingInt(authed.status);
@@ -288,7 +288,7 @@ fn verifyKeyAt(gpa: Allocator, arena: Allocator, io: Io, protocol: auth.Protocol
         .method = .GET,
         .response_writer = &probe_body.writer,
         .redirect_behavior = .not_allowed,
-        .headers = .{ .authorization = .omit, .accept_encoding = .{ .override = "identity" }, .user_agent = .{ .override = "sairen" } },
+        .headers = .{ .authorization = .omit, .accept_encoding = .{ .override = "identity" }, .user_agent = .{ .override = "cinnamon" } },
     }) catch return .public_endpoint;
     const anon_code = @backingInt(anon.status);
     return if (anon_code == 401 or anon_code == 403) .verified else .public_endpoint;
@@ -406,7 +406,7 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
     }
     const dir = try Trace.statePath(arena, env, "browser");
     const owner = env.get(inbox.id_variable) orelse "";
-    const no_browser = "no browser is connected. The user needs a running Chrome, Chromium or Brave with sairen's extension; `cin browser install` sets it up";
+    const no_browser = "no browser is connected. The user needs a running Chrome, Chromium or Brave with cinnamon's extension; `cin browser install` sets it up";
     // Each agent has a tab of its own, so the command says whose it is.
     const signed = if (owner.len == 0) args else try std.mem.concat(arena, []const u8, &.{ &.{ "as", owner }, args });
     var reply = try ask(arena, io, dir, signed) orelse return tools.failure(arena, no_browser, .{});
@@ -416,9 +416,9 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
         reply = try ask(arena, io, dir, args) orelse return tools.failure(arena, no_browser, .{});
     }
     if (!reply.ok and capture_provider != null and std.mem.eql(u8, reply.text, unknown))
-        return tools.failure(arena, "the browser has an older sairen extension without sealed capture-key; paste the key into cin login {s} or ask the user to run `cin browser install` and restart the browser", .{capture_provider.?});
+        return tools.failure(arena, "the browser has an older cinnamon extension without sealed capture-key; paste the key into cin login {s} or ask the user to run `cin browser install` and restart the browser", .{capture_provider.?});
     if (!reply.ok and scoped and std.mem.eql(u8, reply.text, unknown))
-        return tools.failure(arena, "the browser has an older sairen extension without --in, so nothing was done. The user can run `cin browser install` and restart the browser; until then, use a number from read", .{});
+        return tools.failure(arena, "the browser has an older cinnamon extension without --in, so nothing was done. The user can run `cin browser install` and restart the browser; until then, use a number from read", .{});
     if (!reply.ok) return tools.failure(arena, "{s}", .{reply.text});
     if (capture_provider) |id| {
         const secret = reply.secret orelse
@@ -426,7 +426,7 @@ fn call(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.Enviro
         return saveCapturedKey(gpa, arena, io, env, auth.find(id).?, secret, null);
     }
     if (old and std.mem.eql(u8, args[at], "open"))
-        return .{ .ok = true, .text = try std.fmt.allocPrint(arena, "{s}\nThe browser has an older sairen extension, where every open makes another tab. Stay in this one with click, back and eval, and close it when you're done. Tell the user that running `cin browser install` and restarting the browser fixes this.", .{reply.text}) };
+        return .{ .ok = true, .text = try std.fmt.allocPrint(arena, "{s}\nThe browser has an older cinnamon extension, where every open makes another tab. Stay in this one with click, back and eval, and close it when you're done. Tell the user that running `cin browser install` and restarting the browser fixes this.", .{reply.text}) };
     if (deciding) return chosen(gpa, arena, io, env, reply.text);
     const image = reply.image orelse return .{ .ok = true, .text = try redactSecrets(arena, reply.text) };
     const decoder = std.base64.standard.Decoder;

@@ -1,11 +1,11 @@
 ---
-name: sairen-codemode
-description: Batch local inspection, verification, VFS, CAD, browser, secret, todo, goal mode, autoresearch, and tradeoff work through Sairen's codemode MCP tools (`execute`, `search`, `todo`, and `goal`).
+name: cinnamon-codemode
+description: Batch local inspection, verification, VFS, CAD, browser, secret, todo, goal mode, autoresearch, and tradeoff work through Cinnamon's codemode MCP tools (`execute`, `search`, `todo`, and `goal`).
 ---
 
-# Sairen Codemode
+# Cinnamon Codemode
 
-Use the `sairen` MCP server when a task benefits from Sairen's `m.*` helpers
+Use the `cinnamon` MCP server when a task benefits from Cinnamon's `m.*` helpers
 or batching multiple dependent shell steps into a single turn:
 
 1. Call `search` first only when you do not already know a helper's flags or
@@ -25,5 +25,5 @@ or batching multiple dependent shell steps into a single turn:
    - For `autoresearch`, follow the returned experiment loop rules using
      `autoresearch.md`, `autoresearch.metrics`, git worktrees, and
      `m.tradeoff --charts autoresearch.metrics` inside `execute`.
-5. Keep `m.agent` and `m.batch` disabled (the default in `srn mcp serve`) unless
-   you explicitly configured a Sairen provider and passed `--allow-agent`.
+5. Keep `m.agent` and `m.batch` disabled (the default in `cin mcp serve`) unless
+   you explicitly configured a Cinnamon provider and passed `--allow-agent`.

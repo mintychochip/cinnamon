@@ -1,19 +1,19 @@
 ---
-title: "Why Sairen is fast"
-description: "The memory, I/O, concurrency, snapshot, and cancellation choices that keep Sairen fast and lightweight as a single-threaded Zig binary."
+title: "Why Cinnamon is fast"
+description: "The memory, I/O, concurrency, snapshot, and cancellation choices that keep Cinnamon fast and lightweight as a single-threaded Zig binary."
 ---
 
 <a id="how-it-stays-small" className="command-anchor" />
 
-Sairen stays small by avoiding background daemons, thread pools, and unnecessary work per turn. Instead, it keeps state in flat, bounded buffers and pushes concurrency into short-lived child processes.
+Cinnamon stays small by avoiding background daemons, thread pools, and unnecessary work per turn. Instead, it keeps state in flat, bounded buffers and pushes concurrency into short-lived child processes.
 
 ## Incremental request buffer
 
-For direct HTTP providers, Sairen holds the serialized conversation in a growing buffer. On an ordinary turn it appends only the new messages and finishes the request without reserializing the whole history. That stable prefix also lets providers reuse cached input. Compaction and model switches can rebuild the history; `/new` starts over.
+For direct HTTP providers, Cinnamon holds the serialized conversation in a growing buffer. On an ordinary turn it appends only the new messages and finishes the request without reserializing the whole history. That stable prefix also lets providers reuse cached input. Compaction and model switches can rebuild the history; `/new` starts over.
 
 ## Single-threaded execution
 
-Sairen itself is single-threaded — parallel jobs run in child processes instead. By default, `execute` retains the last 50 KiB of command output, and a scratch arena holding one reply and its tool results is reset after every round trip.
+Cinnamon itself is single-threaded — parallel jobs run in child processes instead. By default, `execute` retains the last 50 KiB of command output, and a scratch arena holding one reply and its tool results is reset after every round trip.
 
 ## Background `/undo` snapshots
 
@@ -31,4 +31,4 @@ By the time a model finishes replying, usually only a few milliseconds remain un
 
 Because the standard library retries reads interrupted by a signal, pressing `Esc` or `Ctrl-C` during a turn shuts down the live socket and kills the running command's process group directly from the signal handler.
 
-History is then repaired so the next prompt stays valid: partial replies are marked interrupted, and calls that never ran still receive results. If Sairen itself crashes, it restores the terminal state before printing the panic message or writing a core dump.
+History is then repaired so the next prompt stays valid: partial replies are marked interrupted, and calls that never ran still receive results. If Cinnamon itself crashes, it restores the terminal state before printing the panic message or writing a core dump.

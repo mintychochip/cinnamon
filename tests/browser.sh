@@ -141,7 +141,7 @@ has "$(b -t 99999 read 2>&1 || true)" 'no such driven tab'
 b shot "$d/shot.png" >/dev/null; has "$(head -c 8 "$d/shot.png" | tr -d '\0')" PNG
 has "$(corner "$d/shot.png")" ffffff
 sleep 2; has "$(look 8931/)" b5541c
-[[ $(b read) != *'Sairen '* ]] && echo 'ok the mark stays out of read'
+[[ $(b read) != *'Cinnamon '* ]] && echo 'ok the mark stays out of read'
 [[ -z ${KEEP_LOOK-} ]] || { b eval 'scrollTo(0,0)' >/dev/null; b click Send >/dev/null; look 8931/ >/dev/null; cp "$d/look.png" "$KEEP_LOOK-busy.png"; sleep 4; look 8931/ >/dev/null; cp "$d/look.png" "$KEEP_LOOK-idle.png"; }
 has "$(b click 'Next page')" 'Two'; has "$(b wait 'Second page')" 'found'
 has "$(b back)" 'Shop'; has "$(b eval '1+1')" 2; has "$(b close)" closed
@@ -315,7 +315,7 @@ while True:
 P
 for _ in $(seq 50); do [[ -S $d/old/sairen/browser/1.sock ]] && break; sleep .1; done
 aged() { XDG_STATE_HOME="$d/old" as ann "$@"; }
-has "$(aged open http://a.test/)" 'older sairen extension'
+has "$(aged open http://a.test/)" 'older cinnamon extension'
 [[ $(grep -c '^\["open"' "$d/old/asked") == 1 ]] || { echo 'FAILED: an old extension opened twice'; exit 1; }
 [[ $(aged read) != *older* ]] && echo 'ok only open mentions an old extension'
 "$sairen" browser uninstall

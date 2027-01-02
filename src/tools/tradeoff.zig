@@ -2354,7 +2354,7 @@ fn writeParetoObj(
     }
 
     // 5. Write header comment, vertex-colored vertices, and 1-indexed triangles.
-    try out.appendSlice(arena, "# Sairen m.tradeoff 3D Pareto frontier mesh\n");
+    try out.appendSlice(arena, "# Cinnamon m.tradeoff 3D Pareto frontier mesh\n");
     try out.appendSlice(arena, "# axes: ");
     const axis_metrics = [3]Metric{ mx, my, mz };
     const axis_labels = [3][]const u8{ "X", "Y", "Z" };

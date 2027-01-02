@@ -1,9 +1,9 @@
 ---
 title: "Run performance experiments"
-description: "Let Sairen try ideas one at a time, measure each one, and keep the versions that are really better."
+description: "Let Cinnamon try ideas one at a time, measure each one, and keep the versions that are really better."
 ---
 
-Use `/autoresearch` to improve something you can measure, such as speed, memory use, or accuracy. Sairen measures the starting point, tries one idea at a time, and keeps a record of every result.
+Use `/autoresearch` to improve something you can measure, such as speed, memory use, or accuracy. Cinnamon measures the starting point, tries one idea at a time, and keeps a record of every result.
 
 ## Start a run
 
@@ -13,7 +13,7 @@ Say what to improve and what must not break:
 /autoresearch make the parser benchmark faster without breaking the tests
 ```
 
-Include a target or a limit if you have one. Without either, Sairen keeps experimenting until you pause it, and every turn uses tokens.
+Include a target or a limit if you have one. Without either, Cinnamon keeps experimenting until you pause it, and every turn uses tokens.
 
 - `/autoresearch pause` stops for now, and `/autoresearch resume` continues.
 - `/autoresearch clear` ends the run.
@@ -27,7 +27,7 @@ Two files in that worktree hold the record:
 - `autoresearch.md` describes each idea and what happened, including failures.
 - `autoresearch.metrics` holds the measurements.
 
-Sairen compares the measurements with `m.tradeoff`, a helper it runs in its own scripts. You can ask it to run any of these:
+Cinnamon compares the measurements with `m.tradeoff`, a helper it runs in its own scripts. You can ask it to run any of these:
 
 | Command | Shows |
 | --- | --- |
@@ -37,7 +37,7 @@ Sairen compares the measurements with `m.tradeoff`, a helper it runs in its own 
 
 ## Search a fixed set of options
 
-When there is a known list of settings to try, Sairen can work through the combinations instead of inventing ideas. Here is a log with two settings and six combinations:
+When there is a known list of settings to try, Cinnamon can work through the combinations instead of inventing ideas. Here is a log with two settings and six combinations:
 
 ```text
 metric latency lower ms
@@ -82,11 +82,11 @@ A version can score well and still be worse in ways the numbers miss. These line
 - **Required checks:** `#require unicode Test non-ASCII inputs` names a check every version must pass, and `#challenge trial-a unicode pass` records the result. A version with a missing or failed check is left out of `validated`, the list to choose from.
 - **Repeated measurements:** `#sample trial-a 98 41` records one repeat, with a value for each metric. Give every version at least three, measured under the same conditions in the same order.
 
-The `gates.blind_spots` field warns about gaps, such as having only one metric or no required checks. Sairen can't tell whether a recorded result is true, so look at the checks yourself before you rely on a winner.
+The `gates.blind_spots` field warns about gaps, such as having only one metric or no required checks. Cinnamon can't tell whether a recorded result is true, so look at the checks yourself before you rely on a winner.
 
 ## Lines that record a trial
 
-Sairen writes these for you. They are useful when you read a log or continue someone else's:
+Cinnamon writes these for you. They are useful when you read a log or continue someone else's:
 
 | Line | Meaning |
 | --- | --- |

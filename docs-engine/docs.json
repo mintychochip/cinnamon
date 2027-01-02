@@ -1,6 +1,6 @@
 {
   "$schema": "./schema.json",
-  "name": "Sairen",
+  "name": "Cinnamon",
   "tagline": "A coding agent that runs in your terminal.",
   "backend": {
     "type": "fumadocs",
@@ -68,7 +68,7 @@
       ]
     },
     {
-      "group": "Use Sairen",
+      "group": "Use Cinnamon",
       "question": "How do I do this?",
       "holds": "Doing a task with the tool while working: prompts, goals, undo, subagents, experiments, browser, images",
       "pages": [

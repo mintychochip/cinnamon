@@ -1,14 +1,14 @@
 ---
 title: "Plugins"
-description: "Extend Sairen with custom script tools, slash commands, and system-prompt instructions from your config directory."
+description: "Extend Cinnamon with custom script tools, slash commands, and system-prompt instructions from your config directory."
 ---
 
 <a id="plugins" className="command-anchor" />
 
-Plugins let you add custom `m.*` tools, interactive `/commands`, and system-prompt instructions without modifying Sairen itself.
+Plugins let you add custom `m.*` tools, interactive `/commands`, and system-prompt instructions without modifying Cinnamon itself.
 
 <Callout type="warn">
-Plugins run as you, without a sandbox unless [yours is on](./sandbox.mdx#sandbox), so install only plugins you trust. Sairen never loads plugins from project directories, so opening a repository cannot install one.
+Plugins run as you, without a sandbox unless [yours is on](./sandbox.mdx#sandbox), so install only plugins you trust. Cinnamon never loads plugins from project directories, so opening a repository cannot install one.
 </Callout>
 
 ## Plugin layout
@@ -66,7 +66,7 @@ Tool signatures and instructions go out with every request, so keep them concise
 | Inspect loaded plugins, tools, commands, and errors in chat | `/extensions` or `./extensions` (no model request) |
 | Pick up plugin changes during a session | `/reload` |
 
-A plugin with an error, or a name that is built in or already taken, is skipped as a whole and Sairen reports why.
+A plugin with an error, or a name that is built in or already taken, is skipped as a whole and Cinnamon reports why.
 
 <Callout type="info">
 `--no-tools`, `--serve`, and `--system-file` omit plugins.

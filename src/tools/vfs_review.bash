@@ -328,7 +328,7 @@ class Baseline:
             with open('baseline', 'rb') as f:
                 data = f.read()
         except FileNotFoundError:
-            self.why = "this live layer has no record of the files it started from; an older sairen made it"
+            self.why = "this live layer has no record of the files it started from; an older Cinnamon made it"
             return
         try:
             text, digest = data[:-32], data[-32:]
@@ -337,7 +337,7 @@ class Baseline:
                 raise ValueError
             head = json.loads(line)
             if head['version'] == 1:
-                self.why = "an older sairen made this live layer, without a sound record of the files it started from"
+                self.why = "an older Cinnamon made this live layer, without a sound record of the files it started from"
                 return
             if head['version'] != 2 or head['root'] != root or not head['boot']:
                 raise ValueError

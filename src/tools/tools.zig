@@ -26,10 +26,10 @@ pub const natives = [_]struct {
 }{
     .{
         .usage = "read({path, offset?, limit?, hash?})",
-        .contract = "text from 1-based offset; up to 2000 lines/50KB; hash:true adds LINE#hhhh anchors for patch; sairen remembers the lines, so a later change to them arrives as a diff",
+        .contract = "text from 1-based offset; up to 2000 lines/50KB; hash:true adds LINE#hhhh anchors for patch; cinnamon remembers the lines, so a later change to them arrives as a diff",
         .example = "read({\"path\":\"README.md\",\"offset\":1,\"limit\":20})",
         .concepts = "inspect view show display open peek preview contents examine fetch load cat head tail lines page",
-        .tool = .{ .name = "read", .description = "Read a text file. Returns at most 2000 lines or 50KB; continue with offset. Set hash: true to include LINE#hhhh anchors for patch. Sairen remembers lines read here and reports later changes as a diff.", .parameters =
+        .tool = .{ .name = "read", .description = "Read a text file. Returns at most 2000 lines or 50KB; continue with offset. Set hash: true to include LINE#hhhh anchors for patch. Cinnamon remembers lines read here and reports later changes as a diff.", .parameters =
         \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"First line, 1-based"},"limit":{"type":"integer","description":"Maximum lines"},"hash":{"type":"boolean","description":"Include LINE#hhhh anchors for patch"}},"required":["path"]}
         },
     },

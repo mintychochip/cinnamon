@@ -200,7 +200,7 @@ export function resolveTheme(config: ThemeConfig, basePath = '') {
 
   if (config.links !== undefined && !Array.isArray(config.links)) fail('links', 'must be a list');
   return {
-    name: config.name === undefined ? 'Sairen' : text(config.name, 'name'),
+    name: config.name === undefined ? 'Cinnamon' : text(config.name, 'name'),
     light,
     dark,
     appearance: appearance as 'system' | 'light' | 'dark',

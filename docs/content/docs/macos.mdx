@@ -20,7 +20,7 @@ export PATH="$HOME/.local/bin:$PATH"
 cin --version
 ```
 
-The installer selects `macos-arm64` for Apple silicon or `macos-x64` for Intel, verifies the archive and installs `cin`. A version starting with `cinnamon` or `sairen` is expected. The installer doesn't edit your shell settings. For new Terminal windows, run this once if you use zsh:
+The installer selects `macos-arm64` for Apple silicon or `macos-x64` for Intel, verifies the archive and installs `cin`. The current release reports a version starting with `cinnamon`; v1.0.0 said `sairen`. The installer doesn't edit your shell settings. For new Terminal windows, run this once if you use zsh:
 
 ```sh
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
@@ -62,8 +62,8 @@ These features are refused with an explicit message:
 
 These behaviors differ from Linux or are limited:
 
-- Rebuilding Sairen while it runs replaces the binary its scripts call (on Linux they keep the old binary). Run `/reload` after a rebuild.
-- Prompts for Muse Code and Antigravity are passed through a file in your private temporary directory and deleted after the turn. If Sairen is killed, the file remains.
+- Rebuilding Cinnamon while it runs replaces the binary its scripts call (on Linux they keep the old binary). Run `/reload` after a rebuild.
+- Prompts for Muse Code and Antigravity are passed through a file in your private temporary directory and deleted after the turn. If Cinnamon is killed, the file remains.
 - A timeout can miss a child process that leaves the script's process group and loses its parent.
 - `m.secret save` has no keyring backend, so it writes a user-readable-only file.
 - Notifications use the terminal when supported and `osascript` elsewhere. Pasted images also use `osascript`.
@@ -86,7 +86,7 @@ Manual checks (ordered roughly from most to least likely to break):
 5. `/undo` after an edit, a new file, and a deletion — including on a case-insensitive filesystem and with accented filenames.
 6. `/reload`, confirming the conversation stays intact.
 7. `m.agent` in a Git repository: two subagents at once, plus messaging between agents.
-8. Quit an editor connected via `cin acp` and confirm no `sairen` process remains.
+8. Quit an editor connected via `cin acp` and confirm no `cin` process remains.
 9. Paste an image with `Ctrl-V`, and let a 10-second turn finish while another window is focused.
 10. `m.web_search`, `m.ask`, `m.term job`, and `cin watch`.
 11. Run once with only `/bin/bash` available and read the error message.
@@ -97,6 +97,6 @@ Manual checks (ordered roughly from most to least likely to break):
 zig build check-macos
 ```
 
-This cross-compiles Sairen along with the application, TUI, and platform tests for both Mac architectures from Linux without an SDK. It also runs `scripts/check_platform.py` to catch code that compiles on Linux but fails on macOS (raw Linux syscalls, `/proc` paths, and GNU-only flags in the shell prelude). Nothing it builds is executed.
+This cross-compiles Cinnamon along with the application, TUI, and platform tests for both Mac architectures from Linux without an SDK. It also runs `scripts/check_platform.py` to catch code that compiles on Linux but fails on macOS (raw Linux syscalls, `/proc` paths, and GNU-only flags in the shell prelude). Nothing it builds is executed.
 
 Platform-specific code belongs in `src/core/platform.zig`. Import `linux` and `posix` from `@import("platform")` (which re-exports the standard library on Linux). When a feature is missing on macOS, implement its macOS equivalent in `src/core/platform_darwin.zig` or refuse it cleanly.

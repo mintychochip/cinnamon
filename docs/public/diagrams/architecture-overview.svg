@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="640" viewBox="0 0 760 640" role="img" aria-labelledby="title desc">
-  <title id="title">Sairen system overview</title>
+  <title id="title">Cinnamon system overview</title>
   <desc id="desc">Interactive, headless, and editor front ends enter through main.zig. The agent loop coordinates provider streaming and the tool runtime, which connect to model APIs and the local project.</desc>
   <style>
     :root { color-scheme: light dark; }

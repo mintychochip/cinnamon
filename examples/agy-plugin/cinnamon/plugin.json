@@ -1,0 +1,5 @@
+{
+  "name": "cinnamon-codemode",
+  "version": "0.1.0",
+  "description": "Expose Cinnamon's codemode script helpers (execute and search) to Antigravity over stdio MCP."
+}

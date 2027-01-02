@@ -227,7 +227,7 @@ pub fn shellHasTerminal(t: Tmux, described: []const u8) !bool {
 pub fn attach(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !u8 {
     if (!validName(name)) return error.InvalidName;
     const t: Tmux = .{ .arena = arena, .io = io, .env = try cleanEnv(arena, env) };
-    const hint = try std.fmt.allocPrint(arena, " sairen can see and type here | {s} | Ctrl-B D leaves ", .{name});
+    const hint = try std.fmt.allocPrint(arena, " cinnamon can see and type here | {s} | Ctrl-B D leaves ", .{name});
     const target = try std.fmt.allocPrint(arena, "={s}:", .{name});
     if (!(try t.run(&.{ "has-session", "-t", target })).term.success()) {
         const r = try t.run(&.{ "new-session", "-d", "-s", name });

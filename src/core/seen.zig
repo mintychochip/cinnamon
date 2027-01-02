@@ -305,7 +305,7 @@ pub fn note(s: *Seen, arena: Allocator, cwd: Str) !?Str {
     const found = if (s.entries.items.len == 0) "" else try s.collect(arena, cwd);
     if (s.pending.items.len == 0 and found.len == 0) return null;
     const text = try std.mem.concat(arena, u8, &.{
-        "[sairen: files changed on disk since you read them. Trust this over what you read earlier; a diff below covers only the lines you read, with a little context.]\n",
+        "[cinnamon: files changed on disk since you read them. Trust this over what you read earlier; a diff below covers only the lines you read, with a little context.]\n",
         s.pending.items,
         found,
     });

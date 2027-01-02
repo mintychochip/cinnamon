@@ -132,7 +132,7 @@ COMMAND_NOTES = (
     ('cin lsp rename', 'Rename a symbol using a language server'),
     ('cin lsp', 'Show or install language servers'),
     ('cin mcp add', 'Register an HTTP or stdio MCP server'),
-    ('cin mcp serve', 'Run Sairen as an MCP server on stdio'),
+    ('cin mcp serve', 'Run Cinnamon as an MCP server on stdio'),
     ('cin mcp', 'List or remove configured MCP servers'),
     ('cin modeling tree', 'Inspect, validate, ring-check or build a model'),
     ('cin modeling band', 'Generate a band STEP file or verify against a spec'),

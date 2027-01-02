@@ -3,7 +3,7 @@
 
 usage: npm_pack.py DIST OUT
 
-DIST holds sairen-PLATFORM.tar.gz for every platform. OUT must not exist.
+DIST holds cinnamon-PLATFORM.tar.gz for every platform. OUT must not exist.
 The version comes from build.zig.zon.
 """
 import json
@@ -28,11 +28,11 @@ def main():
     package = json.loads((ROOT / "npm/package.json").read_text())
     package["version"] = version()
     # The binary's own version string is separate; don't ship a mismatch.
-    marker = f"sairen {package['version']}\n".encode()
+    marker = f"cinnamon {package['version']}\n".encode()
 
     out.mkdir(parents=True)
     for platform in PLATFORMS:
-        with tarfile.open(dist / f"sairen-{platform}.tar.gz") as archive:
+        with tarfile.open(dist / f"cinnamon-{platform}.tar.gz") as archive:
             binary = archive.extractfile("cin").read()
             notices = archive.extractfile("THIRD_PARTY_NOTICES.md").read()
         if marker not in binary:

@@ -2,7 +2,7 @@
 # Run from a checkout or pipe to sh. Keep the entry point last for piped installs.
 set -eu
 
-die() { echo "sairen: $*" >&2; exit 1; }
+die() { echo "cinnamon: $*" >&2; exit 1; }
 
 install_sairen() {
     bin=${SAIREN_INSTALL_DIR:-"$HOME/.local/bin"}
@@ -36,7 +36,7 @@ install_sairen() {
         aarch64|arm64) arch=arm64 ;;
         *) die 'Unsupported CPU architecture' ;;
     esac
-    archive=sairen-$os-$arch.tar.gz
+    archive=cinnamon-$os-$arch.tar.gz
     mkdir -p "$bin"
     for file in $files; do
         [ ! -L "$bin/$file" ] || die "Refusing to replace a symbolic link: $bin/$file. Use the original installation method."
@@ -48,9 +48,9 @@ install_sairen() {
     cd "$tmp"
     curl -fsSL --proto '=https' "$url/SHA256SUMS" -o SHA256SUMS
     expected=$(awk -v name="$archive" '$2 == name { print $1 }' SHA256SUMS)
-    # v0.1.0 predates the archive and command renames.
+    # v1.0.0 was called Sairen.
     if [ -z "$expected" ]; then
-        archive=cinnamon-$os-$arch.tar.gz
+        archive=sairen-$os-$arch.tar.gz
         expected=$(awk -v name="$archive" '$2 == name { print $1 }' SHA256SUMS)
         [ -n "$expected" ] || die "This release has no $os-$arch archive"
     fi
@@ -62,13 +62,12 @@ install_sairen() {
     fi
     [ "${digest%% *}" = "$expected" ] || die "Checksum mismatch for $archive"
     tar -xzf "$archive"
-    case $archive in
-        cinnamon-*)
-            mv cinnamon cin
-            if [ "$os" = linux ]; then mv cinnamon-vfs sairen-vfs; fi
-            echo 'This Cinnamon release calls the command cmn in its help. Use cin.'
-            ;;
-    esac
+    # v0.1.0 predates the command rename.
+    if [ ! -e cin ] && [ -f cinnamon ]; then
+        mv cinnamon cin
+        if [ "$os" = linux ]; then mv cinnamon-vfs sairen-vfs; fi
+        echo 'This Cinnamon release calls the command cmn in its help. Use cin.'
+    fi
     changes=
     for file in $files; do
         [ -f "$file" ] && [ ! -L "$file" ] && [ -x "$file" ] || die "Missing executable: $file"

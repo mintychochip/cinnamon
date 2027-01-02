@@ -533,7 +533,7 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
     const settings = try std.fs.path.resolve(arena, &.{ cwd, configured });
     if (within(settings, root)) try Io.Dir.cwd().createDirPath(io, settings);
     const settings_real = real(arena, io, settings) orelse settings;
-    if (within(root, settings_real)) return refuse(arena, "the project is inside sairen's settings directory, which stays read-only", .{});
+    if (within(root, settings_real)) return refuse(arena, "the project is inside cinnamon's settings directory, which stays read-only", .{});
     if (within(settings_real, root)) {
         if (!std.mem.eql(u8, settings, settings_real) and within(settings, root)) return refuse(arena, "{s} goes through a symbolic link in the project", .{settings});
         try guard.pin(arena, settings_real);
@@ -541,7 +541,7 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
     for ([_]Str{ "auth.json", "settings.json", "secrets.env" }) |name| {
         const file = real(arena, io, try std.fs.path.join(arena, &.{ settings_real, name })) orelse continue;
         if (within(file, root) and !within(file, settings_real))
-            return refuse(arena, "sairen's {s} is a link into the project, where commands could change it", .{name});
+            return refuse(arena, "cinnamon's {s} is a link into the project, where commands could change it", .{name});
     }
 
     // -- Git: hooks and config name programs that run outside later --
@@ -557,7 +557,7 @@ pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
         const state = try std.fs.path.resolve(arena, &.{path});
         try Io.Dir.cwd().createDirPath(io, state);
         const state_real = real(arena, io, state) orelse state;
-        if (within(root, state_real)) return refuse(arena, "the project is inside sairen's state directory", .{});
+        if (within(root, state_real)) return refuse(arena, "the project is inside cinnamon's state directory", .{});
         if (within(state_real, root)) {
             if (!std.mem.eql(u8, state, state_real)) return refuse(arena, "{s} goes through a symbolic link in the project", .{state});
             try guard.pin(arena, state_real);
@@ -681,9 +681,9 @@ pub fn report(io: Io) void {
     if (!box.ran) return;
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
-    if (!box.quick) if (search(box, arena.allocator(), io, true) catch null) |why| std.debug.print("sairen: {s}, so check for new ones yourself before you use git there\n", .{why});
+    if (!box.quick) if (search(box, arena.allocator(), io, true) catch null) |why| std.debug.print("cinnamon: {s}, so check for new ones yourself before you use git there\n", .{why});
     for (box.fresh.items) |path| if (kind(io, path) != null)
-        std.debug.print("sairen: {s} is a Git repository that appeared while sandboxed commands ran. Git and tools that use it can run programs its configuration and hooks name, so check those first.\n", .{clean(arena.allocator(), path, 4096) catch return});
+        std.debug.print("cinnamon: {s} is a Git repository that appeared while sandboxed commands ran. Git and tools that use it can run programs its configuration and hooks name, so check those first.\n", .{clean(arena.allocator(), path, 4096) catch return});
 }
 
 /// Adds repositories that weren't there before to `fresh`.

@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "sairen": {
-      "command": "srn",
+    "cinnamon": {
+      "command": "cin",
       "args": ["mcp", "serve"]
     }
   }
