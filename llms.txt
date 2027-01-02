@@ -1,0 +1,50 @@
+# Sairen
+
+
+- **Get started**
+- [Cinnamon](/sairen/llms.mdx/index.md): A coding agent that runs in your terminal.
+- [Quickstart](/sairen/llms.mdx/your-first-session.md): Walk through a first Sairen session by reproducing a failing test, asking for a fix, and reviewing the diff before exiting.
+- [Connect a model](/sairen/llms.mdx/providers.md): Set up Sairen's 42 providers, sign-in methods, local servers, inference modes, thinking levels, retries, and output limits.
+- [Install on macOS](/sairen/llms.mdx/macos.md): Experimental macOS build instructions, known differences from Linux, and the verification checklist for first-time Mac testing.
+- [Windows](/sairen/llms.mdx/windows.md): Install Sairen on Windows, and what works differently there.
+
+- **Use Sairen**
+- [Write prompts](/sairen/llms.mdx/the-prompt.md): Use the command palette, edit multiline drafts, steer or queue turns, and read the live composer indicators while Sairen runs.
+- [Understand the screen](/sairen/llms.mdx/the-transcript.md): How Sairen renders replies, diffs, tool rows, diagrams, file previews, links, and mouse selection in the terminal.
+- [Start and switch sessions](/sairen/llms.mdx/using-the-terminal.md): Start fresh conversations, reload rebuilt binaries, toggle the task panel, and understand how model switching handles history.
+- [Run performance experiments](/sairen/llms.mdx/autoresearch.md): Let Sairen try ideas one at a time, measure each one, and keep the versions that are really better.
+- [Control a browser](/sairen/llms.mdx/browser-and-terminal.md): Drive Chrome, Chromium, or Brave with m.browser and share persistent tmux terminals with m.term.
+- [Watch browser activity](/sairen/llms.mdx/while-it-drives-a-browser.md): Understand the live browser status rows, indicators, completion summary, and redaction rules while an agent uses m.browser.
+- [Images, 3D and video](/sairen/llms.mdx/images-cad-models-and-video.md): Paste images, render inline graphics, preview and inspect 3D/CAD models, pin live exports, and play video directly in the terminal.
+- [Charts and panels](/sairen/llms.mdx/bar-charts.md): How Sairen renders inline chart code fences as horizontal bar charts or Braille line charts with optional noise and baseline comparisons.
+- [Comparison tables](/sairen/llms.mdx/comparison-tables.md): How Sairen formats Markdown tables with status marks into scannable comparison grids with collapsible notes.
+
+- **Stay in control**
+- [Sandbox](/sairen/llms.mdx/sandbox.md): Restrict Sairen script writes to the project directory and private temporary storage using Bubblewrap and Landlock.
+- [Trusted folders](/sairen/llms.mdx/folder-trust.md): Control which project folders can load instructions and MCP servers into Sairen sessions.
+- [Hide pasted secrets](/sairen/llms.mdx/keys-and-passwords-in-the-composer.md): See how Sairen masks pasted keys and passwords in the composer, exposes real values only to scripts, and keeps them out of saved history.
+- [Use saved secrets](/sairen/llms.mdx/keys-that-already-live-somewhere.md): Reference secrets in .env files, keyrings, or password managers with m.secret so commands receive values without exposing them to the model.
+- [Usage and limits](/sairen/llms.mdx/usage.md): Track local token history, inspect remaining provider plan limits, and visualize context window usage.
+- [Activity logs and privacy](/sairen/llms.mdx/tool-traces.md): What Sairen records locally for tool calls and HTTP request attempts, how to turn tracing off, and how to replay or export runs offline.
+
+- **Customize**
+- [Settings](/sairen/llms.mdx/settings.md): Configure models, themes, compaction, spending limits, roles, hedging, tool classification, and decision models in Sairen.
+- [Skills](/sairen/llms.mdx/skills.md): Package reusable task instructions in SKILL.md folders that Sairen lists in the system prompt and loads on demand.
+- [Plugins](/sairen/llms.mdx/plugins.md): Extend Sairen with custom script tools, slash commands, and system-prompt instructions from your config directory.
+- [MCP servers](/sairen/llms.mdx/mcp-servers.md): Connect stdio and HTTP Model Context Protocol servers so Sairen scripts can call external tools via m.mcp.
+- [Language servers](/sairen/llms.mdx/language-servers.md): Install and configure language servers for symbol renaming, semantic highlighting, inline diagnostics, and auto-fixes.
+- [Connect other apps](/sairen/llms.mdx/inside-paseo-and-other-clients.md): Run Sairen inside Paseo or any Agent Client Protocol client using cin acp, and optionally add a terminal profile.
+- [Christmas mode](/sairen/llms.mdx/christmas-mode-and-the-pet.md): Configure seasonal Christmas mode with an interactive snow bank and toggle the pixel pet on the idle composer.
+
+- **Look it up**
+- [Slash commands](/sairen/llms.mdx/slash-commands.md): Reference for every built-in Sairen slash command, goal mode, review workflow, and prompt shortcut.
+- [Command line](/sairen/llms.mdx/command-line.md): Command-line flags, subcommands and exit status.
+- [Script tool reference](/sairen/llms.mdx/two-tools-and-where-the-turns-go.md): How Sairen's script-first tool model, hash-anchored file edits, native Bash fast paths, and m.* helpers cut model round trips while keeping isolation explicit.
+- [Run work in parallel](/sairen/llms.mdx/task-runtime.md): How Sairen runs parallel patch batches, best-of-N attempts, cached verification, prompt cache routing, static code inspection, and offline task trace analysis.
+
+- **How it's built**
+- [Architecture](/sairen/llms.mdx/architecture.md): How Sairen combines a single Zig binary, one agent loop, three wire protocols, and two separate isolation layers across terminal, headless, and editor front ends.
+- [Why Sairen is fast](/sairen/llms.mdx/how-it-stays-small.md): The memory, I/O, concurrency, snapshot, and cancellation choices that keep Sairen fast and lightweight as a single-threaded Zig binary.
+- [Speed and memory benchmarks](/sairen/llms.mdx/measured.md): Reference binary size, startup latency, and PSS memory numbers for Sairen alongside comparability caveats and the A/B benchmark harness.
+- [Terminal UI library](/sairen/llms.mdx/the-tui-library.md): How to embed Sairen's standalone, dependency-free Zig tui module for raw terminal sessions, clipped canvases, widgets, markdown, and diagrams.
+- [Model radar charts](/sairen/llms.mdx/model-picker-radar.md): How /model displays embedded Artificial Analysis percentile radar charts and how to refresh the snapshot locally or via GitHub Actions.

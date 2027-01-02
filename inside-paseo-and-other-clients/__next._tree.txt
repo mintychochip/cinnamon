@@ -1,0 +1,4 @@
+:HL["/sairen/_next/static/chunks/2be94j13r98-b.css","style"]
+2:[["children",{"s":"__PAGE__","h":160}]]
+1:[["children",{"s":{"n":"slug","t":"oc","k":"inside-paseo-and-other-clients","s":["api","llms-full.txt","llms.mdx","llms.txt"]},"h":64,"c":"$Q2"}]]
+0:{"b":"N5VLI5srZi1SmOQk-bNoD","t":{"t":{"s":"","h":16,"c":"$Q1"}}}

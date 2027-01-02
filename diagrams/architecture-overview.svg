@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="640" viewBox="0 0 760 640" role="img" aria-labelledby="title desc">
+  <title id="title">Sairen system overview</title>
+  <desc id="desc">Interactive, headless, and editor front ends enter through main.zig. The agent loop coordinates provider streaming and the tool runtime, which connect to model APIs and the local project.</desc>
+  <style>
+    :root { color-scheme: light dark; }
+    .box { fill: light-dark(#f1f1ed, #1e2022); stroke: light-dark(#c9c9c2, #42464b); stroke-width: 1.5; }
+    .core { fill: light-dark(#e4f1ef, #193234); stroke: light-dark(#0b6e75, #5cc4cc); stroke-width: 1.5; }
+    .label { fill: light-dark(#1c1d1f, #e7e7e4); font: 600 16px system-ui, sans-serif; text-anchor: middle; }
+    .small { fill: light-dark(#5d6067, #a2a6ad); font: 13px system-ui, sans-serif; text-anchor: middle; }
+    .group { fill: light-dark(#0b6e75, #5cc4cc); font: 600 13px system-ui, sans-serif; letter-spacing: 1.5px; }
+    .line { fill: none; stroke: light-dark(#7b7e83, #73777d); stroke-width: 1.7; marker-end: url(#arrow); }
+    .arrow { fill: light-dark(#7b7e83, #73777d); }
+  </style>
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M 0 0 L 10 5 L 0 10 z"/></marker></defs>
+
+  <text class="group" x="20" y="20">FRONT ENDS</text>
+  <rect class="box" x="20" y="32" width="220" height="70" rx="9"/>
+  <text class="label" x="130" y="60">Interactive terminal</text>
+  <text class="small" x="130" y="82">ui/interactive.zig + TUI</text>
+  <rect class="box" x="270" y="32" width="220" height="70" rx="9"/>
+  <text class="label" x="380" y="60">Headless CLI</text>
+  <text class="small" x="380" y="82">print, JSON and JSONL</text>
+  <rect class="box" x="520" y="32" width="220" height="70" rx="9"/>
+  <text class="label" x="630" y="60">Editor client</text>
+  <text class="small" x="630" y="82">Agent Client Protocol</text>
+
+  <path class="line" d="M130 102 V125 H250 V145"/>
+  <path class="line" d="M380 102 V145"/>
+  <path class="line" d="M630 102 V125 H510 V145"/>
+  <rect class="core" x="180" y="145" width="400" height="66" rx="9"/>
+  <text class="label" x="380" y="173">Process composition · src/main.zig</text>
+  <text class="small" x="380" y="195">CLI, settings, authentication, startup and output routing</text>
+
+  <path class="line" d="M380 211 V258"/>
+  <rect class="core" x="180" y="260" width="400" height="74" rx="9"/>
+  <text class="label" x="380" y="289">Agent loop · src/agent/agent.zig</text>
+  <text class="small" x="380" y="312">Conversation, model requests, tool results and recovery</text>
+
+  <path class="line" d="M300 334 V360 H185 V390"/>
+  <path class="line" d="M460 334 V360 H575 V390"/>
+  <rect class="box" x="40" y="390" width="290" height="82" rx="9"/>
+  <text class="label" x="185" y="420">Provider streaming</text>
+  <text class="small" x="185" y="443">Chat · Anthropic · Responses</text>
+  <text class="small" x="185" y="462">src/provider/</text>
+  <rect class="box" x="430" y="390" width="290" height="82" rx="9"/>
+  <text class="label" x="575" y="420">Tool runtime</text>
+  <text class="small" x="575" y="443">Files · scripts · helpers · integrations</text>
+  <text class="small" x="575" y="462">src/tools/</text>
+
+  <path class="line" d="M185 472 V535"/>
+  <path class="line" d="M575 472 V535"/>
+  <rect class="box" x="40" y="535" width="290" height="72" rx="9"/>
+  <text class="label" x="185" y="565">Model APIs</text>
+  <text class="small" x="185" y="588">Hosted providers or local servers</text>
+  <rect class="box" x="430" y="535" width="290" height="72" rx="9"/>
+  <text class="label" x="575" y="565">Project and host services</text>
+  <text class="small" x="575" y="588">Files, processes, MCP, LSP and browser</text>
+</svg>

@@ -1,0 +1,50 @@
+2:"$Sreact.fragment"
+3:"/sairen/_next/static/chunks/1waubbko7ou0y.js"
+4:"/sairen/_next/static/chunks/3xtoh1qemr3ue.js"
+5:"/sairen/_next/static/chunks/09wzjf8ii_e3q.js"
+6:"/sairen/_next/static/chunks/2pidricjlg1ol.js"
+7:"/sairen/_next/static/chunks/2mulux7m2jll7.js"
+8:I[39756,["$3","$4","$5","$6","$7"],"default"]
+9:I[37457,["$3","$4","$5","$6","$7"],"default"]
+e:"/sairen/_next/static/chunks/0p5zusdp26ka9.js"
+f:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsPage"]
+10:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsTitle"]
+11:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsDescription"]
+12:"MarkdownCopyButton"
+13:I[98330,["$3","$4","$5","$6","$7","$e"],"$12"]
+14:"ViewOptionsPopover"
+15:I[98330,["$3","$4","$5","$6","$7","$e"],"$14"]
+16:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsBody"]
+17:I[44324,["$3","$4","$5","$6","$7","$e"],"CodeBlock"]
+18:I[44324,["$3","$4","$5","$6","$7","$e"],"Pre"]
+22:"ViewportBoundary"
+23:I[97367,["$3","$4","$5","$6","$7"],"$22"]
+24:"MetadataBoundary"
+25:I[97367,["$3","$4","$5","$6","$7"],"$24"]
+26:"$Sreact.suspense"
+27:I[27201,["$3","$4","$5","$6","$7"],"IconMark"]
+b:X
+b:C
+c:X
+19:T7dd,<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e"> Field </span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e"> A </span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e"> B </span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">---</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">---</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">---</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e"> Works today </span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e"> ✓ </span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e"> ✗ needs work </span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e"> Readable elsewhere </span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e"> ✓ </span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e"> ◐ source only </span><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">|</span></span>d:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$2","c",{"children":[["$","$Lf",null,{"toc":[{"depth":2,"url":"#status-marks","title":"Status marks"},{"depth":2,"url":"#notes-and-fallbacks","title":"Notes and fallbacks"}],"children":[["$","$L10",null,{"children":"Comparison tables"}],["$","$L11",null,{"className":"mb-0 mt-2","children":"How Sairen formats Markdown tables with status marks into scannable comparison grids with collapsible notes."}],["$","div",null,{"className":"mt-1 mb-2 flex flex-row flex-wrap items-center gap-2","children":[["$","$L13",null,{"markdownUrl":"/sairen/llms.mdx/comparison-tables.md"}],["$","$L15",null,{"markdownUrl":"/sairen/llms.mdx/comparison-tables.md","githubUrl":"https://github.com/mintychochip/sairen/blob/main/docs/content/docs/comparison-tables.mdx"}]]}],["$","$L16",null,{"children":[["$","a",null,{"id":"comparison-tables","className":"command-anchor"}],"\n",["$","p",null,{"children":"A Markdown table with a field column and two or more columns of status marks renders as a comparison grid. The model is instructed to use one whenever it compares options:"}],"\n",["$","$L17",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"M 6,1 C 4.354992,1 3,2.354992 3,4 v 16 c 0,1.645008 1.354992,3 3,3 h 12 c 1.645008,0 3,-1.354992 3,-3 V 8 7 A 1.0001,1.0001 0 0 0 20.707031,6.2929687 l -5,-5 A 1.0001,1.0001 0 0 0 15,1 h -1 z m 0,2 h 7 v 3 c 0,1.645008 1.354992,3 3,3 h 3 v 11 c 0,0.564129 -0.435871,1 -1,1 H 6 C 5.4358712,21 5,20.564129 5,20 V 4 C 5,3.4358712 5.4358712,3 6,3 Z M 15,3.4140625 18.585937,7 H 16 C 15.435871,7 15,6.5641288 15,6 Z\" fill=\"currentColor\" /></svg>","children":["$","$L18",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"$19"}}]}]}],"\n","$L1a","\n","$L1b","\n","$L1c","\n","$L1d","\n","$L1e"]}]]}],["$L1f"],"$L20"]}],"p":"$@21","v":null,"s":"$c"}}]]
+1:[["children",{"s":{"n":"slug","t":"oc","k":"comparison-tables","s":["api","llms-full.txt","llms.mdx","llms.txt"]},"h":64,"d":{"r":["$","$2","c",{"children":[null,["$","$L8",null,{"parallelRouterKey":"children","template":["$","$L9",null,{}]}]]}],"p":"$@a","v":"$b","s":"$c"},"c":"$Qd"}]]
+0:{"t":{"t":{"s":"","h":16,"c":"$Q1"},"h":{"r":["$","$2","h",{"children":[null,["$","$L23",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],["$","$L25",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$26",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"Comparison tables | Sairen docs"}],["$","meta","1",{"name":"description","content":"How Sairen formats Markdown tables with status marks into scannable comparison grids with collapsible notes."}],["$","link","2",{"rel":"icon","href":"data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20rx%3D%226%22%20fill%3D%22%230b6e75%22%2F%3E%3Cpath%20d%3D%22M6.5%208l4%204-4%204M12.5%2016.5h5%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222.2%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E"}],["$","$L27","3",{}]]}]}],null]}],null]}],"p":"$@28","v":null,"s":"$c"}},"u":"$@29","b":"N5VLI5srZi1SmOQk-bNoD"}
+2a:I[94157,["$3","$4","$5","$6","$7","$e"],"Heading"]
+2b:I[97367,["$3","$4","$5","$6","$7"],"OutletBoundary"]
+1a:["$","$L2a",null,{"as":"h2","id":"status-marks","children":"Status marks"}]
+1b:["$","div",null,{"className":"relative overflow-auto prose-no-margin my-6","tabIndex":0,"children":["$","table",null,{"children":[["$","thead",null,{"children":["$","tr",null,{"children":[["$","th",null,{"children":"Mark"}],["$","th",null,{"children":"Colour"}],["$","th",null,{"children":"Meaning"}]]}]}],["$","tbody",null,{"children":[["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"✓"}]}],["$","td",null,{"children":"Green"}],["$","td",null,{"children":"Supported / passes"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"◐"}]}],["$","td",null,{"children":"Yellow"}],["$","td",null,{"children":"Partial"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"✗"}]}],["$","td",null,{"children":"Red"}],["$","td",null,{"children":"Not supported / fails"}]]}]]}]]}]}]
+1c:["$","p",null,{"children":"Marks are centred unless the table specifies column alignment."}]
+1d:["$","$L2a",null,{"as":"h2","id":"notes-and-fallbacks","children":"Notes and fallbacks"}]
+1e:["$","ul",null,{"children":["\n",["$","li",null,{"children":["Text after a mark folds into a ",["$","code",null,{"children":"▸ 2 notes"}]," row beneath the table. Click it to reveal notes inside their cells, and click again to hide them."]}],"\n",["$","li",null,{"children":["With ",["$","code",null,{"children":"SAIREN_MOUSE=0"}],", notes always stay visible."]}],"\n",["$","li",null,{"children":"Tables with a single status column, or with mixed non-mark values, keep all text visible."}],"\n",["$","li",null,{"children":"Like write cards, a table that has scrolled into the terminal's own scrollback can no longer be toggled there."}],"\n",["$","li",null,{"children":"Headless output keeps the raw Markdown."}],"\n"]}]
+1f:["$","script","script-0",{"src":"/sairen/_next/static/chunks/0p5zusdp26ka9.js","async":true}]
+20:["$","$L2b",null,{"children":["$","$26",null,{"name":"Next.MetadataOutlet","children":"$@2c"}]}]
+29:true
+c:300
+2c:null
+c:C
+a:"$undefined"
+28:"$undefined"
+21:"$undefined"

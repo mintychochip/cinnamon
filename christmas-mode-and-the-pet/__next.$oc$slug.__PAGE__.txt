@@ -1,0 +1,43 @@
+2:"$Sreact.fragment"
+3:"/sairen/_next/static/chunks/1waubbko7ou0y.js"
+4:"/sairen/_next/static/chunks/3xtoh1qemr3ue.js"
+5:"/sairen/_next/static/chunks/09wzjf8ii_e3q.js"
+6:"/sairen/_next/static/chunks/2pidricjlg1ol.js"
+7:"/sairen/_next/static/chunks/2mulux7m2jll7.js"
+8:I[39756,["$3","$4","$5","$6","$7"],"default"]
+9:I[37457,["$3","$4","$5","$6","$7"],"default"]
+e:"/sairen/_next/static/chunks/0p5zusdp26ka9.js"
+f:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsPage"]
+10:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsTitle"]
+11:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsDescription"]
+12:"MarkdownCopyButton"
+13:I[98330,["$3","$4","$5","$6","$7","$e"],"$12"]
+14:"ViewOptionsPopover"
+15:I[98330,["$3","$4","$5","$6","$7","$e"],"$14"]
+16:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsBody"]
+17:I[94157,["$3","$4","$5","$6","$7","$e"],"Heading"]
+18:I[44324,["$3","$4","$5","$6","$7","$e"],"CodeBlock"]
+19:I[44324,["$3","$4","$5","$6","$7","$e"],"Pre"]
+1e:"ViewportBoundary"
+1f:I[97367,["$3","$4","$5","$6","$7"],"$1e"]
+20:"MetadataBoundary"
+21:I[97367,["$3","$4","$5","$6","$7"],"$20"]
+22:"$Sreact.suspense"
+23:I[27201,["$3","$4","$5","$6","$7"],"IconMark"]
+b:X
+b:C
+c:X
+d:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$2","c",{"children":[["$","$Lf",null,{"toc":[{"depth":2,"url":"#christmas-mode","title":"Christmas mode"},{"depth":3,"url":"#interactive-snow-bank","title":"Interactive snow bank"},{"depth":2,"url":"#the-pixel-pet","title":"The pixel pet"}],"children":[["$","$L10",null,{"children":"Christmas mode"}],["$","$L11",null,{"className":"mb-0 mt-2","children":"Configure seasonal Christmas mode with an interactive snow bank and toggle the pixel pet on the idle composer."}],["$","div",null,{"className":"mt-1 mb-2 flex flex-row flex-wrap items-center gap-2","children":[["$","$L13",null,{"markdownUrl":"/sairen/llms.mdx/christmas-mode-and-the-pet.md"}],["$","$L15",null,{"markdownUrl":"/sairen/llms.mdx/christmas-mode-and-the-pet.md","githubUrl":"https://github.com/mintychochip/sairen/blob/main/docs/content/docs/christmas-mode-and-the-pet.mdx"}]]}],["$","$L16",null,{"children":[["$","a",null,{"id":"christmas-mode-and-the-pet","className":"command-anchor"}],"\n",["$","$L17",null,{"as":"h2","id":"christmas-mode","children":"Christmas mode"}],"\n",["$","p",null,{"children":"Christmas mode activates automatically in December. Snow falls across the welcome screen around a centered Sairen banner; sending a prompt shrinks the banner to a single greeting in the transcript."}],"\n",["$","div",null,{"className":"relative overflow-auto prose-no-margin my-6","tabIndex":0,"children":["$","table",null,{"children":[["$","thead",null,{"children":["$","tr",null,{"children":[["$","th",null,{"children":"Setting"}],["$","th",null,{"children":"Behavior"}]]}]}],["$","tbody",null,{"children":[["$","tr",null,{"children":[["$","td",null,{"children":[["$","code",null,{"children":"auto"}]," (default)"]}],["$","td",null,{"children":["Enabled in December. ",["$","code",null,{"children":"SAIREN_CHRISTMAS=1"}]," or ",["$","code",null,{"children":"0"}]," overrides the calendar for one launch."]}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"on"}]}],["$","td",null,{"children":"Enabled year-round."}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"off"}]}],["$","td",null,{"children":"Disabled."}]]}]]}]]}]}],"\n",["$","p",null,{"children":["Change the saved setting in ",["$","code",null,{"children":"/settings christmas"}]," or from the shell:"]}],"\n",["$","$L18",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"m 4,4 a 1,1 0 0 0 -0.7070312,0.2929687 1,1 0 0 0 0,1.4140625 L 8.5859375,11 3.2929688,16.292969 a 1,1 0 0 0 0,1.414062 1,1 0 0 0 1.4140624,0 l 5.9999998,-6 a 1.0001,1.0001 0 0 0 0,-1.414062 L 4.7070312,4.2929687 A 1,1 0 0 0 4,4 Z m 8,14 a 1,1 0 0 0 -1,1 1,1 0 0 0 1,1 h 8 a 1,1 0 0 0 1,-1 1,1 0 0 0 -1,-1 z\" fill=\"currentColor\" /></svg>","children":["$","$L19",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"<span class=\"line\"><span style=\"--shiki-dark:#b392f0;--shiki-light:#6f42c1\">cin </span><span style=\"--shiki-dark:#e1e4e8;--shiki-light:#24292e\">settings set christmas off</span></span>"}}]}]}],"\n",["$","p",null,{"children":[["$","code",null,{"children":"/christmas"}]," toggles Christmas mode for the current session only."]}],"\n",["$","$L17",null,{"as":"h3","id":"interactive-snow-bank","children":"Interactive snow bank"}],"\n",["$","p",null,{"children":["Snow piles up above the idle composer. Hover over the bank to pack nearby snow into a ball, drag along the bank to grow it, or flick and release to send it rolling. With ",["$","code",null,{"children":"SAIREN_MOUSE=0"}],", snow still falls, but the bank is not interactive."]}],"\n",["$","$L17",null,{"as":"h2","id":"the-pixel-pet","children":"The pixel pet"}],"\n",["$","p",null,{"children":[["$","code",null,{"children":"/pet"}]," shows or hides a small pixel person who stands on the idle composer, blinks, wanders about, and waves when clicked. The choice is saved; ","$L1a"," does the same. He steps out while a turn runs, while a preview is pinned, and in panes too short to spare his seven rows."]}]]}]]}],["$L1b"],"$L1c"]}],"p":"$@1d","v":null,"s":"$c"}}]]
+1:[["children",{"s":{"n":"slug","t":"oc","k":"christmas-mode-and-the-pet","s":["api","llms-full.txt","llms.mdx","llms.txt"]},"h":64,"d":{"r":["$","$2","c",{"children":[null,["$","$L8",null,{"parallelRouterKey":"children","template":["$","$L9",null,{}]}]]}],"p":"$@a","v":"$b","s":"$c"},"c":"$Qd"}]]
+0:{"t":{"t":{"s":"","h":16,"c":"$Q1"},"h":{"r":["$","$2","h",{"children":[null,["$","$L1f",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],["$","$L21",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$22",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"Christmas mode | Sairen docs"}],["$","meta","1",{"name":"description","content":"Configure seasonal Christmas mode with an interactive snow bank and toggle the pixel pet on the idle composer."}],["$","link","2",{"rel":"icon","href":"data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20rx%3D%226%22%20fill%3D%22%230b6e75%22%2F%3E%3Cpath%20d%3D%22M6.5%208l4%204-4%204M12.5%2016.5h5%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222.2%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E"}],["$","$L23","3",{}]]}]}],null]}],null]}],"p":"$@24","v":null,"s":"$c"}},"u":"$@25","b":"N5VLI5srZi1SmOQk-bNoD"}
+26:I[97367,["$3","$4","$5","$6","$7"],"OutletBoundary"]
+1a:["$","code",null,{"children":"sairen settings set pet on"}]
+1b:["$","script","script-0",{"src":"/sairen/_next/static/chunks/0p5zusdp26ka9.js","async":true}]
+1c:["$","$L26",null,{"children":["$","$22",null,{"name":"Next.MetadataOutlet","children":"$@27"}]}]
+25:true
+c:300
+27:null
+c:C
+a:"$undefined"
+24:"$undefined"
+1d:"$undefined"

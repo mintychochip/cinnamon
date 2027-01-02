@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="570" viewBox="0 0 760 570" role="img" aria-labelledby="title desc">
+  <title id="title">Command sandboxing and subagent workspace isolation</title>
+  <desc id="desc">These are separate mechanisms. Bubblewrap confines model-run commands with writable project and temporary directories, read-only Git repositories, and a network policy. Subagents receive an overlay, worktree, snapshot, or shared workspace, and changes never merge automatically.</desc>
+  <style>
+    :root { color-scheme: light dark; }
+    .box { fill: light-dark(#f1f1ed, #1e2022); stroke: light-dark(#c9c9c2, #42464b); stroke-width: 1.5; }
+    .core { fill: light-dark(#e4f1ef, #193234); stroke: light-dark(#0b6e75, #5cc4cc); stroke-width: 1.5; }
+    .boundary { fill: none; stroke: light-dark(#0b6e75, #5cc4cc); stroke-width: 1.5; stroke-dasharray: 6 5; }
+    .label { fill: light-dark(#1c1d1f, #e7e7e4); font: 600 15px system-ui, sans-serif; text-anchor: middle; }
+    .small { fill: light-dark(#5d6067, #a2a6ad); font: 12.5px system-ui, sans-serif; text-anchor: middle; }
+    .heading { fill: light-dark(#0b6e75, #5cc4cc); font: 600 14px system-ui, sans-serif; letter-spacing: 1px; text-anchor: middle; }
+    .line { fill: none; stroke: light-dark(#7b7e83, #73777d); stroke-width: 1.6; marker-end: url(#arrow); }
+    .arrow { fill: light-dark(#7b7e83, #73777d); }
+    .divide { stroke: light-dark(#dcdcd7, #33363a); stroke-width: 1.5; }
+  </style>
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M 0 0 L 10 5 L 0 10 z"/></marker></defs>
+
+  <text class="heading" x="190" y="28">COMMAND SANDBOX</text>
+  <text class="heading" x="570" y="28">SUBAGENT WORKSPACE</text>
+  <path class="divide" d="M380 16 V550"/>
+
+  <rect class="box" x="60" y="50" width="260" height="58" rx="9"/>
+  <text class="label" x="190" y="76">Agent and native tools</text>
+  <text class="small" x="190" y="96">Remain outside the command namespace</text>
+  <path class="line" d="M190 108 V145"/>
+  <rect class="boundary" x="40" y="147" width="300" height="370" rx="12"/>
+  <text class="label" x="190" y="174">Bubblewrap · per command</text>
+  <rect class="core" x="65" y="194" width="250" height="58" rx="8"/>
+  <text class="label" x="190" y="219">Project: read/write</text>
+  <text class="small" x="190" y="239">Same absolute working directory</text>
+  <rect class="box" x="65" y="266" width="250" height="52" rx="8"/>
+  <text class="label" x="190" y="288">Private /tmp: read/write</text>
+  <text class="small" x="190" y="307">Mount, process and IPC namespaces</text>
+  <rect class="box" x="65" y="332" width="250" height="52" rx="8"/>
+  <text class="label" x="190" y="354">Git repositories: read-only</text>
+  <text class="small" x="190" y="373">Guards configuration and hooks too</text>
+  <rect class="box" x="65" y="398" width="250" height="52" rx="8"/>
+  <text class="label" x="190" y="420">Network: on or off</text>
+  <text class="small" x="190" y="439">Selected for the whole session</text>
+  <text class="small" x="190" y="486">The kernel enforces the boundary;</text>
+  <text class="small" x="190" y="504">a child cannot switch it off.</text>
+
+  <rect class="box" x="440" y="50" width="260" height="58" rx="9"/>
+  <text class="label" x="570" y="76">Parent project</text>
+  <text class="small" x="570" y="96">Local edits and dependencies stay visible</text>
+  <path class="line" d="M570 108 V140"/>
+  <path class="core" d="M570 140 L640 180 L570 220 L500 180 Z"/>
+  <text class="label" x="570" y="177">Launch</text>
+  <text class="label" x="570" y="195">mode</text>
+
+  <path class="line" d="M520 202 L465 240"/>
+  <path class="line" d="M620 202 L675 240"/>
+  <path class="line" d="M540 212 L465 330"/>
+  <path class="line" d="M600 212 L675 330"/>
+  <rect class="core" x="395" y="242" width="140" height="66" rx="8"/>
+  <text class="label" x="465" y="269">VFS overlay</text>
+  <text class="small" x="465" y="290">Live copy-on-write</text>
+  <rect class="box" x="605" y="242" width="140" height="66" rx="8"/>
+  <text class="label" x="675" y="269">Worktree</text>
+  <text class="small" x="675" y="290">Detached at HEAD</text>
+  <rect class="box" x="395" y="332" width="140" height="66" rx="8"/>
+  <text class="label" x="465" y="359">Snapshot</text>
+  <text class="small" x="465" y="380">Fixed private copy</text>
+  <rect class="box" x="605" y="332" width="140" height="66" rx="8"/>
+  <text class="label" x="675" y="359">Shared</text>
+  <text class="small" x="675" y="380">Writes parent directly</text>
+
+  <path class="line" d="M465 398 V430 H520 V458"/>
+  <path class="line" d="M675 398 V430 H620 V458"/>
+  <rect class="box" x="440" y="460" width="260" height="58" rx="9"/>
+  <text class="label" x="570" y="486">Inspect, diff, then explicitly merge</text>
+  <text class="small" x="570" y="506">Nothing merges automatically</text>
+</svg>

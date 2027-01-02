@@ -1,0 +1,44 @@
+2:"$Sreact.fragment"
+3:"/sairen/_next/static/chunks/1waubbko7ou0y.js"
+4:"/sairen/_next/static/chunks/3xtoh1qemr3ue.js"
+5:"/sairen/_next/static/chunks/09wzjf8ii_e3q.js"
+6:"/sairen/_next/static/chunks/2pidricjlg1ol.js"
+7:"/sairen/_next/static/chunks/2mulux7m2jll7.js"
+8:I[39756,["$3","$4","$5","$6","$7"],"default"]
+9:I[37457,["$3","$4","$5","$6","$7"],"default"]
+e:"/sairen/_next/static/chunks/0p5zusdp26ka9.js"
+f:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsPage"]
+10:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsTitle"]
+11:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsDescription"]
+12:"MarkdownCopyButton"
+13:I[98330,["$3","$4","$5","$6","$7","$e"],"$12"]
+14:"ViewOptionsPopover"
+15:I[98330,["$3","$4","$5","$6","$7","$e"],"$14"]
+16:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsBody"]
+17:I[47873,["$3","$4","$5","$6","$7","$e"],"default"]
+18:I[44324,["$3","$4","$5","$6","$7","$e"],"CodeBlock"]
+19:I[44324,["$3","$4","$5","$6","$7","$e"],"Pre"]
+1a:I[94157,["$3","$4","$5","$6","$7","$e"],"Heading"]
+1f:"ViewportBoundary"
+20:I[97367,["$3","$4","$5","$6","$7"],"$1f"]
+21:"MetadataBoundary"
+22:I[97367,["$3","$4","$5","$6","$7"],"$21"]
+23:"$Sreact.suspense"
+24:I[27201,["$3","$4","$5","$6","$7"],"IconMark"]
+b:X
+b:C
+c:X
+d:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$2","c",{"children":[["$","$Lf",null,{"toc":[{"depth":2,"url":"#status-indicators","title":"Status indicators"},{"depth":2,"url":"#privacy","title":"Privacy"}],"children":[["$","$L10",null,{"children":"Watch browser activity"}],["$","$L11",null,{"className":"mb-0 mt-2","children":"Understand the live browser status rows, indicators, completion summary, and redaction rules while an agent uses m.browser."}],["$","div",null,{"className":"mt-1 mb-2 flex flex-row flex-wrap items-center gap-2","children":[["$","$L13",null,{"markdownUrl":"/sairen/llms.mdx/while-it-drives-a-browser.md"}],["$","$L15",null,{"markdownUrl":"/sairen/llms.mdx/while-it-drives-a-browser.md","githubUrl":"https://github.com/mintychochip/sairen/blob/main/docs/content/docs/while-it-drives-a-browser.mdx"}]]}],["$","$L16",null,{"children":[["$","a",null,{"id":"while-it-drives-a-browser","className":"command-anchor"}],"\n",["$","p",null,{"children":["When an agent uses ",["$","$L17",null,{"href":"/browser-and-terminal#browser-and-terminal","children":["$","code",null,{"children":"m.browser"}]}],", two rows above the composer report what it is doing and where:"]}],"\n",["$","$L18",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"M 6,1 C 4.354992,1 3,2.354992 3,4 v 16 c 0,1.645008 1.354992,3 3,3 h 12 c 1.645008,0 3,-1.354992 3,-3 V 8 7 A 1.0001,1.0001 0 0 0 20.707031,6.2929687 l -5,-5 A 1.0001,1.0001 0 0 0 15,1 h -1 z m 0,2 h 7 v 3 c 0,1.645008 1.354992,3 3,3 h 3 v 11 c 0,0.564129 -0.435871,1 -1,1 H 6 C 5.4358712,21 5,20.564129 5,20 V 4 C 5,3.4358712 5.4358712,3 6,3 Z M 15,3.4140625 18.585937,7 H 16 C 15.435871,7 15,6.5641288 15,6 Z\" fill=\"currentColor\" /></svg>","children":["$","$L19",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"<span class=\"line\"><span style=\"--shiki-dark:#e1e4e8;--shiki-light:#24292e\">  ◉ Browser  clicking &quot;Sign in&quot;                       4s</span></span>\n<span class=\"line\"><span style=\"--shiki-dark:#e1e4e8;--shiki-light:#24292e\">    localhost:3000/login · My Shop</span></span>"}}]}]}],"\n",["$","$L1a",null,{"as":"h2","id":"status-indicators","children":"Status indicators"}],"\n",["$","ul",null,{"children":["\n",["$","li",null,{"children":[["$","strong",null,{"children":["Blinking ",["$","code",null,{"children":"◉"}],":"]}]," a call is active — cyan while reading, waiting, or taking a screenshot; orange while acting (opening, clicking, typing, pressing keys, or running JavaScript)."]}],"\n",["$","li",null,{"children":[["$","strong",null,{"children":"Dimmed rows:"}]," the call finished and the agent still holds the tab while thinking between calls."]}],"\n",["$","li",null,{"children":[["$","strong",null,{"children":["Red ",["$","code",null,{"children":"✗"}],":"]}]," the call failed, showing what went wrong and why."]}],"\n",["$","li",null,{"children":[["$","strong",null,{"children":[["$","code",null,{"children":"(subagent)"}],":"]}]," marks calls made by a subagent."]}],"\n",["$","li",null,{"children":[["$","strong",null,{"children":"Queued count:"}]," parallel browser calls run sequentially; the first is shown and the rest are counted as queued."]}],"\n",["$","li",null,{"children":[["$","strong",null,{"children":"Short terminals:"}]," the display collapses to a single row."]}],"\n"]}],"\n",["$","p",null,{"children":["When the turn ends, one summary line stays in the transcript, such as ",["$","code",null,{"children":"✓ Browser localhost:3000/cart · 5 steps · tab still connected"}],". \"Still connected\" means the agent can reuse the tab next turn; click Sairen's toolbar button on that tab to take control back."]}],"\n",["$","$L1a",null,{"as":"h2","id":"privacy","children":"Privacy"}],"\n","$L1b"]}]]}],["$L1c"],"$L1d"]}],"p":"$@1e","v":null,"s":"$c"}}]]
+1:[["children",{"s":{"n":"slug","t":"oc","k":"while-it-drives-a-browser","s":["api","llms-full.txt","llms.mdx","llms.txt"]},"h":64,"d":{"r":["$","$2","c",{"children":[null,["$","$L8",null,{"parallelRouterKey":"children","template":["$","$L9",null,{}]}]]}],"p":"$@a","v":"$b","s":"$c"},"c":"$Qd"}]]
+0:{"t":{"t":{"s":"","h":16,"c":"$Q1"},"h":{"r":["$","$2","h",{"children":[null,["$","$L20",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],["$","$L22",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$23",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"Watch browser activity | Sairen docs"}],["$","meta","1",{"name":"description","content":"Understand the live browser status rows, indicators, completion summary, and redaction rules while an agent uses m.browser."}],["$","link","2",{"rel":"icon","href":"data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20rx%3D%226%22%20fill%3D%22%230b6e75%22%2F%3E%3Cpath%20d%3D%22M6.5%208l4%204-4%204M12.5%2016.5h5%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222.2%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E"}],["$","$L24","3",{}]]}]}],null]}],null]}],"p":"$@25","v":null,"s":"$c"}},"u":"$@26","b":"N5VLI5srZi1SmOQk-bNoD"}
+27:I[97367,["$3","$4","$5","$6","$7"],"OutletBoundary"]
+1b:["$","p",null,{"children":"Status rows show field names, button labels, and page titles, but never show text typed into fields, executed JavaScript, or a URL's login, query string, or fragment."}]
+1c:["$","script","script-0",{"src":"/sairen/_next/static/chunks/0p5zusdp26ka9.js","async":true}]
+1d:["$","$L27",null,{"children":["$","$23",null,{"name":"Next.MetadataOutlet","children":"$@28"}]}]
+26:true
+c:300
+28:null
+c:C
+a:"$undefined"
+25:"$undefined"
+1e:"$undefined"

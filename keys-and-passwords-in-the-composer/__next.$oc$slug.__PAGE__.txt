@@ -1,0 +1,49 @@
+2:"$Sreact.fragment"
+3:"/sairen/_next/static/chunks/1waubbko7ou0y.js"
+4:"/sairen/_next/static/chunks/3xtoh1qemr3ue.js"
+5:"/sairen/_next/static/chunks/09wzjf8ii_e3q.js"
+6:"/sairen/_next/static/chunks/2pidricjlg1ol.js"
+7:"/sairen/_next/static/chunks/2mulux7m2jll7.js"
+8:I[39756,["$3","$4","$5","$6","$7"],"default"]
+9:I[37457,["$3","$4","$5","$6","$7"],"default"]
+e:"/sairen/_next/static/chunks/0p5zusdp26ka9.js"
+f:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsPage"]
+10:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsTitle"]
+11:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsDescription"]
+12:"MarkdownCopyButton"
+13:I[98330,["$3","$4","$5","$6","$7","$e"],"$12"]
+14:"ViewOptionsPopover"
+15:I[98330,["$3","$4","$5","$6","$7","$e"],"$14"]
+16:I[98330,["$3","$4","$5","$6","$7","$e"],"DocsBody"]
+17:I[44324,["$3","$4","$5","$6","$7","$e"],"CodeBlock"]
+18:I[44324,["$3","$4","$5","$6","$7","$e"],"Pre"]
+19:I[94157,["$3","$4","$5","$6","$7","$e"],"Heading"]
+22:"ViewportBoundary"
+23:I[97367,["$3","$4","$5","$6","$7"],"$22"]
+24:"MetadataBoundary"
+25:I[97367,["$3","$4","$5","$6","$7"],"$24"]
+26:"$Sreact.suspense"
+27:I[27201,["$3","$4","$5","$6","$7"],"IconMark"]
+b:X
+b:C
+c:X
+d:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$2","c",{"children":[["$","$Lf",null,{"toc":[{"depth":2,"url":"#how-pasting-works","title":"How pasting works"},{"depth":2,"url":"#what-sairen-recognizes","title":"What Sairen recognizes"},{"depth":2,"url":"#limits-and-disabling","title":"Limits and disabling"}],"children":[["$","$L10",null,{"children":"Hide pasted secrets"}],["$","$L11",null,{"className":"mb-0 mt-2","children":"See how Sairen masks pasted keys and passwords in the composer, exposes real values only to scripts, and keeps them out of saved history."}],["$","div",null,{"className":"mt-1 mb-2 flex flex-row flex-wrap items-center gap-2","children":[["$","$L13",null,{"markdownUrl":"/sairen/llms.mdx/keys-and-passwords-in-the-composer.md"}],["$","$L15",null,{"markdownUrl":"/sairen/llms.mdx/keys-and-passwords-in-the-composer.md","githubUrl":"https://github.com/mintychochip/sairen/blob/main/docs/content/docs/keys-and-passwords-in-the-composer.mdx"}]]}],["$","$L16",null,{"children":[["$","a",null,{"id":"keys-and-passwords-in-the-composer","className":"command-anchor"}],"\n",["$","p",null,{"children":["When you paste a recognized key or password into the composer, Sairen displays a lock badge showing its type (such as ",["$","code",null,{"children":"🔒 GitHub token"}],") and sends the model a placeholder marker instead of the real value:"]}],"\n",["$","$L17",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"M 6,1 C 4.354992,1 3,2.354992 3,4 v 16 c 0,1.645008 1.354992,3 3,3 h 12 c 1.645008,0 3,-1.354992 3,-3 V 8 7 A 1.0001,1.0001 0 0 0 20.707031,6.2929687 l -5,-5 A 1.0001,1.0001 0 0 0 15,1 h -1 z m 0,2 h 7 v 3 c 0,1.645008 1.354992,3 3,3 h 3 v 11 c 0,0.564129 -0.435871,1 -1,1 H 6 C 5.4358712,21 5,20.564129 5,20 V 4 C 5,3.4358712 5.4358712,3 6,3 Z M 15,3.4140625 18.585937,7 H 16 C 15.435871,7 15,6.5641288 15,6 Z\" fill=\"currentColor\" /></svg>","children":["$","$L18",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"<span class=\"line\"><span style=\"--shiki-dark:#e1e4e8;--shiki-light:#24292e\">[Secret GitHub token, hidden; scripts can use $SECRET_7F3A2C]</span></span>"}}]}]}],"\n",["$","$L19",null,{"as":"h2","id":"how-pasting-works","children":"How pasting works"}],"\n",["$","ul",null,{"children":["\n",["$","li",null,{"children":["Scripts receive the real value in the referenced environment variable, so prompts like \"put this key in ",["$","code",null,{"children":".env"}],"\" still work."]}],"\n",["$","li",null,{"children":"If the real value appears in a script's output, it is replaced with the marker before the model sees it."}],"\n",["$","li",null,{"children":["Pressing ",["$","code",null,{"children":"Backspace"}]," removes a lock badge in one step."]}],"\n",["$","li",null,{"children":"Typed (rather than pasted) keys are checked only when you submit."}],"\n",["$","li",null,{"children":[["$","code",null,{"children":"!"}]," shell commands run with the real value."]}],"\n"]}],"\n",["$","$L19",null,{"as":"h2","id":"what-sairen-recognizes","children":"What Sairen recognizes"}],"\n",["$","p",null,{"children":["Sairen recognizes common service key formats, private key blocks, JSON Web Tokens, passwords in URLs, and values assigned to names like ",["$","code",null,{"children":"API_KEY"}]," or ",["$","code",null,{"children":"password"}],". It tracks up to 64 distinct composer secrets and keeps them in memory only — never in prompt history, saved conversations, or traces. ",["$","code",null,{"children":"/reload"}]," preserves them, but after exiting Sairen you must paste them again (even after ",["$","code",null,{"children":"/resume"}],")."]}],"\n","$L1a","\n","$L1b","\n","$L1c","\n","$L1d","\n","$L1e"]}]]}],["$L1f"],"$L20"]}],"p":"$@21","v":null,"s":"$c"}}]]
+1:[["children",{"s":{"n":"slug","t":"oc","k":"keys-and-passwords-in-the-composer","s":["api","llms-full.txt","llms.mdx","llms.txt"]},"h":64,"d":{"r":["$","$2","c",{"children":[null,["$","$L8",null,{"parallelRouterKey":"children","template":["$","$L9",null,{}]}]]}],"p":"$@a","v":"$b","s":"$c"},"c":"$Qd"}]]
+0:{"t":{"t":{"s":"","h":16,"c":"$Q1"},"h":{"r":["$","$2","h",{"children":[null,["$","$L23",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],["$","$L25",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$26",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"Hide pasted secrets | Sairen docs"}],["$","meta","1",{"name":"description","content":"See how Sairen masks pasted keys and passwords in the composer, exposes real values only to scripts, and keeps them out of saved history."}],["$","link","2",{"rel":"icon","href":"data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20rx%3D%226%22%20fill%3D%22%230b6e75%22%2F%3E%3Cpath%20d%3D%22M6.5%208l4%204-4%204M12.5%2016.5h5%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222.2%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E"}],["$","$L27","3",{}]]}]}],null]}],null]}],"p":"$@28","v":null,"s":"$c"}},"u":"$@29","b":"N5VLI5srZi1SmOQk-bNoD"}
+2a:I[89717,["$3","$4","$5","$6","$7","$e"],"default"]
+2b:I[47873,["$3","$4","$5","$6","$7","$e"],"default"]
+2c:I[97367,["$3","$4","$5","$6","$7"],"OutletBoundary"]
+1a:["$","div",null,{"className":"flex gap-2 my-4 rounded-xl border bg-fd-card p-3 ps-1 text-sm text-fd-card-foreground","style":{"--callout-color":"var(--color-fd-warning, var(--color-fd-muted))"},"children":[["$","div",null,{"role":"none","className":"w-0.5 bg-(--callout-color)/50 rounded-sm"}],["$","$L2a",null,{"icon":{"name":"triangle-exclamation-point","size":24,"node":[["path",{"d":"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3","key":"wmoenq"}],["path",{"d":"M12 9v4","key":"juzpu7"}],["path",{"d":"M12 17h.01","key":"p32p05"}]],"aliases":["alert-triangle","triangle-alert"]},"className":"size-5 -me-0.5 fill-(--callout-color) text-fd-card"}],["$","div",null,{"className":"flex flex-col gap-2 min-w-0 flex-1","children":["$undefined",["$","div",null,{"className":"text-fd-muted-foreground prose-no-margin empty:hidden","children":["$","p",null,{"children":[["$","strong",null,{"children":"Check for the lock badge before submitting."}]," Secrets that look like ordinary words can be missed. If no lock appears, remove the value and use a ",["$","$L2b",null,{"href":"/keys-that-already-live-somewhere#keys-that-already-live-somewhere","children":"key by location"}]," instead."]}]}]]}]]}]
+1b:["$","$L19",null,{"as":"h2","id":"limits-and-disabling","children":"Limits and disabling"}]
+1c:["$","p",null,{"children":"This feature prevents accidental leaks — it is not a sandbox:"}]
+1d:["$","ul",null,{"children":["\n",["$","li",null,{"children":"Scripts and subagents still receive the real value, so code that encodes or exfiltrates it is not stopped."}],"\n",["$","li",null,{"children":["Protection covers composer input only, not ",["$","code",null,{"children":"-p"}],", piped input, or prompts from other clients."]}],"\n",["$","li",null,{"children":"Muse Code receives the variables; do not rely on Antigravity or Mistral Vibe receiving them. All three run their own tools, whose output is not scrubbed."}],"\n"]}]
+1e:["$","p",null,{"children":["To disable this feature, toggle ",["$","strong",null,{"children":"Hide secrets"}]," in ",["$","code",null,{"children":"/settings"}]," or run ",["$","code",null,{"children":"cin settings set secrets off"}],"."]}]
+1f:["$","script","script-0",{"src":"/sairen/_next/static/chunks/0p5zusdp26ka9.js","async":true}]
+20:["$","$L2c",null,{"children":["$","$26",null,{"name":"Next.MetadataOutlet","children":"$@2d"}]}]
+29:true
+c:300
+2d:null
+c:C
+a:"$undefined"
+28:"$undefined"
+21:"$undefined"
