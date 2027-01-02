@@ -6,14 +6,37 @@ description: "Experimental macOS build instructions, known differences from Linu
 <a id="macos" className="command-anchor" />
 
 <Callout type="warn">
-**Experimental and untested on real macOS hardware.** Sairen cross-compiles for Apple silicon and Intel (tests included), and that is all that has been verified so far. What follows describes what the code is intended to do. If you are the first to try it, start with the [checklist](./macos.mdx#checklist-for-the-first-mac).
+**Experimental.** Apple silicon and Intel builds are cross-compiled on Linux, not tested on a Mac. The [verification checklist](#checklist-for-the-first-mac) is for contributors, not a prerequisite for installation.
 </Callout>
 
-## Installing on a Mac
+## Install in Terminal
 
-Prebuilt archives ship with each [release](https://github.com/mintychochip/sairen/releases): `sairen-macos-arm64.tar.gz` for Apple silicon and `sairen-macos-x64.tar.gz` for Intel. `scripts/install.sh` picks one from `uname`.
+You can keep zsh as your shell. Cinnamon needs Bash 4.4 or later to run tools, and macOS includes Bash 3.2. Install [Homebrew](https://brew.sh/) if needed and follow its “Next steps” before running `brew`.
 
-To build from source instead, install Zig 0.17 and Git first. macOS ships with Bash 3.2, but Sairen's scripts require Bash 4.4 or newer:
+```sh
+brew install bash
+curl -fsSL https://raw.githubusercontent.com/mintychochip/sairen/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+cin --version
+```
+
+The installer selects `macos-arm64` for Apple silicon or `macos-x64` for Intel, verifies the archive and installs `cin`. A version starting with `cinnamon` or `sairen` is expected. The installer doesn't edit your shell settings. For new Terminal windows, run this once if you use zsh:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+Run `cin login` to [choose a provider](./providers.mdx), then run `cin` in a trusted project. Commands run with your permissions. The Linux Bubblewrap sandbox isn't available on macOS.
+
+## Troubleshooting
+
+- **`brew: command not found`**: follow Homebrew's printed `brew shellenv` instructions for your Mac, then check `brew --version`.
+- **`cin: command not found`**: try `~/.local/bin/cin --version`. If that works, repeat the `export` above in this window and check your `~/.zshrc` for future windows. If the file is missing, check the installer output for errors.
+- **Bash is too old**: check `"$(brew --prefix)/bin/bash" --version`, not `/bin/bash`. Cinnamon skips Apple's Bash and checks your `PATH`, then Homebrew and MacPorts. To select Homebrew's Bash explicitly, run `export SAIREN_BASH="$(brew --prefix)/bin/bash"` before `cin`. For the older `cinnamon 0.1.0` release, use `CINNAMON_BASH` instead.
+
+## Build from source instead
+
+Install Zig 0.17 and Git first:
 
 ```sh
 brew install bash
@@ -24,7 +47,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 cin --version
 ```
 
-Sairen picks the first non-system Bash on `PATH`, then checks Homebrew and MacPorts directories. Set `SAIREN_BASH=/path/to/bash` to override the path. If no recent Bash is found, Sairen exits at startup with an error unless `--no-tools` is passed.
+If no recent Bash is available, `cin --no-tools` starts without command execution.
 
 From Linux, cross-compile with `zig build -Dtarget=aarch64-macos --release=small -p DIR` (or `x86_64-macos` for Intel). Builds are not signed or notarized, so macOS may quarantine a downloaded binary.
 
