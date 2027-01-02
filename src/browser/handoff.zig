@@ -208,7 +208,7 @@ pub const Desk = struct {
         });
         errdefer child.kill(d.io);
         const link = try newKey(d.io);
-        try browser.writeFrame(child.stdin.?.handle, &.{try json(arena, Job{
+        try browser.writeFrame(platform.fdOfHandle(child.stdin.?.handle), &.{try json(arena, Job{
             .path = d.path,
             .lease = &lease,
             .link = &link,
@@ -217,7 +217,7 @@ pub const Desk = struct {
             .inbox = ask.inbox,
             .port = if (ask.url.len > 0) public_port else 0,
         })});
-        const out = child.stdout.?.handle;
+        const out = platform.fdOfHandle(child.stdout.?.handle);
         if (!try ready(out, 5000)) return error.NoPage;
         const port = try std.fmt.parseInt(u16, try browser.readFrame(arena, out), 10);
         if (port == 0) return error.PortTaken;
@@ -479,7 +479,7 @@ const Page = struct {
         mine.lease = p.job.lease;
         const address: Io.net.UnixAddress = try .init(p.job.path);
         const stream = address.connect(p.io) catch return .{ .ok = false, .over = true };
-        const fd = stream.socket.handle;
+        const fd = platform.fdOfHandle(stream.socket.handle);
         defer _ = linux.close(fd);
         try browser.writeFrame(fd, &.{try json(arena, mine)});
         if (!try ready(fd, call_ms)) return error.NoAnswer;
@@ -651,7 +651,7 @@ const Page = struct {
             const left = p.until - ticks(p.io);
             if (left <= 0) return p.expire(scratch.allocator());
             var fds: [max_connections + 1]posix.pollfd = undefined;
-            fds[0] = .{ .fd = listener.socket.handle, .events = posix.POLL.IN, .revents = 0 };
+            fds[0] = .{ .fd = platform.fdOfHandle(listener.socket.handle), .events = posix.POLL.IN, .revents = 0 };
             for (connections.items, 1..) |c, i| fds[i] = .{ .fd = c.fd, .events = posix.POLL.IN, .revents = 0 };
             const open = connections.items.len;
             _ = try posix.poll(fds[0 .. open + 1], @intCast(@min(left, 60_000)));
@@ -667,11 +667,11 @@ const Page = struct {
             if (fds[0].revents == 0) continue;
             const stream = listener.accept(p.io) catch continue;
             const wait: linux.timeval = .{ .sec = 10, .usec = 0 };
-            _ = linux.setsockopt(stream.socket.handle, linux.SOL.SOCKET, linux.SO.SNDTIMEO, @ptrCast(&wait), @sizeOf(linux.timeval));
+            _ = linux.setsockopt(platform.fdOfHandle(stream.socket.handle), linux.SOL.SOCKET, linux.SO.SNDTIMEO, @ptrCast(&wait), @sizeOf(linux.timeval));
             // The one that's said nothing for longest makes room.
             if (connections.items.len == max_connections) p.close(connections.orderedRemove(0));
             const c = try p.gpa.create(Connection);
-            c.* = .{ .fd = stream.socket.handle };
+            c.* = .{ .fd = platform.fdOfHandle(stream.socket.handle) };
             try connections.append(p.gpa, c);
         }
     }

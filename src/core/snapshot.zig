@@ -296,7 +296,7 @@ pub const Repo = struct {
 
         fn finish(c: *Running) !Done {
             const r = c.r;
-            const rc = linux.pidfd_open(c.child.id.?, 0);
+            const rc = linux.pidfd_open(platform.fdOfHandle(c.child.id.?), 0);
             if (posix.errno(rc) == .SUCCESS) {
                 const fd: posix.fd_t = @intCast(rc);
                 defer _ = linux.close(fd);
@@ -503,7 +503,7 @@ pub const Repo = struct {
         {
             const file = Io.Dir.cwd().openFile(r.io, index, .{}) catch return null;
             defer file.close(r.io);
-            const stat = statOf(file.handle, "", linux.AT.EMPTY_PATH) catch return null;
+            const stat = statOf(platform.fdOfFile(file), "", linux.AT.EMPTY_PATH) catch return null;
             const size = std.math.cast(usize, stat.size) orelse return null;
             const bytes = try a.alloc(u8, size);
             if ((file.readPositionalAll(r.io, bytes, 0) catch return null) != size) return null;
@@ -1582,14 +1582,14 @@ pub const Repo = struct {
             if (n == 0) break;
             try file.writeStreamingAll(r.io, buf[0..n]);
         }
-        try check(linux.fchmod(file.handle, mode));
-        try check(linux.futimens(file.handle, &times));
-        try check(linux.fsync(file.handle));
+        try check(linux.fchmod(platform.fdOfHandle(file.handle), mode));
+        try check(linux.futimens(platform.fdOfHandle(file.handle), &times));
+        try check(linux.fsync(platform.fdOfHandle(file.handle)));
     }
 
     fn newFile(dir: posix.fd_t, name: [*:0]const u8, mode: posix.mode_t) !Io.File {
         return .{
-            .handle = try posix.openatZ(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, mode),
+            .handle = platform.fileHandle(try posix.openatZ(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, mode)),
             .flags = .{ .nonblocking = false },
         };
     }
@@ -1634,7 +1634,7 @@ pub const Repo = struct {
             const file = try newFile(place.dir, &place.name, 0o600);
             defer file.close(r.io);
             try blobs.copy(want.oid, file);
-            try check(linux.fsync(file.handle));
+            try check(linux.fsync(platform.fdOfHandle(file.handle)));
         }
         try check(linux.fsync(place.dir));
         r.backup.used = true;
@@ -1721,7 +1721,7 @@ pub const Repo = struct {
             defer file.close(r.io);
             errdefer _ = linux.unlinkat(place.dir, &temp, 0);
             try blobs.copy(want.oid, file);
-            if (kept) |perm| try check(linux.fchmod(file.handle, if (exec) perm | (perm & 0o444) >> 2 | 0o100 else perm & ~@as(u16, 0o111)));
+            if (kept) |perm| try check(linux.fchmod(platform.fdOfHandle(file.handle), if (exec) perm | (perm & 0o444) >> 2 | 0o100 else perm & ~@as(u16, 0o111)));
         }
         const ours = statOf(place.dir, &temp, linux.AT.SYMLINK_NOFOLLOW) catch |err| {
             _ = linux.unlinkat(place.dir, &temp, 0);
@@ -1866,7 +1866,7 @@ const Blobs = struct {
     fn fill(b: *Blobs, buf: []u8) !void {
         var at: usize = 0;
         while (at < buf.len) {
-            const n = try posix.read(b.child.?.stdout.?.handle, buf[at..]);
+            const n = try posix.read(platform.fdOfHandle(b.child.?.stdout.?.handle), buf[at..]);
             if (n == 0) return error.Missing;
             at += n;
         }
@@ -2141,6 +2141,7 @@ const Fixture = struct {
     lacks: @FieldType(Repo, "lacks") = .{},
 
     fn init(f: *Fixture) !void {
+        if (comptime platform.is_windows) return error.SkipZigTest;
         f.* = .{ .arena = .init(testing.allocator), .tmp = testing.tmpDir(.{}) };
         const a = f.arena.allocator();
         const cwd = try std.process.currentPathAlloc(testing.io, a);
@@ -2151,7 +2152,8 @@ const Fixture = struct {
         try f.tmp.dir.createDirPath(testing.io, "repo");
         try f.tmp.dir.createDirPath(testing.io, "state/sairen/undo/1");
         f.env = .init(a);
-        try f.env.put("PATH", testing.environ.getPosix("PATH") orelse "/usr/bin:/bin");
+        const path = if (comptime platform.is_windows) "C:\\Windows" else testing.environ.getPosix("PATH") orelse "/usr/bin:/bin";
+        try f.env.put("PATH", path);
         try f.env.put("HOME", f.home);
         try f.env.put("GIT_CONFIG_NOSYSTEM", "1");
         try f.sh("git init -q -b main . && git config user.name t && git config user.email t@localhost");
@@ -2762,7 +2764,7 @@ test "a file that grew huge, or never stops growing, counts as changed" {
     try expectPaths(&.{"a"}, plan.left);
     r.grows = .{ .file = try f.tmp.dir.openFile(testing.io, "repo/log", .{ .mode = .write_only }) };
     defer r.grows.?.file.close(testing.io);
-    _ = linux.lseek(r.grows.?.file.handle, 0, linux.SEEK.END);
+    _ = linux.lseek(platform.fdOfFile(r.grows.?.file), 0, linux.SEEK.END);
     try testing.expect(try r.look(root, "log") == .other);
     try testing.expect(r.grows.?.times <= 2);
 }

@@ -1,7 +1,8 @@
 //! Run the existing login and models commands without blocking the live
 //! composer on a browser callback, token refresh or catalog request.
 const std = @import("std");
-const posix = std.posix;
+const platform = @import("platform");
+const posix = platform.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const max_output_bytes = 4 * 1024 * 1024;
@@ -29,7 +30,7 @@ pub const Job = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
-            .pgid = 0,
+            .pgid = if (comptime platform.is_windows) null else 0,
         }) };
     }
 
@@ -70,7 +71,7 @@ pub const Job = struct {
         while (!j.closed[0] or !j.closed[1]) {
             var fds: [2]posix.pollfd = undefined;
             for (&fds, files, j.closed) |*fd, file, closed|
-                fd.* = .{ .fd = if (closed) -1 else file.handle, .events = posix.POLL.IN, .revents = 0 };
+                fd.* = .{ .fd = if (closed) -1 else platform.fdOfFile(file), .events = posix.POLL.IN, .revents = 0 };
             if (try posix.poll(&fds, 0) == 0) return null;
             for (fds, streams, &j.closed) |fd, stream, *closed| {
                 if (fd.revents == 0) continue;

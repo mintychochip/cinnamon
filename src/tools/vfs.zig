@@ -1,4 +1,6 @@
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const attempts = @import("attempts.zig");
 const baseline = @import("vfs_baseline.zig");
 const forks = @import("vfs_fork.zig");
@@ -41,11 +43,11 @@ fn checkOwned(fd: linux.fd_t, kind: u16) !void {
 // NONBLOCK prevents a FIFO masquerading as metadata from stalling list.
 fn read(io: Io, dir: Io.Dir, name: Str, buf: []u8) !Str {
     const file: Io.File = .{
-        .handle = try std.posix.openat(dir.handle, name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0),
+        .handle = platform.fileHandle(try posix.openat(platform.fdOfHandle(dir.handle), name, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0)),
         .flags = .{ .nonblocking = true },
     };
     defer file.close(io);
-    try checkOwned(file.handle, linux.S.IFREG);
+    try checkOwned(platform.fdOfHandle(file.handle), linux.S.IFREG);
     const n = try file.readPositionalAll(io, buf, 0);
     if (n == buf.len) return error.FileTooLarge;
     return buf[0..n];
@@ -54,7 +56,7 @@ fn read(io: Io, dir: Io.Dir, name: Str, buf: []u8) !Str {
 pub fn openOwned(io: Io, dir: Io.Dir, name: Str) !Io.Dir {
     const sub = try dir.openDir(io, name, .{ .follow_symlinks = false });
     errdefer sub.close(io);
-    try checkOwned(sub.handle, linux.S.IFDIR);
+    try checkOwned(platform.fdOfHandle(sub.handle), linux.S.IFDIR);
     return sub;
 }
 
@@ -217,6 +219,7 @@ fn prepareLayer(dir: Io.Dir, comptime id: Str) !void {
 }
 
 test "registration requires exact root and real layer directories" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -242,12 +245,13 @@ test "metadata FIFO is rejected without waiting for a writer" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try std.testing.expectEqual(0, linux.mknodat(tmp.dir.handle, registry, linux.S.IFIFO | 0o600, 0));
+    try std.testing.expectEqual(0, linux.mknodat(platform.fdOfHandle(tmp.dir.handle), registry, linux.S.IFIFO | 0o600, 0));
     var buf: [64]u8 = undefined;
     try std.testing.expectError(error.InvalidLayer, read(std.testing.io, tmp.dir, registry, &buf));
 }
 
 test "reject inconsistent records before creating registry metadata" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -265,6 +269,7 @@ test "reject inconsistent records before creating registry metadata" {
 }
 
 test "metadata size limit accepts exactly the bound and rejects one extra byte" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -277,6 +282,7 @@ test "metadata size limit accepts exactly the bound and rejects one extra byte" 
 }
 
 test "list skips incomplete and corrupt layers and escapes owner as one row" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -297,6 +303,7 @@ test "list skips incomplete and corrupt layers and escapes owner as one row" {
 }
 
 test "a missing snapshot baseline cannot silently reopen as a live layer" {
+    if (@import("platform").is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

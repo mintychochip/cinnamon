@@ -23,6 +23,7 @@ const Goal = @import("../agent/goal.zig").Goal;
 const interrupt = @import("interrupt.zig");
 const Job = @import("../config/settings_job.zig").Job;
 const platform = @import("platform");
+const posix = platform.posix;
 const linux = platform.linux;
 
 pub const variable = "SAIREN_SPENDING";
@@ -245,8 +246,9 @@ const Ledger = struct {
     /// Made by this process, whose flags can raise it.
     ours: bool,
 
-    fn path(id: []const u8) [prefix.len + 32]u8 {
-        return prefix.* ++ id[0..32].*;
+    fn path(buf: *[512]u8, id: []const u8) error{NameTooLong}![]const u8 {
+        const dir = comptime std.mem.findScalarLast(u8, prefix, '/').? + 1;
+        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ if (platform.is_windows) platform.tempDir() else prefix[0..dir], prefix[dir..], id[0..32] }) catch error.NameTooLong;
     }
 
     /// Everyone who has the total open holds a shared lock saying so, and a
@@ -256,7 +258,7 @@ const Ledger = struct {
     fn mark(file: Io.File, kind: enum { using, unused, done }) bool {
         // BSD kernels may weigh these against flock, and two processes would
         // then wait for each other. Leave the small file behind instead.
-        if (platform.is_macos) return kind != .unused;
+        if (platform.is_macos or platform.is_windows) return kind != .unused;
         const lock: linux.Flock = .{
             .type = switch (kind) {
                 .using => linux.F.RDLCK,
@@ -269,7 +271,7 @@ const Ledger = struct {
             .pid = 0,
             ._unused = {},
         };
-        while (true) switch (linux.errno(linux.fcntl(file.handle, if (kind == .using) linux.F.OFD_SETLKW else linux.F.OFD_SETLK, @intFromPtr(&lock)))) {
+        while (true) switch (linux.errno(linux.fcntl(platform.fdOfFile(file), if (kind == .using) linux.F.OFD_SETLKW else linux.F.OFD_SETLK, @intFromPtr(&lock)))) {
             .SUCCESS => return true,
             .INTR => continue,
             else => return false,
@@ -285,7 +287,7 @@ const Ledger = struct {
     /// Removes totals whose processes were all killed or replaced.
     fn sweep(io: Io) void {
         const split = comptime std.mem.findScalarLast(u8, prefix, '/').?;
-        var dir = Io.Dir.cwd().openDir(io, prefix[0..split], .{ .iterate = true }) catch return;
+        var dir = Io.Dir.cwd().openDir(io, if (platform.is_windows) platform.tempDir() else prefix[0..split], .{ .iterate = true }) catch return;
         defer dir.close(io);
         var it = dir.iterate();
         while (it.next(io) catch return) |entry| {
@@ -313,10 +315,11 @@ const Ledger = struct {
         var raw: [16]u8 = undefined;
         io.random(&raw);
         const id = std.fmt.bytesToHex(raw, .lower);
-        const file = try Io.Dir.cwd().createFile(io, &path(&id), .{
+        var buf: [512]u8 = undefined;
+        const file = try Io.Dir.cwd().createFile(io, try path(&buf, &id), .{
             .read = true,
             .exclusive = true,
-            .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600)),
+            .permissions = @fromBackingInt(@as(posix.mode_t, 0o600)),
         });
         var l: Ledger = .{ .id = id, .file = file, .ours = true };
         errdefer l.close(io);
@@ -330,9 +333,10 @@ const Ledger = struct {
         if (!validId(id)) return error.BadId;
         const shared = sandbox_prefix.* ++ id[0..32].*;
         const cwd = Io.Dir.cwd();
+        var buf: [512]u8 = undefined;
         // One that a sandbox shares can't be removed from in there.
         const file = cwd.openFile(io, &shared, .{ .mode = .read_write, .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => try cwd.openFile(io, &path(id), .{ .mode = .read_write, .follow_symlinks = false }),
+            error.FileNotFound => try cwd.openFile(io, try path(&buf, id), .{ .mode = .read_write, .follow_symlinks = false }),
             else => |e| return e,
         };
         errdefer file.close(io);
@@ -344,7 +348,8 @@ const Ledger = struct {
 
     fn close(l: *Ledger, io: Io) void {
         // Letting go first, so of two closing at once one is always last.
-        if (mark(l.file, .done) and mark(l.file, .unused)) Io.Dir.cwd().deleteFile(io, &path(&l.id)) catch {};
+        var buf: [512]u8 = undefined;
+        if (mark(l.file, .done) and mark(l.file, .unused)) Io.Dir.cwd().deleteFile(io, path(&buf, &l.id) catch unreachable) catch {};
         l.file.close(io);
     }
 
@@ -439,7 +444,7 @@ pub const Budget = struct {
             } else if (Ledger.create(io, cap)) |l| {
                 b.runs[b.count] = l;
                 b.count += 1;
-            } else |_| b.broken = "a spending total couldn't be created in /tmp";
+            } else |_| b.broken = "a spending total couldn't be created in the temporary directory";
         }
         return if (b.count > 0 or b.broken != null or b.goal_cap.set()) b else null;
     }
@@ -506,7 +511,7 @@ pub const Budget = struct {
     pub fn refusal(b: *Budget, config: ?*const auth.Config) ?[]const u8 {
         if (!b.active()) return null;
         if (b.broken) |why| return why;
-        if (b.in_goal and b.goal == null) return "a spending total couldn't be created in /tmp";
+        if (b.in_goal and b.goal == null) return "a spending total couldn't be created in the temporary directory";
         if (config) |c| if (std.mem.eql(u8, c.id, "muse-code") or std.mem.eql(u8, c.id, "antigravity"))
             return b.say("{s} sends its own requests, so sairen can't hold it to a spending limit. Use another provider.", .{c.id});
         var i: usize = 0;
@@ -753,6 +758,7 @@ test "prices come only from a list that gives them" {
 }
 
 test "a child shares the total, can only add a smaller limit, and nothing is lost" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = testing.io;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -787,6 +793,7 @@ test "an ended run's limit refuses rather than disappearing" {
 }
 
 test "a resumed goal gets as much again and a new one starts over" {
+    if (platform.is_windows) return error.SkipZigTest;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var b = Budget.init(testing.allocator, testing.io, &env, .{ .tokens = 100 }, true).?;
@@ -816,22 +823,24 @@ test "a resumed goal gets as much again and a new one starts over" {
 }
 
 test "a total stays while anyone uses it and goes with the last" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = testing.io;
     var first = try Ledger.create(io, .{ .tokens = 10 });
     var second = try Ledger.open(io, &first.id);
-    const name = Ledger.path(&first.id);
+    var name_buf: [512]u8 = undefined;
+    const name = try Ledger.path(&name_buf, &first.id);
     first.close(io);
     Ledger.sweep(io);
     try second.update(io, .{ .spend = .{ .tokens = 3 } });
     var third = try Ledger.open(io, &second.id);
     try testing.expectEqual(3, (try third.read(io)).tokens);
     third.close(io);
-    try Io.Dir.cwd().access(io, &name, .{});
+    try Io.Dir.cwd().access(io, name, .{});
     // As after a kill: closed by the kernel, without cleaning up.
     second.file.close(io);
-    try Io.Dir.cwd().access(io, &name, .{});
+    try Io.Dir.cwd().access(io, name, .{});
     Ledger.sweep(io);
-    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, &name, .{}));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, name, .{}));
 }
 
 test "an estimate counts text, not the length of an image" {

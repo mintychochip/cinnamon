@@ -6,9 +6,10 @@
 //! done before anything else writes. One that isn't is no use to `/undo`.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const posix = std.posix;
 const Env = std.process.Environ.Map;
 const testing = std.testing;
 
@@ -143,7 +144,7 @@ pub const History = struct {
         h.abandon();
         h.queued = .empty;
         if (h.job) |*job| {
-            if (job.child.id) |pid| _ = linux.kill(-pid, .KILL);
+            if (comptime platform.is_windows) job.child.kill(h.io) else if (job.child.id) |pid| _ = linux.kill(-pid, .KILL);
             job.deinit(h.gpa, h.io);
         }
         h.job = null;
@@ -273,7 +274,8 @@ pub const History = struct {
 
     fn available(h: *History) bool {
         // A sandboxed command can give git here programs to run.
-        if (sandbox.active != null) return false;
+        // Putting files back safely needs inodes and atomic exchanges.
+        if (platform.is_windows or sandbox.active != null) return false;
         if (!h.inRepository()) return false;
         if (h.dir != null) return true;
         h.open() catch |err| {
@@ -454,7 +456,7 @@ pub const History = struct {
 
     fn watched(h: *History) posix.pollfd {
         const job = &h.job.?;
-        const fd = if (!job.closed[0]) job.child.stdout.?.handle else if (!job.closed[1]) job.child.stderr.?.handle else -1;
+        const fd = if (!job.closed[0]) platform.fdOfHandle(job.child.stdout.?.handle) else if (!job.closed[1]) platform.fdOfHandle(job.child.stderr.?.handle) else -1;
         return .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
     }
 
@@ -472,6 +474,7 @@ pub const History = struct {
 
     /// Why neither command can work here, or null.
     fn unavailable(h: *History, a: Allocator) !?[]const Row {
+        if (platform.is_windows) return try message(a, "/undo and /diff aren't available on Windows yet. Git can show and restore changes: git diff, git restore.");
         if (sandbox.active != null) return try message(a, "/undo and /diff are off in the sandbox, because they run git outside it.");
         if (!h.inRepository()) return try message(a, "This folder isn't in a git repository, so cinnamon can't track file changes here.");
         if (!h.settle()) return try message(a, "This repository is still being read. Try again in a moment.");
@@ -892,7 +895,7 @@ const Bench = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
-            .pgid = 0,
+            .pgid = if (comptime platform.is_windows) null else 0,
         }) };
     }
 

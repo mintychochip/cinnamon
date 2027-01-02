@@ -47,7 +47,7 @@ const read_bytes = 64 * 1024;
 /// `until` when the call is out of time.
 pub fn connect(gpa: Allocator, arena: Allocator, io: Io, env: *const Env, owner: i32, server: *const config.Server, until: i64) !posix.fd_t {
     // This relies on abstract sockets, namespaces and a subreaper.
-    if (platform.is_macos) return error.Unsupported;
+    if (platform.is_macos or platform.is_windows) return error.Unsupported;
     var address: linux.sockaddr.un = .{ .path = @splat(0) };
     const name = try std.fmt.bufPrint(address.path[1..], "sairen-mcp-{s}", .{try key(arena, io, owner, server)});
     const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
@@ -182,7 +182,7 @@ const Child = struct {
         c.out.deinit(gpa);
         if (c.pidfd >= 0) _ = linux.close(c.pidfd);
         inline for (.{ "stdin", "stdout", "stderr" }) |name| if (@field(c.process, name)) |file| {
-            _ = linux.close(file.handle);
+            _ = linux.close(platform.fdOfHandle(file.handle));
         };
     }
 };
@@ -322,15 +322,15 @@ const Broker = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
-            .pgid = 0,
+            .pgid = if (comptime platform.is_windows) null else 0,
         }) catch |err| {
             const text = try std.fmt.allocPrint(a, "couldn't start: {s} ({t})", .{ try wire.clean(a, b.server.shown, 200), err });
             return b.failAll(text);
         };
-        const pidfd = linux.pidfd_open(process.id.?, 0);
-        b.child = .{ .process = process, .pid = process.id.?, .pidfd = if (posix.errno(pidfd) == .SUCCESS) @intCast(pidfd) else -1 };
+        const pidfd = linux.pidfd_open(platform.fdOfHandle(process.id.?), 0);
+        b.child = .{ .process = process, .pid = platform.fdOfHandle(process.id.?,), .pidfd = if (posix.errno(pidfd) == .SUCCESS) @intCast(pidfd) else -1 };
         // Blocking on a server that's blocked on us would end both.
-        for ([_]posix.fd_t{ process.stdin.?.handle, process.stdout.?.handle, process.stderr.?.handle }) |fd| nonblock(fd);
+        for ([_]posix.fd_t{ platform.fdOfHandle(process.stdin.?.handle), platform.fdOfHandle(process.stdout.?.handle), platform.fdOfHandle(process.stderr.?.handle) }) |fd| nonblock(fd);
         try b.say(try wire.request(a, 0, "initialize", wire.initialize_params));
     }
 
@@ -378,14 +378,14 @@ const Broker = struct {
     /// Keeps the end of stderr. False once it's closed.
     fn hear(b: *Broker) !bool {
         const file = b.child.?.process.stderr orelse return false;
-        const open = try fill(b.gpa, file.handle, &b.stderr);
+        const open = try fill(b.gpa, platform.fdOfHandle(file.handle), &b.stderr);
         if (b.stderr.items.len > max_stderr) try b.stderr.replaceRange(b.gpa, 0, b.stderr.items.len - max_stderr, &.{});
         return open;
     }
 
     fn listen(b: *Broker) !void {
         const from = b.child.?.in.items.len;
-        const open = try fill(b.gpa, b.child.?.process.stdout.?.handle, &b.child.?.in);
+        const open = try fill(b.gpa, platform.fdOfHandle(b.child.?.process.stdout.?.handle), &b.child.?.in);
         const in = &b.child.?.in;
         var start_at: usize = 0;
         var search = from;
@@ -404,7 +404,7 @@ const Broker = struct {
     fn exited(b: *Broker) !void {
         for (0..max_last_reads) |_| {
             const child = if (b.child) |*child| child else return;
-            var polled = [_]posix.pollfd{.{ .fd = child.process.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
+            var polled = [_]posix.pollfd{.{ .fd = platform.fdOfHandle(child.process.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 }};
             if (try posix.poll(&polled, 0) == 0) break;
             try b.listen();
         }
@@ -466,7 +466,7 @@ const Broker = struct {
     /// Asks the server to leave, then makes it.
     fn stop(b: *Broker) void {
         const child = if (b.child) |*child| child else return;
-        _ = linux.close(child.process.stdin.?.handle);
+        _ = linux.close(platform.fdOfHandle(child.process.stdin.?.handle));
         child.process.stdin = null;
         if (!b.leaves(child)) {
             _ = linux.kill(-child.pid, .TERM);
@@ -488,7 +488,7 @@ const Broker = struct {
             // It may have more to say than its pipes hold.
             _ = b.hear() catch {};
             child.in.clearRetainingCapacity();
-            _ = fill(b.gpa, child.process.stdout.?.handle, &child.in) catch {};
+            _ = fill(b.gpa, platform.fdOfHandle(child.process.stdout.?.handle), &child.in) catch {};
             b.io.sleep(.fromMilliseconds(5), .awake) catch return false;
         }
         return false;
@@ -516,10 +516,10 @@ const Broker = struct {
             for ([_]posix.fd_t{
                 owner,
                 if (b.clients.items.len < max_clients) listener else -1,
-                if (child) |c| c.process.stdout.?.handle else -1,
-                if (child) |c| if (c.process.stderr) |file| file.handle else -1 else -1,
+                if (child) |c| platform.fdOfHandle(c.process.stdout.?.handle) else -1,
+                if (child) |c| if (c.process.stderr) |file| platform.fdOfHandle(file.handle) else -1 else -1,
             }) |fd| try fds.append(b.gpa, .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 });
-            try fds.append(b.gpa, .{ .fd = if (writing) child.?.process.stdin.?.handle else -1, .events = posix.POLL.OUT, .revents = 0 });
+            try fds.append(b.gpa, .{ .fd = if (writing) platform.fdOfHandle(child.?.process.stdin.?.handle) else -1, .events = posix.POLL.OUT, .revents = 0 });
             try fds.append(b.gpa, .{ .fd = if (child) |c| c.pidfd else -1, .events = posix.POLL.IN, .revents = 0 });
             var wait: i64 = std.math.maxInt(i32);
             for (b.clients.items) |c| {
@@ -532,7 +532,7 @@ const Broker = struct {
             // The server comes first, so a call doesn't go to one that ended.
             if (child != null) {
                 if (ready[3].revents != 0 and !try b.hear()) {
-                    _ = linux.close(b.child.?.process.stderr.?.handle);
+                    _ = linux.close(platform.fdOfHandle(b.child.?.process.stderr.?.handle));
                     b.child.?.process.stderr = null;
                 }
                 // A server that's gone is noticed on its output instead.
@@ -585,7 +585,7 @@ fn guard(gpa: Allocator, io: Io, env: *const Env, owner: i32, server: *const con
     _ = linux.close_range(3, listener - 1, .{ .UNSHARE = false, .CLOEXEC = false });
     _ = linux.close_range(listener + 1, -1, .{ .UNSHARE = false, .CLOEXEC = false });
     const null_file = try Io.Dir.cwd().openFile(io, "/dev/null", .{ .mode = .read_write });
-    for (0..3) |fd| _ = linux.dup2(null_file.handle, @intCast(fd));
+    for (0..3) |fd| _ = linux.dup2(platform.fdOfFile(null_file), @intCast(fd));
     null_file.close(io);
     // Whatever a broker leaves behind lands here, where it can be found.
     _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);

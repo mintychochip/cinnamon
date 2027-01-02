@@ -5,10 +5,11 @@
 //! be sent is dropped, and the file operation has already finished.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 
 const linux = @import("platform").linux;
-const posix = @import("platform").posix;
 
 pub const Kind = enum { read, write, edit };
 
@@ -370,7 +371,7 @@ pub fn sendLine(arena: Allocator, report: []const u8) void {
     if (@import("builtin").is_test) return;
     // The script may have pointed fd 3 at a file of its own.
     const get_pipe_size = 1032;
-    if (posix.errno(linux.fcntl(3, get_pipe_size, 0)) != .SUCCESS) return;
+    if (!@import("platform").is_windows and posix.errno(linux.fcntl(3, get_pipe_size, 0)) != .SUCCESS) return;
     const line = std.mem.concat(arena, u8, &.{ report, "\n" }) catch return;
     // Room for PIPE_BUF bytes means this write can't block the script.
     var fds = [_]posix.pollfd{.{ .fd = 3, .events = posix.POLL.OUT, .revents = 0 }};

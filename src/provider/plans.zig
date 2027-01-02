@@ -6,6 +6,8 @@
 //! session; when a provider fails, its last answer stays, with its age.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const antigravity = @import("antigravity.zig");
@@ -188,8 +190,8 @@ pub const Loader = struct {
             if (self.done) break;
             // Stopping the wait says nothing about the provider: don't keep it.
             if (interrupt.requested()) break;
-            var none: [0]std.posix.pollfd = .{};
-            _ = std.posix.poll(&none, poll_ms) catch {};
+            var none: [0]posix.pollfd = .{};
+            _ = posix.poll(&none, poll_ms) catch {};
         }
     }
 

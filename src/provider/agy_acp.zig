@@ -6,11 +6,12 @@
 //! has the terms this follows.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
 const linux = @import("platform").linux;
-const posix = std.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
 const json = @import("../core/json.zig");
@@ -89,7 +90,7 @@ pub const Link = struct {
         l.child = null;
         interrupt.clearChild();
         l.mem.killCgroup(io);
-        stopTree(arena, io, child.id.?);
+        stopTree(arena, io, platform.fdOfHandle(child.id.?));
         const term = child.wait(io) catch null;
         _ = l.mem.finish(io);
         return term;
@@ -104,7 +105,7 @@ pub const Link = struct {
     /// agy went away between turns, as after an update.
     fn hungUp(l: *const Link) bool {
         const child = l.child orelse return false;
-        var fds = [_]posix.pollfd{.{ .fd = child.stdout.?.handle, .events = 0, .revents = 0 }};
+        var fds = [_]posix.pollfd{.{ .fd = platform.fdOfHandle(child.stdout.?.handle), .events = 0, .revents = 0 }};
         _ = posix.poll(&fds, 0) catch return true;
         return fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR) != 0;
     }
@@ -133,7 +134,7 @@ pub const Link = struct {
                 .stdin = .pipe,
                 .stdout = .pipe,
                 .stderr = .ignore,
-                .pgid = 0,
+                .pgid = if (comptime platform.is_windows) null else 0,
             });
             l.mem = mem;
             l.unasked = unasked;
@@ -425,7 +426,7 @@ const Exchange = struct {
     fn read(t: *Exchange) !bool {
         const child = &(t.link.child orelse return false);
         var fds = [_]posix.pollfd{
-            .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = platform.fdOfHandle(child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 },
             undefined, // composer
         };
         if (t.out.composer != null) try t.out.poll(&fds, poll_ms) else _ = try posix.poll(fds[0..1], poll_ms);
@@ -458,7 +459,7 @@ const Exchange = struct {
             t.asked = false;
             t.out.questions.dropAll("the turn was cancelled");
             // A second Ctrl-C exits sairen, and mustn't leave this behind.
-            interrupt.killChildNext(t.link.child.?.id.?);
+            interrupt.killChildNext(platform.fdOfHandle(t.link.child.?.id.?));
             return;
         };
         if (now - since > grace_ms) return error.Interrupted;

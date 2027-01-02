@@ -397,23 +397,23 @@ pub fn runSandboxedTool(arena: Allocator, io: Io, tool_name: []const u8, tool_ar
             .stderr = .pipe,
         });
         const pid = child.id.?;
-        interrupt.setChild(pid);
+        interrupt.setChild(platform.fdOfHandle(pid));
         defer interrupt.clearChild();
         errdefer {
-            stop(arena, io, pid, false);
+            stop(arena, io, platform.fdOfHandle(pid), false);
             child.kill(io);
         }
-        const rc = linux.pidfd_open(pid, 0);
+        const rc = linux.pidfd_open(platform.fdOfHandle(pid), 0);
         if (posix.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
         const pidfd: posix.fd_t = @intCast(rc);
         defer _ = linux.close(pidfd);
 
-        const pipe = child.stdout.?.handle;
-        const progress_pipe = child.stderr.?.handle;
+        const pipe = platform.fdOfHandle(child.stdout.?.handle);
+        const progress_pipe = platform.fdOfHandle(child.stderr.?.handle);
         var stdin_fd: posix.fd_t = -1;
         var sent: usize = 0;
         if (child.stdin) |f| {
-            stdin_fd = f.handle;
+            stdin_fd = platform.fdOfHandle(f.handle);
             const flags = linux.fcntl(stdin_fd, linux.F.GETFL, 0);
             const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
             if (posix.errno(flags) == .SUCCESS) {
@@ -434,7 +434,7 @@ pub fn runSandboxedTool(arena: Allocator, io: Io, tool_name: []const u8, tool_ar
             const left = deadline - nowMs();
             if (left <= 0 and !timed_out) {
                 timed_out = true;
-                stop(arena, io, pid, false);
+                stop(arena, io, platform.fdOfHandle(pid), false);
             }
             const wait_ms: i32 = if (timed_out) -1 else @intCast(@min(left, std.math.maxInt(i32)));
             _ = try posix.poll(&fds, wait_ms);
@@ -503,37 +503,54 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
     // On its own line so that a syntax error in the command is captured too.
     // A composer means a user is there, which is the whole licence `m.ask`
     // needs; headless and subagent scripts never get the flag.
-    const script = try std.mem.concat(arena, u8, &.{ if (sandbox.active != null) sandbox.redirect else "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__sairen_interactive=1\n" else "", if (sandbox.network != null) sandbox.git_function else "", prelude, command });
+    const aside: ?platform.Progress = if (comptime platform.is_windows) try .init(arena, io) else null;
+    defer if (comptime platform.is_windows) aside.?.deinit(io);
+    const announced = if (comptime platform.is_windows) try std.fmt.allocPrint(arena, "export {s}='{s}'\n", .{ platform.Progress.variable, aside.?.file.path }) else "";
+    const script = try std.mem.concat(arena, u8, &.{ announced, if (sandbox.active != null) sandbox.redirect else "exec 3>&2 2>&1\n", if (hooks.output != null or hooks.client != null) "__sairen_interactive=1\n" else "", if (sandbox.network != null) sandbox.git_function else "", prelude, command });
     try secrets.learn(arena, command);
     try sandbox.settle(arena, io);
     const guard_tier: ?memguard.Tier = if (worker != null) .tier1 else null;
     var mem = if (hooks.memguard) memguard.begin(io, secrets.environment(), command, nowMs(), guard_tier) else memguard.Guard{};
     defer _ = mem.finish(io);
-    const base_argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe| &.{ exe, "--sairen-tool", "shell-native", command, script } else &.{ platform.bash(io), "-c", script });
+    const script_file: ?platform.Handoff = if (comptime platform.is_windows)
+        if (worker == null) try platform.Handoff.init(arena, io, "sairen-script", script) else null
+    else
+        null;
+    defer if (script_file) |sf| sf.deinit(io);
+    const base_argv = try sandbox.wrap(arena, io, hooks.spending, if (worker) |exe|
+        &.{ exe, "--sairen-tool", "shell-native", command, script }
+    else if (script_file) |sf|
+        &.{ platform.bash(io), sf.path }
+    else
+        &.{ platform.bash(io), "-c", script });
     var child = try std.process.spawn(io, .{
         .argv = try mem.wrapArgv(arena, base_argv),
         .environ_map = secrets.environment(),
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = if (own_group) 0 else null,
+        .pgid = if (comptime platform.is_windows) null else if (own_group) 0 else null,
     });
     const pid = child.id.?;
-    interrupt.setChild(pid);
+    interrupt.setChild(platform.fdOfHandle(pid));
     defer interrupt.clearChild();
     errdefer {
         mem.killCgroup(io);
-        stop(arena, io, pid, own_group);
+        stop(arena, io, platform.fdOfHandle(pid), own_group);
         child.kill(io);
     }
 
-    const rc = linux.pidfd_open(pid, 0);
-    if (posix.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
-    const pidfd: posix.fd_t = @intCast(rc);
-    defer _ = linux.close(pidfd);
+    const pidfd: posix.fd_t = if (comptime platform.is_windows) -1 else pidfd: {
+        const rc = linux.pidfd_open(platform.fdOfHandle(pid), 0);
+        if (posix.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
+        break :pidfd @intCast(rc);
+    };
+    defer if (comptime !platform.is_windows) {
+        _ = linux.close(pidfd);
+    };
 
-    const pipe = child.stdout.?.handle;
-    const progress_pipe = child.stderr.?.handle;
+    const pipe = platform.fdOfHandle(child.stdout.?.handle);
+    const progress_pipe = platform.fdOfHandle(child.stderr.?.handle);
     var fds = [_]posix.pollfd{
         .{ .fd = pidfd, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = pipe, .events = posix.POLL.IN, .revents = 0 },
@@ -545,6 +562,8 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
     var tail: Tail = .{ .arena = arena };
     var compact_out: CompactOutput = .{ .arena = arena, .limit = max_bytes, .preserve_head = false };
     var lines: Lines = .{ .arena = arena, .progress = hooks.progress, .evidence = hooks.evidence };
+    var reports: Lines = .{ .arena = arena, .progress = hooks.progress, .evidence = hooks.evidence, .file = aside };
+    if (comptime platform.is_windows) lines.aside = &reports;
     var timed_out = false;
     var paused_at: ?i64 = null;
     while (true) {
@@ -560,18 +579,21 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
             }
         }
         const now = nowMs();
-        if (paused_at == null and mem.pollTick(io, pid, now)) {
+        if (paused_at == null and mem.pollTick(io, platform.fdOfHandle(pid), now)) {
             mem.killCgroup(io);
-            stop(arena, io, pid, own_group);
+            stop(arena, io, platform.fdOfHandle(pid), own_group);
         }
         const left = if (paused_at != null) 1000 else deadline - now;
         if (paused_at == null and left <= 0 and !timed_out) {
             timed_out = true;
             mem.killCgroup(io);
-            stop(arena, io, pid, own_group);
+            stop(arena, io, platform.fdOfHandle(pid), own_group);
         }
         const mem_wait = if (paused_at == null and !timed_out) mem.nextWaitMs(now) else std.math.maxInt(i32);
-        const wait_ms: i32 = if (timed_out or mem.watchdog_killed) -1 else @intCast(@min(@min(left, mem_wait), std.math.maxInt(i32)));
+        var wait_ms: i32 = if (timed_out or mem.watchdog_killed) -1 else @intCast(@min(@min(left, mem_wait), std.math.maxInt(i32)));
+        if (comptime platform.is_windows) {
+            if (wait_ms < 0 or wait_ms > 20) wait_ms = 20;
+        }
         if (hooks.output) |out| {
             try out.poll(&fds, wait_ms);
         } else {
@@ -582,7 +604,10 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
             const alive = if (hooks.compact) try compact_out.readFrom(pipe) else try tail.readFrom(pipe);
             if (!alive) fds[1].fd = -1;
         }
-        if (fds[0].revents != 0) break;
+        if (comptime platform.is_windows) {
+            reports.drain();
+            if (platform.processExited(pid)) break;
+        } else if (fds[0].revents != 0) break;
     }
     // Take what is already in the pipes, bounded in case a survivor keeps writing.
     fds[0].fd = -1;
@@ -596,6 +621,7 @@ fn shellOnce(arena: Allocator, io: Io, prelude: []const u8, command: []const u8,
         }
     }
 
+    reports.drain();
     // Ctrl-C, a timeout or an early exit can leave a question up for a
     // script that's gone; it doesn't outlive its script.
     if (hooks.output) |out| out.questions.dropAll("the script ended before the question was answered");
@@ -633,12 +659,33 @@ const Lines = struct {
     dropping: bool = false,
     /// The sandbox was set up and the script began.
     started: bool = false,
+    /// On Windows, the reports that programs send by file.
+    aside: ?*Lines = null,
+    file: ?platform.Progress = null,
 
     fn readFrom(l: *Lines, fd: posix.fd_t) !bool {
         var buf: [4096]u8 = undefined;
         const n = try posix.read(fd, &buf);
+        // What programs reported before this came first.
+        if (l.aside) |from| from.drain();
         if (n == 0) return false;
-        var rest = buf[0..n];
+        try l.feed(buf[0..n]);
+        return true;
+    }
+
+    /// Takes what programs under the script have written to `file`.
+    fn drain(l: *Lines) void {
+        if (comptime !platform.is_windows) return;
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = l.file.?.read(&buf);
+            if (n == 0) return;
+            l.feed(buf[0..n]) catch return;
+        }
+    }
+
+    fn feed(l: *Lines, bytes: []u8) !void {
+        var rest = bytes;
         while (rest.len > 0) {
             if (l.dropping) {
                 const at = std.mem.findScalar(u8, rest, '\n') orelse break;
@@ -677,7 +724,6 @@ const Lines = struct {
             l.dropping = false;
             rest = rest[at + 1 ..];
         }
-        return true;
     }
 
     fn append(l: *Lines, text: []const u8) !void {
@@ -700,6 +746,10 @@ fn stop(arena: Allocator, io: Io, pid: i32, own_group: bool) void {
 /// list grows outward from the root, so it is killed backward. Only a
 /// subagent needs this, since killing its group would kill the parent too.
 pub fn killTree(arena: Allocator, io: Io, root: i32) void {
+    if (platform.is_windows) {
+        _ = linux.kill(root, .KILL);
+        return;
+    }
     var procs: std.ArrayList(platform.Process) = .empty;
     if (platform.is_macos) {
         procs = platform.processes(arena) catch .empty;
@@ -1090,6 +1140,7 @@ test "bash returns when the shell exits though a background process holds the pi
 }
 
 test "a timeout kills grandchildren, in a group or a subagent's tree" {
+    if (platform.is_windows) return error.SkipZigTest; // no POSIX process groups / kill(pid, 0) on Windows
     var t: TestDir = .init();
     defer t.deinit();
     for ([_]bool{ true, false }) |own_group| {

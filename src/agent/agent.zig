@@ -1083,7 +1083,9 @@ pub const Agent = struct {
                 // Before `done`, which prints the list.
                 if (a.current_goal) |g| {
                     g.checkCompletion(a.io, a.review_env, reply.text.items);
-                    if (g.accepts(reply.text.items) and !interrupt.requested()) a.out.finishTodo();
+                    const done = g.accepts(reply.text.items);
+                    if (done and !interrupt.requested()) a.out.finishTodo();
+                    if (g.state == .active and !g.following and !done) a.out.flush_tail = true;
                 }
                 try a.out.emit(.done);
                 child_ok = true;
@@ -3263,6 +3265,7 @@ test "a muse agent learns the transcript draws mermaid" {
 }
 
 test "ChatGPT cache refusal retries unkeyed once and records only routing flags" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // mock python3 loopback helper uses POSIX line endings/port
     const t = std.testing;
     var scratch = std.heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();

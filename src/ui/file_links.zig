@@ -1,5 +1,6 @@
 //! Resolve local link targets to paths the transcript can open.
 const std = @import("std");
+const platform = @import("platform");
 const tui = @import("tui");
 const Links = @This();
 const Allocator = std.mem.Allocator;
@@ -11,7 +12,15 @@ source_root: ?[]const u8,
 pub fn init(io: std.Io, home: ?[]const u8, exe: []const u8) Links {
     const bin = std.fs.path.dirname(exe) orelse "";
     const suffix = "/zig-out/bin";
-    return .{ .io = io, .home = home, .source_root = if (std.mem.endsWith(u8, bin, suffix)) bin[0 .. bin.len - suffix.len] else null };
+    const matched = bin.len >= suffix.len and blk: {
+        const tail = bin[bin.len - suffix.len ..];
+        for (tail, suffix) |a, b| {
+            const na = if (a == '\\') '/' else a;
+            if (na != b) break :blk false;
+        }
+        break :blk true;
+    };
+    return .{ .io = io, .home = home, .source_root = if (matched) bin[0 .. bin.len - suffix.len] else null };
 }
 
 fn openable(links: Links, arena: Allocator, path: []const u8) ?[]const u8 {
@@ -21,7 +30,7 @@ fn openable(links: Links, arena: Allocator, path: []const u8) ?[]const u8 {
     // be entered at all. An executable file stays closed, because a
     // click in a transcript shouldn't be able to run a program.
     if (info.kind != .file and info.kind != .directory) return null;
-    if (info.kind == .file and info.permissions.toMode() & 0o111 != 0) return null;
+    if (info.kind == .file and platform.modeBits(info.permissions) & 0o111 != 0) return null;
     const absolute = cwd.realPathFileAlloc(links.io, path, arena) catch return null;
     if (std.mem.endsWith(u8, absolute, ".desktop")) return null;
     return absolute;
@@ -56,8 +65,17 @@ fn resolveName(links: Links, arena: Allocator, name: []const u8) ?[]const u8 {
 
 fn uri(arena: Allocator, path: []const u8) ![]const u8 {
     var buf: std.Io.Writer.Allocating = .init(arena);
-    try buf.writer.writeAll("file://");
-    try (std.Uri.Component{ .raw = path }).formatPath(&buf.writer);
+    const norm = if (comptime platform.is_windows) try std.mem.replaceOwned(u8, arena, path, "\\", "/") else path;
+    if (comptime platform.is_windows) {
+        if (norm.len >= 2 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':') {
+            try buf.writer.writeAll("file:///");
+            try buf.writer.writeAll(norm[0..2]);
+            try (std.Uri.Component{ .raw = norm[2..] }).formatPath(&buf.writer);
+            return buf.written();
+        }
+    }
+    try buf.writer.writeAll(if (std.mem.startsWith(u8, norm, "/")) "file://" else "file:///");
+    try (std.Uri.Component{ .raw = norm }).formatPath(&buf.writer);
     return buf.written();
 }
 
@@ -87,6 +105,7 @@ pub fn attach(links: Links, arena: Allocator, spans: []const tui.Span) ![]const 
 }
 
 test "local targets open files and folders, but never programs" {
+    if (platform.is_windows) return error.SkipZigTest; // Zig 0.17 dirSetFilePermissions TODO on Windows
     const t = std.testing;
     var dir = t.tmpDir(.{});
     defer dir.cleanup();

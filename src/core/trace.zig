@@ -1,5 +1,7 @@
 //! One writer per agent process, so parallel children cannot interleave records.
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Io = std.Io;
 const json = @import("json.zig");
 const usage = @import("usage.zig");
@@ -110,14 +112,14 @@ pub fn statePath(arena: std.mem.Allocator, env: *const std.process.Environ.Map, 
 fn open(t: *const Trace, arena: std.mem.Allocator, io: Io, comptime subdir: []const u8) !Io.File {
     const path = try statePath(arena, t.env, subdir);
     const dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{
-        .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o700)),
+        .permissions = @fromBackingInt(@as(posix.mode_t, 0o700)),
         .open_options = .{ .follow_symlinks = false },
     });
     defer dir.close(io);
     const name: []const u8 = t.agent_id ++ ".jsonl";
     return dir.createFile(io, name, .{
         .exclusive = true,
-        .permissions = @fromBackingInt(@as(std.posix.mode_t, 0o600)),
+        .permissions = @fromBackingInt(@as(posix.mode_t, 0o600)),
     });
 }
 

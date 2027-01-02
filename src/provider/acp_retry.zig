@@ -6,7 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const platform = @import("platform");
-const posix = std.posix;
+const posix = platform.posix;
 const tui = @import("tui");
 const interrupt = @import("../core/interrupt.zig");
 const Output = @import("../ui/output.zig").Output;
@@ -67,8 +67,8 @@ pub fn sendPipe(
 ) !SendStatus {
     const stdin_file = child.stdin orelse return .closed;
     const stdout_file = child.stdout orelse return .closed;
-    const in_fd = stdin_file.handle;
-    const out_fd = stdout_file.handle;
+    const in_fd = platform.fdOfHandle(stdin_file.handle);
+    const out_fd = platform.fdOfHandle(stdout_file.handle);
     // PIPE_BUF guarantees a write up to this size won't block after POLL.OUT.
     const chunk_max: usize = if (platform.is_macos) 512 else 4096;
     var sent: usize = 0;

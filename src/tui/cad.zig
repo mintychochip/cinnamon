@@ -83,6 +83,16 @@ pub const Format = union(enum) {
     }
 };
 
+fn joinAsset(a: Allocator, base: []const u8, rel: []const u8) ![]u8 {
+    // Keep POSIX `/` when joining pack/glTF-style paths on Windows.
+    if (std.mem.indexOfScalar(u8, base, '\\') == null and std.mem.indexOfScalar(u8, rel, '\\') == null) {
+        if (base.len == 0) return a.dupe(u8, rel);
+        if (std.mem.endsWith(u8, base, "/")) return std.fmt.allocPrint(a, "{s}{s}", .{ base, rel });
+        return std.fmt.allocPrint(a, "{s}/{s}", .{ base, rel });
+    }
+    return std.fs.path.join(a, &.{ base, rel });
+}
+
 /// Resolve Minecraft resources relative to the enclosing assets tree only
 /// when the model itself lives in assets/<namespace>/models/.... Never
 /// search arbitrary ancestors or treat resource identifiers as URLs.
@@ -94,7 +104,7 @@ pub fn assetPath(a: Allocator, dir: []const u8, name: []const u8) ![]u8 {
                 if (std.fs.path.dirname(base)) |ns| {
                     if (std.fs.path.dirname(ns)) |assets| {
                         if (std.mem.eql(u8, std.fs.path.basename(assets), "assets"))
-                            return std.fs.path.join(a, &.{ assets, name["assets/".len..] });
+                            return joinAsset(a, assets, name["assets/".len..]);
                     }
                 }
             }
@@ -103,7 +113,7 @@ pub fn assetPath(a: Allocator, dir: []const u8, name: []const u8) ![]u8 {
             base = parent;
         }
     }
-    return std.fs.path.join(a, &.{ dir, name });
+    return joinAsset(a, dir, name);
 }
 
 test "Minecraft pack assets use the namespace root, not a path substring" {

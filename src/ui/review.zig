@@ -399,7 +399,7 @@ pub const Review = struct {
 
     fn end(r: *Review, job: *Job) void {
         // Bash, Bubblewrap and Python with it, or the layer stays locked.
-        if (job.child.id) |pid| _ = linux.kill(-pid, .KILL);
+        if (comptime platform.is_windows) job.child.kill(r.io) else if (job.child.id) |pid| _ = linux.kill(-pid, .KILL);
         job.deinit(r.gpa, r.io);
     }
 
@@ -423,7 +423,7 @@ pub const Review = struct {
 
     /// Opens the list, or says why there's nothing to list.
     pub fn show(r: *Review, a: Allocator) ![]const Row {
-        if (platform.is_macos) return message(a, "/review needs Linux (Bubblewrap and OverlayFS), so it's unavailable on macOS. Subagents leave Git worktrees here instead.");
+        if (platform.is_macos or platform.is_windows) return message(a, "/review needs Linux (Bubblewrap and OverlayFS), so it's unavailable here. Subagents leave Git worktrees instead.");
         // A sandboxed command can give git here programs to run.
         if (sandbox.active != null) return message(a, "/review is off in the sandbox, because it runs git outside it. Open a session without --sandbox to review layers.");
         r.stop();
@@ -920,9 +920,9 @@ pub const Review = struct {
                 if (asked) break false;
                 asked = true;
                 deadline += stop_limit_ms;
-                if (job.child.id) |pid| _ = linux.kill(-pid, .TERM);
+                if (comptime platform.is_windows) job.child.kill(r.io) else if (job.child.id) |pid| _ = linux.kill(-pid, .TERM);
             }
-            var fds = [_]posix.pollfd{.{ .fd = if (job.closed[0]) -1 else job.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
+            var fds = [_]posix.pollfd{.{ .fd = if (job.closed[0]) -1 else platform.fdOfHandle(job.child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 }};
             _ = posix.poll(&fds, poll_ms) catch {};
         };
 

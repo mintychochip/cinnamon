@@ -145,14 +145,17 @@ fn validateFile(arena: Allocator, io: Io, raw_path: Str) !ValidateResult {
 /// Returns `path` relative to `root`, or null if `path` is equal to `root` or
 /// outside it (guarding against sibling-prefix collisions such as /app vs /app2).
 fn isWithinRoot(root_raw: Str, path: Str) ?Str {
-    const root = if (root_raw.len > 1) std.mem.trimEnd(u8, root_raw, "/") else root_raw;
-    if (root.len == 0 or path.len == 0 or path[0] != '/') return null;
+    const root = if (root_raw.len > 1) std.mem.trimEnd(u8, root_raw, "/\\") else root_raw;
+    if (root.len == 0 or path.len == 0) return null;
+    if (comptime !@import("platform").is_windows) {
+        if (path[0] != '/') return null;
+    }
     if (std.mem.eql(u8, root, "/")) {
         const rest = std.mem.trimStart(u8, path, "/");
         return if (rest.len > 0) rest else null;
     }
     if (path.len <= root.len or !std.mem.startsWith(u8, path, root)) return null;
-    if (path[root.len] != '/') return null;
+    if (path[root.len] != '/' and path[root.len] != '\\') return null;
     const rest = std.mem.trimStart(u8, path[root.len + 1 ..], "/");
     return if (rest.len > 0) rest else null;
 }
@@ -520,7 +523,7 @@ fn collectRelatedTests(
     rel_path: Str,
     symbol: ?Str,
 ) ![]const RelatedTest {
-    const target_base = std.fs.path.basenamePosix(rel_path);
+    const target_base = std.fs.path.basename(rel_path);
     const target_stem = fileStem(rel_path);
     const sym_ident = if (symbol) |s| isIdentifier(s) else false;
 
@@ -622,7 +625,7 @@ fn stemMatches(cand_stem: Str, target_stem: Str) bool {
 }
 
 fn fileStem(path: Str) Str {
-    const base = std.fs.path.basenamePosix(path);
+    const base = std.fs.path.basename(path);
     const dot = std.mem.findScalarLast(u8, base, '.') orelse return base;
     return if (dot == 0) base else base[0..dot];
 }
@@ -835,7 +838,7 @@ test "bundle formatting for Zig file with symbol, callers, risk, and tests" {
     const root = try t.path("");
     const target = try t.path("auth_core.zig");
     const file = (try validateFile(a, testing.io, target)).ok;
-    const res = try buildBundle(a, testing.io, &env, std.mem.trimEnd(u8, root, "/"), file, .{
+    const res = try buildBundle(a, testing.io, &env, std.mem.trimEnd(u8, root, "/\\"), file, .{
         .blame = true,
         .path = target,
         .symbol = "checkGate",
@@ -877,7 +880,7 @@ test "bundle formatting for non-Zig file with and without symbol" {
     });
     try t.dir.dir.writeFile(testing.io, .{ .sub_path = "app.py", .data = "from test_worker import compute\ncompute(3)\ncompute_all(4)\n" });
 
-    const root = std.mem.trimEnd(u8, try t.path(""), "/");
+    const root = std.mem.trimEnd(u8, try t.path(""), "/\\");
     const target = try t.path("test_worker.py");
     const file = (try validateFile(a, testing.io, target)).ok;
 

@@ -37,6 +37,8 @@
 //! ```
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
@@ -605,10 +607,10 @@ pub const Editor = struct {
     drawn_rows: usize = 0,
     /// Where `pollInput` looks for typeahead. The session owns stdin in
     /// normal use; tests point this at a pipe.
-    input_fd: std.posix.fd_t = 0,
+    input_fd: posix.fd_t = 0,
     /// While waiting for a prompt, `readLine` returns an empty line once
     /// this is readable, with the draft kept for the next call.
-    wake: std.posix.fd_t = -1,
+    wake: posix.fd_t = -1,
 
     /// Finished work out of a known total. The editor derives the
     /// percentage and the filled length from the same count, so the
@@ -1429,10 +1431,10 @@ pub const Editor = struct {
             e.term.focused = on;
         };
         while (true) {
-            var fds = [_]std.posix.pollfd{.{ .fd = e.input_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, 0) == 0 or fds[0].revents & std.posix.POLL.IN == 0) return;
+            var fds = [_]posix.pollfd{.{ .fd = e.input_fd, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, 0) == 0 or fds[0].revents & posix.POLL.IN == 0) return;
             var buf: [4096]u8 = undefined;
-            const n = std.posix.read(e.input_fd, &buf) catch return;
+            const n = posix.read(e.input_fd, &buf) catch return;
             if (n == 0) return;
             try e.deferred.appendSlice(e.gpa, buf[0..n]);
         }
@@ -1518,14 +1520,14 @@ pub const Editor = struct {
             } else e.term.escape_at = null;
             if (try e.modalStopped()) return;
             if (e.deferred_at < e.deferred.items.len and !e.fenced) continue;
-            var fds = [_]std.posix.pollfd{.{ .fd = e.input_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, 0) == 0) return;
-            if (fds[0].revents & std.posix.POLL.IN == 0) {
+            var fds = [_]posix.pollfd{.{ .fd = e.input_fd, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, 0) == 0) return;
+            if (fds[0].revents & posix.POLL.IN == 0) {
                 e.queued = .eof; // hung up or errored, with nothing left to read
                 return;
             }
             e.term.head = 0;
-            e.term.tail = std.posix.read(e.input_fd, &e.term.bytes) catch |err| switch (err) {
+            e.term.tail = posix.read(e.input_fd, &e.term.bytes) catch |err| switch (err) {
                 error.InputOutput => {
                     e.queued = .eof;
                     return;
@@ -3066,7 +3068,7 @@ test "a lost mouse release stops holding the view after press_hold_ms, resize, o
     var w = Writer.fixed(&buf);
     var e = testEditor(&w);
     defer e.freeAllocations();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);
@@ -4336,7 +4338,7 @@ test "typeahead drafts the next prompt and queues one submit at a time" {
     var w = Writer.fixed(&buf);
     var e = testEditor(&w);
     defer e.freeAllocations();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     try std.testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);
@@ -4390,7 +4392,7 @@ test "an arrow prefix queues a draft for after the turn and shows it" {
     var e = testEditor(&out.writer);
     defer e.freeAllocations();
     e.chrome = .{ .placeholder = "ask", .footer_left = "model", .queue_style = .{ .bold = true } };
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);
@@ -4399,7 +4401,7 @@ test "an arrow prefix queues a draft for after the turn and shows it" {
         fn accept(text: []const u8) bool {
             return text[0] != '/';
         }
-        fn send(ed: *Editor, fd: std.posix.fd_t, bytes: []const u8) !void {
+        fn send(ed: *Editor, fd: posix.fd_t, bytes: []const u8) !void {
             _ = linux.write(fd, bytes.ptr, bytes.len);
             try ed.pollInput();
         }
@@ -4625,7 +4627,7 @@ test "a modal behind a queued command can't consume earlier typeahead" {
     defer out.deinit();
     var e = testEditor(&out.writer);
     defer e.freeAllocations();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);
@@ -4698,7 +4700,7 @@ test "focus reports update the session and reach neither the draft nor a modal" 
     defer out.deinit();
     var e = testEditor(&out.writer);
     defer e.freeAllocations();
-    var fds: [2]std.posix.fd_t = undefined;
+    var fds: [2]posix.fd_t = undefined;
     try testing.expectEqual(@as(usize, 0), linux.pipe(&fds));
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);
@@ -4706,7 +4708,7 @@ test "focus reports update the session and reach neither the draft nor a modal" 
     var fake: Fake = .{};
     e.modal = .{ .ctx = &fake, .submit = Fake.submit, .active = Fake.active, .polling = Fake.polling, .event = Fake.event, .render = Fake.render };
     const type_ = struct {
-        fn type_(ed: *Editor, fd: std.posix.fd_t, bytes: []const u8) !void {
+        fn type_(ed: *Editor, fd: posix.fd_t, bytes: []const u8) !void {
             _ = linux.write(fd, bytes.ptr, bytes.len);
             try ed.pollInput();
         }

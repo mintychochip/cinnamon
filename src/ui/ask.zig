@@ -7,12 +7,13 @@
 //! pauses while a question is up, because thinking time isn't run time.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
 
 const linux = @import("platform").linux;
-const posix = @import("platform").posix;
 const tui = @import("tui");
 
 const tools = @import("../tools/tools.zig");
@@ -110,6 +111,15 @@ fn askOne(arena: Allocator, io: Io, args: []const []const u8, batch: bool) error
 
     var id: [16]u8 = undefined;
     io.random(&id);
+    if (comptime platform.is_windows) {
+        const name = try std.fmt.allocPrint(arena, "{s}{s}", .{ platform.Reply.prefix, std.fmt.bytesToHex(id, .lower) });
+        const pipe = platform.Reply.init(name) orelse return tools.failure(arena, "m.ask couldn't set up its reply channel", .{});
+        const reply_fd = platform.fdOfHandle(pipe.handle);
+        defer _ = linux.close(reply_fd);
+        if (!try announce(arena, name, args, batch)) return tools.failure(arena, "m.ask couldn't reach the terminal", .{});
+        if (!pipe.wait()) return tools.failure(arena, "m.ask lost its reply channel", .{});
+        return receive(arena, reply_fd, batch);
+    }
     const dir = try std.fmt.allocPrint(arena, "/tmp/sairen-ask-{s}", .{std.fmt.bytesToHex(id, .lower)});
     const dir_z = try arena.dupeSentinel(u8, dir, 0);
     if (posix.errno(linux.mkdir(dir_z, 0o700)) != .SUCCESS)
@@ -128,6 +138,12 @@ fn askOne(arena: Allocator, io: Io, args: []const []const u8, batch: bool) error
     const fd: posix.fd_t = @intCast(fd_rc);
     defer _ = linux.close(fd);
 
+    if (!try announce(arena, path, args, batch))
+        return tools.failure(arena, "m.ask couldn't reach the terminal", .{});
+    return receive(arena, fd, batch);
+}
+
+fn announce(arena: Allocator, path: []const u8, args: []const []const u8, batch: bool) error{OutOfMemory}!bool {
     var line: std.ArrayList(u8) = .empty;
     try line.print(arena, "ask\t{d}\t{s}", .{ linux.getpid(), path });
     // An empty field before the nonempty question marks a skippable prompt.
@@ -137,9 +153,10 @@ fn askOne(arena: Allocator, io: Io, args: []const []const u8, batch: bool) error
         try line.appendSlice(arena, std.mem.trim(u8, arg, " "));
     }
     try line.append(arena, '\n');
-    if (!writeAll(3, line.items))
-        return tools.failure(arena, "m.ask couldn't reach the terminal", .{});
+    return writeAll(3, line.items);
+}
 
+fn receive(arena: Allocator, fd: posix.fd_t, batch: bool) error{OutOfMemory}!tools.Result {
     var reply: std.ArrayList(u8) = .empty;
     var buf: [512]u8 = undefined;
     while (std.mem.findScalar(u8, reply.items, '\n') == null) {
@@ -194,6 +211,7 @@ pub fn sendReply(asked: []const u8, line: []const u8) void {
     var host_buf: [256]u8 = undefined;
     const path = @import("../tools/sandbox.zig").hostPath(asked, &host_buf);
     if (path.len >= buf.len) return;
+    if (comptime platform.is_windows) return platform.Reply.send(path, line);
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     // Non-blocking: a worker that died before listening must not hang the
@@ -207,12 +225,15 @@ pub fn sendReply(asked: []const u8, line: []const u8) void {
     _ = writeAll(fd, line);
 }
 
+const test_path = if (platform.is_windows) platform.Reply.prefix ++ "0123456789abcdef0123456789abcdef" else "/tmp/sairen-ask-0123456789abcdef0123456789abcdef/answer";
+
 /// Only the shape the worker creates. A script writing to fd 3 by hand
 /// can't point the terminal at arbitrary files.
 pub fn replyPathOk(path: []const u8) bool {
-    const prefix = "/tmp/sairen-ask-";
-    if (!std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, "/answer")) return false;
-    const id = path[prefix.len .. path.len - "/answer".len];
+    const prefix = if (platform.is_windows) platform.Reply.prefix else "/tmp/sairen-ask-";
+    const suffix = if (platform.is_windows) "" else "/answer";
+    if (!std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, suffix)) return false;
+    const id = path[prefix.len .. path.len - suffix.len];
     if (id.len != 32) return false;
     for (id) |c| if (!std.ascii.isHex(c)) return false;
     return true;
@@ -758,7 +779,7 @@ test "m.ask validates its question before anything reaches the terminal" {
     try testing.expect(validate(&.{ "Which?", "1", "2", "3", "4", "5", "6", "7" }) != null);
     try testing.expect(validate(&.{"What should I call it?"}) == null);
     try testing.expect(validate(&.{ "Which release?", "stable", "preview" }) == null);
-    try testing.expect(replyPathOk("/tmp/sairen-ask-0123456789abcdef0123456789abcdef/answer"));
+    try testing.expect(replyPathOk(test_path));
     try testing.expect(!replyPathOk("/tmp/sairen-ask-../etc/answer"));
     try testing.expect(!replyPathOk("/home/user/answer"));
 }
@@ -776,7 +797,7 @@ test "batch validates later questions before prompting and marks skips" {
 
     var q: Queue = .{};
     defer q.deinit();
-    testQueue(&q, "/tmp/sairen-ask-0123456789abcdef0123456789abcdef/answer\t\t1 of 2 — First?\tyes\tno");
+    testQueue(&q, test_path ++ "\t\t1 of 2 — First?\tyes\tno");
     try testing.expect(q.current.?.batch);
     try q.handle(.{ .key = .{ .code = .escape } });
     try testing.expectEqualStrings("1 of 2 — First?\nSkipped.", q.settled.items[0]);
@@ -785,7 +806,7 @@ test "batch validates later questions before prompting and marks skips" {
 test "choices, typed answers, cancel and the queue keep their meanings" {
     var q: Queue = .{};
     defer q.deinit();
-    const dead = "/tmp/sairen-ask-0123456789abcdef0123456789abcdef/answer";
+    const dead = test_path;
     testQueue(&q, dead ++ "\tWhich release?\tstable\tpreview");
     testQueue(&q, dead ++ "\tName it?");
     try testing.expect(q.active());
@@ -889,7 +910,7 @@ test "a local multi-select question toggles choices, accepts other text and reje
 test "the question draws inside small and ordinary terminals" {
     var q: Queue = .{};
     defer q.deinit();
-    testQueue(&q, "/tmp/sairen-ask-0123456789abcdef0123456789abcdef/answer\tWhich release should I prepare for the team?\tstable\tpreview");
+    testQueue(&q, test_path ++ "\tWhich release should I prepare for the team?\tstable\tpreview");
     var canvas = tui.Canvas.init(testing.allocator);
     defer canvas.deinit();
     for ([_]tui.Size{ .{ .cols = 80, .rows = 16 }, .{ .cols = 40, .rows = 6 }, .{ .cols = 20, .rows = 3 }, .{ .cols = 10, .rows = 2 } }) |size| {

@@ -93,7 +93,7 @@ fn refuse(arena: Allocator, comptime fmt: Str, args: anytype) !?Str {
 
 /// The network policy of the sandbox this process already runs in.
 pub fn inside(io: Io) ?Network {
-    if (platform.is_macos) return null;
+    if (platform.is_macos or platform.is_windows) return null;
     var buf: [16]u8 = undefined;
     const n = Io.Dir.readLinkAbsolute(io, marker, &buf) catch return null;
     return std.meta.stringToEnum(Network, buf[0..n]) orelse .off;
@@ -172,7 +172,7 @@ const Scan = struct {
 
     /// Whether this user can neither change nor enter a directory.
     fn closed(arena: Allocator, path: Str) !bool {
-        if (platform.is_macos) return false;
+        if (platform.is_macos or platform.is_windows) return false;
         const name = try arena.dupeSentinel(u8, path, 0);
         var stat: linux.Statx = undefined;
         if (linux.errno(linux.statx(linux.AT.FDCWD, name, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true }, &stat)) != .SUCCESS) return false;
@@ -498,7 +498,7 @@ fn git(arena: Allocator, io: Io, env: *const Env, root: Str, args: []const Str) 
 /// Returns why it can't, and then nothing may run. Null once every command
 /// this process starts will be sandboxed.
 pub fn start(arena: Allocator, io: Io, env: *const Env, net: Network) !?Str {
-    if (platform.is_macos) return "it needs Linux (Bubblewrap)";
+    if (platform.is_macos or platform.is_windows) return "it needs Linux (Bubblewrap)";
     const cwd = try std.process.currentPathAlloc(io, arena);
     const home = if (env.get("HOME")) |dir| real(arena, io, dir) orelse dir else "";
 
@@ -667,7 +667,7 @@ pub fn relocate(arena: Allocator, io: Io, env: *const Env) !?Str {
 }
 
 pub fn finish(io: Io) void {
-    if (platform.is_macos) return;
+    if (platform.is_macos or platform.is_windows) return;
     const box = active orelse return;
     if (box.drop) |path| Io.Dir.cwd().deleteTree(io, path) catch {};
     if (box.exe_copied) Io.Dir.cwd().deleteFile(io, box.exe_copy) catch {};
@@ -676,7 +676,7 @@ pub fn finish(io: Io) void {
 
 /// Names the repositories that commands left, for the user to check.
 pub fn report(io: Io) void {
-    if (platform.is_macos) return;
+    if (platform.is_macos or platform.is_windows) return;
     const box = active orelse return;
     if (!box.ran) return;
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
@@ -778,7 +778,7 @@ pub fn hostPath(path: Str, buf: []u8) Str {
 /// `argv` inside the sandbox, or as it is without one. `totals` are the
 /// spending totals the command's subagents add to.
 pub fn wrap(arena: Allocator, io: Io, totals: Str, argv: []const Str) ![]const Str {
-    if (platform.is_macos) return argv;
+    if (platform.is_macos or platform.is_windows) return argv;
     const box = active orelse return argv;
     box.ran = true;
     return wrapBox(box, arena, io, totals, argv);
@@ -878,7 +878,7 @@ pub fn settle(arena: Allocator, io: Io) !void {
 
 /// `--sairen-tool sandbox-run NETWORK BWRAP...`: the last step outside.
 pub fn launch(io: Io, err: *Io.Writer, args: []const Str) !u8 {
-    if (platform.is_macos) return 126;
+    if (platform.is_macos or platform.is_windows) return 126;
     const why = if (args.len == 2 and std.mem.eql(u8, args[0], "refused")) args[1] else prepare(args) orelse replaced: {
         const failed = std.process.replace(io, .{ .argv = args[1..] });
         break :replaced @errorName(failed);
@@ -983,6 +983,7 @@ test "paths a command could have written" {
 }
 
 test "links that commands could swap" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -1034,6 +1035,7 @@ test "a directory above a protected path can't be moved away" {
 }
 
 test "the search finds every repository or says that it can't" {
+    if (platform.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();

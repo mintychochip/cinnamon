@@ -7,11 +7,12 @@
 //! never holds up a turn.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
 const linux = @import("platform").linux;
-const posix = @import("platform").posix;
 const tui = @import("tui");
 const change = @import("change.zig");
 const memguard = @import("memguard.zig");
@@ -344,6 +345,7 @@ pub const Pool = struct {
             if (list != .array) continue;
             const action = pickSafeAction(list.array.items) orelse continue;
             const written = rename.applyWorkspaceEdit(arena, p.gpa, p.io, root, doc.path, action.edit, .{
+                .root = .cwd(),
                 .label = "quick-fix",
                 .encoding = if (s.utf8) .utf8 else .utf16,
                 .allowed_files = allowed,
@@ -477,7 +479,7 @@ pub const Pool = struct {
                 if (nowMs() >= limit) return;
             }
             if (for_answers and !s.files.waiting()) return;
-            var fds = [_]posix.pollfd{.{ .fd = s.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
+            var fds = [_]posix.pollfd{.{ .fd = platform.fdOfHandle(s.child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 }};
             if (try posix.poll(&fds, @intCast(@max(0, until - nowMs()))) == 0) return;
             try p.fill(s);
         }
@@ -494,12 +496,12 @@ pub const Pool = struct {
             .stdout = .pipe,
             .stderr = .ignore,
             // Ctrl-C at the terminal is for the turn.
-            .pgid = 0,
+            .pgid = if (comptime platform.is_windows) null else 0,
         });
         // A full pipe must not block: the server may be blocked on its own.
-        const flags = linux.fcntl(child.stdin.?.handle, linux.F.GETFL, 0);
+        const flags = linux.fcntl(platform.fdOfHandle(child.stdin.?.handle), linux.F.GETFL, 0);
         const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
-        if (posix.errno(flags) != .SUCCESS or posix.errno(linux.fcntl(child.stdin.?.handle, linux.F.SETFL, flags | nonblock)) != .SUCCESS) {
+        if (posix.errno(flags) != .SUCCESS or posix.errno(linux.fcntl(platform.fdOfHandle(child.stdin.?.handle), linux.F.SETFL, flags | nonblock)) != .SUCCESS) {
             mem.killCgroup(p.io);
             child.kill(p.io);
             _ = mem.finish(p.io);
@@ -563,8 +565,8 @@ pub const Pool = struct {
             const left = deadline - nowMs();
             if (left <= 0) return error.Stuck;
             var fds = [_]posix.pollfd{
-                .{ .fd = s.child.stdin.?.handle, .events = posix.POLL.OUT, .revents = 0 },
-                .{ .fd = s.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = platform.fdOfHandle(s.child.stdin.?.handle), .events = posix.POLL.OUT, .revents = 0 },
+                .{ .fd = platform.fdOfHandle(s.child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 },
             };
             _ = try posix.poll(&fds, @intCast(left));
             if (fds[1].revents != 0) try p.fill(s);
@@ -580,7 +582,7 @@ pub const Pool = struct {
 
     fn fill(p: *Pool, s: *Server) !void {
         try s.in.ensureUnusedCapacity(p.gpa, read_bytes);
-        const n = try posix.read(s.child.stdout.?.handle, s.in.unusedCapacitySlice());
+        const n = try posix.read(platform.fdOfHandle(s.child.stdout.?.handle), s.in.unusedCapacitySlice());
         if (n == 0) return error.Closed;
         s.in.items.len += n;
         if (s.in.items.len > max_message) return error.TooLong;
@@ -597,7 +599,7 @@ pub const Pool = struct {
                     try p.respond(arena, s, message, method, if (for_rename) deadline else nowMs() + answer_ms, for_rename);
                 } else if (message.id == .integer and message.id.integer == id) return message;
             }
-            var fds = [_]posix.pollfd{.{ .fd = s.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
+            var fds = [_]posix.pollfd{.{ .fd = platform.fdOfHandle(s.child.stdout.?.handle), .events = posix.POLL.IN, .revents = 0 }};
             if (try posix.poll(&fds, @intCast(@max(0, deadline - nowMs()))) == 0) return error.Timeout;
             try p.fill(s);
         }
@@ -935,7 +937,7 @@ pub fn runRename(gpa: Allocator, arena: Allocator, io: Io, env: *const std.proce
         return 2;
     };
     const cwd = try workingDir(arena, io);
-    var plan: rename.Plan = .{ .a = arena, .gpa = gpa, .io = io, .cwd = cwd, .err = err };
+    var plan: rename.Plan = .{ .a = arena, .gpa = gpa, .io = io, .cwd = cwd, .root = .cwd(), .err = err };
     const target = plan.target(operands[0]) catch |why| return plan.failure(operands[0], why);
     const i, const language = serverFor(target.path) orelse {
         try err.writeAll("sairen: rename: no language server configured for this file extension\n");

@@ -14,6 +14,7 @@ const Io = std.Io;
 const testing = std.testing;
 
 const platform = @import("platform");
+const posix = platform.posix;
 
 const inbox = @import("../agent/inbox.zig");
 const browser = @import("../browser/browser.zig");
@@ -2406,13 +2407,13 @@ fn execute(context: Context, arena: Allocator, io: Io, args: ExecuteArgs) !tools
 
 /// The built-in stand-ins for ls, grep and so on copy GNU's output, which
 /// isn't what a Mac's own tools print.
-const accelerated = !@import("builtin").is_test and !platform.is_macos;
+const accelerated = !@import("builtin").is_test and !platform.is_macos and !platform.is_windows;
 
 fn executeWith(context: Context, arena: Allocator, io: Io, exe: []const u8, script: []const u8, timeout: ?u31) !tools.Result {
     // Unit tests inject fake agent executables which cannot run file workers.
     var prelude = try shellPrelude(context, arena, exe, script, accelerated);
     // Everything here shares one bounded argument, so only its users pay.
-    if (!platform.is_macos and std.mem.find(u8, script, "--attempts") != null)
+    if (!platform.is_macos and !platform.is_windows and std.mem.find(u8, script, "--attempts") != null)
         prelude = try std.fmt.allocPrint(arena, "{s}__sairen_timeout={d}\n{s}\n", .{ prelude, timeout orelse tools.default_timeout_s, @embedFile("attempts.bash") });
     // Override only registered helpers, after loading all their implementations.
     // This gates actual calls, not quoted strings or unexecuted shell branches.
@@ -2958,7 +2959,7 @@ pub fn worker(gpa: Allocator, arena: Allocator, io: Io, env: *const std.process.
         var compact_out: tools.CompactOutput = .{ .arena = arena, .limit = @max(limit, 1024) };
         var buf: [16 * 1024]u8 = undefined;
         while (true) {
-            const n = std.posix.read(0, &buf) catch break;
+            const n = posix.read(0, &buf) catch break;
             if (n == 0) break;
             try compact_out.feed(buf[0..n]);
         }
@@ -3407,6 +3408,7 @@ test "include native VFS registry tests" {
 }
 
 test "agent workspaces isolate parallel edits and retain failed work" {
+    if (platform.is_windows) return error.SkipZigTest; // expects POSIX /tmp/sairen-agent.* git worktree paths
     var t: TestArena = .init();
     defer t.arena.deinit();
     const r = try executeWith(.{ .isolation = .worktree }, t.allocator(), testing.io, "fake_child",

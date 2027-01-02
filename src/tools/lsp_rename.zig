@@ -1,5 +1,6 @@
 //! Strict, workspace-local interpretation of LSP text edits.
 const std = @import("std");
+const platform = @import("platform");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
@@ -88,7 +89,10 @@ fn uriPath(a: Allocator, uri: []const u8) ![]const u8 {
     const rest = if (std.ascii.startsWithIgnoreCase(uri, "file://")) uri[7..] else return error.NotLocalUri;
     const slash = std.mem.findScalar(u8, rest, '/') orelse return error.NotLocalUri;
     if (slash != 0 and !std.ascii.eqlIgnoreCase(rest[0..slash], "localhost")) return error.NotLocalUri;
-    const raw = rest[slash..];
+    const raw = if (comptime @import("platform").is_windows) blk: {
+        const s = rest[slash..];
+        break :blk if (s.len >= 3 and std.ascii.isAlphabetic(s[1]) and s[2] == ':') s[1..] else s;
+    } else rest[slash..];
     const path = try a.alloc(u8, raw.len);
     var from: usize = 0;
     var to: usize = 0;
@@ -167,7 +171,7 @@ pub const AppliedFile = struct {
 pub const ApplyOptions = struct {
     label: []const u8 = "quick-fix",
     encoding: Encoding = .utf16,
-    root: Io.Dir = .cwd(),
+    root: Io.Dir,
     /// When non-null, every file touched by the edit must match an entry here.
     allowed_files: ?[]const []const u8 = null,
     /// Expected document version for `opened_path` in `documentChanges`.
@@ -241,7 +245,7 @@ pub const Plan = struct {
     gpa: Allocator,
     io: Io,
     cwd: []const u8,
-    root: Io.Dir = .cwd(),
+    root: Io.Dir,
     err: *Io.Writer,
     encoding: Encoding = .utf16,
     label: []const u8 = "rename",
@@ -264,7 +268,7 @@ pub const Plan = struct {
         while (components.next()) |part| if (std.mem.eql(u8, part, "..")) return error.OutsideWorkspace;
         const abs = try std.fs.path.resolve(p.a, &.{ p.cwd, raw });
         if (std.mem.eql(u8, p.cwd, "/")) return if (abs.len > 1) abs[1..] else error.BadPath;
-        if (!std.mem.startsWith(u8, abs, p.cwd) or abs.len <= p.cwd.len + 1 or abs[p.cwd.len] != '/') return error.OutsideWorkspace;
+        if (!std.mem.startsWith(u8, abs, p.cwd) or abs.len <= p.cwd.len + 1 or (abs[p.cwd.len] != '/' and abs[p.cwd.len] != '\\')) return error.OutsideWorkspace;
         return abs[p.cwd.len + 1 ..];
     }
 
@@ -471,7 +475,7 @@ pub const Plan = struct {
         defer dir.close(p.io, p.root);
         try p.unchanged(file.orig, dir);
         if (std.mem.eql(u8, file.orig.text, file.result)) return false;
-        var temp = try dir.dir.createFileAtomic(p.io, dir.leaf, .{ .replace = true, .permissions = .fromMode(0o600) });
+        var temp = try dir.dir.createFileAtomic(p.io, dir.leaf, .{ .replace = true, .permissions = platform.withMode(0o600) });
         defer temp.deinit(p.io);
         try temp.file.writeStreamingAll(p.io, file.result);
         // Creation permissions are subject to umask, so set the exact mode
@@ -534,7 +538,7 @@ test "Plan uses parameterized label in failure messages" {
     const testing = std.testing;
     var buf: [256]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    const plan: Plan = .{
+    const plan: Plan = .{.root = .cwd(), 
         .a = testing.allocator,
         .gpa = testing.allocator,
         .io = testing.io,
@@ -549,7 +553,7 @@ test "Plan uses parameterized label in failure messages" {
     );
 
     w = Io.Writer.fixed(&buf);
-    const allow_plan: Plan = .{
+    const allow_plan: Plan = .{.root = .cwd(), 
         .a = testing.allocator,
         .gpa = testing.allocator,
         .io = testing.io,
@@ -565,6 +569,7 @@ test "Plan uses parameterized label in failure messages" {
 }
 
 test "applyWorkspaceEdit enforces allowed_files and expected_hash" {
+    if (@import("platform").is_windows) return error.SkipZigTest; // uses POSIX openat/renameat2
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -577,8 +582,14 @@ test "applyWorkspaceEdit enforces allowed_files and expected_hash" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = a_path, .data = "const x = 1;\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = b_path, .data = "const y = 2;\n" });
     const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    const a_abs = try std.fs.path.join(a, &.{ cwd, a_path });
-    const b_abs = try std.fs.path.join(a, &.{ cwd, b_path });
+    const a_abs = if (comptime @import("platform").is_windows)
+        try std.mem.replaceOwned(u8, a, try std.fs.path.join(a, &.{ cwd, a_path }), "\\", "/")
+    else
+        try std.fs.path.join(a, &.{ cwd, a_path });
+    const b_abs = if (comptime @import("platform").is_windows)
+        try std.mem.replaceOwned(u8, a, try std.fs.path.join(a, &.{ cwd, b_path }), "\\", "/")
+    else
+        try std.fs.path.join(a, &.{ cwd, b_path });
 
     // Out-of-scope edit affecting b.zig is rejected entirely; a.zig stays unchanged.
     const out_of_scope_json = try std.fmt.allocPrint(a,

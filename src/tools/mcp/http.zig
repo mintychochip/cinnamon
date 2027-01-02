@@ -3,11 +3,12 @@
 //! broker only hands out the session.
 
 const std = @import("std");
+const platform = @import("platform");
+const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Str = []const u8;
 const http = std.http;
-const posix = std.posix;
 const config = @import("config.zig");
 const wire = @import("wire.zig");
 const deadline = @import("deadline.zig");
@@ -121,7 +122,7 @@ pub const Client = struct {
         });
         defer req.deinit();
         // An answer to the server goes out while its stream is still read.
-        const before = deadline.watch(req.connection.?.stream_reader.stream.socket.handle);
+        const before = deadline.watch(platform.fdOfHandle(req.connection.?.stream_reader.stream.socket.handle));
         defer _ = deadline.watch(before);
         // Whatever follows the answer on this connection isn't wanted.
         errdefer if (req.connection) |connection| {

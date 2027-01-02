@@ -10,8 +10,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const platform = @import("platform");
-const linux = platform.linux;
 const posix = platform.posix;
+const linux = platform.linux;
 
 const inbox = @import("../agent/inbox.zig");
 const config = @import("../config/config.zig");
@@ -116,9 +116,9 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     const pane = try std.fmt.allocPrint(arena, "={s}:", .{spec.name});
     // Ctrl-C is for the command. A handler, because exec resets one, while
     // the command would inherit an ignored signal.
-    const act: std.posix.Sigaction = .{ .handler = .{ .handler = leaveToCommand }, .mask = std.posix.sigemptyset(), .flags = linux.SA.RESTART };
-    std.posix.sigaction(.INT, &act, null);
-    std.posix.sigaction(.QUIT, &act, null);
+    const act: posix.Sigaction = .{ .handler = .{ .handler = leaveToCommand }, .mask = posix.sigemptyset(), .flags = linux.SA.RESTART };
+    posix.sigaction(.INT, &act, null);
+    posix.sigaction(.QUIT, &act, null);
     memguard.setProcessEnv(&env);
     defer memguard.finishSession(io);
     const ids = env.get(spending) orelse "";
@@ -154,7 +154,7 @@ pub fn run(arena: Allocator, io: Io, own_env: *const std.process.Environ.Map, ar
     return std.process.replace(io, .{ .argv = &.{env.get("SHELL") orelse platform.bash(io)}, .environ_map = &env });
 }
 
-fn leaveToCommand(_: std.posix.SIG) callconv(.c) void {}
+fn leaveToCommand(_: posix.SIG) callconv(.c) void {}
 
 const RunOutcome = struct {
     term: std.process.Child.Term,
@@ -180,7 +180,7 @@ fn execute(arena: Allocator, io: Io, env: *const std.process.Environ.Map, spec: 
         .argv = try mem.wrapArgv(arena, base_argv),
         .environ_map = env,
     });
-    const pid = child.id.?;
+    const pid = platform.fdOfHandle(child.id.?);
     errdefer {
         mem.killCgroup(io);
         tools.killTree(arena, io, pid);

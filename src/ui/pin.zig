@@ -20,7 +20,7 @@ pub const Pin = struct {
         changed: i96,
 
         fn from(s: Io.File.Stat) Stamp {
-            return .{ .inode = s.inode, .size = s.size, .written = s.mtime.nanoseconds, .changed = s.ctime.nanoseconds };
+            return .{ .inode = @intCast(s.inode), .size = s.size, .written = s.mtime.nanoseconds, .changed = s.ctime.nanoseconds };
         }
     };
 

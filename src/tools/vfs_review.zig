@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const vfs = @import("vfs.zig");
-const is_macos = @import("platform").is_macos;
+const is_macos = @import("platform").is_macos or @import("platform").is_windows;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Str = []const u8;
