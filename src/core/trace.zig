@@ -216,7 +216,8 @@ fn write(t: *Trace, arena: std.mem.Allocator, io: Io, started: Started, config: 
     try json.field(w, "call_id", call.id.items);
     try json.field(w, "name", call.name.items);
     // Preserve malformed arguments too: these calls have useful error results.
-    try json.field(w, "arguments", call.arguments.items);
+    // A model can write a key it was never shown, by copying a file's text.
+    try json.field(w, "arguments", try @import("../ui/secrets.zig").scrubRequest(arena, call.arguments.items));
     try w.print(",\"ok\":{}", .{result.ok});
     try json.field(w, "output", result.text);
     try w.writeAll("}\n");

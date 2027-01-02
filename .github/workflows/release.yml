@@ -125,8 +125,10 @@ jobs:
             files=$(cd zig-out/bin && ls)
             tar -czf sairen-${{ matrix.platform }}.tar.gz -C zig-out/bin $files \
               -C "$PWD" LICENSE THIRD_PARTY_NOTICES.md
+            # Listed first: grep -q would close the pipe on tar, and pipefail notices.
+            packed=$(tar -tzf sairen-${{ matrix.platform }}.tar.gz)
             for f in $files; do
-              tar -tzf sairen-${{ matrix.platform }}.tar.gz | grep -qx "$f" ||
+              grep -qxF "$f" <<<"$packed" ||
                 { echo "archive is missing $f"; exit 1; }
             done
           fi
