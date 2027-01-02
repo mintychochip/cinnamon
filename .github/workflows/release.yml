@@ -87,7 +87,11 @@ jobs:
           zig build --release=small -Dtarget=${{ matrix.target }}
       - name: Run the binary
         if: matrix.smoke
-        run: zig-out/bin/${{ matrix.bin }} --version
+        run: |
+          want=$(sed -n 's/^ *\.version = "\(.*\)",.*/\1/p' build.zig.zon)
+          got=$(zig-out/bin/${{ matrix.bin }} --version)
+          echo "$got"
+          [ "$got" = "sairen $want" ] || { echo "build.zig.zon says $want"; exit 1; }
       - name: Drive it on Windows
         if: runner.os == 'Windows'
         timeout-minutes: 10

@@ -101,7 +101,7 @@ means the installed files match the release.
 - **Built from source?** Rebuild from an updated checkout instead.
 
 From a checkout, run `sh scripts/install.sh` or `sh scripts/update.sh`,
-optionally followed by a release tag such as `v0.1.0`.
+optionally followed by a release tag such as `v1.0.0`.
 
 ### Build from source
 

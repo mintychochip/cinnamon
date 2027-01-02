@@ -29,7 +29,7 @@ const max_timeout_s: u31 = 600;
 pub const max_todos = plan_mod.max_steps;
 const max_todo_label = 120;
 const server_name = "sairen-codemode";
-const server_version = "0.1.0";
+const server_version = "1.0.0";
 const supported_versions = [_]Str{ "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05" };
 
 pub const serve_usage =
